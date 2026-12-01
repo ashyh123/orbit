@@ -76,7 +76,7 @@ impl TabRef {
     }
 }
 
-/// Two tabs that showed side by side.
+/// Two or more tabs that showed together in a split or multi-pane layout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedSplit {
     pub left: TabRef,
@@ -85,16 +85,27 @@ pub struct SavedSplit {
     pub share: f32,
     /// Whether the two shared the right one's row in the sidebar.
     pub row_is_right: bool,
+    /// Multi-pane layout kind (e.g. "cols2", "cols3", "main_stack", "grid2x2").
+    pub layout: Option<String>,
+    /// Additional panes beyond `left` and `right` in 3- or 4-pane layouts.
+    pub extra: Vec<TabRef>,
 }
 
 impl SavedSplit {
     fn to_json(&self) -> Value {
-        json!({
+        let mut saved = json!({
             "left": self.left.to_json(),
             "right": self.right.to_json(),
             "share": self.share,
             "row_is_right": self.row_is_right,
-        })
+        });
+        if let Some(layout) = &self.layout {
+            saved["layout"] = json!(layout);
+        }
+        if !self.extra.is_empty() {
+            saved["extra"] = json!(self.extra.iter().map(TabRef::to_json).collect::<Vec<_>>());
+        }
+        saved
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -105,6 +116,14 @@ impl SavedSplit {
                 .filter(|share| share.is_finite())
                 .unwrap_or(0.5),
             row_is_right: value.get("row_is_right").and_then(Value::as_bool) == Some(true),
+            layout: value
+                .get("layout")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            extra: list(value, "extra")
+                .iter()
+                .filter_map(TabRef::from_json)
+                .collect(),
         })
     }
 }
@@ -557,6 +576,8 @@ mod tests {
                                 right: TabRef::Pin("https://pin.test/".into()),
                                 share: 0.25,
                                 row_is_right: true,
+                                layout: None,
+                                extra: Vec::new(),
                             }],
                         },
                         SpaceTabs {
@@ -607,6 +628,37 @@ mod tests {
         let text = to_json(&session).to_string();
         let read = from_json(&serde_json::from_str(&text).unwrap());
         assert_eq!(read, session);
+    }
+
+    #[test]
+    fn a_multipane_split_survives_the_round_trip() {
+        let split = SavedSplit {
+            left: TabRef::Today(0),
+            right: TabRef::Today(1),
+            share: 0.58,
+            row_is_right: false,
+            layout: Some("grid2x2".into()),
+            extra: vec![
+                TabRef::Pin("https://pin.test/".into()),
+                TabRef::Favorite("https://fav.test/".into()),
+            ],
+        };
+        let encoded = split.to_json();
+        let decoded = SavedSplit::from_json(&encoded).unwrap();
+        assert_eq!(decoded, split);
+
+        // Legacy JSON without layout/extra fields stays backward compatible.
+        let legacy = json!({
+            "left": { "today": 0 },
+            "right": { "today": 1 },
+            "share": 0.4,
+            "row_is_right": true,
+        });
+        let legacy_decoded = SavedSplit::from_json(&legacy).unwrap();
+        assert_eq!(legacy_decoded.layout, None);
+        assert!(legacy_decoded.extra.is_empty());
+        assert_eq!(legacy_decoded.share, 0.4);
+        assert!(legacy_decoded.row_is_right);
     }
 
     #[test]

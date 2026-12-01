@@ -13,7 +13,6 @@
 //!
 //! Everything arriving here is hostile input: see `extensions/SECURITY.md`.
 
-mod cluster;
 mod install_prompt;
 mod menus;
 mod store_page;
@@ -35,12 +34,11 @@ use gpui::{
 use gpui_cef::{Webview, WebviewEvent, WebviewOptions};
 use serde_json::{json, Value};
 
-pub(super) use self::cluster::Cluster;
 use self::{
     menus::update_menus,
     windows::{PageWindow, SidePanel},
 };
-use super::{menu_item, BrowserWindow};
+use super::BrowserWindow;
 use crate::{
     extensions::{
         self,
@@ -699,16 +697,16 @@ impl Hub {
     }
 
     /// Dev tools, to try extensions without a mouse:
-    /// - ORBIT_DEV_EXTENSION=<folder>[,<folder>...] installs those with no
+    /// - `ORBIT_DEV_EXTENSION=<folder>[,<folder>...]` installs those with no
     ///   prompt.
-    /// - ORBIT_DEV_STORE_EXTENSION=<id> does the same from the Web Store.
-    /// - ORBIT_DEV_EXTENSION_PROFILE=<profile> makes those two install into
+    /// - `ORBIT_DEV_STORE_EXTENSION=<id>` does the same from the Web Store.
+    /// - `ORBIT_DEV_EXTENSION_PROFILE=<profile>` makes those two install into
     ///   that profile's spaces instead of the main one.
-    /// - ORBIT_DEV_EXTENSION_OFFER=<folder>[,<folder>...] shows the prompt for
+    /// - `ORBIT_DEV_EXTENSION_OFFER=<folder>[,<folder>...]` shows the prompt for
     ///   those.
-    /// - ORBIT_DEV_EXTENSION_PRESS=<name> presses that extension's button after
+    /// - `ORBIT_DEV_EXTENSION_PRESS=<name>` presses that extension's button after
     ///   a few seconds.
-    /// - ORBIT_DEV_EXTENSION_REMOVE=<name> removes it after a few more.
+    /// - `ORBIT_DEV_EXTENSION_REMOVE=<name>` removes it after a few more.
     /// - ORBIT_DEV_EXTENSIONS_MENU=1 opens the puzzle button's list.
     /// - ORBIT_DEV_EXTENSIONS_CLUSTER=1 shows the bubbles of those not pinned,
     ///   as if the pointer stayed on the pinned ones; `replay` has them go
@@ -757,30 +755,6 @@ impl Hub {
         if crate::dev::var("ORBIT_DEV_MANAGE_EXTENSIONS").is_ok() {
             if let Some(url) = extensions::page_url("extensions") {
                 self.open_page(url, cx);
-            }
-        }
-        if crate::dev::var("ORBIT_DEV_EXTENSIONS_MENU").is_ok() {
-            if let Some((_, handle)) = self.windows.first() {
-                handle
-                    .update(cx, |this, _, cx| {
-                        this.extensions_open = true;
-                        cx.notify();
-                    })
-                    .ok();
-            }
-        }
-        if let Ok(how) = crate::dev::var("ORBIT_DEV_EXTENSIONS_CLUSTER") {
-            if let Some((_, handle)) = self.windows.first() {
-                handle
-                    .update(cx, |this, _, cx| {
-                        if how == "replay" {
-                            this.replay_cluster(cx);
-                        } else {
-                            this.extension_cluster.hold_open();
-                        }
-                        cx.notify();
-                    })
-                    .ok();
             }
         }
         if crate::dev::var("ORBIT_DEV_EXTENSION_PROFILE").is_err() {
@@ -2689,12 +2663,6 @@ fn shown_pins(pinned: &[String], here: impl Fn(&str) -> bool) -> Vec<&String> {
         .take(MAX_PINNED)
         .collect()
 }
-const BUTTON_SIZE: f32 = 26.;
-/// How far down the window the extensions list opens: under the address.
-const MENU_TOP: f32 = TITLEBAR_HEIGHT + 42.;
-const MENU_MAX_WIDTH: f32 = 260.;
-/// Past this the list scrolls, keeping Manage Extensions in reach.
-const MENU_LIST_MAX_HEIGHT: f32 = 360.;
 /// Where "Get Extensions" goes.
 const STORE_URL: &str = "https://chromewebstore.google.com/category/extensions";
 
@@ -2952,9 +2920,9 @@ impl BrowserWindow {
         .detach();
     }
 
-    /// A pinned extension's button beside the address. A right click takes
-    /// it back among the bubbles.
-    fn render_pinned_extension(
+    /// A toolbar extension button in the top-right toolbar. Left-click opens
+    /// its popup or triggers its action; right-click toggles pinning.
+    fn render_toolbar_extension(
         hub_entity: &Entity<Hub>,
         id: String,
         key: String,
@@ -2976,16 +2944,11 @@ impl BrowserWindow {
             .unwrap_or_else(|| SharedString::from("Extension"));
         let press = {
             let hub = hub_entity.clone();
-            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+            cx.listener(move |_this, event: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
-                this.close_cluster(cx);
-                // Under the button, its left edge a little left of the press:
-                // as Chrome's popups hang from their button.
-                let left = (event.position().x - px(BUTTON_SIZE)).max(px(8.));
-                let anchor = window.bounds().origin + point(left, px(MENU_TOP));
+                let left = (event.position().x - px(28.)).max(px(8.));
+                let anchor = window.bounds().origin + point(left, px(TITLEBAR_HEIGHT + 4.));
                 let (hub, id) = (hub.clone(), id.clone());
-                // After this update: gpui holds this window out of reach
-                // during it, and the hub has to see its tabs.
                 cx.defer(move |cx| hub.update(cx, |hub, cx| hub.press(&id, anchor, cx)));
             })
         };
@@ -2998,10 +2961,17 @@ impl BrowserWindow {
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .size(px(BUTTON_SIZE))
+            .size(px(28.))
             .rounded(px(7.))
+            .bg(rgba(colors().glass))
+            .border_1()
+            .border_color(rgba(colors().stroke))
             .cursor_pointer()
-            .hover(|style| style.bg(rgba(colors().glass_hover)))
+            .hover(|style| {
+                style
+                    .bg(rgba(colors().glass_hover))
+                    .border_color(rgba(ring_active()))
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, {
                 let hub = hub_entity.clone();
@@ -3015,38 +2985,39 @@ impl BrowserWindow {
             .children(badge.map(|(text, color)| badge_mark(text, color)))
     }
 
-    /// The extensions pinned to the end of the address field. The rest come
-    /// out from under them as bubbles while the pointer is here; with none
-    /// pinned, a puzzle piece that shows with the pointer on the pill stands
-    /// in for them.
+    /// Top-right toolbar extensions cluster: directly shows pinned extensions
+    /// (or automatically up to 5 installed extensions when none are pinned),
+    /// paired with an always-visible puzzle button that opens Manage Extensions.
     pub(super) fn render_extensions_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.clear_cluster_places();
-        let mut pinned = Vec::new();
-        let mut cluster = None;
-        let mut stand_in = false;
-        // Private windows are kept away from extensions.
-        if let Some(hub_entity) = self.space_hub(cx).filter(|_| !self.is_private()) {
+        if self.is_private() || self.is_agent() {
+            return div().id("extensions-button");
+        }
+        let mut buttons = Vec::new();
+        if let Some(hub_entity) = self.space_hub(cx) {
             let hub = hub_entity.read(cx);
             let tab = self.tab_for_badges(hub, cx);
-            let mut shown = Vec::new();
-            for extension in &hub.extensions {
-                let badge = hub
-                    .badge(&extension.id, tab)
-                    .map(|badge| (SharedString::from(badge.text.clone()), badge.color));
-                if hub.is_pinned(&extension.info) {
-                    let key = extensions::folder_key(&extension.info.dir);
-                    shown.push((
+            let visible = select_toolbar_indices(
+                hub.extensions.len(),
+                |idx| hub.is_pinned(&hub.extensions[idx].info),
+                MAX_TOOLBAR_EXTENSIONS,
+            );
+            let shown: Vec<_> = visible
+                .into_iter()
+                .map(|idx| {
+                    let extension = &hub.extensions[idx];
+                    let badge = hub
+                        .badge(&extension.id, tab)
+                        .map(|badge| (SharedString::from(badge.text.clone()), badge.color));
+                    (
                         extension.id.clone(),
-                        key,
+                        extensions::folder_key(&extension.info.dir),
                         extension.info.icon.clone(),
                         badge,
-                    ));
-                }
-            }
-            stand_in = shown.is_empty() && !hub.extensions.is_empty();
-            let count = shown.len().max(1) as f32;
+                    )
+                })
+                .collect();
             for (id, key, path, badge) in shown {
-                pinned.push(Self::render_pinned_extension(
+                buttons.push(Self::render_toolbar_extension(
                     &hub_entity,
                     id,
                     key,
@@ -3055,232 +3026,42 @@ impl BrowserWindow {
                     cx,
                 ));
             }
-            let width = count * BUTTON_SIZE + (count - 1.) * 2.;
-            if !pinned.is_empty() || stand_in {
-                cluster = self.render_cluster(&hub_entity, width, cx);
-            }
         }
-        let open = cluster.is_some();
-        let hoverable = !pinned.is_empty() || stand_in;
-        div()
-            .id("extensions-button")
-            .relative()
+        let puzzle_button = div()
+            .id("extensions-stand-in")
+            .role(Role::Button)
+            .aria_label("Manage Extensions")
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap(px(2.))
-            .rounded(px(8.))
-            // What the bubbles are gathered round, while they are out.
-            .when(open, |row| row.bg(rgba(colors().glass_hover)))
+            .justify_center()
+            .size(px(28.))
+            .rounded_full()
+            .bg(rgba(colors().glass))
+            .border_1()
+            .border_color(rgba(colors().stroke))
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .bg(rgba(colors().glass_hover))
+                    .border_color(rgba(ring_active()))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.manage_extensions(cx);
+            }))
+            .child(icon("puzzle", rgba(colors().text_dim)));
+
+        div()
+            .id("extensions-button")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.))
             .on_click(|_, _, cx| cx.stop_propagation())
-            .when(hoverable, |row| {
-                row.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.hover_cluster_anchor(*hovered, cx)
-                }))
-            })
-            .when(stand_in, |row| {
-                row.child(
-                    div()
-                        .id("extensions-stand-in")
-                        .role(Role::Button)
-                        .aria_label("Extensions")
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .size(px(BUTTON_SIZE))
-                        .rounded(px(7.))
-                        .cursor_pointer()
-                        .when(!open, |tile| {
-                            tile.opacity(0.)
-                                .group_hover(crate::browser::ADDRESS_GROUP, |style| {
-                                    style.opacity(1.)
-                                })
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.close_cluster(cx);
-                            this.toggle_extensions_list(cx);
-                        }))
-                        .child(icon("puzzle", rgba(colors().text_dim))),
-                )
-            })
-            .children(pinned)
-            .children(cluster)
-    }
-
-    /// Shows or hides the list of every extension: the Extensions menu's
-    /// Show Extensions, now that there is no button for it.
-    pub(super) fn toggle_extensions_list(&mut self, cx: &mut Context<Self>) {
-        self.extensions_open = !self.extensions_open;
-        cx.notify();
-    }
-
-    fn close_extensions_menu(&mut self, cx: &mut Context<Self>) {
-        self.extensions_open = false;
-        self.extensions_closed = Some(Instant::now());
-        cx.notify();
-    }
-
-    /// The puzzle button's list: each extension, and the way to manage them.
-    /// It stays within the sidebar, since a windowed page cannot be drawn over.
-    pub(super) fn render_extensions_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.extensions_open {
-            return None;
-        }
-        let hub_entity = self.space_hub(cx).filter(|_| !self.is_private())?;
-        let hub = hub_entity.read(cx);
-        let tab = self.tab_for_badges(hub, cx);
-        let rows: Vec<_> = hub
-            .extensions
-            .iter()
-            .map(|extension| {
-                let id = extension.id.clone();
-                let badge = hub
-                    .badge(&id, tab)
-                    .map(|badge| (SharedString::from(badge.text.clone()), badge.color));
-                let symbol: AnyElement = match &extension.info.icon {
-                    Some(path) => img(path.clone()).size(px(16.)).into_any_element(),
-                    None => icon("puzzle", rgba(colors().text_dim)).into_any_element(),
-                };
-                let press = {
-                    let (hub, id) = (hub_entity.clone(), id.clone());
-                    cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
-                        this.close_extensions_menu(cx);
-                        let anchor = window.bounds().origin + point(px(10.), px(MENU_TOP));
-                        let (hub, id) = (hub.clone(), id.clone());
-                        // After this update, as for a pinned button.
-                        cx.defer(move |cx| hub.update(cx, |hub, cx| hub.press(&id, anchor, cx)));
-                    })
-                };
-                let is_pinned = hub.is_pinned(&extension.info);
-                let toggle_pin = {
-                    let hub = hub_entity.clone();
-                    let key = extensions::folder_key(&extension.info.dir);
-                    move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        hub.update(cx, |hub, cx| hub.toggle_pin(&key, cx));
-                    }
-                };
-                let pin_color = if is_pinned {
-                    colors().accent
-                } else {
-                    colors().text_dim
-                };
-                let pin = div()
-                    .id(SharedString::from(format!("pin-{id}")))
-                    .role(Role::Button)
-                    .aria_label(if is_pinned { "Unpin" } else { "Pin" })
-                    .aria_toggled(if is_pinned {
-                        gpui::Toggled::True
-                    } else {
-                        gpui::Toggled::False
-                    })
-                    .flex_shrink_0()
-                    .rounded(px(5.))
-                    .hover(|style| style.bg(rgba(colors().glass_hover)))
-                    .on_click(toggle_pin)
-                    .child(icon("pin", rgba(pin_color)));
-                div()
-                    .id(SharedString::from(format!("extension-{id}")))
-                    .role(Role::MenuItem)
-                    .aria_label(SharedString::from(extension.info.name.clone()))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_2()
-                    .h(px(30.))
-                    .px_2()
-                    .rounded(px(7.))
-                    .text_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(colors().glass_hover)))
-                    .on_click(press)
-                    .child(div().flex_shrink_0().child(symbol))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(extension.info.name.clone())),
-                    )
-                    .children(badge.map(|(text, color)| {
-                        div()
-                            .flex_shrink_0()
-                            .px(px(5.))
-                            .rounded(px(5.))
-                            .bg(rgba(color))
-                            .text_color(rgba(0xffffffff))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(text)
-                    }))
-                    .child(pin)
-            })
-            .collect();
-        let empty = rows.is_empty();
-        let width = (self.visible_sidebar_width - 20.).min(MENU_MAX_WIDTH);
-        let menu = menu_surface()
-            .id("extensions-menu")
-            .role(Role::Menu)
-            .aria_label("Extensions")
-            .occlude()
-            .w(px(width))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_extensions_menu(cx)))
-            .when(empty, |menu| {
-                menu.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .text_sm()
-                        .text_color(rgba(colors().text_dim))
-                        .child("No extensions yet"),
-                )
-                .child(
-                    menu_item(
-                        "extensions-ublock",
-                        "puzzle",
-                        "Install uBlock Origin Lite",
-                        false,
-                    )
-                    .on_click(cx.listener(
-                        |this, _: &gpui::ClickEvent, _, cx| {
-                            this.close_extensions_menu(cx);
-                            this.install_ublock_lite(cx);
-                        },
-                    )),
-                )
-            })
-            .child(
-                div()
-                    .id("extensions-list")
-                    .flex()
-                    .flex_col()
-                    .max_h(px(MENU_LIST_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
-            .when(!empty, |menu| {
-                menu.child(div().h(px(1.)).mx_2().my_1().bg(rgba(colors().stroke)))
-            })
-            .child(
-                menu_item("extensions-manage", "settings", "Manage Extensions", false).on_click(
-                    cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.close_extensions_menu(cx);
-                        this.manage_extensions(cx);
-                    }),
-                ),
-            );
-        Some(
-            gpui::deferred(
-                gpui::anchored()
-                    .position(point(px(10.), px(MENU_TOP)))
-                    .snap_to_window_with_margin(px(8.))
-                    .child(menu),
-            )
-            .into_any_element(),
-        )
+            .children(buttons)
+            .child(puzzle_button)
     }
 
     /// A strip above the page, on the way to adding an extension. On a Chrome
@@ -3427,6 +3208,23 @@ fn describe_offer(items: &[Staged], skipped: &[String]) -> String {
     text
 }
 
+const MAX_TOOLBAR_EXTENSIONS: usize = 5;
+
+/// Picks up to `max` extension indices for direct display in the top-right
+/// toolbar: prefers explicitly pinned extensions when any exist, otherwise
+/// automatically surfaces the first `max` installed extensions.
+fn select_toolbar_indices(
+    total: usize,
+    is_pinned: impl Fn(usize) -> bool,
+    max: usize,
+) -> Vec<usize> {
+    let pinned: Vec<usize> = (0..total).filter(|&i| is_pinned(i)).take(max).collect();
+    if !pinned.is_empty() {
+        return pinned;
+    }
+    (0..total).take(max).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3546,5 +3344,16 @@ mod tests {
     #[test]
     fn a_badge_color_stays_a_color() {
         assert_eq!(badge_color(&json!([999, 0, 0, 9999])), Some(0xff0000ff));
+    }
+
+    #[test]
+    fn toolbar_extensions_auto_surface_installed_or_prefer_pinned() {
+        assert_eq!(select_toolbar_indices(0, |_| false, 5), Vec::<usize>::new());
+        assert_eq!(select_toolbar_indices(3, |_| false, 5), vec![0, 1, 2]);
+        assert_eq!(select_toolbar_indices(7, |_| false, 5), vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            select_toolbar_indices(6, |i| i == 2 || i == 4, 5),
+            vec![2, 4]
+        );
     }
 }

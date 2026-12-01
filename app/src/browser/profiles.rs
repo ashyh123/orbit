@@ -213,6 +213,52 @@ impl BrowserWindow {
         .detach();
     }
 
+    /// Loads an OSR agent tab in the background (`hidden: false` so CEF keeps
+    /// painting off-screen frames without touching the active space). If its
+    /// profile is still initializing, spawns a short poll and loads once ready.
+    pub(super) fn load_osr_tab_when_ready(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Entity<Webview>> {
+        let tab = self.all_tabs().find(|tab| tab.id == id)?;
+        if let Some(webview) = &tab.webview {
+            return Some(webview.clone());
+        }
+        self.start_extensions_for(tab.profile.as_deref(), cx);
+        let path = tab.profile.as_deref().and_then(folder);
+        let Some(path) = path.filter(|path| !gpui_cef::profile_ready(path)) else {
+            let webview = self.load_tab(id, false, window, cx);
+            cx.notify();
+            return webview;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let mut waited = Duration::ZERO;
+            while !gpui_cef::profile_ready(&path) {
+                if waited >= PROFILE_TIMEOUT {
+                    return;
+                }
+                cx.background_executor().timer(PROFILE_POLL).await;
+                waited += PROFILE_POLL;
+            }
+            this.update_in(cx, |this, window, cx| {
+                let tab = this.all_tabs().find(|tab| tab.id == id);
+                let same = tab.is_some_and(|tab| {
+                    tab.webview.is_none()
+                        && tab.profile.as_deref().and_then(folder).as_ref() == Some(&path)
+                });
+                if same {
+                    this.load_tab(id, false, window, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        None
+    }
+
     /// Puts a tab in a space's profile. Its page cannot come along: it
     /// unloads, to load again in the new profile, from the address it had.
     /// Says whether a page was lost.

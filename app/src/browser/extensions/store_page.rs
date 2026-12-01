@@ -22,12 +22,12 @@ use crate::{
         BrowserWindow,
     },
     extensions::{self, is_extension_id, store_id},
-    page_channel::{open_envelope, origin_of, reply_script},
+    page_channel::{open_envelope, origin_of, symbol_reply_script},
 };
 
 /// What the script's messages start with, among a page's.
 pub(in crate::browser) const PREFIX: &str = "orbit-store:";
-const RECEIVER: &str = "__orbitWebStore";
+const RECEIVER: &str = "gpui.bridge.ws";
 /// The store's origins, as [`origin_of`] writes them.
 const STORE_ORIGINS: [&str; 2] = [
     "https://chromewebstore.google.com/",
@@ -141,7 +141,7 @@ impl Hub {
 /// Answers a script's hello with its token.
 fn say_hello(webview: &Entity<Webview>, origin: &str, cx: &mut App) {
     let token = open_channel(webview, origin, cx);
-    let reply = reply_script(RECEIVER, &json!({ "token": token }));
+    let reply = symbol_reply_script(RECEIVER, &json!({ "token": token }));
     webview.read(cx).eval(&reply);
 }
 
@@ -243,7 +243,9 @@ impl BrowserWindow {
                     "state": state.as_str(),
                     "color": format!("#{color:06x}"),
                 });
-                webview.read(cx).eval(&reply_script(RECEIVER, &reply));
+                webview
+                    .read(cx)
+                    .eval(&symbol_reply_script(RECEIVER, &reply));
             }
         }
     }

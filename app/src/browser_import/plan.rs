@@ -8,7 +8,10 @@
 
 use std::collections::HashMap;
 
-use super::arc::{self, ArcProfile, Sidebar};
+use super::{
+    arc::{self, ArcProfile, Sidebar},
+    ImportPlacement, SourceBookmarks,
+};
 use crate::browser::profiles;
 
 /// A saved page, from bookmarks or from Arc's sidebar.
@@ -124,6 +127,8 @@ pub struct Plan {
     pub already_here: usize,
     /// The Orbit profile each chosen Arc profile's history belongs to.
     pub arc_profiles: HashMap<ArcProfile, Option<String>>,
+    /// The Orbit profile each non-Arc source id's cookies & history belong to.
+    pub source_profiles: HashMap<String, Option<String>>,
 }
 
 impl Plan {
@@ -257,6 +262,128 @@ pub fn plan_bookmarks(bookmarks: &[(String, Vec<Item>)], existing: &Existing, pl
             pins: planner.pins,
         });
     }
+}
+
+/// Plans non-Arc sources according to `placement` (either into `existing.current`
+/// or into a dedicated Space + Orbit profile per source profile). Always fills
+/// `plan.source_profiles` so Cookies and History land in the exact same profile.
+pub fn plan_sources(
+    source_spaces: &[(String, String)],
+    bookmarks: &[SourceBookmarks],
+    placement: &ImportPlacement,
+    existing: &Existing,
+    plan: &mut Plan,
+) {
+    match placement {
+        ImportPlacement::CurrentSpace | ImportPlacement::ExistingSpace(_) => {
+            let target_profile = existing
+                .spaces
+                .get(existing.current)
+                .and_then(|space| space.profile.clone());
+            for (source_id, _) in source_spaces {
+                plan.source_profiles
+                    .insert(source_id.clone(), target_profile.clone());
+            }
+            let flat: Vec<(String, Vec<Item>)> = bookmarks
+                .iter()
+                .map(|b| (b.folder_name.clone(), b.items.clone()))
+                .collect();
+            if !flat.is_empty() {
+                plan_bookmarks(&flat, existing, plan);
+            }
+        }
+        ImportPlacement::NewSpacePerProfile => {
+            let mut claimed: Vec<usize> = plan
+                .spaces
+                .iter()
+                .filter_map(|space| space.target)
+                .collect();
+            let mut taken_profiles: Vec<String> = existing
+                .spaces
+                .iter()
+                .filter_map(|s| s.profile.clone())
+                .chain(plan.spaces.iter().filter_map(|s| s.profile.clone()))
+                .collect();
+
+            for (source_id, label) in source_spaces {
+                let target = (0..existing.spaces.len()).find(|index| {
+                    !claimed.contains(index)
+                        && existing.spaces[*index].name.eq_ignore_ascii_case(label)
+                });
+                if let Some(index) = target {
+                    claimed.push(index);
+                }
+                let have = target.map(|index| &existing.spaces[index]);
+                let profile = match have {
+                    Some(space) => space.profile.clone(),
+                    None => {
+                        let candidate = unique_profile_name(label, &taken_profiles);
+                        taken_profiles.push(candidate.clone());
+                        Some(candidate)
+                    }
+                };
+                plan.source_profiles
+                    .insert(source_id.clone(), profile.clone());
+
+                let mut planner = Planner::new(have);
+                for bm in bookmarks.iter().filter(|b| b.source_id == *source_id) {
+                    let already_folder = have.is_some_and(|space| {
+                        space.folders.iter().any(|folder| {
+                            folder.parent.is_none()
+                                && folder.name.eq_ignore_ascii_case(&bm.folder_name)
+                        })
+                    });
+                    if already_folder {
+                        plan.warnings.push(format!(
+                            "{} are already here, so they were left as they are.",
+                            bm.folder_name
+                        ));
+                        plan.already_here += count_links(&bm.items);
+                        continue;
+                    }
+                    planner.walk(
+                        &[Item::Folder(FolderItem {
+                            title: bm.folder_name.clone(),
+                            collapsed: true,
+                            items: bm.items.clone(),
+                        })],
+                        None,
+                    );
+                }
+                plan.already_here += planner.already_here;
+
+                let nothing = planner.pins.is_empty() && planner.folders.is_empty();
+                if have.is_some() && nothing {
+                    continue;
+                }
+                plan.spaces.push(SpacePlan {
+                    target,
+                    name: label.clone(),
+                    icon: "world".into(),
+                    profile,
+                    folders: planner.folders,
+                    pins: planner.pins,
+                });
+            }
+        }
+    }
+}
+
+fn unique_profile_name(wanted: &str, taken: &[String]) -> String {
+    let base = wanted.trim();
+    let base = if base.is_empty() { "Imported" } else { base };
+    let free = |name: &str| {
+        !taken
+            .iter()
+            .any(|other| profiles::same(Some(name), Some(other)))
+    };
+    if free(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|name| free(name))
+        .expect("numbers do not run out")
 }
 
 /// Plans Arc's spaces. Each finds the Orbit space of the same name if there

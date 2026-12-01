@@ -9,29 +9,32 @@
 //! This is what the agent's tools do to the window. Reading a page and
 //! acting in it is `crate::agent::page`, over DevTools.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    div, prelude::*, px, rgba, size, svg, Animation, AnimationExt, AnyElement, Context, Entity,
-    FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Transformation, Window,
+    div, point, prelude::*, px, rgba, size, svg, Animation, AnimationExt, AnyElement, App,
+    BoxShadow, Context, Entity, FontWeight, KeyDownEvent, MouseButton, Role, SharedString,
+    Transformation, Window,
 };
 use gpui_cef::Webview;
 
-use super::{profiles, BrowserWindow, Space, SpaceTheme, ThemeColor};
+use super::{profiles, BrowserWindow, Space, SpaceTheme, Tab, TabOrigin, ThemeColor};
 use crate::style::{
-    colors, glass, icon, window_drag_handle, TITLEBAR_HEIGHT, TRAFFIC_LIGHTS_WIDTH,
+    colors, glass, icon, rail_bg, window_drag_handle, TITLEBAR_HEIGHT, TRAFFIC_LIGHTS_WIDTH,
 };
 
-/// The one color in an agent's window: the dot that says it is at work.
-const AGENT: u32 = 0x34d399ff;
+/// Style A ambient aura endpoints while the agent is actively driving the page.
+pub(super) const AGENT_AURORA_A: u32 = 0x7b9cffff;
+const AGENT_AURORA_B: u32 = 0x34d399ff;
+/// Warm amber indicator when the agent explicitly hands off to the person.
+pub(super) const AGENT_WAIT: u32 = 0xf59e0bff;
 /// How big the agent's arrow is drawn, and where in that its tip is: the
 /// drawing is 24 across with its tip at (5, 4).
 const ARROW: f32 = 26.;
 const ARROW_TIP: (f32, f32) = (5. * ARROW / 24., 4. * ARROW / 24.);
-/// How wide the console is, beside the agent's page.
-const CONSOLE: f32 = 300.;
-/// What the console is set in.
-const CONSOLE_FONT: &str = "Menlo";
 
 /// The colors agents' arrows come in, bright enough to show on a light page
 /// and on a dark one behind their white edge.
@@ -46,20 +49,20 @@ fn next_arrow_color() -> u32 {
     ARROW_COLORS[NEXT.fetch_add(1, Ordering::Relaxed) % ARROW_COLORS.len()]
 }
 
-/// The color the console gives a call's first word, by what kind of thing
-/// was asked: going somewhere, looking, doing, waiting.
-fn tool_color(tool: &str) -> u32 {
-    let (dark, light) = match tool {
-        "open" | "navigate" | "tabs" | "close_tab" => (0x74c0fcff, 0x1c7ed6ff),
-        "snapshot" | "read" | "screenshot" => (0xb197fcff, 0x7048e8ff),
-        "wait" => (0xffd43bff, 0xe67700ff),
-        "release" => (0xadb5bdff, 0x868e96ff),
-        _ => (0x63e6beff, 0x0ca678ff),
+/// Linearly blends two `0xRRGGBBAA` colors by `t` in `0.0..=1.0`.
+fn blend_rgba(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0., 1.);
+    let mix = |shift: u32| -> u32 {
+        let ca = ((a >> shift) & 0xff) as f32;
+        let cb = ((b >> shift) & 0xff) as f32;
+        (ca + (cb - ca) * t).round().clamp(0., 255.) as u32
     };
-    match crate::style::is_dark() {
-        true => dark,
-        false => light,
-    }
+    (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Replaces the alpha byte of a `0xRRGGBBAA` color.
+pub(super) fn with_alpha(color: u32, alpha: u8) -> u32 {
+    (color & 0xffff_ff00) | u32::from(alpha)
 }
 
 /// Eases out a little past the end and settles back, so the arrow arrives
@@ -76,49 +79,104 @@ pub(crate) const GLIDE: Duration = Duration::from_millis(420);
 /// How long the ring it leaves there takes to spread and go.
 const RIPPLE: Duration = Duration::from_millis(420);
 
-/// How many calls the list keeps. The oldest go first.
-const CALLS_KEPT: usize = 500;
-
-/// One thing the agent asked Orbit to do, for the list beside its page.
-struct Call {
-    /// Counts the agent's calls, so one that ends can be found again.
-    number: u64,
-    /// What was asked, as a line of a console: `click e12`.
-    asked: SharedString,
-    answer: Answer,
-    /// How long it took, once it has ended.
-    took: Option<Duration>,
-}
-
-enum Answer {
-    Waiting,
-    /// What Orbit said back, cut to a line or two.
-    Done(SharedString),
-    /// Why it did not happen.
-    Failed(SharedString),
-}
-
 /// What an agent's window knows of its agent.
 pub(super) struct AgentMark {
     /// Who the agent says it is. Its own word: shown, never trusted.
     name: SharedString,
-    /// What it is doing, in a few words, for the strip.
+    /// Brief handoff message when the agent asks the person to intervene.
     doing: SharedString,
     state: AgentState,
+    /// True when the agent explicitly handed off for user intervention
+    /// (as opposed to the user manually pressing Esc / Take over).
+    needs_user: bool,
     /// What the agent has asked the person, if it is waiting on an answer.
     asking: Option<Asking>,
     /// The color of its arrow: each agent's window has its own, so two at
     /// work are told apart at a glance.
     color: u32,
     cursor: Option<Cursor>,
-    /// Everything it has asked for, oldest first.
-    calls: Vec<Call>,
-    next_call: u64,
-    /// Whether the list of them shows beside the page.
-    shows_calls: bool,
-    /// Counts its showings and hidings, so each slides on its own.
-    console_slides: u64,
-    calls_scroll: ScrollHandle,
+    /// Whether this agent is borrowing an existing human window rather than
+    /// owning a dedicated agent window.
+    borrowed: bool,
+}
+
+impl AgentMark {
+    fn is_dedicated(&self) -> bool {
+        !self.borrowed
+    }
+
+    fn is_borrowed(&self) -> bool {
+        self.borrowed
+    }
+}
+
+/// Which of the person's spaces an ephemeral Agent Space is currently bound to
+/// via `switch_space` (using that space's profile & sign-ins).
+#[derive(Clone)]
+pub(super) struct BoundSpace {
+    pub(super) id: u64,
+    pub(super) name: String,
+}
+
+/// Runtime ownership of a `Space`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpaceOwnership {
+    User,
+    Agent,
+    AgentDelegatedToUser,
+}
+
+impl SpaceOwnership {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Agent => "agent",
+            Self::AgentDelegatedToUser => "agent_delegated_to_user",
+        }
+    }
+}
+
+/// Which agent-opened tabs to keep when finishing an agent-controlled space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Keep {
+    None,
+    All,
+    Tabs(HashSet<u64>),
+}
+
+/// Result of finishing agent control over a space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FinishOutcome {
+    pub destroyed: bool,
+    pub closed_tabs: Vec<u64>,
+    pub kept_tabs: Vec<u64>,
+}
+
+/// Runtime control state attached to any `Space` currently driven by an
+/// external agent (either created for a task or claimed from the user).
+pub(super) struct SpaceControl {
+    pub(super) connection: u64,
+    pub(super) created_for_task: bool,
+    pub(super) mark: AgentMark,
+    /// The agent's own active tab inside this space, independent of the
+    /// window's currently viewed `self.active`.
+    pub(super) active_tab: Option<u64>,
+    /// Logical user space currently entered via `switch_space` (`None` = default).
+    pub(super) bound_space: Option<BoundSpace>,
+    /// Tabs stashed per logical space (`None` = default, `Some(user_space_id)` =
+    /// user space) so `switch_space` isolates cookies and tabs while keeping a
+    /// single visual Space in the window.
+    pub(super) stashed_tabs: HashMap<Option<u64>, (Vec<Tab>, Option<u64>)>,
+}
+
+impl SpaceControl {
+    pub(super) fn is_delegated_to_user(&self) -> bool {
+        self.mark.state == AgentState::TakenOver
+    }
+
+    pub(super) fn needs_attention(&self) -> bool {
+        self.mark.needs_user || self.mark.asking.is_some()
+    }
 }
 
 /// The agent wants into one of the person's spaces that asks first.
@@ -183,8 +241,599 @@ pub enum Go<'a> {
 }
 
 impl BrowserWindow {
+    /// Whether this is a dedicated agent window (not a borrowed human window).
     pub(crate) fn is_agent(&self) -> bool {
+        self.links
+            .agent
+            .as_ref()
+            .is_some_and(AgentMark::is_dedicated)
+    }
+
+    /// Whether an agent is attached to this window (dedicated or borrowed).
+    pub(crate) fn has_agent(&self) -> bool {
         self.links.agent.is_some()
+    }
+
+    /// Whether an agent is currently borrowing this human window.
+    pub(crate) fn is_borrowed_by_agent(&self) -> bool {
+        self.links
+            .agent
+            .as_ref()
+            .is_some_and(AgentMark::is_borrowed)
+    }
+
+    /// Whether this window has a claimable space matching `space_filter` (by
+    /// space ID or case-insensitive name), or an uncontrolled default space
+    /// when `space_filter` is `None`.
+    pub(crate) fn can_claim_space(&self, space_filter: Option<&str>) -> Option<(u64, String)> {
+        if self.is_private() || self.is_opening() || self.is_agent() || self.is_borrowed_by_agent()
+        {
+            return None;
+        }
+        if let Some(filter) = space_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed_id = filter.parse::<u64>().ok();
+            return self
+                .spaces
+                .iter()
+                .find(|space| {
+                    space.control.is_none()
+                        && (parsed_id == Some(space.id) || space.name.eq_ignore_ascii_case(filter))
+                })
+                .map(|space| (space.id, space.name.clone()));
+        }
+        if let Some(current) = self.spaces.get(self.current) {
+            if current.control.is_none() {
+                return Some((current.id, current.name.clone()));
+            }
+        }
+        if let Some(last_id) = self.last_user_space {
+            if let Some(space) = self
+                .spaces
+                .iter()
+                .find(|space| space.id == last_id && space.control.is_none())
+            {
+                return Some((space.id, space.name.clone()));
+            }
+        }
+        self.spaces
+            .iter()
+            .find(|space| space.control.is_none())
+            .map(|space| (space.id, space.name.clone()))
+    }
+
+    /// The active `AgentMark` for the currently viewed space (either this
+    /// space's `SpaceControl` or the window-level fallback `links.agent`).
+    pub(super) fn active_space_agent(&self) -> Option<&AgentMark> {
+        self.spaces
+            .get(self.current)
+            .and_then(|space| space.control.as_ref().map(|control| &control.mark))
+            .or(self.links.agent.as_ref())
+    }
+
+    fn active_space_agent_mut(&mut self) -> Option<&mut AgentMark> {
+        if self
+            .spaces
+            .get(self.current)
+            .is_some_and(|space| space.control.is_some())
+        {
+            return self.spaces[self.current]
+                .control
+                .as_mut()
+                .map(|control| &mut control.mark);
+        }
+        self.links.agent.as_mut()
+    }
+
+    /// Whether the currently viewed space has an attached agent.
+    pub(super) fn current_space_has_agent(&self) -> bool {
+        self.active_space_agent().is_some()
+    }
+
+    /// Subtle aurora (or amber if any controlled space needs user attention)
+    /// indicator color for the top toolbar's Spaces Overview button.
+    pub(super) fn toolbar_agent_indicator(&self) -> Option<u32> {
+        let mut any = false;
+        let mut needs_attention = false;
+        for space in &self.spaces {
+            if let Some(control) = space.control.as_ref() {
+                any = true;
+                if control.needs_attention() {
+                    needs_attention = true;
+                }
+            }
+        }
+        if !any {
+            return None;
+        }
+        Some(if needs_attention {
+            AGENT_WAIT
+        } else {
+            AGENT_AURORA_A
+        })
+    }
+
+    /// Whether a space with `space_id` exists in this window and is currently
+    /// controlled by an agent.
+    pub(crate) fn has_controlled_space(&self, space_id: u64) -> bool {
+        self.space_index_of(space_id).is_some()
+    }
+
+    /// Whether `tab_id` was opened by an agent (`TabOrigin::Agent`).
+    pub(crate) fn is_agent_owned_tab(&self, space_id: Option<u64>, tab_id: u64) -> bool {
+        match space_id {
+            Some(sid) => self
+                .spaces
+                .iter()
+                .find(|space| space.id == sid)
+                .and_then(|space| space.tabs.iter().find(|tab| tab.id == tab_id))
+                .is_some_and(|tab| tab.origin == TabOrigin::Agent),
+            None => self
+                .all_tabs()
+                .find(|tab| tab.id == tab_id)
+                .is_some_and(|tab| tab.origin == TabOrigin::Agent),
+        }
+    }
+
+    /// Marks `tab_id` as opened by an agent (`TabOrigin::Agent`).
+    pub(crate) fn mark_tab_agent_origin(&mut self, tab_id: u64) {
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.origin = TabOrigin::Agent;
+        }
+    }
+
+    /// Summary of all spaces in this window: `(id, name, ownership, tab_count, created_for_task)`.
+    pub(crate) fn all_spaces_info(&self) -> Vec<(u64, String, SpaceOwnership, usize, bool)> {
+        self.spaces
+            .iter()
+            .map(|space| {
+                let created_for_task = space
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.created_for_task);
+                (
+                    space.id,
+                    space.name.clone(),
+                    space.ownership(),
+                    space.tabs.len() + space.favorites.len(),
+                    created_for_task,
+                )
+            })
+            .collect()
+    }
+
+    fn space_index_of(&self, space_id: u64) -> Option<usize> {
+        self.spaces
+            .iter()
+            .position(|space| space.id == space_id && space.is_agent_controlled())
+    }
+
+    fn agent_mark_for(&self, space_id: Option<u64>) -> Option<&AgentMark> {
+        match space_id {
+            Some(id) => self
+                .space_index_of(id)
+                .and_then(|idx| self.spaces[idx].control.as_ref().map(|c| &c.mark)),
+            None => self.links.agent.as_ref(),
+        }
+    }
+
+    fn agent_mark_for_mut(&mut self, space_id: Option<u64>) -> Option<&mut AgentMark> {
+        match space_id {
+            Some(id) => {
+                let idx = self.space_index_of(id)?;
+                self.spaces[idx].control.as_mut().map(|c| &mut c.mark)
+            }
+            None => self.links.agent.as_mut(),
+        }
+    }
+
+    /// Any pending space-access prompt in this window, across all controlled
+    /// Spaces and `links.agent`. Returns `(owning_space_id, mark, asking)`.
+    fn any_agent_asking(&self) -> Option<(Option<u64>, &AgentMark, &Asking)> {
+        if let Some(mark) = self.links.agent.as_ref() {
+            if let Some(asking) = mark.asking.as_ref() {
+                return Some((None, mark, asking));
+            }
+        }
+        for space in &self.spaces {
+            if let Some(control) = space.control.as_ref() {
+                if let Some(asking) = control.mark.asking.as_ref() {
+                    return Some((Some(space.id), &control.mark, asking));
+                }
+            }
+        }
+        None
+    }
+
+    /// Creates a new task `Space` inside this `BrowserWindow` without switching
+    /// the user's currently viewed Space. Defaults to the Main profile (`None`)
+    /// unless `"isolated"` or `"agents"` is requested; uses natural naming
+    /// without any `"Agent · "` prefix.
+    pub(crate) fn create_task_space(
+        &mut self,
+        connection: u64,
+        agent_name: String,
+        space_name: Option<String>,
+        profile: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = crate::prefs::new_space_id();
+        let display_name = space_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let resolved_profile = profile.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("main")
+                || trimmed.eq_ignore_ascii_case("default")
+            {
+                None
+            } else if trimmed.eq_ignore_ascii_case("isolated")
+                || trimmed.eq_ignore_ascii_case("agents")
+            {
+                Some(profiles::AGENTS.into())
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        let mark = AgentMark {
+            name: agent_name.into(),
+            doing: SharedString::default(),
+            state: AgentState::Working,
+            needs_user: false,
+            asking: None,
+            color: next_arrow_color(),
+            cursor: None,
+            borrowed: false,
+        };
+        self.spaces.push(Space {
+            id,
+            name: display_name,
+            icon: "rocket".into(),
+            theme: SpaceTheme {
+                colors: vec![ThemeColor {
+                    hue: 0.,
+                    saturation: 0.,
+                }],
+                intensity: 0.,
+                grain: false,
+            },
+            tabs: Vec::new(),
+            favorites: Vec::new(),
+            last_active: None,
+            pins_collapsed: false,
+            folders: Vec::new(),
+            profile: resolved_profile,
+            control: Some(SpaceControl {
+                connection,
+                created_for_task: true,
+                mark,
+                active_tab: None,
+                bound_space: None,
+                stashed_tabs: HashMap::new(),
+            }),
+        });
+        cx.notify();
+        id
+    }
+
+    /// Claims an existing user space for an agent connection (attaching
+    /// `SpaceControl` with `created_for_task: false` and `mark.borrowed = true`).
+    pub(crate) fn claim_space(
+        &mut self,
+        space_id: u64,
+        connection: u64,
+        agent_name: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(idx) = self.spaces.iter().position(|space| space.id == space_id) else {
+            return false;
+        };
+        if let Some(existing) = self.spaces[idx].control.as_ref() {
+            if existing.connection != connection {
+                return false;
+            }
+        }
+        let active_tab = if self.space().id == space_id {
+            self.active
+        } else {
+            self.spaces[idx].last_active
+        };
+        let color = self.spaces[idx]
+            .control
+            .as_ref()
+            .map(|c| c.mark.color)
+            .unwrap_or_else(next_arrow_color);
+        self.spaces[idx].control = Some(SpaceControl {
+            connection,
+            created_for_task: false,
+            mark: AgentMark {
+                name: agent_name.into(),
+                doing: SharedString::default(),
+                state: AgentState::Working,
+                needs_user: false,
+                asking: None,
+                color,
+                cursor: None,
+                borrowed: true,
+            },
+            active_tab,
+            bound_space: None,
+            stashed_tabs: HashMap::new(),
+        });
+        cx.notify();
+        true
+    }
+
+    /// Prompts the user inline to allow `agent_name` to claim `space_id`.
+    /// Attaches a pending `SpaceControl` in `TakenOver` state with `asking: Some(...)`;
+    /// if declined via `agent_is_told_for`, `space.control` is cleared back to `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ask_claim_space(
+        &mut self,
+        space_id: u64,
+        connection: u64,
+        agent_name: String,
+        space_name: String,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<futures::channel::oneshot::Receiver<Grant>> {
+        let idx = self.spaces.iter().position(|space| space.id == space_id)?;
+        if self.spaces[idx].control.is_some() {
+            return None;
+        }
+        crate::window_chrome::show_in_front_quietly(window, cx);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let active_tab = if self.space().id == space_id {
+            self.active
+        } else {
+            self.spaces[idx].last_active
+        };
+        self.spaces[idx].control = Some(SpaceControl {
+            connection,
+            created_for_task: false,
+            mark: AgentMark {
+                name: agent_name.into(),
+                doing: SharedString::default(),
+                state: AgentState::TakenOver,
+                needs_user: false,
+                asking: Some(Asking {
+                    space_id,
+                    space: space_name.into(),
+                    reason: reason.into(),
+                    answer: Some(tx),
+                    seen: Instant::now(),
+                }),
+                color: next_arrow_color(),
+                cursor: None,
+                borrowed: true,
+            },
+            active_tab,
+            bound_space: None,
+            stashed_tabs: HashMap::new(),
+        });
+        cx.notify();
+        Some(rx)
+    }
+
+    /// Clears a pending claim on `space_id` and declines any waiting consent prompt.
+    pub(crate) fn detach_pending_claim(&mut self, space_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.spaces.iter().position(|space| space.id == space_id) else {
+            return;
+        };
+        if let Some(mut control) = self.spaces[idx].control.take() {
+            if let Some(answer) = control
+                .mark
+                .asking
+                .take()
+                .and_then(|mut asking| asking.answer.take())
+            {
+                answer.send(Grant::No).ok();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Finishes agent control over `space_id`.
+    /// - Closes and CDP-evicts unkept `TabOrigin::Agent` tabs + stashed tabs.
+    /// - Never closes `TabOrigin::User` tabs, pinned tabs, or favorites.
+    /// - Promotes kept `TabOrigin::Agent` tabs to `TabOrigin::User`.
+    /// - Destroys the space only when `created_for_task && space.tabs.is_empty() && space.favorites.is_empty()`.
+    /// - Otherwise clears `space.control = None`, ensures a non-empty name, and persists via `save_spaces`.
+    pub(crate) fn finish_agent_space(
+        &mut self,
+        space_id: u64,
+        keep: Keep,
+        notify_agent_closed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FinishOutcome {
+        let Some(idx) = self.space_index_of(space_id) else {
+            return FinishOutcome {
+                destroyed: false,
+                closed_tabs: Vec::new(),
+                kept_tabs: Vec::new(),
+            };
+        };
+
+        let mut control = self.spaces[idx]
+            .control
+            .take()
+            .expect("space_index_of checked control.is_some()");
+        let connection = control.connection;
+        let created_for_task = control.created_for_task;
+
+        if let Some(answer) = control
+            .mark
+            .asking
+            .take()
+            .and_then(|mut asking| asking.answer.take())
+        {
+            answer.send(Grant::No).ok();
+        }
+
+        let mut tabs_to_drop: Vec<Tab> = Vec::new();
+        let mut closed_tabs: Vec<u64> = Vec::new();
+        let mut kept_tabs: Vec<u64> = Vec::new();
+
+        for (_, (mut stashed, _)) in control.stashed_tabs.drain() {
+            for tab in stashed.drain(..) {
+                closed_tabs.push(tab.id);
+                tabs_to_drop.push(tab);
+            }
+        }
+
+        let existing_tabs = std::mem::take(&mut self.spaces[idx].tabs);
+        let mut surviving_tabs = Vec::with_capacity(existing_tabs.len());
+        for mut tab in existing_tabs {
+            let protected = tab.origin == TabOrigin::User || tab.pinned;
+            let keep_agent_tab = match &keep {
+                Keep::None => false,
+                Keep::All => true,
+                Keep::Tabs(ids) => ids.contains(&tab.id),
+            };
+            if protected || keep_agent_tab {
+                tab.origin = TabOrigin::User;
+                kept_tabs.push(tab.id);
+                surviving_tabs.push(tab);
+            } else {
+                closed_tabs.push(tab.id);
+                tabs_to_drop.push(tab);
+            }
+        }
+        self.spaces[idx].tabs = surviving_tabs;
+
+        for tab in tabs_to_drop {
+            if let Some(webview) = &tab.webview {
+                if let Some(target) = webview.read(cx).target_id() {
+                    crate::agent::page::Page::detach_and_evict(&target);
+                }
+                webview.read(cx).set_hidden(true);
+            }
+            self.recent.retain(|recent| *recent != tab.id);
+            self.floated.remove(&tab.id);
+            self.links.splits.leave(tab.id);
+            self.links.opened_by.remove(&tab.id);
+            if self.active == Some(tab.id) {
+                self.active = None;
+            }
+        }
+
+        let should_destroy = created_for_task
+            && self.spaces[idx].tabs.is_empty()
+            && self.spaces[idx].favorites.is_empty()
+            && self.spaces[idx].folders.is_empty();
+
+        if should_destroy {
+            if idx == self.current {
+                let target = self
+                    .last_user_space
+                    .and_then(|last| {
+                        self.spaces.iter().position(|space| {
+                            space.id == last && space.id != space_id && !space.is_agent_controlled()
+                        })
+                    })
+                    .or_else(|| {
+                        self.spaces
+                            .iter()
+                            .position(|space| space.id != space_id && !space.is_agent_controlled())
+                    })
+                    .or_else(|| {
+                        (self.spaces.len() > 1).then_some(if idx > 0 { idx - 1 } else { 1 })
+                    });
+                if let Some(target) = target {
+                    self.enter_space(target, None, window, cx);
+                } else {
+                    self.active = None;
+                }
+            }
+            if let Some(remove_idx) = self.spaces.iter().position(|space| space.id == space_id) {
+                self.spaces.remove(remove_idx);
+                if self.current > remove_idx {
+                    self.current -= 1;
+                } else if self.current >= self.spaces.len() && !self.spaces.is_empty() {
+                    self.current = self.spaces.len() - 1;
+                }
+            }
+            self.remove_space_preview(space_id, cx);
+            if notify_agent_closed {
+                cx.defer(move |cx| crate::agent::on_agent_space_closed(connection, cx));
+            }
+            cx.notify();
+            return FinishOutcome {
+                destroyed: true,
+                closed_tabs,
+                kept_tabs,
+            };
+        }
+
+        if self.spaces[idx].name.trim().is_empty() {
+            let fallback = self.spaces[idx]
+                .tabs
+                .first()
+                .map(|tab| crate::url::display_host(&tab.url(cx)))
+                .filter(|host| !host.is_empty())
+                .unwrap_or_else(|| format!("Space {}", idx + 1));
+            self.spaces[idx].name = fallback;
+        }
+        if let Some(last_active) = self.spaces[idx].last_active {
+            let still_present = self.spaces[idx]
+                .tabs
+                .iter()
+                .chain(&self.spaces[idx].favorites)
+                .any(|tab| tab.id == last_active);
+            if !still_present {
+                self.spaces[idx].last_active = self.spaces[idx].tabs.last().map(|t| t.id);
+            }
+        }
+        if self.current == idx && self.active.is_none() {
+            self.close_find(window, cx);
+            if let Some(next) = self.spaces[idx].last_active {
+                self.activate(next, window, cx);
+            }
+        }
+        self.save_spaces(cx);
+        if notify_agent_closed {
+            cx.defer(move |cx| crate::agent::on_agent_space_closed(connection, cx));
+        }
+        cx.notify();
+        FinishOutcome {
+            destroyed: false,
+            closed_tabs,
+            kept_tabs,
+        }
+    }
+
+    /// Status `(has_agent, is_paused)` for `space_id` (`Some` = controlled
+    /// Space; `None` = window-level fallback agent window).
+    /// Returns `None` if the controlled Space no longer exists.
+    pub(crate) fn agent_status_for(&self, space_id: Option<u64>) -> Option<(bool, bool)> {
+        match space_id {
+            Some(id) => {
+                let idx = self.space_index_of(id)?;
+                let mark = &self.spaces[idx].control.as_ref()?.mark;
+                Some((true, mark.state == AgentState::TakenOver))
+            }
+            None => Some((
+                self.has_agent(),
+                self.links
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.state == AgentState::TakenOver),
+            )),
+        }
+    }
+
+    /// Whether the active tab's webview in this window is rendered natively
+    /// (windowed NSView) rather than offscreen (OSR).
+    pub(crate) fn agent_window_is_windowed(&self, cx: &Context<Self>) -> bool {
+        match self.active_webview() {
+            Some(webview) => webview.read(cx).is_windowed(),
+            None => !self.is_agent(),
+        }
     }
 
     /// Nothing of the person's shows in an agent's window: one space, with
@@ -195,16 +844,13 @@ impl BrowserWindow {
         self.show_sidebar = false;
         self.links.agent = Some(AgentMark {
             name: name.into(),
-            doing: "Starting".into(),
+            doing: SharedString::default(),
             state: AgentState::Working,
+            needs_user: false,
             asking: None,
             color: next_arrow_color(),
             cursor: None,
-            calls: Vec::new(),
-            next_call: 0,
-            shows_calls: crate::prefs::agent_console(),
-            console_slides: 0,
-            calls_scroll: ScrollHandle::new(),
+            borrowed: false,
         });
         self.spaces = vec![Space {
             id: crate::prefs::new_space_id(),
@@ -225,6 +871,7 @@ impl BrowserWindow {
             pins_collapsed: false,
             folders: Vec::new(),
             profile: Some(profiles::AGENTS.into()),
+            control: None,
         }];
         self.current = 0;
     }
@@ -233,25 +880,71 @@ impl BrowserWindow {
     /// says which tab that is.
     pub(crate) fn agent_open(
         &mut self,
+        space_id: Option<u64>,
         url: &str,
         new_tab: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> u64 {
-        if let (false, Some(id)) = (new_tab, self.active) {
-            self.agent_go(id, Go::To(url), window, cx);
-            return id;
+    ) -> Option<u64> {
+        let Some(sid) = space_id else {
+            if let (false, Some(id)) = (new_tab, self.active) {
+                self.agent_go(None, id, Go::To(url), window, cx);
+                return Some(id);
+            }
+            let id = self.add_tab(url.to_string(), String::new(), "world", false);
+            self.mark_tab_agent_origin(id);
+            self.activate(id, window, cx);
+            self.agent_cursor_goes(None);
+            return Some(id);
+        };
+        let idx = self.space_index_of(sid)?;
+        if self.spaces[idx].name.trim().is_empty() {
+            let host = crate::url::display_host(url);
+            self.spaces[idx].name = if host.is_empty() {
+                "New Space".to_string()
+            } else {
+                host
+            };
         }
-        let id = self.add_tab(url.to_string(), String::new(), "world", false);
-        self.activate(id, window, cx);
-        self.agent_cursor_goes();
-        id
+        if !new_tab {
+            let current_tab = self.spaces[idx]
+                .control
+                .as_ref()
+                .and_then(|c| c.active_tab)
+                .or_else(|| self.spaces[idx].tabs.first().map(|t| t.id));
+            if let Some(id) = current_tab {
+                self.agent_go(Some(sid), id, Go::To(url), window, cx);
+                return Some(id);
+            }
+        }
+        let id = self.add_tab_in(idx, url.to_string(), String::new(), "world", false);
+        self.mark_tab_agent_origin(id);
+        if let Some(control) = self.spaces[idx].control.as_mut() {
+            control.active_tab = Some(id);
+            control.mark.cursor = None;
+        }
+        self.spaces[idx].last_active = Some(id);
+        if self.current == idx {
+            self.activate(id, window, cx);
+        } else {
+            self.load_osr_tab_when_ready(id, window, cx);
+        }
+        Some(id)
     }
 
-    /// The window's tabs, in sidebar order.
-    pub(crate) fn agent_tabs(&self, cx: &Context<Self>) -> Vec<AgentTab> {
-        self.tabs()
-            .iter()
+    /// The agent's tabs, in sidebar order.
+    pub(crate) fn agent_tabs(&self, space_id: Option<u64>, cx: &Context<Self>) -> Vec<AgentTab> {
+        let (tabs, showing_id) = match space_id {
+            Some(sid) => {
+                let Some(idx) = self.space_index_of(sid) else {
+                    return Vec::new();
+                };
+                let showing_id = self.spaces[idx].control.as_ref().and_then(|c| c.active_tab);
+                (self.spaces[idx].tabs.as_slice(), showing_id)
+            }
+            None => (self.tabs(), self.active),
+        };
+        tabs.iter()
             .map(|tab| AgentTab {
                 id: tab.id,
                 title: tab.title(cx),
@@ -260,50 +953,163 @@ impl BrowserWindow {
                     .webview
                     .as_ref()
                     .is_some_and(|page| page.read(cx).is_loading()),
-                showing: self.active == Some(tab.id),
+                showing: showing_id == Some(tab.id),
             })
             .collect()
     }
 
+    /// CDP target IDs of all loaded tabs belonging to this agent.
+    pub(crate) fn agent_tab_targets(&self, space_id: Option<u64>, cx: &App) -> Vec<String> {
+        match space_id {
+            Some(sid) => {
+                let Some(idx) = self.space_index_of(sid) else {
+                    return Vec::new();
+                };
+                let space = &self.spaces[idx];
+                let mut targets: Vec<String> = space
+                    .tabs
+                    .iter()
+                    .chain(&space.favorites)
+                    .filter_map(|tab| tab.webview.as_ref()?.read(cx).target_id())
+                    .collect();
+                if let Some(control) = space.control.as_ref() {
+                    for (stashed, _) in control.stashed_tabs.values() {
+                        targets.extend(
+                            stashed
+                                .iter()
+                                .filter_map(|tab| tab.webview.as_ref()?.read(cx).target_id()),
+                        );
+                    }
+                }
+                targets
+            }
+            None => self
+                .all_tabs()
+                .filter_map(|tab| tab.webview.as_ref()?.read(cx).target_id())
+                .collect(),
+        }
+    }
+
     /// The tab an agent means: the one it named, or the one showing.
-    pub(crate) fn agent_tab(&self, tab: Option<u64>) -> Option<u64> {
-        let id = tab.or(self.active)?;
-        self.index_of(id).map(|_| id)
+    pub(crate) fn agent_tab(&self, space_id: Option<u64>, tab: Option<u64>) -> Option<u64> {
+        match space_id {
+            Some(sid) => {
+                let idx = self.space_index_of(sid)?;
+                let space = &self.spaces[idx];
+                let id = tab
+                    .or_else(|| space.control.as_ref().and_then(|c| c.active_tab))
+                    .or_else(|| space.tabs.first().map(|t| t.id))?;
+                space.tabs.iter().any(|t| t.id == id).then_some(id)
+            }
+            None => {
+                let id = tab.or(self.active)?;
+                self.index_of(id).map(|_| id)
+            }
+        }
     }
 
     /// Where one of the agent's tabs is: what its tools check is on the web.
-    pub(crate) fn agent_tab_address(&self, tab: u64, cx: &Context<Self>) -> Option<String> {
-        let index = self.index_of(tab)?;
-        Some(self.tabs()[index].url(cx))
+    pub(crate) fn agent_tab_address(
+        &self,
+        space_id: Option<u64>,
+        tab: u64,
+        cx: &Context<Self>,
+    ) -> Option<String> {
+        match space_id {
+            Some(sid) => {
+                let idx = self.space_index_of(sid)?;
+                self.spaces[idx]
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab)
+                    .map(|t| t.url(cx))
+            }
+            None => {
+                let index = self.index_of(tab)?;
+                Some(self.tabs()[index].url(cx))
+            }
+        }
     }
 
-    /// A tab's page, loading it first if it has gone to sleep. The tab then
-    /// shows, since a page that is not showing is not drawn.
+    /// A tab's page, loading it first if it has gone to sleep.
     pub(crate) fn agent_page(
         &mut self,
+        space_id: Option<u64>,
         tab: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Webview>> {
-        self.index_of(tab)?;
-        if self.active != Some(tab) || self.page_of(tab).is_none() {
-            self.activate(tab, window, cx);
-            self.agent_cursor_goes();
+        let Some(sid) = space_id else {
+            self.index_of(tab)?;
+            if self.active != Some(tab) || self.page_of(tab).is_none() {
+                self.activate(tab, window, cx);
+                self.agent_cursor_goes(None);
+            }
+            return self.page_of(tab);
+        };
+        let idx = self.space_index_of(sid)?;
+        if !self.spaces[idx].tabs.iter().any(|t| t.id == tab) {
+            return None;
         }
-        self.page_of(tab)
+        if let Some(control) = self.spaces[idx].control.as_mut() {
+            if control.active_tab != Some(tab) {
+                control.active_tab = Some(tab);
+                control.mark.cursor = None;
+            }
+        }
+        self.spaces[idx].last_active = Some(tab);
+        if self.current == idx {
+            if self.active != Some(tab) || self.page_of(tab).is_none() {
+                self.activate(tab, window, cx);
+            }
+            return self.page_of(tab);
+        }
+        if let Some(page) = self.page_of(tab) {
+            return Some(page);
+        }
+        self.load_osr_tab_when_ready(tab, window, cx)
+    }
+
+    /// A tab's page without switching the active tab if its webview is already
+    /// alive, enabling concurrent multi-tab agent work.
+    pub(crate) fn agent_page_bg(
+        &mut self,
+        space_id: Option<u64>,
+        tab: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Webview>> {
+        let Some(sid) = space_id else {
+            self.index_of(tab)?;
+            if let Some(page) = self.page_of(tab) {
+                return Some(page);
+            }
+            self.activate(tab, window, cx);
+            self.agent_cursor_goes(None);
+            return self.page_of(tab);
+        };
+        let idx = self.space_index_of(sid)?;
+        if !self.spaces[idx].tabs.iter().any(|t| t.id == tab) {
+            return None;
+        }
+        if let Some(page) = self.page_of(tab) {
+            return Some(page);
+        }
+        self.load_osr_tab_when_ready(tab, window, cx)
     }
 
     pub(crate) fn agent_go(
         &mut self,
+        space_id: Option<u64>,
         tab: u64,
         go: Go,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(page) = self.agent_page(tab, window, cx) else {
+        let Some(page) = self.agent_page(space_id, tab, window, cx) else {
             return false;
         };
-        self.agent_cursor_goes();
+        self.agent_cursor_goes(space_id);
         let page = page.read(cx);
         match go {
             Go::To(url) => page.load_url(url),
@@ -316,40 +1122,238 @@ impl BrowserWindow {
 
     pub(crate) fn agent_close(
         &mut self,
+        space_id: Option<u64>,
         tab: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.index_of(tab).is_none() {
+        let Some(sid) = space_id else {
+            if self.index_of(tab).is_none() {
+                return false;
+            }
+            self.remove_tab(tab, window, cx);
+            self.agent_cursor_goes(None);
+            return true;
+        };
+        let Some(idx) = self.space_index_of(sid) else {
             return false;
+        };
+        let Some(pos) = self.spaces[idx].tabs.iter().position(|t| t.id == tab) else {
+            return false;
+        };
+        let removed = self.spaces[idx].tabs.remove(pos);
+        if let Some(webview) = &removed.webview {
+            webview.read(cx).set_hidden(true);
         }
-        self.remove_tab(tab, window, cx);
-        self.agent_cursor_goes();
+        self.recent.retain(|recent| *recent != tab);
+        self.floated.remove(&tab);
+        self.links.splits.leave(tab);
+        self.links.opened_by.remove(&tab);
+
+        let next_tab = self.spaces[idx].tabs.last().map(|t| t.id);
+        if let Some(control) = self.spaces[idx].control.as_mut() {
+            if control.active_tab == Some(tab) {
+                control.active_tab = next_tab;
+            }
+            control.mark.cursor = None;
+        }
+        if self.spaces[idx].last_active == Some(tab) {
+            self.spaces[idx].last_active = next_tab;
+        }
+        if self.current == idx && self.active == Some(tab) {
+            self.active = None;
+            self.close_find(window, cx);
+            if let Some(next) = next_tab {
+                self.activate(next, window, cx);
+            }
+        }
+        cx.notify();
         true
+    }
+
+    /// Cleanly closes all tabs across every space in this agent window, clears
+    /// agent UI state, marks the agent finished, and removes the GPUI window.
+    pub(crate) fn agent_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Avoid waking or activating sibling tabs as we tear down every tab.
+        self.recent.clear();
+        if let Some(webview) = self.active_webview() {
+            webview.read(cx).set_hidden(true);
+        }
+        self.active = None;
+        let closing: Vec<u64> = self
+            .spaces
+            .iter()
+            .flat_map(|space| space.tabs.iter().chain(&space.favorites))
+            .map(|tab| tab.id)
+            .collect();
+        for tab in closing {
+            self.remove_tab(tab, window, cx);
+        }
+        if let Some(agent) = &mut self.links.agent {
+            agent.cursor = None;
+            agent.asking = None;
+            agent.state = AgentState::Finished;
+        }
+        window.remove_window();
+    }
+
+    /// Total number of open tabs belonging to this agent.
+    pub(crate) fn agent_tab_count(&self, space_id: Option<u64>) -> usize {
+        match space_id {
+            Some(sid) => {
+                let Some(idx) = self.space_index_of(sid) else {
+                    return 0;
+                };
+                let space = &self.spaces[idx];
+                let stashed: usize = space
+                    .control
+                    .as_ref()
+                    .map(|c| c.stashed_tabs.values().map(|(tabs, _)| tabs.len()).sum())
+                    .unwrap_or(0);
+                space.tabs.len() + space.favorites.len() + stashed
+            }
+            None => self
+                .spaces
+                .iter()
+                .map(|space| space.tabs.len() + space.favorites.len())
+                .sum(),
+        }
+    }
+
+    /// The space ID of a pending space-access prompt for this agent, if any.
+    pub(crate) fn agent_asking_space_id(&self, space_id: Option<u64>) -> Option<u64> {
+        self.agent_mark_for(space_id)?
+            .asking
+            .as_ref()
+            .map(|asking| asking.space_id)
+    }
+
+    /// Dev-only helper: resolves a pending space-access prompt by sending
+    /// `grant` directly through its `oneshot::Sender`.
+    pub(crate) fn dev_answer_agent_ask(
+        &mut self,
+        space_id: Option<u64>,
+        grant: Grant,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut asking) = self
+            .agent_mark_for_mut(space_id)
+            .and_then(|agent| agent.asking.take())
+        else {
+            return false;
+        };
+        let sent = asking
+            .answer
+            .take()
+            .is_some_and(|answer| answer.send(grant).is_ok());
+        cx.notify();
+        sent
     }
 
     // The person's spaces
 
-    /// Which of the person's spaces the agent's window is in: `None` in the
-    /// Agents space.
-    pub(crate) fn agent_space(&self) -> Option<(u64, String)> {
+    /// Which of the person's spaces the agent is in: `None` in the Agents space.
+    /// On a claimed user space or borrowed human window, returns that space's id and name.
+    pub(crate) fn agent_space(&self, space_id: Option<u64>) -> Option<(u64, String)> {
+        if let Some(sid) = space_id {
+            let idx = self.space_index_of(sid)?;
+            let space = &self.spaces[idx];
+            let control = space.control.as_ref()?;
+            if let Some(bound) = control.bound_space.as_ref() {
+                return Some((bound.id, bound.name.clone()));
+            }
+            if !control.created_for_task {
+                return Some((space.id, space.name.clone()));
+            }
+            return None;
+        }
+        if self.is_borrowed_by_agent() {
+            return Some((self.space().id, self.space().name.clone()));
+        }
         match self.current {
             0 => None,
             _ => Some((self.space().id, self.space().name.clone())),
         }
     }
 
-    /// Moves the agent's window into one of the person's spaces, or back to
-    /// the Agents space. In a space of the person's the window takes that
-    /// space's look and its tabs load in that space's profile, signed in as
-    /// the person is there. None of the space's own tabs or pins come along:
-    /// the window has only what the agent opens.
+    /// Detaches an agent from this borrowed human window without closing the
+    /// window or any of its tabs. Any pending consent prompt is declined.
+    pub(crate) fn agent_detach_borrowed(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut agent) = self.links.agent.take() {
+            if let Some(answer) = agent
+                .asking
+                .take()
+                .and_then(|mut asking| asking.answer.take())
+            {
+                answer.send(Grant::No).ok();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Moves the agent into one of the person's spaces, or back to the Agents
+    /// space. For an ephemeral Agent Space, swaps its active profile and
+    /// stashed tab list so each logical space stays cookie- and tab-isolated
+    /// while remaining a single Agent Space in the host window.
     pub(crate) fn agent_enters(
         &mut self,
+        space_id: Option<u64>,
         space: Option<&crate::prefs::SavedSpace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(sid) = space_id {
+            let Some(idx) = self.space_index_of(sid) else {
+                return;
+            };
+            let target_key = space.map(|saved| saved.id);
+            let old_key = self.spaces[idx]
+                .control
+                .as_ref()
+                .and_then(|c| c.bound_space.as_ref().map(|b| b.id));
+            if old_key == target_key {
+                self.agent_cursor_goes(Some(sid));
+                cx.notify();
+                return;
+            }
+            let prev_tabs = std::mem::take(&mut self.spaces[idx].tabs);
+            let (next_tabs, next_active) = {
+                let Some(control) = self.spaces[idx].control.as_mut() else {
+                    return;
+                };
+                let prev_active = control.active_tab.take();
+                control
+                    .stashed_tabs
+                    .insert(old_key, (prev_tabs, prev_active));
+                control.mark.cursor = None;
+                control.bound_space = space.map(|saved| BoundSpace {
+                    id: saved.id,
+                    name: saved.name.clone(),
+                });
+                control
+                    .stashed_tabs
+                    .remove(&target_key)
+                    .unwrap_or_else(|| (Vec::new(), None))
+            };
+            self.spaces[idx].tabs = next_tabs;
+            self.spaces[idx].profile = match space {
+                Some(saved) => saved.profile.clone(),
+                None => Some(profiles::AGENTS.into()),
+            };
+            if let Some(control) = self.spaces[idx].control.as_mut() {
+                control.active_tab = next_active;
+            }
+            self.spaces[idx].last_active = next_active;
+            if self.current == idx {
+                self.active = None;
+                self.close_find(window, cx);
+                if let Some(tab_id) = next_active {
+                    self.activate(tab_id, window, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
         let index = match space {
             None => 0,
             Some(saved) => match self.spaces.iter().position(|space| space.id == saved.id) {
@@ -366,12 +1370,13 @@ impl BrowserWindow {
                         pins_collapsed: false,
                         folders: Vec::new(),
                         profile: saved.profile.clone(),
+                        control: None,
                     });
                     self.spaces.len() - 1
                 }
             },
         };
-        self.agent_cursor_goes();
+        self.agent_cursor_goes(None);
         if index != self.current {
             self.enter_space(index, None, window, cx);
         }
@@ -379,14 +1384,72 @@ impl BrowserWindow {
     }
 
     /// One of the person's spaces is closed to this agent now: its tabs in
-    /// it close, the space leaves the window's list, and the window goes
-    /// back to the Agents space if it was in it. Says whether it was.
+    /// it close, and the agent goes back to the Agents space if it was in it.
     pub(crate) fn agent_leaves_space(
         &mut self,
+        space_id: Option<u64>,
         space: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(sid) = space_id {
+            let Some(idx) = self.space_index_of(sid) else {
+                return false;
+            };
+            let was_in = self.spaces[idx]
+                .control
+                .as_ref()
+                .and_then(|c| c.bound_space.as_ref())
+                .is_some_and(|b| b.id == space);
+            let mut closing_tabs: Vec<Tab> = Vec::new();
+            if let Some(control) = self.spaces[idx].control.as_mut() {
+                if let Some((mut stashed, _)) = control.stashed_tabs.remove(&Some(space)) {
+                    closing_tabs.append(&mut stashed);
+                }
+            }
+            if was_in {
+                closing_tabs.append(&mut self.spaces[idx].tabs);
+                let (agents_tabs, agents_active) = self.spaces[idx]
+                    .control
+                    .as_mut()
+                    .and_then(|c| c.stashed_tabs.remove(&None))
+                    .unwrap_or_else(|| (Vec::new(), None));
+                self.spaces[idx].tabs = agents_tabs;
+                self.spaces[idx].profile = Some(profiles::AGENTS.into());
+                self.spaces[idx].last_active = agents_active;
+                if let Some(control) = self.spaces[idx].control.as_mut() {
+                    control.bound_space = None;
+                    control.active_tab = agents_active;
+                    control.mark.cursor = None;
+                }
+            }
+            let had_tabs = !closing_tabs.is_empty();
+            for tab in closing_tabs {
+                if let Some(webview) = &tab.webview {
+                    if let Some(target) = webview.read(cx).target_id() {
+                        crate::agent::page::Page::detach_and_evict(&target);
+                    }
+                    webview.read(cx).set_hidden(true);
+                }
+                self.recent.retain(|recent| *recent != tab.id);
+                self.floated.remove(&tab.id);
+                self.links.splits.leave(tab.id);
+                self.links.opened_by.remove(&tab.id);
+                if self.active == Some(tab.id) {
+                    self.active = None;
+                }
+            }
+            if was_in && self.current == idx {
+                self.close_find(window, cx);
+                if let Some(tab_id) = self.spaces[idx].last_active {
+                    self.activate(tab_id, window, cx);
+                }
+            }
+            if was_in || had_tabs {
+                cx.notify();
+            }
+            return was_in;
+        }
         // Never the Agents space, which is the first.
         let Some(index) = self
             .spaces
@@ -399,7 +1462,7 @@ impl BrowserWindow {
         };
         let was_in = self.current == index;
         if was_in {
-            self.agent_cursor_goes();
+            self.agent_cursor_goes(None);
             self.enter_space(0, None, window, cx);
         }
         let closing: Vec<u64> = self.spaces[index]
@@ -423,11 +1486,12 @@ impl BrowserWindow {
         was_in
     }
 
-    /// Asks the person, in the agent's window, whether the agent may go into
-    /// a space. What they press comes back on the channel; a question that
-    /// is replaced or dropped answers nothing, which is a no.
+    /// Asks the person whether the agent may go into a space. What they press
+    /// comes back on the channel; a question that is replaced or dropped
+    /// answers nothing, which is a no.
     pub(crate) fn agent_asks(
         &mut self,
+        owner_space_id: Option<u64>,
         space_id: u64,
         space: String,
         reason: String,
@@ -439,7 +1503,7 @@ impl BrowserWindow {
         // does not take the keyboard or bring Orbit forward, so what the
         // person was typing elsewhere goes on going there.
         crate::window_chrome::show_in_front_quietly(window, cx);
-        let agent = self.links.agent.as_mut()?;
+        let agent = self.agent_mark_for_mut(owner_space_id)?;
         let (answer, heard) = futures::channel::oneshot::channel();
         agent.asking = Some(Asking {
             space_id,
@@ -454,25 +1518,31 @@ impl BrowserWindow {
 
     /// The space a question is about was closed to agents while it was up:
     /// the answer is no, whatever might have been pressed.
-    pub(crate) fn agent_withdraws_question(&mut self, space: u64, cx: &mut Context<Self>) {
+    pub(crate) fn agent_withdraws_question(
+        &mut self,
+        owner_space_id: Option<u64>,
+        space: u64,
+        cx: &mut Context<Self>,
+    ) {
         let asks_it = self
-            .links
-            .agent
-            .as_ref()
+            .agent_mark_for(owner_space_id)
             .and_then(|agent| agent.asking.as_ref())
             .is_some_and(|asking| asking.space_id == space);
         if asks_it {
-            self.agent_is_told(Grant::No, cx);
+            self.agent_is_told_for(owner_space_id, Grant::No, cx);
         }
     }
 
-    fn agent_is_told(&mut self, grant: Grant, cx: &mut Context<Self>) {
+    fn agent_is_told_for(
+        &mut self,
+        owner_space_id: Option<u64>,
+        grant: Grant,
+        cx: &mut Context<Self>,
+    ) {
         // A yes only once the card has been up long enough to have been
         // read: a click meant for the page under it lands on nothing.
         let ready = self
-            .links
-            .agent
-            .as_ref()
+            .agent_mark_for(owner_space_id)
             .and_then(|agent| agent.asking.as_ref())
             .is_some_and(|asking| {
                 super::meeting::allow_is_ready(Some(asking.seen), Instant::now())
@@ -481,21 +1551,40 @@ impl BrowserWindow {
             return;
         }
         let asking = self
-            .links
-            .agent
-            .as_mut()
+            .agent_mark_for_mut(owner_space_id)
             .and_then(|agent| agent.asking.take());
         if let Some(answer) = asking.and_then(|mut asking| asking.answer.take()) {
             answer.send(grant).ok();
         }
+        if grant == Grant::No {
+            if let Some(sid) = owner_space_id {
+                if let Some(idx) = self.space_index_of(sid) {
+                    if self.spaces[idx].control.as_ref().is_some_and(|c| {
+                        !c.created_for_task && c.mark.state == AgentState::TakenOver
+                    }) {
+                        self.spaces[idx].control = None;
+                    }
+                }
+            } else if self.is_borrowed_by_agent()
+                && self
+                    .links
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| a.state == AgentState::TakenOver)
+            {
+                self.links.agent = None;
+            }
+        }
         cx.notify();
     }
 
-    /// The question an agent is waiting on, as a card over the top of its
-    /// page: which space it wants into and why, and three answers.
-    pub(super) fn render_agent_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let agent = self.links.agent.as_ref()?;
-        let asking = agent.asking.as_ref()?;
+    fn render_agent_question_card(
+        &self,
+        owner_space_id: Option<u64>,
+        agent: &AgentMark,
+        asking: &Asking,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let answer = |id: &'static str, label: &'static str, grant: Grant, strong: bool| {
             let button = match strong {
                 true => div()
@@ -519,13 +1608,13 @@ impl BrowserWindow {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.agent_is_told(grant, cx)
+                        this.agent_is_told_for(owner_space_id, grant, cx)
                     }),
                 )
         };
         // Solid, where glass would let the page's own words through under
         // a question that has to be read.
-        let card = crate::style::floating_glass()
+        crate::style::floating_glass()
             .bg(rgba(colors().menu))
             .w(px(440.))
             .p_4()
@@ -573,7 +1662,43 @@ impl BrowserWindow {
                         false,
                     ))
                     .child(answer("agent-grant-once", "Allow once", Grant::Once, true)),
-            );
+            )
+    }
+
+    /// Inline consent card in the top flex column for normal windows (both
+    /// borrowed `take_over` and in-window ephemeral Agent Spaces), so native
+    /// `NSView` webviews never occlude the prompt regardless of which space
+    /// the user is currently viewing.
+    pub(super) fn render_agent_question_inline(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.is_agent() {
+            return None;
+        }
+        let (owner_space_id, agent, asking) = self.any_agent_asking()?;
+        let card = self.render_agent_question_card(owner_space_id, agent, asking, cx);
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(12.))
+                .py(px(8.))
+                .flex()
+                .justify_center()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// Floating consent card for fallback standalone agent windows only.
+    pub(super) fn render_agent_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_agent() {
+            return None;
+        }
+        let agent = self.links.agent.as_ref()?;
+        let asking = agent.asking.as_ref()?;
+        let card = self.render_agent_question_card(None, agent, asking, cx);
         Some(
             div()
                 .absolute()
@@ -591,123 +1716,49 @@ impl BrowserWindow {
     // What the person sees of the agent
 
     /// Says in the strip what the agent is doing.
-    pub(crate) fn agent_does(&mut self, doing: impl Into<SharedString>, cx: &mut Context<Self>) {
-        if let Some(agent) = &mut self.links.agent {
-            agent.doing = doing.into();
-            cx.notify();
-        }
-    }
-
-    /// Puts a call the agent has just made in the list beside its page, and
-    /// says what to call it by when it ends.
-    pub(crate) fn agent_asked(
+    pub(crate) fn agent_does(
         &mut self,
-        asked: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) -> Option<u64> {
-        let agent = self.links.agent.as_mut()?;
-        let number = agent.next_call;
-        agent.next_call += 1;
-        agent.calls.push(Call {
-            number,
-            asked: asked.into(),
-            answer: Answer::Waiting,
-            took: None,
-        });
-        let over = agent.calls.len().saturating_sub(CALLS_KEPT);
-        agent.calls.drain(..over);
-        agent.calls_scroll.scroll_to_bottom();
-        cx.notify();
-        Some(number)
-    }
-
-    /// Says how a call in the list came out.
-    pub(crate) fn agent_answered(
-        &mut self,
-        number: u64,
-        answer: Result<SharedString, SharedString>,
-        took: Duration,
+        space_id: Option<u64>,
+        doing: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        let Some(agent) = self.links.agent.as_mut() else {
-            return;
-        };
-        if let Some(call) = agent.calls.iter_mut().find(|call| call.number == number) {
-            call.answer = match answer {
-                Ok(said) => Answer::Done(said),
-                Err(why) => Answer::Failed(why),
-            };
-            call.took = Some(took);
-            agent.calls_scroll.scroll_to_bottom();
-            cx.notify();
+        if let Some(agent) = self.agent_mark_for_mut(space_id) {
+            if agent.state == AgentState::Working {
+                agent.doing = doing.into();
+                cx.notify();
+            }
         }
     }
 
-    fn agent_toggle_calls(&mut self, cx: &mut Context<Self>) {
-        if let Some(agent) = &mut self.links.agent {
-            agent.shows_calls = !agent.shows_calls;
-            agent.console_slides += 1;
-            // Remembered, for this window's next launch and for the next
-            // agent's window.
-            crate::prefs::set_agent_console(agent.shows_calls);
-            cx.notify();
-        }
+    /// No-op hook retained for `crate::agent::tools` call accounting now that
+    /// the distracting side console panel has been removed.
+    pub(crate) fn agent_asked(
+        &mut self,
+        space_id: Option<u64>,
+        _asked: impl Into<SharedString>,
+        _cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        self.agent_mark_for(space_id).map(|_| 0)
     }
 
-    /// The dot that says whether the agent is at work, and what it is doing.
+    /// No-op hook retained for `crate::agent::tools` call accounting.
+    pub(crate) fn agent_answered(
+        &mut self,
+        _number: u64,
+        _answer: Result<SharedString, SharedString>,
+        _took: Duration,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    /// The dot color and calm status label shown in the bottom control dock.
     fn agent_status(agent: &AgentMark) -> (u32, SharedString) {
         match agent.state {
-            AgentState::Working => (AGENT, agent.doing.clone()),
-            AgentState::TakenOver => (colors().text_faint, "Yours".into()),
-            AgentState::Finished => (colors().text_faint, "Finished".into()),
+            AgentState::Working => (AGENT_AURORA_A, "Agent 正在操控中".into()),
+            AgentState::TakenOver if agent.needs_user => (AGENT_WAIT, "需要你介入操作".into()),
+            AgentState::TakenOver => (colors().text_faint, "你已接管页面".into()),
+            AgentState::Finished => (colors().text_faint, "Agent 已完成".into()),
         }
-    }
-
-    /// The one thing to press, for the state the agent is in: Stop, "Let it
-    /// go on", or "Open in my window". A press on it is not a drag of the
-    /// window.
-    fn agent_button(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        let agent = self.links.agent.as_ref()?;
-        // A word on glass, the height of the address.
-        let button = |id: &'static str, label: &'static str| {
-            glass(div())
-                .id(id)
-                .flex_none()
-                .flex()
-                .items_center()
-                .h(px(30.))
-                .px(px(12.))
-                .rounded(px(10.))
-                .text_sm()
-                .text_color(rgba(colors().text))
-                .cursor_pointer()
-                .hover(|button| button.bg(rgba(colors().glass_hover)))
-                .active(|button| button.bg(rgba(colors().glass_active)))
-                .child(label)
-        };
-        Some(match agent.state {
-            AgentState::Working => button("agent-stop", "Take over").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.agent_stop(cx)
-                }),
-            ),
-            AgentState::TakenOver => button("agent-resume", "Hand back").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.agent_resume(cx)
-                }),
-            ),
-            AgentState::Finished => button("agent-keep", "Open in my window").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.agent_page_to_person(cx)
-                }),
-            ),
-        })
     }
 
     /// Where the agent is, as the sidebar of any window shows an address,
@@ -742,158 +1793,15 @@ impl BrowserWindow {
             )
     }
 
-    /// What the agent has asked for, as a console's log, down the right of
-    /// its window: a line for each call, what came back under it, and how
-    /// long it took, the latest at the bottom. It lies on the window's glass.
-    pub(super) fn render_agent_console(&self) -> Option<AnyElement> {
-        let agent = self.links.agent.as_ref()?;
-        let lines = agent.calls.iter().map(|call| {
-            let (mark, mark_color, answer, failed) = match &call.answer {
-                Answer::Waiting => ("…", colors().text_faint, SharedString::default(), false),
-                Answer::Done(said) => ("›", colors().text_faint, said.clone(), false),
-                Answer::Failed(why) => ("×", colors().danger, why.clone(), true),
-            };
-            let took = call.took.map(|took| match took.as_secs_f32() {
-                seconds if seconds < 1. => format!("{}ms", took.as_millis()),
-                seconds => format!("{seconds:.1}s"),
-            });
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(8.))
-                                .text_color(rgba(mark_color))
-                                .child(mark),
-                        )
-                        .child({
-                            // The tool in its color, and what it was given
-                            // after it.
-                            let (tool, given) = match call.asked.split_once(' ') {
-                                Some((tool, given)) => (tool.to_string(), given.to_string()),
-                                None => (call.asked.to_string(), String::new()),
-                            };
-                            let tool_shade = match failed {
-                                true => colors().danger,
-                                false => tool_color(&tool),
-                            };
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgba(tool_shade))
-                                        .child(tool),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(rgba(match failed {
-                                            true => colors().danger,
-                                            false => colors().text,
-                                        }))
-                                        .child(given),
-                                )
-                        })
-                        .children(took.map(|took| {
-                            div()
-                                .flex_none()
-                                .text_color(rgba(colors().text_faint))
-                                .child(took)
-                        })),
-                )
-                .when(!answer.is_empty(), |line| {
-                    line.child(
-                        div()
-                            .pl(px(14.))
-                            .line_clamp(3)
-                            .text_color(rgba(match failed {
-                                true => colors().danger,
-                                false => colors().text_dim,
-                            }))
-                            .child(answer),
-                    )
-                })
-        });
-        let waiting = agent.calls.is_empty().then(|| {
-            div()
-                .text_color(rgba(colors().text_faint))
-                .child("waiting for the agent's first call")
-        });
-        let console = div()
-            .id("agent-console")
-            .w(px(CONSOLE))
-            .flex_none()
-            .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&agent.calls_scroll)
-            .px(px(8.))
-            .pb(px(4.))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .font_family(CONSOLE_FONT)
-            .text_size(px(11.5))
-            .line_height(px(16.))
-            .children(waiting)
-            .children(lines);
-        // It slides in and out as a sidebar does, the page making room as it
-        // comes: what is in it keeps its width, and less or more of it shows.
-        // The gap to the page is the one a sidebar keeps.
-        let whole = CONSOLE + super::PAGE_GAP;
-        let (shown, slides) = (agent.shows_calls, agent.console_slides);
-        let room = div()
-            .flex_none()
-            .h_full()
-            .overflow_hidden()
-            .flex()
-            .justify_end()
-            .child(console);
-        // As it was when the window opened, there is nothing to slide from.
-        if slides == 0 {
-            let width = match shown {
-                true => whole,
-                false => 0.,
-            };
-            return Some(room.w(px(width)).into_any_element());
-        }
-        Some(
-            room.with_animation(
-                ("agent-console-slide", slides),
-                Animation::new(super::SIDEBAR_SLIDE).with_easing(super::ease_out_cubic),
-                move |room, along| {
-                    let out = match shown {
-                        true => along,
-                        false => 1. - along,
-                    };
-                    room.w(px(whole * out))
-                },
-            )
-            .into_any_element(),
-        )
-    }
-
-    /// Whether the person has taken the window over from the agent.
-    pub(crate) fn agent_is_paused(&self) -> bool {
-        self.links
-            .agent
-            .as_ref()
+    /// Whether the person has taken over from the agent.
+    pub(crate) fn agent_is_paused(&self, space_id: Option<u64>) -> bool {
+        self.agent_mark_for(space_id)
             .is_some_and(|agent| agent.state == AgentState::TakenOver)
     }
 
-    /// Dev tool: ORBIT_DEV_AGENT_STOP=<seconds> presses Stop in an agent's
-    /// window that long after it opens, and ORBIT_DEV_AGENT_RESUME=<seconds>
-    /// lets it go on that long after that: for trying Stop with no pointer.
+    /// Dev tool: `ORBIT_DEV_AGENT_STOP=<seconds>` presses Take over in an agent's
+    /// window that long after it opens, and `ORBIT_DEV_AGENT_RESUME=<seconds>`
+    /// hands control back that long after that.
     pub(super) fn dev_stop_agent(&mut self, cx: &mut Context<Self>) {
         let seconds = |name: &str| {
             crate::dev::var(name)
@@ -901,17 +1809,6 @@ impl BrowserWindow {
                 .and_then(|seconds| seconds.parse::<f32>().ok())
                 .map(Duration::from_secs_f32)
         };
-        // ORBIT_DEV_AGENT_CONSOLE=<seconds> slides the console away that
-        // long after the window opens, and back that long after that.
-        if let Some(wait) = seconds("ORBIT_DEV_AGENT_CONSOLE") {
-            cx.spawn(async move |this, cx| {
-                for _ in 0..2 {
-                    cx.background_executor().timer(wait).await;
-                    this.update(cx, |this, cx| this.agent_toggle_calls(cx)).ok();
-                }
-            })
-            .detach();
-        }
         let Some(stop) = seconds("ORBIT_DEV_AGENT_STOP") else {
             return;
         };
@@ -927,51 +1824,79 @@ impl BrowserWindow {
         .detach();
     }
 
-    /// Take over, or Esc: the window is the person's until they hand it
-    /// back, and the agent's calls are told so.
+    /// Take over, or Esc: the current space/window is the person's until they
+    /// hand it back, and the agent's calls are told so.
     fn agent_stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(agent) = &mut self.links.agent {
+        if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::Working {
                 agent.state = AgentState::TakenOver;
+                agent.needs_user = false;
+                agent.doing = SharedString::default();
                 agent.cursor = None;
                 cx.notify();
             }
         }
     }
 
-    /// The person hands the window back to the agent.
+    /// Hands control to the person with a reason shown in the bottom dock until
+    /// they press `交给 Agent`. For an ephemeral Agent Space, switches into it
+    /// so the user immediately sees the page needing intervention.
+    pub(crate) fn agent_handoff(
+        &mut self,
+        space_id: Option<u64>,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(agent) = self.agent_mark_for_mut(space_id) {
+            if agent.state != AgentState::Finished {
+                agent.state = AgentState::TakenOver;
+                agent.needs_user = true;
+                agent.cursor = None;
+                agent.doing = reason.trim().to_string().into();
+            }
+        }
+        if let Some(sid) = space_id {
+            if let Some(idx) = self.space_index_of(sid) {
+                if self.current != idx {
+                    self.enter_space(idx, None, window, cx);
+                }
+            }
+            crate::window_chrome::show_in_front_quietly(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The person hands the current space/window back to the agent to continue.
     fn agent_resume(&mut self, cx: &mut Context<Self>) {
-        if let Some(agent) = &mut self.links.agent {
+        if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::TakenOver {
                 agent.state = AgentState::Working;
-                agent.doing = "Idle".into();
+                agent.needs_user = false;
+                agent.doing = SharedString::default();
                 cx.notify();
             }
         }
     }
 
-    /// The agent has disconnected, or agents were turned off. Its window
-    /// stays as it left it, without a question it can no longer wait for.
-    pub(crate) fn agent_left(&mut self, cx: &mut Context<Self>) {
-        if let Some(agent) = &mut self.links.agent {
-            agent.state = AgentState::Finished;
-            agent.cursor = None;
-            agent.asking = None;
-            cx.notify();
-        }
-    }
-
     /// The cursor was over a page that is no longer the one showing.
-    fn agent_cursor_goes(&mut self) {
-        if let Some(agent) = &mut self.links.agent {
+    fn agent_cursor_goes(&mut self, space_id: Option<u64>) {
+        if let Some(agent) = self.agent_mark_for_mut(space_id) {
             agent.cursor = None;
         }
     }
 
     /// Sends the cursor to a point of the page, where the agent is about to
     /// click or type. It gets there in [`GLIDE`].
-    pub(crate) fn agent_points(&mut self, x: f64, y: f64, clicks: bool, cx: &mut Context<Self>) {
-        let Some(agent) = &mut self.links.agent else {
+    pub(crate) fn agent_points(
+        &mut self,
+        space_id: Option<u64>,
+        x: f64,
+        y: f64,
+        clicks: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.agent_mark_for_mut(space_id) else {
             return;
         };
         let to = (x as f32, y as f32);
@@ -1012,7 +1937,7 @@ impl BrowserWindow {
 
     /// The person tried to use the page while the agent has it.
     fn agent_says_take_over(&mut self, cx: &mut Context<Self>) {
-        self.show_toast("Take over to use this window", cx);
+        self.show_toast("按 Esc 或点击下方「接管 Agent」以操作页面", cx);
     }
 
     /// Over an agent's page while the agent has the window: takes every
@@ -1040,94 +1965,452 @@ impl BrowserWindow {
     }
 
     fn agent_is_working(&self) -> bool {
-        self.links
-            .agent
-            .as_ref()
+        self.active_space_agent()
             .is_some_and(|agent| agent.state == AgentState::Working)
     }
 
-    /// The strip over an agent's page and console: the window's own
-    /// buttons, who the agent is and what it is doing, where it is, the
-    /// button that shows and hides the console, and Stop. It lies on the
-    /// window's glass and drags the window, as the strip over a sidebar does.
-    pub(super) fn render_agent_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let agent = self.links.agent.as_ref()?;
-        let (dot, doing) = Self::agent_status(agent);
-        let in_space = self.agent_space().map(|(_, name)| name);
-        // Three things, each in its place: who and where on the left, the
-        // address in the middle, and on the right what it is doing and what
-        // the person can do about it.
-        let who = div()
-            .flex_1()
-            .min_w_0()
+    /// Minimal draggable titlebar ONLY for dedicated agent windows (borrowed
+    /// human windows keep their normal top toolbar with zero extra Agent strip).
+    pub(super) fn render_agent_titlebar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_agent() {
+            return None;
+        }
+        Some(
+            div()
+                .h(px(TITLEBAR_HEIGHT))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .pl(px(TRAFFIC_LIGHTS_WIDTH - super::PAGE_MARGIN + 14.))
+                .pr(px(14.))
+                .on_mouse_down(MouseButton::Left, window_drag_handle)
+                .child(self.agent_address(cx).flex_none().max_w(px(360.)))
+                .into_any_element(),
+        )
+    }
+
+    /// Style A ambient aura frame wrapping the page area while an agent is
+    /// attached (works around both OSR and windowed CEF `NSView` pages).
+    pub(super) fn render_agent_page_frame(&self, content: AnyElement) -> AnyElement {
+        let Some(agent) = self.active_space_agent() else {
+            return content;
+        };
+        if agent.asking.is_some() {
+            return content;
+        }
+        let inner = div()
+            .size_full()
+            .rounded(px(9.))
+            .overflow_hidden()
+            .child(content);
+
+        match agent.state {
+            AgentState::Working => div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p(px(3.))
+                .rounded(px(12.))
+                .border_2()
+                .child(inner)
+                .with_animation(
+                    "agent-aurora-frame",
+                    Animation::new(Duration::from_millis(2800))
+                        .repeat()
+                        .with_easing(gpui::ease_in_out),
+                    |frame, delta| {
+                        let pulse = 1. - (2. * delta - 1.).abs();
+                        let rim = blend_rgba(AGENT_AURORA_A, AGENT_AURORA_B, pulse);
+                        let aura_alpha = (34. + 36. * pulse).round() as u8;
+                        let shadow_alpha = (54. + 48. * pulse).round() as u8;
+                        frame
+                            .border_color(rgba(with_alpha(rim, (165. + 65. * pulse).round() as u8)))
+                            .bg(rgba(with_alpha(rim, aura_alpha)))
+                            .shadow(vec![BoxShadow {
+                                color: rgba(with_alpha(rim, shadow_alpha)).into(),
+                                offset: point(px(0.), px(0.)),
+                                blur_radius: px(18. + 10. * pulse),
+                                spread_radius: px(1. + 1.5 * pulse),
+                                inset: false,
+                            }])
+                    },
+                )
+                .into_any_element(),
+            AgentState::TakenOver if agent.needs_user => div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p(px(3.))
+                .rounded(px(12.))
+                .border_2()
+                .child(inner)
+                .with_animation(
+                    "agent-wait-frame",
+                    Animation::new(Duration::from_millis(2400))
+                        .repeat()
+                        .with_easing(gpui::ease_in_out),
+                    |frame, delta| {
+                        let pulse = 1. - (2. * delta - 1.).abs();
+                        let aura_alpha = (22. + 26. * pulse).round() as u8;
+                        frame
+                            .border_color(rgba(with_alpha(
+                                AGENT_WAIT,
+                                (120. + 80. * pulse).round() as u8,
+                            )))
+                            .bg(rgba(with_alpha(AGENT_WAIT, aura_alpha)))
+                            .shadow(vec![BoxShadow {
+                                color: rgba(with_alpha(
+                                    AGENT_WAIT,
+                                    (40. + 32. * pulse).round() as u8,
+                                ))
+                                .into(),
+                                offset: point(px(0.), px(0.)),
+                                blur_radius: px(14. + 6. * pulse),
+                                spread_radius: px(0.5 + pulse),
+                                inset: false,
+                            }])
+                    },
+                )
+                .into_any_element(),
+            AgentState::TakenOver | AgentState::Finished => div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p(px(1.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgba(colors().stroke))
+                .child(inner)
+                .into_any_element(),
+        }
+    }
+
+    /// Single bottom-centered rounded control dock showing low-cognitive-load
+    /// status and Take over (`Esc`) while working, or `交给 Agent` handback on
+    /// user intervention / manual takeover. Placed inline below the page so
+    /// native CEF views never occlude it.
+    pub(super) fn render_agent_dock(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let agent = self.active_space_agent()?;
+        if agent.asking.is_some() {
+            return None;
+        }
+        let current_control_close = self.spaces.get(self.current).and_then(|space| {
+            let control = space.control.as_ref()?;
+            if control.created_for_task {
+                Some((space.id, Keep::None, "结束并销毁 Agent 空间"))
+            } else if control.mark.state == AgentState::TakenOver && !control.mark.needs_user {
+                Some((space.id, Keep::All, "断开 Agent"))
+            } else {
+                None
+            }
+        });
+        let current_space_is_controlled = self
+            .spaces
+            .get(self.current)
+            .is_some_and(Space::is_agent_controlled);
+        let bound_space_name = self
+            .spaces
+            .get(self.current)
+            .and_then(|space| space.control.as_ref())
+            .and_then(|control| control.bound_space.as_ref())
+            .map(|bound| bound.name.as_str());
+        let (dot_color, base_label) = Self::agent_status(agent);
+        let label: SharedString = match bound_space_name {
+            Some(space_name) => format!("{base_label} · {space_name}").into(),
+            None => base_label,
+        };
+        let working = agent.state == AgentState::Working;
+        let needs_user = agent.state == AgentState::TakenOver && agent.needs_user;
+
+        let dot: AnyElement = if working {
+            div()
+                .flex_none()
+                .size(px(8.))
+                .rounded_full()
+                .bg(rgba(dot_color))
+                .with_animation(
+                    "agent-dock-dot",
+                    Animation::new(Duration::from_millis(1800))
+                        .repeat()
+                        .with_easing(gpui::ease_in_out),
+                    |dot, delta| {
+                        let pulse = 1. - (2. * delta - 1.).abs();
+                        dot.opacity(0.45 + 0.55 * pulse)
+                    },
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .size(px(8.))
+                .rounded_full()
+                .bg(rgba(dot_color))
+                .into_any_element()
+        };
+
+        let primary_button: AnyElement = match agent.state {
+            AgentState::Working => div()
+                .id("agent-stop")
+                .role(Role::Button)
+                .aria_label("接管 Agent")
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(26.))
+                .px(px(12.))
+                .rounded_full()
+                .bg(rgba(rail_bg()))
+                .border_1()
+                .border_color(rgba(colors().stroke))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(colors().text))
+                .cursor_pointer()
+                .hover(|button| button.bg(rgba(colors().glass_hover)))
+                .active(|button| button.bg(rgba(colors().glass_active)))
+                .child("接管 Agent")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.agent_stop(cx);
+                    }),
+                )
+                .into_any_element(),
+            AgentState::TakenOver => div()
+                .id("agent-resume")
+                .role(Role::Button)
+                .aria_label("交给 Agent")
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(26.))
+                .px(px(12.))
+                .rounded_full()
+                .bg(rgba(colors().accent))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(colors().on_accent))
+                .cursor_pointer()
+                .hover(|button| button.opacity(0.9))
+                .child("交给 Agent")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.agent_resume(cx);
+                    }),
+                )
+                .into_any_element(),
+            AgentState::Finished => div()
+                .id("agent-keep")
+                .role(Role::Button)
+                .aria_label("在我的窗口打开")
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(26.))
+                .px(px(12.))
+                .rounded_full()
+                .bg(rgba(rail_bg()))
+                .border_1()
+                .border_color(rgba(colors().stroke))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(colors().text))
+                .cursor_pointer()
+                .hover(|button| button.bg(rgba(colors().glass_hover)))
+                .child("在我的窗口打开")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.agent_page_to_person(cx);
+                    }),
+                )
+                .into_any_element(),
+        };
+
+        let pill_border = if working {
+            with_alpha(AGENT_AURORA_A, 0x88)
+        } else if needs_user {
+            with_alpha(AGENT_WAIT, 0x88)
+        } else {
+            colors().stroke
+        };
+
+        let pill = div()
+            .id("agent-control-dock")
             .flex()
             .items_center()
-            .gap(px(7.))
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(7.))
+            .rounded(px(18.))
+            .bg(rgba(colors().menu))
+            .border_1()
+            .border_color(rgba(pill_border))
+            .shadow(vec![BoxShadow {
+                color: rgba(colors().floating_shadow).into(),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(16.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
             .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(agent.name.clone()),
-            )
-            // In one of the person's spaces: said after its name, since it
-            // is them it is signed in as.
-            .when_some(in_space, |who, space| {
-                who.child(
+                div().flex().items_center().gap(px(8.)).child(dot).child(
                     div()
-                        .flex_none()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(colors().text))
+                        .child(label),
+                ),
+            )
+            .child(div().w(px(1.)).h(px(14.)).bg(rgba(colors().stroke)))
+            .child(primary_button)
+            .when(working, |dock| {
+                dock.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(rgba(rail_bg()))
+                        .border_1()
+                        .border_color(rgba(colors().stroke))
+                        .text_xs()
                         .text_color(rgba(colors().text_faint))
-                        .child("in"),
+                        .child("Esc"),
+                )
+            })
+            .when(
+                !current_space_is_controlled
+                    && agent.borrowed
+                    && agent.state == AgentState::TakenOver
+                    && !needs_user,
+                |dock| {
+                    dock.child(
+                        div()
+                            .id("agent-disconnect")
+                            .role(Role::Button)
+                            .aria_label("断开 Agent")
+                            .flex_none()
+                            .size(px(24.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|btn| btn.bg(rgba(colors().glass_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.agent_detach_borrowed(cx);
+                                }),
+                            )
+                            .child(icon("x", rgba(colors().text_faint))),
+                    )
+                },
+            )
+            .when_some(
+                current_control_close,
+                |dock, (space_id, keep, aria_label)| {
+                    dock.child(
+                        div()
+                            .id("agent-space-close")
+                            .role(Role::Button)
+                            .aria_label(aria_label)
+                            .flex_none()
+                            .size(px(24.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|btn| btn.bg(rgba(colors().glass_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.finish_agent_space(
+                                        space_id,
+                                        keep.clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(icon("x", rgba(colors().text_faint))),
+                    )
+                },
+            );
+
+        let handoff_sub = needs_user.then(|| {
+            let prompt = if agent.doing.trim().is_empty() {
+                SharedString::from("完成操作后点击交给 Agent 继续执行")
+            } else {
+                agent.doing.clone()
+            };
+            div()
+                .id("agent-handoff-sub")
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(12.))
+                .bg(rgba(rail_bg()))
+                .border_1()
+                .border_color(rgba(colors().stroke))
+                .text_xs()
+                .child(
+                    div()
+                        .max_w(px(360.))
+                        .truncate()
+                        .text_color(rgba(colors().text_dim))
+                        .child(prompt),
                 )
                 .child(
                     div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgba(colors().text_dim))
-                        .child(space),
+                        .id("agent-resume-sub")
+                        .role(Role::Button)
+                        .aria_label("交给 Agent 继续")
+                        .flex_none()
+                        .px(px(10.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .bg(rgba(colors().accent))
+                        .text_color(rgba(colors().on_accent))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .hover(|btn| btn.opacity(0.9))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.agent_resume(cx);
+                            }),
+                        )
+                        .child("交给 Agent →"),
                 )
-            });
-        let status = div()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(div().flex_none().size(px(6.)).rounded_full().bg(rgba(dot)))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgba(colors().text_dim))
-                    .child(doing),
-            );
-        let console = self.icon_button("agent-console-toggle", "code", true, cx, |this, _, cx| {
-            this.agent_toggle_calls(cx)
         });
-        let strip = div()
-            .h(px(TITLEBAR_HEIGHT))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_3()
-            // Room for the window's own three buttons and a breath after
-            // them, less the margin this strip is already in from.
-            .pl(px(TRAFFIC_LIGHTS_WIDTH - super::PAGE_MARGIN + 14.))
-            .text_sm()
-            .on_mouse_down(MouseButton::Left, window_drag_handle)
-            .child(who)
-            .child(self.agent_address(cx).flex_none().max_w(px(340.)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(10.))
-                    .child(status)
-                    .child(console)
-                    .children(self.agent_button(cx)),
-            );
-        Some(strip.into_any_element())
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .py(px(8.))
+                .px(px(12.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .child(pill)
+                .children(handoff_sub)
+                .into_any_element(),
+        )
     }
 
     /// Opens what a finished agent left showing in the person's own window,
@@ -1143,7 +2426,7 @@ impl BrowserWindow {
     /// The agent's cursor, over its page. It takes no clicks: the pointer
     /// goes through it to the page.
     pub(super) fn render_agent_cursor(&self) -> Option<AnyElement> {
-        let agent = self.links.agent.as_ref()?;
+        let agent = self.active_space_agent()?;
         let cursor = agent.cursor?;
         let whole = GLIDE + RIPPLE;
         let glide = GLIDE.as_secs_f32() / whole.as_secs_f32();
@@ -1243,5 +2526,67 @@ impl BrowserWindow {
                 .child(pointer)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_mark(borrowed: bool, state: AgentState, needs_user: bool) -> AgentMark {
+        AgentMark {
+            name: "test-agent".into(),
+            doing: SharedString::default(),
+            state,
+            needs_user,
+            asking: None,
+            color: ARROW_COLORS[0],
+            cursor: None,
+            borrowed,
+        }
+    }
+
+    #[test]
+    fn dedicated_and_borrowed_mark_predicates_are_mutually_exclusive() {
+        let dedicated = sample_mark(false, AgentState::Working, false);
+        assert!(dedicated.is_dedicated());
+        assert!(!dedicated.is_borrowed());
+
+        let borrowed = sample_mark(true, AgentState::Working, false);
+        assert!(!borrowed.is_dedicated());
+        assert!(borrowed.is_borrowed());
+
+        let none: Option<AgentMark> = None;
+        assert!(!none.as_ref().is_some_and(AgentMark::is_dedicated));
+        assert!(!none.as_ref().is_some_and(AgentMark::is_borrowed));
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn agent_status_reflects_working_handoff_taken_over_and_finished_states() {
+        let working = sample_mark(true, AgentState::Working, false);
+        let (dot, text) = BrowserWindow::agent_status(&working);
+        assert_eq!(dot, AGENT_AURORA_A);
+        assert_eq!(text.as_ref(), "Agent 正在操控中");
+
+        let handoff = sample_mark(true, AgentState::TakenOver, true);
+        let (dot, text) = BrowserWindow::agent_status(&handoff);
+        assert_eq!(dot, AGENT_WAIT);
+        assert_eq!(text.as_ref(), "需要你介入操作");
+
+        let taken_over = sample_mark(true, AgentState::TakenOver, false);
+        let (_, text) = BrowserWindow::agent_status(&taken_over);
+        assert_eq!(text.as_ref(), "你已接管页面");
+
+        let finished = sample_mark(false, AgentState::Finished, false);
+        let (_, text) = BrowserWindow::agent_status(&finished);
+        assert_eq!(text.as_ref(), "Agent 已完成");
+    }
+
+    #[test]
+    fn aurora_color_helpers_blend_and_override_alpha() {
+        assert_eq!(blend_rgba(0x0000_0000, 0xffff_ffff, 0.), 0x0000_0000);
+        assert_eq!(blend_rgba(0x0000_0000, 0xffff_ffff, 1.), 0xffff_ffff);
+        assert_eq!(with_alpha(AGENT_AURORA_A, 0x40), 0x7b9c_ff40);
     }
 }

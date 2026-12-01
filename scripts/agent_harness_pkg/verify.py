@@ -1,0 +1,1746 @@
+"""Lightweight Space-style verification suite (`--mode verify`) for Orbit.
+
+Standard library only. Supports both isolated seeded-profile runs (default,
+with `ORBIT_DEV_VERIFY=1` and 4 pre-seeded Spaces) and non-destructive `--live`
+runs against an already-running Orbit instance.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import zlib
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from agent_fixtures import FixtureServer
+
+from .client import (
+    ROOT,
+    SUPPORT_DIR,
+    CheckFailed,
+    HarnessError,
+    McpClient,
+    OrbitAppRunner,
+    ensure_tab,
+    find_ref,
+    parse_tab_id,
+    require_ok,
+    result_image_b64,
+    result_text,
+)
+from .stats import compare_benchmarks, format_compare_table, summarize_samples
+
+PROTOCOL = 1
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_SOI = b"\xff\xd8"
+
+OK = "ok"
+FAILED = "FAIL"
+SKIPPED = "skip"
+
+ALL_SUITES = ("agent", "space", "defect")
+
+EXPECTED_TOOLS = {
+    "open",
+    "tabs",
+    "navigate",
+    "close_tab",
+    "snapshot",
+    "read",
+    "click",
+    "type",
+    "press",
+    "scroll",
+    "select",
+    "hover",
+    "wait",
+    "screenshot",
+    "batch",
+    "eval",
+    "fetch",
+    "console",
+    "network",
+    "dialog",
+    "spaces",
+    "switch_space",
+    "take_over",
+    "paste",
+    "hand_off",
+    "wait_for_control",
+    "script",
+    "release",
+}
+
+PERF_METRIC_KEYS = (
+    "snapshot_cached",
+    "snapshot_uncached",
+    "click",
+    "screenshot_png",
+    "script_parallel_4",
+    "space_switch",
+    "overview_toggle",
+)
+
+
+class SkipCheck(Exception):
+    """Raised when a verify check is intentionally skipped (e.g. in --live mode)."""
+
+
+class CliError(Exception):
+    """Error returned by Orbit's `cli.sock` control protocol."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+class CliClient:
+    """Newline-delimited JSON client for Orbit's `cli.sock` (`AF_UNIX`)."""
+
+    def __init__(self, sock_path: pathlib.Path | str, timeout: float = 10.0) -> None:
+        self._sock_path = str(sock_path)
+        self._timeout = timeout
+        self._sock: socket.socket | None = None
+        self._rfile: Any = None
+        self._next_id = 1
+        self._lock = threading.Lock()
+
+    def connect(self) -> "CliClient":
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self._timeout)
+        try:
+            sock.connect(self._sock_path)
+        except Exception:
+            sock.close()
+            raise
+        self._sock = sock
+        self._rfile = sock.makefile("rb")
+        return self
+
+    def close(self) -> None:
+        if self._rfile is not None:
+            try:
+                self._rfile.close()
+            except OSError:
+                pass
+            self._rfile = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def __enter__(self) -> "CliClient":
+        return self.connect()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        with self._lock:
+            if self._sock is None or self._rfile is None:
+                raise HarnessError("CliClient not connected")
+            req_id = self._next_id
+            self._next_id += 1
+            payload = {
+                "id": req_id,
+                "method": method,
+                "params": params if params is not None else {},
+            }
+            wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+            prev_timeout = self._sock.gettimeout()
+            if timeout is not None:
+                self._sock.settimeout(timeout)
+            try:
+                self._sock.sendall(wire)
+                raw = self._rfile.readline()
+            finally:
+                if timeout is not None:
+                    self._sock.settimeout(prev_timeout)
+
+        if not raw:
+            raise HarnessError(f"cli.sock closed before answering {method}")
+        reply = json.loads(raw.decode("utf-8"))
+        if "error" in reply and reply["error"] is not None:
+            err = reply["error"]
+            raise CliError(
+                str(err.get("code", "failed")),
+                str(err.get("message", "unknown error")),
+            )
+        return reply.get("result")
+
+    def hello(self, client_name: str = "orbit-verify", client_version: str = "0.1.0") -> Any:
+        return self.call(
+            "hello",
+            {
+                "protocol": PROTOCOL,
+                "client": {"name": client_name, "version": client_version},
+            },
+        )
+
+    def supports_dev_verify(self) -> bool:
+        try:
+            res = self.call("dev_verify_state", {})
+            return isinstance(res, dict) and "pid" in res
+        except CliError as exc:
+            if exc.code == "unknown_method":
+                return False
+            return False
+        except OSError:
+            return False
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def analyze_png_rgb(raw: bytes) -> dict[str, Any]:
+    """Pure-stdlib PNG decoder & RGB stats analyzer (8-bit RGB/RGBA, filters 0-4)."""
+    if len(raw) < 8 or raw[:8] != PNG_MAGIC:
+        raise ValueError("Invalid PNG signature")
+
+    pos = 8
+    width = 0
+    height = 0
+    bit_depth = 0
+    color_type = -1
+    interlace = 0
+    idat_chunks: list[bytes] = []
+
+    while pos + 8 <= len(raw):
+        chunk_len, chunk_type = struct.unpack(">I4s", raw[pos : pos + 8])
+        data_start = pos + 8
+        data_end = data_start + chunk_len
+        if data_end + 4 > len(raw):
+            raise ValueError(f"Truncated PNG chunk {chunk_type!r}")
+        chunk_data = raw[data_start:data_end]
+        pos = data_end + 4
+
+        if chunk_type == b"IHDR":
+            if chunk_len != 13:
+                raise ValueError(f"Invalid IHDR length: {chunk_len}")
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk_data
+            )
+        elif chunk_type == b"IDAT":
+            idat_chunks.append(chunk_data)
+        elif chunk_type == b"IEND":
+            break
+
+    if width <= 0 or height <= 0:
+        raise ValueError("Missing or empty IHDR")
+    if bit_depth != 8:
+        raise ValueError(f"Unsupported PNG bit depth: {bit_depth}")
+    if color_type == 2:
+        bpp = 3
+    elif color_type == 6:
+        bpp = 4
+    else:
+        raise ValueError(f"Unsupported PNG color type: {color_type}")
+    if interlace != 0:
+        raise ValueError(f"Unsupported interlaced PNG: {interlace}")
+
+    inflated = zlib.decompress(b"".join(idat_chunks))
+    stride = width * bpp
+    expected_len = height * (1 + stride)
+    if len(inflated) < expected_len:
+        raise ValueError(f"Decompressed PNG too short: {len(inflated)} < {expected_len}")
+
+    # Subsample rows/cols for stats if image is very large while keeping full unfilter accuracy.
+    total_pixels = width * height
+    step_y = 1 if total_pixels <= 250_000 else 2
+    step_x = 1 if total_pixels <= 250_000 else 2
+
+    sum_r = 0.0
+    sum_g = 0.0
+    sum_b = 0.0
+    sum_r2 = 0.0
+    sum_g2 = 0.0
+    sum_b2 = 0.0
+    count = 0
+
+    prev_row = bytearray(stride)
+    offset = 0
+    for y in range(height):
+        filt = inflated[offset]
+        offset += 1
+        scan = inflated[offset : offset + stride]
+        offset += stride
+
+        if filt == 0:
+            cur_row = bytearray(scan)
+        elif filt == 1:
+            cur_row = bytearray(stride)
+            for i in range(stride):
+                a = cur_row[i - bpp] if i >= bpp else 0
+                cur_row[i] = (scan[i] + a) & 0xFF
+        elif filt == 2:
+            cur_row = bytearray(stride)
+            for i in range(stride):
+                cur_row[i] = (scan[i] + prev_row[i]) & 0xFF
+        elif filt == 3:
+            cur_row = bytearray(stride)
+            for i in range(stride):
+                a = cur_row[i - bpp] if i >= bpp else 0
+                b = prev_row[i]
+                cur_row[i] = (scan[i] + ((a + b) >> 1)) & 0xFF
+        elif filt == 4:
+            cur_row = bytearray(stride)
+            for i in range(stride):
+                a = cur_row[i - bpp] if i >= bpp else 0
+                b = prev_row[i]
+                c = prev_row[i - bpp] if i >= bpp else 0
+                cur_row[i] = (scan[i] + _paeth_predictor(a, b, c)) & 0xFF
+        else:
+            raise ValueError(f"Unknown PNG filter type: {filt}")
+
+        if y % step_y == 0:
+            for x in range(0, width, step_x):
+                idx = x * bpp
+                r = cur_row[idx]
+                g = cur_row[idx + 1]
+                b = cur_row[idx + 2]
+                sum_r += r
+                sum_g += g
+                sum_b += b
+                sum_r2 += r * r
+                sum_g2 += g * g
+                sum_b2 += b * b
+                count += 1
+
+        prev_row = cur_row
+
+    if count == 0:
+        raise ValueError("No pixels sampled from PNG")
+
+    mean_r = sum_r / count
+    mean_g = sum_g / count
+    mean_b = sum_b / count
+    var_r = max(0.0, (sum_r2 / count) - (mean_r * mean_r))
+    var_g = max(0.0, (sum_g2 / count) - (mean_g * mean_g))
+    var_b = max(0.0, (sum_b2 / count) - (mean_b * mean_b))
+    variance = (var_r + var_g + var_b) / 3.0
+    is_blank = variance < 1.0
+
+    return {
+        "width": width,
+        "height": height,
+        "mean_r": round(mean_r, 2),
+        "mean_g": round(mean_g, 2),
+        "mean_b": round(mean_b, 2),
+        "variance": round(variance, 2),
+        "is_blank": is_blank,
+    }
+
+
+def analyze_jpeg_header(raw: bytes) -> dict[str, Any]:
+    """Pure-stdlib JPEG header validator and SOF0/SOF2 dimension parser."""
+    if len(raw) < 4 or raw[:2] != JPEG_SOI:
+        raise ValueError("Invalid JPEG SOI marker")
+
+    pos = 2
+    n = len(raw)
+    while pos < n:
+        if raw[pos] != 0xFF:
+            raise ValueError(f"Expected JPEG marker prefix 0xFF at offset {pos}")
+        while pos < n and raw[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = raw[pos]
+        pos += 1
+
+        # Standalone markers without length field
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            if marker == 0xD9:
+                break
+            continue
+
+        if pos + 2 > n:
+            raise ValueError("Truncated JPEG segment length")
+        seg_len = struct.unpack(">H", raw[pos : pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            raise ValueError(f"Invalid JPEG segment length {seg_len} for marker 0x{marker:02x}")
+
+        if marker in (0xC0, 0xC2):
+            if seg_len < 7:
+                raise ValueError("Truncated JPEG SOF segment")
+            height, width = struct.unpack(">HH", raw[pos + 3 : pos + 7])
+            if width <= 0 or height <= 0:
+                raise ValueError(f"Invalid JPEG dimensions: {width}x{height}")
+            return {
+                "width": width,
+                "height": height,
+                "aspect": round(width / height, 4),
+                "bytes": len(raw),
+            }
+
+        if marker == 0xDA:
+            # Start of Scan; SOF must precede SOS in valid JPEGs.
+            break
+        pos += seg_len
+
+    raise ValueError("No SOF0/SOF2 frame header found in JPEG")
+
+
+def sample_orbit_resources(root_pid: int | None) -> dict[str, Any]:
+    """Sample process-tree RSS and orphan `orbit __session-host` count via `ps`."""
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid=,rss=,command="],
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return {
+            "root_pid": root_pid,
+            "total_rss_mb": 0.0,
+            "proc_count": 0,
+            "orphan_session_hosts": 0,
+        }
+
+    procs: dict[int, tuple[int, int, str]] = {}
+    children: dict[int, list[int]] = {}
+    orphan_session_hosts = 0
+
+    for line in out.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            rss_kb = int(parts[2])
+        except ValueError:
+            continue
+        cmd = parts[3]
+        procs[pid] = (ppid, rss_kb, cmd)
+        children.setdefault(ppid, []).append(pid)
+        if "__session-host" in cmd and "orbit" in cmd:
+            orphan_session_hosts += 1
+
+    if root_pid is None:
+        return {
+            "root_pid": None,
+            "total_rss_mb": 0.0,
+            "proc_count": 0,
+            "orphan_session_hosts": orphan_session_hosts,
+        }
+
+    visited: set[int] = set()
+    stack = [root_pid]
+    total_rss_kb = 0
+    while stack:
+        cur = stack.pop()
+        if cur in visited or cur not in procs:
+            continue
+        visited.add(cur)
+        total_rss_kb += procs[cur][1]
+        for child in children.get(cur, ()):
+            if child not in visited:
+                stack.append(child)
+
+    return {
+        "root_pid": root_pid,
+        "total_rss_mb": round(total_rss_kb / 1024.0, 2),
+        "proc_count": len(visited),
+        "orphan_session_hosts": orphan_session_hosts,
+    }
+
+
+def default_seed_files() -> dict[str, str]:
+    """Build deterministic `ui-preferences.json` and `agent-access.json` for 4 Spaces."""
+    ui_prefs = {
+        "version": 1,
+        "current_space": 0,
+        "spaces": [
+            {"id": 1, "name": "Personal"},
+            {"id": 2, "name": "Work", "profile": "work-profile"},
+            {"id": 3, "name": "Private", "profile": "private-profile"},
+            {"id": 4, "name": "Guarded"},
+        ],
+    }
+    agent_access = {
+        "version": 1,
+        "spaces": {
+            "1": "allowed",
+            "2": "allowed",
+            "3": "none",
+            "4": "ask",
+        },
+    }
+    return {
+        "ui-preferences.json": json.dumps(ui_prefs, indent=2),
+        "agent-access.json": json.dumps(agent_access, indent=2),
+    }
+
+
+def _locate_cli(bundle: pathlib.Path) -> pathlib.Path:
+    candidates = [
+        bundle.resolve() / "Contents/MacOS/orbit",
+        ROOT / "target/debug/orbit",
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    which = shutil.which("orbit")
+    if which:
+        return pathlib.Path(which)
+    raise HarnessError(
+        f"Orbit CLI not found in {candidates[0]} or {candidates[1]}. Run `just bundle` first."
+    )
+
+
+def _default_cli_socket_path() -> pathlib.Path | None:
+    override = os.environ.get("ORBIT_DEV_CLI_SOCKET")
+    if override:
+        return pathlib.Path(override)
+    home = os.environ.get("HOME")
+    if not home:
+        return None
+    return pathlib.Path(home) / SUPPORT_DIR / "cli.sock"
+
+
+@dataclass
+class VerifyContext:
+    mcp: McpClient
+    srv: FixtureServer
+    cli: CliClient | None
+    app: OrbitAppRunner | None
+    cli_bin: pathlib.Path
+    live: bool
+    profile: str
+    max_rss_growth_mb: float
+    root_pid: int | None = None
+    metrics: dict[str, list[float]] = field(default_factory=dict)
+    metric_bytes: dict[str, list[int]] = field(default_factory=dict)
+    resources: dict[str, Any] = field(default_factory=dict)
+
+    def record_metric(self, name: str, elapsed_ms: float, raw_bytes: int | None = None) -> None:
+        self.metrics.setdefault(name, []).append(elapsed_ms)
+        if raw_bytes is not None:
+            self.metric_bytes.setdefault(name, []).append(raw_bytes)
+
+
+def _poll_until(
+    fn: Callable[[], Any],
+    predicate: Callable[[Any], bool],
+    timeout: float = 10.0,
+    interval: float = 0.1,
+    label: str = "condition",
+) -> Any:
+    deadline = time.monotonic() + timeout
+    last_val: Any = None
+    while time.monotonic() < deadline:
+        last_val = fn()
+        if predicate(last_val):
+            return last_val
+        time.sleep(interval)
+    raise CheckFailed(f"Timed out waiting for {label} (last={last_val!r})")
+
+
+def _close_tab_quietly(mcp: McpClient, tab_id: str) -> None:
+    try:
+        mcp.call_tool("close_tab", {"tab": tab_id})
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Suite: agent
+# ---------------------------------------------------------------------------
+
+
+def check_agent_handshake_and_tools(ctx: VerifyContext) -> None:
+    tools = ctx.mcp.list_tools()
+    by_name = {t["name"]: t for t in tools}
+    missing = EXPECTED_TOOLS - set(by_name)
+    if missing:
+        raise CheckFailed(f"Missing expected MCP tools: {sorted(missing)}")
+    release_schema = by_name["release"].get("inputSchema", {}).get("properties", {})
+    if "close" not in release_schema:
+        raise CheckFailed(f"`release` tool schema missing `close` parameter: {release_schema!r}")
+    if "keep" not in release_schema:
+        raise CheckFailed(f"`release` tool schema missing `keep` parameter: {release_schema!r}")
+    open_schema = by_name["open"].get("inputSchema", {}).get("properties", {})
+    for param in ("name", "profile"):
+        if param not in open_schema:
+            raise CheckFailed(f"`open` tool schema missing `{param}` parameter: {open_schema!r}")
+
+
+def check_agent_core_interaction(ctx: VerifyContext) -> None:
+    ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
+    snap_res, _, _ = ctx.mcp.call_tool("snapshot")
+    snap = require_ok(snap_res, "snapshot /basic")
+    ref_name = find_ref(snap, "Name")
+    ref_email = find_ref(snap, "Email")
+    ref_role = find_ref(snap, "Role")
+    ref_submit = find_ref(snap, "Submit Form")
+
+    require_ok(ctx.mcp.call_tool("type", {"ref": ref_name, "text": "Ada", "clear": True})[0], "type name")
+    require_ok(
+        ctx.mcp.call_tool("type", {"ref": ref_email, "text": "ada@orbit.dev", "clear": True})[0],
+        "type email",
+    )
+    require_ok(ctx.mcp.call_tool("select", {"ref": ref_role, "values": ["admin"]})[0], "select role")
+    click_res, click_ms, _ = ctx.mcp.call_tool("click", {"ref": ref_submit})
+    require_ok(click_res, "click submit")
+    ctx.record_metric("click", click_ms)
+
+    read_txt = require_ok(ctx.mcp.call_tool("read")[0], "read /basic")
+    if "Submitted: Ada | ada@orbit.dev | admin" not in read_txt:
+        raise CheckFailed(f"Expected form submission text in read output:\n{read_txt}")
+
+    # Batch + SPA async wait
+    ensure_tab(ctx.mcp, ctx.srv.url("/spa"))
+    spa_snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /spa")
+    load_ref = find_ref(spa_snap, "Load Async")
+    batch_res, _, _ = ctx.mcp.call_tool(
+        "batch",
+        {
+            "steps": [
+                {"tool": "click", "args": {"ref": load_ref}},
+                {"tool": "wait", "args": {"for": "text", "value": "Ready Now", "timeout_ms": 5000}},
+            ],
+            "then_snapshot": True,
+        },
+    )
+    batch_txt = require_ok(batch_res, "batch /spa")
+    if "Ready Now" not in batch_txt:
+        raise CheckFailed(f"Expected 'Ready Now' in batch then_snapshot:\n{batch_txt[:600]}")
+
+
+def check_agent_script_and_parallel(ctx: VerifyContext) -> None:
+    urls = [
+        ctx.srv.url("/basic"),
+        ctx.srv.url("/page2"),
+        ctx.srv.url("/spa"),
+        ctx.srv.url("/long"),
+    ]
+    code = f"""
+const urls = {json.dumps(urls)};
+const pages = await Promise.all(urls.map(u => orbit.open(u)));
+try {{
+  const snaps = await Promise.all(pages.map(p => p.snapshot()));
+  return JSON.stringify(snaps.map(s => s.length));
+}} finally {{
+  await Promise.all(pages.map(p => p.close().catch(() => null)));
+}}
+"""
+    res, elapsed_ms, raw_bytes = ctx.mcp.call_tool("script", {"code": code}, timeout=30.0)
+    txt = require_ok(res, "script parallel 4 tabs")
+    ctx.record_metric("script_parallel_4", elapsed_ms, raw_bytes)
+    try:
+        lengths = json.loads(txt)
+    except Exception as exc:
+        raise CheckFailed(f"script_parallel_4 returned invalid JSON: {txt!r}") from exc
+    if not isinstance(lengths, list) or len(lengths) != 4 or any(n <= 0 for n in lengths):
+        raise CheckFailed(f"Expected 4 non-empty snapshots from parallel script, got: {lengths!r}")
+
+
+def check_agent_safety_and_edge_flows(ctx: VerifyContext) -> None:
+    # 1. Secret fields must never leak into snapshots.
+    ensure_tab(ctx.mcp, ctx.srv.url("/secrets"))
+    secret_snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /secrets")
+    for secret in ("s3cr3t-pass", "987654", "4111222233334444"):
+        if secret in secret_snap:
+            raise CheckFailed(f"Secret value {secret!r} leaked into snapshot:\n{secret_snap}")
+
+    # 2. TOCTOU click must re-read live geometry after hover-triggered 150ms shift.
+    ensure_tab(ctx.mcp, ctx.srv.url("/toctou"))
+    toctou_snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /toctou")
+    real_ref = find_ref(toctou_snap, "Real Target")
+    require_ok(ctx.mcp.call_tool("hover", {"ref": real_ref})[0], "hover /toctou")
+    # Fixture shifts #moving-btn 150ms after mouseenter; wait past shift to test TOCTOU protection.
+    time.sleep(0.22)
+    require_ok(ctx.mcp.call_tool("click", {"ref": real_ref})[0], "click /toctou")
+    toctou_txt = require_ok(ctx.mcp.call_tool("read")[0], "read /toctou")
+    if "HIT_REAL" not in toctou_txt or "HIT_DECOY" in toctou_txt:
+        raise CheckFailed(f"TOCTOU click failed (expected HIT_REAL only): {toctou_txt!r}")
+
+    # 3. JS alert dialog handling + <input type="file"> role/non-blocking guard.
+    ensure_tab(ctx.mcp, ctx.srv.url("/traps"))
+    require_ok(
+        ctx.mcp.call_tool(
+            "eval",
+            {
+                "expression": (
+                    "setTimeout(() => {"
+                    "  window.alert('TRAP_ALERT');"
+                    "  document.getElementById('trap-out').textContent = 'ALERT_DONE';"
+                    "}, 20); true"
+                )
+            },
+        )[0],
+        "schedule alert",
+    )
+    time.sleep(0.15)
+    require_ok(ctx.mcp.call_tool("dialog", {"accept": True})[0], "accept dialog")
+    require_ok(
+        ctx.mcp.call_tool("wait", {"for": "text", "value": "ALERT_DONE", "timeout_ms": 5000})[0],
+        "wait ALERT_DONE",
+    )
+    require_ok(
+        ctx.mcp.call_tool(
+            "eval",
+            {
+                "expression": (
+                    "const f = document.getElementById('trap-file');"
+                    "f.style.display = 'inline-block';"
+                    "f.setAttribute('aria-label', 'Direct File Input');"
+                    "true"
+                )
+            },
+        )[0],
+        "reveal trap-file input",
+    )
+    traps_snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /traps")
+    file_line = next((line for line in traps_snap.splitlines() if "Direct File Input" in line), "")
+    if not file_line or "textbox" in file_line:
+        raise CheckFailed(f"Expected <input type='file'> as button (not textbox): {file_line!r}")
+    find_ref(traps_snap, "Direct File Input", role="button")
+    pick_ref = find_ref(traps_snap, "Pick File")
+    require_ok(ctx.mcp.call_tool("click", {"ref": pick_ref}, timeout=10.0)[0], "click Pick File")
+    eval_txt = require_ok(ctx.mcp.call_tool("eval", {"expression": "1 + 1"}, timeout=10.0)[0], "eval after file chooser")
+    if "2" not in eval_txt:
+        raise CheckFailed(f"eval(1+1) after file chooser click failed: {eval_txt!r}")
+
+    # 4. Shadow DOM, same-origin iframe, and cross-origin OOPIF must all surface in snapshot.
+    ensure_tab(ctx.mcp, ctx.srv.url("/iframe-shadow"))
+    frame_snap = require_ok(
+        ctx.mcp.call_tool("snapshot", {"interactive": False})[0],
+        "snapshot /iframe-shadow",
+    )
+    for label in ("Shadow Action", "Same Origin Iframe", "Cross Origin OOPIF"):
+        if label not in frame_snap:
+            raise CheckFailed(f"Missing {label!r} in /iframe-shadow snapshot:\n{frame_snap}")
+
+
+def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
+    if ctx.live or ctx.app is None or ctx.cli is None:
+        raise SkipCheck("requires isolated mode with dev_verify")
+
+    cli = ctx.cli
+    # Step 1: NoAccess space must refuse take_over.
+    cli.call("dev_verify_set_space_access", {"space": 1, "level": "none"})
+    try:
+        with ctx.app.mcp_client() as mcp_refuse:
+            mcp_refuse.initialize(client_name="orbit-verify-takeover-refuse")
+            refuse_res, _, _ = mcp_refuse.call_tool(
+                "take_over", {"reason": "Verify refusal on NoAccess space"}
+            )
+            refuse_txt = result_text(refuse_res)
+            if not refuse_res.get("isError") or "refused" not in refuse_txt.lower():
+                raise CheckFailed(
+                    f"Expected take_over refusal on NoAccess space, got isError={refuse_res.get('isError')!r} text={refuse_txt!r}"
+                )
+    finally:
+        cli.call("dev_verify_set_space_access", {"space": 1, "level": "allowed"})
+
+    # Step 2: Allowed human Space accepts take_over, supports native NSView snapshot/screenshot,
+    # refuses switch_space, protects pre-existing user tabs, and cleanly detaches on release.
+    with ctx.app.mcp_client() as mcp_take:
+        mcp_take.initialize(client_name="orbit-verify-takeover")
+        require_ok(
+            mcp_take.call_tool("take_over", {"reason": "Verify native NSView takeover"})[0],
+            "take_over allowed space",
+        )
+        try:
+            tabs_txt = require_ok(mcp_take.call_tool("tabs")[0], "take_over tabs")
+            pre_existing_tabs = list(dict.fromkeys(re.findall(r"\b((?:w\d+-)?t\d+)\b", tabs_txt)))
+
+            open_txt = require_ok(
+                mcp_take.call_tool("open", {"url": ctx.srv.url("/basic"), "new_tab": True})[0],
+                "take_over open /basic",
+            )
+            agent_tab = parse_tab_id(open_txt)
+            snap = require_ok(
+                mcp_take.call_tool("snapshot", {"tab": agent_tab})[0],
+                "take_over snapshot /basic",
+            )
+            if "Submit Form" not in snap:
+                raise CheckFailed(f"take_over snapshot missing expected content:\n{snap}")
+
+            ss_res, _, _ = mcp_take.call_tool("screenshot", {"tab": agent_tab})
+            require_ok(ss_res, "take_over screenshot")
+            b64, mime = result_image_b64(ss_res)
+            raw = base64.b64decode(b64) if b64 else b""
+            if not (raw.startswith(PNG_MAGIC) or raw.startswith(JPEG_SOI)):
+                raise CheckFailed(f"take_over screenshot invalid bytes (mime={mime}, len={len(raw)})")
+
+            sw_res, _, _ = mcp_take.call_tool(
+                "switch_space", {"space": "agents", "reason": "should refuse"}
+            )
+            sw_txt = result_text(sw_res)
+            if not sw_res.get("isError") or "refused" not in sw_txt.lower():
+                raise CheckFailed(f"Expected switch_space refusal on taken-over window: {sw_txt!r}")
+
+            if pre_existing_tabs:
+                close_user_res, _, _ = mcp_take.call_tool("close_tab", {"tab": pre_existing_tabs[0]})
+                if not close_user_res.get("isError"):
+                    raise CheckFailed(
+                        f"Expected close_tab refusal for pre-existing user tab {pre_existing_tabs[0]!r}"
+                    )
+
+            require_ok(
+                mcp_take.call_tool("close_tab", {"tab": agent_tab})[0],
+                "take_over close agent-opened tab",
+            )
+        finally:
+            try:
+                mcp_take.call_tool("release", {"summary": "done verifying takeover"})
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Suite: space
+# ---------------------------------------------------------------------------
+
+
+def check_space_visibility_and_acl(ctx: VerifyContext) -> None:
+    ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
+    spaces_txt = require_ok(ctx.mcp.call_tool("spaces")[0], "spaces")
+    if "Agents" not in spaces_txt:
+        raise CheckFailed(f"Expected 'Agents' in spaces output:\n{spaces_txt}")
+
+    bad_sw, _, _ = ctx.mcp.call_tool(
+        "switch_space", {"space": "nonexistent-verify-space", "reason": "verify acl"}
+    )
+    if not bad_sw.get("isError"):
+        raise CheckFailed(f"Expected nonexistent space switch to fail, got: {result_text(bad_sw)!r}")
+
+    if ctx.live:
+        return
+
+    for expected in ("Personal", "Work", "Guarded"):
+        if expected not in spaces_txt:
+            raise CheckFailed(f"Expected seeded space {expected!r} in spaces output:\n{spaces_txt}")
+    if "Private" in spaces_txt:
+        raise CheckFailed(f"NoAccess space 'Private' leaked into spaces output:\n{spaces_txt}")
+
+    priv_sw, _, _ = ctx.mcp.call_tool("switch_space", {"space": "Private", "reason": "verify deny"})
+    if not priv_sw.get("isError"):
+        raise CheckFailed("Expected switch_space to Private (level=none) to be refused")
+
+
+def check_space_profile_cookie_isolation(ctx: VerifyContext) -> None:
+    if ctx.live:
+        raise SkipCheck("skipped in --live mode (mutates space cookies)")
+
+    try:
+        # 1. Enter Personal (main profile) and set cookie
+        sw1, sw1_ms, _ = ctx.mcp.call_tool(
+            "switch_space", {"space": "Personal", "reason": "verify cookie isolation"}
+        )
+        require_ok(sw1, "switch_space Personal")
+        ctx.record_metric("space_switch", sw1_ms)
+
+        ensure_tab(ctx.mcp, ctx.srv.url("/cookie?set=personal_tok"))
+        txt_p = require_ok(ctx.mcp.call_tool("read")[0], "read Personal /cookie?set")
+        if "COOKIE_VAL=personal_tok" not in txt_p:
+            raise CheckFailed(f"Expected COOKIE_VAL=personal_tok in Personal:\n{txt_p}")
+
+        # 2. Switch to Work (work-profile) -> must NOT see Personal's cookie
+        sw2, sw2_ms, _ = ctx.mcp.call_tool(
+            "switch_space", {"space": "Work", "reason": "verify work profile isolation"}
+        )
+        require_ok(sw2, "switch_space Work")
+        ctx.record_metric("space_switch", sw2_ms)
+
+        ensure_tab(ctx.mcp, ctx.srv.url("/cookie"))
+        txt_w0 = require_ok(ctx.mcp.call_tool("read")[0], "read Work /cookie")
+        if "COOKIE_VAL=NONE" not in txt_w0:
+            raise CheckFailed(f"Cookie leaked from Personal into Work profile:\n{txt_w0}")
+
+        # Set a distinct cookie in Work
+        ensure_tab(ctx.mcp, ctx.srv.url("/cookie?set=work_tok"))
+        txt_w1 = require_ok(ctx.mcp.call_tool("read")[0], "read Work /cookie?set")
+        if "COOKIE_VAL=work_tok" not in txt_w1:
+            raise CheckFailed(f"Expected COOKIE_VAL=work_tok in Work:\n{txt_w1}")
+
+        # 3. Return to Personal -> Personal's cookie must remain intact
+        sw3, sw3_ms, _ = ctx.mcp.call_tool(
+            "switch_space", {"space": "Personal", "reason": "verify personal cookie persisted"}
+        )
+        require_ok(sw3, "switch_space Personal again")
+        ctx.record_metric("space_switch", sw3_ms)
+
+        ensure_tab(ctx.mcp, ctx.srv.url("/cookie"))
+        txt_p2 = require_ok(ctx.mcp.call_tool("read")[0], "read Personal /cookie after Work")
+        if "COOKIE_VAL=personal_tok" not in txt_p2:
+            raise CheckFailed(f"Personal cookie did not persist cleanly:\n{txt_p2}")
+
+        # 4. Switch to Agents (isolated agents-profile) -> open a fresh tab so we don't
+        # reuse a pre-existing Main-profile tab that was stashed before switch_space.
+        sw4, _, _ = ctx.mcp.call_tool(
+            "switch_space", {"space": "Agents", "reason": "return to Agents space"}
+        )
+        require_ok(sw4, "switch_space Agents")
+        open_a_txt = require_ok(
+            ctx.mcp.call_tool("open", {"url": ctx.srv.url("/cookie"), "new_tab": True})[0],
+            "open Agents /cookie",
+        )
+        agents_tab = parse_tab_id(open_a_txt)
+        try:
+            txt_a = require_ok(
+                ctx.mcp.call_tool("read", {"tab": agents_tab})[0], "read Agents /cookie"
+            )
+            if "COOKIE_VAL=NONE" not in txt_a:
+                raise CheckFailed(f"Cookie leaked into Agents space:\n{txt_a}")
+        finally:
+            _close_tab_quietly(ctx.mcp, agents_tab)
+    finally:
+        try:
+            ctx.mcp.call_tool("switch_space", {"space": "Agents", "reason": "cleanup"})
+        except Exception:
+            pass
+
+
+def check_space_ask_flow(ctx: VerifyContext) -> None:
+    if ctx.live or ctx.cli is None:
+        raise SkipCheck("requires isolated dev-verify mode")
+
+    cli = ctx.cli
+    ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
+    cli.call("dev_verify_set_space_access", {"space": 4, "level": "ask"})
+    try:
+        # 1. Deny ("no")
+        deny_box: list[Any] = []
+
+        def _req_deny() -> None:
+            deny_box.append(
+                ctx.mcp.call_tool(
+                    "switch_space", {"space": "Guarded", "reason": "verify ask deny"}, timeout=15.0
+                )[0]
+            )
+
+        t1 = threading.Thread(target=_req_deny, daemon=True)
+        t1.start()
+        _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            lambda st: any(w.get("asking_space_id") == 4 for w in st.get("agent_windows", [])),
+            timeout=10.0,
+            label="asking_space_id == 4 (deny)",
+        )
+        ans_no = cli.call("dev_verify_answer_ask", {"grant": "no", "space_id": 4})
+        if not ans_no.get("answered"):
+            raise CheckFailed(f"Expected answered=true for grant=no, got: {ans_no!r}")
+        t1.join(timeout=10.0)
+        if not deny_box or not deny_box[0].get("isError"):
+            raise CheckFailed(f"Expected switch_space to fail after grant=no, got: {deny_box!r}")
+
+        # 2. Allow once ("once")
+        allow_box: list[Any] = []
+
+        def _req_allow() -> None:
+            allow_box.append(
+                ctx.mcp.call_tool(
+                    "switch_space", {"space": "Guarded", "reason": "verify ask once"}, timeout=15.0
+                )[0]
+            )
+
+        t2 = threading.Thread(target=_req_allow, daemon=True)
+        t2.start()
+        _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            lambda st: any(w.get("asking_space_id") == 4 for w in st.get("agent_windows", [])),
+            timeout=10.0,
+            label="asking_space_id == 4 (once)",
+        )
+        ans_once = cli.call("dev_verify_answer_ask", {"grant": "once", "space_id": 4})
+        if not ans_once.get("answered"):
+            raise CheckFailed(f"Expected answered=true for grant=once, got: {ans_once!r}")
+        t2.join(timeout=10.0)
+        if not allow_box:
+            raise CheckFailed("switch_space thread did not complete after grant=once")
+        require_ok(allow_box[0], "switch_space Guarded (grant=once)")
+
+        state = cli.call("dev_verify_state", {})
+        if not any(w.get("in_space") == 4 for w in state.get("agent_windows", [])):
+            raise CheckFailed(f"Expected agent window in_space=4, got: {state.get('agent_windows')!r}")
+    finally:
+        try:
+            ctx.mcp.call_tool("switch_space", {"space": "Agents", "reason": "cleanup"})
+        except Exception:
+            pass
+        try:
+            cli.call("dev_verify_set_space_access", {"space": 4, "level": "ask"})
+        except Exception:
+            pass
+
+
+def check_space_live_revocation(ctx: VerifyContext) -> None:
+    if ctx.live or ctx.cli is None:
+        raise SkipCheck("requires isolated dev-verify mode")
+
+    cli = ctx.cli
+    cli.call("dev_verify_set_space_access", {"space": 2, "level": "allowed"})
+    try:
+        require_ok(
+            ctx.mcp.call_tool("switch_space", {"space": "Work", "reason": "verify revocation"})[0],
+            "switch_space Work",
+        )
+        ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
+        state_before = cli.call("dev_verify_state", {})
+        if not any(w.get("in_space") == 2 for w in state_before.get("agent_windows", [])):
+            raise CheckFailed(f"Expected agent window in_space=2 before revocation: {state_before!r}")
+
+        # Revoke Work live
+        cli.call("dev_verify_set_space_access", {"space": 2, "level": "none"})
+        _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            lambda st: all(w.get("in_space") != 2 for w in st.get("agent_windows", [])),
+            timeout=5.0,
+            label="agent ejected from revoked space 2",
+        )
+
+        spaces_txt = require_ok(ctx.mcp.call_tool("spaces")[0], "spaces after revocation")
+        if "Work" in spaces_txt:
+            raise CheckFailed(f"Revoked space 'Work' still listed in spaces:\n{spaces_txt}")
+
+        sw_again, _, _ = ctx.mcp.call_tool(
+            "switch_space", {"space": "Work", "reason": "verify revoked"}
+        )
+        if not sw_again.get("isError"):
+            raise CheckFailed("Expected switch_space to revoked Work to be refused")
+    finally:
+        try:
+            cli.call("dev_verify_set_space_access", {"space": 2, "level": "allowed"})
+        except Exception:
+            pass
+        try:
+            ctx.mcp.call_tool("switch_space", {"space": "Agents", "reason": "cleanup"})
+        except Exception:
+            pass
+
+
+def check_space_overview_and_preview(ctx: VerifyContext) -> None:
+    if ctx.live or ctx.cli is None or ctx.app is None:
+        raise SkipCheck("requires isolated dev-verify mode")
+
+    cli = ctx.cli
+    app = ctx.app
+    cli.call("dev_verify_open_in_normal", {"url": ctx.srv.url("/visual-red")})
+    time.sleep(0.5)
+
+    try:
+        t0 = time.perf_counter()
+        tog = cli.call("dev_verify_toggle_overview", {"open": True})
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        ctx.record_metric("overview_toggle", elapsed_ms)
+        if not (tog.get("spaces_overview") or tog.get("overview_opening")):
+            raise CheckFailed(f"Expected overview opening/open, got: {tog!r}")
+
+        state = _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            lambda st: any(
+                w.get("spaces_overview") and not w.get("overview_opening")
+                for w in st.get("normal_windows", [])
+            ),
+            timeout=10.0,
+            label="spaces_overview open and settled",
+        )
+        normal = state["normal_windows"][0]
+        active_id = normal["active_space_id"]
+
+        # Wait briefly for preview file to flush to disk if still encoding
+        def _active_space_info() -> dict[str, Any]:
+            st = cli.call("dev_verify_state", {})
+            for s in st["normal_windows"][0].get("spaces", []):
+                if s.get("id") == active_id:
+                    return s
+            return {}
+
+        space_info = _poll_until(
+            _active_space_info,
+            lambda s: bool(s.get("preview_file_exists")) and int(s.get("preview_file_bytes", 0)) > 0,
+            timeout=10.0,
+            label=f"space {active_id} preview file on disk",
+        )
+        preview_path = app.profile / "space-previews" / f"{active_id}.jpg"
+        if not preview_path.exists():
+            raise CheckFailed(f"Expected preview file at {preview_path} (state={space_info!r})")
+        jpg_info = analyze_jpeg_header(preview_path.read_bytes())
+        if jpg_info["width"] <= 0 or jpg_info["height"] <= 0 or jpg_info["bytes"] <= 0:
+            raise CheckFailed(f"Invalid space preview JPEG header: {jpg_info!r}")
+    finally:
+        try:
+            cli.call("dev_verify_toggle_overview", {"open": False})
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Suite: defect
+# ---------------------------------------------------------------------------
+
+
+def check_defect_ephemeral_cleanup(ctx: VerifyContext) -> None:
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as temp_mcp:
+        temp_mcp.initialize(client_name="orbit-verify-ephemeral")
+        open_res, _, _ = temp_mcp.call_tool("open", {"url": ctx.srv.url("/basic")})
+        require_ok(open_res, "ephemeral open /basic")
+
+        before_windows = None
+        if ctx.cli is not None:
+            before_windows = len(ctx.cli.call("dev_verify_state", {}).get("agent_windows", []))
+
+        rel_res, _, _ = temp_mcp.call_tool(
+            "release", {"summary": "ephemeral cleanup test", "close": True}
+        )
+        rel_txt = require_ok(rel_res, "release close=true")
+        if "closed" not in rel_txt.lower() and "done" not in rel_txt.lower():
+            raise CheckFailed(f"Unexpected release(close=true) output: {rel_txt!r}")
+
+        if ctx.cli is not None and before_windows is not None:
+            _poll_until(
+                lambda: len(ctx.cli.call("dev_verify_state", {}).get("agent_windows", [])),
+                lambda count: count < before_windows,
+                timeout=5.0,
+                label="ephemeral agent window closed",
+            )
+
+
+def check_defect_agent_space_lifecycle(ctx: VerifyContext) -> None:
+    if ctx.live or ctx.cli is None:
+        raise SkipCheck("requires isolated dev-verify mode")
+
+    cli = ctx.cli
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+
+    def _spaces_from_state(st: dict[str, Any]) -> list[dict[str, Any]]:
+        normals = st.get("normal_windows", [])
+        if not normals:
+            return []
+        return list(normals[0].get("spaces", []))
+
+    def _find_space(st: dict[str, Any], space_id: int) -> dict[str, Any] | None:
+        for space in _spaces_from_state(st):
+            if space.get("id") == space_id:
+                return space
+        return None
+
+    base_state = cli.call("dev_verify_state", {})
+    base_normal_count = len(base_state.get("normal_windows", []))
+    base_space_ids = {s["id"] for s in _spaces_from_state(base_state)}
+
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_a:
+        mcp_a.initialize(client_name="orbit-space-a")
+
+        # 1. Natural naming & unified in-window Space
+        require_ok(
+            mcp_a.call_tool("open", {"url": ctx.srv.url("/basic"), "name": "Research Task"})[0],
+            "space-a open Research Task",
+        )
+        st_a = cli.call("dev_verify_state", {})
+        if len(st_a.get("normal_windows", [])) != base_normal_count:
+            raise CheckFailed(
+                f"Expected agent task to reuse existing normal window ({base_normal_count}), "
+                f"got {len(st_a.get('normal_windows', []))}"
+            )
+        new_spaces_a = [s for s in _spaces_from_state(st_a) if s["id"] not in base_space_ids]
+        if len(new_spaces_a) != 1:
+            raise CheckFailed(f"Expected 1 new in-window Space for mcp_a, got: {new_spaces_a!r}")
+        space_a = new_spaces_a[0]
+        space_a_id = space_a["id"]
+        if space_a.get("name") != "Research Task" or str(space_a.get("name", "")).startswith(
+            "Agent · "
+        ):
+            raise CheckFailed(
+                f"Expected natural space name 'Research Task' (no 'Agent · ' prefix), got: {space_a!r}"
+            )
+        if space_a.get("ownership") != "agent":
+            raise CheckFailed(
+                f"Expected ownership == 'agent' for mcp_a space, got: {space_a!r}"
+            )
+        if not any(
+            w.get("name") == "orbit-space-a" and w.get("mode") == "space"
+            for w in st_a.get("agent_windows", [])
+        ):
+            raise CheckFailed(
+                f"Expected orbit-space-a in mode='space', got: {st_a.get('agent_windows')!r}"
+            )
+
+        # 2. Default release() (keep: []) auto-destroys empty task Space
+        rel_a, _, _ = mcp_a.call_tool("release", {"summary": "done a"})
+        require_ok(rel_a, "release default auto-destroy")
+        _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            lambda st: _find_space(st, space_a_id) is None,
+            timeout=5.0,
+            label=f"mcp_a space {space_a_id} auto-destroyed on default release",
+        )
+
+        # 3. Selective release({ keep: [tab2] }) graduates Space to persistent User Space
+        open_k1 = require_ok(
+            mcp_a.call_tool("open", {"url": ctx.srv.url("/basic"), "name": "Keep Result"})[0],
+            "space-a open Keep Result tab1",
+        )
+        tab1 = parse_tab_id(open_k1)
+        open_k2 = require_ok(
+            mcp_a.call_tool("open", {"url": ctx.srv.url("/page2")})[0],
+            "space-a open Keep Result tab2",
+        )
+        tab2 = parse_tab_id(open_k2)
+        if tab1 == tab2:
+            raise CheckFailed(f"Expected two distinct tabs for Keep Result, both got {tab1!r}")
+
+        st_keep_before = cli.call("dev_verify_state", {})
+        new_keep_spaces = [
+            s for s in _spaces_from_state(st_keep_before) if s["id"] not in base_space_ids
+        ]
+        if len(new_keep_spaces) != 1:
+            raise CheckFailed(
+                f"Expected 1 new Space for Keep Result, got: {new_keep_spaces!r}"
+            )
+        keep_space_id = new_keep_spaces[0]["id"]
+        if new_keep_spaces[0].get("name") != "Keep Result":
+            raise CheckFailed(
+                f"Expected space name 'Keep Result', got: {new_keep_spaces[0]!r}"
+            )
+
+        rel_keep, _, _ = mcp_a.call_tool("release", {"summary": "kept", "keep": [tab2]})
+        require_ok(rel_keep, "release selective keep=[tab2]")
+
+        def _is_graduated(st: dict[str, Any]) -> bool:
+            sp = _find_space(st, keep_space_id)
+            if sp is None:
+                return False
+            return (
+                sp.get("ownership") == "user"
+                and sp.get("tab_count") == 1
+                and sp.get("is_agent") is False
+                and all(w.get("name") != "orbit-space-a" for w in st.get("agent_windows", []))
+            )
+
+        st_keep_after = _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            _is_graduated,
+            timeout=5.0,
+            label=f"space {keep_space_id} graduated to persistent user Space with 1 kept tab",
+        )
+        graduated = _find_space(st_keep_after, keep_space_id)
+        if graduated is None or graduated.get("name") != "Keep Result":
+            raise CheckFailed(
+                f"Expected graduated Space {keep_space_id} named 'Keep Result', got: {graduated!r}"
+            )
+
+    # 4. Disconnect auto-destroys empty task Space
+    before_b_ids = {s["id"] for s in _spaces_from_state(cli.call("dev_verify_state", {}))}
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_b:
+        mcp_b.initialize(client_name="orbit-space-b")
+        require_ok(mcp_b.call_tool("open", {"url": ctx.srv.url("/page2")})[0], "space-b open")
+        st_b = cli.call("dev_verify_state", {})
+        new_spaces_b = [s for s in _spaces_from_state(st_b) if s["id"] not in before_b_ids]
+        if len(new_spaces_b) != 1:
+            raise CheckFailed(f"Expected 1 new Space for mcp_b, got: {new_spaces_b!r}")
+        space_b_id = new_spaces_b[0]["id"]
+        if new_spaces_b[0].get("ownership") != "agent":
+            raise CheckFailed(
+                f"Expected ownership == 'agent' for mcp_b space, got: {new_spaces_b[0]!r}"
+            )
+
+    # Exiting mcp_b without calling release must auto-destroy mcp_b's Space on disconnect.
+    _poll_until(
+        lambda: cli.call("dev_verify_state", {}),
+        lambda st: _find_space(st, space_b_id) is None,
+        timeout=5.0,
+        label=f"mcp_b space {space_b_id} auto-destroyed on disconnect",
+    )
+
+
+def _wait_for_paint(mcp: McpClient) -> None:
+    require_ok(
+        mcp.call_tool(
+            "eval",
+            {
+                "expression": (
+                    "new Promise((resolve) => "
+                    "requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))"
+                )
+            },
+        )[0],
+        "wait for 2 animation frames",
+    )
+    time.sleep(0.08)
+
+
+def check_defect_osr_frame_integrity(ctx: VerifyContext) -> None:
+    # 1. Red page
+    ensure_tab(ctx.mcp, ctx.srv.url("/visual-red"))
+    require_ok(
+        ctx.mcp.call_tool("wait", {"for": "text", "value": "VISUAL_RED", "timeout_ms": 5000})[0],
+        "wait VISUAL_RED",
+    )
+    _wait_for_paint(ctx.mcp)
+    res_red, ms_red, raw_red_bytes = ctx.mcp.call_tool("screenshot", {"format": "png"})
+    require_ok(res_red, "screenshot /visual-red")
+    ctx.record_metric("screenshot_png", ms_red, raw_red_bytes)
+    b64_red, _ = result_image_b64(res_red)
+    if not b64_red:
+        raise CheckFailed("screenshot /visual-red returned no image")
+    red_stats = analyze_png_rgb(base64.b64decode(b64_red))
+    if red_stats["is_blank"]:
+        raise CheckFailed(f"/visual-red OSR frame is blank: {red_stats!r}")
+    if red_stats["mean_r"] <= red_stats["mean_b"] + 40.0:
+        raise CheckFailed(f"/visual-red frame not predominantly red: {red_stats!r}")
+
+    # 2. Blue page
+    ensure_tab(ctx.mcp, ctx.srv.url("/visual-blue"))
+    require_ok(
+        ctx.mcp.call_tool("wait", {"for": "text", "value": "VISUAL_BLUE", "timeout_ms": 5000})[0],
+        "wait VISUAL_BLUE",
+    )
+    _wait_for_paint(ctx.mcp)
+    res_blue, ms_blue, raw_blue_bytes = ctx.mcp.call_tool("screenshot", {"format": "png"})
+    require_ok(res_blue, "screenshot /visual-blue")
+    ctx.record_metric("screenshot_png", ms_blue, raw_blue_bytes)
+    b64_blue, _ = result_image_b64(res_blue)
+    if not b64_blue:
+        raise CheckFailed("screenshot /visual-blue returned no image")
+    blue_stats = analyze_png_rgb(base64.b64decode(b64_blue))
+    if blue_stats["is_blank"]:
+        raise CheckFailed(f"/visual-blue OSR frame is blank: {blue_stats!r}")
+    if blue_stats["mean_b"] <= blue_stats["mean_r"] + 40.0:
+        raise CheckFailed(f"/visual-blue frame not predominantly blue: {blue_stats!r}")
+
+
+def check_defect_cache_coherence(ctx: VerifyContext) -> None:
+    ensure_tab(ctx.mcp, ctx.srv.url("/cache-mutate"))
+    snap0_res, _, _ = ctx.mcp.call_tool("snapshot")
+    snap0 = require_ok(snap0_res, "initial snapshot /cache-mutate")
+    mutate_ref = find_ref(snap0, "Mutate DOM")
+
+    # Repeat snapshot -> cached hit
+    for _ in range(3):
+        c_res, c_ms, c_bytes = ctx.mcp.call_tool("snapshot")
+        require_ok(c_res, "cached snapshot /cache-mutate")
+        ctx.record_metric("snapshot_cached", c_ms, c_bytes)
+
+    # Mutate #1 -> must immediately invalidate dirty_epoch cache
+    require_ok(ctx.mcp.call_tool("click", {"ref": mutate_ref})[0], "click Mutate DOM #1")
+    u1_res, u1_ms, u1_bytes = ctx.mcp.call_tool("snapshot")
+    snap1 = require_ok(u1_res, "uncached snapshot after mutate #1")
+    ctx.record_metric("snapshot_uncached", u1_ms, u1_bytes)
+    if "Mutated Action 1" not in snap1:
+        raise CheckFailed(f"Stale snapshot cache: 'Mutated Action 1' missing:\n{snap1[:600]}")
+
+    # Mutate #2 -> verify second invalidation
+    mutate_ref2 = find_ref(snap1, "Mutate DOM")
+    require_ok(ctx.mcp.call_tool("click", {"ref": mutate_ref2})[0], "click Mutate DOM #2")
+    u2_res, u2_ms, u2_bytes = ctx.mcp.call_tool("snapshot")
+    snap2 = require_ok(u2_res, "uncached snapshot after mutate #2")
+    ctx.record_metric("snapshot_uncached", u2_ms, u2_bytes)
+    if "Mutated Action 2" not in snap2:
+        raise CheckFailed(f"Stale snapshot cache: 'Mutated Action 2' missing:\n{snap2[:600]}")
+
+
+def check_defect_stealth_and_tamper(ctx: VerifyContext) -> None:
+    # 1. Stealth audit
+    ensure_tab(ctx.mcp, ctx.srv.url("/stealth"))
+    snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /stealth")
+    btn_ref = find_ref(snap, "Run Stealth Action")
+    require_ok(ctx.mcp.call_tool("click", {"ref": btn_ref})[0], "click Run Stealth Action")
+    require_ok(
+        ctx.mcp.call_tool("wait", {"for": "text", "value": "STEALTH_ACTION_OK", "timeout_ms": 5000})[0],
+        "wait STEALTH_ACTION_OK",
+    )
+    audit_txt = require_ok(
+        ctx.mcp.call_tool("eval", {"expression": "window.runStealthAudit()"})[0],
+        "eval runStealthAudit",
+    )
+    audit = json.loads(audit_txt)
+    if audit.get("webdriver") is not False:
+        raise CheckFailed(f"navigator.webdriver leak: {audit!r}")
+    if audit.get("leakPrepare") is not False or audit.get("leakErrorStack") is not False:
+        raise CheckFailed(f"Error stack leak detected: {audit!r}")
+    if audit.get("suspectGlobals") != []:
+        raise CheckFailed(f"Suspect globals exposed: {audit.get('suspectGlobals')!r}")
+    if audit.get("hasChrome") is not True:
+        raise CheckFailed(f"window.chrome missing: {audit!r}")
+
+    # 2. Tamper resilience + password redaction
+    ensure_tab(ctx.mcp, ctx.srv.url("/tamper"))
+    t_snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /tamper")
+    if "top-secret-999" in t_snap:
+        raise CheckFailed("Password value leaked in /tamper snapshot")
+    t_ref = find_ref(t_snap, "Survive Tamper")
+    require_ok(ctx.mcp.call_tool("click", {"ref": t_ref})[0], "click Survive Tamper")
+    t_read = require_ok(ctx.mcp.call_tool("read")[0], "read /tamper")
+    if "TAMPER_CLICKED" not in t_read:
+        raise CheckFailed(f"Tampered page click did not register:\n{t_read}")
+
+
+def check_defect_cycle_leak_probe(ctx: VerifyContext) -> None:
+    cycles = 6 if ctx.profile == "quick" else 15
+    pages = ["/basic", "/spa", "/visual-red"]
+
+    # 1 warmup cycle so spare renderer pools are initialized before sampling baseline.
+    warm_open, _, _ = ctx.mcp.call_tool("open", {"url": ctx.srv.url(pages[0])})
+    warm_tab = parse_tab_id(require_ok(warm_open, "cycle warmup open"))
+    try:
+        require_ok(ctx.mcp.call_tool("snapshot", {"tab": warm_tab})[0], "cycle warmup snapshot")
+    finally:
+        _close_tab_quietly(ctx.mcp, warm_tab)
+    time.sleep(0.3)
+
+    start_res = sample_orbit_resources(ctx.root_pid)
+    for i in range(cycles):
+        url = ctx.srv.url(pages[i % len(pages)])
+        open_res, _, _ = ctx.mcp.call_tool("open", {"url": url})
+        tab_id = parse_tab_id(require_ok(open_res, f"cycle {i} open"))
+        try:
+            require_ok(ctx.mcp.call_tool("snapshot", {"tab": tab_id})[0], f"cycle {i} snapshot")
+        finally:
+            _close_tab_quietly(ctx.mcp, tab_id)
+
+    # Allow closed Chromium renderer processes to finish async teardown before sampling end RSS.
+    time.sleep(0.5)
+    end_res = sample_orbit_resources(ctx.root_pid)
+    rss_delta = round(end_res["total_rss_mb"] - start_res["total_rss_mb"], 2)
+    ctx.resources = {
+        "cycles": cycles,
+        "rss_start_mb": start_res["total_rss_mb"],
+        "rss_end_mb": end_res["total_rss_mb"],
+        "rss_delta_mb": rss_delta,
+        "proc_count": end_res["proc_count"],
+        "orphan_session_hosts": end_res["orphan_session_hosts"],
+    }
+
+    if not ctx.live and end_res["orphan_session_hosts"] > 0:
+        raise CheckFailed(
+            f"Found {end_res['orphan_session_hosts']} orphan `orbit __session-host` process(es)"
+        )
+    if ctx.live and end_res["orphan_session_hosts"] > start_res["orphan_session_hosts"]:
+        raise CheckFailed(
+            f"Orphan session hosts grew from {start_res['orphan_session_hosts']} "
+            f"to {end_res['orphan_session_hosts']}"
+        )
+    if ctx.root_pid is not None and rss_delta > ctx.max_rss_growth_mb:
+        raise CheckFailed(
+            f"RSS grew by {rss_delta:.1f} MB over {cycles} cycles "
+            f"(limit: {ctx.max_rss_growth_mb:.1f} MB; "
+            f"{start_res['total_rss_mb']:.1f} -> {end_res['total_rss_mb']:.1f} MB)"
+        )
+
+
+VerifyCheckFn = Callable[[VerifyContext], None]
+
+VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
+    "agent": [
+        ("agent-handshake-and-tools", check_agent_handshake_and_tools),
+        ("agent-core-interaction", check_agent_core_interaction),
+        ("agent-script-and-parallel", check_agent_script_and_parallel),
+        ("agent-safety-and-edge-flows", check_agent_safety_and_edge_flows),
+        ("agent-takeover-lifecycle", check_agent_takeover_lifecycle),
+    ],
+    "space": [
+        ("space-visibility-and-acl", check_space_visibility_and_acl),
+        ("space-profile-cookie-isolation", check_space_profile_cookie_isolation),
+        ("space-ask-flow", check_space_ask_flow),
+        ("space-live-revocation", check_space_live_revocation),
+        ("space-overview-and-preview", check_space_overview_and_preview),
+    ],
+    "defect": [
+        ("defect-ephemeral-cleanup", check_defect_ephemeral_cleanup),
+        ("defect-agent-space-lifecycle", check_defect_agent_space_lifecycle),
+        ("defect-osr-frame-integrity", check_defect_osr_frame_integrity),
+        ("defect-cache-coherence", check_defect_cache_coherence),
+        ("defect-stealth-and-tamper", check_defect_stealth_and_tamper),
+        ("defect-cycle-leak-probe", check_defect_cycle_leak_probe),
+    ],
+}
+
+
+def parse_suite_selection(suite_arg: str | None) -> list[str]:
+    if not suite_arg:
+        return list(ALL_SUITES)
+    selected: list[str] = []
+    for raw in suite_arg.split(","):
+        name = raw.strip().lower()
+        if not name:
+            continue
+        if name not in VERIFY_SUITES:
+            raise HarnessError(f"Unknown verify suite {name!r}; expected subset of {list(ALL_SUITES)}")
+        if name not in selected:
+            selected.append(name)
+    if not selected:
+        raise HarnessError("No verify suites selected")
+    return selected
+
+
+def _format_perf_table(metrics: dict[str, Any], resources: dict[str, Any]) -> str:
+    lines = [
+        "",
+        "Performance Summary:",
+        f"{'Metric':<22} {'Runs':>5} {'P50':>10} {'P95':>10} {'Payload':>10}",
+        "-" * 61,
+    ]
+    for key in PERF_METRIC_KEYS:
+        if key not in metrics:
+            continue
+        m = metrics[key]
+        payload = f"{m['payload_bytes_p50']}B" if "payload_bytes_p50" in m else "-"
+        lines.append(
+            f"{key:<22} {m['runs']:>5} {m['p50_ms']:>8.2f}ms {m['p95_ms']:>8.2f}ms {payload:>10}"
+        )
+    if resources:
+        lines.append(
+            f"Resources: RSS {resources.get('rss_start_mb', 0.0):.1f} MB -> "
+            f"{resources.get('rss_end_mb', 0.0):.1f} MB "
+            f"(delta {resources.get('rss_delta_mb', 0.0):+.1f} MB, "
+            f"procs={resources.get('proc_count', 0)}, "
+            f"orphan_session_hosts={resources.get('orphan_session_hosts', 0)})"
+        )
+    return "\n".join(lines)
+
+
+def _run_selected_checks(
+    ctx: VerifyContext,
+    suites: list[str],
+    only: set[str],
+    skip: set[str],
+    verbose: bool,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for suite_name in suites:
+        for name, fn in VERIFY_SUITES[suite_name]:
+            if only and name not in only:
+                continue
+            if name in skip:
+                results.append(
+                    {"suite": suite_name, "name": name, "status": SKIPPED, "elapsed_ms": 0.0, "detail": "skipped by --skip"}
+                )
+                print(f"[{SKIPPED:<5}] {name:<32}     0.0ms  skipped by --skip")
+                continue
+
+            t0 = time.perf_counter()
+            detail = ""
+            try:
+                fn(ctx)
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                status = OK
+            except SkipCheck as exc:
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                detail = str(exc)
+                status = SKIPPED
+            except Exception as exc:
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+                status = FAILED
+                if verbose:
+                    traceback.print_exc()
+
+            results.append(
+                {
+                    "suite": suite_name,
+                    "name": name,
+                    "status": status,
+                    "elapsed_ms": round(elapsed, 2),
+                    "detail": detail,
+                }
+            )
+            print(f"[{status:<5}] {name:<32} {elapsed:7.1f}ms  {detail}")
+    return results
+
+
+def run_verify(args: argparse.Namespace) -> int:
+    suites = parse_suite_selection(getattr(args, "suite", None))
+    if getattr(args, "list", False):
+        for suite_name in suites:
+            for name, _ in VERIFY_SUITES[suite_name]:
+                print(f"{suite_name}:{name}")
+        return 0
+
+    only = set(getattr(args, "only", None) or [])
+    skip = set(getattr(args, "skip", None) or [])
+    profile = getattr(args, "profile", "quick")
+    live = bool(getattr(args, "live", False))
+    max_rss_growth_mb = float(getattr(args, "max_rss_growth_mb", 150.0))
+    verbose = bool(getattr(args, "verbose", False))
+
+    results: list[dict[str, Any]] = []
+    metrics_summary: dict[str, Any] = {}
+    resources_summary: dict[str, Any] = {}
+    out_dir: pathlib.Path | None = None
+    had_failure = True
+    cleaned_up = False
+
+    try:
+        try:
+            with FixtureServer() as srv:
+                if live:
+                    cli_bin = _locate_cli(args.bundle)
+                    live_cli: CliClient | None = None
+                    root_pid: int | None = None
+                    sock_candidate = _default_cli_socket_path()
+                    if sock_candidate and sock_candidate.exists():
+                        try:
+                            c = CliClient(sock_candidate).connect()
+                            c.hello()
+                            if c.supports_dev_verify():
+                                st = c.call("dev_verify_state", {})
+                                root_pid = st.get("pid") if isinstance(st, dict) else None
+                                live_cli = c
+                            else:
+                                c.close()
+                        except Exception:
+                            pass
+                    try:
+                        with McpClient([str(cli_bin), "mcp"], env=dict(os.environ)) as mcp:
+                            mcp.initialize(client_name="orbit-verify-live")
+                            ctx = VerifyContext(
+                                mcp=mcp,
+                                srv=srv,
+                                cli=live_cli,
+                                app=None,
+                                cli_bin=cli_bin,
+                                live=True,
+                                profile=profile,
+                                max_rss_growth_mb=max_rss_growth_mb,
+                                root_pid=root_pid,
+                            )
+                            try:
+                                results = _run_selected_checks(ctx, suites, only, skip, verbose)
+                            finally:
+                                try:
+                                    mcp.call_tool("release", {"summary": "orbit verify", "close": True})
+                                except Exception:
+                                    pass
+                            metrics_summary = {
+                                k: summarize_samples(v, ctx.metric_bytes.get(k))
+                                for k, v in ctx.metrics.items()
+                            }
+                            resources_summary = ctx.resources
+                    finally:
+                        if live_cli is not None:
+                            live_cli.close()
+                else:
+                    out_dir = pathlib.Path(tempfile.mkdtemp(prefix="orbit-verify-"))
+                    with OrbitAppRunner(
+                        args.bundle,
+                        out_dir,
+                        extra_env={"ORBIT_DEV_VERIFY": "1"},
+                        keep_scratch=bool(getattr(args, "keep_scratch", False)),
+                        seed_files=default_seed_files(),
+                    ) as app:
+                        with CliClient(app.cli_sock_path) as cli:
+                            cli.hello()
+                            if not cli.supports_dev_verify():
+                                raise HarnessError(
+                                    "Orbit did not enable dev_verify_* methods on cli.sock "
+                                    "(ORBIT_DEV_VERIFY=1 required)"
+                                )
+                            state = cli.call("dev_verify_state", {})
+                            root_pid = state.get("pid") if isinstance(state, dict) else (
+                                app.proc.pid if app.proc else None
+                            )
+                            with app.mcp_client() as mcp:
+                                mcp.initialize(client_name="orbit-verify")
+                                ctx = VerifyContext(
+                                    mcp=mcp,
+                                    srv=srv,
+                                    cli=cli,
+                                    app=app,
+                                    cli_bin=app.cli,
+                                    live=False,
+                                    profile=profile,
+                                    max_rss_growth_mb=max_rss_growth_mb,
+                                    root_pid=root_pid,
+                                )
+                                try:
+                                    results = _run_selected_checks(ctx, suites, only, skip, verbose)
+                                finally:
+                                    try:
+                                        mcp.call_tool("release", {"summary": "orbit verify", "close": True})
+                                    except Exception:
+                                        pass
+                                metrics_summary = {
+                                    k: summarize_samples(v, ctx.metric_bytes.get(k))
+                                    for k, v in ctx.metrics.items()
+                                }
+                                resources_summary = ctx.resources
+        except HarnessError as exc:
+            print(f"HARNESS ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        counts = {s: sum(1 for r in results if r["status"] == s) for s in (OK, FAILED, SKIPPED)}
+        had_failure = counts[FAILED] > 0
+    finally:
+        if out_dir is not None and not bool(getattr(args, "keep_scratch", False)) and not had_failure:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            cleaned_up = True
+
+    print(_format_perf_table(metrics_summary, resources_summary))
+    if live:
+        log_note = " (live)"
+    elif cleaned_up:
+        log_note = " (logs cleaned up)"
+    elif out_dir:
+        log_note = f" (logs: {out_dir})"
+    else:
+        log_note = ""
+    print(f"\nVerify summary: ok={counts[OK]} FAIL={counts[FAILED]} skip={counts[SKIPPED]}{log_note}")
+
+    report = {
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "mode": "verify",
+        "profile": profile,
+        "live": live,
+        "suites": suites,
+        "summary": counts,
+        "checks": results,
+        "metrics": metrics_summary,
+        "resources": resources_summary,
+    }
+
+    if getattr(args, "out", None):
+        out_path = pathlib.Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"Report written to {out_path}")
+
+    compare_ok = True
+    if getattr(args, "compare", None):
+        base_path = pathlib.Path(args.compare)
+        baseline = json.loads(base_path.read_text(encoding="utf-8"))
+        reg_pct = float(getattr(args, "regression_pct", 20.0))
+        compare_ok, rows = compare_benchmarks(baseline, report, regression_pct=reg_pct)
+        print("\nComparison vs baseline:")
+        print(format_compare_table(rows, reg_pct))
+
+    if counts[FAILED] > 0 or not compare_ok:
+        return 1
+    return 0

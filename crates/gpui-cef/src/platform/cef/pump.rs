@@ -54,6 +54,12 @@ use super::{
 /// How often to drive CEF, in seconds. Roughly 60fps.
 const INTERVAL: f64 = 1. / 60.;
 
+/// How often to send off-screen begin-frames once a page is quiescent (not
+/// resizing, not loading, and no recent paint/input activity). Low enough to
+/// avoid pinning the GPU at 60Hz while still letting background timers / rAF
+/// wake promptly.
+const OSR_IDLE_INTERVAL: f64 = 0.125;
+
 /// How often to drive CEF once nothing has happened for [`IDLE_AFTER`]. With
 /// `external_message_pump`, Chromium asks for the pump through
 /// `on_schedule_message_pump_work` whenever it has work, delayed work
@@ -426,8 +432,10 @@ extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info:
     for view in views {
         crate::panics::guard("a page's events", || tick_view(&view));
         check_after_panics(Some(&view.cx));
-        // Off-screen pages draw only when the pump sends a begin-frame.
-        frames_wanted |= view.accelerated && !view.shared.is_windowed();
+        // Off-screen pages draw only when the pump sends a begin-frame. Keep
+        // the pump at 60Hz while an off-screen page is active; once quiescent,
+        // let the pump slow down too.
+        frames_wanted |= view.accelerated && !view.shared.is_windowed() && view.shared.osr_active();
     }
 
     if !frames_wanted {
@@ -617,8 +625,10 @@ fn tick_off_screen(view: &View) {
     let catching_up = view.accelerated && view.shared.resize_in_flight();
     let pace = if catching_up {
         CATCH_UP_INTERVAL
-    } else {
+    } else if view.shared.osr_active() {
         INTERVAL
+    } else {
+        OSR_IDLE_INTERVAL
     };
     if view.accelerated && (resized || view.shared.begin_frame_due(pace)) {
         if let Some(host) = view.shared.host() {

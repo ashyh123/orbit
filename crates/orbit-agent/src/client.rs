@@ -190,7 +190,7 @@ fn not_reachable(path: &Path, error: &io::Error) -> Error {
     let message = match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             "Orbit isn't running, or agents are turned off. Ask the person to open Orbit and \
-             turn on Settings › Agents › Let agents use Orbit."
+             turn on Settings › Experimental › Let agents use Orbit."
                 .to_string()
         }
         io::ErrorKind::PermissionDenied => format!(
@@ -323,7 +323,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            error.message.contains("Settings › Agents"),
+            error.message.contains("Settings › Experimental"),
             "{}",
             error.message
         );

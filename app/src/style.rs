@@ -17,7 +17,9 @@ pub struct Palette {
     /// The opacity of the window's tint at its top and bottom: dense enough
     /// that text stays readable over any desktop, with just enough
     /// translucency that the blur still shows color from behind.
+    #[allow(dead_code)]
     pub tint_top_alpha: u32,
+    #[allow(dead_code)]
     pub tint_bottom_alpha: u32,
     pub glass: u32,
     pub glass_hover: u32,
@@ -48,48 +50,48 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    tint_top_alpha: 0xd9,
-    tint_bottom_alpha: 0xeb,
-    glass: 0xffffff0f,
-    glass_hover: 0xffffff1a,
-    glass_active: 0xffffff24,
-    glass_over_page: 0x242424e8,
-    menu: 0x272727ff,
-    stroke: 0xffffff17,
-    highlight: 0xffffff21,
-    shadow: 0x00000059,
-    raised_shadow: 0x0000001f,
-    floating_shadow: 0x00000066,
-    text: 0xf4f4f7ff,
-    text_dim: 0xffffff8f,
-    text_faint: 0xffffff4d,
-    accent: 0xf4f4f5ff,
-    on_accent: 0x151516ff,
-    selection: 0xffffff29,
+    tint_top_alpha: 0xff,
+    tint_bottom_alpha: 0xff,
+    glass: 0x262626ff,
+    glass_hover: 0x232323ff,
+    glass_active: 0x2a2a2aff,
+    glass_over_page: 0x1f1f1ff5,
+    menu: 0x262626ff,
+    stroke: 0x2e2e2eff,
+    highlight: 0xffffff0d,
+    shadow: 0x00000066,
+    raised_shadow: 0x00000024,
+    floating_shadow: 0x00000078,
+    text: 0xe8eaedff,
+    text_dim: 0x9aa0a6ff,
+    text_faint: 0x6e7378ff,
+    accent: 0x7b9cffff,
+    on_accent: 0x171717ff,
+    selection: 0x7b9cff38,
     danger: 0xff8f8fff,
 };
 
 /// Arc's light look: the active tab is a bright white pill on the tinted
 /// glass, and text is near black.
 pub const LIGHT: Palette = Palette {
-    tint_top_alpha: 0xc2,
-    tint_bottom_alpha: 0xd6,
-    glass: 0xffffff73,
-    glass_hover: 0xffffff8c,
-    glass_active: 0xffffffc7,
-    glass_over_page: 0xf8f8f8f0,
-    menu: 0xfbfbfbff,
-    stroke: 0x0000000f,
-    highlight: 0xffffffb3,
-    shadow: 0x0000002e,
-    raised_shadow: 0x00000014,
-    floating_shadow: 0x00000038,
-    text: 0x1b1c22ff,
-    text_dim: 0x1b1c22a6,
-    text_faint: 0x1b1c2266,
-    accent: 0x1c1c1eff,
+    tint_top_alpha: 0xff,
+    tint_bottom_alpha: 0xff,
+    glass: 0xffffffff,
+    glass_hover: 0xe8eaeef5,
+    glass_active: 0xe5e7ebff,
+    glass_over_page: 0xfffffff5,
+    menu: 0xffffffff,
+    stroke: 0xe2e5eaff,
+    highlight: 0xffffff80,
+    shadow: 0x00000024,
+    raised_shadow: 0x00000012,
+    floating_shadow: 0x00000030,
+    text: 0x18191cff,
+    text_dim: 0x5f6368ff,
+    text_faint: 0x8b919aff,
+    accent: 0x3b82f6ff,
     on_accent: 0xffffffff,
-    selection: 0x1b1c2224,
+    selection: 0x3b82f628,
     danger: 0xd43c3cff,
 };
 
@@ -135,6 +137,38 @@ pub fn colors() -> &'static Palette {
         &DARK
     } else {
         &LIGHT
+    }
+}
+
+pub fn rail_bg() -> u32 {
+    if is_dark() {
+        0x171717ff
+    } else {
+        0xf1f2f4ff
+    }
+}
+
+pub fn canvas_bg() -> u32 {
+    if is_dark() {
+        0x1f1f1fff
+    } else {
+        0xffffffff
+    }
+}
+
+pub fn pill_active_bg() -> u32 {
+    if is_dark() {
+        0x2a2a2aff
+    } else {
+        0xe5e7ebff
+    }
+}
+
+pub fn ring_active() -> u32 {
+    if is_dark() {
+        0x8a8f98ff
+    } else {
+        0x4b5563ff
     }
 }
 
@@ -299,57 +333,14 @@ fn backdrop_glow(theme: &SpaceTheme, width: f32, height: f32) -> (u32, u32, f32,
     }
 }
 
-/// The window's background for a space, Arc's way: a gradient between the
-/// theme's first two colors, a soft glow (lighter for one color, the third
-/// color for three), and a fine grain over it all. `size` is the window's.
-pub fn space_backdrop(theme: &SpaceTheme, size: gpui::Size<gpui::Pixels>) -> Div {
-    let p = colors();
-    let (top, bottom) = theme.tint();
-    let (width, height) = (f32::from(size.width), f32::from(size.height));
-    let glow = |rgb: u32, alpha: u32, x: f32, y: f32, radius: f32| {
-        // A blurred shadow of an empty circle is a soft blob of color.
-        div()
-            .absolute()
-            .left(px(x - radius))
-            .top(px(y - radius))
-            .size(px(radius * 2.))
-            .rounded_full()
-            .shadow(vec![BoxShadow::new(
-                px(0.),
-                px(0.),
-                rgba(rgb << 8 | alpha).into(),
-            )
-            .blur_radius(px(radius))])
-    };
-    let (rgb, alpha, x, y, radius) = backdrop_glow(theme, width, height);
-    let glow = glow(rgb, alpha, x, y, radius);
+/// The window's background for a space.
+pub fn space_backdrop(_theme: &SpaceTheme, _size: gpui::Size<gpui::Pixels>) -> Div {
     div()
         .absolute()
         .top_0()
         .left_0()
         .size_full()
-        .overflow_hidden()
-        .bg(gpui::linear_gradient(
-            150.,
-            gpui::linear_color_stop(rgba(top << 8 | p.tint_top_alpha), 0.),
-            gpui::linear_color_stop(rgba(bottom << 8 | p.tint_bottom_alpha), 1.),
-        ))
-        .child(glow)
-        // Without the grain a little of it stays, too faint to see as grain:
-        // a dark gradient has only a handful of shades to cross the window
-        // with, and they show as bands, in arcs where the glow is.
-        .child(grain(
-            size,
-            if theme.grain {
-                if is_dark() {
-                    0.045
-                } else {
-                    0.06
-                }
-            } else {
-                DITHER
-            },
-        ))
+        .bg(rgba(canvas_bg()))
 }
 
 /// How strong the grain is when it only breaks up the bands of a gradient.
@@ -420,13 +411,13 @@ pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
-pub const SIDEBAR_WIDTH: f32 = 248.;
+pub const SIDEBAR_WIDTH: f32 = 216.;
 /// Where the traffic lights sit: the close button's top left corner.
-pub const TRAFFIC_LIGHTS_ORIGIN: (f32, f32) = (20., 19.);
+pub const TRAFFIC_LIGHTS_ORIGIN: (f32, f32) = (14., 15.);
 /// Height of the strip the traffic lights sit in.
-pub const TITLEBAR_HEIGHT: f32 = 52.;
+pub const TITLEBAR_HEIGHT: f32 = 44.;
 /// Room left of the titlebar controls for the traffic lights.
-pub const TRAFFIC_LIGHTS_WIDTH: f32 = 84.;
+pub const TRAFFIC_LIGHTS_WIDTH: f32 = 76.;
 
 pub fn icon(name: &str, color: impl Into<Hsla>) -> impl IntoElement {
     svg()
@@ -615,6 +606,7 @@ pub fn floating_card_shadow() -> Vec<BoxShadow> {
 }
 
 /// A keycap, for shortcut hints.
+#[allow(dead_code)]
 pub fn key_hint(keys: &'static str) -> Div {
     div()
         .px(px(6.))

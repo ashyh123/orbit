@@ -3,6 +3,9 @@
 //! what the user picks.
 //!
 //! What is read here becomes, once the user asks for it:
+//! - cookies: login sessions decrypted from Chromium's `Cookies` (via its
+//!   macOS Login Keychain Safe Storage secret) or read from Firefox / Zen's
+//!   `cookies.sqlite`, then hot-injected into the target profile ([`cookies`]).
 //! - bookmarks: one pinned folder per profile, in the space showing, with the
 //!   bookmark folders inside it ([`bookmarks`]). Arc has no bookmarks to speak
 //!   of, so its sidebar comes instead, as spaces, pins, folders and favorites
@@ -20,10 +23,9 @@
 //!
 //! These files are private to each browser and change between versions, so
 //! everything here expects the unexpected: what it cannot read becomes a
-//! warning, and the rest carries on. Nothing here writes anything but the
-//! history database, and only when asked. Reading these folders needs no Full
-//! Disk Access, and no Keychain item is ever read: passwords and cookies stay
-//! where they are.
+//! warning, and the rest carries on. Reading these folders needs no Full Disk
+//! Access. A browser's Keychain Safe Storage item is read only when the user
+//! asks to import cookies from that browser; passwords stay where they are.
 
 use std::{
     collections::HashMap,
@@ -34,6 +36,7 @@ use serde_json::{json, Value};
 
 pub mod arc;
 pub mod bookmarks;
+pub mod cookies;
 pub mod extensions;
 pub mod firefox;
 pub mod history;
@@ -88,6 +91,13 @@ pub const BROWSERS: &[Browser] = &[
         key: "dia",
         name: "Dia",
         dir: "Dia/User Data",
+        is_arc: false,
+        is_firefox: false,
+    },
+    Browser {
+        key: "ego-lite",
+        name: "ego lite",
+        dir: "Citro Labs/ego lite",
         is_arc: false,
         is_firefox: false,
     },
@@ -298,7 +308,41 @@ pub const SAFARI: Browser = Browser {
     is_firefox: false,
 };
 
+/// A custom Chromium user-data folder picked by the user or passed via `--data-path`.
+pub const CUSTOM_CHROMIUM: Browser = Browser {
+    key: "custom",
+    name: "Custom Chromium",
+    dir: "",
+    is_arc: false,
+    is_firefox: false,
+};
+
 impl Browser {
+    /// macOS Login Keychain `(service, account)` used by this Chromium-family
+    /// browser to protect cookies. `None` for Gecko browsers (which store
+    /// cookies unencrypted in `cookies.sqlite`) and Safari.
+    pub fn keychain_item(&self) -> Option<(&'static str, &'static str)> {
+        if self.is_firefox || self.key == "safari" {
+            return None;
+        }
+        Some(match self.key {
+            "chrome" | "chrome-beta" | "chrome-dev" | "chrome-canary" => {
+                ("Chrome Safe Storage", "Chrome")
+            }
+            "arc" => ("Arc Safe Storage", "Arc"),
+            "dia" => ("Dia Safe Storage", "Dia"),
+            "ego-lite" => ("ego safe storage", "ego"),
+            "brave" | "brave-beta" | "brave-nightly" => ("Brave Safe Storage", "Brave"),
+            "edge" | "edge-beta" | "edge-dev" | "edge-canary" => {
+                ("Microsoft Edge Safe Storage", "Microsoft Edge")
+            }
+            "vivaldi" => ("Vivaldi Safe Storage", "Vivaldi"),
+            "opera" | "opera-gx" => ("Opera Safe Storage", "Opera"),
+            "comet" => ("Comet Safe Storage", "Comet"),
+            "yandex" => ("Yandex Safe Storage", "Yandex"),
+            _ => ("Chromium Safe Storage", "Chromium"),
+        })
+    }
     /// The app's name in an Applications folder.
     fn app(&self) -> &'static str {
         match self.key {
@@ -306,6 +350,7 @@ impl Browser {
             "safari" => "Safari.app",
             "chrome" => "Google Chrome.app",
             "dia" => "Dia.app",
+            "ego-lite" => "ego lite.app",
             "brave" => "Brave Browser.app",
             "helium" => "Helium.app",
             "edge" => "Microsoft Edge.app",
@@ -437,11 +482,17 @@ pub struct Source {
     /// Bookmarks, or for Arc the pinned tabs and favorites.
     pub bookmarks: usize,
     pub history: bool,
+    /// Whether this profile has a cookies database to import. Checked by file
+    /// presence only — Keychain is never touched during scanning.
+    pub cookies: bool,
     /// Extensions from the Web Store, which can come along. Always 0 for
     /// Firefox and Zen, whose add-ons are not Chrome extensions.
     pub extensions: usize,
     /// Arc's spaces in this profile. Always 0 for the others.
     pub spaces: usize,
+    /// True when macOS App Data privacy (`EPERM`) blocked reading this
+    /// browser's folder so the UI/CLI can prompt the user to grant access.
+    pub permission_denied: bool,
 }
 
 impl Source {
@@ -460,11 +511,15 @@ impl Source {
             "profile": self.profile,
             "bookmarks": self.bookmarks,
             "history": self.history,
+            "cookies": self.cookies,
             "extensions": self.extensions,
             "spaces": self.spaces,
         });
         if self.is_guided() {
             row["guided"] = true.into();
+        }
+        if self.permission_denied {
+            row["permissionDenied"] = true.into();
         }
         row
     }
@@ -569,6 +624,23 @@ pub fn scan_in(support: &Path) -> Vec<Source> {
         if !user_data.is_dir() {
             continue;
         }
+        if let Err(err) = std::fs::read_dir(&user_data) {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                sources.push(Source {
+                    id: format!("{}:permission-denied", browser.key),
+                    browser: *browser,
+                    profile: "Permission needed".into(),
+                    dir: user_data,
+                    bookmarks: 0,
+                    history: false,
+                    cookies: false,
+                    extensions: 0,
+                    spaces: 0,
+                    permission_denied: true,
+                });
+            }
+            continue;
+        }
         if browser.is_firefox {
             sources.extend(scan_firefox(browser, &user_data));
             continue;
@@ -615,15 +687,72 @@ pub fn scan_in(support: &Path) -> Vec<Source> {
                 browser: *browser,
                 profile,
                 history: path.join("History").is_file(),
+                cookies: cookies::chromium_db_path(&path).is_some(),
                 extensions: extensions::read_profile(&path).ids.len(),
                 dir: path,
                 bookmarks,
                 spaces,
+                permission_denied: false,
             };
-            if source.bookmarks > 0 || source.history || source.extensions > 0 || source.spaces > 0
+            if source.bookmarks > 0
+                || source.history
+                || source.cookies
+                || source.extensions > 0
+                || source.spaces > 0
             {
                 sources.push(source);
             }
+        }
+    }
+    sources
+}
+
+/// Scans an arbitrary Chromium `User Data` directory (picked by the user or
+/// supplied via `--data-path`). Uses `browser` (or [`CUSTOM_CHROMIUM`]) as its
+/// browser descriptor so Keychain lookup matches when a known browser key is
+/// given.
+pub fn scan_custom_chromium(user_data: &Path, browser: Option<Browser>) -> Vec<Source> {
+    if !user_data.is_dir() {
+        return Vec::new();
+    }
+    let browser = browser.unwrap_or(CUSTOM_CHROMIUM);
+    let names = read_small(&user_data.join("Local State"))
+        .map(|text| profile_names(&text))
+        .unwrap_or_default();
+    let mut dirs = profile_dirs(user_data, &names);
+    let flat = dirs.is_empty() && user_data.join("Preferences").is_file();
+    if flat {
+        dirs.push(String::new());
+    }
+    let mut sources = Vec::new();
+    for dir in dirs {
+        let path = if flat {
+            user_data.to_path_buf()
+        } else {
+            user_data.join(&dir)
+        };
+        let id_dir = if flat { "Default" } else { dir.as_str() };
+        let profile = names.get(&dir).cloned().unwrap_or_else(|| match id_dir {
+            "Default" => "Default".to_string(),
+            other => other.to_string(),
+        });
+        let bookmarks = bookmarks::read_profile(&path)
+            .and_then(Result::ok)
+            .map_or(0, |found| found.count);
+        let source = Source {
+            id: format!("custom:{}:{id_dir}", user_data.to_string_lossy()),
+            browser,
+            profile,
+            history: path.join("History").is_file(),
+            cookies: cookies::chromium_db_path(&path).is_some(),
+            extensions: extensions::read_profile(&path).ids.len(),
+            dir: path,
+            bookmarks,
+            spaces: 0,
+            permission_denied: false,
+        };
+        if source.bookmarks > 0 || source.history || source.cookies || source.extensions > 0 {
+            sources.push(source);
         }
     }
     sources
@@ -643,7 +772,8 @@ fn scan_firefox(browser: &Browser, user_data: &Path) -> Vec<Source> {
             }
             None => (0, false),
         };
-        if bookmarks > 0 || history {
+        let cookies = cookies::firefox_db_path(&profile.dir).is_some();
+        if bookmarks > 0 || history || cookies {
             sources.push(Source {
                 id: format!("{}:{}", browser.key, profile.id),
                 browser: *browser,
@@ -651,8 +781,10 @@ fn scan_firefox(browser: &Browser, user_data: &Path) -> Vec<Source> {
                 dir: profile.dir,
                 bookmarks,
                 history,
+                cookies,
                 extensions: 0,
                 spaces: 0,
+                permission_denied: false,
             });
         }
     }
@@ -674,8 +806,10 @@ pub fn safari_source() -> Source {
         dir: PathBuf::new(),
         bookmarks: 0,
         history: false,
+        cookies: false,
         extensions: 0,
         spaces: 0,
+        permission_denied: false,
     }
 }
 
@@ -688,19 +822,62 @@ pub fn scan() -> Vec<Source> {
     sources
 }
 
+/// Where imported data lands in Orbit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ImportPlacement {
+    /// Merge into the Space currently showing in the front window.
+    #[default]
+    CurrentSpace,
+    /// Create a dedicated Space (with its own Orbit profile) per source profile.
+    NewSpacePerProfile,
+    /// Merge into a specific existing Space by its numeric id.
+    ExistingSpace(u64),
+}
+
+impl ImportPlacement {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("current") {
+            "new-space" => Self::NewSpacePerProfile,
+            other => other
+                .strip_prefix("space:")
+                .and_then(|id| id.parse::<u64>().ok())
+                .map_or(Self::CurrentSpace, Self::ExistingSpace),
+        }
+    }
+}
+
 /// What the user asked to bring.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Choice {
     pub sources: Vec<String>,
     pub bookmarks: bool,
     pub history: bool,
+    pub cookies: bool,
     pub extensions: bool,
+    pub placement: ImportPlacement,
+    /// Extra custom Chromium User Data directories to include when scanning,
+    /// paired with an optional known browser key for Keychain Safe Storage lookup.
+    pub custom_dirs: Vec<(PathBuf, Option<String>)>,
 }
 
 impl Choice {
     /// From the page's `import-run` request. Anything missing is a no.
     pub fn from_request(request: &Value) -> Self {
         let flag = |key: &str| request[key].as_bool().unwrap_or(false);
+        let mut custom_dirs: Vec<(PathBuf, Option<String>)> = request["customDirs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| (PathBuf::from(s), None))
+            .collect();
+        if let Some(dir) = request["dataPath"].as_str().filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(dir);
+            if !custom_dirs.iter().any(|(existing, _)| *existing == path) {
+                custom_dirs.push((path, None));
+            }
+        }
         Self {
             sources: request["sources"]
                 .as_array()
@@ -711,21 +888,49 @@ impl Choice {
                 .collect(),
             bookmarks: flag("bookmarks"),
             history: flag("history"),
+            cookies: flag("cookies"),
             extensions: flag("extensions"),
+            placement: ImportPlacement::parse(request["placement"].as_str()),
+            custom_dirs,
         }
     }
+}
+
+/// A profile whose cookies are to be decrypted and injected.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CookiesFrom {
+    pub source_id: String,
+    pub dir: PathBuf,
+    pub label: String,
+    pub browser_name: &'static str,
+    pub keychain: Option<(&'static str, &'static str)>,
+    pub arc: Option<arc::ArcProfile>,
+    pub firefox: bool,
+}
+
+/// One chosen source profile's bookmarks and its display metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceBookmarks {
+    pub source_id: String,
+    pub space_name: String,
+    pub folder_name: String,
+    pub items: Vec<plan::Item>,
 }
 
 /// What a chosen profile has, read and ready to be planned.
 #[derive(Clone, Debug, Default)]
 pub struct Read {
-    /// Each Chromium, Firefox or Zen profile's bookmarks, and the folder name
-    /// they go under.
-    pub bookmarks: Vec<(String, Vec<plan::Item>)>,
+    /// Each Chromium, Firefox or Zen profile's bookmarks, with source metadata.
+    pub bookmarks: Vec<SourceBookmarks>,
+    /// All chosen non-Arc source profiles (used to plan Spaces even when
+    /// bookmarks are unchecked or empty, e.g. cookies-only into new-space).
+    pub source_spaces: Vec<(String, String)>,
     /// Arc's sidebar, cut down to the profiles chosen.
     pub arc: Option<arc::Sidebar>,
     /// Arc's profile names, by folder.
     pub arc_names: HashMap<String, String>,
+    /// Profile folders with cookies to import.
+    pub cookies: Vec<CookiesFrom>,
     /// Profile folders with a history to copy.
     pub history: Vec<HistoryFrom>,
     /// Web Store ids, each once.
@@ -736,6 +941,7 @@ pub struct Read {
 /// A profile whose history is to be copied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryFrom {
+    pub source_id: String,
     pub dir: PathBuf,
     /// What to call it in warnings.
     pub label: String,
@@ -759,6 +965,13 @@ pub fn read_chosen(sources: &[Source], choice: &Choice) -> Read {
                 read.warnings
                     .push("A browser profile that was picked is no longer there.".into());
             }
+            if let Some(src) = found.filter(|s| s.permission_denied) {
+                read.warnings.push(format!(
+                    "macOS blocked reading {}. Grant Full Disk Access to Orbit Browser in System Settings › Privacy & Security, then rescan.",
+                    src.browser.name
+                ));
+                return None;
+            }
             // Safari has no folder to read: it comes from its export, by its
             // own request.
             found.filter(|source| !source.is_guided())
@@ -774,17 +987,38 @@ pub fn read_chosen(sources: &[Source], choice: &Choice) -> Read {
     let mut arc_profiles = Vec::new();
     for source in &chosen {
         let label = source.label(alone(source));
+        let arc_profile = source.browser.is_arc.then(|| {
+            arc::ArcProfile::from_dir(source.id.split_once(':').map_or("Default", |(_, dir)| dir))
+        });
+        if !source.browser.is_arc {
+            read.source_spaces.push((source.id.clone(), label.clone()));
+        }
+        if choice.cookies && source.cookies {
+            read.cookies.push(CookiesFrom {
+                source_id: source.id.clone(),
+                dir: source.dir.clone(),
+                label: label.clone(),
+                browser_name: source.browser.name,
+                keychain: source.browser.keychain_item(),
+                arc: arc_profile.clone(),
+                firefox: source.browser.is_firefox,
+            });
+        }
         if choice.bookmarks && source.browser.is_arc {
-            arc_profiles.push(arc::ArcProfile::from_dir(
-                source.id.split_once(':').map_or("Default", |(_, dir)| dir),
-            ));
+            if let Some(profile) = arc_profile.clone() {
+                arc_profiles.push(profile);
+            }
         } else if choice.bookmarks && source.browser.is_firefox {
             match firefox::read_profile(&source.dir) {
                 Some(Ok((found, _))) => {
                     read.warnings.extend(found.warnings);
                     if !found.items.is_empty() {
-                        read.bookmarks
-                            .push((bookmarks::folder_name(&label), found.items));
+                        read.bookmarks.push(SourceBookmarks {
+                            source_id: source.id.clone(),
+                            space_name: label.clone(),
+                            folder_name: bookmarks::folder_name(&label),
+                            items: found.items,
+                        });
                     }
                 }
                 Some(Err(error)) => read.warnings.push(format!("{label}: {error}.")),
@@ -795,8 +1029,12 @@ pub fn read_chosen(sources: &[Source], choice: &Choice) -> Read {
                 Some(Ok(found)) => {
                     read.warnings.extend(found.warnings);
                     if !found.items.is_empty() {
-                        read.bookmarks
-                            .push((bookmarks::folder_name(&label), found.items));
+                        read.bookmarks.push(SourceBookmarks {
+                            source_id: source.id.clone(),
+                            space_name: label.clone(),
+                            folder_name: bookmarks::folder_name(&label),
+                            items: found.items,
+                        });
                     }
                 }
                 Some(Err(error)) => read.warnings.push(format!("{label}: {error}.")),
@@ -804,10 +1042,8 @@ pub fn read_chosen(sources: &[Source], choice: &Choice) -> Read {
             }
         }
         if choice.history && source.history {
-            let arc_profile = source.browser.is_arc.then(|| {
-                arc::ArcProfile::from_dir(source.id.split_once(':').map_or("Default", |(_, d)| d))
-            });
             read.history.push(HistoryFrom {
+                source_id: source.id.clone(),
                 dir: source.dir.clone(),
                 label: label.clone(),
                 arc: arc_profile,

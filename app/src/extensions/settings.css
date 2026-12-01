@@ -48,3 +48,69 @@ body { display: flex; flex-direction: column; }
 /* What to copy has the card's whole width, under the words about it. */
 #agent-setup { flex-wrap: wrap; }
 #agent-setup .command { flex: 0 0 100%; box-sizing: border-box; margin-top: 0; }
+
+/* Import tab */
+.group-bar {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  margin-bottom: 8px;
+}
+.group-bar h2.group { margin: 0; }
+.group-actions { display: flex; gap: 6px; }
+.badge {
+  display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 5px;
+  font-size: 11px; font-weight: 500; color: var(--dim);
+  background: var(--hover); border: 1px solid var(--stroke); vertical-align: 1px;
+}
+.import-browser-group + .import-browser-group { border-top: 1px solid var(--stroke); }
+.import-browser-head {
+  display: flex; align-items: center; gap: 10px; padding: 12px 0 6px;
+}
+.import-browser-icon, .import-browser-initial {
+  width: 24px; height: 24px; flex: none; border-radius: 6px;
+}
+.import-browser-initial {
+  display: grid; place-items: center; background: var(--hover);
+  font-size: 12px; font-weight: 600; color: var(--text);
+}
+.import-browser-name { font-weight: 500; flex: 1; min-width: 0; }
+.import-browser-meta { font-size: 12px; color: var(--dim); }
+.import-profile-list { padding: 0 0 8px 34px; display: flex; flex-direction: column; gap: 4px; }
+.import-profile-row {
+  display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 8px;
+  cursor: pointer; transition: background 0.12s;
+}
+.import-profile-row:hover { background: var(--hover); }
+.import-profile-row input[type="checkbox"] {
+  margin: 0; accent-color: var(--accent); cursor: pointer;
+}
+.import-profile-title { font-size: 13px; font-weight: 500; }
+.import-profile-desc { font-size: 12px; color: var(--dim); margin-left: auto; text-align: right; }
+.link-btn { padding: 2px 0; color: var(--dim); font-size: 12.5px; }
+.link-btn:hover { background: none; color: var(--text); }
+.safari-guide {
+  padding: 12px 0 14px; border-top: 1px solid var(--stroke);
+}
+.safari-steps { margin: 6px 0 10px; padding-left: 18px; font-size: 12.5px; color: var(--dim); }
+.safari-steps li + li { margin-top: 3px; }
+.safari-actions { display: flex; align-items: center; gap: 10px; }
+.import-progress-card { margin-top: 16px; padding-top: 8px; padding-bottom: 12px; }
+.import-step-row {
+  display: flex; align-items: center; gap: 10px; padding: 7px 0; font-size: 13px;
+}
+.import-step-row + .import-step-row { border-top: 1px solid var(--stroke); }
+.import-step-mark { width: 16px; text-align: center; flex: none; font-weight: 600; }
+.import-step-row[data-state="done"] .import-step-mark { color: #2e9e5b; }
+.import-step-row[data-state="warning"] .import-step-mark { color: #c77d19; }
+.import-step-row[data-state="error"] .import-step-mark { color: var(--danger); }
+.import-step-row[data-state="running"] .import-step-mark { color: var(--accent); }
+.import-step-row[data-state="pending"] .import-step-mark { color: var(--dim); }
+.import-step-label { font-weight: 500; }
+.import-step-detail { margin-left: auto; color: var(--dim); font-size: 12px; text-align: right; }
+.import-summary { margin-top: 8px; }
+.import-warnings { margin: 8px 0 0; padding-left: 18px; color: var(--dim); font-size: 12px; }
+.import-warnings li + li { margin-top: 3px; }
+.import-done-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.import-footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  margin-top: 18px;
+}

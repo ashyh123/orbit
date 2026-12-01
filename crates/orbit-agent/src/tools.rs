@@ -79,30 +79,42 @@ fn element() -> Value {
     })
 }
 
+fn then_snapshot() -> Value {
+    json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Return a fresh snapshot after the action.",
+    })
+}
+
 /// What `orbit mcp` tells the agent when it connects, before any tool is
 /// called.
 pub const INSTRUCTIONS: &str = "\
 Orbit is the person's web browser. These tools let you use it.
 
-- You work in a window of your own, which Orbit opens the first time you call `open`. The person can watch it: a strip at its top says what you are doing, and a cursor shows where you click. If they close it, those calls answer `stopped` from then on.
-- If the person presses Take over (or Esc) in your window, calls that use it answer `paused` until they press Hand back. Tell them what you were doing and wait; take a new snapshot when you go on.
-- The loop: `snapshot` gives the page as a list of elements with refs such as e12. Act on a ref with `click`, `type`, `select`, `hover` or `scroll`, then take a new `snapshot` to see what changed. Refs from before a page changed answer `stale_ref`.
+- Orbit uses one unified Space model shared by you and the user. Calling `open` creates a normal Space in the existing Orbit window (using the user's Main profile by default, or profile \"isolated\" for a clean logged-out profile); pass a concise name for the task if helpful. The person can switch to the Space to watch your cursor and status, or close it (which answers `stopped` from then on).
+- If the person presses Take over (or Esc) in your Space, calls that use it answer `paused` until they press Hand back. Tell them what you were doing and wait; take a new snapshot when you go on.
+- The loop: `snapshot` gives the page as a list of elements with refs such as e12. Act on a ref with `click`, `type`, `paste`, `select`, `hover` or `scroll`, then take a new `snapshot` to see what changed. Refs from before a page changed answer `stale_ref`.
 - `read` gives a page's text, for reading rather than acting. `screenshot` shows how it looks.
-- You start in the Agents space, which is signed in nowhere. `spaces` lists the person's other spaces that you may use; `switch_space` moves your window into one, signed in as the person is there. A space marked `ask` asks the person first.
-- Call `release` when your task is finished.
-- Orbit leaves password and card fields out of snapshots. Don't ask the person for passwords; ask them to sign in themselves in your window.";
+- For multi-step workflows with conditionals, loops, or parallel tabs, use `script`. For simpler flows or inspection, you can also use `batch`, `eval`, `fetch`, `console`, `network`, and `dialog`.
+- `spaces` lists the person's other Spaces that you may use; `switch_space` switches your Space into one, signed in as the person is there. A Space marked `ask` asks the person first.
+- To inspect or act on the person's already-open tabs in an existing user Space, call `take_over` (respecting Settings › Agents access levels; private windows and closed Spaces are refused). User tabs are automatically protected.
+- Call `release` when done: by default (keep omitted or []) it cleans up your tabs and auto-destroys the Space if no user tabs remain; pass keep: [\"t4\"] or keep: \"all\" to retain result pages and smoothly hand the Space to the user as a permanent Space.
+- Orbit leaves password and card fields out of snapshots. Don't ask the person for passwords; call `hand_off` and `wait_for_control` when they need to sign in, complete 2FA, or solve a CAPTCHA.";
 
 /// Every tool, in the order MCP lists them.
 pub static TOOLS: &[Tool] = &[
     Tool {
         name: "open",
         title: "Open a page",
-        description: "Opens an address in your window, in a new tab unless new_tab is false. The first call opens your window. Answers with the tab's id.",
+        description: "Opens an address in your space, in a new tab unless new_tab is false. The first call creates a Space in Orbit (using the user's Main profile by default, or profile \"isolated\" for a clean profile). Answers with the tab's id.",
         input: || {
             object(
                 json!({
                     "url": { "type": "string", "description": "The address, such as https://example.com." },
                     "new_tab": { "type": "boolean", "default": true, "description": "Open in a new tab, or in the tab showing." },
+                    "name": { "type": "string", "description": "Optional human-readable name for the space when starting a new task (defaults to the first page's host)." },
+                    "profile": { "type": "string", "description": "Optional profile for a new space: omit for the user's Main profile, or pass \"isolated\" for a clean logged-out profile." },
                 }),
                 &["url"],
             )
@@ -153,6 +165,9 @@ pub static TOOLS: &[Tool] = &[
                     "tab": tab(),
                     "interactive": { "type": "boolean", "default": true, "description": "Only what can be clicked, typed in or chosen. False adds headings and text." },
                     "selector": { "type": "string", "description": "Only the part of the page matching this CSS selector." },
+                    "scope": { "type": "string", "enum": ["viewport", "full", "subtree"], "default": "viewport", "description": "How much of the page to include: what is in view, the whole page, or under root." },
+                    "root": { "type": "string", "description": "A ref from a prior `snapshot` to scope to when scope is \"subtree\"." },
+                    "diff": { "type": "boolean", "default": false, "description": "Return only added/removed lines compared to the previous snapshot of this tab." },
                 }),
                 &[],
             )
@@ -178,6 +193,8 @@ pub static TOOLS: &[Tool] = &[
                     "ref": element(),
                     "double": { "type": "boolean", "default": false },
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
+                    "force": { "type": "boolean", "default": false, "description": "Click even if another element covers it." },
+                    "then_snapshot": then_snapshot(),
                 }),
                 &["ref"],
             )
@@ -196,6 +213,7 @@ pub static TOOLS: &[Tool] = &[
                     "text": { "type": "string" },
                     "clear": { "type": "boolean", "default": false, "description": "Empty the field first." },
                     "submit": { "type": "boolean", "default": false, "description": "Press Enter afterwards." },
+                    "then_snapshot": then_snapshot(),
                 }),
                 &["text"],
             )
@@ -216,6 +234,7 @@ pub static TOOLS: &[Tool] = &[
                         "type": "array",
                         "items": { "type": "string", "enum": ["shift", "control", "alt"] },
                     },
+                    "then_snapshot": then_snapshot(),
                 }),
                 &["key"],
             )
@@ -234,6 +253,7 @@ pub static TOOLS: &[Tool] = &[
                     "ref": element(),
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
                     "amount": { "type": "integer", "minimum": 1, "default": 600, "description": "Pixels." },
+                    "then_snapshot": then_snapshot(),
                 }),
                 &[],
             )
@@ -250,6 +270,7 @@ pub static TOOLS: &[Tool] = &[
                 json!({
                     "ref": element(),
                     "values": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "then_snapshot": then_snapshot(),
                 }),
                 &["ref", "values"],
             )
@@ -268,13 +289,13 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "wait",
         title: "Wait",
-        description: "Waits until a tab has loaded, some text shows on the page, or the address contains something. Answers whether it happened in time.",
+        description: "Waits until a tab has loaded, some text shows on the page, the address contains something, a CSS selector matches, or network requests settle. Answers whether it happened in time.",
         input: || {
             object(
                 json!({
                     "tab": tab(),
-                    "for": { "type": "string", "enum": ["load", "text", "url"] },
-                    "value": { "type": "string", "description": "The text, or the part of the address, to wait for." },
+                    "for": { "type": "string", "enum": ["load", "text", "url", "selector", "networkidle"] },
+                    "value": { "type": "string", "description": "The text, part of the address, or CSS selector to wait for." },
                     "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 10000 },
                 }),
                 &["for"],
@@ -293,11 +314,132 @@ pub static TOOLS: &[Tool] = &[
                     "tab": tab(),
                     "ref": element(),
                     "full_page": { "type": "boolean", "default": false },
+                    "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg", "description": "Image format." },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100, "default": 80, "description": "JPEG quality (1-100)." },
+                    "scale": { "type": "string", "enum": ["css", "device"], "default": "css", "description": "Resolution scale: CSS pixels or device pixels." },
+                    "path": { "type": "string", "description": "Optional file path to save the image." },
                 }),
                 &[],
             )
         },
         read_only: true,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "batch",
+        title: "Run steps in batch",
+        description: "Runs a sequence of tool calls in one round trip.",
+        input: || {
+            object(
+                json!({
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": { "type": "string" },
+                                "args": { "type": "object" },
+                            },
+                            "required": ["tool"],
+                            "additionalProperties": false,
+                        },
+                        "minItems": 1,
+                    },
+                    "stop_on_error": { "type": "boolean", "default": true },
+                    "then_snapshot": then_snapshot(),
+                }),
+                &["steps"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "eval",
+        title: "Evaluate JavaScript",
+        description: "Evaluates a JavaScript expression in the page and returns its JSON result.",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "expression": { "type": "string", "description": "The JavaScript expression to evaluate." },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 10000 },
+                }),
+                &["expression"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "fetch",
+        title: "Fetch a URL",
+        description: "Fetches a URL from the page's context using its cookies and session, optionally saving the response body to a file.",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "url": { "type": "string", "description": "The URL to fetch." },
+                    "method": { "type": "string", "default": "GET" },
+                    "headers": { "type": "object" },
+                    "body": { "type": "string" },
+                    "save_as": { "type": "string", "description": "Optional file path to save the response body." },
+                }),
+                &["url"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "console",
+        title: "Read console messages",
+        description: "Returns recent console messages from the page.",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "clear": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+                }),
+                &[],
+            )
+        },
+        read_only: true,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "network",
+        title: "Read network requests",
+        description: "Returns recent network requests made by the page.",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "clear": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+                }),
+                &[],
+            )
+        },
+        read_only: true,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "dialog",
+        title: "Handle a dialog",
+        description: "Accepts or dismisses a JavaScript alert, confirm, or prompt dialog.",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "accept": { "type": "boolean", "default": true },
+                    "prompt_text": { "type": "string" },
+                }),
+                &[],
+            )
+        },
+        read_only: false,
         asks_the_person: false,
     },
     Tool {
@@ -325,13 +467,102 @@ pub static TOOLS: &[Tool] = &[
         asks_the_person: true,
     },
     Tool {
+        name: "take_over",
+        title: "Take over a browser window",
+        description: "Attaches to one of the person's existing Orbit windows (native NSView) so you can inspect and act on its open tabs, signed in as they are. Refuses private windows and spaces closed to agents; spaces marked ask prompt the person first. Call release to detach without closing their window.",
+        input: || {
+            object(
+                json!({
+                    "reason": { "type": "string", "description": "Why you want to take over the window, in a sentence the person will read." },
+                    "space": { "type": "string", "description": "Optional space name or id to prefer when multiple windows are open." },
+                }),
+                &["reason"],
+            )
+        },
+        read_only: false,
+        asks_the_person: true,
+    },
+    Tool {
+        name: "paste",
+        title: "Paste text",
+        description: "Pastes plain text (and optional HTML) into the focused element using the clipboard.",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "text": { "type": "string", "description": "Plain text to paste." },
+                    "html": { "type": "string", "description": "Optional HTML representation to place on the clipboard alongside plain text." },
+                }),
+                &["text"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "hand_off",
+        title: "Hand off to the person",
+        description: "Asks the person to take over your window (for example for login, 2FA, or CAPTCHA).",
+        input: || {
+            object(
+                json!({
+                    "reason": { "type": "string", "description": "Why the person should take over (for example login, 2FA, or CAPTCHA)." },
+                }),
+                &["reason"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "wait_for_control",
+        title: "Wait for control",
+        description: "Waits until the person hands control of the window back to you.",
+        input: || {
+            object(
+                json!({
+                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 600000, "default": 300000 },
+                }),
+                &[],
+            )
+        },
+        read_only: true,
+        asks_the_person: true,
+    },
+    Tool {
+        name: "script",
+        title: "Run JavaScript workflow",
+        description: "Runs programmable JavaScript (top-level await, if/else, loops, Promise.all, orbit.*, Page, findRef, sleep, fs) in Orbit's fast embedded QuickJS-NG runtime, optionally persisting variables and Page handles across calls with session.",
+        input: || {
+            object(
+                json!({
+                    "code": { "type": "string", "description": "JavaScript code to execute." },
+                    "session": { "type": "string", "description": "Named session id to persist top-level variables and Page handles across calls." },
+                    "reset": { "type": "boolean", "default": false, "description": "Reset the named session before running." },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "default": 60000, "description": "Execution timeout in milliseconds." },
+                }),
+                &["code"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
         name: "release",
         title: "Finish",
-        description: "Tells Orbit you are done. Call it when your task is finished.",
+        description: "Tells Orbit you are done. By default (keep omitted or []), closes your agent-opened tabs and auto-destroys the space when no user tabs remain; pass keep: [\"t4\"] or keep: \"all\" to retain result pages and smoothly hand the space to the user as a permanent Space. Always detaches cleanly from a taken-over user space without closing user tabs.",
         input: || {
             object(
                 json!({
                     "summary": { "type": "string", "description": "What you did, in a sentence the person will read." },
+                    "keep": {
+                        "description": "Which agent-opened tabs to keep when finishing: omit or [] to close them and auto-destroy the space when no user tabs remain; an array of tab ids such as [\"t4\"] to keep only those tabs and hand the space to the user; or \"all\" to keep all tabs.",
+                        "oneOf": [
+                            { "type": "string", "enum": ["all"] },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
+                    "close": { "type": "boolean", "default": true, "description": "Destroy the temporary agent space when finishing (defaults to true; ignored on taken-over human windows). Retained for backward compatibility; prefer keep." },
                 }),
                 &[],
             )
@@ -353,7 +584,7 @@ mod tests {
             assert!(seen.insert(tool.name), "{} twice", tool.name);
             assert!(std::ptr::eq(find(tool.name).unwrap(), tool));
         }
-        assert!(find("eval").is_none());
+        assert!(find("nonexistent_tool").is_none());
     }
 
     #[test]
@@ -397,8 +628,17 @@ mod tests {
     }
 
     #[test]
-    fn taking_over_windows_is_not_offered_until_it_is_built() {
-        assert!(find("take_over").is_none());
+    fn take_over_schema_matches_contract() {
+        let take_over = find("take_over").expect("take_over tool registered");
+        assert!(!take_over.read_only);
+        assert!(take_over.asks_the_person);
+        assert!(take_over.timeout().is_none());
+        let schema = (take_over.input)();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["required"], json!(["reason"]));
+        assert_eq!(schema["properties"]["reason"]["type"], "string");
+        assert_eq!(schema["properties"]["space"]["type"], "string");
     }
 
     #[test]
@@ -407,5 +647,121 @@ mod tests {
         assert_eq!(listed["name"], "snapshot");
         assert_eq!(listed["inputSchema"]["type"], "object");
         assert_eq!(listed["annotations"]["readOnlyHint"], true);
+    }
+
+    #[test]
+    fn new_and_updated_schemas_match_contract() {
+        let snapshot = (find("snapshot").unwrap().input)();
+        assert_eq!(snapshot["properties"]["scope"]["default"], "viewport");
+        assert!(snapshot["properties"].get("root").is_some());
+        assert_eq!(snapshot["properties"]["diff"]["default"], false);
+
+        let paste = find("paste").unwrap();
+        assert!(!paste.read_only);
+        assert!(!paste.asks_the_person);
+        let paste_schema = (paste.input)();
+        assert_eq!(paste_schema["required"], json!(["text"]));
+        assert!(paste_schema["properties"].get("tab").is_some());
+        assert!(paste_schema["properties"].get("html").is_some());
+
+        let hand_off = find("hand_off").unwrap();
+        assert!(!hand_off.read_only);
+        assert!(!hand_off.asks_the_person);
+        let hand_off_schema = (hand_off.input)();
+        assert_eq!(hand_off_schema["required"], json!(["reason"]));
+
+        let wait_for_control = find("wait_for_control").unwrap();
+        assert!(wait_for_control.read_only);
+        assert!(wait_for_control.asks_the_person);
+        let wfc_schema = (wait_for_control.input)();
+        assert_eq!(wfc_schema["required"], json!([]));
+        assert_eq!(wfc_schema["properties"]["timeout_ms"]["minimum"], 1000);
+        assert_eq!(wfc_schema["properties"]["timeout_ms"]["maximum"], 600000);
+        assert_eq!(wfc_schema["properties"]["timeout_ms"]["default"], 300000);
+
+        let screenshot = (find("screenshot").unwrap().input)();
+        assert_eq!(screenshot["properties"]["format"]["default"], "jpeg");
+        assert_eq!(screenshot["properties"]["quality"]["default"], 80);
+        assert_eq!(screenshot["properties"]["scale"]["default"], "css");
+        assert!(screenshot["properties"].get("path").is_some());
+
+        for name in ["click", "type", "press", "scroll", "select", "batch"] {
+            let schema = (find(name).unwrap().input)();
+            assert_eq!(
+                schema["properties"]["then_snapshot"]["default"], false,
+                "{name} missing then_snapshot"
+            );
+        }
+        assert_eq!(
+            (find("click").unwrap().input)()["properties"]["force"]["default"],
+            false
+        );
+
+        let wait_schema = (find("wait").unwrap().input)();
+        let wait_for = wait_schema["properties"]["for"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            wait_for,
+            vec!["load", "text", "url", "selector", "networkidle"]
+        );
+
+        assert!(find("console").unwrap().read_only);
+        assert!(find("network").unwrap().read_only);
+        for name in ["batch", "eval", "fetch", "dialog", "script"] {
+            assert!(
+                !find(name).unwrap().read_only,
+                "{name} should not be read_only"
+            );
+        }
+
+        let script = find("script").unwrap();
+        assert!(!script.read_only);
+        assert!(!script.asks_the_person);
+        let script_schema = (script.input)();
+        assert_eq!(script_schema["required"], json!(["code"]));
+        assert!(script_schema["properties"].get("session").is_some());
+        assert_eq!(script_schema["properties"]["reset"]["default"], false);
+        assert_eq!(script_schema["properties"]["timeout_ms"]["minimum"], 100);
+        assert_eq!(script_schema["properties"]["timeout_ms"]["maximum"], 600000);
+        assert_eq!(script_schema["properties"]["timeout_ms"]["default"], 60000);
+    }
+
+    #[test]
+    fn open_schema_includes_name_and_profile() {
+        let open = find("open").unwrap();
+        assert!(!open.read_only);
+        assert!(!open.asks_the_person);
+        let schema = (open.input)();
+        assert_eq!(schema["required"], json!(["url"]));
+        assert_eq!(schema["properties"]["url"]["type"], "string");
+        assert_eq!(schema["properties"]["new_tab"]["type"], "boolean");
+        assert_eq!(schema["properties"]["new_tab"]["default"], true);
+        assert_eq!(schema["properties"]["name"]["type"], "string");
+        assert_eq!(schema["properties"]["profile"]["type"], "string");
+    }
+
+    #[test]
+    fn release_schema_includes_keep_summary_and_close() {
+        let release = find("release").unwrap();
+        assert!(!release.read_only);
+        assert!(!release.asks_the_person);
+        let schema = (release.input)();
+        assert_eq!(schema["required"], json!([]));
+        assert_eq!(schema["properties"]["summary"]["type"], "string");
+        assert_eq!(schema["properties"]["close"]["type"], "boolean");
+        assert_eq!(schema["properties"]["close"]["default"], true);
+        let keep = &schema["properties"]["keep"];
+        assert!(keep.is_object(), "release schema missing keep");
+        assert_eq!(
+            keep["oneOf"],
+            json!([
+                { "type": "string", "enum": ["all"] },
+                { "type": "array", "items": { "type": "string" } }
+            ])
+        );
     }
 }

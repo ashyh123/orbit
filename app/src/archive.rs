@@ -127,6 +127,11 @@ pub fn search(query: &str, limit: usize) -> Vec<Archived> {
     with_entries(|entries| matching(entries, query, limit))
 }
 
+/// Up to `limit` most recently archived tabs, newest first.
+pub fn recent(limit: usize) -> Vec<Archived> {
+    with_entries(|entries| entries.iter().take(limit).cloned().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +231,25 @@ mod tests {
             tab("https://b.test/", "A", 1),
         ];
         assert_eq!(matching(&entries, "a", 1).len(), 1);
+    }
+
+    #[test]
+    fn recent_returns_newest_up_to_limit() {
+        ENTRIES.with(|entries| {
+            *entries.borrow_mut() = Some(vec![
+                tab("https://newest.test/", "Newest", 3),
+                tab("https://middle.test/", "Middle", 2),
+                tab("https://oldest.test/", "Oldest", 1),
+            ]);
+        });
+        assert_eq!(
+            recent(2),
+            [
+                tab("https://newest.test/", "Newest", 3),
+                tab("https://middle.test/", "Middle", 2),
+            ]
+        );
+        assert!(recent(0).is_empty());
+        ENTRIES.with(|entries| *entries.borrow_mut() = None);
     }
 }

@@ -33,7 +33,7 @@ impl SharedSpaces {
     }
 
     /// Every space's id and name, in sidebar order.
-    pub(super) fn names(cx: &App) -> Vec<(u64, String)> {
+    pub(crate) fn names(cx: &App) -> Vec<(u64, String)> {
         let spaces = cx.try_global::<Self>().map(|shared| shared.spaces.iter());
         let named = spaces.into_iter().flatten();
         named.map(|space| (space.id, space.name.clone())).collect()
@@ -157,6 +157,7 @@ impl BrowserWindow {
             pins_collapsed: saved.pins_collapsed,
             folders: super::folders::saved_folders(&saved.folders),
             profile: saved.profile.clone(),
+            control: None,
         }
     }
 
@@ -218,6 +219,7 @@ impl BrowserWindow {
     fn pinned_lists(&self) -> Vec<(Owner, Vec<(u64, &str)>)> {
         self.spaces
             .iter()
+            .filter(|space| space.should_persist())
             .flat_map(|space| {
                 [
                     ((space.id, true), pinned_tabs(&space.favorites)),
@@ -247,10 +249,17 @@ impl BrowserWindow {
         let Reconciled { lists, gone } = reconcile(&self.pinned_lists(), &wanted);
 
         // Take every pinned tab out of where it is, leaving each space its Today.
+        // Non-persisted task spaces are preserved untouched and re-appended after
+        // reconciling the shared spaces.
         let mut pins: HashMap<u64, (Owner, Tab)> = HashMap::new();
         let (showing, showing_index) = (self.space().id, self.current);
         let mut old_spaces = HashMap::new();
+        let mut ephemeral_spaces = Vec::new();
         for mut space in self.spaces.drain(..) {
+            if !space.should_persist() {
+                ephemeral_spaces.push(space);
+                continue;
+            }
             let (pinned, today) = std::mem::take(&mut space.tabs)
                 .into_iter()
                 .partition::<Vec<_>, _>(|tab| tab.pinned);
@@ -296,6 +305,7 @@ impl BrowserWindow {
             space.tabs.extend(today);
             self.spaces.push(space);
         }
+        self.spaces.extend(ephemeral_spaces);
         self.current = self
             .spaces
             .iter()
@@ -305,6 +315,14 @@ impl BrowserWindow {
 
         // A pin that went away may be a page in use here. It stays, as a Today
         // tab, and so do the Today tabs of a space that went away.
+        let orphan_home = if !self.spaces[self.current].should_persist() {
+            self.spaces
+                .iter()
+                .position(|space| space.should_persist())
+                .unwrap_or(0)
+        } else {
+            self.current
+        };
         for (owner, mut tab) in gone.iter().filter_map(|id| pins.remove(id)) {
             if tab.webview.is_none() {
                 continue;
@@ -315,12 +333,12 @@ impl BrowserWindow {
             tab.pinned = false;
             tab.folder = None;
             let home = self.spaces.iter().position(|space| space.id == owner.0);
-            let space = &mut self.spaces[home.unwrap_or(self.current)];
+            let space = &mut self.spaces[home.unwrap_or(orphan_home)];
             let boundary = space.pinned_count();
             space.tabs.insert(boundary, tab);
         }
         let orphans = old_spaces.into_values().flat_map(|space| space.tabs);
-        let space = &mut self.spaces[self.current];
+        let space = &mut self.spaces[orphan_home];
         let boundary = space.pinned_count();
         space.tabs.splice(boundary..boundary, orphans);
 

@@ -30,8 +30,8 @@ use gpui::{
 };
 
 use super::{
-    close_overlay, custom_icon, ease_peek_in, is_symbol, save_space_icon, BrowserWindow, Space,
-    CUSTOM_ICON, CUSTOM_ICON_IN_COLOR, FLOATING_SIDEBAR_RADIUS, PEEK_SLIDE_IN, SPACE_ICONS,
+    close_overlay, custom_icon, ease_peek_in, home_url, is_symbol, save_space_icon, BrowserWindow,
+    Space, CUSTOM_ICON, CUSTOM_ICON_IN_COLOR, FLOATING_SIDEBAR_RADIUS, PEEK_SLIDE_IN, SPACE_ICONS,
     SPACE_SYMBOLS,
 };
 use crate::{
@@ -332,6 +332,7 @@ fn icon_only(icon: &str, theme: &SpaceTheme) -> Space {
         pins_collapsed: false,
         folders: Vec::new(),
         profile: None,
+        control: None,
     }
 }
 
@@ -2257,6 +2258,7 @@ impl BrowserWindow {
             pins_collapsed: false,
             folders: Vec::new(),
             profile: None,
+            control: None,
         });
         self.enter_space(self.spaces.len() - 1, None, window, cx);
         // Saved once it is the one showing, so that it still is next time.
@@ -2270,6 +2272,7 @@ impl BrowserWindow {
         // Nothing was changed that anyone had: a space with no tabs yet got
         // the profile it was made with, and there is nothing to say of it.
         self.toast = None;
+        self.open_tab(home_url(), window, cx);
     }
 
     /// Dev tool: has a popover out, to look at. ORBIT_DEV_NEW_SPACE=icons

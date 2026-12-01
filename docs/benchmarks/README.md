@@ -90,3 +90,29 @@ Measured on 24 and 25 November 2026 on a MacBook Pro (M3 Pro, 18 GB, macOS
 
 How long until the window can be typed in, how long the command bar takes to
 open, energy at rest, and page speed.
+
+## Agent Benchmarks (`docs/benchmarks/agent/`)
+
+`scripts/agent_harness.py` exercises Orbit's MCP server and `orbit` CLI against
+a real bundled app using a local test server and a throwaway `HOME`.
+
+```sh
+just verify                                                        # lightweight Agent + Space + Defect verification suite (alias: `just test-agent`)
+just verify --live                                                 # non-destructive verification against a running Orbit
+just verify --compare docs/benchmarks/agent/baseline-570a0ca.json  # diff against a baseline (default --regression-pct 20)
+```
+
+Useful flags forwarded by `just verify`: `--bundle <path>`, `--profile quick|full`
+(default `quick`), `--suite agent,space,defect`, `--live`, `--only <name>`,
+`--skip <name>`, `--max-rss-growth-mb <mb>` (default `150.0`),
+`--out <report.json>`, `--compare <baseline.json>`, and `--regression-pct <pct>`.
+
+### Recorded milestones
+
+| File | Milestone | Highlights (p50) |
+|---|---|---|
+| `baseline-570a0ca.json` | Initial baseline | `open_basic` 186.77 ms, `snapshot_large` 113.77 ms (15,045 B), `click_only` 716.42 ms, `screenshot_viewport` 59.59 ms, `e2e_form_flow` 2,234.45 ms |
+| `phase1.json` | Phase 1 (viewport scope, fast click, `batch`) | `open_basic` 70.13 ms, `snapshot_large` payload cut to 332 B, `click_only` 88.21 ms, `e2e_form_flow` 282.91 ms, `e2e_form_flow_batch` 175.83 ms |
+| `phase2.json` | Phase 2 (per-tab `DevToolsFfi`, OSR `IOSurface` capture, `snapshot` diff) | `snapshot_basic` 1.93 ms, `screenshot_viewport` 10.91 ms, `e2e_form_flow` 202.79 ms, `concurrent_4_tabs` 11.15 ms |
+| `phase4-vs-egolite.json` | Phase 4 (Renderer SHM `RendererBridge`, `dirty_epoch` cache, QuickJS-NG `script`) vs EgoLite | `snapshot_basic` 0.16 ms (vs 2.96 ms), `snapshot_large` 0.18 ms cached / 1.77 ms uncached (vs 12.18 / 12.52 ms), `click_only` 56.66 ms (vs 945.01 ms), `screenshot_viewport` 10.94 ms (vs 83.30 ms), `e2e_form_flow` 113.96 ms (vs 187.97 ms), `script_parallel_4_tabs` 4.26 ms (vs 41.79 ms), `cli_script_cold_start` 4.44 ms (vs 88.90 ms) |
+| `phase6-vs-egolite.json` | Phase 5–6 (Stealth & OSR integrity, human native `NSView` `take_over`, apples-to-apples SPA + stealth probe) vs EgoLite (`warmup=2, runs=7`) | Wins 12/12 metrics vs `ego-browser 0.6.3.17`: `snapshot_large_uncached` 1.9 ms (vs 17.0 ms, `-70.3%` bytes), `snapshot_large` cached 0.1 ms (vs 12.9 ms), `screenshot_viewport` 11.9 ms (vs 34.4 ms), `e2e_form_flow_script` 116.1 ms (vs 177.3 ms, `-44.9%` bytes), `spa_async_flow_script` 272.4 ms (vs 354.2 ms), `script_parallel_4_tabs` 2.7 ms (vs 40.3 ms), `cli_script_cold_start` 5.1 ms (vs 116.7 ms), `take_over_human_flow` 109.8 ms; `/stealth` 9/9 parity |

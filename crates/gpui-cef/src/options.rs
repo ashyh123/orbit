@@ -181,6 +181,10 @@ pub struct WebviewOptions {
     /// script's folder counts. `None` takes them all.
     /// macOS (CEF) only.
     pub message_source: Option<String>,
+    /// Optional initial logical bounds for off-screen rendering before the
+    /// webview is first painted by gpui. Falls back to `window.viewport_size()`
+    /// when `None`. macOS (CEF) only.
+    pub initial_bounds: Option<gpui::Bounds<gpui::Pixels>>,
 }
 
 impl Default for WebviewOptions {
@@ -201,6 +205,7 @@ impl Default for WebviewOptions {
             ephemeral_store: None,
             hidden: false,
             message_source: None,
+            initial_bounds: None,
         }
     }
 }

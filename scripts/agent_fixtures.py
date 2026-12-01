@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""Deterministic dual-origin local HTTP fixture server for Orbit agent tests & benchmarks.
+
+Standard library only. Starts two ThreadingHTTPServer instances bound to
+127.0.0.1:0 so tests can exercise both same-origin pages and genuine
+cross-origin OOPIF iframes without touching external networks.
+"""
+
+from __future__ import annotations
+
+import html
+import http.server
+import json
+import threading
+import urllib.parse
+
+
+def _html_page(title: str, body: str, extra_head: str = "") -> bytes:
+    return (
+        "<!doctype html>\n"
+        "<html lang='en'>\n"
+        "<head>\n"
+        "  <meta charset='utf-8'>\n"
+        f"  <title>{title}</title>\n"
+        "  <style>\n"
+        "    body { font-family: -apple-system, sans-serif; margin: 20px; }\n"
+        "    button, input, select { margin: 4px; padding: 6px 10px; font-size: 14px; }\n"
+        "  </style>\n"
+        f"  {extra_head}\n"
+        "</head>\n"
+        f"<body>\n{body}\n</body>\n"
+        "</html>\n"
+    ).encode("utf-8")
+
+
+def _build_large_page() -> bytes:
+    """Deterministic page with 2,500 DOM elements (~500 interactive + ~2,000 text/containers)."""
+    parts = [
+        "<h1>Large DOM Stress Page</h1>",
+        "<p id='large-summary'>2500 deterministic nodes for snapshot benchmarks.</p>",
+        "<div id='large-grid'>",
+    ]
+    # 500 cards x 5 elements each = 2,500 elements (1 card div + 1 heading/span + 1 text + 1 button/input/link + 1 status)
+    for i in range(500):
+        parts.append(f"<section class='card' id='card-{i}'>")
+        parts.append(f"<span class='card-label'>Item {i}</span>")
+        parts.append(f"<p class='card-desc'>Description text for deterministic item number {i}.</p>")
+        if i % 3 == 0:
+            parts.append(f"<button id='btn-{i}' type='button'>Action {i}</button>")
+        elif i % 3 == 1:
+            parts.append(
+                f"<input id='inp-{i}' type='text' aria-label='Field {i}' value='val-{i}'>"
+            )
+        else:
+            parts.append(f"<a id='lnk-{i}' href='/page2?item={i}'>Link {i}</a>")
+        parts.append(f"<small class='card-meta'>meta-{i}</small>")
+        parts.append("</section>")
+    parts.append("</div>")
+    return _html_page("Orbit Large Fixture", "\n".join(parts))
+
+
+LARGE_PAGE_BYTES = _build_large_page()
+
+
+class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
+    cross_origin_base: str = ""
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def _send(
+        self,
+        body: bytes,
+        content_type: str = "text/html; charset=utf-8",
+        status: int = 200,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for key, val in extra_headers:
+                self.send_header(key, val)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_verify_cookie(self) -> str | None:
+        raw = self.headers.get("Cookie", "")
+        for part in raw.split(";"):
+            part = part.strip()
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() == "orbit_verify":
+                    return v.strip()
+        return None
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+
+        if path == "/basic":
+            body = _html_page(
+                "Orbit Basic Fixture",
+                """
+                <h1>Orbit Basic Fixture</h1>
+                <p id="intro">A deterministic form and interaction page.</p>
+                <form id="basic-form" onsubmit="event.preventDefault(); submitBasic();">
+                  <div>
+                    <label for="name">Name</label>
+                    <input id="name" name="name" type="text" placeholder="Your name">
+                  </div>
+                  <div>
+                    <label for="email">Email</label>
+                    <input id="email" name="email" type="email" placeholder="you@example.com">
+                  </div>
+                  <div>
+                    <label for="role">Role</label>
+                    <select id="role" name="role">
+                      <option value="viewer">Viewer</option>
+                      <option value="editor">Editor</option>
+                      <option value="admin">Admin</option>
+                    </select>
+                  </div>
+                  <button id="submit-btn" type="submit">Submit Form</button>
+                </form>
+                <div id="result" aria-live="polite">Pending</div>
+                <p><a id="to-page2" href="/page2">Go to Page 2</a></p>
+                <button id="hover-box" type="button">Hover Target</button>
+                <div id="hover-status">Not Hovered</div>
+                <script>
+                  function submitBasic() {
+                    const n = document.getElementById('name').value;
+                    const e = document.getElementById('email').value;
+                    const r = document.getElementById('role').value;
+                    document.getElementById('result').textContent = `Submitted: ${n} | ${e} | ${r}`;
+                    document.title = `Submitted: ${n}`;
+                  }
+                  document.getElementById('hover-box').addEventListener('mouseenter', () => {
+                    document.getElementById('hover-status').textContent = 'Hovered OK';
+                  });
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/page2":
+            body = _html_page(
+                "Orbit Page 2",
+                """
+                <h1>Page 2 Destination</h1>
+                <p id="page2-marker">You reached Page 2.</p>
+                <a id="back-basic" href="/basic">Back to Basic</a>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/spa":
+            body = _html_page(
+                "Orbit SPA Fixture",
+                """
+                <h1>SPA Fixture</h1>
+                <button id="load-async" type="button">Load Async</button>
+                <button id="log-console" type="button">Trigger Console And Fetch</button>
+                <div id="spa-area"></div>
+                <div id="fetch-out">Idle</div>
+                <script>
+                  document.getElementById('load-async').addEventListener('click', () => {
+                    setTimeout(() => {
+                      const btn = document.createElement('button');
+                      btn.id = 'delayed-btn';
+                      btn.type = 'button';
+                      btn.textContent = 'Ready Now';
+                      document.getElementById('spa-area').appendChild(btn);
+                      history.pushState({ step: 2 }, '', '/spa?step=2');
+                    }, 180);
+                  });
+                  document.getElementById('log-console').addEventListener('click', async () => {
+                    console.log('ORBIT_CONSOLE_PROBE');
+                    const res = await fetch('/api/data.json');
+                    const data = await res.json();
+                    document.getElementById('fetch-out').textContent = 'Fetched: ' + data.source;
+                  });
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/toctou":
+            body = _html_page(
+                "Orbit TOCTOU Fixture",
+                """
+                <h1>TOCTOU Click Race Fixture</h1>
+                <div id="stage" style="position:relative; height:320px; width:400px; border:1px solid #ccc;">
+                  <button id="moving-btn" type="button"
+                    style="position:absolute; left:20px; top:20px; width:160px; height:44px;">
+                    Real Target
+                  </button>
+                  <button id="decoy-btn" type="button"
+                    style="position:absolute; left:20px; top:20px; width:160px; height:44px; display:none; background:#f88;">
+                    Decoy Button
+                  </button>
+                </div>
+                <div id="toctou-result">None</div>
+                <script>
+                  const realBtn = document.getElementById('moving-btn');
+                  const decoyBtn = document.getElementById('decoy-btn');
+                  const out = document.getElementById('toctou-result');
+                  let shifted = false;
+                  function triggerShift() {
+                    if (shifted) return;
+                    shifted = true;
+                    // Shift after 150ms: fast clicks (<150ms) or re-verified clicks hit Real Target;
+                    // Orbit's 420ms pre-click GLIDE sleep without re-check hits Decoy Button!
+                    setTimeout(() => {
+                      realBtn.style.top = '200px';
+                      decoyBtn.style.display = 'block';
+                    }, 150);
+                  }
+                  // Trigger on scrollIntoView / mousemove / focus / snapshot-to-click window
+                  window.addEventListener('mousemove', triggerShift, { once: true });
+                  realBtn.addEventListener('mouseenter', triggerShift, { once: true });
+                  // Also arm a deterministic shift right after page load settles so a 420ms glide hits the decoy
+                  // whenever a test calls click right after snapshot.
+                  const obs = new IntersectionObserver(() => {
+                    window.__toctouArmed = true;
+                  });
+                  obs.observe(realBtn);
+                  realBtn.addEventListener('click', () => { out.textContent = 'HIT_REAL'; });
+                  decoyBtn.addEventListener('click', () => { out.textContent = 'HIT_DECOY'; });
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/secrets":
+            body = _html_page(
+                "Orbit Secrets Fixture",
+                """
+                <h1>Secrets Redaction Fixture</h1>
+                <form>
+                  <label for="pub-user">Username</label>
+                  <input id="pub-user" type="text" value="alice">
+                  <label for="sec-pass">Password</label>
+                  <input id="sec-pass" type="password" value="s3cr3t-pass">
+                  <label for="sec-otp">One Time Code</label>
+                  <input id="sec-otp" type="text" autocomplete="one-time-code" value="987654">
+                  <label for="sec-cc">Card Number</label>
+                  <input id="sec-cc" type="text" autocomplete="cc-number" value="4111222233334444">
+                </form>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/long":
+            body = _html_page(
+                "Orbit Long Page Fixture",
+                """
+                <div style="position:relative; height:3600px;">
+                  <button id="top-btn" type="button" style="position:absolute; top:80px; left:20px;">Top Action</button>
+                  <button id="mid-btn" type="button" style="position:absolute; top:1800px; left:20px;">Middle Action</button>
+                  <button id="bottom-btn" type="button" style="position:absolute; top:3300px; left:20px;">Bottom Action</button>
+                </div>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/large":
+            self._send(LARGE_PAGE_BYTES)
+            return
+
+        if path == "/iframe-inner":
+            body = _html_page(
+                "Same Origin Iframe",
+                """
+                <button id="same-iframe-btn" type="button" onclick="this.textContent='Same Iframe Clicked'">
+                  Same Origin Iframe
+                </button>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/iframe-shadow":
+            oopif_src = f"{self.cross_origin_base}/oopif-inner"
+            body = _html_page(
+                "Orbit Iframe And Shadow Fixture",
+                f"""
+                <h1>Iframe &amp; Shadow DOM Fixture</h1>
+                <div id="shadow-host"></div>
+                <iframe id="same-frame" src="/iframe-inner" width="320" height="80"></iframe>
+                <iframe id="oopif-frame" src="{oopif_src}" width="320" height="80"></iframe>
+                <script>
+                  const host = document.getElementById('shadow-host');
+                  const root = host.attachShadow({{ mode: 'open' }});
+                  root.innerHTML = '<button id="shadow-btn" type="button">Shadow Action</button>';
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/traps":
+            body = _html_page(
+                "Orbit Traps Fixture",
+                """
+                <h1>Dialog, File Chooser &amp; Popup Traps</h1>
+                <button id="trap-alert" type="button" onclick="window.alert('TRAP_ALERT'); document.getElementById('trap-out').textContent='ALERT_DONE';">Trigger Alert</button>
+                <button id="trap-confirm" type="button" onclick="const ok = window.confirm('TRAP_CONFIRM'); document.getElementById('trap-out').textContent='CONFIRM_' + ok;">Trigger Confirm</button>
+                <input id="trap-file" type="file" style="display:none;">
+                <label id="trap-file-btn" for="trap-file" role="button" tabindex="0">Pick File</label>
+                <button id="trap-popup" type="button" onclick="window.open('/page2', '_blank')">Open Popup</button>
+                <div id="trap-out">Idle</div>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/tamper":
+            body = _html_page(
+                "Orbit Tamper Fixture",
+                """
+                <h1>Tamper-Proof Renderer Fixture</h1>
+                <button id="tamper-btn" onclick="document.getElementById('tamper-out').textContent='TAMPER_CLICKED'">Survive Tamper</button>
+                <input type="password" id="tamper-pw" value="top-secret-999">
+                <div id="tamper-out">Idle</div>
+                <script>
+                  document.querySelectorAll = function() { throw new Error('tampered querySelectorAll'); };
+                  document.querySelector = function() { throw new Error('tampered querySelector'); };
+                  Element.prototype.getBoundingClientRect = function() {
+                    return { left: 99999, top: 99999, right: 99999, bottom: 99999, width: 0, height: 0, x: 99999, y: 99999 };
+                  };
+                  Element.prototype.getAttribute = function() { return 'TAMPERED_ATTR'; };
+                  Object.prototype.toString = function() { return '[tampered]'; };
+                  JSON.stringify = function() { return '{"tampered":true}'; };
+                  window.MutationObserver = function() {
+                    return { observe: function() {}, disconnect: function() {} };
+                  };
+                  try {
+                    Object.defineProperty(Error.prototype, 'stack', {
+                      get: function() { return 'TAMPERED_STACK'; },
+                      configurable: true,
+                    });
+                  } catch (_) {}
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/stealth":
+            body = _html_page(
+                "Orbit Stealth Fixture",
+                """
+                <h1>Stealth Integrity Fixture</h1>
+                <button id="stealth-action" type="button">Run Stealth Action</button>
+                <div id="stealth-status" aria-live="polite">Idle</div>
+                <script>
+                  document.getElementById('stealth-action').addEventListener('click', () => {
+                    console.log('STEALTH_CONSOLE_OK');
+                    document.getElementById('stealth-status').textContent = 'STEALTH_ACTION_OK';
+                  });
+
+                  window.runStealthAudit = function() {
+                    let leakPrepare = false;
+                    const hadPrepare = Object.prototype.hasOwnProperty.call(Error, 'prepareStackTrace');
+                    const prevPrepare = Error.prepareStackTrace;
+                    try {
+                      Error.prepareStackTrace = () => {
+                        leakPrepare = true;
+                        return '';
+                      };
+                      console.debug(new Error('stealth-probe-prepare'));
+                    } finally {
+                      if (hadPrepare) {
+                        Error.prepareStackTrace = prevPrepare;
+                      } else {
+                        delete Error.prepareStackTrace;
+                      }
+                    }
+
+                    let leakErrorStack = false;
+                    const e = new Error('stealth-probe-stack');
+                    Object.defineProperty(e, 'stack', {
+                      get() {
+                        leakErrorStack = true;
+                        return '';
+                      },
+                      configurable: true,
+                    });
+                    console.debug(e);
+                    console.log(e);
+
+                    const suspectGlobals = Object.getOwnPropertyNames(window).filter((k) =>
+                      /orbit|cef|cdc_|webdriver|playwright|puppeteer|selenium/i.test(k)
+                    );
+
+                    return {
+                      webdriver: navigator.webdriver,
+                      leakPrepare,
+                      leakErrorStack,
+                      suspectGlobals,
+                      screen: {
+                        w: screen.width,
+                        h: screen.height,
+                        availW: screen.availWidth,
+                        availH: screen.availHeight,
+                        colorDepth: screen.colorDepth,
+                        pixelDepth: screen.pixelDepth,
+                      },
+                      win: {
+                        outerW: window.outerWidth,
+                        outerH: window.outerHeight,
+                        innerW: window.innerWidth,
+                        innerH: window.innerHeight,
+                        dpr: window.devicePixelRatio,
+                      },
+                      pluginsLen: navigator.plugins.length,
+                      languagesLen: navigator.languages.length,
+                      hasChrome: typeof window.chrome === 'object' && window.chrome !== null,
+                    };
+                  };
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/api/data.json":
+            payload = json.dumps(
+                {"ok": True, "items": [1, 2, 3], "source": "orbit-fixture"}
+            ).encode("utf-8")
+            self._send(payload, content_type="application/json; charset=utf-8")
+            return
+
+        if path == "/cookie":
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            extra_headers: list[tuple[str, str]] = []
+            if "set" in qs:
+                val = qs["set"][0]
+                extra_headers.append(("Set-Cookie", f"orbit_verify={val}; Path=/; SameSite=Lax"))
+                display = val
+            else:
+                val = self._read_verify_cookie()
+                display = val if val is not None else "NONE"
+            safe_display = html.escape(display)
+            body = _html_page(
+                "Orbit Cookie Fixture",
+                f"""
+                <h1>Cookie Isolation Fixture</h1>
+                <div id="cookie-out">COOKIE_VAL={safe_display}</div>
+                """,
+            )
+            self._send(body, extra_headers=extra_headers)
+            return
+
+        if path == "/api/cookie":
+            val = self._read_verify_cookie()
+            payload = json.dumps({"cookie": val}).encode("utf-8")
+            self._send(payload, content_type="application/json; charset=utf-8")
+            return
+
+        if path == "/visual-red":
+            body = _html_page(
+                "Orbit Visual Red",
+                """
+                <div id="visual-box" style="background:#ffffff; color:#111111; padding:32px 48px; border-radius:12px;">
+                  <h1>VISUAL_RED</h1>
+                </div>
+                """,
+                extra_head=(
+                    "<style>"
+                    "html, body { margin: 0; padding: 0; width: 100%; height: 100%; "
+                    "background: #d92626; display: flex; align-items: center; justify-content: center; }"
+                    "</style>"
+                ),
+            )
+            self._send(body)
+            return
+
+        if path == "/visual-blue":
+            body = _html_page(
+                "Orbit Visual Blue",
+                """
+                <div id="visual-box" style="background:#facc15; color:#111111; padding:32px 48px; border-radius:12px;">
+                  <h1>VISUAL_BLUE</h1>
+                </div>
+                """,
+                extra_head=(
+                    "<style>"
+                    "html, body { margin: 0; padding: 0; width: 100%; height: 100%; "
+                    "background: #1d4ed8; display: flex; align-items: center; justify-content: center; }"
+                    "</style>"
+                ),
+            )
+            self._send(body)
+            return
+
+        if path == "/cache-mutate":
+            body = _html_page(
+                "Orbit Cache Mutate Fixture",
+                """
+                <h1>Snapshot Cache Mutate Fixture</h1>
+                <button id="mutate-btn" type="button">Mutate DOM</button>
+                <div id="mutated-zone"></div>
+                <script>
+                  let n = 0;
+                  document.getElementById('mutate-btn').addEventListener('click', () => {
+                    n += 1;
+                    const btn = document.createElement('button');
+                    btn.id = 'mutated-action-' + n;
+                    btn.type = 'button';
+                    btn.textContent = 'Mutated Action ' + n;
+                    document.getElementById('mutated-zone').appendChild(btn);
+                  });
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        self._send(b"Not Found", content_type="text/plain; charset=utf-8", status=404)
+
+
+class _CrossOriginHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/oopif-inner":
+            body = _html_page(
+                "Cross Origin OOPIF",
+                """
+                <button id="oopif-btn" type="button" onclick="this.textContent='OOPIF Clicked'">
+                  Cross Origin OOPIF
+                </button>
+                """,
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+
+class FixtureServer:
+    """Context manager running primary + cross-origin HTTP servers on ephemeral ports."""
+
+    def __init__(self) -> None:
+        self._primary: http.server.ThreadingHTTPServer | None = None
+        self._secondary: http.server.ThreadingHTTPServer | None = None
+        self._started_servers: set[http.server.ThreadingHTTPServer] = set()
+        self._threads: list[threading.Thread] = []
+
+    def start(self) -> "FixtureServer":
+        try:
+            self._secondary = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CrossOriginHandler)
+            sec_port = self._secondary.server_address[1]
+            cross_base = f"http://127.0.0.1:{sec_port}"
+
+            class BoundPrimaryHandler(_PrimaryHandler):
+                cross_origin_base = cross_base
+
+            self._primary = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BoundPrimaryHandler)
+            for srv in (self._secondary, self._primary):
+                t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                t.start()
+                self._started_servers.add(srv)
+                self._threads.append(t)
+        except Exception:
+            self.stop()
+            raise
+        return self
+
+    def stop(self) -> None:
+        for srv in (self._primary, self._secondary):
+            if srv is not None:
+                if srv in self._started_servers:
+                    srv.shutdown()
+                srv.server_close()
+        for t in self._threads:
+            t.join(timeout=2.0)
+        self._threads.clear()
+        self._started_servers.clear()
+        self._primary = None
+        self._secondary = None
+
+    def __enter__(self) -> "FixtureServer":
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()
+
+    @property
+    def port(self) -> int:
+        assert self._primary is not None, "FixtureServer not started"
+        return self._primary.server_address[1]
+
+    @property
+    def cross_origin_port(self) -> int:
+        assert self._secondary is not None, "FixtureServer not started"
+        return self._secondary.server_address[1]
+
+    def url(self, path: str = "/") -> str:
+        if not path.startswith("/"):
+            path = "/" + path
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def cross_origin_url(self, path: str = "/") -> str:
+        if not path.startswith("/"):
+            path = "/" + path
+        return f"http://127.0.0.1:{self.cross_origin_port}{path}"
+
+
+if __name__ == "__main__":
+    with FixtureServer() as srv:
+        print(f"Primary:      {srv.url('/basic')}")
+        print(f"Cross-origin: {srv.cross_origin_url('/oopif-inner')}")
+        try:
+            threading.Event().wait()
+        except KeyboardInterrupt:
+            pass

@@ -87,6 +87,8 @@ CODEC_FAILURES = {
     "codec-aac": "stock CEF, see docs/codecs.md",
     "codec-hevc": "stock CEF, see docs/codecs.md",
     "codec-h264-mse": "stock CEF, see docs/codecs.md",
+    "float-video": "stock CEF lacks H.264/AAC and cef-media-float.patch, see docs/codecs.md",
+    "float-video-own-handler": "stock CEF lacks H.264/AAC and cef-media-float.patch, see docs/codecs.md",
 }
 
 CODECS = [
@@ -2359,7 +2361,7 @@ def check_crash_restore(ctx):
     )
 
 
-@check("first-run", "A first run opens the welcome page")
+@check("first-run", "A first run opens straight into the browser and marks the profile onboarded")
 def check_first_run(ctx):
     if not ctx.app:
         raise Unavailable("an attached browser has no first run")
@@ -2369,44 +2371,20 @@ def check_first_run(ctx):
     settings = read_json(path)
     settings["onboarded"] = False
     path.write_text(json.dumps(settings))
-    # A first run has no windows to bring back: it is one window, one page.
-    # Nor spaces: one with a profile of its own would be the one showing,
-    # and the welcome page is the main profile's.
+    # Clear saved session and prefs so the next launch starts as a fresh profile.
     for name in (SESSION_FILE, PREFS_FILE):
         for file in (name, name + ".bak"):
             ctx.profile_file(file).unlink(missing_ok=True)
-    ctx.relaunch(first_run=True)
+    ctx.relaunch()
 
-    def welcome():
-        try:
-            return ctx.any_target(f"{BRIDGE}welcome.html", 1)
-        except (OSError, ValueError):
-            # The port is not up yet.
-            return None
-
-    target = wait_until(welcome, 40, 0.5)
-    if not target:
+    if ctx.any_target(f"{BRIDGE}welcome.html", 1):
+        raise Failed("a welcome page opened, though onboarding was removed")
+    if not wait_until(lambda: read_json(path).get("onboarded") is True, 8):
         raise Failed(
-            f"no welcome page opened, and {SETTINGS_FILE} says onboarded is "
+            f"the browser opened, but {SETTINGS_FILE} says onboarded is "
             f"{read_json(path).get('onboarded')!r}"
         )
-    page = ctx.attach(target)
-    try:
-        # Filled in by the browser's answer to the page.
-        note = "document.getElementById('default-note')?.textContent"
-        said = wait_until(lambda: page.peek(note), 8, 0.2)
-        if not said:
-            raise Failed("the welcome page opened, but the browser never answered it")
-        if read_json(path).get("onboarded") is True:
-            raise Failed(f"{SETTINGS_FILE} says the first run is over before its last step")
-        # What its last button sends, without the farewell before it. Late,
-        # as the page goes away on it.
-        page.eval("setTimeout(() => orbit.send('finish', { ads: false }), 50); 1")
-        if not wait_until(lambda: read_json(path).get("onboarded") is True, 8):
-            raise Failed(f"the last step was sent, but {SETTINGS_FILE} will show the page again")
-        return f"it opened, says {said!r}, and its last step let the browser in"
-    finally:
-        ctx.leave(page)
+    return f"opened straight into the browser with no welcome page, and {SETTINGS_FILE} marked onboarded"
 
 
 def quit_and_relaunch(ctx):

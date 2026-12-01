@@ -14,6 +14,7 @@ mod brand;
 mod browser;
 mod browser_import;
 mod calc;
+mod cli;
 mod command_bar;
 mod crash;
 mod crash_report;
@@ -507,6 +508,7 @@ fn finish_launch(
     browser::init(cx);
     browser::start_notifications(cx);
     agent::init(cx);
+    cli::init(cx);
     downloads::Downloads::init(cx);
     history::History::init(cx);
 

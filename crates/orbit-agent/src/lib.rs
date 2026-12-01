@@ -15,6 +15,8 @@ pub mod client;
 #[cfg(unix)]
 pub mod mcp;
 pub mod protocol;
+#[cfg(all(unix, feature = "script"))]
+pub mod script;
 #[cfg(unix)]
 pub mod socket;
 pub mod tools;

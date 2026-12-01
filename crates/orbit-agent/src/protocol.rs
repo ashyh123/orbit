@@ -22,6 +22,11 @@ pub const PROTOCOL: u64 = 1;
 /// The socket, in Orbit's profile folder.
 pub const SOCKET_NAME: &str = "agent.sock";
 
+/// The dedicated local-user CLI socket (`orbit import`), kept separate from
+/// `agent.sock` so CLI imports work without enabling Experimental Agents and
+/// are never exposed to external MCP agents.
+pub const CLI_SOCKET_NAME: &str = "cli.sock";
+
 /// What is added to the socket's name for the file beside it that is held
 /// while a copy of Orbit serves the socket, so only one does.
 pub const LOCK_SUFFIX: &str = ".lock";
@@ -34,6 +39,9 @@ pub const PROFILE_FOLDER: &str = "Orbit Browser";
 /// it; a signed release of Orbit ignores it, as it does every `ORBIT_DEV_`
 /// variable.
 pub const SOCKET_OVERRIDE: &str = "ORBIT_DEV_AGENT_SOCKET";
+
+/// Override for `cli.sock` in tests and development.
+pub const CLI_SOCKET_OVERRIDE: &str = "ORBIT_DEV_CLI_SOCKET";
 
 /// The longest line either end takes. A full-page screenshot is the biggest
 /// thing that travels, as base64.
@@ -63,6 +71,21 @@ pub fn profile_in(home: &Path) -> PathBuf {
         .join(PROFILE_FOLDER)
 }
 
+/// Where the CLI socket is for the person running this.
+pub fn cli_socket_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(CLI_SOCKET_OVERRIDE).filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(cli_socket_for_profile(&profile_in(Path::new(&home))))
+}
+
+/// The CLI socket for `profile`, falling back to the user's short cache dir
+/// when the profile path would exceed `sun_path`.
+pub fn cli_socket_for_profile(profile: &Path) -> PathBuf {
+    named_socket_for(profile, CLI_SOCKET_NAME, "orbit-cli", short_folder())
+}
+
 /// The socket of the Orbit whose profile folder is `profile`. Both ends
 /// work it out with this, so they meet.
 ///
@@ -76,12 +99,21 @@ pub fn socket_for_profile(profile: &Path) -> PathBuf {
 }
 
 fn socket_for(profile: &Path, short_folder: Option<PathBuf>) -> PathBuf {
-    let own = profile.join(SOCKET_NAME);
+    named_socket_for(profile, SOCKET_NAME, "orbit-agent", short_folder)
+}
+
+fn named_socket_for(
+    profile: &Path,
+    socket_name: &str,
+    short_prefix: &str,
+    short_folder: Option<PathBuf>,
+) -> PathBuf {
+    let own = profile.join(socket_name);
     if own.as_os_str().len() <= MAX_SOCKET_PATH {
         return own;
     }
     match short_folder {
-        Some(folder) => folder.join(format!("orbit-agent-{:016x}.sock", name_of(profile))),
+        Some(folder) => folder.join(format!("{short_prefix}-{:016x}.sock", name_of(profile))),
         // Nowhere shorter: binding it says what is wrong.
         None => own,
     }
@@ -357,8 +389,17 @@ mod tests {
     fn the_socket_is_in_the_profile_folder() {
         let short = Some(PathBuf::from("/var/folders/ab/cdef/C"));
         assert_eq!(
-            socket_for(&profile_in(Path::new("/Users/someone")), short),
+            socket_for(&profile_in(Path::new("/Users/someone")), short.clone()),
             PathBuf::from("/Users/someone/Library/Application Support/Orbit Browser/agent.sock")
+        );
+        assert_eq!(
+            named_socket_for(
+                &profile_in(Path::new("/Users/someone")),
+                CLI_SOCKET_NAME,
+                "orbit-cli",
+                short
+            ),
+            PathBuf::from("/Users/someone/Library/Application Support/Orbit Browser/cli.sock")
         );
     }
 

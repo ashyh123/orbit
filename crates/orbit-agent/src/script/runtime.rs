@@ -1,0 +1,1165 @@
+//! Embedded QuickJS-NG (`rquickjs`) session manager and per-session event loop.
+//!
+//! Each persistent script session owns a dedicated OS thread (`orbit-js-<name>`)
+//! because `rquickjs::Runtime` and `rquickjs::Context` are `!Send`. Ephemeral
+//! runs (`session: None`) execute on a short-lived thread that tears down
+//! immediately upon completion.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use rquickjs::{Context, Ctx, Function, Runtime, Value as JsValue};
+use serde_json::Value;
+
+use crate::{
+    client::Client,
+    protocol::{code, Error},
+};
+
+use super::{
+    host, transform, ScriptOutput, ScriptRequest, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, SDK_JS,
+};
+
+const MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_STACK_SIZE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Manages persistent and ephemeral QuickJS-NG script execution sessions.
+pub struct SessionManager {
+    sessions: Mutex<HashMap<String, SessionHandle>>,
+}
+
+struct SessionHandle {
+    tx: mpsc::Sender<SessionCommand>,
+    cancelled: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+enum SessionCommand {
+    Run {
+        client: Arc<Client>,
+        req: ScriptRequest,
+        reply: mpsc::Sender<Result<ScriptOutput, Error>>,
+    },
+    Reset {
+        reply: mpsc::Sender<()>,
+    },
+    Close,
+}
+
+enum Completion {
+    Call {
+        run_gen: u64,
+        id: u64,
+        outcome: Result<Value, Error>,
+    },
+}
+
+struct RunState {
+    run_gen: u64,
+    client: Option<Arc<Client>>,
+    deadline: Instant,
+    completion_tx: mpsc::Sender<Completion>,
+    timers: Vec<(Instant, u64)>,
+    logs: Vec<String>,
+}
+
+enum RunFailure {
+    Timeout,
+    JsError(Error),
+}
+
+impl Default for SessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionManager {
+    /// Creates an empty session manager.
+    pub fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Executes `req` against `client`, reusing or creating a persistent session
+    /// thread when `req.session` is `Some`, or running in an ephemeral thread when `None`.
+    pub fn run(&self, client: Arc<Client>, req: ScriptRequest) -> Result<ScriptOutput, Error> {
+        let Some(session_name) = req.session.clone().filter(|s| !s.is_empty()) else {
+            return run_ephemeral(client, req);
+        };
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let cmd = SessionCommand::Run {
+            client,
+            req,
+            reply: reply_tx,
+        };
+
+        {
+            let mut map = self.lock_sessions();
+            let pending_cmd = if let Some(handle) = map.get(&session_name) {
+                match handle.tx.send(cmd) {
+                    Ok(()) => None,
+                    Err(mpsc::SendError(returned_cmd)) => {
+                        if let Some(mut dead) = map.remove(&session_name) {
+                            if let Some(jh) = dead.handle.take() {
+                                let _ = jh.join();
+                            }
+                        }
+                        Some(returned_cmd)
+                    }
+                }
+            } else {
+                Some(cmd)
+            };
+
+            if let Some(cmd) = pending_cmd {
+                let handle = spawn_session_thread(&session_name)?;
+                handle.tx.send(cmd).map_err(|_| {
+                    Error::new(code::FAILED, "Failed to dispatch to script session")
+                })?;
+                map.insert(session_name.clone(), handle);
+            }
+        }
+
+        reply_rx.recv().map_err(|_| {
+            Error::new(
+                code::FAILED,
+                format!("Script session {session_name:?} closed while running."),
+            )
+        })?
+    }
+
+    /// Resets a persistent session's JavaScript runtime and context, if active.
+    pub fn reset(&self, session: &str) {
+        let tx = {
+            let map = self.lock_sessions();
+            map.get(session).map(|h| h.tx.clone())
+        };
+        if let Some(tx) = tx {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if tx.send(SessionCommand::Reset { reply: reply_tx }).is_ok() {
+                let _ = reply_rx.recv();
+            }
+        }
+    }
+
+    /// Closes all active persistent sessions and joins their threads.
+    pub fn close_all(&self) {
+        let handles: Vec<SessionHandle> = {
+            let mut map = self.lock_sessions();
+            map.drain().map(|(_, h)| h).collect()
+        };
+        for mut h in handles {
+            h.cancelled.store(true, Ordering::Relaxed);
+            let _ = h.tx.send(SessionCommand::Close);
+            if let Some(jh) = h.handle.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+
+    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionHandle>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Drop for SessionManager {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+fn run_ephemeral(client: Arc<Client>, req: ScriptRequest) -> Result<ScriptOutput, Error> {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let jh = thread::Builder::new()
+        .name("orbit-js-oneshot".into())
+        .spawn(move || {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let res = match JsEngine::new(cancelled) {
+                Ok(mut engine) => engine.execute(client, &req),
+                Err(err) => Err(err),
+            };
+            let _ = reply_tx.send(res);
+        })
+        .map_err(|e| Error::new(code::FAILED, format!("Failed to spawn script thread: {e}")))?;
+
+    let outcome = reply_rx.recv().map_err(|_| {
+        Error::new(
+            code::FAILED,
+            "Ephemeral script thread exited without replying.",
+        )
+    })?;
+    let _ = jh.join();
+    outcome
+}
+
+fn spawn_session_thread(name: &str) -> Result<SessionHandle, Error> {
+    let (tx, rx) = mpsc::channel::<SessionCommand>();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let thread_cancelled = cancelled.clone();
+    let thread_name = format!("orbit-js-{name}");
+
+    let handle = thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || session_thread_main(rx, thread_cancelled))
+        .map_err(|e| Error::new(code::FAILED, format!("Failed to spawn session thread: {e}")))?;
+
+    Ok(SessionHandle {
+        tx,
+        cancelled,
+        handle: Some(handle),
+    })
+}
+
+fn session_thread_main(rx: mpsc::Receiver<SessionCommand>, cancelled: Arc<AtomicBool>) {
+    let mut engine: Option<JsEngine> = None;
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            SessionCommand::Run { client, req, reply } => {
+                if req.reset || engine.is_none() {
+                    engine = None;
+                    match JsEngine::new(cancelled.clone()) {
+                        Ok(fresh) => engine = Some(fresh),
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            continue;
+                        }
+                    }
+                }
+                let result = if let Some(eng) = engine.as_mut() {
+                    eng.execute(client, &req)
+                } else {
+                    Err(Error::new(code::FAILED, "Script engine unavailable."))
+                };
+                if engine.as_ref().is_some_and(|e| e.tainted) {
+                    // Rebuild fresh engine immediately after a timeout/taint so the
+                    // next run starts clean.
+                    engine = JsEngine::new(cancelled.clone()).ok();
+                }
+                let _ = reply.send(result);
+            }
+            SessionCommand::Reset { reply } => {
+                engine = JsEngine::new(cancelled.clone()).ok();
+                let _ = reply.send(());
+            }
+            SessionCommand::Close => {
+                drop(engine);
+                break;
+            }
+        }
+    }
+}
+
+struct JsEngine {
+    _rt: Runtime,
+    ctx: Context,
+    state: Arc<Mutex<RunState>>,
+    completion_rx: mpsc::Receiver<Completion>,
+    base_instant: Instant,
+    deadline_ms: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+    tainted: bool,
+}
+
+impl JsEngine {
+    fn new(cancelled: Arc<AtomicBool>) -> Result<Self, Error> {
+        let rt = Runtime::new()
+            .map_err(|e| Error::new(code::FAILED, format!("QuickJS Runtime::new failed: {e}")))?;
+        rt.set_memory_limit(MEMORY_LIMIT_BYTES);
+        rt.set_max_stack_size(MAX_STACK_SIZE_BYTES);
+
+        let base_instant = Instant::now();
+        let deadline_ms = Arc::new(AtomicU64::new(0));
+        {
+            let dl = deadline_ms.clone();
+            let cancel = cancelled.clone();
+            rt.set_interrupt_handler(Some(Box::new(move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return true;
+                }
+                let limit = dl.load(Ordering::Relaxed);
+                limit != 0 && (base_instant.elapsed().as_millis() as u64) >= limit
+            })));
+        }
+
+        let ctx = Context::full(&rt)
+            .map_err(|e| Error::new(code::FAILED, format!("QuickJS Context::full failed: {e}")))?;
+
+        let (completion_tx, completion_rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(RunState {
+            run_gen: 0,
+            client: None,
+            deadline: Instant::now(),
+            completion_tx,
+            timers: Vec::new(),
+            logs: Vec::new(),
+        }));
+
+        register_host_bindings(&ctx, &state)?;
+        eval_sdk(&ctx)?;
+
+        Ok(Self {
+            _rt: rt,
+            ctx,
+            state,
+            completion_rx,
+            base_instant,
+            deadline_ms,
+            cancelled,
+            tainted: false,
+        })
+    }
+
+    fn execute(&mut self, client: Arc<Client>, req: &ScriptRequest) -> Result<ScriptOutput, Error> {
+        let start = Instant::now();
+        let timeout_ms = if req.timeout_ms == 0 {
+            DEFAULT_TIMEOUT_MS
+        } else {
+            req.timeout_ms.min(MAX_TIMEOUT_MS)
+        };
+        let deadline = start + Duration::from_millis(timeout_ms);
+
+        // Drain any stale completions left over from an earlier run.
+        while self.completion_rx.try_recv().is_ok() {}
+
+        let current_gen = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.run_gen = st.run_gen.wrapping_add(1);
+            st.client = Some(client);
+            st.deadline = deadline;
+            st.timers.clear();
+            st.logs.clear();
+            st.run_gen
+        };
+
+        let now_ms = self.base_instant.elapsed().as_millis() as u64;
+        self.deadline_ms
+            .store(now_ms.saturating_add(timeout_ms).max(1), Ordering::Relaxed);
+
+        let body = transform::transform_script(&req.code);
+        let wrapped = wrap_script(&body);
+
+        let run_result = self.run_loop(&wrapped, current_gen, deadline);
+
+        // Always disarm the interrupt deadline and detach the client/timers.
+        self.deadline_ms.store(0, Ordering::Relaxed);
+        let logs = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.client = None;
+            st.timers.clear();
+            std::mem::take(&mut st.logs)
+        };
+
+        let duration_ms = start.elapsed().as_millis() as u64;
+        match run_result {
+            Ok(value) => Ok(ScriptOutput {
+                value,
+                logs,
+                duration_ms,
+            }),
+            Err(RunFailure::Timeout) => {
+                self.tainted = true;
+                Err(Error::new(
+                    code::FAILED,
+                    format!("Script timed out after {timeout_ms} ms"),
+                ))
+            }
+            Err(RunFailure::JsError(err)) => Err(err),
+        }
+    }
+
+    fn run_loop(
+        &self,
+        wrapped: &str,
+        current_gen: u64,
+        deadline: Instant,
+    ) -> Result<Value, RunFailure> {
+        // Initial evaluation of the async IIFE wrapper.
+        let eval_res = self.ctx.with(|ctx| -> Result<(), RunFailure> {
+            match ctx.eval::<(), _>(wrapped) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let msg = extract_caught_error(&ctx);
+                    if self.is_timed_out_or_interrupted(deadline, &msg) {
+                        Err(RunFailure::Timeout)
+                    } else {
+                        Err(RunFailure::JsError(Error::new(code::FAILED, msg)))
+                    }
+                }
+            }
+        });
+        eval_res?;
+
+        loop {
+            // 1. Drain all pending QuickJS jobs.
+            let drain_res = self.ctx.with(|ctx| -> Result<(), RunFailure> {
+                match ctx.drain_jobs() {
+                    Ok(()) => Ok(()),
+                    Err(job_err) => {
+                        let msg = extract_job_error(&ctx, job_err);
+                        if self.is_timed_out_or_interrupted(deadline, &msg) {
+                            Err(RunFailure::Timeout)
+                        } else {
+                            Err(RunFailure::JsError(Error::new(code::FAILED, msg)))
+                        }
+                    }
+                }
+            });
+            drain_res?;
+
+            // 2. Check whether the async IIFE has settled.
+            if let Some(settled) = check_run_done(&self.ctx)? {
+                return match settled {
+                    Ok(val) => Ok(val),
+                    Err(err) => Err(RunFailure::JsError(err)),
+                };
+            }
+
+            // 3. Check deadline.
+            let now = Instant::now();
+            if now >= deadline || self.cancelled.load(Ordering::Relaxed) {
+                return Err(RunFailure::Timeout);
+            }
+
+            // 4. Fire any expired sleep timers.
+            let expired = take_expired_timers(&self.state, now);
+            if !expired.is_empty() {
+                for id in expired {
+                    call_orbit_resolve(&self.ctx, id, "null")?;
+                }
+                continue;
+            }
+
+            // 5. Sleep on completion channel until next timer or deadline.
+            let next_wake = next_timer_instant(&self.state)
+                .map(|t| t.min(deadline))
+                .unwrap_or(deadline);
+            let wait_dur = next_wake.saturating_duration_since(Instant::now());
+
+            match self.completion_rx.recv_timeout(wait_dur) {
+                Ok(Completion::Call {
+                    run_gen: msg_gen,
+                    id,
+                    outcome,
+                }) => {
+                    if msg_gen != current_gen {
+                        // Stale reply from a previous timed-out run; ignore.
+                        continue;
+                    }
+                    match outcome {
+                        Ok(val) => {
+                            let json_str =
+                                serde_json::to_string(&val).unwrap_or_else(|_| "null".into());
+                            call_orbit_resolve(&self.ctx, id, &json_str)?;
+                        }
+                        Err(err) => {
+                            call_orbit_reject(&self.ctx, id, &err.code, &err.message)?;
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Loop back to fire expired timers or check deadline.
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(RunFailure::JsError(Error::new(
+                        code::FAILED,
+                        "Script completion channel closed unexpectedly.",
+                    )));
+                }
+            }
+        }
+    }
+
+    fn is_timed_out_or_interrupted(&self, deadline: Instant, msg: &str) -> bool {
+        Instant::now() >= deadline
+            || self.cancelled.load(Ordering::Relaxed)
+            || msg.contains("interrupted")
+    }
+}
+
+fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result<(), Error> {
+    ctx.with(|ctx| -> rquickjs::Result<()> {
+        let globals = ctx.globals();
+
+        // __orbit_start(id: u64, method: String, params_json: String)
+        {
+            let state = state.clone();
+            let func = Function::new(
+                ctx.clone(),
+                move |id: u64, method: String, params_json: String| {
+                    let (client, run_gen, deadline, tx) = {
+                        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+                        (
+                            st.client.clone(),
+                            st.run_gen,
+                            st.deadline,
+                            st.completion_tx.clone(),
+                        )
+                    };
+                    let Some(client) = client else {
+                        let _ = tx.send(Completion::Call {
+                            run_gen,
+                            id,
+                            outcome: Err(Error::new(
+                                code::FAILED,
+                                "No active Orbit client for script call.",
+                            )),
+                        });
+                        return;
+                    };
+                    let params: Value = match serde_json::from_str(&params_json) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = tx.send(Completion::Call {
+                                run_gen,
+                                id,
+                                outcome: Err(Error::new(
+                                    code::BAD_REQUEST,
+                                    format!("Invalid params JSON for {method}: {e}"),
+                                )),
+                            });
+                            return;
+                        }
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let call_timeout = match crate::tools::find(&method) {
+                        Some(tool) if tool.asks_the_person => Some(remaining),
+                        Some(tool) => Some(
+                            tool.timeout()
+                                .map(|t| t.min(remaining))
+                                .unwrap_or(remaining),
+                        ),
+                        None => Some(Duration::from_secs(120).min(remaining)),
+                    };
+
+                    let call_tx = tx.clone();
+                    let spawn_res =
+                        thread::Builder::new()
+                            .name("orbit-js-call".into())
+                            .spawn(move || {
+                                let outcome = client.call(&method, params, call_timeout);
+                                let _ = call_tx.send(Completion::Call {
+                                    run_gen,
+                                    id,
+                                    outcome,
+                                });
+                            });
+                    if let Err(e) = spawn_res {
+                        let _ = tx.send(Completion::Call {
+                            run_gen,
+                            id,
+                            outcome: Err(Error::new(
+                                code::FAILED,
+                                format!("Failed to spawn call thread: {e}"),
+                            )),
+                        });
+                    }
+                },
+            )?;
+            globals.set("__orbit_start", func)?;
+        }
+
+        // __orbit_sleep(id: u64, ms: f64)
+        {
+            let state = state.clone();
+            let func = Function::new(ctx.clone(), move |id: u64, ms: f64| {
+                let clamped_ms = if ms.is_finite() && ms > 0.0 {
+                    ms.min(MAX_TIMEOUT_MS as f64) as u64
+                } else {
+                    0
+                };
+                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                let wake_at = Instant::now() + Duration::from_millis(clamped_ms);
+                st.timers.push((wake_at, id));
+            })?;
+            globals.set("__orbit_sleep", func)?;
+        }
+
+        // __orbit_log(level: String, text: String)
+        {
+            let state = state.clone();
+            let func = Function::new(ctx.clone(), move |level: String, text: String| {
+                let line = match level.as_str() {
+                    "warn" => format!("[warn] {text}"),
+                    "error" => format!("[error] {text}"),
+                    _ => text,
+                };
+                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                st.logs.push(line);
+            })?;
+            globals.set("__orbit_log", func)?;
+        }
+
+        // __orbit_fs(op: String, args_json: String) -> String
+        {
+            let func = Function::new(ctx.clone(), |op: String, args_json: String| -> String {
+                host::handle_fs(&op, &args_json)
+            })?;
+            globals.set("__orbit_fs", func)?;
+        }
+
+        // __orbit_env(key: String) -> Option<String>
+        {
+            let func = Function::new(ctx.clone(), |key: String| -> Option<String> {
+                host::get_env(&key)
+            })?;
+            globals.set("__orbit_env", func)?;
+        }
+
+        // __orbit_cwd() -> String
+        {
+            let func = Function::new(ctx.clone(), || -> String { host::get_cwd() })?;
+            globals.set("__orbit_cwd", func)?;
+        }
+
+        Ok(())
+    })
+    .map_err(|e| {
+        Error::new(
+            code::FAILED,
+            format!("Failed to register host bindings: {e}"),
+        )
+    })
+}
+
+fn eval_sdk(ctx: &Context) -> Result<(), Error> {
+    ctx.with(|ctx| match ctx.eval::<(), _>(SDK_JS) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let msg = extract_caught_error(&ctx);
+            Err(Error::new(
+                code::FAILED,
+                format!("Failed to initialize Orbit SDK: {msg}"),
+            ))
+        }
+    })
+}
+
+fn wrap_script(body: &str) -> String {
+    format!(
+        "globalThis.__orbit_run_done = false;\n\
+         globalThis.__orbit_run_value = undefined;\n\
+         globalThis.__orbit_run_error = undefined;\n\
+         (async () => {{\n\
+         {body}\n\
+         }})().then(\n\
+           (v) => {{\n\
+             if (v === undefined) {{\n\
+               globalThis.__orbit_run_value = \"null\";\n\
+             }} else {{\n\
+               try {{\n\
+                 const __s = JSON.stringify(v);\n\
+                 globalThis.__orbit_run_value = __s === undefined ? \"null\" : __s;\n\
+               }} catch (_) {{\n\
+                 globalThis.__orbit_run_value = JSON.stringify(String(v));\n\
+               }}\n\
+             }}\n\
+             globalThis.__orbit_run_done = true;\n\
+           }},\n\
+           (e) => {{\n\
+             globalThis.__orbit_run_error = globalThis.__orbit_serialize_error(e);\n\
+             globalThis.__orbit_run_done = true;\n\
+           }}\n\
+         );"
+    )
+}
+
+fn check_run_done(ctx: &Context) -> Result<Option<Result<Value, Error>>, RunFailure> {
+    ctx.with(|ctx| {
+        let globals = ctx.globals();
+        let done: bool = globals.get("__orbit_run_done").unwrap_or(false);
+        if !done {
+            return Ok(None);
+        }
+        let err_json: Option<String> = globals.get("__orbit_run_error").ok().flatten();
+        if let Some(err_str) = err_json {
+            return Ok(Some(Err(parse_serialized_js_error(&err_str))));
+        }
+        let val_json: Option<String> = globals.get("__orbit_run_value").ok().flatten();
+        let value = match val_json {
+            Some(s) => serde_json::from_str(&s).unwrap_or(Value::String(s)),
+            None => Value::Null,
+        };
+        Ok(Some(Ok(value)))
+    })
+}
+
+fn parse_serialized_js_error(raw: &str) -> Error {
+    if let Ok(obj) = serde_json::from_str::<Value>(raw) {
+        let err_code = obj
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(code::FAILED);
+        let message = obj
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw);
+        Error::new(err_code, message)
+    } else {
+        Error::new(code::FAILED, raw)
+    }
+}
+
+fn call_orbit_resolve(ctx: &Context, id: u64, json_str: &str) -> Result<(), RunFailure> {
+    ctx.with(|ctx| {
+        let func: Function = ctx.globals().get("__orbit_resolve").map_err(|e| {
+            RunFailure::JsError(Error::new(
+                code::FAILED,
+                format!("Missing __orbit_resolve: {e}"),
+            ))
+        })?;
+        match func.call::<_, ()>((id, json_str)) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(RunFailure::JsError(Error::new(
+                code::FAILED,
+                extract_caught_error(&ctx),
+            ))),
+        }
+    })
+}
+
+fn call_orbit_reject(
+    ctx: &Context,
+    id: u64,
+    err_code: &str,
+    message: &str,
+) -> Result<(), RunFailure> {
+    ctx.with(|ctx| {
+        let func: Function = ctx.globals().get("__orbit_reject").map_err(|e| {
+            RunFailure::JsError(Error::new(
+                code::FAILED,
+                format!("Missing __orbit_reject: {e}"),
+            ))
+        })?;
+        match func.call::<_, ()>((id, err_code, message)) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(RunFailure::JsError(Error::new(
+                code::FAILED,
+                extract_caught_error(&ctx),
+            ))),
+        }
+    })
+}
+
+fn take_expired_timers(state: &Arc<Mutex<RunState>>, now: Instant) -> Vec<u64> {
+    let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut expired = Vec::new();
+    let mut i = 0;
+    while i < st.timers.len() {
+        if st.timers[i].0 <= now {
+            expired.push(st.timers.swap_remove(i).1);
+        } else {
+            i += 1;
+        }
+    }
+    expired
+}
+
+fn next_timer_instant(state: &Arc<Mutex<RunState>>) -> Option<Instant> {
+    let st = state.lock().unwrap_or_else(|p| p.into_inner());
+    st.timers.iter().map(|(at, _)| *at).min()
+}
+
+fn extract_caught_error(ctx: &Ctx<'_>) -> String {
+    let val = ctx.catch();
+    format_js_exception(val)
+}
+
+fn extract_job_error(ctx: &Ctx<'_>, job_err: rquickjs::JobError) -> String {
+    match job_err.into_value(ctx) {
+        Ok(val) => format_js_exception(val),
+        Err(e) => format!("Script job error: {e}"),
+    }
+}
+
+fn format_js_exception(val: JsValue<'_>) -> String {
+    if let Some(exc) = val.as_exception() {
+        let msg = exc.message().unwrap_or_default();
+        let stack = exc.stack().unwrap_or_default();
+        if !msg.is_empty() {
+            return msg;
+        }
+        if !stack.is_empty() {
+            return stack;
+        }
+    }
+    if let Some(s) = val.as_string() {
+        if let Ok(rust_s) = s.to_string() {
+            return rust_s;
+        }
+    }
+    format!("{val:?}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        protocol::{Reply, Request},
+        socket::{tests::Folder, Listener},
+    };
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+
+    fn mock_orbit_server(listener: Listener) -> JoinHandle<()> {
+        thread::spawn(move || {
+            let Ok(stream) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let Ok(req) = Request::from_line(&line) else {
+                    break;
+                };
+                let reply = match req.method.as_str() {
+                    "hello" => Reply::ok(req.id, json!({ "protocol": 1, "orbit": "mock" })),
+                    "echo" => Reply::ok(req.id, req.params),
+                    "slow_echo" => {
+                        let ms = req.params.get("ms").and_then(Value::as_u64).unwrap_or(20);
+                        thread::sleep(Duration::from_millis(ms));
+                        Reply::ok(req.id, req.params)
+                    }
+                    "fail_paused" => Reply::error(
+                        req.id,
+                        Error::new(code::PAUSED, "The person took the window over."),
+                    ),
+                    "fail_stopped" => Reply::error(
+                        req.id,
+                        Error::new(code::STOPPED, "The person closed the window."),
+                    ),
+                    "open" => Reply::ok(
+                        req.id,
+                        json!({
+                            "tab": "t42",
+                            "url": req.params.get("url").and_then(Value::as_str).unwrap_or(""),
+                            "title": "Example Domain",
+                            "text": "Opened t42",
+                        }),
+                    ),
+                    "snapshot" => Reply::ok(
+                        req.id,
+                        json!({
+                            "text": "button \"Sign in\" [ref=e1]\nlink \"Docs\" [ref=e2]",
+                        }),
+                    ),
+                    "click" => Reply::ok(
+                        req.id,
+                        json!({
+                            "clicked": req.params,
+                            "text": "Clicked",
+                        }),
+                    ),
+                    other => Reply::error(
+                        req.id,
+                        Error::new(code::UNKNOWN_METHOD, format!("unknown {other}")),
+                    ),
+                };
+                if writer
+                    .write_all((reply.to_line() + "\n").as_bytes())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn connect_mock(label: &str) -> (Folder, Arc<Client>, JoinHandle<()>) {
+        let folder = Folder::new(label);
+        let path = folder.0.join("agent.sock");
+        let server = mock_orbit_server(Listener::bind(&path).unwrap());
+        let client = Arc::new(Client::connect(&path, "script-test", "1").unwrap());
+        (folder, client, server)
+    }
+
+    #[test]
+    fn infinite_loop_times_out_and_recovers_on_next_run() {
+        let (_folder, client, server) = connect_mock("timeout");
+        let mgr = SessionManager::new();
+
+        let t0 = Instant::now();
+        let err = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "while (true) {}".into(),
+                    session: Some("t-session".into()),
+                    reset: false,
+                    timeout_ms: 200,
+                },
+            )
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(
+            err.message.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout took too long: {elapsed:?}"
+        );
+
+        // The very next run in the same session must succeed.
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "1 + 2".into(),
+                    session: Some("t-session".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.value, json!(3));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn promise_all_concurrent_calls() {
+        let (_folder, client, server) = connect_mock("promise-all");
+        let mgr = SessionManager::new();
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: r#"
+                        const results = await Promise.all([
+                            orbit.call("echo", { n: 1 }),
+                            orbit.call("echo", { n: 2 }),
+                            orbit.call("echo", { n: 3 }),
+                            orbit.call("echo", { n: 4 }),
+                        ]);
+                        results.map(r => r.n)
+                    "#
+                    .into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.value, json!([1, 2, 3, 4]));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn session_persists_variables_and_resets() {
+        let (_folder, client, server) = connect_mock("persist");
+        let mgr = SessionManager::new();
+
+        let out1 = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "const count = 41; count".into(),
+                    session: Some("p-session".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(out1.value, json!(41));
+
+        let out2 = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "count + 1".into(),
+                    session: Some("p-session".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(out2.value, json!(42));
+
+        let out3 = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "typeof count".into(),
+                    session: Some("p-session".into()),
+                    reset: true,
+                    timeout_ms: 5_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(out3.value, json!("undefined"));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn propagates_paused_and_stopped_error_codes() {
+        let (_folder, client, server) = connect_mock("err-codes");
+        let mgr = SessionManager::new();
+
+        let err_paused = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: r#"await orbit.call("fail_paused", {})"#.into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_paused.code, code::PAUSED);
+
+        let err_stopped = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: r#"await orbit.call("fail_stopped", {})"#.into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_stopped.code, code::STOPPED);
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sleep_and_console_logs_work() {
+        let (_folder, client, server) = connect_mock("sleep-logs");
+        let mgr = SessionManager::new();
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: r#"
+                        console.log("hello", 123);
+                        console.warn("careful");
+                        console.error("boom");
+                        await sleep(25);
+                        "ok"
+                    "#
+                    .into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.value, json!("ok"));
+        assert_eq!(
+            out.logs,
+            vec!["hello 123", "[warn] careful", "[error] boom"]
+        );
+        assert!(out.duration_ms >= 20);
+
+        let tool_val = out.to_tool_value();
+        assert_eq!(tool_val["value"], json!("ok"));
+        assert!(tool_val["text"]
+            .as_str()
+            .unwrap()
+            .contains("[warn] careful"));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sdk_open_page_find_ref_error_code_and_fs_json() {
+        let (folder, client, server) = connect_mock("sdk-api");
+        let mgr = SessionManager::new();
+        let json_path = folder.0.join("state.json");
+        let json_path_js = serde_json::to_string(&json_path.display().to_string()).unwrap();
+
+        let code_str = format!(
+            r#"
+            const page = await orbit.open("https://example.com");
+            const isPage = page instanceof Page;
+            const snap = await page.snapshot();
+            const ref1 = findRef(snap, "Sign in");
+            const ref2 = page.findRef(snap, /docs/i);
+            const clickRes = await page.click("@" + ref1);
+
+            let caughtCode = null;
+            let caughtIsOrbitError = false;
+            try {{
+                await orbit.call("fail_paused", {{}});
+            }} catch (e) {{
+                caughtIsOrbitError = e instanceof OrbitError;
+                caughtCode = e.code;
+            }}
+
+            const p = {json_path_js};
+            fs.writeJson(p, {{ tab: page.id, refs: [ref1, ref2] }});
+            const roundtrip = fs.readJson(p);
+
+            return {{
+                isPage,
+                tabId: page.id,
+                ref1,
+                ref2,
+                clickedRef: clickRes.clicked.ref,
+                caughtIsOrbitError,
+                caughtCode,
+                roundtrip,
+            }};
+            "#
+        );
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: code_str,
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(out.value["isPage"], json!(true));
+        assert_eq!(out.value["tabId"], json!("t42"));
+        assert_eq!(out.value["ref1"], json!("e1"));
+        assert_eq!(out.value["ref2"], json!("e2"));
+        assert_eq!(out.value["clickedRef"], json!("e1"));
+        assert_eq!(out.value["caughtIsOrbitError"], json!(true));
+        assert_eq!(out.value["caughtCode"], json!(code::PAUSED));
+        assert_eq!(
+            out.value["roundtrip"],
+            json!({ "tab": "t42", "refs": ["e1", "e2"] })
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+}

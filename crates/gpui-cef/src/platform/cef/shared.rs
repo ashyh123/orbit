@@ -7,12 +7,60 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
-use cef::{Browser, BrowserHost, ImplBrowser};
+use cef::{Browser, BrowserHost, ImplBrowser, Rect};
 use gpui::{px, size, Bounds, CursorStyle, Pixels, RenderImage, Size};
+
+const CONSOLE_LOG_CAPACITY: usize = 200;
+const MENU_BAR_INSET: i32 = 25;
+
+/// Copyable, comparable mirror of [`cef::Rect`] for `Cell` storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScreenRect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+impl From<Rect> for ScreenRect {
+    fn from(r: Rect) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
+}
+
+impl From<ScreenRect> for Rect {
+    fn from(r: ScreenRect) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
+}
+
+const DEFAULT_DISPLAY_RECT: ScreenRect = ScreenRect {
+    x: 0,
+    y: 0,
+    width: 1440,
+    height: 900,
+};
+const DEFAULT_DISPLAY_AVAIL_RECT: ScreenRect = ScreenRect {
+    x: 0,
+    y: 25,
+    width: 1440,
+    height: 875,
+};
 
 thread_local! {
     /// See `Runtime::reserve_shortcuts`.
@@ -153,6 +201,13 @@ pub(crate) struct Shared {
     /// See `Webview::target_id`, and the session that finds it out.
     target_id: RefCell<Option<String>>,
     target_observer: RefCell<Option<cef::Registration>>,
+    /// Per-tab in-process FFI DevTools transport and the registration keeping
+    /// its persistent observer alive.
+    devtools_ffi: RefCell<Option<(Arc<super::devtools_ffi::DevToolsFfi>, cef::Registration)>>,
+    /// Per-tab browser-to-renderer IPC bridge.
+    renderer_bridge: Arc<super::renderer_bridge::RendererBridge>,
+    /// Off-screen mode: whether `BrowserHost::was_hidden(1)` is currently active.
+    osr_hidden: Cell<bool>,
     /// The page's icon, decoded to BGRA, once CEF has downloaded it.
     favicon: RefCell<Option<Arc<RenderImage>>>,
     /// Bumped per favicon download, so a slow download for the previous page
@@ -168,6 +223,10 @@ pub(crate) struct Shared {
     veil: Cell<Option<std::time::Instant>>,
     /// When the pump last asked CEF for a frame, to pace begin-frames.
     last_begin_frame: Cell<Option<std::time::Instant>>,
+    /// When this view last saw paint, load, resize, or input activity, so
+    /// off-screen views can drop from 60Hz to an idle begin-frame rate once
+    /// quiescent.
+    last_activity: Cell<std::time::Instant>,
     /// The resize handed to CEF that it has not delivered a frame for yet:
     /// the frame size in device pixels, and when it was asked for. While set,
     /// no other resize is sent and the pump drives CEF's pipeline faster.
@@ -200,6 +259,15 @@ pub(crate) struct Shared {
     webkit: Cell<Option<super::webkit::WebKitPage>>,
     /// Windowed mode: a click moved the keyboard into the page.
     page_got_focus: Cell<bool>,
+    /// Bounded ring buffer of normal web page console messages captured via
+    /// `DisplayHandler::on_console_message`.
+    console_logs: Arc<Mutex<VecDeque<crate::ConsoleLogEntry>>>,
+    /// Full bounds of the display containing the host window (DIP).
+    display_rect: Cell<ScreenRect>,
+    /// Available (work area) bounds of the display containing the host window (DIP).
+    display_avail_rect: Cell<ScreenRect>,
+    /// Host window bounds in screen coordinates (DIP), or `None` before GPUI paints.
+    window_screen_rect: Cell<Option<ScreenRect>>,
 }
 
 impl Shared {
@@ -238,11 +306,15 @@ impl Shared {
             creating_popups: RefCell::new(Default::default()),
             target_id: RefCell::new(None),
             target_observer: RefCell::new(None),
+            devtools_ffi: RefCell::new(None),
+            renderer_bridge: super::renderer_bridge::RendererBridge::new(),
+            osr_hidden: Cell::new(false),
             favicon: RefCell::new(None),
             favicon_request: Cell::new(0),
             backdrop: Cell::new(0xffffff),
             veil: Cell::new(None),
             last_begin_frame: Cell::new(None),
+            last_activity: Cell::new(std::time::Instant::now()),
             resize_in_flight: Cell::new(None),
             capture_refresh_wanted: Cell::new(false),
             last_capture_refresh: Cell::new(None),
@@ -258,6 +330,10 @@ impl Shared {
             message_source: RefCell::new(None),
             pending_shortcuts: RefCell::new(Vec::new()),
             page_got_focus: Cell::new(false),
+            console_logs: Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_LOG_CAPACITY))),
+            display_rect: Cell::new(DEFAULT_DISPLAY_RECT),
+            display_avail_rect: Cell::new(DEFAULT_DISPLAY_AVAIL_RECT),
+            window_screen_rect: Cell::new(None),
         })
     }
 
@@ -284,9 +360,155 @@ impl Shared {
         }
     }
 
+    /// Lazily attaches and returns the per-tab in-process CEF FFI DevTools
+    /// transport. Returns `None` if no browser/host exists or attaching fails.
+    pub(crate) fn devtools_ffi(&self) -> Option<Arc<super::devtools_ffi::DevToolsFfi>> {
+        if let Some((ffi, _)) = self.devtools_ffi.borrow().as_ref() {
+            if ffi.is_alive() {
+                return Some(ffi.clone());
+            }
+        }
+        let browser = self.browser.borrow().clone()?;
+        let host = browser.host()?;
+        let (ffi, registration) = super::devtools_ffi::DevToolsFfi::attach(browser, &host)?;
+        *self.devtools_ffi.borrow_mut() = Some((ffi.clone(), registration));
+        Some(ffi)
+    }
+
+    /// Tears down the per-tab FFI DevTools transport (on browser close).
+    pub(crate) fn close_devtools_ffi(&self) {
+        if let Some((ffi, _registration)) = self.devtools_ffi.borrow_mut().take() {
+            ffi.mark_dead();
+        }
+    }
+
+    /// Returns this tab's direct browser-to-renderer IPC bridge.
+    pub(crate) fn renderer_bridge(&self) -> Arc<super::renderer_bridge::RendererBridge> {
+        self.renderer_bridge.clone()
+    }
+
+    /// Appends a console message to the bounded ring buffer (capacity 200).
+    pub(crate) fn push_console_log(&self, level: &str, text: String, source: String, line: i32) {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let mut logs = self.console_logs.lock().unwrap_or_else(|e| e.into_inner());
+        if logs.len() >= CONSOLE_LOG_CAPACITY {
+            logs.pop_front();
+        }
+        logs.push_back(crate::ConsoleLogEntry {
+            level: level.to_string(),
+            text,
+            source,
+            line,
+            timestamp,
+        });
+    }
+
+    /// Returns up to the last `limit` captured console entries in chronological
+    /// order. When `clear` is true, empties the buffer after copying.
+    pub(crate) fn console_logs(&self, clear: bool, limit: usize) -> Vec<crate::ConsoleLogEntry> {
+        let mut logs = self.console_logs.lock().unwrap_or_else(|e| e.into_inner());
+        let start = logs.len().saturating_sub(limit);
+        let entries: Vec<_> = logs.iter().skip(start).cloned().collect();
+        if clear {
+            logs.clear();
+        }
+        entries
+    }
+
+    /// Updates cached display and host-window screen geometry. Returns `true`
+    /// if any stored rectangle changed.
+    pub(crate) fn set_screen_metrics(
+        &self,
+        display: Option<(Rect, Rect)>,
+        window_rect: Option<Rect>,
+    ) -> bool {
+        let mut changed = false;
+        if let Some((full, avail)) = display {
+            let full = ScreenRect::from(full);
+            if full.width > 0 && full.height > 0 {
+                let avail = ScreenRect::from(avail);
+                let mut avail = if avail.width > 0 && avail.height > 0 {
+                    avail
+                } else {
+                    full
+                };
+                if avail == full && full.height > MENU_BAR_INSET {
+                    avail.y += MENU_BAR_INSET;
+                    avail.height -= MENU_BAR_INSET;
+                }
+                if self.display_rect.get() != full {
+                    self.display_rect.set(full);
+                    changed = true;
+                }
+                if self.display_avail_rect.get() != avail {
+                    self.display_avail_rect.set(avail);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(rect) = window_rect {
+            let rect = ScreenRect::from(rect);
+            if rect.width > 0 && rect.height > 0 && self.window_screen_rect.get() != Some(rect) {
+                self.window_screen_rect.set(Some(rect));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Returns `(display_rect, display_avail_rect)` in DIP screen coordinates.
+    pub(crate) fn screen_rects(&self) -> (Rect, Rect) {
+        (
+            self.display_rect.get().into(),
+            self.display_avail_rect.get().into(),
+        )
+    }
+
+    /// Returns the host window's screen rectangle for `RenderHandler::root_screen_rect`.
+    pub(crate) fn window_screen_rect(&self) -> Rect {
+        let view = self.view_size.get();
+        let view_w = (f32::from(view.width).round() as i32).max(1);
+        let view_h = (f32::from(view.height).round() as i32).max(1);
+        if let Some(mut rect) = self.window_screen_rect.get() {
+            if rect.width > 0 && rect.height > 0 {
+                if rect.height < view_h + 28 {
+                    rect.height = view_h + 28;
+                }
+                return rect.into();
+            }
+        }
+        Rect {
+            x: 80,
+            y: 60,
+            width: view_w,
+            height: view_h + 44,
+        }
+    }
+
+    /// Translates view-local DIP coordinates to screen coordinates.
+    pub(crate) fn screen_point(&self, view_x: i32, view_y: i32) -> (i32, i32) {
+        let win = self.window_screen_rect();
+        let view_origin = self.bounds.get().origin;
+        let screen_x = win.x + f32::from(view_origin.x).round() as i32 + view_x;
+        let screen_y = win.y + f32::from(view_origin.y).round() as i32 + view_y;
+        (screen_x, screen_y)
+    }
+
+    pub(crate) fn set_osr_hidden(&self, hidden: bool) {
+        self.osr_hidden.set(hidden);
+    }
+
+    pub(crate) fn osr_hidden(&self) -> bool {
+        self.osr_hidden.get()
+    }
+
     pub(crate) fn push_message(&self, message: String) {
         self.messages.borrow_mut().push(message);
         self.dirty.set(true);
+        self.note_activity();
     }
 
     /// The messages posted since the last call.
@@ -299,6 +521,7 @@ impl Shared {
     pub(crate) fn push_event(&self, event: crate::WebviewEvent) {
         self.events.borrow_mut().push(event);
         self.dirty.set(true);
+        self.note_activity();
         super::pump::schedule(0.);
     }
 
@@ -527,6 +750,7 @@ impl Shared {
 
         self.view.put(frame);
         self.dirty.set(true);
+        self.note_activity();
     }
 
     /// The popup layer CEF paints for `<select>` dropdowns and the like.
@@ -534,6 +758,7 @@ impl Shared {
         log::debug!("popup frame");
         self.popup.put(frame);
         self.dirty.set(true);
+        self.note_activity();
     }
 
     pub(crate) fn set_popup_visible(&self, visible: bool) {
@@ -544,6 +769,7 @@ impl Shared {
             self.popup.clear();
         }
         self.dirty.set(true);
+        self.note_activity();
     }
 
     /// Where the popup goes, in the webview's own coordinate space.
@@ -551,6 +777,7 @@ impl Shared {
         log::debug!("popup rect {rect:?}");
         self.popup_rect.set(rect);
         self.dirty.set(true);
+        self.note_activity();
     }
 
     pub(crate) fn with_frame<R>(&self, f: impl FnOnce(Option<&Frame>) -> R) -> R {
@@ -613,6 +840,7 @@ impl Shared {
                 browser.go_back();
             }
         }
+        self.note_activity();
         true
     }
 
@@ -807,6 +1035,7 @@ impl Shared {
             (device(reported.width), device(reported.height)),
             std::time::Instant::now(),
         )));
+        self.note_activity();
         true
     }
 
@@ -872,6 +1101,25 @@ impl Shared {
         due
     }
 
+    /// How long after the last paint, load, or input activity an off-screen
+    /// view stays at 60Hz before dropping to the idle begin-frame rate.
+    const OSR_ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    /// Records paint, load, resize, or input activity so an off-screen view
+    /// keeps 60Hz begin-frames for [`Self::OSR_ACTIVE_WINDOW`].
+    pub(crate) fn note_activity(&self) {
+        self.last_activity.set(std::time::Instant::now());
+    }
+
+    /// Whether an off-screen view needs 60Hz begin-frames right now: while a
+    /// resize is in flight, while loading, or within [`Self::OSR_ACTIVE_WINDOW`]
+    /// of recent paint/input activity.
+    pub(crate) fn osr_active(&self) -> bool {
+        self.resize_in_flight()
+            || self.is_loading()
+            || self.last_activity.get().elapsed() < Self::OSR_ACTIVE_WINDOW
+    }
+
     /// Veils the page until `after` from now at the latest.
     pub(crate) fn veil(&self, after: std::time::Duration) {
         if let Some(view) = self.native_view.get() {
@@ -908,6 +1156,7 @@ impl Shared {
     pub(crate) fn set_title(&self, title: String) {
         *self.title.borrow_mut() = title;
         self.dirty.set(true);
+        self.note_activity();
     }
 
     /// Starts a favicon download and returns its ticket for
@@ -934,6 +1183,7 @@ impl Shared {
     pub(crate) fn set_url(&self, url: String) {
         *self.url.borrow_mut() = url;
         self.dirty.set(true);
+        self.note_activity();
     }
 
     pub(crate) fn set_load_state(&self, is_loading: bool, can_go_back: bool, can_go_forward: bool) {
@@ -941,6 +1191,7 @@ impl Shared {
         self.can_go_back.set(can_go_back);
         self.can_go_forward.set(can_go_forward);
         self.dirty.set(true);
+        self.note_activity();
     }
 
     pub(crate) fn is_loading(&self) -> bool {
@@ -959,6 +1210,7 @@ impl Shared {
         if self.cursor.replace(cursor) != cursor {
             // The cursor is applied while painting, so a repaint has to happen.
             self.dirty.set(true);
+            self.note_activity();
         }
     }
 
@@ -971,6 +1223,7 @@ impl Shared {
         let mut composition = self.composition.borrow_mut();
         composition.clear();
         composition.push_str(text);
+        self.note_activity();
     }
 
     pub(crate) fn composition(&self) -> String {
@@ -980,6 +1233,7 @@ impl Shared {
     /// The per-character rects CEF reports through `OnImeCompositionRangeChanged`.
     pub(crate) fn set_composition_bounds(&self, bounds: Vec<Bounds<Pixels>>) {
         *self.composition_bounds.borrow_mut() = bounds;
+        self.note_activity();
     }
 
     /// The rect covering `range` of the composition, in the webview's own
@@ -1061,6 +1315,7 @@ impl Shared {
 
     pub(crate) fn mark_dirty(&self) {
         self.dirty.set(true);
+        self.note_activity();
         super::pump::schedule(0.);
     }
 }
@@ -1267,6 +1522,213 @@ mod tests {
         let stale = shared.take_stale_cpu_frames();
         assert_eq!(stale.len(), 1);
         assert!(Arc::ptr_eq(&stale[0], &frame));
+    }
+
+    #[test]
+    fn osr_active_reflects_activity_loading_and_resize() {
+        let shared = Shared::new("about:blank".into());
+        // Fresh view starts active.
+        assert!(shared.osr_active());
+
+        // Once the activity window has elapsed, an idle view drops to quiescent.
+        let expired = std::time::Instant::now()
+            .checked_sub(Shared::OSR_ACTIVE_WINDOW + std::time::Duration::from_millis(50))
+            .unwrap();
+        shared.last_activity.set(expired);
+        assert!(!shared.osr_active());
+
+        // Loading keeps it active even if last_activity is old.
+        shared.is_loading.set(true);
+        assert!(shared.osr_active());
+        shared.is_loading.set(false);
+        assert!(!shared.osr_active());
+
+        // A paint wakes it back up.
+        shared.put_frame(Frame::Cpu(cpu_frame(2, 2)));
+        assert!(shared.osr_active());
+
+        // A resize in flight also keeps it active even after the window expires.
+        shared.set_layout(bounds(0., 0., 640., 480.), 1., None);
+        assert!(shared.take_resize_to_send());
+        shared.last_activity.set(expired);
+        assert!(shared.osr_active());
+    }
+
+    #[test]
+    fn console_log_ring_buffer_caps_at_200_and_preserves_order() {
+        let shared = Shared::new("https://example.com/".into());
+        for i in 0..250 {
+            shared.push_console_log(
+                "log",
+                format!("msg-{i}"),
+                "https://example.com/app.js".into(),
+                i,
+            );
+        }
+
+        let entries = shared.console_logs(false, 500);
+        assert_eq!(entries.len(), 200);
+        assert_eq!(entries.first().unwrap().text, "msg-50");
+        assert_eq!(entries.first().unwrap().line, 50);
+        assert_eq!(entries.last().unwrap().text, "msg-249");
+        assert_eq!(entries.last().unwrap().line, 249);
+        assert!(entries.iter().all(|e| e.timestamp > 0.0));
+    }
+
+    #[test]
+    fn console_log_limit_and_clear() {
+        let shared = Shared::new("https://example.com/".into());
+        for i in 0..5 {
+            shared.push_console_log("warning", format!("warn-{i}"), "app.js".into(), i + 1);
+        }
+
+        let tail = shared.console_logs(false, 2);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].text, "warn-3");
+        assert_eq!(tail[1].text, "warn-4");
+        assert_eq!(tail[0].level, "warning");
+
+        // Non-clearing read kept all 5 entries intact.
+        let cleared = shared.console_logs(true, 3);
+        assert_eq!(cleared.len(), 3);
+        assert_eq!(cleared[0].text, "warn-2");
+        assert_eq!(cleared[2].text, "warn-4");
+
+        // Clearing read emptied the buffer.
+        assert!(shared.console_logs(false, 10).is_empty());
+
+        // limit == 0 with clear == true still drains the buffer.
+        shared.push_console_log("error", "boom".into(), "app.js".into(), 9);
+        assert!(shared.console_logs(true, 0).is_empty());
+        assert!(shared.console_logs(false, 10).is_empty());
+    }
+
+    #[test]
+    fn screen_metrics_defaults_and_headless_menu_bar_inset() {
+        let rect_pair = |(a, b): (Rect, Rect)| (ScreenRect::from(a), ScreenRect::from(b));
+        let shared = Shared::new("about:blank".into());
+        assert_eq!(
+            rect_pair(shared.screen_rects()),
+            (
+                ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
+                },
+                ScreenRect {
+                    x: 0,
+                    y: 25,
+                    width: 1440,
+                    height: 875,
+                },
+            )
+        );
+
+        // Headless / virtual display where avail == full gets a 25px menu bar inset.
+        let full = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert!(shared.set_screen_metrics(Some((full.into(), full.into())), None));
+        assert_eq!(
+            rect_pair(shared.screen_rects()),
+            (
+                full,
+                ScreenRect {
+                    x: 0,
+                    y: 25,
+                    width: 1920,
+                    height: 1055,
+                },
+            )
+        );
+        // Repeating the same metrics reports no change.
+        assert!(!shared.set_screen_metrics(Some((full.into(), full.into())), None));
+
+        // Explicit distinct available rect is preserved verbatim.
+        let avail = ScreenRect {
+            x: 0,
+            y: 37,
+            width: 1920,
+            height: 1003,
+        };
+        assert!(shared.set_screen_metrics(Some((full.into(), avail.into())), None));
+        assert_eq!(rect_pair(shared.screen_rects()), (full, avail));
+
+        // Non-positive rects are ignored.
+        let empty = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        assert!(!shared.set_screen_metrics(Some((empty.into(), empty.into())), Some(empty.into())));
+        assert_eq!(rect_pair(shared.screen_rects()), (full, avail));
+    }
+
+    #[test]
+    fn window_screen_rect_fallback_and_chrome_floor() {
+        let shared = Shared::new("about:blank".into());
+        shared.set_layout(bounds(12., 48., 1280., 720.), 2., None);
+
+        // Before GPUI paints window bounds, synthesize authentic non-zero origin and chrome.
+        assert_eq!(
+            ScreenRect::from(shared.window_screen_rect()),
+            ScreenRect {
+                x: 80,
+                y: 60,
+                width: 1280,
+                height: 764,
+            }
+        );
+
+        // When GPUI window bounds equal view bounds, ensure >= 28px chrome height.
+        let equal_win = ScreenRect {
+            x: 100,
+            y: 50,
+            width: 1280,
+            height: 720,
+        };
+        assert!(shared.set_screen_metrics(None, Some(equal_win.into())));
+        assert_eq!(
+            ScreenRect::from(shared.window_screen_rect()),
+            ScreenRect {
+                x: 100,
+                y: 50,
+                width: 1280,
+                height: 748,
+            }
+        );
+
+        // When GPUI window bounds already include >= 28px chrome, preserve them.
+        let tall_win = ScreenRect {
+            x: 100,
+            y: 50,
+            width: 1320,
+            height: 800,
+        };
+        assert!(shared.set_screen_metrics(None, Some(tall_win.into())));
+        assert_eq!(ScreenRect::from(shared.window_screen_rect()), tall_win);
+    }
+
+    #[test]
+    fn screen_point_combines_window_and_view_origins() {
+        let shared = Shared::new("about:blank".into());
+        shared.set_layout(bounds(24., 52., 1200., 700.), 2., None);
+        shared.set_screen_metrics(
+            None,
+            Some(Rect {
+                x: 100,
+                y: 40,
+                width: 1248,
+                height: 780,
+            }),
+        );
+
+        assert_eq!(shared.screen_point(10, 15), (134, 107));
     }
 
     fn cpu_frame(width: u32, height: u32) -> Arc<RenderImage> {

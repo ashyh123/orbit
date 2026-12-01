@@ -6,7 +6,12 @@
 //! by space id, apart from the spaces themselves, so nothing about a space
 //! changes for someone who never turns agents on.
 
-use std::{collections::HashMap, io, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use serde_json::{Map, Value};
 
@@ -56,7 +61,11 @@ impl Access {
         let Some(path) = path() else {
             return Self::default();
         };
-        Self::from_map(&crate::prefs::load_object(&path).into_map())
+        Self::load_from(&path)
+    }
+
+    fn load_from(path: &Path) -> Self {
+        Self::from_map(&crate::prefs::load_object(path).into_map())
     }
 
     pub fn level(&self, space: u64) -> Level {
@@ -66,12 +75,18 @@ impl Access {
     /// Sets a space's level and saves it. An error means it wasn't saved, so
     /// the level on disk, which is the one that counts, is as it was.
     pub fn set(&mut self, space: u64, level: Level) -> io::Result<()> {
+        let path = path()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "there is no profile folder"))?;
+        self.set_to(&path, space, level)
+    }
+
+    fn set_to(&mut self, path: &Path, space: u64, level: Level) -> io::Result<()> {
         if level == Level::NoAccess {
             self.levels.remove(&space);
         } else {
             self.levels.insert(space, level);
         }
-        self.save()
+        self.save_to(path)
     }
 
     /// Forgets the levels of spaces that are gone.
@@ -90,7 +105,11 @@ impl Access {
     fn save(&self) -> io::Result<()> {
         let path = path()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "there is no profile folder"))?;
-        crate::prefs::write_versioned(&path, self.to_map(), VERSION)
+        self.save_to(&path)
+    }
+
+    fn save_to(&self, path: &Path) -> io::Result<()> {
+        crate::prefs::write_versioned(path, self.to_map(), VERSION)
     }
 
     fn from_map(map: &Map<String, Value>) -> Self {
@@ -118,6 +137,68 @@ impl Access {
         map.insert("spaces".into(), Value::Object(spaces));
         map
     }
+}
+
+/// In-memory cache of `agent-access.json` keyed by file mtime, so hot paths
+/// like `check_space()` avoid re-reading and parsing JSON on every tool call
+/// while still picking up changes on disk.
+#[derive(Debug, Default)]
+pub struct AccessCache {
+    access: Option<Access>,
+    mtime: Option<SystemTime>,
+    #[cfg(test)]
+    loads: usize,
+}
+
+impl AccessCache {
+    /// Returns the cached [`Access`], reloading from disk only when the file's
+    /// mtime has changed (or on first access).
+    pub fn get(&mut self) -> &Access {
+        match path() {
+            Some(path) => self.get_at(&path),
+            None => self.access.get_or_insert_with(Access::default),
+        }
+    }
+
+    /// Sets one space's level, saves it to disk, and updates the cache
+    /// immediately on success.
+    pub fn set(&mut self, space: u64, level: Level) -> io::Result<()> {
+        let path = path()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "there is no profile folder"))?;
+        self.set_at(&path, space, level)
+    }
+
+    pub(crate) fn get_at(&mut self, path: &Path) -> &Access {
+        let mtime = file_mtime(path);
+        if self.mtime != mtime {
+            self.access = None;
+        }
+        self.access.get_or_insert_with(|| {
+            let access = if mtime.is_some() {
+                Access::load_from(path)
+            } else {
+                Access::default()
+            };
+            #[cfg(test)]
+            {
+                self.loads += 1;
+            }
+            self.mtime = mtime;
+            access
+        })
+    }
+
+    pub(crate) fn set_at(&mut self, path: &Path, space: u64, level: Level) -> io::Result<()> {
+        let mut updated = self.get_at(path).clone();
+        updated.set_to(path, space, level)?;
+        self.mtime = file_mtime(path);
+        self.access = Some(updated);
+        Ok(())
+    }
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|meta| meta.modified()).ok()
 }
 
 fn path() -> Option<PathBuf> {
@@ -165,5 +246,45 @@ mod tests {
         for level in [Level::NoAccess, Level::Ask, Level::Allowed] {
             assert_eq!(Level::parse(level.as_str()), Some(level));
         }
+    }
+
+    #[test]
+    fn access_cache_hits_memory_updates_on_set_and_refreshes_on_mtime_change() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit-access-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(FILE);
+
+        let mut cache = AccessCache::default();
+        // Missing file loads once as default, then hits cache.
+        assert_eq!(cache.get_at(&file).level(1), Level::NoAccess);
+        assert_eq!(cache.loads, 1);
+        assert_eq!(cache.get_at(&file).level(1), Level::NoAccess);
+        assert_eq!(cache.loads, 1);
+
+        // set_at persists and updates cache immediately without reloading.
+        cache.set_at(&file, 1, Level::Allowed).unwrap();
+        assert_eq!(cache.get_at(&file).level(1), Level::Allowed);
+        assert_eq!(cache.loads, 1);
+
+        // External write with a bumped mtime triggers a refresh.
+        let mut external = Access::default();
+        external.set_to(&file, 1, Level::Ask).unwrap();
+        let bumped = file_mtime(&file).unwrap() + std::time::Duration::from_secs(5);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(bumped)
+            .unwrap();
+
+        assert_eq!(cache.get_at(&file).level(1), Level::Ask);
+        assert_eq!(cache.loads, 2);
+        // Subsequent read hits cache again.
+        assert_eq!(cache.get_at(&file).level(1), Level::Ask);
+        assert_eq!(cache.loads, 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

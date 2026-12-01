@@ -124,7 +124,10 @@ impl BrowserWindow {
     }
 
     fn tab_uses(&self, cx: &App) -> Vec<TabUse> {
-        self.all_tabs()
+        self.spaces
+            .iter()
+            .filter(|space| !space.is_agent_controlled())
+            .flat_map(|space| space.favorites.iter().chain(&space.tabs))
             .map(|tab| TabUse {
                 id: tab.id,
                 pinned: tab.pinned,

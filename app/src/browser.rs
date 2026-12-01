@@ -14,16 +14,18 @@
 //! there.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::Pixels;
 use gpui::{
-    div, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba, size,
-    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Div,
-    DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
+    canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba,
+    size, Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle,
+    Div, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
     ImageSource, InteractiveElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, RenderImage, Role, ScrollWheelEvent, SharedString, Stateful, StyledText,
     Subscription, Task, TouchPhase, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
@@ -59,6 +61,7 @@ mod page_events;
 mod page_requests;
 mod page_ui;
 mod pages;
+pub(crate) use pages::normal_browser_window;
 mod passwords;
 mod pip;
 pub mod profiles;
@@ -66,14 +69,16 @@ mod rename;
 mod session;
 mod settings_window;
 mod share;
-mod shared;
+pub(crate) mod shared;
 mod site_info;
 mod space_dialog;
+mod space_preview;
+mod spaces_overview;
 mod split;
 mod tabdrag;
 mod unread;
 
-pub(crate) use agent::{Go, Grant, GLIDE};
+pub(crate) use agent::{FinishOutcome, Go, Grant, Keep};
 pub(crate) use extensions::{eval_in_core_of, profile_key};
 pub(crate) use links::frontmost_window;
 pub use links::{open_urls, Arrivals, WindowStart};
@@ -98,9 +103,17 @@ fn home_url() -> String {
     crate::settings::current().engine().home_url().to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum TabOrigin {
+    #[default]
+    User,
+    Agent,
+}
+
 struct Tab {
     id: u64,
     pinned: bool,
+    origin: TabOrigin,
     icon: &'static str,
     /// Where the tab points while it has no webview, and where a pinned tab
     /// or favorite goes back to when it is closed.
@@ -134,6 +147,7 @@ impl Tab {
         Self {
             id,
             pinned,
+            origin: TabOrigin::User,
             icon: "world",
             url,
             title,
@@ -220,11 +234,52 @@ struct Space {
     folders: Vec<folders::Folder>,
     /// The profile its tabs sign in with. `None` is the main one.
     profile: Option<String>,
+    /// Runtime agent control attached when an external agent is driving this
+    /// space (either created for a task or claimed from the user).
+    control: Option<agent::SpaceControl>,
 }
 
 impl Space {
+    fn ownership(&self) -> agent::SpaceOwnership {
+        match &self.control {
+            None => agent::SpaceOwnership::User,
+            Some(c) if c.is_delegated_to_user() => agent::SpaceOwnership::AgentDelegatedToUser,
+            Some(_) => agent::SpaceOwnership::Agent,
+        }
+    }
+
+    fn is_agent_controlled(&self) -> bool {
+        self.control.is_some()
+    }
+
+    fn has_protected_content(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.origin == TabOrigin::User || tab.pinned)
+            || !self.favorites.is_empty()
+            || !self.folders.is_empty()
+    }
+
+    fn should_persist(&self) -> bool {
+        !self
+            .control
+            .as_ref()
+            .is_some_and(|c| c.created_for_task && !self.has_protected_content())
+    }
+
     fn pinned_count(&self) -> usize {
         self.tabs.iter().take_while(|tab| tab.pinned).count()
+    }
+
+    /// Inserts a pinned tab at the end of the pinned group, or appends an
+    /// unpinned Today tab at the bottom of the list (directly above `+`).
+    fn insert_tab(&mut self, tab: Tab) {
+        if tab.pinned {
+            let boundary = self.pinned_count();
+            self.tabs.insert(boundary, tab);
+        } else {
+            self.tabs.push(tab);
+        }
     }
 }
 
@@ -307,11 +362,6 @@ const TAB_MENU_WIDTH: f32 = 188.;
 /// How long switching spaces takes: the window's color blends and the new
 /// space's tabs slide in.
 const SPACE_SWITCH: Duration = Duration::from_millis(280);
-/// A space's icon in the switcher, and the gap to the next one.
-const SPACE_ICON: f32 = 28.;
-const SPACE_ICON_GAP: f32 = 2.;
-/// How long the pointer rests on a space's icon before its name shows.
-const SPACE_TIP_WAIT: Duration = Duration::from_millis(350);
 /// How far the new space's tabs slide in from.
 const SPACE_SLIDE_DISTANCE: f32 = 56.;
 /// How far a swipe has to go to move to the next space when it is let go.
@@ -383,9 +433,23 @@ fn nudge(along: f32) -> f32 {
         1. - back * back * (3. - 2. * back)
     }
 }
-const SIDEBAR_RIGHT_PADDING: f32 = 4.;
-/// Space between the sidebar's edge and the page card.
+/// GPUI-owned divider strip between the docked sidebar and the page webview so
+/// native CEF views never swallow pointer hover/drag on the sidebar border.
+const SIDEBAR_DIVIDER_GAP: f32 = 3.;
+/// How far inside the sidebar's right padding the resize hit zone extends.
+const SIDEBAR_RESIZE_INSIDE: f32 = 7.;
+/// Space between split panes.
 const PAGE_GAP: f32 = 6.;
+
+/// Horizontal hit span `(left, width)` for the docked sidebar resize handle.
+/// Stays strictly clear of `sidebar_width + SIDEBAR_DIVIDER_GAP` (where the
+/// native CEF webview begins) so full-height dragging never gets occluded.
+fn sidebar_resize_hit_span(sidebar_width: f32) -> (f32, f32) {
+    (
+        sidebar_width - SIDEBAR_RESIZE_INSIDE,
+        SIDEBAR_RESIZE_INSIDE + SIDEBAR_DIVIDER_GAP,
+    )
+}
 
 /// The address pill's hover group: what shows only while the pointer is on
 /// the pill belongs to it.
@@ -604,6 +668,7 @@ fn menu_item(
 
 /// The find bar's text. It collects keys by hand and its selection is all or
 /// nothing: after Cmd-F or Cmd-A the next keystroke replaces everything.
+#[derive(Default)]
 struct LineEdit {
     text: String,
     all_selected: bool,
@@ -702,13 +767,10 @@ pub struct BrowserWindow {
     find: Option<LineEdit>,
     find_focus: FocusHandle,
     root_focus: FocusHandle,
-    /// The current space's name while its editor is open.
-    /// The space whose menu is open, from a right-click on its icon.
+    #[allow(dead_code)]
     space_menu: Option<usize>,
-    /// The space whose name shows above its icon, once the pointer has
-    /// rested there, and the wait before it does.
+    #[allow(dead_code)]
     space_tip: Option<usize>,
-    space_tip_wait: Option<Task<()>>,
     /// The tab whose right-click menu is open, and where it was clicked.
     tab_menu: Option<(u64, gpui::Point<Pixels>)>,
     /// The tab row under the pointer.
@@ -764,18 +826,11 @@ pub struct BrowserWindow {
     store_pages: extensions::StorePages,
     /// What pages show in the chrome: strips, sound, the site info popover.
     page_ui: page_ui::PageUi,
-    /// The puzzle button's list of extensions is open.
-    extensions_open: bool,
-    /// When that list last closed: a press on the button closes it first, and
-    /// must not then open it again.
-    extensions_closed: Option<Instant>,
     /// The dialog a space is made or changed in, while it is open.
     space_dialog: Option<space_dialog::OpenDialog>,
     /// When Reload was last pressed, and which press that was: its arrow
     /// is nudged round and back from then.
     reload_pressed: Option<(Instant, u64)>,
-    /// The bubbles of the extensions that are not pinned.
-    extension_cluster: extensions::Cluster,
     /// Keeping this window in the session file.
     session: session::WindowSession,
     /// Pages asked whether they can be unloaded.
@@ -810,6 +865,31 @@ pub struct BrowserWindow {
     reload_in_profile: Option<u64>,
     /// Whether extensions reached each profile: `None` while finding out.
     profile_extensions: HashMap<String, Option<bool>>,
+    /// Full-window Spaces Overview Gallery is open.
+    spaces_overview: bool,
+    /// Inline sidebar filter input is open.
+    sidebar_search_open: bool,
+    sidebar_filter: LineEdit,
+    sidebar_filter_focus: FocusHandle,
+    /// Cached real-page thumbnails per Space ID, persisted across restarts.
+    space_previews: HashMap<u64, Arc<RenderImage>>,
+    /// Last captured (url, timestamp) per Space ID to rate-limit background captures.
+    preview_captured_at: HashMap<u64, (String, Instant)>,
+    /// Debounced settle timer before capturing the active Space's preview.
+    preview_capture_task: Option<Task<()>>,
+    /// True while awaiting the brief pre-hide capture before opening Spaces Overview.
+    overview_opening: bool,
+    /// Whether the bottom-anchored Recent footer in the sidebar is expanded.
+    recent_open: bool,
+    /// URLs cleared from the sidebar Recent footer (without erasing Cmd+Shift+T
+    /// or full browser history).
+    recent_cleared_urls: HashSet<String>,
+    /// Laid-out window bounds of the top toolbar address pill, updated each
+    /// render so `Cmd-L` / clicking the address bar anchors in place over it.
+    address_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Last non-agent user space viewed in this window, so closing or toggling
+    /// out of an ephemeral Agent Space returns smoothly to it.
+    last_user_space: Option<u64>,
 }
 
 impl BrowserWindow {
@@ -857,7 +937,6 @@ impl BrowserWindow {
             root_focus: cx.focus_handle(),
             space_menu: None,
             space_tip: None,
-            space_tip_wait: None,
             space_switch: None,
             swipe: None,
             swipe_release: None,
@@ -883,11 +962,8 @@ impl BrowserWindow {
             sharing: Default::default(),
             store_pages: Default::default(),
             page_ui: Default::default(),
-            extensions_open: false,
-            extensions_closed: None,
             reload_pressed: None,
             space_dialog: None,
-            extension_cluster: Default::default(),
             session: Default::default(),
             idle: Default::default(),
             crash_notice: None,
@@ -905,6 +981,18 @@ impl BrowserWindow {
             waiting_for_profile: None,
             reload_in_profile: None,
             profile_extensions: HashMap::new(),
+            spaces_overview: false,
+            sidebar_search_open: false,
+            sidebar_filter: LineEdit::default(),
+            sidebar_filter_focus: cx.focus_handle(),
+            space_previews: HashMap::new(),
+            preview_captured_at: HashMap::new(),
+            preview_capture_task: None,
+            overview_opening: false,
+            recent_open: false,
+            recent_cleared_urls: HashSet::new(),
+            address_bar_bounds: Rc::new(Cell::new(Bounds::default())),
+            last_user_space: None,
         }
     }
 
@@ -926,6 +1014,7 @@ impl BrowserWindow {
         // Spaces and their pins, not loaded until opened, then whatever the
         // window was opened for.
         this.load_spaces(cx);
+        this.load_saved_space_previews(cx);
         this.begin(start, window, cx);
         this.watch_tab_rename(window, cx);
         // The History menu lists what the window in front closed. Looked at
@@ -1410,10 +1499,9 @@ impl BrowserWindow {
             profile: profiles::for_page(&url, space.profile.as_deref()),
             ..Tab::unloaded(id, url, title, pinned)
         };
-        // Pinned tabs go at the end of the pinned group, new unpinned tabs at
-        // the top of the Today group. Both land at the boundary.
-        let boundary = space.pinned_count();
-        space.tabs.insert(boundary, tab);
+        // Pinned tabs go at the end of the pinned group; new unpinned Today
+        // tabs append at the bottom (directly above the `+` button).
+        space.insert_tab(tab);
         id
     }
 
@@ -1568,6 +1656,57 @@ impl BrowserWindow {
         }
     }
 
+    pub(super) fn space_should_persist(&self, space_id: u64) -> bool {
+        self.spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .is_none_or(Space::should_persist)
+    }
+
+    pub(super) fn tab_controlled_space_id(&self, tab_id: u64) -> Option<u64> {
+        let (space_idx, _) = self
+            .find_tab(tab_id)
+            .or_else(|| self.find_favorite(tab_id))?;
+        let space = self.spaces.get(space_idx)?;
+        space.is_agent_controlled().then_some(space.id)
+    }
+
+    fn is_osr_agent_tab(&self, tab_id: u64) -> bool {
+        let Some((space_idx, tab_idx)) = self.find_tab(tab_id) else {
+            return false;
+        };
+        let Some(space) = self.spaces.get(space_idx) else {
+            return false;
+        };
+        space.is_agent_controlled()
+            && space
+                .tabs
+                .get(tab_idx)
+                .is_some_and(|tab| tab.origin == TabOrigin::Agent)
+    }
+
+    /// Logical bounds for a background OSR agent tab before it has been painted
+    /// in GPUI, matching the real page area so `outerH > innerH` holds for
+    /// stealth checks and screenshots match the real viewport.
+    fn agent_osr_bounds(&self, window: &Window) -> Bounds<Pixels> {
+        let area = self.page_area();
+        if f32::from(area.size.width) > 1. && f32::from(area.size.height) > 1. {
+            return area;
+        }
+        let vp = window.viewport_size();
+        let sidebar = if self.show_sidebar {
+            self.visible_sidebar_width.max(SIDEBAR_MIN_WIDTH)
+        } else {
+            0.
+        };
+        let width = (f32::from(vp.width) - sidebar).max(320.);
+        let height = (f32::from(vp.height) - TITLEBAR_HEIGHT - 56.).max(240.);
+        Bounds {
+            origin: point(px(sidebar), px(TITLEBAR_HEIGHT)),
+            size: size(px(width), px(height)),
+        }
+    }
+
     fn build_webview(
         &self,
         tab_id: u64,
@@ -1577,14 +1716,22 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Webview> {
+        let agent_tab = self.is_agent() || self.is_osr_agent_tab(tab_id);
         let options = WebviewOptions {
-            hidden,
+            // An agent's OSR page stays unhidden in CEF so it keeps painting
+            // IOSurface frames and running timers in the background without
+            // creating a native NSView over the user's active space.
+            hidden: if agent_tab { false } else { hidden },
             // An agent's page is drawn by gpui, not in a view of Chromium's
-            // own: it goes on drawing while the window is behind others, at
-            // a size that stays put, so what the agent reads does not depend
-            // on what is in front.
-            windowed: Self::page_options(url).windowed && !self.is_agent(),
-            engine: self.engine_at(url),
+            // own: it goes on drawing while the window or space is behind
+            // others, at a size that stays put, so what the agent reads does
+            // not depend on what is in front.
+            windowed: Self::page_options(url).windowed && !agent_tab,
+            engine: if agent_tab {
+                gpui_cef::Engine::Chromium
+            } else {
+                self.engine_at(url)
+            },
             ephemeral: self.is_private(),
             ephemeral_store: self.links.private.clone(),
             profile: profile.and_then(profiles::folder),
@@ -1593,6 +1740,7 @@ impl BrowserWindow {
             } else {
                 page_ui::context_menu
             }),
+            initial_bounds: agent_tab.then(|| self.agent_osr_bounds(window)),
             ..Self::page_options(url)
         };
         let webview = cx.new(|cx| Webview::new(window, cx, options));
@@ -1622,6 +1770,13 @@ impl BrowserWindow {
                         this.save_spaces(cx);
                     }
                 }
+            }
+            if this.active == Some(tab_id)
+                && !webview.read(cx).is_loading()
+                && !this.spaces_overview
+            {
+                let space_id = this.space().id;
+                this.schedule_space_preview_capture(space_id, cx);
             }
             cx.notify()
         })
@@ -1664,7 +1819,11 @@ impl BrowserWindow {
             if !self.links.splits.together(self.active, id) {
                 self.float_videos_showing(cx);
                 if let Some(previous) = self.active_webview() {
-                    previous.read(cx).set_hidden(true);
+                    let keep_osr_visible = self.spaces[self.current].is_agent_controlled()
+                        && !previous.read(cx).is_windowed();
+                    if !keep_osr_visible {
+                        previous.read(cx).set_hidden(true);
+                    }
                 }
             }
         }
@@ -1679,6 +1838,9 @@ impl BrowserWindow {
         });
         webview.read(cx).set_hidden(crashed);
         self.active = Some(id);
+        if let Some(control) = self.spaces[self.current].control.as_mut() {
+            control.active_tab = Some(id);
+        }
         // A tab has been chosen in this run: the one that came back asleep
         // is no longer what to show next time.
         self.session.a_tab_was_shown();
@@ -1717,8 +1879,16 @@ impl BrowserWindow {
         self.activate(id, window, cx);
     }
 
+    /// Opens a fresh browser tab at the default engine home page (Google by
+    /// default), dismissing open overlays so the new page receives focus.
+    fn open_new_tab_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_command_bar(cx);
+        self.close_spaces_overview(window, cx);
+        self.open_tab(home_url(), window, cx);
+    }
+
     /// Opens what a tab shows in a new Today tab right after it, or at the
-    /// top of Today for a pinned tab or favorite, and switches to it. Its
+    /// bottom of Today for a pinned tab or favorite, and switches to it. Its
     /// back and forward history stays behind.
     fn duplicate_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.all_tabs().find(|tab| tab.id == id) else {
@@ -1738,10 +1908,7 @@ impl BrowserWindow {
         let at = tabs
             .iter()
             .position(|tab| tab.id == id && !tab.pinned)
-            .map_or_else(
-                || tabs.iter().take_while(|tab| tab.pinned).count(),
-                |index| index + 1,
-            );
+            .map_or(tabs.len(), |index| index + 1);
         tabs.insert(at, copy);
         self.activate(new_id, window, cx);
     }
@@ -1788,7 +1955,9 @@ impl BrowserWindow {
         if let Some(webview) = &tab.webview {
             webview.read(cx).set_hidden(true);
         }
-        self.closed.push((tab.url(cx), tab.title(cx)));
+        let url = tab.url(cx);
+        self.recent_cleared_urls.remove(&url);
+        self.closed.push((url, tab.title(cx)));
         self.leave_tab(id, window, cx);
         let pinned = tab.pinned;
         let closed = ClosedTab {
@@ -2103,7 +2272,14 @@ impl BrowserWindow {
             return;
         }
         let spaces = self.saved_spaces(cx);
-        if crate::prefs::queue_spaces(spaces.clone(), self.current) {
+        let saved_current = self
+            .spaces
+            .iter()
+            .take(self.current)
+            .filter(|space| space.should_persist())
+            .count()
+            .min(spaces.len().saturating_sub(1));
+        if crate::prefs::queue_spaces(spaces.clone(), saved_current) {
             let executor = cx.background_executor().clone();
             cx.background_executor()
                 .spawn(async move {
@@ -2118,7 +2294,14 @@ impl BrowserWindow {
     /// Saves the spaces now, for an import to know whether it can stay.
     fn write_spaces(&self, cx: &mut Context<Self>) -> Result<(), String> {
         let spaces = self.saved_spaces(cx);
-        crate::prefs::set_spaces(&spaces, self.current)?;
+        let saved_current = self
+            .spaces
+            .iter()
+            .take(self.current)
+            .filter(|space| space.should_persist())
+            .count()
+            .min(spaces.len().saturating_sub(1));
+        crate::prefs::set_spaces(&spaces, saved_current)?;
         Self::publish_spaces(spaces, cx);
         Ok(())
     }
@@ -2136,6 +2319,7 @@ impl BrowserWindow {
         };
         self.spaces
             .iter()
+            .filter(|space| space.should_persist())
             .map(|space| crate::prefs::SavedSpace {
                 id: space.id,
                 name: space.name.clone(),
@@ -2240,6 +2424,7 @@ impl BrowserWindow {
         self.show_toast("Added to Favorites", cx);
     }
 
+    #[allow(dead_code)]
     fn toggle_pins_collapsed(&mut self, cx: &mut Context<Self>) {
         let space = &mut self.spaces[self.current];
         space.pins_collapsed = !space.pins_collapsed;
@@ -2261,7 +2446,9 @@ impl BrowserWindow {
                 continue;
             }
             let tab = tabs.remove(index);
-            self.closed.push((tab.url(cx), tab.title(cx)));
+            let url = tab.url(cx);
+            self.recent_cleared_urls.remove(&url);
+            self.closed.push((url, tab.title(cx)));
             self.recent.retain(|recent| *recent != tab.id);
             undo.push(ClosedTab {
                 tab: tab.without_its_page(cx),
@@ -2314,8 +2501,21 @@ impl BrowserWindow {
         let direction = if index > self.current { 1. } else { -1. };
         self.spaces[self.current].last_active = self.active;
         self.float_videos_showing(cx);
+        self.overview_opening = false;
+        let leaving_space_id = self.spaces[self.current].id;
+        let leaving_is_agent_controlled = self.spaces[self.current].is_agent_controlled();
+        if !leaving_is_agent_controlled {
+            self.last_user_space = Some(leaving_space_id);
+        }
+        self.capture_active_space_preview(leaving_space_id, false, cx);
+        // Never hide an active agent-controlled space's OSR webview when
+        // switching away: it has no native NSView to cover the user's space
+        // and must keep painting IOSurface frames and running timers.
         if let Some(webview) = self.active_webview() {
-            webview.read(cx).set_hidden(true);
+            let keep_osr_visible = leaving_is_agent_controlled && !webview.read(cx).is_windowed();
+            if !keep_osr_visible {
+                webview.read(cx).set_hidden(true);
+            }
         }
         self.active = None;
         self.current = index;
@@ -2327,6 +2527,12 @@ impl BrowserWindow {
         self.swipe = None;
         self.swipe_release = None;
         let next = tab
+            .or_else(|| {
+                self.space()
+                    .control
+                    .as_ref()
+                    .and_then(|control| control.active_tab)
+            })
             .or(self.space().last_active)
             .filter(|id| self.in_view(*id));
         // Starting a page that is asleep or was never opened holds the app up
@@ -2376,13 +2582,19 @@ impl BrowserWindow {
     }
 
     /// Asks before deleting a space, saying what goes with it. The last
-    /// space cannot go.
+    /// persisted space cannot go; an ephemeral task space closes immediately.
     fn confirm_delete_space(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.space_menu = None;
         let Some(space) = self.spaces.get(index) else {
             return;
         };
-        if self.spaces.len() <= 1 {
+        if !space.should_persist() {
+            let id = space.id;
+            self.finish_agent_space(id, agent::Keep::None, true, window, cx);
+            return;
+        }
+        let persisted_count = self.spaces.iter().filter(|s| s.should_persist()).count();
+        if persisted_count <= 1 {
             self.show_toast("The last space can't be deleted", cx);
             return;
         }
@@ -2416,19 +2628,32 @@ impl BrowserWindow {
         let Some(index) = self.spaces.iter().position(|space| space.id == id) else {
             return;
         };
-        if self.spaces.len() <= 1 {
+        if !self.spaces[index].should_persist() {
+            self.finish_agent_space(id, agent::Keep::None, true, window, cx);
             return;
         }
+        if self.spaces.iter().filter(|s| s.should_persist()).count() <= 1 {
+            return;
+        }
+        if self.spaces[index].control.is_some() {
+            self.finish_agent_space(id, agent::Keep::All, true, window, cx);
+        }
+        let Some(index) = self.spaces.iter().position(|space| space.id == id) else {
+            return;
+        };
         if index == self.current {
             let neighbor = if index > 0 { index - 1 } else { 1 };
             self.enter_space(neighbor, None, window, cx);
         }
         let removed = self.spaces.remove(index);
+        self.remove_space_preview(removed.id, cx);
         if self.current > index {
             self.current -= 1;
         }
         for tab in &removed.tabs {
-            self.closed.push((tab.url(cx), tab.title(cx)));
+            let url = tab.url(cx);
+            self.recent_cleared_urls.remove(&url);
+            self.closed.push((url, tab.title(cx)));
             self.recent.retain(|recent| *recent != tab.id);
         }
         self.save_spaces(cx);
@@ -2436,10 +2661,10 @@ impl BrowserWindow {
     }
 
     /// Moves a tab into another space, keeping it pinned or not: at the end
-    /// of that space's pins, or at the top of its Today. Outside any folder,
+    /// of that space's pins, or at the bottom of its Today. Outside any folder,
     /// and in the other space's profile: it does not ask first, the toast
     /// says when that reloads the page.
-    fn move_tab_to_space(
+    pub(super) fn move_tab_to_space(
         &mut self,
         id: u64,
         target: usize,
@@ -2450,12 +2675,16 @@ impl BrowserWindow {
         if self.unfavorite(id, cx) {
             self.save_spaces(cx);
         }
-        let Some((space, index)) = self.find_tab(id) else {
+        let Some((space, _)) = self.find_tab(id) else {
             return;
         };
         if space == target || target >= self.spaces.len() {
             return;
         }
+        self.remove_from_split(id, cx);
+        let Some((space, index)) = self.find_tab(id) else {
+            return;
+        };
         let mut tab = self.spaces[space].tabs.remove(index);
         if let Some(webview) = &tab.webview {
             webview.read(cx).set_hidden(true);
@@ -2463,8 +2692,7 @@ impl BrowserWindow {
         tab.folder = None;
         let profile = self.spaces[target].profile.clone();
         let reloads = self.change_tab_profile(&mut tab, profile, cx);
-        let boundary = self.spaces[target].pinned_count();
-        self.spaces[target].tabs.insert(boundary, tab);
+        self.spaces[target].insert_tab(tab);
         if self.active == Some(id) {
             self.active = None;
             self.close_find(window, cx);
@@ -2661,7 +2889,8 @@ impl BrowserWindow {
     fn sidebar_max_width(window: &Window) -> f32 {
         let window_width = f32::from(window.viewport_size().width);
         // The page keeps a 10px margin from the window's right edge.
-        (window_width - PAGE_MIN_WIDTH - PAGE_GAP - 10.).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+        (window_width - PAGE_MIN_WIDTH - SIDEBAR_DIVIDER_GAP - 10.)
+            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
     }
 
     fn finish_sidebar_resize(&mut self, cx: &mut Context<Self>) {
@@ -2671,19 +2900,22 @@ impl BrowserWindow {
         }
     }
 
-    /// The gap between the sidebar and the page, all of it grabbable: drag it
-    /// to resize the sidebar, double-click it to put the width back. Like
-    /// Arc, the cursor is the only sign of it.
+    /// Full-height resize handle straddling the sidebar's right border inside
+    /// GPUI-owned space (`[W - SIDEBAR_RESIZE_INSIDE, W + SIDEBAR_DIVIDER_GAP]`)
+    /// so the native CEF webview never occludes hover or drag on any vertical
+    /// portion of the border. Double-click resets the width.
     fn render_sidebar_resize_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // From where the sidebar's content ends to the page card's edge.
-        let left = self.visible_sidebar_width - SIDEBAR_RIGHT_PADDING;
+        let (left, width) = sidebar_resize_hit_span(self.visible_sidebar_width);
+        let dragging = self.sidebar_drag.is_some();
         div()
             .id("sidebar-resize")
+            .group("sidebar-resize-handle")
             .absolute()
             .top_0()
+            .bottom_0()
             .left(px(left))
-            .w(px(SIDEBAR_RIGHT_PADDING + PAGE_GAP))
-            .h_full()
+            .w(px(width))
+            .occlude()
             .cursor(CursorStyle::ResizeLeftRight)
             .on_mouse_down(
                 MouseButton::Left,
@@ -2699,6 +2931,22 @@ impl BrowserWindow {
                     }
                     cx.notify();
                 }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(SIDEBAR_RESIZE_INSIDE))
+                    .w(px(if dragging { 2. } else { 1. }))
+                    .bg(rgba(if dragging {
+                        ring_active()
+                    } else {
+                        colors().stroke
+                    }))
+                    .group_hover("sidebar-resize-handle", |line| {
+                        line.w(px(2.)).bg(rgba(ring_active()))
+                    }),
             )
     }
 
@@ -2732,20 +2980,14 @@ impl BrowserWindow {
                 favicon: tab.favicon.clone(),
             })
             .collect();
-        // Cmd-L grows the bar out of the sidebar's address, the way Arc does:
-        // it opens exactly over the field, at its size, and widens from
-        // there. The field sits under the traffic-light strip, inset like
-        // the rest of the sidebar, and further in while the sidebar floats.
-        // With the sidebar hidden there is nothing to grow out of, so the
-        // bar centers.
-        let inset = self.sidebar_inset;
-        let right =
-            SIDEBAR_RIGHT_PADDING + (10. - SIDEBAR_RIGHT_PADDING) * inset / FLOATING_SIDEBAR_INSET;
-        let field = self.visible_sidebar_width - 10. - right;
-        let anchor = (!new_tab && self.sidebar_visible()).then(|| {
+        // Cmd-L or clicking the top toolbar address pill opens the command bar
+        // directly in place over that pill, using its actual laid-out bounds.
+        // Cmd-T / new-tab opens centered.
+        let bounds = self.address_bar_bounds.get();
+        let anchor = (!new_tab && bounds.size.width > px(0.)).then(|| {
             (
-                gpui::point(px(inset + 10.), px(TITLEBAR_HEIGHT - inset + 2.)),
-                field,
+                gpui::point(bounds.origin.x, (bounds.origin.y - px(1.)).max(px(0.))),
+                f32::from(bounds.size.width),
             )
         });
         // History is the profile's, so the bar completes from this space's.
@@ -2932,6 +3174,8 @@ impl BrowserWindow {
     fn edit(&mut self, command: EditCommand, window: &mut Window, cx: &mut Context<Self>) {
         let field = if self.find_focus.is_focused(window) {
             self.find.as_mut()
+        } else if self.sidebar_filter_focus.is_focused(window) {
+            Some(&mut self.sidebar_filter)
         } else if self.folder_edit_focus.is_focused(window) {
             self.folder_edit.as_mut().map(|(_, edit)| edit)
         } else if self.tab_edit_focus.is_focused(window) {
@@ -3166,9 +3410,9 @@ impl BrowserWindow {
             )
     }
 
-    fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar_toggle(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
         self.icon_button(
-            "sidebar",
+            id,
             if self.show_sidebar {
                 "layout-sidebar-left-collapse"
             } else {
@@ -3292,10 +3536,47 @@ impl BrowserWindow {
 
     /// The strip at the top of the sidebar. It drags the window.
     ///
-    /// Windowed, it leaves room for the traffic lights and keeps every button
-    /// on the right. Fullscreen has no traffic lights, so the sidebar toggle
-    /// takes their place on the left.
+    /// Windowed, it leaves room for the traffic lights, puts the sidebar toggle
+    /// on the left, and the inline filter toggle on the right. Navigation
+    /// controls live in the top toolbar.
     fn render_titlebar(&self, layout: SidebarLayout, cx: &mut Context<Self>) -> impl IntoElement {
+        let filter_active = self.sidebar_search_open || !self.sidebar_filter.text.is_empty();
+        let filter_toggle = div()
+            .id("sidebar-filter-toggle")
+            .role(Role::Button)
+            .aria_label("Filter tabs & history")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(28.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .when(filter_active, |btn| btn.bg(rgba(pill_active_bg())))
+            .hover(|style| style.bg(rgba(colors().glass_hover)))
+            .active(|style| style.bg(rgba(colors().glass_active)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                if this.sidebar_search_open {
+                    this.sidebar_search_open = false;
+                    this.sidebar_filter = LineEdit::default();
+                    window.focus(&this.root_focus, cx);
+                } else {
+                    this.sidebar_search_open = true;
+                    window.focus(&this.sidebar_filter_focus, cx);
+                }
+                cx.notify();
+            }))
+            .child(icon(
+                "search",
+                rgba(if filter_active {
+                    colors().text
+                } else {
+                    colors().text_dim
+                }),
+            ));
+
         let strip = div()
             .flex()
             .flex_shrink_0()
@@ -3307,15 +3588,91 @@ impl BrowserWindow {
             .on_mouse_down(MouseButton::Left, window_drag_handle);
         match layout {
             SidebarLayout::Fullscreen => strip
-                .child(self.render_sidebar_toggle(cx))
+                .child(self.render_sidebar_toggle("sidebar", cx))
                 .child(div().flex_1())
-                .child(self.render_nav_buttons(cx)),
+                .child(filter_toggle),
             SidebarLayout::Window => strip
-                .justify_end()
                 .pl(px(TRAFFIC_LIGHTS_WIDTH - self.sidebar_inset))
-                .child(self.render_sidebar_toggle(cx))
-                .child(self.render_nav_buttons(cx)),
+                .child(self.render_sidebar_toggle("sidebar", cx))
+                .child(div().flex_1())
+                .child(filter_toggle),
         }
+    }
+
+    fn render_sidebar_filter_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.sidebar_search_open {
+            return None;
+        }
+        let has_text = !self.sidebar_filter.text.is_empty();
+        Some(
+            div()
+                .id("sidebar-filter-bar")
+                .role(Role::SearchInput)
+                .aria_label("Filter tabs and history")
+                .aria_value(SharedString::from(self.sidebar_filter.text.clone()))
+                .track_focus(&self.sidebar_filter_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    match this.sidebar_filter.handle_key(&event.keystroke) {
+                        EditOutcome::Edited => {
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        EditOutcome::Cancel => {
+                            cx.stop_propagation();
+                            this.sidebar_filter = LineEdit::default();
+                            this.sidebar_search_open = false;
+                            window.focus(&this.root_focus, cx);
+                            cx.notify();
+                        }
+                        EditOutcome::Submit { .. } | EditOutcome::Ignored => {}
+                    }
+                }))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(6.))
+                .h(px(30.))
+                .pl(px(10.))
+                .pr(px(4.))
+                .mb(px(4.))
+                .rounded_full()
+                .bg(rgba(colors().glass))
+                .border_1()
+                .border_color(rgba(colors().stroke))
+                .text_xs()
+                .child(icon("search", rgba(colors().text_faint)))
+                .child(div().flex_1().min_w_0().child(Self::render_field_text(
+                    &self.sidebar_filter,
+                    "Filter tabs & history...",
+                )))
+                .child(
+                    div()
+                        .id("sidebar-filter-clear")
+                        .role(Role::Button)
+                        .aria_label("Close filter")
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .size(px(22.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(colors().glass_hover)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if has_text {
+                                this.sidebar_filter = LineEdit::default();
+                            } else {
+                                this.sidebar_search_open = false;
+                                window.focus(&this.root_focus, cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(icon("x", rgba(colors().text_dim))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The text of a field being edited, with a caret, or with the whole text
@@ -3354,16 +3711,24 @@ impl BrowserWindow {
         }
     }
 
-    /// The address pill, as Arc has it: the page's host and nothing before
-    /// it, or a magnifying glass and a prompt when there is no page. The
-    /// page's controls wait at the far end until the pointer is on the pill.
-    /// Clicking it opens the command bar on the URL, as Cmd-L does.
+    /// The address pill in the top toolbar: clean full-width pill showing the
+    /// active host or prompt. Clicking it opens the command bar on the URL.
     fn render_address_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let url = self.active_tab().map(|tab| tab.url(cx)).unwrap_or_default();
         let url = crate::extensions::display_url(&url);
         let empty = url.is_empty();
-        glass(div())
+        let address_bounds = self.address_bar_bounds.clone();
+        let locate = canvas(
+            move |bounds, _, _| address_bounds.set(bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        div()
             .id("address")
+            .relative()
             .role(Role::Button)
             .aria_label(if empty {
                 SharedString::from("Search or enter address")
@@ -3372,36 +3737,127 @@ impl BrowserWindow {
             })
             .group(ADDRESS_GROUP)
             .flex()
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap(px(8.))
-            .h(px(34.))
-            .pl(px(if empty { 10. } else { 12. }))
-            .pr(px(4.))
-            .rounded(px(10.))
+            .h(px(32.))
+            .pl(px(12.))
+            .pr(px(8.))
+            .rounded_full()
+            .bg(rgba(colors().glass))
+            .border_1()
+            .border_color(rgba(colors().stroke))
             .cursor_pointer()
             .hover(|style| style.bg(rgba(colors().glass_hover)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.open_command_bar(false, window, cx)))
             .when(self.address_hidden, |pill| pill.opacity(0.))
+            .child(locate)
             .when(empty, |pill| {
                 pill.child(icon("search", rgba(colors().text_faint)))
             })
-            // With the pointer on an extension's bubble, its name.
-            .child(div().flex_1().min_w_0().map(|text| {
-                match self.extension_label() {
-                    Some(name) => text.child(
-                        div()
-                            .truncate()
-                            .text_size(px(14.))
-                            .text_color(rgba(colors().text_dim))
-                            .child(name),
-                    ),
-                    None => text.child(Self::render_url(&url)),
-                }
-            }))
+            .child(div().flex_1().min_w_0().child(Self::render_url(&url)))
             .children(self.render_site_info_button(cx).filter(|_| !empty))
-            .child(self.render_extensions_button(cx))
+    }
+
+    /// Full-width 44px top toolbar above the page area: navigation, full-width
+    /// address pill, extensions, and Spaces Overview.
+    fn render_top_toolbar(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_collapsed_toggle = !self.show_sidebar && !fullscreen;
+
+        let grid_dot = || div().size(px(4.)).rounded(px(1.)).bg(rgba(colors().text));
+        let agent_indicator = self.toolbar_agent_indicator();
+        let spaces_overview_button = div()
+            .id("spaces-overview-button")
+            .role(Role::Button)
+            .aria_label("Spaces Overview")
+            .relative()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(28.))
+            .rounded_full()
+            .bg(rgba(pill_active_bg()))
+            .border_1()
+            .border_color(rgba(match agent_indicator {
+                Some(color) => agent::with_alpha(color, 0x99),
+                None => colors().stroke,
+            }))
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .bg(rgba(colors().glass_hover))
+                    .border_color(rgba(match agent_indicator {
+                        Some(color) => agent::with_alpha(color, 0xcc),
+                        None => ring_active(),
+                    }))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.toggle_spaces_overview(window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().flex().gap(px(2.)).child(grid_dot()).child(grid_dot()))
+                    .child(div().flex().gap(px(2.)).child(grid_dot()).child(grid_dot())),
+            )
+            .when_some(agent_indicator, |btn, dot_color| {
+                btn.child(
+                    div()
+                        .absolute()
+                        .top(px(-1.))
+                        .right(px(-1.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgba(dot_color))
+                        .with_animation(
+                            "spaces-overview-agent-dot",
+                            Animation::new(Duration::from_millis(1800))
+                                .repeat()
+                                .with_easing(gpui::ease_in_out),
+                            |dot, delta| {
+                                let pulse = 1. - (2. * delta - 1.).abs();
+                                dot.opacity(0.45 + 0.55 * pulse)
+                            },
+                        ),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .w_full()
+            .h(px(TITLEBAR_HEIGHT))
+            .px(px(10.))
+            .when(show_collapsed_toggle, |bar| {
+                bar.pl(px(TRAFFIC_LIGHTS_WIDTH))
+            })
+            .gap(px(8.))
+            .bg(rgba(canvas_bg()))
+            .border_b_1()
+            .border_color(rgba(colors().stroke))
+            .on_mouse_down(MouseButton::Left, window_drag_handle)
+            .when(show_collapsed_toggle, |bar| {
+                bar.child(self.render_sidebar_toggle("toolbar-sidebar-toggle", cx))
+            })
+            .child(self.render_nav_buttons(cx))
+            .child(self.render_address_bar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(self.render_extensions_button(cx))
+                    .child(spaces_overview_button),
+            )
     }
 
     /// What a tab shows in place of its icon while its page loads: an arc
@@ -3465,9 +3921,9 @@ impl BrowserWindow {
         };
 
         let row = if selected {
-            glass(div())
+            div().bg(rgba(pill_active_bg()))
         } else {
-            div().border_1().border_color(gpui::transparent_black())
+            div()
         };
         let dragged = DraggedTab {
             id,
@@ -3477,6 +3933,7 @@ impl BrowserWindow {
             ground: self.space().theme.tint().0,
             joining: self.tab_joining(),
         };
+        let can_split = !selected && self.active.is_some();
         let row = Self::tab_drop_zone(row, DropSlot::Tab(id), cx);
         row.id(ElementId::NamedInteger("tab".into(), id))
             .role(Role::Tab)
@@ -3496,6 +3953,7 @@ impl BrowserWindow {
             // Lit while another tab is held over it, to split with it.
             .when(self.split_target() == Some(id), |row| {
                 row.bg(rgba(colors().glass_active))
+                    .border_1()
                     .border_color(rgba(colors().text_faint))
             })
             .group(group.clone())
@@ -3503,17 +3961,15 @@ impl BrowserWindow {
             .items_center()
             .gap_2()
             .h(px(34.))
-            .pl_2()
-            // A button's tile is 3px inside its 28px, and the row has a 1px
-            // border: 6px from the tile to the row's edge, as above and below.
-            .pr(px(2.))
-            .rounded(px(10.))
+            .pl(px(10.))
+            .pr(px(4.))
+            .rounded_full()
             .text_sm()
             .text_color(label_color)
             .when(!selected, |this| {
                 this.cursor_pointer()
-                    .hover(|style| style.bg(rgba(colors().glass)))
-                    .active(|style| style.bg(rgba(colors().glass_hover)))
+                    .hover(|style| style.bg(rgba(colors().glass_hover)))
+                    .active(|style| style.bg(rgba(colors().glass_active)))
             })
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
@@ -3552,8 +4008,22 @@ impl BrowserWindow {
             .when(!tab.pinned, |this| {
                 this.child(
                     div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
                         .invisible()
                         .group_hover(group, |style| style.visible())
+                        .when(can_split, |buttons| {
+                            buttons.child(
+                                self.tab_button(
+                                    ElementId::NamedInteger("split-tab".into(), id),
+                                    "layout-columns",
+                                    cx,
+                                    move |this, window, cx| this.add_to_split(id, window, cx),
+                                )
+                                .aria_label("Add to Split View"),
+                            )
+                        })
                         .child(
                             self.tab_button(
                                 ElementId::NamedInteger("close-tab".into(), id),
@@ -3586,6 +4056,17 @@ impl BrowserWindow {
                             .flex()
                             .flex_shrink_0()
                             .items_center()
+                            .when(can_split, |buttons| {
+                                buttons.child(
+                                    self.tab_button(
+                                        ElementId::NamedInteger("split-pin".into(), id),
+                                        "layout-columns",
+                                        cx,
+                                        move |this, window, cx| this.add_to_split(id, window, cx),
+                                    )
+                                    .aria_label("Add to Split View"),
+                                )
+                            })
                             .when(loaded, |buttons| {
                                 buttons.child(
                                     self.tab_button(
@@ -3777,6 +4258,17 @@ impl BrowserWindow {
                 cx.notify();
             })
         };
+        let move_targets: Vec<(usize, String, u32)> = if !self.is_private() && self.spaces.len() > 1
+        {
+            self.spaces
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != self.current)
+                .map(|(idx, space)| (idx, space.name.clone(), space.theme.accent()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (remove_label, remove_danger): (&'static str, bool) = if favorite {
             ("Remove Favorite", true)
         } else if pinned {
@@ -3869,6 +4361,59 @@ impl BrowserWindow {
                 )
                 .on_click(action(|this, id, _, cx| this.toggle_pin(id, cx))),
             )
+            .when(!move_targets.is_empty(), |menu| {
+                menu.child(menu_separator())
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .text_xs()
+                            .text_color(rgba(colors().text_faint))
+                            .child("Move to Space"),
+                    )
+                    .children(move_targets.into_iter().map(|(target_idx, name, accent)| {
+                        div()
+                            .id(ElementId::NamedInteger(
+                                "tab-menu-move-space".into(),
+                                target_idx as u64,
+                            ))
+                            .role(Role::MenuItem)
+                            .aria_label(SharedString::from(format!("Move to {name}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .h(px(30.))
+                            .pl_2()
+                            .pr_3()
+                            .rounded(px(8.))
+                            .text_sm()
+                            .text_color(rgba(colors().text))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(colors().glass_hover)))
+                            .active(|style| style.bg(rgba(colors().glass_active)))
+                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                                this.tab_menu = None;
+                                this.move_tab_to_space(id, target_idx, window, cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(16.))
+                                    .child(div().size(px(7.)).rounded_full().bg(rgb(accent))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(SharedString::from(name)),
+                            )
+                    }))
+            })
             .child(menu_separator())
             .child(
                 menu_item(
@@ -3890,6 +4435,22 @@ impl BrowserWindow {
     }
 
     fn render_sidebar(&self, layout: SidebarLayout, cx: &mut Context<Self>) -> impl IntoElement {
+        let toast_line = self
+            .toast
+            .clone()
+            .filter(|_| self.page_is_windowed(cx))
+            .map(|toast| {
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .h(px(28.))
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgba(colors().text))
+                    .child(toast)
+            });
+
         div()
             .flex()
             .flex_col()
@@ -3898,37 +4459,229 @@ impl BrowserWindow {
             .flex_shrink_0()
             .w(px(self.visible_sidebar_width))
             .h_full()
+            .bg(rgba(rail_bg()))
+            .border_r_1()
+            .border_color(rgba(colors().stroke))
             .pl(px(10.))
-            // Floating, its right edge is the card's own, so it is padded like
-            // the left; kept open, the gap to the page pads it too.
-            .pr(px(SIDEBAR_RIGHT_PADDING
-                + (10. - SIDEBAR_RIGHT_PADDING) * self.sidebar_inset
-                    / FLOATING_SIDEBAR_INSET))
+            .pr(px(10.))
             .pb(px(10.))
             .gap(px(2.))
             .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(rgba(colors().glass_hover)))
             .on_drop(cx.listener(Self::open_dropped_files))
             .child(self.render_titlebar(layout, cx))
-            .child(self.render_address_bar(cx))
-            .child(div().h(px(6.)))
+            .children(self.render_sidebar_filter_bar(cx))
             .children(self.render_favorites(cx))
             .child(self.render_space_tabs(cx))
+            .children(self.render_recent_records(cx))
             .children(self.render_downloads(cx))
             .children(self.render_sharing(cx))
             .children(self.render_media_controls(cx))
-            .child(self.render_space_switcher(cx))
+            .children(toast_line)
             .children(self.render_tab_menu(cx))
             .children(self.render_folder_menu(cx))
-            .children(self.render_extensions_menu(cx))
     }
 
-    /// The current space: its pinned tabs, a
-    /// divider that clears Today, and Today's tabs. It slides sideways when
-    /// the space changes, and follows the fingers during a swipe.
+    /// Whether `tab` matches the active sidebar filter (or if no filter is set).
+    fn matches_sidebar_filter(&self, title: &str, url: &str) -> bool {
+        let query = self.sidebar_filter.text.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        title.to_lowercase().contains(&query) || url.to_lowercase().contains(&query)
+    }
+
+    /// Collects deduplicated recent records (closed tabs, archived tabs, and
+    /// profile history), excluding open tabs and URLs cleared from the sidebar
+    /// Recent footer.
+    fn collect_recent_candidates(
+        &self,
+        apply_filter: bool,
+        limit: usize,
+        cx: &App,
+    ) -> Vec<(String, String)> {
+        let mut seen_urls: HashSet<String> = self.all_tabs().map(|tab| tab.url(cx)).collect();
+        seen_urls.extend(self.recent_cleared_urls.iter().cloned());
+        let profile = profile_key(self.space().profile.as_deref());
+        let history_entries = crate::history::History::global(cx)
+            .read(cx)
+            .recent(&profile, 10);
+        let archived_entries = crate::archive::recent(8);
+
+        let mut records: Vec<(String, String)> = Vec::new();
+        let mut push_record = |url: String, title: String| {
+            if records.len() >= limit || url.is_empty() {
+                return;
+            }
+            if !seen_urls.insert(url.clone()) {
+                return;
+            }
+            let display_title = if title.trim().is_empty() {
+                display_host(&url)
+            } else {
+                title
+            };
+            if !apply_filter || self.matches_sidebar_filter(&display_title, &url) {
+                records.push((url, display_title));
+            }
+        };
+
+        for (url, title) in self.closed.iter().rev() {
+            push_record(url.clone(), title.clone());
+        }
+        for item in archived_entries {
+            push_record(item.url, item.title);
+        }
+        for entry in history_entries {
+            push_record(entry.url, entry.title);
+        }
+        records
+    }
+
+    /// Clears the sidebar Recent footer without erasing `Cmd+Shift+T` or full
+    /// browser history.
+    fn clear_recent_records(&mut self, cx: &mut Context<Self>) {
+        for (url, _) in self.collect_recent_candidates(false, usize::MAX, cx) {
+            self.recent_cleared_urls.insert(url);
+        }
+        self.recent_open = false;
+        cx.notify();
+    }
+
+    /// Bottom-anchored, collapsed-by-default Recent footer: expands on click
+    /// (or while filtering) to show up to 5 records alongside a `Clear` button,
+    /// and hides completely when empty.
+    fn render_recent_records(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let records = self.collect_recent_candidates(true, 5, cx);
+        if records.is_empty() {
+            return None;
+        }
+        let filtering = !self.sidebar_filter.text.trim().is_empty();
+        let expanded = self.recent_open || filtering;
+        let count = records.len();
+
+        let header = div()
+            .h(px(26.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("recent-records-toggle")
+                    .role(Role::Button)
+                    .aria_label("Toggle recent records")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(4.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(rgba(colors().glass_hover))
+                            .text_color(rgba(colors().text_dim))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.recent_open = !this.recent_open;
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        rgba(colors().text_faint),
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba(colors().text_faint))
+                            .child(format!("Recent ({count})")),
+                    ),
+            )
+            .when(expanded, |row| {
+                row.child(
+                    div()
+                        .id("recent-records-clear")
+                        .role(Role::Button)
+                        .aria_label("Clear recent records")
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgba(colors().text_faint))
+                        .hover(|style| {
+                            style
+                                .bg(rgba(colors().glass_hover))
+                                .text_color(rgba(colors().text))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.clear_recent_records(cx);
+                        }))
+                        .child("Clear"),
+                )
+            });
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(2.))
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(rgba(colors().stroke))
+                .child(header)
+                .when(expanded, |section| {
+                    section.children(records.into_iter().enumerate().map(|(idx, (url, title))| {
+                        let open_url = url.clone();
+                        div()
+                            .id(ElementId::NamedInteger("recent-record".into(), idx as u64))
+                            .role(Role::Button)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgba(colors().text_dim))
+                            .hover(|style| {
+                                style
+                                    .bg(rgba(colors().glass_hover))
+                                    .text_color(rgba(colors().text))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_tab(open_url.clone(), window, cx);
+                            }))
+                            .child(icon("world", rgba(colors().text_faint)))
+                            .child(div().flex_1().min_w_0().truncate().child(title))
+                    }))
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// The current space: its pinned tabs, a divider that clears Today,
+    /// Today's tabs, and the `+` pill button.
     fn render_space_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let today = &self.tabs()[self.pinned_count()..];
         let shown_pins = self.pin_rows();
         let offset = self.space_offset();
+        let filtering = !self.sidebar_filter.text.trim().is_empty();
 
         let tabs = div()
             .id("space-tabs")
@@ -3949,7 +4702,20 @@ impl BrowserWindow {
             .when(cx.has_active_drag(), |this| {
                 this.child(Self::edge_drop_zone(DropSlot::PinnedStart, 0., cx))
             })
-            .children(self.render_pin_rows(&shown_pins, cx))
+            .when(!filtering, |this| {
+                this.children(self.render_pin_rows(&shown_pins, cx))
+            })
+            .when(filtering, |this| {
+                this.children(self.tabs()[..self.pinned_count()].iter().filter_map(|tab| {
+                    if self.has_own_row(tab.id)
+                        && self.matches_sidebar_filter(&tab.label(cx), &tab.url(cx))
+                    {
+                        Some(self.render_tab_row(tab, cx))
+                    } else {
+                        None
+                    }
+                }))
+            })
             // Below every folder, a tab can drop back out of them.
             .when(cx.has_active_drag() && !shown_pins.is_empty(), |this| {
                 this.child(Self::edge_drop_zone(DropSlot::PinnedEnd, -5., cx))
@@ -3965,7 +4731,7 @@ impl BrowserWindow {
                             .items_center()
                             .h(px(34.))
                             .px_2()
-                            .rounded(px(10.))
+                            .rounded_full()
                             .border_1()
                             .border_color(rgba(colors().stroke))
                             .text_xs()
@@ -3976,47 +4742,59 @@ impl BrowserWindow {
                     ))
                 },
             )
-            .child(Self::tab_drop_zone(
-                // The tab showing stays, so it alone is nothing to clear.
-                self.render_today_divider(today.iter().any(|tab| Some(tab.id) != self.active), cx),
-                DropSlot::TodayStart,
-                cx,
-            ))
+            .when(
+                !shown_pins.is_empty() || today.iter().any(|tab| Some(tab.id) != self.active),
+                |this| {
+                    this.child(Self::tab_drop_zone(
+                        // The tab showing stays, so it alone is nothing to clear.
+                        self.render_today_divider(
+                            today.iter().any(|tab| Some(tab.id) != self.active),
+                            cx,
+                        ),
+                        DropSlot::TodayStart,
+                        cx,
+                    ))
+                },
+            )
+            .children(today.iter().filter_map(|tab| {
+                if self.has_own_row(tab.id)
+                    && self.matches_sidebar_filter(&tab.label(cx), &tab.url(cx))
+                {
+                    Some(self.render_tab_row(tab, cx))
+                } else {
+                    None
+                }
+            }))
+            // Directly below open tabs: full-width rounded `+` pill button.
             .child(Self::tab_drop_zone(
                 div()
                     .id("new-tab")
                     .role(Role::Button)
                     .aria_label("New Tab")
+                    .mt(px(4.))
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
-                    .gap_2()
+                    .justify_center()
+                    .w_full()
                     .h(px(34.))
-                    .px_2()
-                    .rounded(px(10.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(colors().stroke))
                     .text_sm()
-                    .text_color(rgba(colors().text_faint))
+                    .text_color(rgba(colors().text_dim))
                     .cursor_pointer()
                     .hover(|style| {
                         style
-                            .bg(rgba(colors().glass))
-                            .text_color(rgba(colors().text_dim))
+                            .bg(rgba(colors().glass_hover))
+                            .text_color(rgba(colors().text))
                     })
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_command_bar(true, window, cx)),
-                    )
-                    .child(icon("plus", rgba(colors().text_faint)))
-                    .child("New Tab"),
-                DropSlot::TodayStart,
+                    .active(|style| style.bg(rgba(colors().glass_active)))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_new_tab_home(window, cx)))
+                    .child(icon("plus", rgba(colors().text_dim))),
+                DropSlot::TodayEnd,
                 cx,
             ))
-            .children(
-                today
-                    .iter()
-                    .filter(|tab| self.has_own_row(tab.id))
-                    .map(|tab| self.render_tab_row(tab, cx)),
-            )
-            // Pushes the switcher down, and drags the window like a titlebar.
-            // Dropping a tab here sends it to the bottom of Today.
             .child(Self::tab_drop_zone(
                 div()
                     .flex_1()
@@ -4111,239 +4889,6 @@ impl BrowserWindow {
                         .child("↓ Clear"),
                 )
             })
-    }
-
-    /// The bottom of the sidebar: one icon per space and a button to add one.
-    /// Dropping a tab on a space's icon moves the tab there. Over a windowed
-    /// page, which toasts cannot float on, toasts show here for a moment.
-    fn render_space_switcher(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(toast) = self.toast.clone().filter(|_| self.page_is_windowed(cx)) {
-            return div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .h(px(30.))
-                .px_2()
-                .text_xs()
-                .text_color(rgba(colors().text))
-                .child(toast)
-                .into_any_element();
-        }
-        let spaces = self.spaces.iter().enumerate().map(|(index, space)| {
-            let selected = index == self.current;
-            div()
-                    .id(ElementId::NamedInteger("space".into(), index as u64))
-                    .role(Role::Tab)
-                    .aria_label(if space.name.is_empty() {
-                        SharedString::from(format!("Space {}", index + 1))
-                    } else {
-                        SharedString::from(space.name.clone())
-                    })
-                    .aria_selected(selected)
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        this.space_tip = None;
-                        this.space_tip_wait = hovered.then(|| {
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(SPACE_TIP_WAIT).await;
-                                this.update(cx, |this, cx| {
-                                    this.space_tip = Some(index);
-                                    cx.notify();
-                                })
-                                .ok();
-                            })
-                        });
-                        cx.notify();
-                    }))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_center()
-                    .size(px(SPACE_ICON))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(colors().glass_hover)))
-                    .drag_over::<DraggedTab>(|style, _, _, _| style.bg(rgba(colors().glass_active)))
-                    .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
-                        this.end_tab_drag(cx);
-                        this.move_tab_to_space(dragged.id, index, window, cx);
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        log::debug!(target: "input", "space icon {index} clicked");
-                        this.enter_space(index, None, window, cx)
-                    }))
-                    .on_mouse_down(MouseButton::Left, move |event, _, _| {
-                        log::debug!(target: "input", "space icon {index} down {:?}", event.position)
-                    })
-                    .on_mouse_up(MouseButton::Left, move |event, _, _| {
-                        log::debug!(target: "input", "space icon {index} up {:?}", event.position)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.space_menu = Some(index);
-                            cx.notify();
-                        }),
-                    )
-                    .when(self.space_menu == Some(index), |this| {
-                        this.bg(rgba(colors().glass_active))
-                    })
-                    .child(Self::render_space_icon(space, selected))
-        });
-        // The spaces are centered in the sidebar, as in Arc, with room kept
-        // on both sides for the add button at the right edge.
-        div()
-            .relative()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .h(px(30.))
-            .child(
-                div()
-                    .id("spaces")
-                    .role(Role::TabList)
-                    .aria_label("Spaces")
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .items_center()
-                    .justify_center()
-                    .px(px(30.))
-                    .gap(px(SPACE_ICON_GAP))
-                    .children(spaces),
-            )
-            .child(
-                div().absolute().right_0().child(
-                    self.icon_button("new-space", "plus", true, cx, |this, window, cx| {
-                        this.new_space(window, cx)
-                    })
-                    .aria_label("New Space"),
-                ),
-            )
-            .children(
-                self.space_menu
-                    .map(|index| self.render_space_menu(index, cx)),
-            )
-            .children(
-                self.space_tip
-                    .filter(|_| self.space_menu.is_none() && !cx.has_active_drag())
-                    .and_then(|index| self.render_space_tip(index)),
-            )
-            .into_any_element()
-    }
-
-    /// A space's name, centered above its icon in the switcher.
-    fn render_space_tip(&self, index: usize) -> Option<Div> {
-        let space = self.spaces.get(index)?;
-        // The icons sit side by side around the middle of the row.
-        let count = self.spaces.len() as f32;
-        let row = count * SPACE_ICON + (count - 1.) * SPACE_ICON_GAP;
-        let center = index as f32 * (SPACE_ICON + SPACE_ICON_GAP) + SPACE_ICON / 2.;
-        Some(
-            div()
-                .absolute()
-                .bottom(px(32.))
-                .left_0()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(
-                    floating_glass()
-                        .relative()
-                        .left(px(center - row / 2.))
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(7.))
-                        .text_xs()
-                        .text_color(rgba(colors().text))
-                        .child(SharedString::from(space.name.clone())),
-                ),
-        )
-    }
-
-    /// What a right-click on a space's icon offers, just above the switcher.
-    fn render_space_menu(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let space = &self.spaces[index.min(self.spaces.len() - 1)];
-        let can_delete = self.spaces.len() > 1;
-        div()
-            .absolute()
-            .bottom(px(34.))
-            .left_0()
-            .w_full()
-            .flex()
-            .justify_center()
-            .child(
-                menu_surface()
-                    .id("space-menu")
-                    .role(Role::Menu)
-                    .aria_label(SharedString::from(space.name.clone()))
-                    .occlude()
-                    .w(px(190.))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.space_menu = None;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .h(px(28.))
-                            .px_2()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgba(colors().text_faint))
-                            .child(Self::render_space_icon(space, true))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(SharedString::from(space.name.clone())),
-                            ),
-                    )
-                    .child(
-                        menu_item("space-menu-edit", "pencil", "Edit Space…", false).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.space_menu = None;
-                                this.enter_space(index, None, window, cx);
-                                this.open_space_editor(window, cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        menu_item("space-menu-folder", "folder", "New folder", false).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.space_menu = None;
-                                this.enter_space(index, None, window, cx);
-                                this.new_folder(None, window, cx);
-                            }),
-                        ),
-                    )
-                    .when(space.pinned_count() > 0, |menu| {
-                        let label = if space.pins_collapsed {
-                            "Show Pinned Tabs"
-                        } else {
-                            "Hide Pinned Tabs"
-                        };
-                        menu.child(menu_item("space-menu-pins", "pin", label, false).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.space_menu = None;
-                                this.enter_space(index, None, window, cx);
-                                this.toggle_pins_collapsed(cx);
-                            }),
-                        ))
-                    })
-                    .when(can_delete, |menu| {
-                        menu.child(menu_separator()).child(
-                            menu_item("space-menu-delete", "trash", "Delete Space…", true)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_delete_space(index, window, cx)
-                                })),
-                        )
-                    }),
-            )
     }
 
     /// Where you are, as Arc shows it: just the host of a web page, without
@@ -4458,34 +5003,190 @@ impl BrowserWindow {
             })
     }
 
-    /// What the page area shows when no tab is open.
-    fn render_empty_state() -> impl IntoElement {
-        let hint = |keys: &'static str, label: &'static str| {
+    /// Zero-friction modern home / empty state when no tab is open.
+    fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let profile = profile_key(self.space().profile.as_deref());
+        let mut sites: Vec<(String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in crate::history::History::global(cx)
+            .read(cx)
+            .recent(&profile, 16)
+        {
+            if sites.len() >= 8 {
+                break;
+            }
+            let host = display_host(&entry.url);
+            if host.is_empty() || !seen.insert(host.clone()) {
+                continue;
+            }
+            let label = if entry.title.trim().is_empty() {
+                host
+            } else {
+                entry.title
+            };
+            sites.push((entry.url, label));
+        }
+        if sites.is_empty() {
+            for (url, label) in [
+                ("https://github.com", "GitHub"),
+                ("https://docs.rs", "Docs.rs"),
+                ("https://www.rust-lang.org", "Rust"),
+                ("https://news.ycombinator.com", "Hacker News"),
+            ] {
+                sites.push((url.to_string(), label.to_string()));
+            }
+        }
+
+        let action_pill = |id: &'static str, label: &'static str| {
             div()
+                .id(id)
+                .role(Role::Button)
+                .h(px(32.))
+                .px(px(14.))
+                .rounded_full()
+                .bg(rgba(colors().glass))
+                .border_1()
+                .border_color(rgba(colors().stroke))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap_6()
-                .w(px(220.))
-                .text_sm()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgba(colors().text_dim))
+                .cursor_pointer()
+                .hover(|style| {
+                    style
+                        .bg(rgba(colors().glass_hover))
+                        .text_color(rgba(colors().text))
+                })
                 .child(label)
-                .child(key_hint(keys))
         };
+
         div()
             .size_full()
+            .bg(rgba(canvas_bg()))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_3()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(rgba(colors().stroke))
-            .child(hint("⌘T", "New tab"))
-            .child(hint("⌘⇧T", "Reopen closed tab"))
-            .child(hint("⌘1–9", "Switch to tab"))
-            .child(hint("⌘S", "Toggle sidebar"))
+            .gap(px(20.))
+            .px(px(24.))
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba(colors().text))
+                    .child("Orbit"),
+            )
+            .child(
+                div()
+                    .id("home-search-pill")
+                    .role(Role::Button)
+                    .aria_label("Search or enter address")
+                    .w(px(440.))
+                    .max_w_full()
+                    .h(px(42.))
+                    .px(px(16.))
+                    .rounded_full()
+                    .bg(rgba(colors().glass))
+                    .border_1()
+                    .border_color(rgba(colors().stroke))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(colors().glass_hover)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_command_bar(true, window, cx);
+                    }))
+                    .child(icon("search", rgba(colors().text_faint)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgba(colors().text_faint))
+                            .child("Search or enter address"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(
+                        action_pill("home-spaces-overview", "Spaces Overview").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_spaces_overview(window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        action_pill("home-split-view", "Split View").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.set_layout_kind(split::LayoutKind::Columns2, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        action_pill("home-import-data", "Import Data").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.open_settings_tab(Some("import"), window, cx);
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(480.))
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .children(sites.into_iter().enumerate().map(|(idx, (url, label))| {
+                        let host = display_host(&url);
+                        let open_url = url.clone();
+                        div()
+                            .id(ElementId::NamedInteger("home-site".into(), idx as u64))
+                            .role(Role::Button)
+                            .w(px(112.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(10.))
+                            .bg(rgba(rail_bg()))
+                            .border_1()
+                            .border_color(rgba(colors().stroke))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .cursor_pointer()
+                            .hover(|style| {
+                                style
+                                    .bg(rgba(colors().glass_hover))
+                                    .border_color(rgba(ring_active()))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_tab(open_url.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(colors().text))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.))
+                                    .text_color(rgba(colors().text_faint))
+                                    .child(host),
+                            )
+                    })),
+            )
     }
 
     /// Whether the active page is a native view, which gpui cannot draw over.
@@ -4741,16 +5442,14 @@ impl BrowserWindow {
                     cx,
                 ))
         });
-        let page_left = (sidebar_width + PAGE_GAP) * docked;
+        let page_left = (sidebar_width + SIDEBAR_DIVIDER_GAP) * docked;
         let overlay = floating.then_some((card, px(radius), FLOATING_SIDEBAR_PAGE_OPACITY));
         if sliding {
             log::debug!(target: "input", "slide: out {shown:.2}, docked {docked:.2}, floating {floating}, windowed {windowed}");
         }
-        // The traffic lights belong to the sidebar's top strip and ride in and
-        // out with it, fading as it does, so the page never has to move down
-        // to make room for them.
-        // An agent's window has no sidebar, and keeps them in its strip.
-        let hide_traffic_lights = shown <= 0.001 && !self.is_agent();
+        // Keep traffic lights visible cleanly in docked sidebar, collapsed
+        // sidebar (sitting in the top toolbar left), and Spaces Overview.
+        let hide_traffic_lights = onboarding || fullscreen;
         if hide_traffic_lights != self.traffic_lights_hidden {
             self.traffic_lights_hidden = hide_traffic_lights;
             crate::window_chrome::set_traffic_lights_hidden(window, hide_traffic_lights);
@@ -4762,26 +5461,14 @@ impl BrowserWindow {
                 window.set_traffic_light_position(point(px(x), px(y)));
             }
         }
-        let lights = (
-            f32::from(card.origin.x) - inset,
-            if floating {
-                (shown * 3.).min(1.)
-            } else {
-                shown
-            },
-        );
+        let lights = (0., 1.);
         if !hide_traffic_lights && self.traffic_lights_at != lights {
             self.traffic_lights_at = lights;
             crate::window_chrome::place_traffic_lights(window, lights.0, lights.1);
         }
-        // With the sidebar away the page fills the window edge to edge; its
-        // margins and rounded corners come in with the sidebar.
-        // An agent's page is a card on the window's glass as a page beside a
-        // sidebar is, though it has none.
-        let page_radius = match self.is_agent() {
-            true => PAGE_RADIUS,
-            false => PAGE_RADIUS * docked,
-        };
+        // Flush page area under the top toolbar; only agent windows keep a card
+        // margin and corner radius.
+        let page_radius = if self.is_agent() { PAGE_RADIUS } else { 0. };
         // What the page or the browser has to say, as cards over the page.
         let notices: Vec<AnyElement> = [
             self.render_fullscreen_notice(),
@@ -4828,17 +5515,26 @@ impl BrowserWindow {
             }
             _ => Some((place, radius)),
         };
-        let mut spots = if sidebar_hole.is_some() {
-            Vec::new()
-        } else {
-            self.cluster_spots()
-        };
+        let mut spots = Vec::new();
         spots.extend(drop_spot.and_then(clear_of_sidebar));
         // And one under a tab in hand, which is drawn under the page too.
         let in_hand = self.dragged_tab_spot(&spots).and_then(clear_of_sidebar);
         spots.extend(in_hand);
         spots.extend(sidebar_hole);
         spots.extend(notice_holes.iter().map(|hole| (*hole, px(notice::RADIUS))));
+        // Keep page right-click "Move to Space" submenu targets in sync with
+        // the window's spaces (empty in private/agent windows or single-space).
+        let page_move_targets = if !self.is_private() && !self.is_agent() && self.spaces.len() > 1 {
+            self.spaces
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != self.current)
+                .map(|(_, space)| (space.id, space.name.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        page_ui::set_move_space_targets(page_move_targets);
         let page = match (self.render_crash_card(cx), self.active_webview()) {
             (Some(card), _) => card,
             (None, Some(webview)) => {
@@ -4860,7 +5556,7 @@ impl BrowserWindow {
                 .size_full()
                 .bg(rgba(crate::style::onboarding_ground()))
                 .into_any_element(),
-            (None, None) => Self::render_empty_state().into_any_element(),
+            (None, None) => self.render_empty_state(cx).into_any_element(),
         };
         let find_bar = self
             .find
@@ -4945,9 +5641,9 @@ impl BrowserWindow {
             // no mouse handlers, so the pointer goes straight through.
             .child(self.render_backdrop(window))
             .text_color(rgba(colors().text))
-            // Before the page in an agent's window hears a key: Esc stops
+            // Before the page in an agent's space or window hears a key: Esc stops
             // the agent.
-            .when(self.is_agent(), |root| {
+            .when(self.current_space_has_agent(), |root| {
                 root.capture_key_down(
                     cx.listener(|this, event: &KeyDownEvent, _, cx| this.agent_key(event, cx)),
                 )
@@ -4959,7 +5655,7 @@ impl BrowserWindow {
                 root
             // Tabs
             .on_action(
-                cx.listener(|this, _: &NewTab, window, cx| this.open_command_bar(true, window, cx)),
+                cx.listener(|this, _: &NewTab, window, cx| this.open_new_tab_home(window, cx)),
             )
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if let Some(id) = this.active {
@@ -5115,99 +5811,100 @@ impl BrowserWindow {
             .map(|root| Self::on_chrome_actions(root, cx))
             .map(|root| Self::on_page_actions(root, cx))
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .relative()
-                    .p(px(PAGE_MARGIN * docked))
-                    // Next to the sidebar the gap to it is narrower than the
-                    // margin the page keeps from the window's edge.
-                    .pl(px(page_left))
-                    // An agent's window: the margin all round, with its
-                    // strip in place of the one above.
-                    .when(self.is_agent(), |area| area.p(px(PAGE_MARGIN)).pt_0())
-                    // A first run's page has the whole window but a strip
-                    // above it, in its own color, to drag the window by.
-                    .when(onboarding, |area| {
-                        area.pt(px(crate::style::ONBOARDING_STRIP)).child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .w_full()
-                                .h(px(crate::style::ONBOARDING_STRIP))
-                                .bg(rgba(crate::style::onboarding_ground()))
-                                .on_mouse_down(MouseButton::Left, window_drag_handle),
-                        )
-                    })
-                    // The margin above the page drags the window, as a
-                    // titlebar would.
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w_full()
-                            .h(px(PAGE_MARGIN * docked))
-                            .on_mouse_down(MouseButton::Left, window_drag_handle),
-                    )
-                    // An agent's window: its strip, whether or not a page
-                    // is under it.
-                    .children(self.render_agent_strip(cx))
-                    .children(find_strip)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_h_0()
-                            .child(
+            .when(self.spaces_overview, |root| {
+                root.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_spaces_overview(window, cx);
+                    }
+                }))
+                .child(self.render_spaces_overview(window, cx))
+            })
+            .when(!self.spaces_overview, |root| {
+                root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .relative()
+                        .pl(px(page_left))
+                        // An agent's window: the margin all round, with its
+                        // strip in place of the one above.
+                        .when(self.is_agent(), |area| area.p(px(PAGE_MARGIN)).pt_0())
+                        // A first run's page has the whole window but a strip
+                        // above it, in its own color, to drag the window by.
+                        .when(onboarding, |area| {
+                            area.pt(px(crate::style::ONBOARDING_STRIP)).child(
                                 div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .child(page)
-                                    .children(find_overlay)
-                                    .children(toast)
-                                    .children(self.render_notices(
-                                        notices,
-                                        &notice_holes,
-                                        window,
-                                    )),
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .w_full()
+                                    .h(px(crate::style::ONBOARDING_STRIP))
+                                    .bg(rgba(crate::style::onboarding_ground()))
+                                    .on_mouse_down(MouseButton::Left, window_drag_handle),
                             )
-                            // Beside an agent's page: the log of what it
-                            // has asked for.
-                            .children(self.render_agent_console()),
-                    )
-                    // A question the agent has for the person: over the
-                    // page, or over where one would be, since the agent may
-                    // ask before it has opened anything.
-                    .children(self.render_agent_question(cx)
-                    ),
-            )
-            .children(self.render_extension_panel(window, cx))
-            // After the page, so it is on top of it while floating.
-            .children(sidebar)
-            // What the hole for a tab in hand shows around the tab: its own
-            // color, not the dark under the page. The tab is drawn where
-            // the pointer is now and the hole where it was a frame ago.
-            .children(in_hand.map(|(place, radius)| {
-                // Only where the hole is: over the sidebar it would trail
-                // the tab for all to see.
-                let place = place.intersect(&self.page_area());
-                div()
-                    .absolute()
-                    .left(place.origin.x)
-                    .top(place.origin.y)
-                    .w(place.size.width)
-                    .h(place.size.height)
-                    .rounded(radius)
-                    .bg(rgba(self.space().theme.tint().0 << 8 | 0xff))
-            }))
-            .children((docked >= 1.).then(|| self.render_sidebar_resize_handle(cx)))
+                        })
+                        // Full-width 44px top toolbar above the page area.
+                        .when(!onboarding && !self.is_agent(), |area| {
+                            area.child(self.render_top_toolbar(fullscreen, cx))
+                        })
+                        // Minimal draggable titlebar for dedicated agent windows only.
+                        .children(self.render_agent_titlebar(cx))
+                        .children(self.render_agent_question_inline(cx))
+                        .children(find_strip)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_h_0()
+                                .child(
+                                    self.render_agent_page_frame(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .child(page)
+                                            .children(find_overlay)
+                                            .children(toast)
+                                            .children(self.render_notices(
+                                                notices,
+                                                &notice_holes,
+                                                window,
+                                            ))
+                                            .into_any_element(),
+                                    ),
+                                ),
+                        )
+                        // Single centered bottom dock while an agent is attached.
+                        .children(self.render_agent_dock(cx))
+                        // A question the agent has for the person: over the
+                        // page, or over where one would be, since the agent may
+                        // ask before it has opened anything.
+                        .children(self.render_agent_question(cx)),
+                )
+                .children(self.render_extension_panel(window, cx))
+                // After the page, so it is on top of it while floating.
+                .children(sidebar)
+                // What the hole for a tab in hand shows around the tab: its own
+                // color, not the dark under the page. The tab is drawn where
+                // the pointer is now and the hole where it was a frame ago.
+                .children(in_hand.map(|(place, radius)| {
+                    // Only where the hole is: over the sidebar it would trail
+                    // the tab for all to see.
+                    let place = place.intersect(&self.page_area());
+                    div()
+                        .absolute()
+                        .left(place.origin.x)
+                        .top(place.origin.y)
+                        .w(place.size.width)
+                        .h(place.size.height)
+                        .rounded(radius)
+                        .bg(rgba(self.space().theme.tint().0 << 8 | 0xff))
+                }))
+                .children((docked >= 1.).then(|| self.render_sidebar_resize_handle(cx)))
+            })
     }
 }
 
@@ -5272,5 +5969,53 @@ mod tests {
         assert_eq!(custom_icon("svg:../x.svg"), None);
         assert_eq!(custom_icon("home"), None);
         assert!(!is_symbol("svg-color:0a1b.svg"));
+    }
+
+    #[test]
+    fn unpinned_tabs_append_downward_while_pinned_stay_grouped() {
+        let mut space = Space {
+            id: 1,
+            name: "Work".into(),
+            icon: String::new(),
+            theme: crate::style::theme_preset(0),
+            tabs: Vec::new(),
+            favorites: Vec::new(),
+            last_active: None,
+            pins_collapsed: false,
+            folders: Vec::new(),
+            profile: None,
+            control: None,
+        };
+        space.insert_tab(Tab::unloaded(1, "https://a.test".into(), "A".into(), false));
+        space.insert_tab(Tab::unloaded(2, "https://b.test".into(), "B".into(), false));
+        space.insert_tab(Tab::unloaded(3, "https://c.test".into(), "C".into(), false));
+        let ids: Vec<u64> = space.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+
+        space.insert_tab(Tab::unloaded(
+            10,
+            "https://p1.test".into(),
+            "P1".into(),
+            true,
+        ));
+        space.insert_tab(Tab::unloaded(
+            11,
+            "https://p2.test".into(),
+            "P2".into(),
+            true,
+        ));
+        space.insert_tab(Tab::unloaded(4, "https://d.test".into(), "D".into(), false));
+        let ids: Vec<u64> = space.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![10, 11, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn sidebar_resize_handle_stays_clear_of_page_webview() {
+        for width in [SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH, SIDEBAR_MAX_WIDTH] {
+            let (left, hit_width) = sidebar_resize_hit_span(width);
+            assert!(left > 0. && left < width);
+            assert!(hit_width >= 10.);
+            assert!(left + hit_width <= width + SIDEBAR_DIVIDER_GAP);
+        }
     }
 }

@@ -1,0 +1,432 @@
+{
+  "meta": {
+    "git_sha": "570a0ca",
+    "timestamp": "2026-12-01T04:20:05Z",
+    "macos_version": "27.0.1",
+    "arch": "arm64",
+    "bundle": "/Users/ashyh666/.gemini/antigravity/scratch/orbit/target/bundle/orbit-browser.app",
+    "orbit_cli_version": "orbit 0.1.5",
+    "warmup": 2,
+    "runs": 5
+  },
+  "metrics": {
+    "mcp_first_open": {
+      "runs": 1,
+      "p50_ms": 268.37,
+      "p95_ms": 268.37,
+      "min_ms": 268.37,
+      "max_ms": 268.37,
+      "samples_ms": [
+        268.37
+      ],
+      "payload_bytes_p50": 149,
+      "est_tokens_p50": 37
+    },
+    "open_basic": {
+      "runs": 5,
+      "p50_ms": 62.41,
+      "p95_ms": 73.22,
+      "min_ms": 28.33,
+      "max_ms": 75.48,
+      "samples_ms": [
+        28.33,
+        62.41,
+        75.48,
+        64.19,
+        48.61
+      ],
+      "payload_bytes_p50": 150,
+      "est_tokens_p50": 37
+    },
+    "snapshot_basic": {
+      "runs": 5,
+      "p50_ms": 0.15,
+      "p95_ms": 1.32,
+      "min_ms": 0.14,
+      "max_ms": 1.6,
+      "samples_ms": [
+        1.6,
+        0.18,
+        0.15,
+        0.14,
+        0.15
+      ],
+      "payload_bytes_p50": 444,
+      "est_tokens_p50": 111
+    },
+    "snapshot_large": {
+      "runs": 5,
+      "p50_ms": 0.14,
+      "p95_ms": 0.23,
+      "min_ms": 0.13,
+      "max_ms": 0.25,
+      "samples_ms": [
+        0.25,
+        0.14,
+        0.14,
+        0.14,
+        0.13
+      ],
+      "payload_bytes_p50": 462,
+      "est_tokens_p50": 115
+    },
+    "snapshot_cached": {
+      "runs": 5,
+      "p50_ms": 0.15,
+      "p95_ms": 0.15,
+      "min_ms": 0.14,
+      "max_ms": 0.16,
+      "samples_ms": [
+        0.15,
+        0.14,
+        0.14,
+        0.16,
+        0.15
+      ],
+      "payload_bytes_p50": 462,
+      "est_tokens_p50": 115
+    },
+    "snapshot_large_uncached": {
+      "runs": 5,
+      "p50_ms": 1.81,
+      "p95_ms": 1.99,
+      "min_ms": 1.65,
+      "max_ms": 2.0,
+      "samples_ms": [
+        1.94,
+        2.0,
+        1.81,
+        1.65,
+        1.73
+      ],
+      "payload_bytes_p50": 462,
+      "est_tokens_p50": 115
+    },
+    "click_only": {
+      "runs": 5,
+      "p50_ms": 67.13,
+      "p95_ms": 82.51,
+      "min_ms": 37.51,
+      "max_ms": 83.0,
+      "samples_ms": [
+        54.37,
+        67.13,
+        80.57,
+        37.51,
+        83.0
+      ]
+    },
+    "click_and_type": {
+      "runs": 5,
+      "p50_ms": 82.41,
+      "p95_ms": 100.45,
+      "min_ms": 39.25,
+      "max_ms": 103.11,
+      "samples_ms": [
+        56.19,
+        89.8,
+        82.41,
+        39.25,
+        103.11
+      ]
+    },
+    "screenshot_viewport": {
+      "runs": 5,
+      "p50_ms": 11.02,
+      "p95_ms": 20.86,
+      "min_ms": 10.54,
+      "max_ms": 23.14,
+      "samples_ms": [
+        11.73,
+        23.14,
+        11.02,
+        10.92,
+        10.54
+      ],
+      "payload_bytes_p50": 57265,
+      "est_tokens_p50": 14316
+    },
+    "e2e_form_flow": {
+      "runs": 5,
+      "p50_ms": 125.33,
+      "p95_ms": 172.29,
+      "min_ms": 98.49,
+      "max_ms": 180.65,
+      "samples_ms": [
+        125.33,
+        104.4,
+        180.65,
+        98.49,
+        138.86
+      ],
+      "payload_bytes_p50": 1605,
+      "est_tokens_p50": 401
+    },
+    "e2e_form_flow_batch": {
+      "runs": 5,
+      "p50_ms": 118.46,
+      "p95_ms": 171.44,
+      "min_ms": 81.23,
+      "max_ms": 183.61,
+      "samples_ms": [
+        110.45,
+        118.46,
+        81.23,
+        183.61,
+        122.73
+      ],
+      "payload_bytes_p50": 1290,
+      "est_tokens_p50": 322
+    },
+    "snapshot_diff": {
+      "runs": 5,
+      "p50_ms": 2.53,
+      "p95_ms": 20.23,
+      "min_ms": 0.89,
+      "max_ms": 22.02,
+      "samples_ms": [
+        2.2,
+        0.89,
+        13.1,
+        22.02,
+        2.53
+      ],
+      "payload_bytes_p50": 225,
+      "est_tokens_p50": 56
+    },
+    "concurrent_4_tabs": {
+      "runs": 5,
+      "p50_ms": 0.56,
+      "p95_ms": 0.57,
+      "min_ms": 0.53,
+      "max_ms": 0.57,
+      "samples_ms": [
+        0.55,
+        0.57,
+        0.56,
+        0.57,
+        0.53
+      ],
+      "payload_bytes_p50": 1107,
+      "est_tokens_p50": 276
+    },
+    "e2e_form_flow_script": {
+      "runs": 5,
+      "p50_ms": 132.74,
+      "p95_ms": 196.46,
+      "min_ms": 125.98,
+      "max_ms": 200.36,
+      "samples_ms": [
+        200.36,
+        132.74,
+        131.32,
+        180.82,
+        125.98
+      ],
+      "payload_bytes_p50": 466,
+      "est_tokens_p50": 116
+    },
+    "script_parallel_4_tabs": {
+      "runs": 5,
+      "p50_ms": 1.5,
+      "p95_ms": 11.67,
+      "min_ms": 1.34,
+      "max_ms": 11.88,
+      "samples_ms": [
+        1.45,
+        10.84,
+        11.88,
+        1.5,
+        1.34
+      ],
+      "payload_bytes_p50": 135,
+      "est_tokens_p50": 33
+    },
+    "cli_script_cold_start": {
+      "runs": 5,
+      "p50_ms": 4.0,
+      "p95_ms": 5.8,
+      "min_ms": 3.75,
+      "max_ms": 6.25,
+      "samples_ms": [
+        4.02,
+        6.25,
+        4.0,
+        3.9,
+        3.75
+      ]
+    }
+  },
+  "egolite_metrics": {
+    "open_basic": {
+      "runs": 5,
+      "p50_ms": 121.2,
+      "p95_ms": 121.7,
+      "min_ms": 116.02,
+      "max_ms": 121.82,
+      "samples_ms": [
+        121.82,
+        119.75,
+        121.2,
+        121.22,
+        116.02
+      ],
+      "payload_bytes_p50": 0,
+      "est_tokens_p50": 0
+    },
+    "snapshot_basic": {
+      "runs": 5,
+      "p50_ms": 2.68,
+      "p95_ms": 3.32,
+      "min_ms": 2.63,
+      "max_ms": 3.41,
+      "samples_ms": [
+        3.41,
+        2.94,
+        2.68,
+        2.68,
+        2.63
+      ],
+      "payload_bytes_p50": 807,
+      "est_tokens_p50": 201
+    },
+    "snapshot_large": {
+      "runs": 5,
+      "p50_ms": 12.16,
+      "p95_ms": 15.54,
+      "min_ms": 11.89,
+      "max_ms": 15.57,
+      "samples_ms": [
+        15.57,
+        15.41,
+        12.16,
+        11.98,
+        11.89
+      ],
+      "payload_bytes_p50": 1554,
+      "est_tokens_p50": 388
+    },
+    "snapshot_large_uncached": {
+      "runs": 5,
+      "p50_ms": 12.45,
+      "p95_ms": 14.29,
+      "min_ms": 11.65,
+      "max_ms": 14.49,
+      "samples_ms": [
+        11.7,
+        12.45,
+        11.65,
+        13.5,
+        14.49
+      ],
+      "payload_bytes_p50": 1554,
+      "est_tokens_p50": 388
+    },
+    "click_only": {
+      "runs": 5,
+      "p50_ms": 240.1,
+      "p95_ms": 1020.31,
+      "min_ms": 80.97,
+      "max_ms": 1055.88,
+      "samples_ms": [
+        1055.88,
+        80.97,
+        116.66,
+        240.1,
+        878.06
+      ]
+    },
+    "click_and_type": {
+      "runs": 5,
+      "p50_ms": 1100.98,
+      "p95_ms": 1119.45,
+      "min_ms": 1062.4,
+      "max_ms": 1120.65,
+      "samples_ms": [
+        1114.63,
+        1120.65,
+        1062.4,
+        1100.98,
+        1099.43
+      ]
+    },
+    "screenshot_viewport": {
+      "runs": 5,
+      "p50_ms": 65.77,
+      "p95_ms": 85.67,
+      "min_ms": 64.61,
+      "max_ms": 86.99,
+      "samples_ms": [
+        86.99,
+        65.77,
+        65.29,
+        64.61,
+        80.37
+      ],
+      "payload_bytes_p50": 30166,
+      "est_tokens_p50": 7541
+    },
+    "e2e_form_flow": {
+      "runs": 5,
+      "p50_ms": 188.08,
+      "p95_ms": 199.97,
+      "min_ms": 180.52,
+      "max_ms": 200.51,
+      "samples_ms": [
+        200.51,
+        197.79,
+        184.78,
+        188.08,
+        180.52
+      ],
+      "payload_bytes_p50": 1652,
+      "est_tokens_p50": 413
+    },
+    "e2e_form_flow_script": {
+      "runs": 5,
+      "p50_ms": 188.08,
+      "p95_ms": 199.97,
+      "min_ms": 180.52,
+      "max_ms": 200.51,
+      "samples_ms": [
+        200.51,
+        197.79,
+        184.78,
+        188.08,
+        180.52
+      ],
+      "payload_bytes_p50": 1652,
+      "est_tokens_p50": 413
+    },
+    "script_parallel_4_tabs": {
+      "runs": 5,
+      "p50_ms": 30.48,
+      "p95_ms": 33.89,
+      "min_ms": 24.03,
+      "max_ms": 33.91,
+      "samples_ms": [
+        33.82,
+        33.91,
+        30.48,
+        26.19,
+        24.03
+      ],
+      "payload_bytes_p50": 1993,
+      "est_tokens_p50": 498
+    },
+    "cli_script_cold_start": {
+      "runs": 5,
+      "p50_ms": 93.64,
+      "p95_ms": 106.04,
+      "min_ms": 86.73,
+      "max_ms": 107.95,
+      "samples_ms": [
+        86.73,
+        93.64,
+        93.64,
+        98.4,
+        107.95
+      ]
+    }
+  }
+}

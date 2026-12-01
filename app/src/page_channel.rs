@@ -87,10 +87,21 @@ pub fn is_secure(origin: &str) -> bool {
 /// page's `Object.prototype`: a getter the page put there for a name the
 /// reply does not have would run on the reply itself, and could change what
 /// the app said, a picked screen for one.
+#[allow(dead_code)]
 pub fn reply_script(receiver: &str, reply: &Value) -> String {
     let mut literal = String::new();
     write_literal(reply, &mut literal);
     format!("window.{receiver}?.({literal})")
+}
+
+/// JavaScript that hands `reply` to the script listening at
+/// `window[Symbol.for(symbol_key)]`. Using a `Symbol` key instead of a string
+/// property hides internal bridges from `Object.getOwnPropertyNames(window)`.
+pub fn symbol_reply_script(symbol_key: &str, reply: &Value) -> String {
+    let mut literal = String::new();
+    write_literal(reply, &mut literal);
+    let key = Value::String(symbol_key.to_string());
+    format!("window[Symbol.for({key})]?.({literal})")
 }
 
 /// `value` as a JavaScript expression whose objects have no prototype.
@@ -265,6 +276,24 @@ mod tests {
         assert_eq!(
             reply_script("__orbit", &reply),
             r#"window.__orbit?.({"__proto__":null,"a":[{"__proto__":null,"b":1}]})"#
+        );
+    }
+
+    #[test]
+    fn symbol_reply_script_uses_symbol_for_and_prototypeless_objects() {
+        let reply = serde_json::json!({ "token": "abc", "nested": { "ok": true }, "__proto__": { "x": 1 } });
+        assert_eq!(
+            symbol_reply_script("gpui.bridge.n", &reply),
+            r#"window[Symbol.for("gpui.bridge.n")]?.({"__proto__":null,"token":"abc","nested":{"__proto__":null,"ok":true}})"#
+        );
+    }
+
+    #[test]
+    fn symbol_reply_script_escapes_key_and_payload() {
+        let reply = serde_json::json!({ "id": "');alert(1);//\"" });
+        assert_eq!(
+            symbol_reply_script("gpui.bridge.\"x\"", &reply),
+            r#"window[Symbol.for("gpui.bridge.\"x\"")]?.({"__proto__":null,"id":"');alert(1);//\""})"#
         );
     }
 

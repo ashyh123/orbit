@@ -18,8 +18,8 @@ pub mod system;
 
 /// What the script's messages start with, among a page's.
 pub const PREFIX: &str = "orbit-notify:";
-/// The function the script takes replies at.
-pub const RECEIVER: &str = "__orbitNotifications";
+/// The `Symbol.for` key the script takes replies at.
+pub const RECEIVER: &str = "gpui.bridge.n";
 
 /// Longer than any banner shows, and the rest is a page's to waste.
 const MAX_TITLE: usize = 256;

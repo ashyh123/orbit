@@ -36,6 +36,11 @@ pub struct Event {
 /// What a waiting call is told when its page goes away before answering.
 pub const SESSION_ENDED: &str = "the page went away";
 
+/// Key used for root-session events (messages carrying no top-level `sessionId`),
+/// such as events delivered directly on a per-tab CEF DevTools observer.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const ROOT_SESSION: &str = "";
+
 struct Waiting {
     sender: mpsc::Sender<Answer>,
     /// The session the command was sent in, if any.
@@ -76,6 +81,14 @@ impl Router {
         self.lock().waiting.remove(&id);
     }
 
+    /// Fails a single waiting command `id` with `reason`, if it is still waiting.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn fail(&self, id: u64, reason: String) {
+        if let Some(waiting) = self.lock().waiting.remove(&id) {
+            waiting.sender.send(Err(reason)).ok();
+        }
+    }
+
     /// Everything that happens from now on in `session`. The stream ends when
     /// the session does.
     pub fn subscribe(&self, session: &str) -> mpsc::Receiver<Event> {
@@ -107,6 +120,17 @@ impl Router {
         }
     }
 
+    /// Ends every session (root and child): fails all pending calls with
+    /// [`SESSION_ENDED`] and closes all event streams.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn end_all(&self) {
+        let mut state = self.lock();
+        state.listeners.clear();
+        for (_, waiting) in state.waiting.drain() {
+            waiting.sender.send(Err(SESSION_ENDED.to_string())).ok();
+        }
+    }
+
     /// Passes on one message from Chromium.
     pub fn handle(&self, message: &Value) {
         if let Some(id) = message.get("id").and_then(Value::as_u64) {
@@ -122,14 +146,17 @@ impl Router {
         };
         match message.get("sessionId").and_then(Value::as_str) {
             Some(session) => self.tell(session, event),
-            // Of the browser's own events, only one matters here: a session
-            // of ours ended, so nobody should wait on its page any longer.
-            None if event.method == "Target.detachedFromTarget" => {
-                if let Some(session) = event.params.get("sessionId").and_then(Value::as_str) {
-                    self.end_session(session);
+            // Root-level events carry no top-level `sessionId`. When Chromium
+            // reports `Target.detachedFromTarget`, end that child session first,
+            // then also deliver the event to any root-session listeners.
+            None => {
+                if event.method == "Target.detachedFromTarget" {
+                    if let Some(session) = event.params.get("sessionId").and_then(Value::as_str) {
+                        self.end_session(session);
+                    }
                 }
+                self.tell(ROOT_SESSION, event);
             }
-            None => {}
         }
     }
 

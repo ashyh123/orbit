@@ -1,0 +1,75 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: '23 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-nightly:
+    name: macOS Nightly Verification
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
+      CEF_PATH: ${{ github.workspace }}/.cef
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ninja
+        run: brew install ninja
+
+      - name: Cache vendored Zed
+        id: cache-zed
+        uses: actions/cache@v4
+        with:
+          path: vendor/zed
+          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
+
+      - name: Vendor gpui
+        if: steps.cache-zed.outputs.cache-hit != 'true'
+        run: bash scripts/vendor-gpui.sh
+
+      - name: Extract CEF version from Cargo.lock
+        id: cef-ver
+        run: |
+          version=$(awk '/^name = "cef"$/{getline; gsub(/.*= "|"$/, ""); print; exit}' Cargo.lock)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the CEF distribution
+        uses: actions/cache@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+          save-always: true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build the .app bundle
+        run: cargo run -p xtask
+
+      - name: Agent full verification
+        run: python3 scripts/agent_harness.py --mode verify --profile full --bundle target/bundle/orbit-browser.app --out nightly/verify-full.json
+
+      - name: Build the release bundle
+        run: cargo run -p xtask -- release
+
+      - name: Smoke test the release bundle
+        run: python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app" --out nightly/release-smoke
+
+      - name: Upload nightly verification output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-verification
+          path: nightly
+          if-no-files-found: warn

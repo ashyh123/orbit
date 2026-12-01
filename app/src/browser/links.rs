@@ -22,7 +22,7 @@ use crate::{
 pub(super) struct Links {
     /// Which tab opened which, so the links of one page land in order under
     /// it.
-    opened_by: HashMap<u64, u64>,
+    pub(super) opened_by: HashMap<u64, u64>,
     /// The page that has taken the whole window.
     pub(super) fullscreen: Option<PageFullscreen>,
     /// Pages waiting to hear whether they may open another app, by tab.
@@ -395,10 +395,27 @@ impl BrowserWindow {
     }
 
     /// Opens an address from outside Orbit: in the space its site is routed
-    /// to, which then shows, or else in the one showing.
+    /// to, which then shows, or else in the one showing (never an ephemeral
+    /// Agent Space).
     fn open_arrival(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         let routed = routed_space(&url, cx);
-        let space = routed.and_then(|id| self.spaces.iter().position(|space| space.id == id));
+        let space = routed
+            .and_then(|id| self.spaces.iter().position(|space| space.id == id))
+            .or_else(|| {
+                self.space().is_agent_controlled().then(|| {
+                    self.last_user_space
+                        .and_then(|id| {
+                            self.spaces
+                                .iter()
+                                .position(|space| space.id == id && !space.is_agent_controlled())
+                        })
+                        .or_else(|| {
+                            self.spaces
+                                .iter()
+                                .position(|space| !space.is_agent_controlled())
+                        })
+                })?
+            });
         match space.filter(|space| *space != self.current) {
             Some(space) => {
                 let id = self.add_tab_in(space, url, String::new(), "world", false);
@@ -496,6 +513,7 @@ impl BrowserWindow {
             pins_collapsed: false,
             folders: Vec::new(),
             profile: None,
+            control: None,
         }];
         self.current = 0;
     }
@@ -692,16 +710,46 @@ impl BrowserWindow {
             }
         }
         let disposition = self.while_onboarding(disposition);
+        let opener_controlled_space = self.tab_controlled_space_id(tab_id);
+        let opener_is_agent_origin = self
+            .all_tabs()
+            .find(|tab| tab.id == tab_id)
+            .is_some_and(|tab| tab.origin == super::TabOrigin::Agent);
+        let is_agent_tab =
+            opener_is_agent_origin || opener_controlled_space.is_some() || self.has_agent();
         // A scripted popup that came this way has no size to keep, so it
         // takes a tab as before.
-        match place(disposition, window.is_fullscreen() || self.is_agent()) {
+        match place(disposition, window.is_fullscreen() || is_agent_tab) {
             Place::Tab | Place::LittlePopup => {
                 let id = self.add_tab_under(tab_id, url.to_string(), profile);
+                if is_agent_tab {
+                    self.mark_tab_agent_origin(id);
+                }
+                if let Some(sid) = opener_controlled_space {
+                    if let Some(idx) = self.spaces.iter().position(|s| s.id == sid) {
+                        if let Some(control) = self.spaces[idx].control.as_mut() {
+                            control.active_tab = Some(id);
+                        }
+                        self.spaces[idx].last_active = Some(id);
+                        if self.current != idx {
+                            self.load_osr_tab_when_ready(id, window, cx);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
                 self.activate(id, window, cx);
             }
             Place::BackgroundTab => {
                 let id = self.add_tab_under(tab_id, url.to_string(), profile);
-                self.load_tab(id, true, window, cx);
+                if is_agent_tab {
+                    self.mark_tab_agent_origin(id);
+                }
+                if opener_controlled_space.is_some() {
+                    self.load_osr_tab_when_ready(id, window, cx);
+                } else {
+                    self.load_tab(id, true, window, cx);
+                }
                 cx.notify();
             }
             Place::Peek => self.open_peek(None, url, profile, window, cx),
@@ -748,7 +796,14 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         let disposition = self.while_onboarding(disposition);
-        match place(disposition, window.is_fullscreen() || self.is_agent()) {
+        let opener_controlled_space = self.tab_controlled_space_id(tab_id);
+        let opener_is_agent_origin = self
+            .all_tabs()
+            .find(|tab| tab.id == tab_id)
+            .is_some_and(|tab| tab.origin == super::TabOrigin::Agent);
+        let is_agent_tab =
+            opener_is_agent_origin || opener_controlled_space.is_some() || self.has_agent();
+        match place(disposition, window.is_fullscreen() || is_agent_tab) {
             Place::LittlePopup => self.open_popup_window(popup, profile, window, cx),
             Place::Peek => self.open_peek(Some(popup), url, profile, window, cx),
             Place::Window => {
@@ -760,13 +815,30 @@ impl BrowserWindow {
                     return;
                 };
                 let id = self.add_tab_under(tab_id, url.to_string(), profile);
+                if is_agent_tab {
+                    self.mark_tab_agent_origin(id);
+                }
                 Self::watch_webview(id, &webview, window, cx);
                 let background = disposition == Disposition::BackgroundTab;
-                if background {
+                if background && opener_controlled_space.is_none() {
                     webview.read(cx).set_hidden(true);
                 }
                 if let Some(tab) = self.tab_mut(id) {
                     tab.webview = Some(webview);
+                }
+                if let Some(sid) = opener_controlled_space {
+                    if let Some(idx) = self.spaces.iter().position(|s| s.id == sid) {
+                        if !background {
+                            if let Some(control) = self.spaces[idx].control.as_mut() {
+                                control.active_tab = Some(id);
+                            }
+                            self.spaces[idx].last_active = Some(id);
+                        }
+                        if self.current != idx {
+                            cx.notify();
+                            return;
+                        }
+                    }
                 }
                 if background {
                     cx.notify();

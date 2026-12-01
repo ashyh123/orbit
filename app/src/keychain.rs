@@ -34,6 +34,30 @@ const OLD_ACCOUNT: &str = "Chromium";
 /// it has been used.
 const WRITTEN_ON_FIRST_RUN: &str = "Local State";
 
+/// Why reading another browser's Safe Storage item from macOS Keychain failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeychainError {
+    /// The user clicked Deny or Cancel on the macOS Keychain prompt.
+    UserDenied,
+    /// Any other Security.framework `OSStatus` error code.
+    OsStatus(i32),
+}
+
+/// Reads another browser's Safe Storage password from the login Keychain.
+/// Never call during scanning — only when the user explicitly imports cookies.
+pub(crate) fn read_browser_secret(
+    service: &str,
+    account: &str,
+) -> Result<Option<Vec<u8>>, KeychainError> {
+    const ERR_SEC_USER_CANCELED: i32 = -128;
+    const ERR_SEC_AUTH_FAILED: i32 = -25293;
+
+    store::read(service, account).map_err(|status| match status {
+        ERR_SEC_USER_CANCELED | ERR_SEC_AUTH_FAILED => KeychainError::UserDenied,
+        other => KeychainError::OsStatus(other),
+    })
+}
+
 /// The item the engine is to keep its key in, as service and account names.
 pub fn item() -> (String, String) {
     (SERVICE.to_string(), ACCOUNT.to_string())

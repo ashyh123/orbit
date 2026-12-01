@@ -12,7 +12,7 @@ const MOST_SHOWN: u32 = 99;
 
 /// The unread count in a page's title, if it has one.
 ///
-/// Read from a leading "(N)" or "[N]", a "(N)" right after the title's first
+/// Read from a leading `"(N)"` or `"[N]"`, a `"(N)"` right after the title's first
 /// words (before any " - " or " | "), or an "N new" after a separator. Zero
 /// is no count. A four-digit number from 1900 to 2099 reads as a year, so
 /// "Report (2024)" has none; so does anything over a million, which no inbox
@@ -53,7 +53,7 @@ fn number(text: &str) -> Option<Number> {
     })
 }
 
-/// "(N) Inbox" or "[N] Inbox".
+/// `"(N) Inbox"` or `"[N] Inbox"`.
 fn leading(title: &str) -> Option<Number> {
     let close = match title.chars().next()? {
         '(' => ')',

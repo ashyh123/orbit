@@ -52,6 +52,59 @@ pub(super) enum Side {
     Right,
 }
 
+/// How visible panes are arranged in the page area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum LayoutKind {
+    #[default]
+    Single,
+    Columns2,
+    Columns3,
+    MainAndStack,
+    Grid2x2,
+}
+
+impl LayoutKind {
+    pub(super) fn slots(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Columns2 => 2,
+            Self::Columns3 => 3,
+            Self::MainAndStack => 3,
+            Self::Grid2x2 => 4,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Single",
+            Self::Columns2 => "2 Columns",
+            Self::Columns3 => "3 Columns",
+            Self::MainAndStack => "Main + Stack",
+            Self::Grid2x2 => "2×2 Grid",
+        }
+    }
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Columns2 => "cols2",
+            Self::Columns3 => "cols3",
+            Self::MainAndStack => "main_stack",
+            Self::Grid2x2 => "grid2x2",
+        }
+    }
+
+    pub(super) fn from_str(s: &str) -> Self {
+        match s {
+            "cols2" => Self::Columns2,
+            "cols3" => Self::Columns3,
+            "main_stack" => Self::MainAndStack,
+            "grid2x2" => Self::Grid2x2,
+            _ => Self::Single,
+        }
+    }
+}
+
 /// Two tabs that show together.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Pair {
@@ -159,6 +212,34 @@ fn after_drop(showing: Option<Pair>, active: u64, dragged: u64, side: Side) -> O
     })
 }
 
+/// What dropping a same-Space tab onto the page area does: either sets a
+/// 2-pane `Pair` (1→2 split or 2-pane left/right swap) or auto-adds a pane
+/// (2→3 `MainAndStack`, 3→4 `Grid2x2`, or replaces the last extra pane at 4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum PageDropAction {
+    SplitPair(Pair),
+    AddPane(u64),
+}
+
+fn page_drop_action(
+    visible_panes: &[u64],
+    showing_pair: Option<Pair>,
+    active: u64,
+    dragged: u64,
+    side: Side,
+) -> Option<PageDropAction> {
+    if visible_panes.len() <= 1 {
+        return after_drop(None, active, dragged, side).map(PageDropAction::SplitPair);
+    }
+    if visible_panes.len() == 2 && showing_pair.is_some_and(|pair| pair.has(dragged)) {
+        return after_drop(showing_pair, active, dragged, side).map(PageDropAction::SplitPair);
+    }
+    if !visible_panes.contains(&dragged) {
+        return Some(PageDropAction::AddPane(dragged));
+    }
+    None
+}
+
 /// What a tab dragged over another's row is there for, by how far in it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowZone {
@@ -242,8 +323,14 @@ struct OverRow {
 #[derive(Default)]
 pub(super) struct Splits {
     pairs: Vec<Pair>,
+    /// Current multi-pane layout mode.
+    layout: LayoutKind,
+    /// Additional pane tab IDs beyond the primary pair (for 3- or 4-pane layouts).
+    extra_panes: Vec<u64>,
     /// The other half of the pair showing, while it has been shown.
     shown: Option<(u64, Entity<Webview>)>,
+    /// Extra pane webviews currently shown alongside `active` and `shown`.
+    shown_extra: Vec<(u64, Entity<Webview>)>,
     /// Where the pages are in the window, as last drawn.
     area: Rc<Cell<Bounds<Pixels>>>,
     /// While the gap between two pages is dragged: how far right of the
@@ -310,12 +397,27 @@ impl Splits {
     /// Takes `tab` out of its pair, which leaves the other one on its own.
     pub(super) fn leave(&mut self, tab: u64) {
         self.pairs.retain(|pair| !pair.has(tab));
+        self.extra_panes.retain(|id| *id != tab);
     }
 
     /// Ends the pairs of tabs that are gone.
     fn keep_only(&mut self, exists: impl Fn(u64) -> bool) {
         self.pairs
             .retain(|pair| exists(pair.left) && exists(pair.right));
+        self.extra_panes.retain(|id| exists(*id));
+    }
+
+    pub(super) fn layout_kind(&self) -> LayoutKind {
+        self.layout
+    }
+
+    pub(super) fn extra_panes(&self) -> &[u64] {
+        &self.extra_panes
+    }
+
+    pub(super) fn restore_layout(&mut self, kind: LayoutKind, extra: Vec<u64>) {
+        self.layout = kind;
+        self.extra_panes = extra;
     }
 
     pub(super) fn pair(&self, tab: u64) -> Option<Pair> {
@@ -340,9 +442,21 @@ impl Splits {
         self.pair(tab).map(|pair| pair.other(tab))
     }
 
-    /// Whether going from `from` to `to` stays within a pair.
+    /// Whether going from `from` to `to` stays within a split or multi-pane group.
     pub(super) fn together(&self, from: Option<u64>, to: u64) -> bool {
-        from.is_some_and(|from| self.partner(from) == Some(to))
+        let Some(from) = from else {
+            return false;
+        };
+        if self.partner(from) == Some(to) {
+            return true;
+        }
+        if self.layout.slots() >= 3 && from != to {
+            let in_extra = |id: u64| self.extra_panes.contains(&id);
+            return in_extra(to)
+                || self.pair(from).is_some_and(|pair| pair.has(to))
+                || (in_extra(from) && self.pairs.iter().any(|pair| pair.has(to)));
+        }
+        false
     }
 
     /// Whether `tab` is the one of a pair that is in the other's row.
@@ -360,7 +474,318 @@ impl Splits {
 impl BrowserWindow {
     /// Whether the tab's page is on screen.
     pub(super) fn shows_tab(&self, id: u64) -> bool {
-        self.active == Some(id) || self.active.and_then(|tab| self.partner_in_view(tab)) == Some(id)
+        if self.active == Some(id)
+            || self.active.and_then(|tab| self.partner_in_view(tab)) == Some(id)
+        {
+            return true;
+        }
+        self.links.splits.layout.slots() >= 3 && self.visible_pane_ids().contains(&id)
+    }
+
+    /// The active base pair in view: either the active tab's own pair, or (when
+    /// focus is in an extra pane of a 3/4-pane layout) the space's active pair.
+    fn base_pair_in_view(&self) -> Option<Pair> {
+        if let Some(pair) = self.pair_showing() {
+            return Some(pair);
+        }
+        if self
+            .active
+            .is_some_and(|active| self.links.splits.extra_panes.contains(&active))
+        {
+            return self
+                .links
+                .splits
+                .pairs
+                .iter()
+                .copied()
+                .find(|pair| self.in_view(pair.left) && self.in_view(pair.right));
+        }
+        None
+    }
+
+    /// Ordered tab IDs currently displayed across visible panes (1..=4).
+    fn visible_pane_ids(&self) -> Vec<u64> {
+        let Some(active) = self.active else {
+            return Vec::new();
+        };
+        let kind = self.current_layout_kind();
+        if kind == LayoutKind::Single {
+            return vec![active];
+        }
+        if kind == LayoutKind::Columns2 {
+            return match self.pair_showing() {
+                Some(pair) => vec![pair.left, pair.right],
+                None => vec![active],
+            };
+        }
+        let max_slots = kind.slots();
+        let mut ids = Vec::with_capacity(max_slots);
+        if let Some(pair) = self.base_pair_in_view() {
+            ids.push(pair.left);
+            ids.push(pair.right);
+        } else {
+            ids.push(active);
+        }
+        for &id in &self.links.splits.extra_panes {
+            if ids.len() >= max_slots {
+                break;
+            }
+            if self.in_view(id) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if !ids.contains(&active) {
+            if ids.len() >= max_slots {
+                ids[0] = active;
+            } else {
+                ids.insert(0, active);
+            }
+        }
+        ids
+    }
+
+    /// Number of panes currently displayed (1..=4).
+    pub(super) fn active_pane_count(&self) -> usize {
+        self.visible_pane_ids().len().clamp(1, 4)
+    }
+
+    /// The active multi-pane layout mode.
+    pub(super) fn current_layout_kind(&self) -> LayoutKind {
+        if self.links.splits.layout.slots() >= 3 {
+            return self.links.splits.layout;
+        }
+        if self.pair_showing().is_some() {
+            LayoutKind::Columns2
+        } else {
+            LayoutKind::Single
+        }
+    }
+
+    /// Picks the next in-view tab not in `exclude`, preferring recent tabs then
+    /// current space tabs and favorites.
+    fn next_split_candidate(&self, exclude: &[u64]) -> Option<u64> {
+        self.recent
+            .iter()
+            .copied()
+            .chain(self.tabs().iter().map(|tab| tab.id))
+            .chain(self.space().favorites.iter().map(|tab| tab.id))
+            .find(|id| self.in_view(*id) && !exclude.contains(id))
+    }
+
+    /// Switches the page area to `kind`, auto-filling or trimming panes cleanly.
+    pub(super) fn set_layout_kind(
+        &mut self,
+        kind: LayoutKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            LayoutKind::Single => {
+                self.links.splits.extra_panes.clear();
+                self.links.splits.layout = LayoutKind::Single;
+                if let Some(active) = self.active {
+                    if self.links.splits.partner(active).is_some() {
+                        self.end_split(active, cx);
+                        return;
+                    }
+                }
+                cx.notify();
+            }
+            LayoutKind::Columns2 => {
+                self.links.splits.extra_panes.clear();
+                self.links.splits.layout = LayoutKind::Columns2;
+                if let Some(active) = self.active {
+                    if self.partner_in_view(active).is_none() {
+                        if let Some(other) = self.next_split_candidate(&[active]) {
+                            self.split_with(other, window, cx);
+                            return;
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            LayoutKind::Columns3 | LayoutKind::MainAndStack | LayoutKind::Grid2x2 => {
+                let target_slots = kind.slots();
+                self.links.splits.layout = kind;
+                self.links.splits.motion = None;
+                self.links.splits.arriving = None;
+                let Some(active) = self.active else {
+                    cx.notify();
+                    return;
+                };
+                if self.base_pair_in_view().is_none() {
+                    if let Some(other) = self.next_split_candidate(&[active]) {
+                        self.links.splits.join(active, other);
+                        if self.profile_ready_for(other, window, cx) {
+                            self.load_tab(other, false, window, cx);
+                        }
+                        self.land_video_of(other, cx);
+                    }
+                }
+                let mut used = match self.base_pair_in_view() {
+                    Some(pair) => vec![pair.left, pair.right],
+                    None => vec![active],
+                };
+                let max_extra = target_slots.saturating_sub(used.len());
+                let existing = std::mem::take(&mut self.links.splits.extra_panes);
+                let mut kept = Vec::with_capacity(max_extra);
+                for id in existing {
+                    if kept.len() >= max_extra {
+                        break;
+                    }
+                    if self.in_view(id) && !used.contains(&id) && !kept.contains(&id) {
+                        kept.push(id);
+                    }
+                }
+                used.extend(&kept);
+                while kept.len() < max_extra {
+                    let Some(next) = self.next_split_candidate(&used) else {
+                        break;
+                    };
+                    kept.push(next);
+                    used.push(next);
+                }
+                self.links.splits.extra_panes = kept.clone();
+                for id in kept {
+                    if self.profile_ready_for(id, window, cx) {
+                        self.load_tab(id, false, window, cx);
+                    }
+                    self.land_video_of(id, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Adds `id` to the current split, promoting 1→2 (`Columns2`),
+    /// 2→3 (`MainAndStack`), 3→4 (`Grid2x2`), or replacing the last extra pane.
+    pub(super) fn add_to_split(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.in_view(id) || self.shows_tab(id) {
+            return;
+        }
+        if self.active.is_none() {
+            self.activate(id, window, cx);
+            return;
+        }
+        if self.base_pair_in_view().is_none() {
+            self.links.splits.layout = LayoutKind::Columns2;
+            self.split_with(id, window, cx);
+            return;
+        }
+        self.links.splits.motion = None;
+        if self.links.splits.extra_panes.is_empty() {
+            self.links.splits.layout = LayoutKind::MainAndStack;
+            self.links.splits.extra_panes.push(id);
+        } else if self.links.splits.extra_panes.len() == 1 {
+            self.links.splits.layout = LayoutKind::Grid2x2;
+            self.links.splits.extra_panes.push(id);
+        } else {
+            self.links.splits.layout = LayoutKind::Grid2x2;
+            if let Some(last) = self.links.splits.extra_panes.last_mut() {
+                *last = id;
+            }
+        }
+        if self.profile_ready_for(id, window, cx) {
+            self.load_tab(id, false, window, cx);
+        }
+        self.land_video_of(id, cx);
+        cx.notify();
+    }
+
+    /// Removes `id` from `extra_panes` or ends its `Pair`, downgrading layout
+    /// cleanly (4→3→2→1).
+    pub(super) fn remove_from_split(&mut self, id: u64, cx: &mut Context<Self>) {
+        let hide_tab = |this: &Self, tab_id: u64, cx: &gpui::App| {
+            if let Some(webview) = this
+                .all_tabs()
+                .find(|tab| tab.id == tab_id)
+                .and_then(|tab| tab.webview.as_ref())
+            {
+                webview.read(cx).set_hidden(true);
+            }
+        };
+        if self.links.splits.extra_panes.contains(&id) {
+            self.links.splits.extra_panes.retain(|pane| *pane != id);
+            if self.active == Some(id) {
+                hide_tab(self, id, cx);
+                let fallback = self
+                    .base_pair_in_view()
+                    .map(|pair| pair.left)
+                    .or_else(|| self.links.splits.extra_panes.first().copied());
+                if let Some(next) = fallback {
+                    self.active = Some(next);
+                }
+            }
+            match self.links.splits.extra_panes.len() {
+                0 => {
+                    self.links.splits.layout = if self.base_pair_in_view().is_some() {
+                        LayoutKind::Columns2
+                    } else {
+                        LayoutKind::Single
+                    };
+                }
+                1 if self.links.splits.layout == LayoutKind::Grid2x2 => {
+                    self.links.splits.layout = LayoutKind::MainAndStack;
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(pair) = self.links.splits.pair(id) {
+            let survivor = pair.other(id);
+            if !self.links.splits.extra_panes.is_empty() {
+                let promoted = self.links.splits.extra_panes.remove(0);
+                let (left, right) = if pair.left == id {
+                    (promoted, survivor)
+                } else {
+                    (survivor, promoted)
+                };
+                self.links.splits.put(Pair {
+                    left,
+                    right,
+                    share: pair.share,
+                    host: survivor,
+                });
+                if self.active == Some(id) {
+                    hide_tab(self, id, cx);
+                    self.active = Some(survivor);
+                }
+                match self.links.splits.extra_panes.len() {
+                    0 => self.links.splits.layout = LayoutKind::Columns2,
+                    1 if self.links.splits.layout == LayoutKind::Grid2x2 => {
+                        self.links.splits.layout = LayoutKind::MainAndStack;
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            } else {
+                self.links.splits.layout = LayoutKind::Single;
+                if self.active == Some(id) {
+                    self.links.splits.leave(id);
+                    self.links.splits.motion = None;
+                    hide_tab(self, id, cx);
+                    self.active = Some(survivor);
+                    cx.notify();
+                } else {
+                    self.end_split(id, cx);
+                }
+            }
+            return;
+        }
+        self.links.splits.extra_panes.clear();
+        self.links.splits.layout = LayoutKind::Single;
+        cx.notify();
+    }
+
+    /// Hides every currently shown split and extra-pane native webview.
+    pub(super) fn hide_all_split_webviews(&self, cx: &gpui::App) {
+        if let Some((_, webview)) = &self.links.splits.shown {
+            webview.read(cx).set_hidden(true);
+        }
+        for (_, webview) in &self.links.splits.shown_extra {
+            webview.read(cx).set_hidden(true);
+        }
     }
 
     pub(super) fn partner_in_view(&self, tab: u64) -> Option<u64> {
@@ -499,15 +924,23 @@ impl BrowserWindow {
         }
         let mut splits = std::mem::take(&mut self.links.splits);
         splits.keep_only(|tab| self.all_tabs().any(|other| other.id == tab));
+        let mut seen_extra = Vec::with_capacity(splits.extra_panes.len());
+        splits.extra_panes.retain(|tab| {
+            let keep = self.in_view(*tab) && !seen_extra.contains(tab);
+            if keep {
+                seen_extra.push(*tab);
+            }
+            keep
+        });
         self.links.splits = splits;
+
+        let allow_splits = !self.is_page_fullscreen() && !self.spaces_overview;
 
         // A slide runs until it is over, or until the page showing is no
         // longer one of its two.
         if let Some(motion) = self.links.splits.motion {
             let ours = self.active.is_some_and(|active| motion.pair.has(active));
-            let share = motion
-                .share()
-                .filter(|_| ours && !self.is_page_fullscreen());
+            let share = motion.share().filter(|_| ours && allow_splits);
             log::debug!(target: "split", "slide: left has {share:?}");
             if share.is_none() {
                 self.links.splits.motion = None;
@@ -517,38 +950,79 @@ impl BrowserWindow {
         }
         self.sync_split_holds(cx);
 
-        // A page in fullscreen has the window to itself. A page sliding out
-        // of a split shows beside the one that stays until it is gone.
+        // A page in fullscreen or Spaces Overview has no split webviews shown.
+        // A page sliding out of a split shows beside the one that stays until it is gone.
         let leaving = self.links.splits.motion.and_then(|motion| motion.gone);
-        let wanted = self
-            .active
-            .filter(|_| !self.is_page_fullscreen())
-            .and_then(|tab| {
-                let leaving = leaving.filter(|gone| *gone != tab && self.in_view(*gone));
-                self.partner_in_view(tab).or(leaving)
-            });
+        let wanted = self.active.filter(|_| allow_splits).and_then(|tab| {
+            let leaving = leaving.filter(|gone| *gone != tab && self.in_view(*gone));
+            self.partner_in_view(tab).or(leaving)
+        });
         let page = wanted.and_then(|id| {
             let tab = self.all_tabs().find(|tab| tab.id == id)?;
             tab.webview.clone().map(|webview| (id, webview))
         });
+
+        let wanted_extra: Vec<u64> = if allow_splits && self.links.splits.layout.slots() >= 3 {
+            self.visible_pane_ids()
+                .into_iter()
+                .filter(|id| Some(*id) != self.active && Some(*id) != wanted)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut extra_pages: Vec<(u64, Entity<Webview>)> = Vec::with_capacity(wanted_extra.len());
+        let mut extra_unloaded: Vec<u64> = Vec::new();
+        for id in &wanted_extra {
+            if let Some(webview) = self
+                .all_tabs()
+                .find(|tab| tab.id == *id)
+                .and_then(|tab| tab.webview.clone())
+            {
+                extra_pages.push((*id, webview));
+            } else {
+                extra_unloaded.push(*id);
+            }
+        }
+
         // Its tab can stay while its page is replaced.
-        if wanted == self.links.splits.shown.as_ref().map(|(id, _)| *id)
-            && page == self.links.splits.shown
-        {
+        let shown_unchanged = wanted == self.links.splits.shown.as_ref().map(|(id, _)| *id)
+            && page == self.links.splits.shown;
+        let extra_unchanged =
+            extra_pages == self.links.splits.shown_extra && extra_unloaded.is_empty();
+        if shown_unchanged && extra_unchanged {
             return;
         }
-        let leaving = std::mem::replace(&mut self.links.splits.shown, page.clone());
+        let leaving_shown = std::mem::replace(&mut self.links.splits.shown, page.clone());
+        let leaving_extra =
+            std::mem::replace(&mut self.links.splits.shown_extra, extra_pages.clone());
         // Not from inside rendering: CEF may run the message loop.
         cx.defer_in(window, move |this, window, cx| {
-            if let Some((id, webview)) = leaving {
-                let shown = this.links.splits.shown.as_ref().map(|(id, _)| *id);
-                if this.active != Some(id) && shown != Some(id) {
+            let still_visible = |this: &Self, id: u64| {
+                this.active == Some(id)
+                    || this
+                        .links
+                        .splits
+                        .shown
+                        .as_ref()
+                        .is_some_and(|(shown_id, _)| *shown_id == id)
+                    || this
+                        .links
+                        .splits
+                        .shown_extra
+                        .iter()
+                        .any(|(extra_id, _)| *extra_id == id)
+            };
+            for (id, webview) in leaving_shown.into_iter().chain(leaving_extra) {
+                if !still_visible(this, id) {
                     // Out of a split, or replaced in one: as for any tab left.
-                    if !this.is_page_fullscreen() {
+                    if !this.is_page_fullscreen() && !this.spaces_overview {
                         this.float_video_of(id, cx);
                     }
                     webview.read(cx).set_hidden(true);
                 }
+            }
+            if this.is_page_fullscreen() || this.spaces_overview {
+                return;
             }
             match page {
                 Some((id, webview)) => {
@@ -564,6 +1038,20 @@ impl BrowserWindow {
                         }
                     }
                 }
+            }
+            for (id, webview) in extra_pages {
+                webview.read(cx).set_hidden(false);
+                this.land_video_of(id, cx);
+            }
+            let mut loaded_any = false;
+            for id in extra_unloaded {
+                if this.profile_ready_for(id, window, cx) {
+                    this.load_tab(id, false, window, cx);
+                    loaded_any = true;
+                }
+            }
+            if loaded_any {
+                cx.notify();
             }
         });
     }
@@ -605,13 +1093,14 @@ impl BrowserWindow {
 
     // A tab dragged onto the page
 
-    /// What would show if `dragged` were let go on `side`.
-    fn pair_after_drop(&self, dragged: u64, side: Side) -> Option<Pair> {
+    /// What would happen if `dragged` were let go on `side` of the page.
+    fn resolve_page_drop(&self, dragged: u64, side: Side) -> Option<PageDropAction> {
         let active = self.active?;
         if !self.in_view(dragged) || self.is_page_fullscreen() {
             return None;
         }
-        after_drop(self.pair_showing(), active, dragged, side)
+        let visible = self.visible_pane_ids();
+        page_drop_action(&visible, self.pair_showing(), active, dragged, side)
     }
 
     /// A tab is being dragged, at `at`: over a side of the page it would
@@ -633,7 +1122,7 @@ impl BrowserWindow {
                 )
             })
             .flatten()
-            .filter(|side| self.pair_after_drop(dragged, *side).is_some());
+            .filter(|side| self.resolve_page_drop(dragged, *side).is_some());
         if side.is_some() {
             self.dragging_tab = Some(dragged);
         }
@@ -650,7 +1139,7 @@ impl BrowserWindow {
     }
 
     /// The drag is over. If the tab was let go over a side of the page, it
-    /// splits there, and this says so.
+    /// splits there (or auto-adapts multi-pane layout), and this says so.
     pub(super) fn drop_tab_on_page(
         &mut self,
         dragged: u64,
@@ -662,7 +1151,7 @@ impl BrowserWindow {
         };
         cx.notify();
         let parted = self.links.splits.parting.take();
-        let Some(pair) = self.pair_after_drop(dragged, side) else {
+        let Some(action) = self.resolve_page_drop(dragged, side) else {
             // A half taken out of its row and let go on its own side of
             // the page stays where it was.
             let stays = parted.is_some() && self.links.splits.pair(dragged).is_some();
@@ -671,15 +1160,25 @@ impl BrowserWindow {
             }
             return stays;
         };
-        self.links.splits.put(pair);
-        // Whatever rows it crossed on its way out, it has not moved.
-        self.return_to_origin(dragged, cx);
-        self.note_landing(dragged);
-        if self.profile_ready_for(dragged, window, cx) {
-            self.load_tab(dragged, false, window, cx);
+        match action {
+            PageDropAction::SplitPair(pair) => {
+                self.links.splits.extra_panes.clear();
+                self.links.splits.layout = LayoutKind::Columns2;
+                self.links.splits.put(pair);
+                // Whatever rows it crossed on its way out, it has not moved.
+                self.return_to_origin(dragged, cx);
+                self.note_landing(dragged);
+                if self.profile_ready_for(dragged, window, cx) {
+                    self.load_tab(dragged, false, window, cx);
+                }
+                // It may have a video that floated when it was last left.
+                self.land_video_of(dragged, cx);
+            }
+            PageDropAction::AddPane(id) => {
+                self.return_to_origin(id, cx);
+                self.add_to_split(id, window, cx);
+            }
         }
-        // It may have a video that floated when it was last left.
-        self.land_video_of(dragged, cx);
         true
     }
 
@@ -1351,14 +1850,16 @@ impl BrowserWindow {
     }
 
     /// The hole in the pages for that side to light up in, where a page is
-    /// already there: the half of a split the dragged tab would take over.
-    /// A lone page needs none. It moves aside instead, see `render_split`.
+    /// already there: over an existing 2/3/4-pane split. A lone page needs
+    /// none. It moves aside instead, see `render_split`.
     pub(super) fn split_drop_spot(&self, radius: f32) -> Option<(Bounds<Pixels>, Pixels)> {
         // Or for the placeholder of a page that has just landed in one.
         if let Some(place) = self.arriving_place() {
             return Some((place, px(radius)));
         }
-        self.pair_showing()?;
+        if self.active_pane_count() < 2 {
+            return None;
+        }
         self.drop_place().map(|(_, place)| (place, px(radius)))
     }
 
@@ -1413,7 +1914,14 @@ impl BrowserWindow {
     }
 
     /// What says where a dragged tab would go.
-    fn render_drop_target(side: Side, radius: f32) -> gpui::Div {
+    fn render_drop_target(side: Side, radius: f32, next_layout: Option<LayoutKind>) -> gpui::Div {
+        let label = match next_layout {
+            Some(kind) => SharedString::from(format!("Add to Split ({})", kind.label())),
+            None => SharedString::from(match side {
+                Side::Left => "Split on the left",
+                Side::Right => "Split on the right",
+            }),
+        };
         div()
             .rounded(px(radius))
             .border_1()
@@ -1429,10 +1937,7 @@ impl BrowserWindow {
             .whitespace_nowrap()
             .text_color(rgba(colors().text))
             .child(icon("layout-columns", rgba(colors().text)))
-            .child(match side {
-                Side::Left => "Split on the left",
-                Side::Right => "Split on the right",
-            })
+            .child(label)
     }
 
     /// The page area: `page`, the active tab's, beside its other half if it
@@ -1458,7 +1963,7 @@ impl BrowserWindow {
             .size_full();
         let whole = div().relative().size_full();
         let drop = self.drop_place();
-        let split = self.pair_showing().is_some();
+        let split = self.active_pane_count() >= 2;
         let Some((side, place)) = drop else {
             // A page that has just landed stays behind what stood in for
             // it until it has drawn.
@@ -1483,10 +1988,21 @@ impl BrowserWindow {
                 .into_any_element();
         };
         if split {
-            // Over the half of a split it would take the place of.
+            // Over an existing split: either swaps sides (2-pane) or auto-adds
+            // another pane (2→3→4).
             let area = self.links.splits.area.get();
+            let adding_pane = self.dragging_tab.is_some_and(|id| {
+                matches!(
+                    self.resolve_page_drop(id, side),
+                    Some(PageDropAction::AddPane(_))
+                )
+            });
+            let next_layout = adding_pane.then(|| match self.active_pane_count() {
+                2 => LayoutKind::MainAndStack,
+                _ => LayoutKind::Grid2x2,
+            });
             let pages = self.render_halves(page, radius, overlay, spots, cx);
-            let target = Self::render_drop_target(side, radius)
+            let target = Self::render_drop_target(side, radius, next_layout)
                 .absolute()
                 .left(place.origin.x - area.origin.x)
                 .top(place.origin.y - area.origin.y)
@@ -1516,7 +2032,7 @@ impl BrowserWindow {
                 .min_w_0()
                 .h_full()
         };
-        let room = part(0.5 * made).child(Self::render_drop_target(side, radius).size_full());
+        let room = part(0.5 * made).child(Self::render_drop_target(side, radius, None).size_full());
         let kept = part(1. - 0.5 * made).child(page);
         let gap = div().flex_shrink_0().w(px(PAGE_GAP * made)).h_full();
         let (left, right) = match side {
@@ -1527,6 +2043,299 @@ impl BrowserWindow {
             .child(div().flex().size_full().child(left).child(gap).child(right))
             .child(locate)
             .into_any_element()
+    }
+
+    /// Crisp 28px header bar + focus border wrapping a pane whenever >= 2 panes
+    /// are displayed.
+    fn render_pane_frame(
+        &self,
+        tab_id: u64,
+        content: AnyElement,
+        radius: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_active = self.active == Some(tab_id);
+        let label = self
+            .all_tabs()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.label(cx))
+            .unwrap_or_default();
+        let border_color = if is_active {
+            colors().accent
+        } else {
+            colors().stroke
+        };
+        let dot_color = if is_active {
+            colors().accent
+        } else {
+            colors().stroke
+        };
+        let header = div()
+            .id(ElementId::NamedInteger("pane-header".into(), tab_id))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.))
+            .h(px(28.))
+            .px(px(8.))
+            .bg(rgba(crate::style::rail_bg()))
+            .border_b_1()
+            .border_color(rgba(colors().stroke))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate(tab_id, window, cx);
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(rgba(dot_color)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgba(if is_active {
+                        colors().text
+                    } else {
+                        colors().text_dim
+                    }))
+                    .child(SharedString::from(label)),
+            )
+            .child(
+                div()
+                    .id(ElementId::NamedInteger("pane-close".into(), tab_id))
+                    .role(Role::Button)
+                    .aria_label("Remove Pane from Split")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(colors().glass_hover)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.remove_from_split(tab_id, cx);
+                    }))
+                    .child(icon("x", rgba(colors().text_dim))),
+            );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(radius))
+            .border_1()
+            .border_color(rgba(border_color))
+            .child(header)
+            .child(div().flex_1().min_h_0().w_full().child(content))
+            .into_any_element()
+    }
+
+    /// Clean matte placeholder card for an unoccupied slot in a multi-pane grid.
+    fn render_empty_pane(radius: f32) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(px(radius))
+            .border_1()
+            .border_color(rgba(colors().stroke))
+            .bg(rgba(crate::style::rail_bg()))
+            .text_sm()
+            .text_color(rgba(colors().text_dim))
+            .child("Empty Pane")
+            .into_any_element()
+    }
+
+    /// Renders a single slot of a 3- or 4-pane layout, or `"Empty Pane"` if none.
+    fn render_slot_pane(
+        &mut self,
+        tab_id: Option<u64>,
+        active_page: &mut Option<AnyElement>,
+        radius: f32,
+        overlay: Option<(Bounds<Pixels>, Pixels, f32)>,
+        spots: &[(Bounds<Pixels>, Pixels)],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(tab_id) = tab_id else {
+            return Self::render_empty_pane(radius);
+        };
+        if self.active == Some(tab_id) {
+            if let Some(page) = active_page.take() {
+                return self.render_pane_frame(tab_id, page, radius, cx);
+            }
+        }
+        let webview = self
+            .links
+            .splits
+            .shown
+            .as_ref()
+            .filter(|(id, _)| *id == tab_id)
+            .map(|(_, webview)| webview.clone())
+            .or_else(|| {
+                self.links
+                    .splits
+                    .shown_extra
+                    .iter()
+                    .find(|(id, _)| *id == tab_id)
+                    .map(|(_, webview)| webview.clone())
+            })
+            .or_else(|| {
+                self.all_tabs()
+                    .find(|tab| tab.id == tab_id)
+                    .and_then(|tab| tab.webview.clone())
+            });
+        let content = match webview {
+            Some(webview) => {
+                webview.read(cx).set_overlay(overlay);
+                webview.read(cx).set_overlay_spots(spots.to_vec());
+                if webview.read(cx).corner_radius() != px(radius) {
+                    webview.update(cx, |webview, cx| {
+                        webview.set_corner_radius(px(radius));
+                        cx.notify();
+                    });
+                }
+                self.render_page(webview, radius, cx).into_any_element()
+            }
+            None => div()
+                .size_full()
+                .bg(rgba(crate::style::rail_bg()))
+                .into_any_element(),
+        };
+        self.render_pane_frame(tab_id, content, radius, cx)
+    }
+
+    fn render_multipane(
+        &mut self,
+        kind: LayoutKind,
+        page: AnyElement,
+        radius: f32,
+        overlay: Option<(Bounds<Pixels>, Pixels, f32)>,
+        spots: Vec<(Bounds<Pixels>, Pixels)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pane_ids = self.visible_pane_ids();
+        let mut active_page = Some(page);
+        let slot = |this: &mut Self,
+                    idx: usize,
+                    active_page: &mut Option<AnyElement>,
+                    cx: &mut Context<Self>| {
+            this.render_slot_pane(
+                pane_ids.get(idx).copied(),
+                active_page,
+                radius,
+                overlay,
+                &spots,
+                cx,
+            )
+        };
+        match kind {
+            LayoutKind::Columns3 => {
+                let p0 = slot(self, 0, &mut active_page, cx);
+                let p1 = slot(self, 1, &mut active_page, cx);
+                let p2 = slot(self, 2, &mut active_page, cx);
+                let col = |pane: AnyElement| {
+                    div()
+                        .flex_1()
+                        .flex_basis(px(0.))
+                        .min_w_0()
+                        .h_full()
+                        .child(pane)
+                };
+                div()
+                    .flex()
+                    .size_full()
+                    .gap(px(PAGE_GAP))
+                    .child(col(p0))
+                    .child(col(p1))
+                    .child(col(p2))
+                    .into_any_element()
+            }
+            LayoutKind::MainAndStack => {
+                let p0 = slot(self, 0, &mut active_page, cx);
+                let p1 = slot(self, 1, &mut active_page, cx);
+                let p2 = slot(self, 2, &mut active_page, cx);
+                let main = div()
+                    .flex_grow(0.58)
+                    .flex_shrink(1.)
+                    .flex_basis(px(0.))
+                    .min_w_0()
+                    .h_full()
+                    .child(p0);
+                let stack_item = |pane: AnyElement| {
+                    div()
+                        .flex_1()
+                        .flex_basis(px(0.))
+                        .min_h_0()
+                        .w_full()
+                        .child(pane)
+                };
+                let stack = div()
+                    .flex_grow(0.42)
+                    .flex_shrink(1.)
+                    .flex_basis(px(0.))
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(PAGE_GAP))
+                    .child(stack_item(p1))
+                    .child(stack_item(p2));
+                div()
+                    .flex()
+                    .size_full()
+                    .gap(px(PAGE_GAP))
+                    .child(main)
+                    .child(stack)
+                    .into_any_element()
+            }
+            LayoutKind::Grid2x2 => {
+                let p0 = slot(self, 0, &mut active_page, cx);
+                let p1 = slot(self, 1, &mut active_page, cx);
+                let p2 = slot(self, 2, &mut active_page, cx);
+                let p3 = slot(self, 3, &mut active_page, cx);
+                let cell = |pane: AnyElement| {
+                    div()
+                        .flex_1()
+                        .flex_basis(px(0.))
+                        .min_w_0()
+                        .h_full()
+                        .child(pane)
+                };
+                let row = |a: AnyElement, b: AnyElement| {
+                    div()
+                        .flex()
+                        .flex_1()
+                        .flex_basis(px(0.))
+                        .min_h_0()
+                        .w_full()
+                        .gap(px(PAGE_GAP))
+                        .child(cell(a))
+                        .child(cell(b))
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .gap(px(PAGE_GAP))
+                    .child(row(p0, p1))
+                    .child(row(p2, p3))
+                    .into_any_element()
+            }
+            LayoutKind::Single | LayoutKind::Columns2 => {
+                active_page.unwrap_or_else(|| Self::render_empty_pane(radius))
+            }
+        }
     }
 
     fn render_halves(
@@ -1540,6 +2349,10 @@ impl BrowserWindow {
         let Some(active) = self.active else {
             return page;
         };
+        let kind = self.current_layout_kind();
+        if kind.slots() >= 3 {
+            return self.render_multipane(kind, page, radius, overlay, spots, cx);
+        }
         let Some((partner, webview)) = self.links.splits.shown.clone() else {
             return page;
         };
@@ -1556,6 +2369,8 @@ impl BrowserWindow {
             });
         }
         let other = self.render_page(webview, radius, cx).into_any_element();
+        let active_framed = self.render_pane_frame(active, page, radius, cx);
+        let other_framed = self.render_pane_frame(partner, other, radius, cx);
         // Each has its share of what the gap leaves.
         let half = |page: AnyElement, share: f32| {
             div()
@@ -1567,8 +2382,8 @@ impl BrowserWindow {
                 .child(page)
         };
         let (left, right) = match pair.side(active) {
-            Side::Left => (page, other),
-            Side::Right => (other, page),
+            Side::Left => (active_framed, other_framed),
+            Side::Right => (other_framed, active_framed),
         };
         // The gap opens with the split: none of it beside a page that has
         // all of the width.
@@ -1748,5 +2563,79 @@ mod tests {
         assert_eq!(row_zone(0.2, true, true), RowZone::Join);
         assert_eq!(row_zone(0.75, true, false), RowZone::Past);
         assert_eq!(row_zone(0.75, true, true), RowZone::Join);
+    }
+
+    #[test]
+    fn layout_kind_round_trips_and_reports_slots() {
+        let cases = [
+            (LayoutKind::Single, 1, "Single", "single"),
+            (LayoutKind::Columns2, 2, "2 Columns", "cols2"),
+            (LayoutKind::Columns3, 3, "3 Columns", "cols3"),
+            (LayoutKind::MainAndStack, 3, "Main + Stack", "main_stack"),
+            (LayoutKind::Grid2x2, 4, "2×2 Grid", "grid2x2"),
+        ];
+        for (kind, slots, label, name) in cases {
+            assert_eq!(kind.slots(), slots);
+            assert_eq!(kind.label(), label);
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(LayoutKind::from_str(name), kind);
+        }
+        assert_eq!(LayoutKind::from_str("unknown"), LayoutKind::Single);
+    }
+
+    #[test]
+    fn multipane_group_stays_together_and_leaves_cleanly() {
+        let mut splits = Splits::default();
+        splits.join(1, 2);
+        splits.restore_layout(LayoutKind::Grid2x2, vec![3, 4]);
+        assert!(splits.together(Some(1), 2));
+        assert!(splits.together(Some(1), 3));
+        assert!(splits.together(Some(3), 1));
+        assert!(splits.together(Some(3), 4));
+        assert!(!splits.together(Some(1), 5));
+        assert!(!splits.together(Some(3), 5));
+        splits.leave(3);
+        assert_eq!(splits.extra_panes(), &[4]);
+    }
+
+    #[test]
+    fn page_drop_auto_adapts_from_single_to_multipane_and_swaps_pairs() {
+        // 1 -> 2 on left or right
+        assert_eq!(
+            page_drop_action(&[1], None, 1, 2, Side::Right),
+            Some(PageDropAction::SplitPair(Pair {
+                left: 1,
+                right: 2,
+                share: 0.5,
+                host: 1,
+            }))
+        );
+        assert_eq!(page_drop_action(&[1], None, 1, 1, Side::Left), None);
+
+        // 2-pane: dragging one of the visible tabs to the opposite side swaps
+        let pair = Pair::new(1, 2);
+        assert_eq!(
+            page_drop_action(&[1, 2], Some(pair), 1, 2, Side::Left),
+            Some(PageDropAction::SplitPair(pair.swapped()))
+        );
+        assert_eq!(
+            page_drop_action(&[1, 2], Some(pair), 1, 2, Side::Right),
+            None
+        );
+
+        // 2 -> 3 and 3 -> 4: dragging a new same-Space tab auto-adds a pane
+        assert_eq!(
+            page_drop_action(&[1, 2], Some(pair), 1, 3, Side::Right),
+            Some(PageDropAction::AddPane(3))
+        );
+        assert_eq!(
+            page_drop_action(&[1, 2, 3], Some(pair), 1, 4, Side::Left),
+            Some(PageDropAction::AddPane(4))
+        );
+        // Already shown tab in a 3-pane layout is ignored.
+        assert_eq!(
+            page_drop_action(&[1, 2, 3], Some(pair), 1, 3, Side::Right),
+            None
+        );
     }
 }

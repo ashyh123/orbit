@@ -15,7 +15,78 @@ mod imp;
 pub use imp::{init, EphemeralStore, Runtime, Webview};
 
 #[cfg(target_os = "macos")]
-pub use imp::devtools_pipe as devtools;
+pub use imp::capture::OsrFrameHandle;
+#[cfg(target_os = "macos")]
+pub use imp::renderer_bridge::RendererBridge;
+
+#[cfg(not(target_os = "macos"))]
+pub struct OsrFrameHandle {
+    _never: (),
+}
+
+#[cfg(not(target_os = "macos"))]
+impl OsrFrameHandle {
+    pub fn encode(
+        self,
+        _scale_css: bool,
+        _format_jpeg: bool,
+        _quality: u8,
+    ) -> Result<crate::CapturedImage, String> {
+        Err("OSR frame capture is not supported on this platform".into())
+    }
+}
+
+/// Stub for non-macOS backends.
+#[cfg(not(target_os = "macos"))]
+pub struct RendererBridge {
+    dirty_epoch: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl RendererBridge {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            dirty_epoch: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    pub fn dirty_epoch(&self) -> u64 {
+        self.dirty_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn bump_dirty(&self) -> u64 {
+        self.dirty_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    pub fn request_all_frames(
+        &self,
+        _op: &str,
+        _params_json: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<crate::FramePayload>, String> {
+        Err("RendererBridge is not supported on this platform".into())
+    }
+
+    pub fn request_frame(
+        &self,
+        _frame_id: &str,
+        _op: &str,
+        _params_json: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<crate::FramePayload, String> {
+        Err("RendererBridge is not supported on this platform".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub mod devtools {
+    pub use super::imp::devtools_ffi::DevToolsFfi;
+    pub use super::imp::devtools_pipe::{
+        call_session, capture_page, events_for_session, load, loaded, unload, Session,
+    };
+}
 #[cfg(target_os = "macos")]
 pub use imp::profile_ready;
 
@@ -121,6 +192,50 @@ pub mod devtools {
             &self,
         ) -> Result<std::sync::mpsc::Receiver<crate::devtools_router::Event>, String> {
             Err("DevTools is not supported on this platform".into())
+        }
+    }
+
+    pub fn call_session(
+        _session_id: &str,
+        _method: &str,
+        _params: serde_json::Value,
+        _timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        Err("DevTools is not supported on this platform".into())
+    }
+
+    pub fn events_for_session(
+        _session_id: &str,
+    ) -> Result<std::sync::mpsc::Receiver<crate::devtools_router::Event>, String> {
+        Err("DevTools is not supported on this platform".into())
+    }
+
+    /// Stub for non-macOS backends.
+    pub struct DevToolsFfi {
+        _never: (),
+    }
+
+    impl DevToolsFfi {
+        pub fn is_alive(&self) -> bool {
+            false
+        }
+
+        pub fn call(
+            &self,
+            _session_id: Option<&str>,
+            _method: &str,
+            _params: serde_json::Value,
+            _timeout: std::time::Duration,
+        ) -> Result<serde_json::Value, String> {
+            Err("DevTools is not supported on this platform".into())
+        }
+
+        pub fn events(
+            &self,
+            _session_id: Option<&str>,
+        ) -> std::sync::mpsc::Receiver<crate::devtools_router::Event> {
+            let (_tx, rx) = std::sync::mpsc::channel();
+            rx
         }
     }
 }

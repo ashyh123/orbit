@@ -87,8 +87,28 @@ const SILENT: &[&str] = &[
 /// rest of the page.
 const MAX_NAME: usize = 200;
 
+/// Which part of the page a snapshot covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    #[default]
+    Viewport,
+    Full,
+    Subtree,
+}
+
+/// Viewport geometry and visibility set for viewport-scoped snapshots.
+#[derive(Debug, Clone, Default)]
+pub struct ViewportInfo {
+    pub scroll_y: i64,
+    pub viewport_height: i64,
+    pub page_height: i64,
+    pub visible_nodes: HashSet<i64>,
+    pub above_count: usize,
+    pub below_count: usize,
+}
+
 /// What an agent needs to act on a ref.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Ref {
     /// `e1`, `e2`…
     pub id: String,
@@ -96,6 +116,12 @@ pub struct Ref {
     pub node: i64,
     pub role: String,
     pub name: String,
+    /// Child frame CDP session id when the ref comes from an iframe, or `None` for the main frame.
+    pub session_id: Option<String>,
+    /// Renderer-side `(frame_id, node_id)` when extracted via `RendererBridge`, or `None` for CDP refs.
+    pub renderer_ref: Option<(String, u32)>,
+    /// Viewport offset `(x, y)` of the containing iframe relative to the main frame (`(0.0, 0.0)` for main frame / CDP refs).
+    pub frame_offset: (f64, f64),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -119,12 +145,389 @@ impl Default for Options {
 }
 
 /// The page as text, and what its refs stand for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub text: String,
     pub refs: Vec<Ref>,
     /// Elements left out for space.
     pub left_out: usize,
+}
+
+/// One DOM/accessibility node extracted in-process by `agent_renderer.js`.
+#[derive(Debug, Clone, Default)]
+pub struct RendererNode {
+    pub id: u32,
+    pub role: String,
+    pub name: String,
+    pub value: Option<String>,
+    pub hidden: bool,
+    pub level: Option<i64>,
+    pub checked: Option<String>,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+    pub disabled: bool,
+    pub required: bool,
+    pub interactive: bool,
+}
+
+impl RendererNode {
+    fn from_value(v: &Value) -> Self {
+        let checked = match v.get("checked") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(b.to_string()),
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(other) => Some(other.to_string()),
+        };
+        Self {
+            id: v.get("id").and_then(Value::as_u64).unwrap_or(0) as u32,
+            role: v
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            name: v
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            value: v.get("value").and_then(Value::as_str).map(str::to_string),
+            hidden: v.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+            level: v.get("level").and_then(Value::as_i64),
+            checked,
+            selected: v.get("selected").and_then(Value::as_bool),
+            expanded: v.get("expanded").and_then(Value::as_bool),
+            disabled: v.get("disabled").and_then(Value::as_bool).unwrap_or(false),
+            required: v.get("required").and_then(Value::as_bool).unwrap_or(false),
+            interactive: v
+                .get("interactive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// Geometry of a visible `<iframe>` element reported by the main frame extractor.
+#[derive(Debug, Clone, Default)]
+pub struct RendererIframe {
+    pub src: String,
+    pub x: f64,
+    pub y: f64,
+    #[allow(dead_code)]
+    pub w: f64,
+    #[allow(dead_code)]
+    pub h: f64,
+}
+
+impl RendererIframe {
+    fn from_value(v: &Value) -> Self {
+        Self {
+            src: v
+                .get("src")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            x: v.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+            y: v.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+            w: v.get("w").and_then(Value::as_f64).unwrap_or(0.0),
+            h: v.get("h").and_then(Value::as_f64).unwrap_or(0.0),
+        }
+    }
+}
+
+/// JSON response payload for the renderer `"extract"` operation.
+#[derive(Debug, Clone, Default)]
+pub struct RendererExtract {
+    pub ok: bool,
+    #[allow(dead_code)]
+    pub gone: bool,
+    pub error: Option<String>,
+    pub title: String,
+    pub url: String,
+    pub scroll_y: i64,
+    pub viewport_h: i64,
+    pub page_h: i64,
+    pub above_count: usize,
+    pub below_count: usize,
+    pub nodes: Vec<RendererNode>,
+    pub iframes: Vec<RendererIframe>,
+}
+
+impl RendererExtract {
+    /// Decodes a UTF-8 JSON byte slice returned by `RendererBridge`.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, String> {
+        let val: Value = serde_json::from_slice(bytes)
+            .map_err(|e| format!("invalid renderer extract JSON: {e}"))?;
+        Ok(Self::from_value(&val))
+    }
+
+    /// Decodes a parsed [`serde_json::Value`] into a [`RendererExtract`].
+    pub fn from_value(v: &Value) -> Self {
+        let nodes = v
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(RendererNode::from_value).collect())
+            .unwrap_or_default();
+        let iframes = v
+            .get("iframes")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(RendererIframe::from_value).collect())
+            .unwrap_or_default();
+        Self {
+            ok: v.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            gone: v.get("gone").and_then(Value::as_bool).unwrap_or(false),
+            error: v.get("error").and_then(Value::as_str).map(str::to_string),
+            title: v
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            url: v
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            scroll_y: v.get("scroll_y").and_then(Value::as_i64).unwrap_or(0),
+            viewport_h: v.get("viewport_h").and_then(Value::as_i64).unwrap_or(0),
+            page_h: v.get("page_h").and_then(Value::as_i64).unwrap_or(0),
+            above_count: v.get("above_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+            below_count: v.get("below_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+            nodes,
+            iframes,
+        }
+    }
+}
+
+/// Decoded per-frame extraction payload passed to [`build_from_renderer`].
+#[derive(Debug, Clone)]
+pub struct RendererFrameInput {
+    pub frame_id: String,
+    pub is_main: bool,
+    pub url: String,
+    pub data: RendererExtract,
+}
+
+/// Matches a child frame's URL against the main frame's `iframes` geometry list
+/// to compute the `(x, y)` viewport offset for pointer actions.
+fn match_iframe_offset(iframes: &[RendererIframe], child_url: &str) -> (f64, f64) {
+    if child_url.is_empty() {
+        return (0.0, 0.0);
+    }
+    if let Some(found) = iframes
+        .iter()
+        .find(|f| !f.src.is_empty() && f.src == child_url)
+    {
+        return (found.x, found.y);
+    }
+    if let Some(found) = iframes
+        .iter()
+        .find(|f| !f.src.is_empty() && (child_url.ends_with(&f.src) || f.src.ends_with(child_url)))
+    {
+        return (found.x, found.y);
+    }
+    (0.0, 0.0)
+}
+
+/// Builds a [`Snapshot`] directly from renderer-extracted frame payloads,
+/// emitting the same `- role "name" [attrs, ref=eN]: value` format as
+/// [`build_with_refs`] while preserving stable refs via `prev_key_to_ref`.
+pub fn build_from_renderer(
+    frames: &[RendererFrameInput],
+    interactive: bool,
+    prev_key_to_ref: Option<&HashMap<(String, u32), String>>,
+    next_ref_start: usize,
+) -> (Snapshot, usize) {
+    let options = Options {
+        interactive,
+        ..Options::default()
+    };
+    let max_reused = prev_key_to_ref
+        .map(|map| {
+            frames
+                .iter()
+                .flat_map(|f| {
+                    f.data
+                        .nodes
+                        .iter()
+                        .filter_map(move |n| map.get(&(f.frame_id.clone(), n.id)))
+                })
+                .filter_map(|ref_id| ref_id.strip_prefix('e')?.parse::<usize>().ok())
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let mut next_id = next_ref_start.max(max_reused + 1);
+
+    let main_idx = frames.iter().position(|f| f.is_main).unwrap_or(0);
+
+    let render_frame = |frame: &RendererFrameInput,
+                        frame_offset: (f64, f64),
+                        next_id: &mut usize|
+     -> (String, Vec<Ref>, usize) {
+        let mut text = String::new();
+        let mut refs = Vec::new();
+        let mut left_out = 0usize;
+
+        for node in &frame.data.nodes {
+            if interactive && !node.interactive {
+                continue;
+            }
+            let will_have_ref = node.interactive;
+            if text.len() >= options.max_bytes || (will_have_ref && refs.len() >= options.max_refs)
+            {
+                left_out += 1;
+                continue;
+            }
+
+            let name = clean(&node.name);
+            let mut line = format!("- {}", node.role);
+            if !name.is_empty() {
+                line.push(' ');
+                line.push_str(&serde_json::to_string(&name).unwrap_or_default());
+            }
+
+            let mut attributes = Vec::new();
+            if let Some(level) = node.level {
+                attributes.push(format!("level={level}"));
+            }
+            if let Some(ref state) = node.checked {
+                if state != "false" {
+                    attributes.push(format!("checked={state}"));
+                }
+            }
+            if let Some(expanded) = node.expanded {
+                attributes.push(format!("expanded={expanded}"));
+            }
+            if node.selected == Some(true) {
+                attributes.push("selected".to_string());
+            }
+            if node.disabled {
+                attributes.push("disabled".to_string());
+            }
+            if node.required {
+                attributes.push("required".to_string());
+            }
+            if will_have_ref {
+                let key = (frame.frame_id.clone(), node.id);
+                let id = if let Some(existing) = prev_key_to_ref.and_then(|map| map.get(&key)) {
+                    existing.clone()
+                } else {
+                    let fresh = format!("e{}", *next_id);
+                    *next_id += 1;
+                    fresh
+                };
+                attributes.push(format!("ref={id}"));
+                refs.push(Ref {
+                    id,
+                    node: node.id as i64,
+                    role: node.role.clone(),
+                    name: name.clone(),
+                    session_id: None,
+                    renderer_ref: Some(key),
+                    frame_offset,
+                });
+            }
+            if !attributes.is_empty() {
+                line.push_str(&format!(" [{}]", attributes.join(", ")));
+            }
+            if HAS_VALUE.contains(&node.role.as_str()) {
+                if node.hidden {
+                    line.push_str(": [hidden]");
+                } else if let Some(ref raw_val) = node.value {
+                    let value = clean(raw_val);
+                    if !value.is_empty() && value != name {
+                        line.push_str(": ");
+                        line.push_str(&value);
+                    }
+                }
+            }
+            line.push('\n');
+            text.push_str(&line);
+        }
+
+        (text, refs, left_out)
+    };
+
+    let (mut text, mut refs, mut left_out) = if let Some(main) = frames.get(main_idx) {
+        let (mut main_text, main_refs, main_left_out) =
+            render_frame(main, (0.0, 0.0), &mut next_id);
+        if main_left_out > 0 {
+            main_text.push_str(&format!(
+                "… and {main_left_out} more elements, left out for space. Snapshot part of the page with `selector`.\n"
+            ));
+        }
+        if main.data.above_count > 0 || main.data.below_count > 0 {
+            if main.data.above_count > 0 {
+                main_text.push_str(&format!(
+                    "[more content above viewport: {} elements, scrollY={}px]\n",
+                    main.data.above_count, main.data.scroll_y
+                ));
+            }
+            if main.data.below_count > 0 {
+                main_text.push_str(&format!(
+                    "[more content below viewport: {} elements, scrollY={}px, viewport {}px / page {}px]\n",
+                    main.data.below_count, main.data.scroll_y, main.data.viewport_h, main.data.page_h
+                ));
+            }
+        }
+        (main_text, main_refs, main_left_out)
+    } else {
+        (String::new(), Vec::new(), 0)
+    };
+
+    let main_iframes: &[RendererIframe] = frames
+        .get(main_idx)
+        .map(|m| m.data.iframes.as_slice())
+        .unwrap_or(&[]);
+
+    for (idx, child) in frames.iter().enumerate() {
+        if idx == main_idx {
+            continue;
+        }
+        let child_url = if !child.url.is_empty() {
+            child.url.as_str()
+        } else {
+            child.data.url.as_str()
+        };
+        let offset = match_iframe_offset(main_iframes, child_url);
+        let (child_text, child_refs, child_left_out) = render_frame(child, offset, &mut next_id);
+        if child_text.is_empty() && child_refs.is_empty() {
+            continue;
+        }
+        let label = if !child_url.is_empty() {
+            child_url
+        } else {
+            child.data.title.as_str()
+        };
+        text.push_str(&format!("\n- iframe \"{label}\"\n"));
+        for line in child_text.lines() {
+            if !line.is_empty() {
+                text.push_str("  ");
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        refs.extend(child_refs);
+        left_out += child_left_out;
+    }
+
+    if text.is_empty() {
+        text = if interactive {
+            "(Nothing on this page can be clicked or typed in yet. It may still be loading; \
+             `wait` for it, or take a snapshot with interactive set to false.)\n"
+        } else {
+            "(The page is empty.)\n"
+        }
+        .to_string();
+    }
+
+    (
+        Snapshot {
+            text,
+            refs,
+            left_out,
+        },
+        next_id,
+    )
 }
 
 struct Node<'a> {
@@ -135,7 +538,36 @@ struct Node<'a> {
 /// Builds a snapshot from `nodes`, the `nodes` of `Accessibility.getFullAXTree`.
 /// The values of the elements in `hidden` (DOM node ids: password, card and
 /// one-time-code fields) are never shown.
+#[allow(dead_code)]
 pub fn build(nodes: &[Value], hidden: &HashSet<i64>, options: Options) -> Snapshot {
+    build_with_refs(nodes, hidden, options, None, None, 1).0
+}
+
+/// Builds a snapshot from `nodes`, optionally restricted to elements visible in
+/// `viewport`, appending overflow hints when content exists above or below.
+#[allow(dead_code)]
+pub fn build_with_viewport(
+    nodes: &[Value],
+    hidden: &HashSet<i64>,
+    options: Options,
+    viewport: Option<&ViewportInfo>,
+) -> Snapshot {
+    build_with_refs(nodes, hidden, options, viewport, None, 1).0
+}
+
+/// Builds a snapshot from `nodes`, reusing prior `eK` ref ids from
+/// `prev_node_to_ref` for matching `backendDOMNodeId`s and assigning fresh ids
+/// starting from `next_ref_start.max(max_reused + 1)` to new elements.
+/// Returns the built [`Snapshot`] along with the next unused numeric ref id.
+#[allow(dead_code)]
+pub fn build_with_refs(
+    nodes: &[Value],
+    hidden: &HashSet<i64>,
+    options: Options,
+    viewport: Option<&ViewportInfo>,
+    prev_node_to_ref: Option<&HashMap<i64, String>>,
+    next_ref_start: usize,
+) -> (Snapshot, usize) {
     let by_id: HashMap<&str, Node> = nodes
         .iter()
         .filter_map(|raw| {
@@ -150,10 +582,24 @@ pub fn build(nodes: &[Value], hidden: &HashSet<i64>, options: Options) -> Snapsh
             Some((id, Node { raw, children }))
         })
         .collect();
+    let max_reused = prev_node_to_ref
+        .map(|map| {
+            nodes
+                .iter()
+                .filter_map(|raw| raw.get("backendDOMNodeId").and_then(Value::as_i64))
+                .filter_map(|dom_id| map.get(&dom_id))
+                .filter_map(|ref_id| ref_id.strip_prefix('e')?.parse::<usize>().ok())
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
     let mut builder = Builder {
         by_id: &by_id,
         hidden,
         options,
+        viewport,
+        prev_node_to_ref,
+        next_id: next_ref_start.max(max_reused + 1),
         text: String::new(),
         refs: Vec::new(),
         left_out: 0,
@@ -167,7 +613,7 @@ pub fn build(nodes: &[Value], hidden: &HashSet<i64>, options: Options) -> Snapsh
         .or_else(|| nodes.first())
         .and_then(|node| node.get("nodeId")?.as_str());
     if let Some(root) = root {
-        builder.walk(root, 0);
+        builder.walk(root, 0, false, None);
     }
     let mut text = builder.text;
     if builder.left_out > 0 {
@@ -175,6 +621,23 @@ pub fn build(nodes: &[Value], hidden: &HashSet<i64>, options: Options) -> Snapsh
             "… and {} more elements, left out for space. Snapshot part of the page with `selector`.\n",
             builder.left_out
         ));
+    }
+    if let Some(vp) = viewport {
+        let has_above = vp.above_count > 0 || vp.scroll_y > 0;
+        let has_below = vp.below_count > 0
+            || (vp.page_height > 0 && vp.scroll_y + vp.viewport_height < vp.page_height);
+        if has_above {
+            text.push_str(&format!(
+                "[more content above viewport: {} elements, scrollY={}px]\n",
+                vp.above_count, vp.scroll_y
+            ));
+        }
+        if has_below {
+            text.push_str(&format!(
+                "[more content below viewport: {} elements, scrollY={}px, viewport {}px / page {}px]\n",
+                vp.below_count, vp.scroll_y, vp.viewport_height, vp.page_height
+            ));
+        }
     }
     if text.is_empty() {
         text = if options.interactive {
@@ -185,17 +648,211 @@ pub fn build(nodes: &[Value], hidden: &HashSet<i64>, options: Options) -> Snapsh
         }
         .to_string();
     }
-    Snapshot {
-        text,
-        refs: builder.refs,
-        left_out: builder.left_out,
+    let next_id = builder.next_id;
+    (
+        Snapshot {
+            text,
+            refs: builder.refs,
+            left_out: builder.left_out,
+        },
+        next_id,
+    )
+}
+
+/// Computes a compact line diff between two snapshot texts.
+#[allow(dead_code)]
+pub fn diff_snapshots(prev_text: &str, curr_text: &str) -> String {
+    let prev_lines: Vec<&str> = prev_text.lines().collect();
+    let curr_lines: Vec<&str> = curr_text.lines().collect();
+    let n = prev_lines.len();
+    let m = curr_lines.len();
+
+    let mut added: usize = 0;
+    let mut removed: usize = 0;
+    let mut unchanged: usize = 0;
+    let mut delta = String::new();
+
+    if n.saturating_mul(m) <= 2_000_000 {
+        let cols = m + 1;
+        let mut dp = vec![0u32; (n + 1) * cols];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * cols + j] = if prev_lines[i] == curr_lines[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let mut i = 0;
+        let mut j = 0;
+        while i < n && j < m {
+            if prev_lines[i] == curr_lines[j] {
+                unchanged += 1;
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                removed += 1;
+                delta.push_str("- ");
+                delta.push_str(prev_lines[i]);
+                delta.push('\n');
+                i += 1;
+            } else {
+                added += 1;
+                delta.push_str("+ ");
+                delta.push_str(curr_lines[j]);
+                delta.push('\n');
+                j += 1;
+            }
+        }
+        while i < n {
+            removed += 1;
+            delta.push_str("- ");
+            delta.push_str(prev_lines[i]);
+            delta.push('\n');
+            i += 1;
+        }
+        while j < m {
+            added += 1;
+            delta.push_str("+ ");
+            delta.push_str(curr_lines[j]);
+            delta.push('\n');
+            j += 1;
+        }
+    } else {
+        let mut curr_counts: HashMap<&str, usize> = HashMap::new();
+        for &line in &curr_lines {
+            *curr_counts.entry(line).or_insert(0) += 1;
+        }
+        let mut prev_counts: HashMap<&str, usize> = HashMap::new();
+        for &line in &prev_lines {
+            *prev_counts.entry(line).or_insert(0) += 1;
+        }
+        for &line in &prev_lines {
+            if let Some(c) = curr_counts.get_mut(line) {
+                if *c > 0 {
+                    *c -= 1;
+                    unchanged += 1;
+                    continue;
+                }
+            }
+            removed += 1;
+            delta.push_str("- ");
+            delta.push_str(line);
+            delta.push('\n');
+        }
+        for &line in &curr_lines {
+            if let Some(c) = prev_counts.get_mut(line) {
+                if *c > 0 {
+                    *c -= 1;
+                    continue;
+                }
+            }
+            added += 1;
+            delta.push_str("+ ");
+            delta.push_str(line);
+            delta.push('\n');
+        }
     }
+
+    if added == 0 && removed == 0 {
+        return "(no changes since last snapshot)\n".to_string();
+    }
+    format!("[diff: +{added} added, -{removed} removed, {unchanged} unchanged]\n{delta}")
+}
+
+fn is_empty_or_placeholder(snap: &Snapshot) -> bool {
+    if !snap.refs.is_empty() {
+        return false;
+    }
+    let trimmed = snap.text.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("(Nothing on this page")
+        || trimmed == "(The page is empty.)"
+}
+
+/// Merges child iframe snapshots into `main`, skipping empty/placeholder frames,
+/// indenting child lines under `- iframe "<label>"`, and tagging each child ref
+/// with its `child_session_id`.
+#[allow(dead_code)]
+pub fn merge_frame_snapshots(
+    mut main: Snapshot,
+    frames: Vec<(String, String, Snapshot)>,
+) -> Snapshot {
+    for (frame_label, child_session_id, mut frame_snapshot) in frames {
+        if is_empty_or_placeholder(&frame_snapshot) {
+            continue;
+        }
+        main.text
+            .push_str(&format!("\n- iframe \"{frame_label}\"\n"));
+        for line in frame_snapshot.text.lines() {
+            if !line.is_empty() {
+                main.text.push_str("  ");
+                main.text.push_str(line);
+                main.text.push('\n');
+            }
+        }
+        for r in &mut frame_snapshot.refs {
+            r.session_id = if child_session_id.is_empty() {
+                None
+            } else {
+                Some(child_session_id.clone())
+            };
+        }
+        main.refs.extend(frame_snapshot.refs);
+        main.left_out += frame_snapshot.left_out;
+    }
+    main
+}
+
+/// Extracts the accessibility subtree rooted at the node with
+/// `backendDOMNodeId == root_backend_id` in O(N) time, removing `"parentId"`
+/// from the new root node.
+pub fn filter_subtree(nodes: &[Value], root_backend_id: i64) -> Vec<Value> {
+    let Some(top) = nodes
+        .iter()
+        .find(|node| node.get("backendDOMNodeId").and_then(Value::as_i64) == Some(root_backend_id))
+    else {
+        return Vec::new();
+    };
+    let Some(root_id) = top.get("nodeId").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let by_id: HashMap<&str, &Value> = nodes
+        .iter()
+        .filter_map(|node| Some((node.get("nodeId")?.as_str()?, node)))
+        .collect();
+    let mut kept = Vec::new();
+    let mut wanted: Vec<&str> = vec![root_id];
+    let mut seen: HashSet<&str> = HashSet::new();
+    while let Some(id) = wanted.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(&node) = by_id.get(id) else {
+            continue;
+        };
+        if let Some(children) = node.get("childIds").and_then(Value::as_array) {
+            wanted.extend(children.iter().filter_map(Value::as_str));
+        }
+        let mut cloned = node.clone();
+        if kept.is_empty() {
+            if let Some(obj) = cloned.as_object_mut() {
+                obj.remove("parentId");
+            }
+        }
+        kept.push(cloned);
+    }
+    kept
 }
 
 struct Builder<'a> {
     by_id: &'a HashMap<&'a str, Node<'a>>,
     hidden: &'a HashSet<i64>,
     options: Options,
+    viewport: Option<&'a ViewportInfo>,
+    prev_node_to_ref: Option<&'a HashMap<i64, String>>,
+    next_id: usize,
     text: String,
     refs: Vec<Ref>,
     left_out: usize,
@@ -204,7 +861,13 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn walk(&mut self, id: &'a str, depth: usize) {
+    fn walk(
+        &mut self,
+        id: &'a str,
+        depth: usize,
+        parent_visible: bool,
+        parent_emitted_name: Option<&str>,
+    ) {
         if !self.seen.insert(id) {
             return;
         }
@@ -214,21 +877,40 @@ impl<'a> Builder<'a> {
         let raw = node.raw;
         let role = string_value(raw.get("role"));
         let ignored = raw.get("ignored").and_then(Value::as_bool).unwrap_or(false);
-        let shown = !ignored && self.show(raw, &role);
+        let node_visible = match self.viewport {
+            None => true,
+            Some(vp) => match raw.get("backendDOMNodeId").and_then(Value::as_i64) {
+                Some(dom_id) => vp.visible_nodes.contains(&dom_id),
+                None => parent_visible,
+            },
+        };
+        let node_name = name(raw);
+        let duplicate_static_text = role == "StaticText"
+            && !node_name.is_empty()
+            && parent_emitted_name == Some(node_name.as_str());
+        let shown =
+            !ignored && node_visible && !duplicate_static_text && self.show(raw, &role, &node_name);
         let child_depth = if shown && !self.options.interactive {
             depth + 1
         } else {
             depth
         };
-        if shown {
-            self.line(raw, &role, depth);
-        }
+        let emitted = if shown {
+            self.line(raw, &role, &node_name, depth)
+        } else {
+            false
+        };
+        let next_parent_name = if emitted && !node_name.is_empty() {
+            Some(node_name.as_str())
+        } else {
+            None
+        };
         // `StaticText` holds its words as `InlineTextBox` children, which
         // would only repeat it. A field whose value is hidden holds that
         // value as text of its own, so nothing inside it is shown.
         if role != "StaticText" && !self.is_hidden(raw) {
             for child in &node.children {
-                self.walk(child, child_depth);
+                self.walk(child, child_depth, node_visible, next_parent_name);
             }
         }
     }
@@ -238,17 +920,17 @@ impl<'a> Builder<'a> {
     fn is_hidden(&self, raw: &Value) -> bool {
         let node = raw.get("backendDOMNodeId").and_then(Value::as_i64);
         node.is_some_and(|node| self.hidden.contains(&node))
-            || properties(raw).get("protected").and_then(Value::as_bool) == Some(true)
+            || prop_bool(raw, "protected") == Some(true)
     }
 
-    fn show(&self, raw: &Value, role: &str) -> bool {
+    fn show(&self, raw: &Value, role: &str, node_name: &str) -> bool {
         if acts(raw, role) {
             return true;
         }
         if self.options.interactive || SILENT.contains(&role) {
             return false;
         }
-        let named = !name(raw).is_empty();
+        let named = !node_name.is_empty();
         match role {
             "StaticText" => named,
             "image" | "img" => named,
@@ -256,52 +938,59 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn line(&mut self, raw: &Value, role: &str, depth: usize) {
+    fn line(&mut self, raw: &Value, role: &str, name: &str, depth: usize) -> bool {
         let will_have_ref = acts(raw, role);
         if self.text.len() >= self.options.max_bytes
             || (will_have_ref && self.refs.len() >= self.options.max_refs)
         {
             self.left_out += 1;
-            return;
+            return false;
         }
-        let name = name(raw);
         let shown_role = if role == "StaticText" { "text" } else { role };
         let mut line = format!("{}- {shown_role}", "  ".repeat(depth));
         if !name.is_empty() {
             line.push(' ');
-            line.push_str(&serde_json::to_string(&name).unwrap_or_default());
+            line.push_str(&serde_json::to_string(name).unwrap_or_default());
         }
         let mut attributes = Vec::new();
-        let properties = properties(raw);
-        if let Some(level) = properties.get("level").and_then(Value::as_u64) {
+        if let Some(level) = prop_i64(raw, "level") {
             attributes.push(format!("level={level}"));
         }
         for (property, shown_as) in [("checked", "checked"), ("pressed", "pressed")] {
-            match properties.get(property) {
-                Some(Value::String(state)) if state != "false" => {
+            if let Some(state) = prop_str(raw, property) {
+                if state != "false" {
                     attributes.push(format!("{shown_as}={state}"));
                 }
-                Some(Value::Bool(true)) => attributes.push(shown_as.to_string()),
-                _ => {}
+            } else if prop_bool(raw, property) == Some(true) {
+                attributes.push(shown_as.to_string());
             }
         }
-        if let Some(expanded) = properties.get("expanded").and_then(Value::as_bool) {
+        if let Some(expanded) = prop_bool(raw, "expanded") {
             attributes.push(format!("expanded={expanded}"));
         }
         for flag in ["selected", "disabled", "required", "focused"] {
-            if properties.get(flag).and_then(Value::as_bool) == Some(true) {
+            if prop_bool(raw, flag) == Some(true) {
                 attributes.push(flag.to_string());
             }
         }
         let node = raw.get("backendDOMNodeId").and_then(Value::as_i64);
         if let (true, Some(node)) = (will_have_ref, node) {
-            let id = format!("e{}", self.refs.len() + 1);
+            let id = if let Some(existing) = self.prev_node_to_ref.and_then(|map| map.get(&node)) {
+                existing.clone()
+            } else {
+                let fresh = format!("e{}", self.next_id);
+                self.next_id += 1;
+                fresh
+            };
             attributes.push(format!("ref={id}"));
             self.refs.push(Ref {
                 id,
                 node,
                 role: role.to_string(),
-                name: name.clone(),
+                name: name.to_string(),
+                session_id: None,
+                renderer_ref: None,
+                frame_offset: (0.0, 0.0),
             });
         }
         if !attributes.is_empty() {
@@ -319,6 +1008,7 @@ impl<'a> Builder<'a> {
         }
         line.push('\n');
         self.text.push_str(&line);
+        true
     }
 }
 
@@ -347,18 +1037,26 @@ fn string_value(value: Option<&Value>) -> String {
     }
 }
 
-/// The node's properties, by name, as their plain values.
-fn properties(raw: &Value) -> HashMap<&str, Value> {
-    raw.get("properties")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|property| {
-            let name = property.get("name")?.as_str()?;
-            let value = property.get("value")?.get("value")?.clone();
-            Some((name, value))
-        })
-        .collect()
+/// Zero-allocation lookup of an AX property's inner value by name.
+fn prop_value<'a>(raw: &'a Value, name: &str) -> Option<&'a Value> {
+    raw.get("properties")?
+        .as_array()?
+        .iter()
+        .find(|p| p.get("name").and_then(Value::as_str) == Some(name))?
+        .get("value")?
+        .get("value")
+}
+
+fn prop_bool(raw: &Value, name: &str) -> Option<bool> {
+    prop_value(raw, name).and_then(Value::as_bool)
+}
+
+fn prop_str<'a>(raw: &'a Value, name: &str) -> Option<&'a str> {
+    prop_value(raw, name).and_then(Value::as_str)
+}
+
+fn prop_i64(raw: &Value, name: &str) -> Option<i64> {
+    prop_value(raw, name).and_then(Value::as_i64)
 }
 
 /// Text on one line: runs of white space as one space, no invisible
@@ -433,8 +1131,7 @@ mod tests {
                 ..Options::default()
             },
         );
-        let expected = "- heading \"Welcome back\" [level=1]\n  \
-            - text \"Welcome back\"\n\
+        let expected = "- heading \"Welcome back\" [level=1]\n\
             - textbox \"Email\" [required, ref=e1]: emil@example.com\n\
             - textbox \"Password\" [ref=e2]: ••••••\n\
             - checkbox \"Remember me\" [checked=true, ref=e3]\n\
@@ -538,5 +1235,537 @@ mod tests {
         let long = "word ".repeat(100);
         assert_eq!(clean(&long).chars().count(), MAX_NAME + 1);
         assert!(clean(&long).ends_with('…'));
+    }
+
+    #[test]
+    fn build_with_viewport_filters_offscreen_and_appends_overflow_hints() {
+        let nodes = vec![
+            json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2"] }),
+            // Wrapper node (backendDOMNodeId=2) is NOT in visible_nodes; children must still be walked.
+            json!({ "nodeId": "2", "parentId": "1", "role": { "value": "generic" }, "childIds": ["3", "4", "5", "6"], "backendDOMNodeId": 2 }),
+            // Above viewport (off-screen)
+            json!({ "nodeId": "3", "parentId": "2", "role": { "value": "button" }, "name": { "value": "Top Nav" }, "backendDOMNodeId": 30 }),
+            // Visible interactive button
+            json!({ "nodeId": "4", "parentId": "2", "role": { "value": "button" }, "name": { "value": "Buy Now" }, "backendDOMNodeId": 40 }),
+            // Visible paragraph containing StaticText without backendDOMNodeId
+            json!({ "nodeId": "5", "parentId": "2", "role": { "value": "paragraph" }, "name": { "value": "" }, "childIds": ["5a"], "backendDOMNodeId": 50 }),
+            json!({ "nodeId": "5a", "parentId": "5", "role": { "value": "StaticText" }, "name": { "value": "In view copy" } }),
+            // Below viewport (off-screen)
+            json!({ "nodeId": "6", "parentId": "2", "role": { "value": "link" }, "name": { "value": "Footer Link" }, "backendDOMNodeId": 60 }),
+        ];
+        let vp = ViewportInfo {
+            scroll_y: 400,
+            viewport_height: 800,
+            page_height: 2400,
+            visible_nodes: HashSet::from([40, 50]),
+            above_count: 1,
+            below_count: 1,
+        };
+        let snapshot = build_with_viewport(
+            &nodes,
+            &HashSet::new(),
+            Options {
+                interactive: false,
+                ..Options::default()
+            },
+            Some(&vp),
+        );
+        assert_eq!(snapshot.refs.len(), 1);
+        assert_eq!(snapshot.refs[0].node, 40);
+        assert_eq!(snapshot.refs[0].name, "Buy Now");
+        assert!(snapshot.text.contains("- button \"Buy Now\" [ref=e1]\n"));
+        assert!(snapshot.text.contains("- text \"In view copy\"\n"));
+        assert!(!snapshot.text.contains("Top Nav"));
+        assert!(!snapshot.text.contains("Footer Link"));
+        assert!(snapshot
+            .text
+            .contains("[more content above viewport: 1 elements, scrollY=400px]\n"));
+        assert!(snapshot.text.contains(
+            "[more content below viewport: 1 elements, scrollY=400px, viewport 800px / page 2400px]\n"
+        ));
+    }
+
+    #[test]
+    fn filter_subtree_extracts_subtree_and_removes_root_parent_id() {
+        let nodes = vec![
+            json!({ "nodeId": "1", "childIds": ["2", "5"], "backendDOMNodeId": 10 }),
+            json!({ "nodeId": "2", "parentId": "1", "childIds": ["3", "4"], "backendDOMNodeId": 20 }),
+            json!({ "nodeId": "3", "parentId": "2", "childIds": [], "backendDOMNodeId": 30 }),
+            json!({ "nodeId": "4", "parentId": "2", "childIds": ["2"], "backendDOMNodeId": 40 }),
+            json!({ "nodeId": "5", "parentId": "1", "childIds": [], "backendDOMNodeId": 50 }),
+        ];
+        let sub = filter_subtree(&nodes, 20);
+        assert_eq!(sub.len(), 3);
+        assert_eq!(sub[0]["nodeId"].as_str(), Some("2"));
+        assert!(sub[0].get("parentId").is_none());
+        let ids: HashSet<&str> = sub
+            .iter()
+            .filter_map(|n| n.get("nodeId").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, HashSet::from(["2", "3", "4"]));
+        // Child nodes retain their parentId
+        assert!(sub[1].get("parentId").is_some());
+        // Missing backendDOMNodeId returns empty Vec
+        assert!(filter_subtree(&nodes, 999).is_empty());
+    }
+
+    #[test]
+    fn zero_alloc_property_helpers_match_expected_attributes() {
+        let prop = |name: &str, value: Value| json!({ "name": name, "value": { "type": "x", "value": value } });
+        let nodes = vec![
+            json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2", "3", "4", "5"] }),
+            json!({
+                "nodeId": "2",
+                "parentId": "1",
+                "role": { "value": "heading" },
+                "name": { "value": "Title" },
+                "properties": [prop("level", json!(2))],
+                "backendDOMNodeId": 20
+            }),
+            json!({
+                "nodeId": "3",
+                "parentId": "1",
+                "role": { "value": "button" },
+                "name": { "value": "Menu" },
+                "properties": [
+                    prop("expanded", json!(true)),
+                    prop("disabled", json!(true)),
+                    prop("selected", json!(true)),
+                    prop("required", json!(true))
+                ],
+                "backendDOMNodeId": 30
+            }),
+            json!({
+                "nodeId": "4",
+                "parentId": "1",
+                "role": { "value": "checkbox" },
+                "name": { "value": "Agree" },
+                "properties": [prop("checked", json!("mixed"))],
+                "backendDOMNodeId": 40
+            }),
+            json!({
+                "nodeId": "5",
+                "parentId": "1",
+                "role": { "value": "textbox" },
+                "name": { "value": "Secret" },
+                "value": { "value": "s3cr3t" },
+                "properties": [prop("protected", json!(true))],
+                "backendDOMNodeId": 50
+            }),
+        ];
+        let snapshot = build(
+            &nodes,
+            &HashSet::new(),
+            Options {
+                interactive: false,
+                ..Options::default()
+            },
+        );
+        assert!(snapshot.text.contains("- heading \"Title\" [level=2]\n"));
+        assert!(snapshot
+            .text
+            .contains("- button \"Menu\" [expanded=true, selected, disabled, required, ref=e1]\n"));
+        assert!(snapshot
+            .text
+            .contains("- checkbox \"Agree\" [checked=mixed, ref=e2]\n"));
+        assert!(snapshot
+            .text
+            .contains("- textbox \"Secret\" [ref=e3]: [hidden]\n"));
+        assert!(!snapshot.text.contains("s3cr3t"));
+    }
+
+    #[test]
+    fn duplicate_static_text_is_deduplicated_in_full_mode() {
+        let nodes = vec![
+            json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2", "4", "6"] }),
+            // Button whose immediate child StaticText duplicates its name -> skipped
+            json!({ "nodeId": "2", "parentId": "1", "role": { "value": "button" }, "name": { "value": "Submit" }, "childIds": ["3"], "backendDOMNodeId": 20 }),
+            json!({ "nodeId": "3", "parentId": "2", "role": { "value": "StaticText" }, "name": { "value": "Submit" }, "backendDOMNodeId": 21 }),
+            // Link whose immediate child StaticText duplicates its name -> skipped
+            json!({ "nodeId": "4", "parentId": "1", "role": { "value": "link" }, "name": { "value": "Learn more" }, "childIds": ["5"], "backendDOMNodeId": 40 }),
+            json!({ "nodeId": "5", "parentId": "4", "role": { "value": "StaticText" }, "name": { "value": "Learn  more" }, "backendDOMNodeId": 41 }),
+            // Paragraph whose immediate child StaticText differs from parent name -> kept
+            json!({ "nodeId": "6", "parentId": "1", "role": { "value": "paragraph" }, "name": { "value": "Summary" }, "childIds": ["7"], "backendDOMNodeId": 60 }),
+            json!({ "nodeId": "7", "parentId": "6", "role": { "value": "StaticText" }, "name": { "value": "Different detail text" }, "backendDOMNodeId": 61 }),
+        ];
+        let snapshot = build(
+            &nodes,
+            &HashSet::new(),
+            Options {
+                interactive: false,
+                ..Options::default()
+            },
+        );
+        assert_eq!(
+            snapshot.text,
+            "- button \"Submit\" [ref=e1]\n\
+             - link \"Learn more\" [ref=e2]\n\
+             - paragraph \"Summary\"\n  \
+             - text \"Different detail text\"\n"
+        );
+    }
+
+    #[test]
+    fn build_with_refs_reuses_existing_refs_and_increments_new_ones() {
+        let first_nodes = vec![
+            json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2", "3"] }),
+            json!({ "nodeId": "2", "parentId": "1", "role": { "value": "button" }, "name": { "value": "Save" }, "backendDOMNodeId": 100 }),
+            json!({ "nodeId": "3", "parentId": "1", "role": { "value": "button" }, "name": { "value": "Cancel" }, "backendDOMNodeId": 200 }),
+        ];
+        let (snap1, next1) = build_with_refs(
+            &first_nodes,
+            &HashSet::new(),
+            Options::default(),
+            None,
+            None,
+            1,
+        );
+        assert_eq!(next1, 3);
+        assert_eq!(snap1.refs[0].id, "e1");
+        assert_eq!(snap1.refs[1].id, "e2");
+        assert_eq!(snap1.refs[0].session_id, None);
+
+        // Next snapshot: a new button appears BEFORE the existing "Cancel" button,
+        // "Save" was removed, and "Cancel" (backendDOMNodeId=200) must keep e2.
+        let prev_map: HashMap<i64, String> =
+            snap1.refs.iter().map(|r| (r.node, r.id.clone())).collect();
+        let second_nodes = vec![
+            json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["4", "3", "5"] }),
+            json!({ "nodeId": "4", "parentId": "1", "role": { "value": "button" }, "name": { "value": "New Top" }, "backendDOMNodeId": 300 }),
+            json!({ "nodeId": "3", "parentId": "1", "role": { "value": "button" }, "name": { "value": "Cancel" }, "backendDOMNodeId": 200 }),
+            json!({ "nodeId": "5", "parentId": "1", "role": { "value": "link" }, "name": { "value": "Help" }, "backendDOMNodeId": 400 }),
+        ];
+        let (snap2, next2) = build_with_refs(
+            &second_nodes,
+            &HashSet::new(),
+            Options::default(),
+            None,
+            Some(&prev_map),
+            1, // even if next_ref_start is small, max_reused + 1 = 3 prevents collision
+        );
+        assert_eq!(next2, 5);
+        assert_eq!(
+            snap2.text,
+            "- button \"New Top\" [ref=e3]\n\
+             - button \"Cancel\" [ref=e2]\n\
+             - link \"Help\" [ref=e4]\n"
+        );
+        assert_eq!(snap2.refs[0].id, "e3");
+        assert_eq!(snap2.refs[1].id, "e2");
+        assert_eq!(snap2.refs[2].id, "e4");
+    }
+
+    #[test]
+    fn diff_snapshots_emits_compact_delta_and_handles_no_changes() {
+        let prev =
+            "- button \"Save\" [ref=e1]\n- button \"Cancel\" [ref=e2]\n- link \"Help\" [ref=e3]\n";
+        assert_eq!(
+            diff_snapshots(prev, prev),
+            "(no changes since last snapshot)\n"
+        );
+
+        let curr = "- button \"Save\" [ref=e1]\n- button \"Delete\" [ref=e4]\n- link \"Help\" [ref=e3]\n- checkbox \"Confirm\" [ref=e5]\n";
+        let diff = diff_snapshots(prev, curr);
+        assert_eq!(
+            diff,
+            "[diff: +2 added, -1 removed, 2 unchanged]\n\
+             - - button \"Cancel\" [ref=e2]\n\
+             + - button \"Delete\" [ref=e4]\n\
+             + - checkbox \"Confirm\" [ref=e5]\n"
+        );
+    }
+
+    #[test]
+    fn merge_frame_snapshots_appends_iframe_and_tags_session_ids() {
+        let main_nodes = vec![
+            json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2"] }),
+            json!({ "nodeId": "2", "parentId": "1", "role": { "value": "button" }, "name": { "value": "Main Action" }, "backendDOMNodeId": 10 }),
+        ];
+        let (main_snap, next_id) = build_with_refs(
+            &main_nodes,
+            &HashSet::new(),
+            Options::default(),
+            None,
+            None,
+            1,
+        );
+
+        let child_nodes = vec![
+            json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2"] }),
+            json!({ "nodeId": "2", "parentId": "1", "role": { "value": "button" }, "name": { "value": "Pay" }, "backendDOMNodeId": 20 }),
+        ];
+        let (child_snap, _) = build_with_refs(
+            &child_nodes,
+            &HashSet::new(),
+            Options::default(),
+            None,
+            None,
+            next_id,
+        );
+
+        let empty_nodes = vec![json!({ "nodeId": "1", "role": { "value": "RootWebArea" } })];
+        let empty_snap = build(&empty_nodes, &HashSet::new(), Options::default());
+
+        let merged = merge_frame_snapshots(
+            main_snap,
+            vec![
+                (
+                    "empty-frame".to_string(),
+                    "sess-empty".to_string(),
+                    empty_snap,
+                ),
+                (
+                    "checkout".to_string(),
+                    "sess-child-1".to_string(),
+                    child_snap,
+                ),
+            ],
+        );
+
+        assert_eq!(
+            merged.text,
+            concat!(
+                "- button \"Main Action\" [ref=e1]\n",
+                "\n",
+                "- iframe \"checkout\"\n",
+                "  - button \"Pay\" [ref=e2]\n",
+            )
+        );
+        assert_eq!(merged.refs.len(), 2);
+        assert_eq!(merged.refs[0].id, "e1");
+        assert_eq!(merged.refs[0].session_id, None);
+        assert_eq!(merged.refs[1].id, "e2");
+        assert_eq!(merged.refs[1].session_id.as_deref(), Some("sess-child-1"));
+    }
+
+    #[test]
+    fn build_from_renderer_formats_attributes_redacts_secrets_and_viewport_hints() {
+        let raw = json!({
+            "ok": true,
+            "title": "Sign in",
+            "url": "https://example.com/login",
+            "scroll_y": 240,
+            "viewport_h": 800,
+            "page_h": 2400,
+            "above_count": 3,
+            "below_count": 12,
+            "nodes": [
+                {
+                    "id": 1,
+                    "role": "heading",
+                    "name": "Welcome back",
+                    "level": 1,
+                    "interactive": false
+                },
+                {
+                    "id": 2,
+                    "role": "textbox",
+                    "name": "Email",
+                    "value": "emil@example.com",
+                    "required": true,
+                    "interactive": true
+                },
+                {
+                    "id": 3,
+                    "role": "textbox",
+                    "name": "Password",
+                    "value": "super-secret-123",
+                    "hidden": true,
+                    "interactive": true
+                },
+                {
+                    "id": 4,
+                    "role": "checkbox",
+                    "name": "Remember me",
+                    "checked": true,
+                    "interactive": true
+                },
+                {
+                    "id": 5,
+                    "role": "button",
+                    "name": "Sign in",
+                    "disabled": true,
+                    "interactive": true
+                }
+            ],
+            "iframes": []
+        });
+        let extract = RendererExtract::from_value(&raw);
+        let frames = vec![RendererFrameInput {
+            frame_id: "main-1".to_string(),
+            is_main: true,
+            url: "https://example.com/login".to_string(),
+            data: extract,
+        }];
+
+        let (snap, next_id) = build_from_renderer(&frames, false, None, 1);
+        assert_eq!(next_id, 5);
+        assert_eq!(
+            snap.text,
+            concat!(
+                "- heading \"Welcome back\" [level=1]\n",
+                "- textbox \"Email\" [required, ref=e1]: emil@example.com\n",
+                "- textbox \"Password\" [ref=e2]: [hidden]\n",
+                "- checkbox \"Remember me\" [checked=true, ref=e3]\n",
+                "- button \"Sign in\" [disabled, ref=e4]\n",
+                "[more content above viewport: 3 elements, scrollY=240px]\n",
+                "[more content below viewport: 12 elements, scrollY=240px, viewport 800px / page 2400px]\n",
+            )
+        );
+        assert!(!snap.text.contains("super-secret-123"));
+        assert_eq!(snap.refs.len(), 4);
+        assert_eq!(snap.refs[0].renderer_ref, Some(("main-1".to_string(), 2)));
+        assert_eq!(snap.refs[0].frame_offset, (0.0, 0.0));
+    }
+
+    #[test]
+    fn build_from_renderer_reuses_stable_refs_across_calls() {
+        let frame1 = RendererFrameInput {
+            frame_id: "f-main".to_string(),
+            is_main: true,
+            url: "https://example.com".to_string(),
+            data: RendererExtract {
+                ok: true,
+                nodes: vec![
+                    RendererNode {
+                        id: 10,
+                        role: "button".to_string(),
+                        name: "Save".to_string(),
+                        interactive: true,
+                        ..Default::default()
+                    },
+                    RendererNode {
+                        id: 20,
+                        role: "button".to_string(),
+                        name: "Cancel".to_string(),
+                        interactive: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        };
+        let (snap1, next1) = build_from_renderer(&[frame1], true, None, 1);
+        assert_eq!(next1, 3);
+        let prev_map: HashMap<(String, u32), String> = snap1
+            .refs
+            .iter()
+            .filter_map(|r| Some((r.renderer_ref.clone()?, r.id.clone())))
+            .collect();
+
+        // New button inserted before Cancel (id=20), Save removed.
+        let frame2 = RendererFrameInput {
+            frame_id: "f-main".to_string(),
+            is_main: true,
+            url: "https://example.com".to_string(),
+            data: RendererExtract {
+                ok: true,
+                nodes: vec![
+                    RendererNode {
+                        id: 30,
+                        role: "button".to_string(),
+                        name: "New Top".to_string(),
+                        interactive: true,
+                        ..Default::default()
+                    },
+                    RendererNode {
+                        id: 20,
+                        role: "button".to_string(),
+                        name: "Cancel".to_string(),
+                        interactive: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        };
+        let (snap2, next2) = build_from_renderer(&[frame2], true, Some(&prev_map), 1);
+        assert_eq!(next2, 4);
+        assert_eq!(
+            snap2.text,
+            "- button \"New Top\" [ref=e3]\n- button \"Cancel\" [ref=e2]\n"
+        );
+        assert_eq!(snap2.refs[0].id, "e3");
+        assert_eq!(snap2.refs[1].id, "e2");
+    }
+
+    #[test]
+    fn build_from_renderer_merges_oopif_frames_with_iframe_offsets() {
+        let main = RendererFrameInput {
+            frame_id: "main".to_string(),
+            is_main: true,
+            url: "http://127.0.0.1:8000/iframe-shadow".to_string(),
+            data: RendererExtract {
+                ok: true,
+                title: "Parent".to_string(),
+                url: "http://127.0.0.1:8000/iframe-shadow".to_string(),
+                nodes: vec![RendererNode {
+                    id: 1,
+                    role: "button".to_string(),
+                    name: "Shadow Action".to_string(),
+                    interactive: true,
+                    ..Default::default()
+                }],
+                iframes: vec![
+                    RendererIframe {
+                        src: "http://127.0.0.1:8000/iframe-inner".to_string(),
+                        x: 20.0,
+                        y: 100.0,
+                        w: 320.0,
+                        h: 80.0,
+                    },
+                    RendererIframe {
+                        src: "http://127.0.0.1:9000/oopif-inner".to_string(),
+                        x: 20.0,
+                        y: 220.0,
+                        w: 320.0,
+                        h: 80.0,
+                    },
+                ],
+                ..Default::default()
+            },
+        };
+        let empty_child = RendererFrameInput {
+            frame_id: "empty".to_string(),
+            is_main: false,
+            url: "about:blank".to_string(),
+            data: RendererExtract {
+                ok: true,
+                ..Default::default()
+            },
+        };
+        let oopif_child = RendererFrameInput {
+            frame_id: "oopif-1".to_string(),
+            is_main: false,
+            url: "http://127.0.0.1:9000/oopif-inner".to_string(),
+            data: RendererExtract {
+                ok: true,
+                url: "http://127.0.0.1:9000/oopif-inner".to_string(),
+                nodes: vec![RendererNode {
+                    id: 7,
+                    role: "button".to_string(),
+                    name: "Cross Origin OOPIF".to_string(),
+                    interactive: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+
+        let (snap, next_id) = build_from_renderer(&[main, empty_child, oopif_child], true, None, 1);
+        assert_eq!(next_id, 3);
+        assert_eq!(
+            snap.text,
+            concat!(
+                "- button \"Shadow Action\" [ref=e1]\n",
+                "\n",
+                "- iframe \"http://127.0.0.1:9000/oopif-inner\"\n",
+                "  - button \"Cross Origin OOPIF\" [ref=e2]\n",
+            )
+        );
+        assert_eq!(snap.refs.len(), 2);
+        assert_eq!(snap.refs[0].frame_offset, (0.0, 0.0));
+        assert_eq!(snap.refs[1].renderer_ref, Some(("oopif-1".to_string(), 7)));
+        assert_eq!(snap.refs[1].frame_offset, (20.0, 220.0));
     }
 }

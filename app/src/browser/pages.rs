@@ -18,7 +18,8 @@ use super::{
 use crate::{
     actions::{
         command_named, LoadUnpackedExtension, ManageExtensions, ReaderMode, ShowAbout,
-        ShowDownloads, ShowExtensions, ShowHistory, ShowPasswords, ShowSettings, ShowSiteInfo,
+        ShowDownloads, ShowExtensions, ShowHistory, ShowImport, ShowPasswords, ShowSettings,
+        ShowSiteInfo,
     },
     default_browser,
     downloads::Downloads,
@@ -79,6 +80,21 @@ fn front_window(cx: &App) -> Option<WindowHandle<BrowserWindow>> {
     })
 }
 
+/// The frontmost normal (non-private, non-agent) browser window, for imports
+/// triggered from Settings or the CLI.
+pub(crate) fn normal_browser_window(cx: &App) -> Option<WindowHandle<BrowserWindow>> {
+    let front_first = cx.window_stack().unwrap_or_else(|| cx.windows());
+    front_first
+        .into_iter()
+        .filter_map(|window| window.downcast::<BrowserWindow>())
+        .find(|window| {
+            window
+                .read(cx)
+                .is_ok_and(|this| this.refuses_import().is_none())
+        })
+        .or_else(|| front_window(cx))
+}
+
 /// The window with Orbit's page `name` in one of its tabs, front first: the
 /// one whose page sent a request, since pages don't say which tab they are
 /// in. Only if no window has it, the one in front.
@@ -127,15 +143,27 @@ fn post(page: &str, mut state: Value, cx: &App) {
     eval_in_core(&format!("window.__orbitPage?.({state})"), cx);
 }
 
-/// Tells the welcome page what an import it started is doing now, so a long
-/// one reads as under way rather than stuck. `of` is the import: `import`
-/// from a browser on this Mac, or `safari` from Safari's file.
-pub(super) fn post_import_step(of: &str, step: &str, cx: &App) {
+/// Tells an import page (`welcome` or `settings`) what an import is doing now.
+pub(super) fn post_import_step(target_page: &str, of: &str, step: &str, cx: &App) {
     post(
-        "welcome",
+        target_page,
         json!({ of: { "running": true, "step": step } }),
         cx,
     );
+}
+
+/// Sends structured per-step progress to an import page (`welcome` or `settings`).
+pub(super) fn post_import_progress(target_page: &str, step: &str, steps: Vec<Value>, cx: &App) {
+    post(
+        target_page,
+        json!({ "import": { "running": true, "step": step, "steps": steps } }),
+        cx,
+    );
+}
+
+/// Asks an already-open Settings page to switch to `tab` immediately.
+pub(super) fn post_settings_tab(tab: &str, cx: &App) {
+    post("settings", json!({ "openTab": tab }), cx);
 }
 
 /// Tells `orbit://downloads` the list as it is now.
@@ -276,7 +304,7 @@ fn on_page_request(request: &Value, cx: &mut App) {
         // A tab in the window in front, with no page having to be clicked.
         ("dev", "open") if crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some() => {
             let url = request["url"].as_str().unwrap_or_default().to_string();
-            if let Some(handle) = front_window(cx) {
+            if let Some(handle) = normal_browser_window(cx).or_else(|| front_window(cx)) {
                 handle
                     .update(cx, |this, window, cx| this.open_tab(url, window, cx))
                     .ok();
@@ -341,8 +369,33 @@ fn on_page_request(request: &Value, cx: &mut App) {
             post("reader", json!({ "id": id, "article": article }), cx);
         }
         ("welcome", "load") => send_welcome(cx),
-        ("welcome", "import-scan" | "import-run") => on_import_request(action, request, cx),
-        ("welcome", "import-safari") => import_safari(cx),
+        ("welcome", "import-scan" | "import-run") => {
+            on_import_request("welcome", action, request, cx)
+        }
+        ("welcome", "import-safari") => import_safari("welcome", cx),
+        ("settings", "import-scan" | "import-run") => {
+            on_import_request("settings", action, request, cx)
+        }
+        ("settings", "import-pick-folder") => pick_custom_import_folder(cx),
+        ("settings", "import-open-privacy") => {
+            std::process::Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                .spawn()
+                .ok();
+        }
+        ("settings", "import-safari") => import_safari("settings", cx),
+        ("settings", "import-open-space") => {
+            if let Some(space_id) = request["spaceId"].as_u64() {
+                if let Some(handle) = normal_browser_window(cx) {
+                    handle
+                        .update(cx, |this, window, cx| {
+                            window.activate_window();
+                            this.switch_to_space_id(space_id, window, cx);
+                        })
+                        .ok();
+                }
+            }
+        }
         ("welcome", "finish") => {
             // Only a yes counts as one, as for usage counts.
             let block_ads = request["ads"] == true;
@@ -363,10 +416,8 @@ fn on_page_request(request: &Value, cx: &mut App) {
     }
 }
 
-/// Moving in from another browser, for the onboarding page. A scan lists
-/// each browser profile found and what it has; a run imports what was picked
-/// and says how it went. Both read off the main thread.
-fn on_import_request(action: &str, request: &Value, cx: &mut App) {
+/// Moving in from another browser, for Settings › Import or Onboarding.
+fn on_import_request(target_page: &'static str, action: &str, request: &Value, cx: &mut App) {
     if action == "import-scan" {
         cx.spawn(async move |cx| {
             let (sources, icons) = cx
@@ -377,34 +428,40 @@ fn on_import_request(action: &str, request: &Value, cx: &mut App) {
                     (sources, icons)
                 })
                 .await;
-            let sources = sources.iter().map(|source| {
-                let mut row = source.to_json();
-                row["icon"] = json!(icons.get(source.browser.key));
-                row
-            });
-            let sources: Vec<Value> = sources.collect();
-            cx.update(|cx| post("welcome", json!({ "import": { "sources": sources } }), cx));
+            let sources: Vec<Value> = sources
+                .iter()
+                .map(|source| {
+                    let mut row = source.to_json();
+                    row["icon"] = json!(icons.get(source.browser.key));
+                    row
+                })
+                .collect();
+            cx.update(|cx| post(target_page, json!({ "import": { "sources": sources } }), cx));
         })
         .detach();
         return;
     }
     let choice = crate::browser_import::Choice::from_request(request);
-    let Some(handle) = window_showing("welcome", cx) else {
+    let handle = if target_page == "welcome" {
+        window_showing("welcome", cx)
+    } else {
+        normal_browser_window(cx)
+    };
+    let Some(handle) = handle else {
         let error = "Open a browser window first.";
-        post("welcome", json!({ "import": { "error": error } }), cx);
+        post(target_page, json!({ "import": { "error": error } }), cx);
         return;
     };
-    let Ok(task) = handle.update(cx, |this, _, cx| this.run_import(choice, cx)) else {
-        // The page turned its button off: it hears why.
+    let Ok(task) = handle.update(cx, |this, _, cx| {
+        this.run_import(choice, Some(target_page), cx)
+    }) else {
         let error = "The window closed.";
-        post("welcome", json!({ "import": { "error": error } }), cx);
+        post(target_page, json!({ "import": { "error": error } }), cx);
         return;
     };
-    post("welcome", json!({ "import": { "running": true } }), cx);
+    post(target_page, json!({ "import": { "running": true } }), cx);
     cx.spawn(async move |cx| {
         let result = task.await;
-        // No welcome page left to say how it went, onboarding being done:
-        // what went wrong is said in the browser instead.
         let trouble = match &result {
             Ok(done) => done["warnings"][0].as_str().map(str::to_string),
             Err(error) => Some(error.clone()),
@@ -414,24 +471,67 @@ fn on_import_request(action: &str, request: &Value, cx: &mut App) {
             Err(error) => json!({ "import": { "error": error } }),
         };
         cx.update(|cx| {
-            if let Some(why) = trouble.filter(|_| window_showing("welcome", cx).is_none()) {
-                let text = format!("The import didn't all come over: {why}");
-                if let Some(front) = front_window(cx) {
-                    front
-                        .update(cx, |this, _, cx| this.show_toast(text, cx))
-                        .ok();
+            if target_page == "welcome" {
+                if let Some(why) = trouble.filter(|_| window_showing("welcome", cx).is_none()) {
+                    let text = format!("The import didn't all come over: {why}");
+                    if let Some(front) = front_window(cx) {
+                        front
+                            .update(cx, |this, _, cx| this.show_toast(text, cx))
+                            .ok();
+                    }
                 }
             }
-            post("welcome", reply, cx);
+            post(target_page, reply, cx);
+            // Refresh Settings spaces list if new Spaces were created.
+            send_spaces(cx);
         });
     })
     .detach();
 }
 
-/// Safari's export, for the onboarding page: the user picks the .zip Safari
-/// saved, and it is read off the main thread. Only this chooser names the
-/// file, so no page can. Closing it unpicked puts the page back as it was.
-fn import_safari(cx: &mut App) {
+/// Lets the user pick an arbitrary Chromium User Data directory from Settings › Import.
+fn pick_custom_import_folder(cx: &mut App) {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Choose User Data Folder".into()),
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(folders))) = picked.await else {
+            return;
+        };
+        let Some(folder) = folders.into_iter().next() else {
+            return;
+        };
+        let dir_str = folder.to_string_lossy().to_string();
+        let sources = cx
+            .background_executor()
+            .spawn(async move { crate::browser_import::scan_custom_chromium(&folder, None) })
+            .await;
+        let rows: Vec<Value> = sources
+            .iter()
+            .map(crate::browser_import::Source::to_json)
+            .collect();
+        cx.update(|cx| {
+            post(
+                "settings",
+                json!({
+                    "import": {
+                        "customDir": dir_str,
+                        "customSources": rows,
+                    }
+                }),
+                cx,
+            );
+        });
+    })
+    .detach();
+}
+
+/// Safari's export: the user picks the .zip Safari saved, and it is read off
+/// the main thread.
+fn import_safari(target_page: &'static str, cx: &mut App) {
     let picked = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -444,15 +544,22 @@ fn import_safari(cx: &mut App) {
             _ => None,
         };
         let Some(file) = file else {
-            cx.update(|cx| post("welcome", json!({ "safari": {} }), cx));
+            cx.update(|cx| post(target_page, json!({ "safari": {} }), cx));
             return;
         };
         let task = cx.update(|cx| {
-            let handle = window_showing("welcome", cx).ok_or("Open a browser window first.")?;
+            let handle = if target_page == "welcome" {
+                window_showing("welcome", cx)
+            } else {
+                normal_browser_window(cx)
+            }
+            .ok_or("Open a browser window first.")?;
             let task = handle
-                .update(cx, |this, _, cx| this.run_safari_import(file, cx))
+                .update(cx, |this, _, cx| {
+                    this.run_safari_import(file, target_page, cx)
+                })
                 .map_err(|_| "The window closed.")?;
-            post("welcome", json!({ "safari": { "running": true } }), cx);
+            post(target_page, json!({ "safari": { "running": true } }), cx);
             Ok::<_, &str>(task)
         });
         let reply = match task {
@@ -462,7 +569,10 @@ fn import_safari(cx: &mut App) {
             },
             Err(error) => json!({ "safari": { "error": error } }),
         };
-        cx.update(|cx| post("welcome", reply, cx));
+        cx.update(|cx| {
+            post(target_page, reply, cx);
+            send_spaces(cx);
+        });
     })
     .detach();
 }
@@ -741,6 +851,9 @@ impl BrowserWindow {
             .on_action(
                 cx.listener(|this, _: &ShowSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ShowImport, window, cx| {
+                this.open_settings_tab(Some("import"), window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
                 this.open_own_page("history", window, cx)
             }))
@@ -755,14 +868,22 @@ impl BrowserWindow {
             .on_action(
                 cx.listener(|this, _: &ShowSiteInfo, window, cx| this.open_site_info(window, cx)),
             )
-            .on_action(
-                cx.listener(|this, _: &ShowExtensions, _, cx| this.toggle_extensions_list(cx)),
-            )
+            .on_action(cx.listener(|this, _: &ShowExtensions, _, cx| this.manage_extensions(cx)))
             .on_action(cx.listener(|this, _: &LoadUnpackedExtension, _, cx| this.load_unpacked(cx)))
     }
 
     /// Shows the settings, in their own window over this one.
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_tab(None, window, cx);
+    }
+
+    /// Shows the settings window, optionally landing straight on `tab` (e.g. `"import"`).
+    pub(super) fn open_settings_tab(
+        &mut self,
+        tab: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(url) = page_url("settings") else {
             return self.open_own_page("settings", window, cx);
         };
@@ -770,12 +891,14 @@ impl BrowserWindow {
             window.bounds(),
             window.display(cx).map(|display| display.id()),
         );
-        // Not from in here: opening a window while this one is being
-        // updated is one window too many for gpui to hold at once.
-        // Dev tool: ORBIT_DEV_SETTINGS=<tab> opens them on that tab.
-        let url = match crate::dev::var("ORBIT_DEV_SETTINGS") {
-            Ok(tab) if tab.bytes().all(|byte| byte.is_ascii_lowercase()) => format!("{url}#{tab}"),
-            _ => url,
+        let url = match tab {
+            Some(tab) => format!("{url}#{tab}"),
+            None => match crate::dev::var("ORBIT_DEV_SETTINGS") {
+                Ok(tab) if tab.bytes().all(|byte| byte.is_ascii_lowercase()) => {
+                    format!("{url}#{tab}")
+                }
+                _ => url,
+            },
         };
         cx.defer(move |cx| super::settings_window::show(url, Some(around), cx));
     }
@@ -920,6 +1043,7 @@ impl BrowserWindow {
                     pins_collapsed: saved.pins_collapsed,
                     folders: super::folders::saved_folders(&saved.folders),
                     profile: saved.profile,
+                    control: None,
                 });
                 self.spaces.len() - 1
             });

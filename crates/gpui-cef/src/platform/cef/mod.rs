@@ -12,7 +12,9 @@
 //! 4. CEF's message loop is driven by a `CFRunLoopTimer` installed on the main
 //!    run loop; see [`pump`] for why it cannot live on gpui's executor.
 
+pub mod capture;
 mod copy;
+pub mod devtools_ffi;
 pub mod devtools_pipe;
 pub(crate) mod float;
 mod handlers;
@@ -24,6 +26,7 @@ mod nsapp;
 mod page;
 pub mod passwords;
 mod pump;
+pub mod renderer_bridge;
 mod shared;
 mod swipe;
 mod webkit;
@@ -204,13 +207,44 @@ impl Runtime {
     /// The store may turn a cookie down (a domain that does not match its URL,
     /// say); that one is skipped rather than failing the rest.
     pub fn set_cookies(&self, cookies: &[crate::CookieSpec]) -> crate::Result<usize> {
-        use cef::ImplCookieManager as _;
+        self.set_cookies_for_profile(None, cookies)
+    }
+
+    /// Puts cookies into either the global store (`profile == None`) or a
+    /// loaded per-space profile store (`profile == Some(path)`).
+    ///
+    /// Callers targeting a non-global profile should ensure [`profile_ready`]
+    /// has returned `true` first; otherwise this returns an error.
+    pub fn set_cookies_for_profile(
+        &self,
+        profile: Option<&std::path::Path>,
+        cookies: &[crate::CookieSpec],
+    ) -> crate::Result<usize> {
+        use cef::{ImplCookieManager as _, ImplRequestContext as _};
 
         if !self.0.started.get() {
             return Err(Error::Backend("set_cookies() called before start()".into()));
         }
-        let manager = cef::cookie_manager_get_global_manager(None)
-            .ok_or_else(|| Error::Backend("no cookie store".into()))?;
+        let manager = match profile {
+            None => cef::cookie_manager_get_global_manager(None)
+                .ok_or_else(|| Error::Backend("no cookie store".into()))?,
+            Some(path) => {
+                let context = PROFILES.with(|profiles| {
+                    let profiles = profiles.borrow();
+                    let found = profiles.get(path)?;
+                    found
+                        .loaded
+                        .load(Ordering::Acquire)
+                        .then(|| found.context.clone())
+                });
+                let context = context.ok_or_else(|| {
+                    Error::Backend(format!("profile not ready: {}", path.display()))
+                })?;
+                context
+                    .cookie_manager(None)
+                    .ok_or_else(|| Error::Backend("no cookie store for profile".into()))?
+            }
+        };
         let mut accepted = 0;
         for spec in cookies {
             let cookie = cef_cookie(spec);
@@ -715,14 +749,12 @@ impl Webview {
         let shared = Shared::new(options.url.clone());
         // Provisional size until layout runs. CEF refuses to create a browser
         // with a zero-sized view.
-        shared.set_layout(
-            Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window.viewport_size(),
-            },
-            window.scale_factor(),
-            None,
-        );
+        let initial_bounds = options.initial_bounds.unwrap_or(Bounds {
+            origin: point(px(0.), px(0.)),
+            size: window.viewport_size(),
+        });
+        shared.set_layout(initial_bounds, window.scale_factor(), None);
+        sync_screen_metrics(&shared, window, cx);
 
         let parent_view = if options.windowed {
             let parent = native::parent_view(window);
@@ -842,6 +874,9 @@ impl Webview {
             }
         }
         if options.hidden {
+            if parent_view.is_none() {
+                shared.set_osr_hidden(true);
+            }
             if let Some(host) = shared.host() {
                 host.was_hidden(1);
             }
@@ -1459,7 +1494,79 @@ impl Webview {
         }
         if self.shared.is_windowed() {
             self.shared.request_native_hidden(hidden);
+        } else {
+            self.shared.set_osr_hidden(hidden);
         }
+    }
+
+    /// Retains the current off-screen accelerated frame's `IOSurface` in O(1)
+    /// for zero-copy background encoding. Returns `None` if this view is
+    /// windowed or has not received an accelerated frame yet.
+    pub fn capture_osr_frame(&self) -> Option<capture::OsrFrameHandle> {
+        if self.shared.is_windowed() {
+            return None;
+        }
+        let scale = self.shared.scale_factor();
+        self.shared.with_frame(|frame| match frame {
+            Some(Frame::Accelerated(pixel_buffer)) => {
+                capture::OsrFrameHandle::from_pixel_buffer(pixel_buffer, scale)
+            }
+            _ => None,
+        })
+    }
+
+    /// Marks the off-screen view active, wakes it from hidden state if needed,
+    /// and immediately triggers an external begin-frame.
+    pub fn pulse_osr_frame(&self) {
+        self.mark_osr_active();
+        if self.shared.is_windowed() {
+            return;
+        }
+        if let Some(host) = self.host() {
+            if self.shared.osr_hidden() {
+                host.was_hidden(0);
+                self.shared.set_osr_hidden(false);
+            }
+            host.send_external_begin_frame();
+        }
+    }
+
+    /// Sets the off-screen hidden state directly on `BrowserHost` without
+    /// touching windowed native views.
+    pub fn set_osr_hidden(&self, hidden: bool) {
+        if self.shared.is_windowed() {
+            return;
+        }
+        self.shared.set_osr_hidden(hidden);
+        if let Some(host) = self.host() {
+            host.was_hidden(hidden as _);
+        }
+    }
+
+    /// Refreshes the off-screen activity timestamp so the message pump stays
+    /// at 60Hz while an agent is actively interacting with the tab.
+    pub fn mark_osr_active(&self) {
+        self.shared.note_activity();
+        pump::schedule(0.);
+    }
+
+    /// Lazily attaches and returns this tab's per-tab in-process CEF FFI
+    /// DevTools transport. Returns `None` if no Chromium browser is attached.
+    pub fn devtools_ffi(&self) -> Option<Arc<devtools_ffi::DevToolsFfi>> {
+        self.shared.devtools_ffi()
+    }
+
+    /// Returns this tab's direct browser-to-renderer IPC bridge for fast-path
+    /// DOM extraction and interaction.
+    pub fn renderer_bridge(&self) -> Arc<renderer_bridge::RendererBridge> {
+        self.shared.renderer_bridge()
+    }
+
+    /// Returns up to the last `limit` console messages captured natively via
+    /// CEF's `DisplayHandler::on_console_message` in chronological order.
+    /// When `clear` is true, empties the ring buffer after copying.
+    pub fn console_logs(&self, clear: bool, limit: usize) -> Vec<crate::ConsoleLogEntry> {
+        self.shared.console_logs(clear, limit)
     }
 
     /// Windowed: keeps the page at least `size`, or lets it follow the layout
@@ -1889,6 +1996,7 @@ impl Element for WebviewSurface {
         self.shared.set_window(window.window_handle());
         self.shared
             .set_layout(bounds, window.scale_factor(), native::parent_view(window));
+        sync_screen_metrics(&self.shared, window, cx);
         if let Some(child) = child.as_mut() {
             child.prepaint(window, cx);
         }
@@ -1946,6 +2054,33 @@ impl IntoElement for WebviewSurface {
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+/// Converts GPUI DIP bounds to a CEF integer rectangle.
+fn bounds_to_cef_rect(bounds: Bounds<Pixels>) -> cef::Rect {
+    cef::Rect {
+        x: f32::from(bounds.origin.x).round() as i32,
+        y: f32::from(bounds.origin.y).round() as i32,
+        width: f32::from(bounds.size.width).round() as i32,
+        height: f32::from(bounds.size.height).round() as i32,
+    }
+}
+
+/// Pushes current display and host-window screen rectangles into [`Shared`]
+/// and notifies CEF when off-screen metrics change on a live browser.
+fn sync_screen_metrics(shared: &Shared, window: &Window, cx: &App) {
+    let display = window.display(cx).map(|d| {
+        (
+            bounds_to_cef_rect(d.bounds()),
+            bounds_to_cef_rect(d.visible_bounds()),
+        )
+    });
+    let window_rect = Some(bounds_to_cef_rect(window.bounds()));
+    if shared.set_screen_metrics(display, window_rect) && !shared.is_windowed() {
+        if let Some(host) = shared.host() {
+            host.notify_screen_info_changed();
+        }
     }
 }
 

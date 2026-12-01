@@ -47,6 +47,10 @@ pub(super) struct SettingsWindow {
 
 /// Shows the settings, at `url`, over the window whose place is `around`.
 pub(super) fn show(url: String, around: Option<(Bounds<Pixels>, Option<DisplayId>)>, cx: &mut App) {
+    let tab = url
+        .split_once('#')
+        .map(|(_, hash)| hash.to_string())
+        .filter(|hash| !hash.is_empty());
     let open = cx.try_global::<Open>().and_then(|open| open.0);
     if let Some(open) = open {
         let there = open.update(cx, |this, window, cx| {
@@ -54,6 +58,9 @@ pub(super) fn show(url: String, around: Option<(Bounds<Pixels>, Option<DisplayId
             window.focus(&this.page.focus_handle(cx), cx);
         });
         if there.is_ok() {
+            if let Some(tab) = tab {
+                super::pages::post_settings_tab(&tab, cx);
+            }
             return;
         }
     }
