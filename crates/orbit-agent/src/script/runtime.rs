@@ -864,6 +864,14 @@ mod tests {
                             "text": "Clicked",
                         }),
                     ),
+                    "upload" | "downloads" | "wait_for_download" | "mouse" | "drag_and_drop"
+                    | "press" => Reply::ok(
+                        req.id,
+                        json!({
+                            "method": req.method,
+                            "params": req.params,
+                        }),
+                    ),
                     other => Reply::error(
                         req.id,
                         Error::new(code::UNKNOWN_METHOD, format!("unknown {other}")),
@@ -1156,6 +1164,161 @@ mod tests {
         assert_eq!(
             out.value["roundtrip"],
             json!({ "tab": "t42", "refs": ["e1", "e2"] })
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sdk_phase_7a_methods_forward_expected_payloads() {
+        let (_folder, client, server) = connect_mock("sdk-phase-7a");
+        let mgr = SessionManager::new();
+
+        let code = r#"
+            const page = await orbit.open("https://example.com");
+            const upByRef = await page.upload("@e5", "/tmp/a.txt", { then_snapshot: true });
+            const upByRefArr = await page.setFiles("e6", ["/tmp/a.txt", "/tmp/b.txt"]);
+            const upChooser = await page.upload(["/tmp/c.txt"], { then_snapshot: false });
+            const dls = await orbit.downloads({ limit: 5, active_only: true });
+            const waitDl = await page.waitForDownload({ save_as: "/tmp/out", timeout_ms: 5000, since_key: 2 });
+            const mClick = await page.mouseClick(10, 20, { button: "right", double: true });
+            const mMove = await page.mouseMove(30, 40);
+            const mDown = await page.mouseDown(50, 60);
+            const mUp = await page.mouseUp(50, 60);
+            const mWheel = await page.mouseWheel(70, 80, 12, -120);
+            const dndRefs = await page.dragAndDrop("@e1", "e2", { steps: 5 });
+            const dndCoords = await page.dragAndDrop({ x: 1, y: 2 }, { x: 100, y: 200 });
+            const kDown = await page.keyDown("Shift");
+            const kUp = await page.keyUp("Shift", ["control"]);
+            return {
+                upByRef,
+                upByRefArr,
+                upChooser,
+                dls,
+                waitDl,
+                mClick,
+                mMove,
+                mDown,
+                mUp,
+                mWheel,
+                dndRefs,
+                dndCoords,
+                kDown,
+                kUp,
+            };
+        "#;
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: code.into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            out.value["upByRef"],
+            json!({
+                "method": "upload",
+                "params": { "tab": "t42", "ref": "e5", "files": ["/tmp/a.txt"], "then_snapshot": true }
+            })
+        );
+        assert_eq!(
+            out.value["upByRefArr"],
+            json!({
+                "method": "upload",
+                "params": { "tab": "t42", "ref": "e6", "files": ["/tmp/a.txt", "/tmp/b.txt"] }
+            })
+        );
+        assert_eq!(
+            out.value["upChooser"],
+            json!({
+                "method": "upload",
+                "params": { "tab": "t42", "files": ["/tmp/c.txt"], "then_snapshot": false }
+            })
+        );
+        assert_eq!(
+            out.value["dls"],
+            json!({
+                "method": "downloads",
+                "params": { "limit": 5, "active_only": true }
+            })
+        );
+        assert_eq!(
+            out.value["waitDl"],
+            json!({
+                "method": "wait_for_download",
+                "params": { "tab": "t42", "save_as": "/tmp/out", "timeout_ms": 5000, "since_key": 2 }
+            })
+        );
+        assert_eq!(
+            out.value["mClick"],
+            json!({
+                "method": "mouse",
+                "params": { "tab": "t42", "action": "click", "x": 10, "y": 20, "button": "right", "double": true }
+            })
+        );
+        assert_eq!(
+            out.value["mMove"],
+            json!({
+                "method": "mouse",
+                "params": { "tab": "t42", "action": "move", "x": 30, "y": 40 }
+            })
+        );
+        assert_eq!(
+            out.value["mDown"],
+            json!({
+                "method": "mouse",
+                "params": { "tab": "t42", "action": "down", "x": 50, "y": 60 }
+            })
+        );
+        assert_eq!(
+            out.value["mUp"],
+            json!({
+                "method": "mouse",
+                "params": { "tab": "t42", "action": "up", "x": 50, "y": 60 }
+            })
+        );
+        assert_eq!(
+            out.value["mWheel"],
+            json!({
+                "method": "mouse",
+                "params": { "tab": "t42", "action": "wheel", "x": 70, "y": 80, "delta_x": 12, "delta_y": -120 }
+            })
+        );
+        assert_eq!(
+            out.value["dndRefs"],
+            json!({
+                "method": "drag_and_drop",
+                "params": { "tab": "t42", "source_ref": "e1", "target_ref": "e2", "steps": 5 }
+            })
+        );
+        assert_eq!(
+            out.value["dndCoords"],
+            json!({
+                "method": "drag_and_drop",
+                "params": { "tab": "t42", "source_x": 1, "source_y": 2, "target_x": 100, "target_y": 200 }
+            })
+        );
+        assert_eq!(
+            out.value["kDown"],
+            json!({
+                "method": "press",
+                "params": { "tab": "t42", "key": "Shift", "action": "down" }
+            })
+        );
+        assert_eq!(
+            out.value["kUp"],
+            json!({
+                "method": "press",
+                "params": { "tab": "t42", "key": "Shift", "action": "up", "modifiers": ["control"] }
+            })
         );
 
         mgr.close_all();

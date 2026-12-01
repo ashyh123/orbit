@@ -100,6 +100,8 @@
 
   const elGetBoundingClientRect = ElProto.getBoundingClientRect;
   const elGetAttribute = ElProto.getAttribute;
+  const elSetAttribute = ElProto.setAttribute;
+  const elRemoveAttribute = ElProto.removeAttribute;
   const elHasAttribute = ElProto.hasAttribute;
   const elMatches = ElProto.matches;
   const elScrollIntoView = ElProto.scrollIntoView;
@@ -150,6 +152,7 @@
   const getInputValue = findGetter(InputProto, 'value');
   const setInputValue = findSetter(InputProto, 'value');
   const getInputType = findGetter(InputProto, 'type');
+  const getInputMultiple = findGetter(InputProto, 'multiple');
   const getInputChecked = findGetter(InputProto, 'checked');
   const getInputDisabled = findGetter(InputProto, 'disabled');
   const getInputRequired = findGetter(InputProto, 'required');
@@ -1324,6 +1327,47 @@
     };
   }
 
+  // --- Op 6: mark_file_input ---
+  function opMarkFileInput(params) {
+    const el = lookupNode(params.node_id);
+    if (!el || !isElConnected(el)) {
+      return { ok: false, error: 'stale_ref' };
+    }
+    const tag = lower(getTag(el));
+    const type = lower(getAttr(el, 'type') || (getInputType ? call(getInputType, el) : ''));
+    if (tag !== 'input' || type !== 'file') {
+      return { ok: false, error: 'Target element is not <input type="file">.' };
+    }
+    const token = String(params.token || '');
+    if (elSetAttribute) {
+      call(elSetAttribute, el, 'data-orbit-upload', token);
+    } else {
+      el.setAttribute('data-orbit-upload', token);
+    }
+    let multiple = false;
+    try {
+      multiple = Boolean(getInputMultiple ? call(getInputMultiple, el) : el.multiple);
+    } catch (_) {
+      multiple = false;
+    }
+    return { ok: true, multiple: multiple };
+  }
+
+  // --- Op 7: unmark_file_input ---
+  function opUnmarkFileInput(params) {
+    const el = lookupNode(params.node_id);
+    if (el && isElConnected(el)) {
+      try {
+        if (elRemoveAttribute) {
+          call(elRemoveAttribute, el, 'data-orbit-upload');
+        } else {
+          el.removeAttribute('data-orbit-upload');
+        }
+      } catch (_) {}
+    }
+    return { ok: true };
+  }
+
   // --- Dispatcher ---
   return function handle(op, paramsJson) {
     try {
@@ -1340,6 +1384,10 @@
         result = opVerifyValue(params || {});
       } else if (op === 'select') {
         result = opSelect(params || {});
+      } else if (op === 'mark_file_input') {
+        result = opMarkFileInput(params || {});
+      } else if (op === 'unmark_file_input') {
+        result = opUnmarkFileInput(params || {});
       } else {
         result = { ok: false, error: 'Unknown agent op: ' + op };
       }

@@ -94,6 +94,13 @@ pub struct ScreenshotOutput {
     pub bytes: usize,
 }
 
+/// Metadata for an intercepted native file chooser dialog (`Page.fileChooserOpened`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingFileChooser {
+    pub backend_node_id: Option<i64>,
+    pub mode: String,
+}
+
 /// Metadata for an attached out-of-process iframe (OOPIF) child target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChildFrame {
@@ -116,6 +123,7 @@ struct TabState {
     network_logs: VecDeque<Value>,
     pending_dialog: Option<Value>,
     file_chooser_count: u64,
+    last_file_chooser: Option<PendingFileChooser>,
     child_frames: HashMap<String, ChildFrame>,
 }
 
@@ -134,6 +142,7 @@ impl TabState {
             network_logs: VecDeque::with_capacity(MAX_LOGS),
             pending_dialog: None,
             file_chooser_count: 0,
+            last_file_chooser: None,
             child_frames: HashMap::new(),
         }
     }
@@ -156,6 +165,7 @@ impl TabState {
                 let is_main = frame.get("parentId").and_then(Value::as_str).is_none();
                 if is_main {
                     self.nav_seq = self.nav_seq.wrapping_add(1);
+                    self.last_file_chooser = None;
                     if let Some(loader) = frame.get("loaderId").and_then(Value::as_str) {
                         self.loader_id = Some(loader.to_string());
                     }
@@ -280,6 +290,13 @@ impl TabState {
             }
             "Page.fileChooserOpened" => {
                 self.file_chooser_count = self.file_chooser_count.wrapping_add(1);
+                self.last_file_chooser = Some(PendingFileChooser {
+                    backend_node_id: event.params["backendNodeId"].as_i64(),
+                    mode: event.params["mode"]
+                        .as_str()
+                        .unwrap_or("selectSingle")
+                        .to_string(),
+                });
                 true
             }
             "Target.attachedToTarget" => {
@@ -446,6 +463,7 @@ impl TabSession {
 /// Process-wide pool of persistent per-target DevTools sessions.
 static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<TabSession>>>> = OnceLock::new();
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_UPLOAD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 fn sessions_pool() -> &'static Mutex<HashMap<String, Arc<TabSession>>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1230,7 +1248,11 @@ impl Page {
 
     /// The middle of an element in `child_session` (or the main frame when
     /// `None`), after bringing it into view.
-    fn middle_of_in(&self, child_session: Option<&str>, node: i64) -> Result<(f64, f64), Trouble> {
+    pub fn middle_of_in(
+        &self,
+        child_session: Option<&str>,
+        node: i64,
+    ) -> Result<(f64, f64), Trouble> {
         self.call_on(
             child_session,
             "DOM.scrollIntoViewIfNeeded",
@@ -1660,12 +1682,128 @@ impl Page {
             view["clientWidth"].as_f64().unwrap_or(800.) / 2.,
             view["clientHeight"].as_f64().unwrap_or(600.) / 2.,
         );
+        self.scroll_at(middle, dx, dy)
+    }
+
+    /// Dispatches a `mouseWheel` event at viewport coordinates `at`.
+    pub fn scroll_at(&self, at: (f64, f64), dx: f64, dy: f64) -> Result<(), Trouble> {
         Ok(self.mouse_in(
             None,
             "mouseWheel",
-            middle,
+            at,
             json!({ "deltaX": dx, "deltaY": dy }),
         )?)
+    }
+
+    /// Dispatches a low-level mouse action (`click`, `move`, `down`, `up`, or
+    /// `wheel`) at viewport CSS coordinates `at`.
+    pub fn mouse_action(
+        &self,
+        action: &str,
+        at: (f64, f64),
+        button: &str,
+        double: bool,
+        delta: (f64, f64),
+        modifiers: &[String],
+    ) -> Result<(), Trouble> {
+        let mods = modifiers_bitmask(modifiers);
+        let buttons = button_bitmask(button);
+        match action {
+            "click" => {
+                self.mouse_in(None, "mouseMoved", at, json!({ "modifiers": mods }))?;
+                for count in 1..=if double { 2 } else { 1 } {
+                    self.mouse_in(
+                        None,
+                        "mousePressed",
+                        at,
+                        json!({
+                            "button": button,
+                            "buttons": buttons,
+                            "clickCount": count,
+                            "modifiers": mods,
+                        }),
+                    )?;
+                    self.mouse_in(
+                        None,
+                        "mouseReleased",
+                        at,
+                        json!({
+                            "button": button,
+                            "buttons": 0,
+                            "clickCount": count,
+                            "modifiers": mods,
+                        }),
+                    )?;
+                }
+                Ok(())
+            }
+            "move" => Ok(self.mouse_in(None, "mouseMoved", at, json!({ "modifiers": mods }))?),
+            "down" => Ok(self.mouse_in(
+                None,
+                "mousePressed",
+                at,
+                json!({
+                    "button": button,
+                    "buttons": buttons,
+                    "clickCount": 1,
+                    "modifiers": mods,
+                }),
+            )?),
+            "up" => Ok(self.mouse_in(
+                None,
+                "mouseReleased",
+                at,
+                json!({
+                    "button": button,
+                    "buttons": 0,
+                    "clickCount": 1,
+                    "modifiers": mods,
+                }),
+            )?),
+            "wheel" => Ok(self.mouse_in(
+                None,
+                "mouseWheel",
+                at,
+                json!({
+                    "deltaX": delta.0,
+                    "deltaY": delta.1,
+                    "modifiers": mods,
+                }),
+            )?),
+            other => Err(Trouble::Failed(format!("Unknown mouse action: {other:?}"))),
+        }
+    }
+
+    /// Drags with the left mouse button from `start` to `end` in `steps`
+    /// linearly interpolated moves (clamped to `1..=50`).
+    pub fn drag_and_drop(
+        &self,
+        start: (f64, f64),
+        end: (f64, f64),
+        steps: usize,
+    ) -> Result<(), Trouble> {
+        self.mouse_in(None, "mouseMoved", start, json!({}))?;
+        self.mouse_in(
+            None,
+            "mousePressed",
+            start,
+            json!({ "button": "left", "buttons": 1, "clickCount": 1 }),
+        )?;
+        for point in interpolate_drag_points(start, end, steps) {
+            self.mouse_in(
+                None,
+                "mouseMoved",
+                point,
+                json!({ "button": "left", "buttons": 1 }),
+            )?;
+        }
+        self.mouse_in(
+            None,
+            "mouseReleased",
+            end,
+            json!({ "button": "left", "buttons": 0, "clickCount": 1 }),
+        )?;
+        Ok(())
     }
 
     /// Types into an element, or into whatever has the keyboard.
@@ -1708,7 +1846,18 @@ impl Page {
 
     /// Presses a key, with modifiers held.
     pub fn press(&self, key: &str, modifiers: &[String]) -> Result<(), Trouble> {
-        self.press_in(None, key, modifiers)
+        self.press_action(key, modifiers, "press")
+    }
+
+    /// Presses (`"press"`), holds (`"down"`), or releases (`"up"`) a key, with
+    /// modifiers held.
+    pub fn press_action(
+        &self,
+        key: &str,
+        modifiers: &[String],
+        action: &str,
+    ) -> Result<(), Trouble> {
+        self.press_action_in(None, key, modifiers, action)
     }
 
     fn press_in(
@@ -1717,22 +1866,23 @@ impl Page {
         key: &str,
         modifiers: &[String],
     ) -> Result<(), Trouble> {
+        self.press_action_in(child_session, key, modifiers, "press")
+    }
+
+    fn press_action_in(
+        &self,
+        child_session: Option<&str>,
+        key: &str,
+        modifiers: &[String],
+        action: &str,
+    ) -> Result<(), Trouble> {
         let Some(key) = Key::named(key) else {
             return Err(Trouble::Failed(format!(
                 "There is no key called {key:?}. Use a name such as Enter, Escape, Tab, \
                  Backspace, ArrowDown, PageDown or Space, or a single character."
             )));
         };
-        let mut held = 0;
-        for modifier in modifiers {
-            held |= match modifier.as_str() {
-                "alt" => 1,
-                "control" => 2,
-                "meta" => 4,
-                "shift" => 8,
-                _ => 0,
-            };
-        }
+        let held = modifiers_bitmask(modifiers);
         let mut event = json!({
             "key": key.key,
             "code": key.code,
@@ -1740,24 +1890,36 @@ impl Page {
             "nativeVirtualKeyCode": key.virtual_key,
             "modifiers": held,
         });
-        // With Control, Option or Command held, a key is a shortcut and
-        // writes nothing.
-        let writes = key.text.filter(|_| held & 0b111 == 0);
-        let down = match writes {
-            Some(text) => {
-                event["text"] = json!(text);
-                "keyDown"
+        match action {
+            "press" | "down" => {
+                // With Control, Option or Command held, a key is a shortcut and
+                // writes nothing.
+                let writes = key.text.filter(|_| held & 0b111 == 0);
+                let down = match writes {
+                    Some(text) => {
+                        event["text"] = json!(text);
+                        "keyDown"
+                    }
+                    None => "rawKeyDown",
+                };
+                event["type"] = json!(down);
+                self.call_on(child_session, "Input.dispatchKeyEvent", event.clone())?;
+                if action == "press" {
+                    event["type"] = json!("keyUp");
+                    if let Some(obj) = event.as_object_mut() {
+                        obj.remove("text");
+                    }
+                    self.call_on(child_session, "Input.dispatchKeyEvent", event)?;
+                }
+                Ok(())
             }
-            None => "rawKeyDown",
-        };
-        event["type"] = json!(down);
-        self.call_on(child_session, "Input.dispatchKeyEvent", event.clone())?;
-        event["type"] = json!("keyUp");
-        if let Some(event) = event.as_object_mut() {
-            event.remove("text");
+            "up" => {
+                event["type"] = json!("keyUp");
+                self.call_on(child_session, "Input.dispatchKeyEvent", event)?;
+                Ok(())
+            }
+            other => Err(Trouble::Failed(format!("Unknown press action: {other:?}"))),
         }
-        self.call_on(child_session, "Input.dispatchKeyEvent", event)?;
-        Ok(())
     }
 
     /// Chooses the options of a select element whose value or label is one
@@ -1994,6 +2156,18 @@ impl Page {
         frame_id: &str,
         node_id: u32,
     ) -> Result<(), Trouble> {
+        self.renderer_node_center(bridge, frame_id, node_id)
+            .map(|_| ())
+    }
+
+    /// Queries the center `(x, y)` of a renderer-tracked node via renderer
+    /// `"aim"` with `force: true` (scrolling it into view first).
+    pub fn renderer_node_center(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        frame_id: &str,
+        node_id: u32,
+    ) -> Result<(f64, f64), Trouble> {
         let params = json!({ "node_id": node_id, "force": true }).to_string();
         let payload = bridge
             .request_frame(frame_id, "aim", &params, Duration::from_secs(3))
@@ -2002,7 +2176,13 @@ impl Page {
         if resp["ok"].as_bool() != Some(true) {
             return Err(renderer_trouble(&resp, "renderer aim failed"));
         }
-        Ok(())
+        let x = resp["x"]
+            .as_f64()
+            .ok_or_else(|| Trouble::Failed("renderer aim missing x".into()))?;
+        let y = resp["y"]
+            .as_f64()
+            .ok_or_else(|| Trouble::Failed("renderer aim missing y".into()))?;
+        Ok((x, y))
     }
 
     /// One of the fixed questions this file asks a page.
@@ -2524,6 +2704,182 @@ impl Page {
             .pending_dialog
             .clone()
     }
+
+    /// Takes the most recently intercepted file chooser metadata, if any.
+    pub fn take_last_file_chooser(&self) -> Option<PendingFileChooser> {
+        self.session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_file_chooser
+            .take()
+    }
+
+    /// Attaches local files to a CDP backend `<input type="file">` node.
+    pub fn upload_files_to_node(
+        &self,
+        child_session: Option<&str>,
+        backend_node_id: i64,
+        files: &[String],
+    ) -> Result<(), Trouble> {
+        self.call_on(
+            child_session,
+            "DOM.setFileInputFiles",
+            json!({
+                "backendNodeId": backend_node_id,
+                "files": files,
+            }),
+        )
+        .map_err(gone_or_failed)?;
+        Ok(())
+    }
+
+    /// Attaches local files to a renderer-tracked `<input type="file">` node by
+    /// temporarily marking it with `data-orbit-upload`, resolving its CDP
+    /// `objectId` across open Shadow DOMs, and calling `DOM.setFileInputFiles`.
+    pub fn upload_files_to_renderer_node(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        frame_id: &str,
+        node_id: u32,
+        files: &[String],
+    ) -> Result<(), Trouble> {
+        let seq = NEXT_UPLOAD_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let token = format!("orbit-upload-{node_id}-{seq}");
+        let mark_params = json!({ "node_id": node_id, "token": token }).to_string();
+        let payload = bridge
+            .request_frame(
+                frame_id,
+                "mark_file_input",
+                &mark_params,
+                Duration::from_secs(3),
+            )
+            .map_err(Trouble::Failed)?;
+        let resp = parse_renderer_json(&payload.bytes)?;
+        if resp["ok"].as_bool() != Some(true) {
+            return Err(renderer_trouble(&resp, "renderer mark_file_input failed"));
+        }
+
+        let child_session = if frame_id != "main" && !frame_id.is_empty() && !payload.is_main {
+            self.resolve_oopif_session(frame_id, &payload.url)
+        } else {
+            None
+        };
+
+        let token_js = Value::from(token.as_str()).to_string();
+        let find_expr = format!(
+            "(() => {{
+                const token = {token_js};
+                const seen = new Set();
+                function search(root) {{
+                    if (!root || seen.has(root)) return null;
+                    seen.add(root);
+                    try {{
+                        const stack = [root];
+                        while (stack.length > 0) {{
+                            const cur = stack.pop();
+                            if (!cur) continue;
+                            if (cur.nodeType === 1) {{
+                                if (typeof cur.getAttribute === 'function' && cur.getAttribute('data-orbit-upload') === token) {{
+                                    return cur;
+                                }}
+                                if (cur.shadowRoot) {{
+                                    const found = search(cur.shadowRoot);
+                                    if (found) return found;
+                                }}
+                                if (cur.tagName === 'IFRAME' || cur.tagName === 'FRAME') {{
+                                    try {{
+                                        if (cur.contentDocument) {{
+                                            const found = search(cur.contentDocument);
+                                            if (found) return found;
+                                        }}
+                                    }} catch (_) {{}}
+                                }}
+                            }}
+                            const children = cur.children || cur.childNodes;
+                            if (children) {{
+                                for (let i = children.length - 1; i >= 0; i--) {{
+                                    stack.push(children[i]);
+                                }}
+                            }}
+                        }}
+                    }} catch (_) {{}}
+                    return null;
+                }}
+                return search(document);
+            }})()"
+        );
+
+        let eval_res = self.call_on(
+            child_session.as_deref(),
+            "Runtime.evaluate",
+            json!({
+                "expression": find_expr,
+                "returnByValue": false,
+            }),
+        );
+
+        // Always remove the temporary marker attribute before returning.
+        let unmark_params = json!({ "node_id": node_id }).to_string();
+        let _ = bridge.request_frame(
+            frame_id,
+            "unmark_file_input",
+            &unmark_params,
+            Duration::from_secs(2),
+        );
+
+        let answer = eval_res?;
+        if let Some(thrown) = answer.get("exceptionDetails") {
+            let why = thrown["exception"]["description"]
+                .as_str()
+                .or(thrown["text"].as_str())
+                .unwrap_or("failed to locate file input");
+            return Err(Trouble::Failed(why.to_string()));
+        }
+        let object_id = answer["result"]["objectId"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or(Trouble::Gone)?;
+
+        let set_res = self
+            .call_on(
+                child_session.as_deref(),
+                "DOM.setFileInputFiles",
+                json!({
+                    "objectId": object_id,
+                    "files": files,
+                }),
+            )
+            .map_err(gone_or_failed);
+
+        let _ = self.call_on(
+            child_session.as_deref(),
+            "Runtime.releaseObject",
+            json!({ "objectId": object_id }),
+        );
+
+        set_res.map(|_| ())
+    }
+
+    /// Attaches local files to the most recently intercepted file chooser.
+    pub fn upload_files_to_last_chooser(&self, files: &[String]) -> Result<(), Trouble> {
+        let Some(chooser) = self.take_last_file_chooser() else {
+            return Err(Trouble::Failed(
+                "No intercepted file chooser is pending. Click an upload button first or pass \
+                 `ref` to an <input type=\"file\">."
+                    .into(),
+            ));
+        };
+        let Some(backend_node_id) = chooser.backend_node_id else {
+            return Err(Trouble::Failed(
+                "The intercepted file chooser did not report a file input element. Pass `ref` \
+                 to the <input type=\"file\"> instead."
+                    .into(),
+            ));
+        };
+        self.upload_files_to_node(None, backend_node_id, files)
+    }
 }
 
 /// What `wait` waits for.
@@ -2544,7 +2900,7 @@ fn parse_renderer_json(bytes: &[u8]) -> Result<Value, Trouble> {
 }
 
 fn renderer_trouble(resp: &Value, default_msg: &str) -> Trouble {
-    if resp["gone"].as_bool() == Some(true) {
+    if resp["gone"].as_bool() == Some(true) || resp["error"].as_str() == Some("stale_ref") {
         return Trouble::Gone;
     }
     if let Some(cover) = resp["covered"].as_str() {
@@ -2552,6 +2908,88 @@ fn renderer_trouble(resp: &Value, default_msg: &str) -> Trouble {
     }
     let msg = resp["error"].as_str().unwrap_or(default_msg);
     Trouble::Failed(msg.to_string())
+}
+
+fn modifiers_bitmask(modifiers: &[String]) -> i64 {
+    let mut held = 0;
+    for modifier in modifiers {
+        held |= match modifier.to_ascii_lowercase().as_str() {
+            "alt" | "option" | "opt" => 1,
+            "control" | "ctrl" => 2,
+            "meta" | "command" | "cmd" => 4,
+            "shift" => 8,
+            _ => 0,
+        };
+    }
+    held
+}
+
+fn button_bitmask(button: &str) -> i64 {
+    match button {
+        "left" => 1,
+        "right" => 2,
+        "middle" => 4,
+        _ => 1,
+    }
+}
+
+fn interpolate_drag_points(start: (f64, f64), end: (f64, f64), steps: usize) -> Vec<(f64, f64)> {
+    let steps = steps.clamp(1, 50);
+    (1..=steps)
+        .map(|i| {
+            let t = i as f64 / steps as f64;
+            (
+                start.0 + (end.0 - start.0) * t,
+                start.1 + (end.1 - start.1) * t,
+            )
+        })
+        .collect()
+}
+
+fn normalize_modifier(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "control" | "ctrl" | "controlormeta" | "ctrlormeta" => "control".to_string(),
+        "shift" => "shift".to_string(),
+        "alt" | "option" | "opt" => "alt".to_string(),
+        "meta" | "command" | "cmd" => "meta".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Expands a key combo string such as `"Shift+ArrowDown"`, `"Control+a"`, or
+/// `"ControlOrMeta+a"` into `(key, modifiers)`, merging any `extra_modifiers`.
+/// Bare `"+"` stays `"+"`; `"meta"` / `"command"` / `"cmd"` are preserved so
+/// `is_browser_shortcut` continues to refuse browser shortcuts.
+pub fn parse_key_combo(raw_key: &str, extra_modifiers: &[String]) -> (String, Vec<String>) {
+    let mut modifiers: Vec<String> = Vec::new();
+    let mut push_mod = |m: &str| {
+        let norm = normalize_modifier(m);
+        if !norm.is_empty() && !modifiers.iter().any(|existing| existing == &norm) {
+            modifiers.push(norm);
+        }
+    };
+
+    let key = if raw_key == "+" {
+        "+".to_string()
+    } else if let Some(prefix) = raw_key.strip_suffix("++") {
+        for part in prefix.split('+') {
+            push_mod(part);
+        }
+        "+".to_string()
+    } else if raw_key.contains('+') {
+        let parts: Vec<&str> = raw_key.split('+').collect();
+        for part in &parts[..parts.len() - 1] {
+            push_mod(part);
+        }
+        parts[parts.len() - 1].to_string()
+    } else {
+        raw_key.to_string()
+    };
+
+    for m in extra_modifiers {
+        push_mod(m);
+    }
+    (key, modifiers)
 }
 
 fn parse_renderer_rect(resp: &Value) -> Result<(f64, f64, f64, f64), Trouble> {
@@ -2773,6 +3211,12 @@ impl Key {
             "PageDown" => plain("PageDown", "PageDown", 34, None),
             "End" => plain("End", "End", 35, None),
             "Home" => plain("Home", "Home", 36, None),
+            "Shift" | "ShiftLeft" => plain("Shift", "ShiftLeft", 16, None),
+            "ShiftRight" => plain("Shift", "ShiftRight", 16, None),
+            "Control" | "ControlLeft" | "Ctrl" => plain("Control", "ControlLeft", 17, None),
+            "ControlRight" => plain("Control", "ControlRight", 17, None),
+            "Alt" | "AltLeft" | "Option" => plain("Alt", "AltLeft", 18, None),
+            "AltRight" => plain("Alt", "AltRight", 18, None),
             _ => {
                 let mut characters = name.chars();
                 let (Some(character), None) = (characters.next(), characters.next()) else {
@@ -3282,5 +3726,105 @@ mod tests {
 
         let missing = json!({ "ok": true, "x": 50.0, "y": 60.0 });
         assert!(parse_renderer_rect(&missing).is_err());
+    }
+
+    #[test]
+    fn parse_key_combo_expands_modifiers_and_preserves_plus_and_meta() {
+        assert_eq!(
+            parse_key_combo("Shift+ArrowDown", &[]),
+            ("ArrowDown".into(), vec!["shift".into()])
+        );
+        assert_eq!(
+            parse_key_combo("Control+a", &[]),
+            ("a".into(), vec!["control".into()])
+        );
+        assert_eq!(
+            parse_key_combo("ControlOrMeta+a", &[]),
+            ("a".into(), vec!["control".into()])
+        );
+        assert_eq!(
+            parse_key_combo("CtrlOrMeta+Shift+z", &["alt".into()]),
+            (
+                "z".into(),
+                vec!["control".into(), "shift".into(), "alt".into()]
+            )
+        );
+        assert_eq!(
+            parse_key_combo("Option+ArrowLeft", &[]),
+            ("ArrowLeft".into(), vec!["alt".into()])
+        );
+        assert_eq!(
+            parse_key_combo("Meta+w", &[]),
+            ("w".into(), vec!["meta".into()])
+        );
+        assert_eq!(
+            parse_key_combo("Command+t", &[]),
+            ("t".into(), vec!["meta".into()])
+        );
+        // Bare "+" stays "+" and "Shift++" keeps "+" as the key.
+        assert_eq!(parse_key_combo("+", &[]), ("+".into(), vec![]));
+        assert_eq!(
+            parse_key_combo("Shift++", &[]),
+            ("+".into(), vec!["shift".into()])
+        );
+        // Deduplicates overlapping extra modifiers.
+        assert_eq!(
+            parse_key_combo("Ctrl+a", &["control".into(), "shift".into()]),
+            ("a".into(), vec!["control".into(), "shift".into()])
+        );
+    }
+
+    #[test]
+    fn file_chooser_captured_and_cleared_on_main_frame_navigation() {
+        let mut st = TabState::new();
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+
+        assert!(st.last_file_chooser.is_none());
+        assert!(st.apply_event(&ev(
+            "Page.fileChooserOpened",
+            json!({ "backendNodeId": 42, "mode": "selectMultiple" }),
+        )));
+        assert_eq!(st.file_chooser_count, 1);
+        assert_eq!(
+            st.last_file_chooser,
+            Some(PendingFileChooser {
+                backend_node_id: Some(42),
+                mode: "selectMultiple".into(),
+            })
+        );
+
+        // Subframe navigation does NOT clear last_file_chooser.
+        assert!(!st.apply_event(&ev(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "sub", "parentId": "main", "loaderId": "sub-1" } }),
+        )));
+        assert!(st.last_file_chooser.is_some());
+
+        // Main-frame navigation DOES clear last_file_chooser.
+        assert!(st.apply_event(&ev(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "main", "loaderId": "L2" } }),
+        )));
+        assert!(st.last_file_chooser.is_none());
+    }
+
+    #[test]
+    fn drag_interpolation_clamps_steps_and_ends_at_target() {
+        let pts = interpolate_drag_points((0.0, 0.0), (100.0, 200.0), 4);
+        assert_eq!(pts.len(), 4);
+        assert_eq!(pts[0], (25.0, 50.0));
+        assert_eq!(pts[1], (50.0, 100.0));
+        assert_eq!(pts[2], (75.0, 150.0));
+        assert_eq!(pts[3], (100.0, 200.0));
+
+        // Clamps 0 -> 1 and 100 -> 50.
+        let one = interpolate_drag_points((10.0, 20.0), (30.0, 40.0), 0);
+        assert_eq!(one, vec![(30.0, 40.0)]);
+        let fifty = interpolate_drag_points((0.0, 0.0), (50.0, 100.0), 100);
+        assert_eq!(fifty.len(), 50);
+        assert_eq!(*fifty.last().unwrap(), (50.0, 100.0));
     }
 }

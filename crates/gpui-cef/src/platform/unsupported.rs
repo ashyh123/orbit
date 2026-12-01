@@ -340,6 +340,9 @@ impl Webview {
     /// Not supported on this backend.
     pub fn download_to(&self, _url: &str, _path: &std::path::Path) {}
 
+    /// Not supported on this backend.
+    pub fn set_next_download_path(&self, _path: &std::path::Path) {}
+
     /// Nothing is ever loaded on this backend.
     pub fn page_security(&self) -> Option<crate::PageSecurity> {
         None

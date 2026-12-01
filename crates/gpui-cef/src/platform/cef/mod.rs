@@ -1444,6 +1444,11 @@ impl Webview {
         self.download(url);
     }
 
+    /// Sends the next download (of any URL) to `path` (file or directory).
+    pub fn set_next_download_path(&self, path: &std::path::Path) {
+        self.page.save_next_download_to(path);
+    }
+
     /// How the page on show got here. `None` before anything has loaded.
     pub fn page_security(&self) -> Option<crate::PageSecurity> {
         let entry = self.host()?.visible_navigation_entry()?;

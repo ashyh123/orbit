@@ -771,6 +771,89 @@
       return _call("press", params);
     }
 
+    keyDown(key, modifiers) {
+      return this.press(key, modifiers, { action: "down" });
+    }
+
+    keyUp(key, modifiers) {
+      return this.press(key, modifiers, { action: "up" });
+    }
+
+    mouse(action, x, y, opts = {}) {
+      return _call("mouse", {
+        tab: this.id,
+        action: String(action),
+        x: Number(x),
+        y: Number(y),
+        ...opts,
+      });
+    }
+
+    mouseClick(x, y, opts = {}) {
+      return this.mouse("click", x, y, opts);
+    }
+
+    mouseMove(x, y, opts = {}) {
+      return this.mouse("move", x, y, opts);
+    }
+
+    mouseDown(x, y, opts = {}) {
+      return this.mouse("down", x, y, opts);
+    }
+
+    mouseUp(x, y, opts = {}) {
+      return this.mouse("up", x, y, opts);
+    }
+
+    mouseWheel(x, y, deltaX = 0, deltaY = 0, opts = {}) {
+      return this.mouse("wheel", x, y, {
+        delta_x: Number(deltaX),
+        delta_y: Number(deltaY),
+        ...opts,
+      });
+    }
+
+    dragAndDrop(source, target, opts = {}) {
+      const params = { tab: this.id, ...opts };
+      if (source && typeof source === "object") {
+        params.source_x = Number(source.x);
+        params.source_y = Number(source.y);
+      } else if (source !== undefined && source !== null) {
+        params.source_ref = _normRef(source);
+      }
+      if (target && typeof target === "object") {
+        params.target_x = Number(target.x);
+        params.target_y = Number(target.y);
+      } else if (target !== undefined && target !== null) {
+        params.target_ref = _normRef(target);
+      }
+      return _call("drag_and_drop", params);
+    }
+
+    upload(refOrFiles, filesOrOpts, opts = {}) {
+      if (Array.isArray(refOrFiles)) {
+        return _call("upload", {
+          tab: this.id,
+          files: refOrFiles.map(String),
+          ...(filesOrOpts || {}),
+        });
+      }
+      return _call("upload", {
+        tab: this.id,
+        ref: _normRef(refOrFiles),
+        files: Array.isArray(filesOrOpts) ? filesOrOpts.map(String) : [String(filesOrOpts)],
+        ...(opts || {}),
+      });
+    }
+
+    setFiles(refOrFiles, filesOrOpts, opts = {}) {
+      return this.upload(refOrFiles, filesOrOpts, opts);
+    }
+
+    waitForDownload(opts = {}) {
+      return _call("wait_for_download", { tab: this.id, ...opts });
+    }
+
     scroll(opts = {}) {
       const params = { tab: this.id, ...opts };
       if (params.ref !== undefined) params.ref = _normRef(params.ref);
@@ -905,6 +988,10 @@
 
     spaces() {
       return _call("spaces", {});
+    },
+
+    downloads(opts = {}) {
+      return _call("downloads", opts);
     },
 
     switchSpace(space, reason) {

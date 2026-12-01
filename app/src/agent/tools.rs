@@ -6,18 +6,19 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 use base64::Engine as _;
 use gpui::{App, AsyncApp, Entity, WindowHandle};
-use gpui_cef::{devtools::DevToolsFfi, RendererBridge, Webview};
+use gpui_cef::{devtools::DevToolsFfi, DownloadState, RendererBridge, Webview};
 use orbit_agent::protocol::{code, Error, Request};
 use serde_json::{json, Value};
 
 use super::{
-    page::{Page, ScreenshotOptions, Trouble, Wait},
+    page::{parse_key_combo, Page, ScreenshotOptions, Trouble, Wait},
     snapshot::{self, Scope},
     Agents, Live,
 };
@@ -135,6 +136,8 @@ fn asked(method: &str, params: &Value) -> String {
         "space",
         "tab",
         "ref",
+        "source_ref",
+        "target_ref",
         "root",
         "scope",
         "key",
@@ -143,6 +146,7 @@ fn asked(method: &str, params: &Value) -> String {
         "selector",
         "method",
         "reason",
+        "save_as",
     ] {
         if let Some(value) = given(key) {
             parts.push(short(value));
@@ -152,6 +156,13 @@ fn asked(method: &str, params: &Value) -> String {
         if let Some(text) = given(key) {
             parts.push(format!("\"{}\"", short(text)));
         }
+    }
+    if let Some(files) = params.get("files").and_then(Value::as_array) {
+        parts.push(format!(
+            "({} file{})",
+            files.len(),
+            if files.len() == 1 { "" } else { "s" }
+        ));
     }
     if let Some(steps) = params.get("steps").and_then(Value::as_array) {
         parts.push(format!("({} steps)", steps.len()));
@@ -352,6 +363,11 @@ fn doing(method: &str) -> &'static str {
         "switch_space" => "Asking to change space",
         "take_over" => "Asking to take over window",
         "paste" => "Pasting text",
+        "upload" => "Uploading files",
+        "downloads" => "Listing downloads",
+        "wait_for_download" => "Waiting for a download",
+        "mouse" => "Moving the mouse",
+        "drag_and_drop" => "Dragging and dropping",
         "hand_off" => "Handing off to you",
         "wait_for_control" => "Waiting for you",
         _ => "Working",
@@ -409,6 +425,11 @@ pub fn does(method: &str) -> bool {
             | "switch_space"
             | "take_over"
             | "paste"
+            | "upload"
+            | "downloads"
+            | "wait_for_download"
+            | "mouse"
+            | "drag_and_drop"
             | "hand_off"
             | "wait_for_control"
             | "release"
@@ -455,6 +476,11 @@ async fn run(
         "switch_space" => switch_space(connection, params, cx).await,
         "take_over" => take_over(connection, params, cx).await,
         "paste" => paste(connection, params, cx).await,
+        "upload" => upload(connection, params, cx).await,
+        "downloads" => downloads_tool(connection, params, cx),
+        "wait_for_download" => wait_for_download(connection, params, cx).await,
+        "mouse" => mouse_tool(connection, params, cx).await,
+        "drag_and_drop" => drag_and_drop_tool(connection, params, cx).await,
         "hand_off" => hand_off(connection, params, cx).await,
         "wait_for_control" => wait_for_control(connection, params, cx).await,
         "release" => release(connection, params, cx),
@@ -2103,18 +2129,18 @@ async fn type_text(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result
     with_optional_snapshot(connection, tab, params, msg, cx).await
 }
 
-async fn press(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
-    let key = params
+fn parse_press_params(params: &Value) -> Result<(String, Vec<String>, String), Error> {
+    let raw_key = params
         .get("key")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             Error::new(
                 code::BAD_REQUEST,
                 "`key` is the key to press, such as Enter.",
             )
-        })?
-        .to_string();
-    let modifiers: Vec<String> = params
+        })?;
+    let raw_modifiers: Vec<String> = params
         .get("modifiers")
         .and_then(Value::as_array)
         .into_iter()
@@ -2122,6 +2148,17 @@ async fn press(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect();
+    let action = match params.get("action") {
+        None | Some(Value::Null) => "press".to_string(),
+        Some(Value::String(s)) if matches!(s.as_str(), "press" | "down" | "up") => s.clone(),
+        Some(other) => {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                format!("{other} is not valid for `action`. Use \"press\", \"down\", or \"up\"."),
+            ))
+        }
+    };
+    let (key, modifiers) = parse_key_combo(raw_key, &raw_modifiers);
     if is_browser_shortcut(&key, &modifiers) {
         return Err(Error::new(
             code::REFUSED,
@@ -2130,11 +2167,17 @@ async fn press(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
              `navigate` and `close_tab`.",
         ));
     }
+    Ok((key, modifiers, action))
+}
+
+async fn press(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let (key, modifiers, action) = parse_press_params(params)?;
     let ph = page_of(connection, params, cx).await?;
     let tab = ph.tab;
     let bridge = ph.bridge;
     let live = acting_on(connection, tab, cx)?;
     let pressed = key.clone();
+    let action_label = action.clone();
     let went = off_main(cx, move || {
         let page = attach_to_act(&ph.target, ph.ffi, &live)?;
         let before = match page.cached_loader_id() {
@@ -2142,13 +2185,19 @@ async fn press(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
             None => page.document().map_err(failed)?,
         };
         let before_nav_seq = page.nav_seq();
-        page.press(&key, &modifiers).map_err(trouble)?;
+        page.press_action(&key, &modifiers, &action)
+            .map_err(trouble)?;
         Ok(page.settle_after_action(&before, before_nav_seq, FOLLOW))
     })
     .await?;
     bridge.bump_dirty();
     let went = went.map_or(String::new(), |to| format!(" The page went to {to}."));
-    let msg = format!("Pressed {pressed}.{went}");
+    let verb = match action_label.as_str() {
+        "down" => "Held down",
+        "up" => "Released",
+        _ => "Pressed",
+    };
+    let msg = format!("{verb} {pressed}.{went}");
     with_optional_snapshot(connection, tab, params, msg, cx).await
 }
 
@@ -2176,6 +2225,45 @@ async fn scroll(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Va
         let name = el.called;
         let bridge = Arc::clone(&el.bridge);
         let live = acting_on(connection, tab, cx)?;
+        if let Some(direction) = params.get("direction").and_then(Value::as_str) {
+            let amount = params.get("amount").and_then(Value::as_f64).unwrap_or(600.);
+            let (dx, dy) = match direction {
+                "up" => (0., -amount),
+                "left" => (-amount, 0.),
+                "right" => (amount, 0.),
+                _ => (0., amount),
+            };
+            let outcome = off_main(cx, move || {
+                let page = attach_to_act(&el.target, el.ffi, &live)?;
+                check_document(&page, &el.document, &el.ref_name)?;
+                let at = match el.ref_target {
+                    RefTarget::Renderer {
+                        frame_id,
+                        node_id,
+                        frame_offset,
+                    } => {
+                        let (x, y) = page
+                            .renderer_node_center(&el.bridge, &frame_id, node_id)
+                            .map_err(trouble)?;
+                        (x + frame_offset.0, y + frame_offset.1)
+                    }
+                    RefTarget::Cdp {
+                        node,
+                        child_session,
+                    } => page
+                        .middle_of_in(child_session.as_deref(), node)
+                        .map_err(trouble)?,
+                };
+                page.scroll_at(at, dx, dy).map_err(trouble)?;
+                Ok(at)
+            })
+            .await;
+            let at = forget_if_stale(connection, tab, outcome, cx)?;
+            points(connection, at, false, cx);
+            bridge.bump_dirty();
+            let msg = format!("Scrolled {name} {direction} by {amount} pixels.");
+            return with_optional_snapshot(connection, tab, params, msg, cx).await;
+        }
         let outcome = off_main(cx, move || {
             let page = attach_to_act(&el.target, el.ffi, &live)?;
             check_document(&page, &el.document, &el.ref_name)?;
@@ -2741,6 +2829,606 @@ async fn paste(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
     Ok(json!({ "text": "Pasted." }))
 }
 
+fn parse_upload_files(params: &Value) -> Result<Vec<String>, Error> {
+    let arr = params
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "`files` must be an array of local file paths (or [] to clear).",
+            )
+        })?;
+    let mut resolved = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let raw = entry
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    code::BAD_REQUEST,
+                    "`files` entries must be non-empty file path strings.",
+                )
+            })?;
+        let canon = std::fs::canonicalize(raw).map_err(|e| {
+            Error::new(
+                code::BAD_REQUEST,
+                format!("File {raw:?} does not exist or cannot be accessed: {e}"),
+            )
+        })?;
+        if !canon.is_file() {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                format!("Path {raw:?} is not a regular file."),
+            ));
+        }
+        resolved.push(canon.to_string_lossy().into_owned());
+    }
+    Ok(resolved)
+}
+
+async fn upload(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let files = parse_upload_files(params)?;
+    let count = files.len();
+    if params.get("ref").is_some() {
+        let el = element(connection, params, cx).await?;
+        let tab = el.tab;
+        let name = el.called;
+        let bridge = Arc::clone(&el.bridge);
+        let live = acting_on(connection, tab, cx)?;
+        let outcome = off_main(cx, move || {
+            let page = attach_to_act(&el.target, el.ffi, &live)?;
+            check_document(&page, &el.document, &el.ref_name)?;
+            match el.ref_target {
+                RefTarget::Renderer {
+                    frame_id, node_id, ..
+                } => page
+                    .upload_files_to_renderer_node(&el.bridge, &frame_id, node_id, &files)
+                    .map_err(trouble),
+                RefTarget::Cdp {
+                    node,
+                    child_session,
+                } => page
+                    .upload_files_to_node(child_session.as_deref(), node, &files)
+                    .map_err(trouble),
+            }
+        })
+        .await;
+        forget_if_stale(connection, tab, outcome, cx)?;
+        bridge.bump_dirty();
+        let msg = if count == 0 {
+            format!("Cleared files on {name}.")
+        } else {
+            format!(
+                "Uploaded {count} file{} to {name}.",
+                if count == 1 { "" } else { "s" }
+            )
+        };
+        with_optional_snapshot(connection, tab, params, msg, cx).await
+    } else {
+        let ph = page_of(connection, params, cx).await?;
+        let tab = ph.tab;
+        let bridge = ph.bridge;
+        let live = acting_on(connection, tab, cx)?;
+        off_main(cx, move || {
+            attach_to_act(&ph.target, ph.ffi, &live)?
+                .upload_files_to_last_chooser(&files)
+                .map_err(trouble)
+        })
+        .await?;
+        bridge.bump_dirty();
+        let msg = if count == 0 {
+            "Cleared files on the intercepted file chooser.".to_string()
+        } else {
+            format!(
+                "Uploaded {count} file{} to the intercepted file chooser.",
+                if count == 1 { "" } else { "s" }
+            )
+        };
+        with_optional_snapshot(connection, tab, params, msg, cx).await
+    }
+}
+
+fn downloads_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    acting(connection, cx)?;
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .clamp(1, 200) as usize;
+    let active_only = params
+        .get("active_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (items, active_count, lines) = cx.update(|cx| {
+        let downloads = crate::downloads::Downloads::global(cx);
+        let list = downloads.read(cx).list();
+        let active_count = list
+            .items()
+            .iter()
+            .filter(|item| !item.private && item.is_active())
+            .count();
+        let mut items = Vec::new();
+        let mut lines = Vec::new();
+        for item in list
+            .items()
+            .iter()
+            .filter(|item| !item.private && (!active_only || item.is_active()))
+            .take(limit)
+        {
+            let name = item.name();
+            let path = item.path.to_string_lossy().into_owned();
+            let state = crate::downloads::state_name(item.state);
+            lines.push(format!("- [{}] {} ({}, {})", item.key, name, state, path));
+            items.push(json!({
+                "key": item.key,
+                "name": name,
+                "url": item.url,
+                "path": path,
+                "state": state,
+                "received": item.received,
+                "total": item.total,
+                "speed": item.speed,
+            }));
+        }
+        (items, active_count, lines)
+    });
+
+    let text = if lines.is_empty() {
+        "No downloads.".to_string()
+    } else {
+        lines.join("\n")
+    };
+    Ok(json!({
+        "downloads": items,
+        "count": items.len(),
+        "active": active_count,
+        "text": text,
+    }))
+}
+
+fn validate_save_as_path(raw: &str) -> Result<PathBuf, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "`save_as` must be a non-empty file or directory path.",
+        ));
+    }
+    let path = Path::new(trimmed);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "`save_as` must not contain parent directory (`..`) segments.",
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn parse_wait_for_download_params(
+    params: &Value,
+) -> Result<(Duration, Option<u64>, Option<PathBuf>), Error> {
+    let timeout_ms = params
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(30_000)
+        .clamp(100, 110_000);
+    let since_key = match params.get("since_key") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "`since_key` must be a non-negative integer.",
+            )
+        })?),
+    };
+    let save_as = match params.get("save_as") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(validate_save_as_path(s)?),
+        Some(_) => {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                "`save_as` must be a file or directory path string.",
+            ))
+        }
+    };
+    Ok((Duration::from_millis(timeout_ms), since_key, save_as))
+}
+
+async fn wait_for_download(
+    connection: u64,
+    params: &Value,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let (timeout, since_key, save_as) = parse_wait_for_download_params(params)?;
+    if let Some(ref dest) = save_as {
+        let ph = page_of(connection, params, cx).await?;
+        let _live = acting_on(connection, ph.tab, cx)?;
+        cx.update(|cx| ph.webview.read(cx).set_next_download_path(dest));
+    }
+
+    let (baseline_max, active_keys) = cx.update(|cx| {
+        let downloads = crate::downloads::Downloads::global(cx);
+        let list = downloads.read(cx).list();
+        let max_key = list.max_key();
+        let active: HashSet<u64> = list
+            .items()
+            .iter()
+            .filter(|item| !item.private && item.is_active())
+            .map(|item| item.key)
+            .collect();
+        (max_key, active)
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        acting(connection, cx)?;
+        let found = cx.update(|cx| {
+            let downloads = crate::downloads::Downloads::global(cx);
+            let list = downloads.read(cx).list();
+            for item in list.items() {
+                if item.private {
+                    continue;
+                }
+                let matches = match since_key {
+                    Some(since) => item.key > since,
+                    None => {
+                        baseline_max.is_none_or(|max| item.key > max)
+                            || active_keys.contains(&item.key)
+                    }
+                };
+                if !matches {
+                    continue;
+                }
+                match item.state {
+                    DownloadState::Complete => {
+                        let name = item.name();
+                        let path = item.path.to_string_lossy().into_owned();
+                        return Some(Ok(json!({
+                            "key": item.key,
+                            "name": name,
+                            "url": item.url,
+                            "path": path,
+                            "state": "complete",
+                            "received": item.received,
+                            "total": item.total,
+                            "text": format!("Downloaded {name} to {path} ({} bytes).", item.received),
+                        })));
+                    }
+                    DownloadState::Failed => {
+                        return Some(Err(failed(format!("Download failed: {}.", item.name()))));
+                    }
+                    DownloadState::Cancelled => {
+                        return Some(Err(failed(format!("Download cancelled: {}.", item.name()))));
+                    }
+                    DownloadState::InProgress | DownloadState::Paused => {}
+                }
+            }
+            None
+        });
+
+        if let Some(outcome) = found {
+            return outcome;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(failed("Timed out waiting for download.".into()));
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct MouseParams {
+    action: String,
+    x: f64,
+    y: f64,
+    button: String,
+    double: bool,
+    delta_x: f64,
+    delta_y: f64,
+    modifiers: Vec<String>,
+}
+
+fn parse_mouse_params(params: &Value) -> Result<MouseParams, Error> {
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "click" | "move" | "down" | "up" | "wheel"))
+        .ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "`action` must be one of: click, move, down, up, wheel.",
+            )
+        })?
+        .to_string();
+    let x = params
+        .get("x")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| Error::new(code::BAD_REQUEST, "`x` must be a finite number."))?;
+    let y = params
+        .get("y")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| Error::new(code::BAD_REQUEST, "`y` must be a finite number."))?;
+    let button = match params.get("button") {
+        None | Some(Value::Null) => "left".to_string(),
+        Some(Value::String(s)) if matches!(s.as_str(), "left" | "right" | "middle") => s.clone(),
+        Some(_) => {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                "`button` must be left, right, or middle.",
+            ))
+        }
+    };
+    let double = params
+        .get("double")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let delta_x = match params.get("delta_x") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| Error::new(code::BAD_REQUEST, "`delta_x` must be a finite number."))?,
+    };
+    let delta_y = match params.get("delta_y") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| Error::new(code::BAD_REQUEST, "`delta_y` must be a finite number."))?,
+    };
+    let modifiers: Vec<String> = params
+        .get("modifiers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    Ok(MouseParams {
+        action,
+        x,
+        y,
+        button,
+        double,
+        delta_x,
+        delta_y,
+        modifiers,
+    })
+}
+
+async fn mouse_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let mp = parse_mouse_params(params)?;
+    let ph = page_of(connection, params, cx).await?;
+    let tab = ph.tab;
+    let bridge = ph.bridge;
+    let live = acting_on(connection, tab, cx)?;
+    let action_label = mp.action.clone();
+    let at = (mp.x, mp.y);
+    points(
+        connection,
+        at,
+        mp.action == "click" || mp.action == "down",
+        cx,
+    );
+    off_main(cx, move || {
+        attach_to_act(&ph.target, ph.ffi, &live)?
+            .mouse_action(
+                &mp.action,
+                at,
+                &mp.button,
+                mp.double,
+                (mp.delta_x, mp.delta_y),
+                &mp.modifiers,
+            )
+            .map_err(trouble)
+    })
+    .await?;
+    bridge.bump_dirty();
+    let msg = format!("Mouse {action_label} at ({:.0}, {:.0}).", at.0, at.1);
+    with_optional_snapshot(connection, tab, params, msg, cx).await
+}
+
+#[derive(Debug, PartialEq)]
+enum DragEndpoint {
+    Ref(String),
+    Coords(f64, f64),
+}
+
+#[derive(Debug, PartialEq)]
+struct DragParams {
+    source: DragEndpoint,
+    target: DragEndpoint,
+    steps: usize,
+}
+
+fn parse_drag_endpoint(
+    params: &Value,
+    ref_key: &str,
+    x_key: &str,
+    y_key: &str,
+) -> Result<DragEndpoint, Error> {
+    if let Some(name) = params
+        .get(ref_key)
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(DragEndpoint::Ref(name.to_string()));
+    }
+    let x = params
+        .get(x_key)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let y = params
+        .get(y_key)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    match (x, y) {
+        (Some(x), Some(y)) => Ok(DragEndpoint::Coords(x, y)),
+        _ => Err(Error::new(
+            code::BAD_REQUEST,
+            format!("Provide either `{ref_key}` or finite `{x_key}` and `{y_key}`."),
+        )),
+    }
+}
+
+fn parse_drag_and_drop_params(params: &Value) -> Result<DragParams, Error> {
+    let source = parse_drag_endpoint(params, "source_ref", "source_x", "source_y")?;
+    let target = parse_drag_endpoint(params, "target_ref", "target_x", "target_y")?;
+    let steps = params
+        .get("steps")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 50) as usize;
+    Ok(DragParams {
+        source,
+        target,
+        steps,
+    })
+}
+
+fn lookup_ref_target(
+    connection: u64,
+    tab: u64,
+    ref_name: &str,
+    cx: &mut AsyncApp,
+) -> Result<(String, RefTarget), Error> {
+    let known = cx.update(|cx| {
+        let agent = cx.global::<Agents>().agents.get(&connection)?;
+        let refs = agent.refs.get(&tab)?;
+        let entry = refs.nodes.get(ref_name)?;
+        Some((refs.document.clone(), entry.target.clone()))
+    });
+    known.ok_or_else(|| {
+        Error::new(
+            code::STALE_REF,
+            format!("There is no ref {ref_name} from your latest snapshot of this tab. Take a snapshot first."),
+        )
+    })
+}
+
+enum ResolvedDragEndpoint {
+    Ref {
+        document: String,
+        ref_name: String,
+        target: RefTarget,
+    },
+    Coords(f64, f64),
+}
+
+fn resolve_drag_point(
+    page: &Page,
+    bridge: &RendererBridge,
+    endpoint: &ResolvedDragEndpoint,
+) -> Result<(f64, f64), Error> {
+    match endpoint {
+        ResolvedDragEndpoint::Coords(x, y) => Ok((*x, *y)),
+        ResolvedDragEndpoint::Ref {
+            document,
+            ref_name,
+            target,
+        } => {
+            check_document(page, document, ref_name)?;
+            match target {
+                RefTarget::Renderer {
+                    frame_id,
+                    node_id,
+                    frame_offset,
+                } => {
+                    let (x, y) = page
+                        .renderer_node_center(bridge, frame_id, *node_id)
+                        .map_err(trouble)?;
+                    Ok((x + frame_offset.0, y + frame_offset.1))
+                }
+                RefTarget::Cdp {
+                    node,
+                    child_session,
+                } => page
+                    .middle_of_in(child_session.as_deref(), *node)
+                    .map_err(trouble),
+            }
+        }
+    }
+}
+
+async fn drag_and_drop_tool(
+    connection: u64,
+    params: &Value,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let dp = parse_drag_and_drop_params(params)?;
+    let ph = page_of(connection, params, cx).await?;
+    let tab = ph.tab;
+    let bridge = Arc::clone(&ph.bridge);
+
+    let source = match dp.source {
+        DragEndpoint::Ref(ref_name) => {
+            let (document, target) = lookup_ref_target(connection, tab, &ref_name, cx)?;
+            ResolvedDragEndpoint::Ref {
+                document,
+                ref_name,
+                target,
+            }
+        }
+        DragEndpoint::Coords(x, y) => ResolvedDragEndpoint::Coords(x, y),
+    };
+    let target = match dp.target {
+        DragEndpoint::Ref(ref_name) => {
+            let (document, target) = lookup_ref_target(connection, tab, &ref_name, cx)?;
+            ResolvedDragEndpoint::Ref {
+                document,
+                ref_name,
+                target,
+            }
+        }
+        DragEndpoint::Coords(x, y) => ResolvedDragEndpoint::Coords(x, y),
+    };
+
+    let live = acting_on(connection, tab, cx)?;
+    let (start, end) = match (&source, &target) {
+        (ResolvedDragEndpoint::Coords(sx, sy), ResolvedDragEndpoint::Coords(tx, ty)) => {
+            ((*sx, *sy), (*tx, *ty))
+        }
+        _ => {
+            let target_id = ph.target.clone();
+            let ffi = ph.ffi.clone();
+            let bridge_bg = Arc::clone(&ph.bridge);
+            let live_bg = live.clone();
+            let outcome = off_main(cx, move || {
+                let page = attach_to_act(&target_id, ffi, &live_bg)?;
+                let start = resolve_drag_point(&page, &bridge_bg, &source)?;
+                let end = resolve_drag_point(&page, &bridge_bg, &target)?;
+                Ok((start, end))
+            })
+            .await;
+            forget_if_stale(connection, tab, outcome, cx)?
+        }
+    };
+
+    points(connection, start, true, cx);
+    let steps = dp.steps;
+    off_main(cx, move || {
+        attach_to_act(&ph.target, ph.ffi, &live)?
+            .drag_and_drop(start, end, steps)
+            .map_err(trouble)
+    })
+    .await?;
+    points(connection, end, false, cx);
+    bridge.bump_dirty();
+    let msg = format!(
+        "Dragged from ({:.0}, {:.0}) to ({:.0}, {:.0}).",
+        start.0, start.1, end.0, end.1
+    );
+    with_optional_snapshot(connection, tab, params, msg, cx).await
+}
+
 fn parse_hand_off_reason(params: &Value) -> Result<String, Error> {
     params
         .get("reason")
@@ -3299,5 +3987,198 @@ mod tests {
                 .code,
             code::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn phase7a_tools_are_registered_and_described() {
+        for tool in [
+            "upload",
+            "downloads",
+            "wait_for_download",
+            "mouse",
+            "drag_and_drop",
+        ] {
+            assert!(does(tool), "missing tool {tool}");
+            assert_ne!(doing(tool), "Working", "missing doing() label for {tool}");
+        }
+        assert!(
+            asked("upload", &json!({ "ref": "e3", "files": ["/a", "/b"] })).contains("(2 files)")
+        );
+        assert!(asked(
+            "drag_and_drop",
+            &json!({ "source_ref": "e1", "target_ref": "e2" })
+        )
+        .contains("e1 e2"));
+        assert!(
+            asked("wait_for_download", &json!({ "save_as": "/tmp/out.pdf" }))
+                .contains("/tmp/out.pdf")
+        );
+    }
+
+    #[test]
+    fn upload_validates_files_and_allows_empty_clear() {
+        assert_eq!(
+            parse_upload_files(&json!({})).unwrap_err().code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_upload_files(&json!({ "files": [] })).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_upload_files(&json!({ "files": [""] }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_upload_files(&json!({ "files": ["/nonexistent-orbit-upload-test-file.txt"] }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        // Directory is rejected as non-file.
+        let dir = std::env::temp_dir();
+        assert_eq!(
+            parse_upload_files(&json!({ "files": [dir.to_string_lossy()] }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        // Existing regular file succeeds and is canonicalized.
+        let file = dir.join(format!("orbit-upload-test-{}.txt", std::process::id()));
+        std::fs::write(&file, b"hello").unwrap();
+        let parsed = parse_upload_files(&json!({ "files": [file.to_string_lossy()] })).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0],
+            std::fs::canonicalize(&file).unwrap().to_string_lossy()
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn wait_for_download_validates_save_as_and_clamps_timeout() {
+        let (dur, since, save) = parse_wait_for_download_params(&json!({})).unwrap();
+        assert_eq!(dur, Duration::from_millis(30_000));
+        assert_eq!(since, None);
+        assert_eq!(save, None);
+
+        let (dur_low, _, _) = parse_wait_for_download_params(&json!({ "timeout_ms": 5 })).unwrap();
+        assert_eq!(dur_low, Duration::from_millis(100));
+        let (dur_high, since, save) = parse_wait_for_download_params(&json!({
+            "timeout_ms": 999_999,
+            "since_key": 7,
+            "save_as": "/tmp/report.csv",
+        }))
+        .unwrap();
+        assert_eq!(dur_high, Duration::from_millis(110_000));
+        assert_eq!(since, Some(7));
+        assert_eq!(save, Some(PathBuf::from("/tmp/report.csv")));
+
+        for bad in ["", "   ", "../escape.txt", "/tmp/../etc/passwd"] {
+            assert_eq!(
+                parse_wait_for_download_params(&json!({ "save_as": bad }))
+                    .unwrap_err()
+                    .code,
+                code::BAD_REQUEST,
+                "expected BAD_REQUEST for save_as={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn press_combo_shortcut_refusal_and_actions() {
+        // Refused combos
+        assert_eq!(
+            parse_press_params(&json!({ "key": "Meta+w" }))
+                .unwrap_err()
+                .code,
+            code::REFUSED
+        );
+        assert_eq!(
+            parse_press_params(&json!({ "key": "ControlOrMeta+Tab" }))
+                .unwrap_err()
+                .code,
+            code::REFUSED
+        );
+        // Invalid action
+        assert_eq!(
+            parse_press_params(&json!({ "key": "Enter", "action": "hold" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        // Allowed combos & actions
+        let (k, mods, act) =
+            parse_press_params(&json!({ "key": "Shift+ArrowDown", "action": "down" })).unwrap();
+        assert_eq!(k, "ArrowDown");
+        assert_eq!(mods, vec!["shift"]);
+        assert_eq!(act, "down");
+
+        let (k, mods, act) = parse_press_params(&json!({ "key": "ControlOrMeta+a" })).unwrap();
+        assert_eq!(k, "a");
+        assert_eq!(mods, vec!["control"]);
+        assert_eq!(act, "press");
+    }
+
+    #[test]
+    fn mouse_and_drag_and_drop_param_parsing() {
+        assert_eq!(
+            parse_mouse_params(&json!({ "action": "nope", "x": 1, "y": 2 }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_mouse_params(&json!({ "action": "click", "x": 1 }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_mouse_params(&json!({ "action": "click", "x": 10, "y": 20, "button": "side" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        let m = parse_mouse_params(&json!({
+            "action": "wheel",
+            "x": 120.5,
+            "y": 240.0,
+            "delta_x": -10,
+            "delta_y": 300,
+            "modifiers": ["shift"],
+        }))
+        .unwrap();
+        assert_eq!(m.action, "wheel");
+        assert_eq!((m.x, m.y), (120.5, 240.0));
+        assert_eq!(m.button, "left");
+        assert_eq!((m.delta_x, m.delta_y), (-10.0, 300.0));
+        assert_eq!(m.modifiers, vec!["shift"]);
+
+        // drag_and_drop
+        assert_eq!(
+            parse_drag_and_drop_params(&json!({ "source_ref": "e1" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_drag_and_drop_params(&json!({ "source_x": 10, "target_ref": "e2" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        let d = parse_drag_and_drop_params(&json!({
+            "source_ref": "@e1",
+            "target_x": 300,
+            "target_y": 400,
+            "steps": 999,
+        }))
+        .unwrap();
+        assert_eq!(d.source, DragEndpoint::Ref("e1".into()));
+        assert_eq!(d.target, DragEndpoint::Coords(300.0, 400.0));
+        assert_eq!(d.steps, 50);
     }
 }

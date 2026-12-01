@@ -13,7 +13,7 @@ not exist.
 
 - **The `orbit` CLI & MCP server** (`crates/orbit-agent/`):
   - `orbit mcp`: MCP server over stdio (`initialize`, `tools/list`,
-    `tools/call`, `ping`, `notifications/cancelled`) exposing 28 tools plus
+    `tools/call`, `ping`, `notifications/cancelled`) exposing 33 tools plus
     server instructions;
   - `orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
     runs programmable JavaScript workflows in the embedded QuickJS-NG
@@ -245,13 +245,13 @@ never trusting the client:
 - **Import isolation:** browser and settings imports never target an agent or
   private window.
 
-## The 28 MCP tools
+## The 33 MCP tools
 
 MCP clients expose these as `mcp__orbit__<name>`. `tab` is optional on most
 tools and defaults to the active tab in the agent window (tab ids look like
 `w2-t14`). `then_snapshot` (default `false`) is supported on `click`, `type`,
-`press`, `scroll`, `select`, and `batch` to return a fresh snapshot in the same
-round trip.
+`press`, `scroll`, `select`, `upload`, `mouse`, `drag_and_drop`, and `batch`
+to return a fresh snapshot in the same round trip.
 
 | Tool | Arguments & Defaults | Behavior |
 |---|---|---|
@@ -263,10 +263,15 @@ round trip.
 | `read` | `tab` | Returns the page's visible text for reading. |
 | `click` | `ref` (required), `double` (default `false`), `button` (`left` \| `right` \| `middle`, default `"left"`), `force` (default `false`), `then_snapshot` (default `false`) | Clicks an element. Checks occlusion unless `force=true`; if covered, reports the covering element instead of clicking. |
 | `type` | `ref`, `text` (required), `clear` (default `false`), `submit` (default `false`), `then_snapshot` (default `false`) | Types text into `ref` (or the focused element if `ref` is omitted). |
-| `press` | `tab`, `key` (required), `modifiers` (`shift`, `control`, `alt`), `then_snapshot` (default `false`) | Dispatches a key press to the page (browser shortcuts blocked). |
-| `scroll` | `tab`, `ref`, `direction` (`up` \| `down` \| `left` \| `right`), `amount` (default `600` px), `then_snapshot` (default `false`) | Scrolls an element into view or scrolls the page in `direction` by `amount`. |
+| `press` | `tab`, `key` (required), `action` (`press` \| `down` \| `up`, default `"press"`), `modifiers` (`shift`, `control`, `alt`), `then_snapshot` (default `false`) | Dispatches a key press, key hold (`down`/`up`), or combo string (e.g. `Shift+ArrowDown`, `Control+a`, `ControlOrMeta+a`) to the page (Command/Meta browser shortcuts remain blocked). |
+| `scroll` | `tab`, `ref`, `direction` (`up` \| `down` \| `left` \| `right`), `amount` (default `600` px), `then_snapshot` (default `false`) | Scrolls an element into view (`ref` alone), scrolls the viewport (`direction` alone), or scrolls inside a scrollable container when both `ref` and `direction` are passed. |
 | `select` | `ref` (required), `values` (required array), `then_snapshot` (default `false`) | Selects options in a `<select>` element by value or label. |
 | `hover` | `ref` (required) | Moves the pointer over an element (e.g. for hover menus). |
+| `upload` | `tab`, `ref` (optional), `files` (required array of absolute paths, or `[]` to clear), `then_snapshot` (default `false`) | Attaches local files to a `<input type="file">` element (`ref`) or supplies files to the last intercepted file chooser dialog when `ref` is omitted. |
+| `downloads` | `limit` (`1`–`200`, default `20`), `active_only` (default `false`) | Lists recent or active downloads tracked by Orbit (key, filename, state, path, bytes). |
+| `wait_for_download` | `tab`, `save_as`, `timeout_ms` (`100`–`110000`, default `30000`), `since_key` | Waits for the next download triggered from `tab` to finish, optionally overriding its destination file or directory via `save_as` (works for `Content-Disposition`, `blob:`, and POST downloads). |
+| `mouse` | `tab`, `action` (`click` \| `move` \| `down` \| `up` \| `wheel`, required), `x` (required), `y` (required), `button` (`left` \| `right` \| `middle`, default `"left"`), `double` (default `false`), `delta_x` (default `0`), `delta_y` (default `0`), `modifiers` (`shift`, `control`, `alt`), `then_snapshot` (default `false`) | Dispatches coordinate-level mouse events for Canvas, WebGL, SVG, maps, and custom pointer widgets. |
+| `drag_and_drop` | `tab`, `source_ref` or `source_x`/`source_y`, `target_ref` or `target_x`/`target_y`, `steps` (`1`–`50`, default `10`), `then_snapshot` (default `false`) | Performs a smooth multi-step pointer drag from a source element or coordinate to a target element or coordinate. |
 | `wait` | `tab`, `for` (`load` \| `text` \| `url` \| `selector` \| `networkidle`, required), `value`, `timeout_ms` (`0`–`60000`, default `10000`) | Waits for the condition and returns whether it was met before timeout. |
 | `screenshot` | `tab`, `ref`, `full_page` (default `false`), `format` (`jpeg` \| `png`, default `"jpeg"`), `quality` (`1`–`100`, default `80`), `scale` (`css` \| `device`, default `"css"`), `path` | Captures the viewport, an element, or the full page as MCP image content (and optionally saves to `path`). |
 | `batch` | `steps` (required array of `{tool, args}`), `stop_on_error` (default `true`), `then_snapshot` (default `false`) | Executes multiple tool calls in a single round trip. |

@@ -104,7 +104,7 @@ impl Item {
     }
 }
 
-fn state_name(state: DownloadState) -> &'static str {
+pub fn state_name(state: DownloadState) -> &'static str {
     match state {
         DownloadState::InProgress => "active",
         DownloadState::Paused => "paused",
@@ -222,6 +222,14 @@ impl List {
 
     pub fn item(&self, key: u64) -> Option<&Item> {
         self.items.iter().find(|item| item.key == key)
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    pub fn max_key(&self) -> Option<u64> {
+        self.items.iter().map(|i| i.key).max()
     }
 
     /// What the sidebar shows: what is running, and what just finished.
@@ -660,5 +668,23 @@ mod tests {
             "1 download is still in progress. Quitting stops it."
         );
         assert!(quit_warning(3).starts_with("3 downloads are"));
+    }
+
+    #[test]
+    fn items_and_max_key_track_downloads() {
+        let mut list = List::default();
+        assert!(list.items().is_empty());
+        assert_eq!(list.max_key(), None);
+
+        let now = Instant::now();
+        list.apply(update(1, 0, DownloadState::InProgress), now);
+        list.apply(update(2, 200, DownloadState::Complete), now);
+
+        assert_eq!(list.items().len(), 2);
+        assert_eq!(list.items()[0].key, 1);
+        assert_eq!(list.items()[1].key, 0);
+        assert_eq!(list.max_key(), Some(1));
+        assert_eq!(state_name(list.items()[0].state), "complete");
+        assert_eq!(state_name(list.items()[1].state), "active");
     }
 }

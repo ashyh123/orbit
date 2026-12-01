@@ -224,7 +224,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "press",
         title: "Press a key",
-        description: "Presses a key in the page, such as Enter, Escape, Tab, ArrowDown or a letter, with modifiers if given. Not the browser's shortcuts: Command is never sent, nor Control with Tab or a number.",
+        description: "Presses, holds (action \"down\"), or releases (action \"up\") a key in the page, such as Enter, Escape, Tab, ArrowDown, a letter, or a combo string like Shift+ArrowDown, Control+a, or ControlOrMeta+a, with modifiers if given. Not the browser's shortcuts: Command/Meta is refused, nor Control with Tab or a number.",
         input: || {
             object(
                 json!({
@@ -234,6 +234,7 @@ pub static TOOLS: &[Tool] = &[
                         "type": "array",
                         "items": { "type": "string", "enum": ["shift", "control", "alt"] },
                     },
+                    "action": { "type": "string", "enum": ["press", "down", "up"], "default": "press" },
                     "then_snapshot": then_snapshot(),
                 }),
                 &["key"],
@@ -245,7 +246,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "scroll",
         title: "Scroll",
-        description: "Scrolls an element into view, or scrolls the page by a number of pixels in a direction.",
+        description: "Scrolls an element into view (ref alone), scrolls inside a scrollable container (when both ref and direction are given), or scrolls the page by a number of pixels in a direction.",
         input: || {
             object(
                 json!({
@@ -494,6 +495,108 @@ pub static TOOLS: &[Tool] = &[
                     "html": { "type": "string", "description": "Optional HTML representation to place on the clipboard alongside plain text." },
                 }),
                 &["text"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "upload",
+        title: "Upload files",
+        description: "Attaches local files to a file input (<input type=\"file\">) by ref, or supplies files to the last intercepted file chooser when ref is omitted. Pass [] to clear.",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "ref": element(),
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths to local files to attach, or [] to clear." },
+                    "then_snapshot": then_snapshot(),
+                }),
+                &["files"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "downloads",
+        title: "List downloads",
+        description: "Lists recent downloads tracked by Orbit, including their keys, statuses, and saved paths.",
+        input: || {
+            object(
+                json!({
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                    "active_only": { "type": "boolean", "default": false },
+                }),
+                &[],
+            )
+        },
+        read_only: true,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "wait_for_download",
+        title: "Wait for a download",
+        description: "Waits for the next download triggered from a tab to finish, optionally saving it to a specified file path or directory.",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "save_as": { "type": "string", "description": "Optional file path or directory to save the next download triggered from this tab." },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 110000, "default": 30000 },
+                    "since_key": { "type": "integer", "minimum": 0, "description": "Only match downloads with key greater than this value." },
+                }),
+                &[],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "mouse",
+        title: "Mouse input",
+        description: "Dispatches low-level mouse input (click, move, down, up, or wheel) at viewport CSS coordinates (x, y).",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "action": { "type": "string", "enum": ["click", "move", "down", "up", "wheel"] },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
+                    "double": { "type": "boolean", "default": false },
+                    "delta_x": { "type": "number", "default": 0 },
+                    "delta_y": { "type": "number", "default": 0 },
+                    "modifiers": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["shift", "control", "alt"] },
+                    },
+                    "then_snapshot": then_snapshot(),
+                }),
+                &["action", "x", "y"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "drag_and_drop",
+        title: "Drag and drop",
+        description: "Drags from a source element ref or coordinates (source_x, source_y) to a target element ref or coordinates (target_x, target_y) in interpolated steps.",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "source_ref": element(),
+                    "target_ref": element(),
+                    "source_x": { "type": "number" },
+                    "source_y": { "type": "number" },
+                    "target_x": { "type": "number" },
+                    "target_y": { "type": "number" },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                    "then_snapshot": then_snapshot(),
+                }),
+                &[],
             )
         },
         read_only: false,
@@ -763,5 +866,115 @@ mod tests {
                 { "type": "array", "items": { "type": "string" } }
             ])
         );
+    }
+
+    #[test]
+    fn phase_7a_new_and_updated_schemas_match_contract() {
+        assert_eq!(TOOLS.len(), 33);
+
+        let upload = find("upload").expect("upload tool registered");
+        assert!(!upload.read_only);
+        assert!(!upload.asks_the_person);
+        let upload_schema = (upload.input)();
+        assert_eq!(upload_schema["type"], "object");
+        assert_eq!(upload_schema["additionalProperties"], false);
+        assert_eq!(upload_schema["required"], json!(["files"]));
+        assert_eq!(upload_schema["properties"]["tab"]["type"], "string");
+        assert_eq!(upload_schema["properties"]["ref"]["type"], "string");
+        assert_eq!(upload_schema["properties"]["files"]["type"], "array");
+        assert_eq!(
+            upload_schema["properties"]["files"]["items"]["type"],
+            "string"
+        );
+        assert_eq!(
+            upload_schema["properties"]["then_snapshot"]["default"],
+            false
+        );
+
+        let downloads = find("downloads").expect("downloads tool registered");
+        assert!(downloads.read_only);
+        assert!(!downloads.asks_the_person);
+        let downloads_schema = (downloads.input)();
+        assert_eq!(downloads_schema["required"], json!([]));
+        assert_eq!(downloads_schema["properties"]["limit"]["minimum"], 1);
+        assert_eq!(downloads_schema["properties"]["limit"]["maximum"], 200);
+        assert_eq!(downloads_schema["properties"]["limit"]["default"], 20);
+        assert_eq!(
+            downloads_schema["properties"]["active_only"]["default"],
+            false
+        );
+
+        let wait_dl = find("wait_for_download").expect("wait_for_download tool registered");
+        assert!(!wait_dl.read_only);
+        assert!(!wait_dl.asks_the_person);
+        let wait_dl_schema = (wait_dl.input)();
+        assert_eq!(wait_dl_schema["required"], json!([]));
+        assert_eq!(wait_dl_schema["properties"]["tab"]["type"], "string");
+        assert_eq!(wait_dl_schema["properties"]["save_as"]["type"], "string");
+        assert_eq!(wait_dl_schema["properties"]["timeout_ms"]["minimum"], 100);
+        assert_eq!(
+            wait_dl_schema["properties"]["timeout_ms"]["maximum"],
+            110000
+        );
+        assert_eq!(wait_dl_schema["properties"]["timeout_ms"]["default"], 30000);
+        assert_eq!(wait_dl_schema["properties"]["since_key"]["minimum"], 0);
+
+        let mouse = find("mouse").expect("mouse tool registered");
+        assert!(!mouse.read_only);
+        assert!(!mouse.asks_the_person);
+        let mouse_schema = (mouse.input)();
+        assert_eq!(mouse_schema["required"], json!(["action", "x", "y"]));
+        assert_eq!(
+            mouse_schema["properties"]["action"]["enum"],
+            json!(["click", "move", "down", "up", "wheel"])
+        );
+        assert_eq!(mouse_schema["properties"]["x"]["type"], "number");
+        assert_eq!(mouse_schema["properties"]["y"]["type"], "number");
+        assert_eq!(
+            mouse_schema["properties"]["button"]["enum"],
+            json!(["left", "right", "middle"])
+        );
+        assert_eq!(mouse_schema["properties"]["button"]["default"], "left");
+        assert_eq!(mouse_schema["properties"]["double"]["default"], false);
+        assert_eq!(mouse_schema["properties"]["delta_x"]["default"], 0);
+        assert_eq!(mouse_schema["properties"]["delta_y"]["default"], 0);
+        assert_eq!(
+            mouse_schema["properties"]["modifiers"]["items"]["enum"],
+            json!(["shift", "control", "alt"])
+        );
+        assert_eq!(
+            mouse_schema["properties"]["then_snapshot"]["default"],
+            false
+        );
+
+        let dnd = find("drag_and_drop").expect("drag_and_drop tool registered");
+        assert!(!dnd.read_only);
+        assert!(!dnd.asks_the_person);
+        let dnd_schema = (dnd.input)();
+        assert_eq!(dnd_schema["required"], json!([]));
+        assert_eq!(dnd_schema["properties"]["tab"]["type"], "string");
+        assert_eq!(dnd_schema["properties"]["source_ref"]["type"], "string");
+        assert_eq!(dnd_schema["properties"]["target_ref"]["type"], "string");
+        assert_eq!(dnd_schema["properties"]["source_x"]["type"], "number");
+        assert_eq!(dnd_schema["properties"]["source_y"]["type"], "number");
+        assert_eq!(dnd_schema["properties"]["target_x"]["type"], "number");
+        assert_eq!(dnd_schema["properties"]["target_y"]["type"], "number");
+        assert_eq!(dnd_schema["properties"]["steps"]["minimum"], 1);
+        assert_eq!(dnd_schema["properties"]["steps"]["maximum"], 50);
+        assert_eq!(dnd_schema["properties"]["steps"]["default"], 10);
+        assert_eq!(dnd_schema["properties"]["then_snapshot"]["default"], false);
+
+        let press = find("press").expect("press tool registered");
+        let press_schema = (press.input)();
+        assert_eq!(press_schema["required"], json!(["key"]));
+        assert_eq!(
+            press_schema["properties"]["action"]["enum"],
+            json!(["press", "down", "up"])
+        );
+        assert_eq!(press_schema["properties"]["action"]["default"], "press");
+        assert!(press.description.contains("ControlOrMeta+a"));
+
+        let scroll = find("scroll").expect("scroll tool registered");
+        assert!(scroll.description.contains("container"));
     }
 }
