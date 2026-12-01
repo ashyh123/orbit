@@ -26,12 +26,14 @@ jobs:
         run: brew install ninja
 
       - name: Cache vendored Zed
+        id: cache-zed
         uses: actions/cache@v4
         with:
           path: vendor/zed
           key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
 
       - name: Vendor gpui
+        if: steps.cache-zed.outputs.cache-hit != 'true'
         run: bash scripts/vendor-gpui.sh
 
       - name: Extract CEF version from Cargo.lock
