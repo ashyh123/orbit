@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -16,26 +19,64 @@ jobs:
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: rustup component add rustfmt
+
+      - name: Cache vendored Zed
+        uses: actions/cache@v4
+        with:
+          path: vendor/zed
+          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
+
       # Cargo reads every path dependency's manifest, and vendor/ is not in git.
-      - run: bash scripts/vendor-gpui.sh
+      - name: Vendor gpui
+        run: bash scripts/vendor-gpui.sh
+
+      - run: rustup component add rustfmt
+
       # Not --all: that takes in the vendored Zed, which is not ours to format.
       - run: cargo fmt --check
 
-  smoke-script:
-    name: Smoke test script
+  python-tests:
+    name: Python tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      # Its WebSocket client, test site and reporting. The real run needs the
-      # app, and happens in the macOS job.
-      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
+      # Unit tests for smoke/agent scripts. The real app runs happen in the macOS job.
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+  website:
+    name: Website
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Typecheck website
+        working-directory: website
+        run: npm run check
+
+      - name: Build website
+        working-directory: website
+        run: npm run build
 
   macos:
     name: macOS (CEF backend)
     runs-on: macos-latest
+    timeout-minutes: 60
     env:
       # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
       CEF_PATH: ${{ github.workspace }}/.cef
@@ -45,9 +86,22 @@ jobs:
       - name: Install ninja
         run: brew install ninja
 
+      - name: Cache vendored Zed
+        uses: actions/cache@v4
+        with:
+          path: vendor/zed
+          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
+
       # gpui comes from a patched copy of Zed that is not in git.
       - name: Vendor gpui
         run: bash scripts/vendor-gpui.sh
+
+      - name: Extract CEF version from Cargo.lock
+        id: cef-ver
+        run: |
+          version=$(awk '/^name = "cef"$/{getline; gsub(/.*= "|"$/, ""); print; exit}' Cargo.lock)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       # The download and the libcef_dll_wrapper build dominate the job, so keep
       # the extracted distribution around between runs.
@@ -55,7 +109,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cef
-          key: cef-${{ runner.os }}-${{ runner.arch }}-158.0.6
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -64,12 +118,10 @@ jobs:
       - run: cargo test --workspace
 
       - name: Check rustdoc links
-        run: cargo doc -p gpui-cef --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
       # CEF locates its framework and helper processes through the bundle layout,
-      # so a bundle that fails to assemble means the demo cannot start at all.
+      # so a bundle that fails to assemble means the app cannot start at all.
       - name: Build the .app bundle
         run: cargo run -p xtask
 
@@ -79,6 +131,12 @@ jobs:
       # crash report.
       - name: Smoke test the bundle
         run: python3 scripts/smoke_test.py --bundle target/bundle/orbit-browser.app --out smoke/dev
+
+      - name: Agent E2E tests
+        run: python3 scripts/agent_harness.py --mode test --bundle target/bundle/orbit-browser.app --out smoke/agent-dev
+
+      - name: Agent quick verification
+        run: python3 scripts/agent_harness.py --mode verify --profile quick --bundle target/bundle/orbit-browser.app --out smoke/verify-quick.json
 
       # Slow, thin LTO over all of gpui, so only once a change has landed. It
       # is run as well as built because its layout differs from the dev bundle:
