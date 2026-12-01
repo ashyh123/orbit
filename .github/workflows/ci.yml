@@ -132,9 +132,6 @@ jobs:
       - name: Smoke test the bundle
         run: python3 scripts/smoke_test.py --bundle target/bundle/orbit-browser.app --out smoke/dev
 
-      - name: Agent E2E tests
-        run: python3 scripts/agent_harness.py --mode test --bundle target/bundle/orbit-browser.app --out smoke/agent-dev
-
       - name: Agent quick verification
         run: python3 scripts/agent_harness.py --mode verify --profile quick --bundle target/bundle/orbit-browser.app --out smoke/verify-quick.json
 

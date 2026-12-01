@@ -30,7 +30,6 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from agent_fixtures import FixtureServer  # noqa: E402
-from agent_harness_pkg import checks as harness_checks  # noqa: E402
 from agent_harness_pkg import verify as harness_verify  # noqa: E402
 from agent_harness import (  # noqa: E402
     HarnessError,
@@ -212,7 +211,8 @@ class McpClientTests(unittest.TestCase):
             self.assertIn("exited before answering", str(ctx.exception))
 
     def test_request_timeout_raises_timeout_error(self) -> None:
-        silent_server = "import sys, time\nsys.stdin.readline()\ntime.sleep(5)\n"
+        # Stay silent on the request, then exit immediately when stdin closes on teardown.
+        silent_server = "import sys\nsys.stdin.readline()\nsys.stdin.read()\n"
         with McpClient([sys.executable, "-c", silent_server]) as client:
             with self.assertRaises(TimeoutError):
                 client.request("tools/list", {}, timeout=0.1)
@@ -492,7 +492,6 @@ class McpToolParityTests(unittest.TestCase):
         source = tools_rs.read_text(encoding="utf-8")
         rust_tools = set(re.findall(r'Tool\s*\{\s*name:\s*"([^"]+)"', source))
         self.assertTrue(rust_tools, "Failed to parse any Tool entries from tools.rs")
-        self.assertEqual(harness_checks.EXPECTED_V0_TOOLS, rust_tools)
         self.assertEqual(harness_verify.EXPECTED_TOOLS, rust_tools)
 
 
@@ -556,24 +555,6 @@ class _DummyCliClient:
 
 
 class HarnessTempdirAndReportTests(unittest.TestCase):
-    def _make_test_args(
-        self,
-        *,
-        out: str | None = None,
-        keep_scratch: bool = False,
-        only: list[str] | None = None,
-        skip: list[str] | None = None,
-    ) -> argparse.Namespace:
-        return argparse.Namespace(
-            list=False,
-            only=only,
-            skip=skip,
-            out=out,
-            bundle=pathlib.Path("/tmp/fake.app"),
-            keep_scratch=keep_scratch,
-            verbose=False,
-        )
-
     def _make_verify_args(
         self,
         *,
@@ -595,170 +576,6 @@ class HarnessTempdirAndReportTests(unittest.TestCase):
             compare=None,
             regression_pct=20.0,
         )
-
-    def test_run_tests_cleans_tempdir_on_pass(self) -> None:
-        created: list[pathlib.Path] = []
-        real_mkdtemp = tempfile.mkdtemp
-
-        def tracking_mkdtemp(*args, **kwargs) -> str:
-            path = real_mkdtemp(*args, **kwargs)
-            created.append(pathlib.Path(path))
-            return path
-
-        checks = [("dummy-pass", lambda app, mcp, srv: None)]
-        buf = io.StringIO()
-        try:
-            with (
-                mock.patch.object(harness_checks, "FixtureServer", _DummyFixtureServer),
-                mock.patch.object(harness_checks, "OrbitAppRunner", _DummyApp),
-                mock.patch.object(harness_checks, "ALL_CHECKS", checks),
-                mock.patch.object(harness_checks.tempfile, "mkdtemp", side_effect=tracking_mkdtemp),
-                contextlib.redirect_stdout(buf),
-            ):
-                rc = harness_checks.run_tests(self._make_test_args())
-
-            self.assertEqual(rc, 0)
-            self.assertEqual(len(created), 1)
-            self.assertFalse(created[0].exists())
-            self.assertIn("(logs cleaned up)", buf.getvalue())
-        finally:
-            for d in created:
-                shutil.rmtree(d, ignore_errors=True)
-
-    def test_run_tests_preserves_tempdir_and_writes_results_on_failure(self) -> None:
-        created: list[pathlib.Path] = []
-        real_mkdtemp = tempfile.mkdtemp
-
-        def tracking_mkdtemp(*args, **kwargs) -> str:
-            path = real_mkdtemp(*args, **kwargs)
-            created.append(pathlib.Path(path))
-            return path
-
-        def failing_check(app, mcp, srv) -> None:
-            raise RuntimeError("simulated check failure")
-
-        checks = [("dummy-fail", failing_check)]
-        buf = io.StringIO()
-        try:
-            with (
-                mock.patch.object(harness_checks, "FixtureServer", _DummyFixtureServer),
-                mock.patch.object(harness_checks, "OrbitAppRunner", _DummyApp),
-                mock.patch.object(harness_checks, "ALL_CHECKS", checks),
-                mock.patch.object(harness_checks.tempfile, "mkdtemp", side_effect=tracking_mkdtemp),
-                contextlib.redirect_stdout(buf),
-            ):
-                rc = harness_checks.run_tests(self._make_test_args())
-
-            self.assertEqual(rc, 1)
-            self.assertEqual(len(created), 1)
-            self.assertTrue(created[0].exists())
-            self.assertIn(f"(logs: {created[0]})", buf.getvalue())
-            report_path = created[0] / "results.json"
-            self.assertTrue(report_path.exists())
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-            self.assertEqual(report["mode"], "test")
-            self.assertEqual(report["summary"], {"ok": 0, "FAIL": 1, "skip": 0})
-            self.assertEqual(len(report["checks"]), 1)
-            self.assertEqual(report["checks"][0]["name"], "dummy-fail")
-            self.assertEqual(report["checks"][0]["status"], "FAIL")
-            self.assertEqual(report["checks"][0]["detail"], "simulated check failure")
-            datetime.datetime.fromisoformat(report["timestamp"])
-        finally:
-            for d in created:
-                shutil.rmtree(d, ignore_errors=True)
-
-    def test_run_tests_preserves_tempdir_on_harness_error(self) -> None:
-        created: list[pathlib.Path] = []
-        real_mkdtemp = tempfile.mkdtemp
-
-        def tracking_mkdtemp(*args, **kwargs) -> str:
-            path = real_mkdtemp(*args, **kwargs)
-            created.append(pathlib.Path(path))
-            return path
-
-        class _ExplodingApp(_DummyApp):
-            def __enter__(self) -> "_ExplodingApp":
-                raise HarnessError("boom")
-
-        err_buf = io.StringIO()
-        try:
-            with (
-                mock.patch.object(harness_checks, "FixtureServer", _DummyFixtureServer),
-                mock.patch.object(harness_checks, "OrbitAppRunner", _ExplodingApp),
-                mock.patch.object(harness_checks.tempfile, "mkdtemp", side_effect=tracking_mkdtemp),
-                contextlib.redirect_stderr(err_buf),
-            ):
-                rc = harness_checks.run_tests(self._make_test_args())
-
-            self.assertEqual(rc, 2)
-            self.assertEqual(len(created), 1)
-            self.assertTrue(created[0].exists())
-            self.assertFalse((created[0] / "results.json").exists())
-        finally:
-            for d in created:
-                shutil.rmtree(d, ignore_errors=True)
-
-    def test_run_tests_preserves_tempdir_when_keep_scratch(self) -> None:
-        created: list[pathlib.Path] = []
-        real_mkdtemp = tempfile.mkdtemp
-
-        def tracking_mkdtemp(*args, **kwargs) -> str:
-            path = real_mkdtemp(*args, **kwargs)
-            created.append(pathlib.Path(path))
-            return path
-
-        checks = [("dummy-pass", lambda app, mcp, srv: None)]
-        buf = io.StringIO()
-        try:
-            with (
-                mock.patch.object(harness_checks, "FixtureServer", _DummyFixtureServer),
-                mock.patch.object(harness_checks, "OrbitAppRunner", _DummyApp),
-                mock.patch.object(harness_checks, "ALL_CHECKS", checks),
-                mock.patch.object(harness_checks.tempfile, "mkdtemp", side_effect=tracking_mkdtemp),
-                contextlib.redirect_stdout(buf),
-            ):
-                rc = harness_checks.run_tests(self._make_test_args(keep_scratch=True))
-
-            self.assertEqual(rc, 0)
-            self.assertEqual(len(created), 1)
-            self.assertTrue(created[0].exists())
-            self.assertTrue((created[0] / "results.json").exists())
-            self.assertIn(f"(logs: {created[0]})", buf.getvalue())
-        finally:
-            for d in created:
-                shutil.rmtree(d, ignore_errors=True)
-
-    def test_run_tests_writes_results_json_to_explicit_out_dir(self) -> None:
-        tmp = pathlib.Path(tempfile.mkdtemp(prefix="orbit-test-out-"))
-        out_dir = tmp / "nested" / "out"
-        checks = [
-            ("pass-check", lambda app, mcp, srv: None),
-            ("skip-check", lambda app, mcp, srv: None),
-        ]
-        buf = io.StringIO()
-        try:
-            with (
-                mock.patch.object(harness_checks, "FixtureServer", _DummyFixtureServer),
-                mock.patch.object(harness_checks, "OrbitAppRunner", _DummyApp),
-                mock.patch.object(harness_checks, "ALL_CHECKS", checks),
-                contextlib.redirect_stdout(buf),
-            ):
-                rc = harness_checks.run_tests(
-                    self._make_test_args(out=str(out_dir), skip=["skip-check"])
-                )
-
-            self.assertEqual(rc, 0)
-            self.assertTrue(out_dir.exists())
-            report_path = out_dir / "results.json"
-            self.assertTrue(report_path.exists())
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-            self.assertEqual(report["mode"], "test")
-            self.assertEqual(report["summary"], {"ok": 1, "FAIL": 0, "skip": 1})
-            self.assertEqual([c["name"] for c in report["checks"]], ["pass-check", "skip-check"])
-            self.assertEqual([c["status"] for c in report["checks"]], ["ok", "skip"])
-            datetime.datetime.fromisoformat(report["timestamp"])
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_run_verify_cleans_tempdir_on_pass_and_writes_out_report(self) -> None:
         created: list[pathlib.Path] = []

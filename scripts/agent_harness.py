@@ -8,8 +8,9 @@ persistent `orbit mcp` (newline-delimited JSON-RPC 2.0) against local
 deterministic fixtures from `scripts/agent_fixtures.py`.
 
 Usage:
-    python3 scripts/agent_harness.py --mode test
-    python3 scripts/agent_harness.py --mode test --list
+    python3 scripts/agent_harness.py --mode verify --profile quick
+    python3 scripts/agent_harness.py --mode verify --live
+    python3 scripts/agent_harness.py --mode verify --list
     python3 scripts/agent_harness.py --mode bench --runs 5 --out docs/benchmarks/agent/baseline.json
     python3 scripts/agent_harness.py --mode bench --runs 5 --compare docs/benchmarks/agent/baseline.json
     python3 scripts/agent_harness.py --mode bench --runs 5 --compare-egolite
@@ -26,7 +27,6 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from agent_harness_pkg import (  # noqa: E402
-    ALL_CHECKS,
     DEFAULT_BUNDLE,
     VERIFY_SUITES,
     CheckFailed,
@@ -46,7 +46,6 @@ from agent_harness_pkg import (  # noqa: E402
     parse_tab_id,
     percentile,
     run_bench,
-    run_tests,
     run_verify,
     sample_orbit_resources,
     summarize_samples,
@@ -54,13 +53,13 @@ from agent_harness_pkg import (  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Orbit Agent E2E test & benchmark harness")
-    parser.add_argument("--mode", choices=["test", "bench", "verify"], default="test")
+    parser = argparse.ArgumentParser(description="Orbit Agent E2E verification & benchmark harness")
+    parser.add_argument("--mode", choices=["verify", "bench", "test"], default="verify")
     parser.add_argument("--bundle", type=pathlib.Path, default=DEFAULT_BUNDLE)
     parser.add_argument("--out", type=str, default=None)
     parser.add_argument("--keep-scratch", action="store_true")
     parser.add_argument("--verbose", action="store_true")
-    # Test / verify selection flags
+    # Verify selection flags
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--only", action="append", default=[])
     parser.add_argument("--skip", action="append", default=[])
@@ -80,15 +79,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.mode == "test":
-        return run_tests(args)
-    if args.mode == "verify":
+    if args.mode in ("verify", "test"):
         return run_verify(args)
     return run_bench(args)
 
 
 __all__ = [
-    "ALL_CHECKS",
     "CheckFailed",
     "CliClient",
     "CliError",

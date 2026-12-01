@@ -236,7 +236,7 @@ just test          # cargo test --workspace, and the Python tests
 just fmt-check     # cargo fmt --check (matches CI; excludes vendor/)
 just clippy        # cargo clippy --workspace --all-targets -- -D warnings
 just smoke         # runs the bundled app and checks it, see below
-just test-agent    # Agent E2E correctness & regression harness (needs a bundle)
+just verify        # lightweight Agent E2E, Space & defect verification harness (needs a bundle; alias: `just test-agent`)
 just bench-agent   # Agent latency & payload benchmarks (see docs/benchmarks/README.md)
 ```
 

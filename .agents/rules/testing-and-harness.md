@@ -33,7 +33,7 @@ description: "在 Orbit 仓库中编写、修改、重构或运行单元测试�
 - **清理过期 xfail**：`EXPECTED_FAILURES` 命中 `FIXED` 时应显式告警或支持严格模式失败，避免过时豁免长期堆积。
 
 ## 5. 确定性门禁 vs. 随机评测 / 性能基准分层
-- **PR 确定性门禁（要求 ~100% 通过）**：只放零 LLM、零公网的确定性检查（`fmt`、`clippy`、`cargo test`、`cargo doc`、Python 单测、`website` check/build、本地 Fixture 的 `smoke_test` 与 `test-agent`）。
+- **PR 确定性门禁（要求 ~100% 通过）**：只放零 LLM、零公网的确定性检查（`fmt`、`clippy`、`cargo test`、`cargo doc`、Python 单测、`website` check/build、本地 Fixture 的 `smoke_test` 与轻量化 `verify --profile quick`）。
 - **随机 LLM 评测与性能基准（不阻塞 PR）**：真实模型参与的 Agent 评测（按 `pass@k` + `pass^k` 统计并保存 transcript）以及 wall-clock 性能基准（`bench.py`、`bench-agent`、`video_compare`）放到 Nightly、手动触发或专用 Apple Silicon 机器上运行，避免共享云 Runner 噪声拖垮 PR 吞吐。
 
 ## 6. GitHub Actions CI 规范

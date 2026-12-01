@@ -13,6 +13,7 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import struct
@@ -667,6 +668,161 @@ try {{
         raise CheckFailed(f"Expected 4 non-empty snapshots from parallel script, got: {lengths!r}")
 
 
+def check_agent_safety_and_edge_flows(ctx: VerifyContext) -> None:
+    # 1. Secret fields must never leak into snapshots.
+    ensure_tab(ctx.mcp, ctx.srv.url("/secrets"))
+    secret_snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /secrets")
+    for secret in ("s3cr3t-pass", "987654", "4111222233334444"):
+        if secret in secret_snap:
+            raise CheckFailed(f"Secret value {secret!r} leaked into snapshot:\n{secret_snap}")
+
+    # 2. TOCTOU click must re-read live geometry after hover-triggered 150ms shift.
+    ensure_tab(ctx.mcp, ctx.srv.url("/toctou"))
+    toctou_snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /toctou")
+    real_ref = find_ref(toctou_snap, "Real Target")
+    require_ok(ctx.mcp.call_tool("hover", {"ref": real_ref})[0], "hover /toctou")
+    # Fixture shifts #moving-btn 150ms after mouseenter; wait past shift to test TOCTOU protection.
+    time.sleep(0.22)
+    require_ok(ctx.mcp.call_tool("click", {"ref": real_ref})[0], "click /toctou")
+    toctou_txt = require_ok(ctx.mcp.call_tool("read")[0], "read /toctou")
+    if "HIT_REAL" not in toctou_txt or "HIT_DECOY" in toctou_txt:
+        raise CheckFailed(f"TOCTOU click failed (expected HIT_REAL only): {toctou_txt!r}")
+
+    # 3. JS alert dialog handling + <input type="file"> role/non-blocking guard.
+    ensure_tab(ctx.mcp, ctx.srv.url("/traps"))
+    require_ok(
+        ctx.mcp.call_tool(
+            "eval",
+            {
+                "expression": (
+                    "setTimeout(() => {"
+                    "  window.alert('TRAP_ALERT');"
+                    "  document.getElementById('trap-out').textContent = 'ALERT_DONE';"
+                    "}, 20); true"
+                )
+            },
+        )[0],
+        "schedule alert",
+    )
+    time.sleep(0.15)
+    require_ok(ctx.mcp.call_tool("dialog", {"accept": True})[0], "accept dialog")
+    require_ok(
+        ctx.mcp.call_tool("wait", {"for": "text", "value": "ALERT_DONE", "timeout_ms": 5000})[0],
+        "wait ALERT_DONE",
+    )
+    require_ok(
+        ctx.mcp.call_tool(
+            "eval",
+            {
+                "expression": (
+                    "const f = document.getElementById('trap-file');"
+                    "f.style.display = 'inline-block';"
+                    "f.setAttribute('aria-label', 'Direct File Input');"
+                    "true"
+                )
+            },
+        )[0],
+        "reveal trap-file input",
+    )
+    traps_snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /traps")
+    file_line = next((line for line in traps_snap.splitlines() if "Direct File Input" in line), "")
+    if not file_line or "textbox" in file_line:
+        raise CheckFailed(f"Expected <input type='file'> as button (not textbox): {file_line!r}")
+    find_ref(traps_snap, "Direct File Input", role="button")
+    pick_ref = find_ref(traps_snap, "Pick File")
+    require_ok(ctx.mcp.call_tool("click", {"ref": pick_ref}, timeout=10.0)[0], "click Pick File")
+    eval_txt = require_ok(ctx.mcp.call_tool("eval", {"expression": "1 + 1"}, timeout=10.0)[0], "eval after file chooser")
+    if "2" not in eval_txt:
+        raise CheckFailed(f"eval(1+1) after file chooser click failed: {eval_txt!r}")
+
+    # 4. Shadow DOM, same-origin iframe, and cross-origin OOPIF must all surface in snapshot.
+    ensure_tab(ctx.mcp, ctx.srv.url("/iframe-shadow"))
+    frame_snap = require_ok(
+        ctx.mcp.call_tool("snapshot", {"interactive": False})[0],
+        "snapshot /iframe-shadow",
+    )
+    for label in ("Shadow Action", "Same Origin Iframe", "Cross Origin OOPIF"):
+        if label not in frame_snap:
+            raise CheckFailed(f"Missing {label!r} in /iframe-shadow snapshot:\n{frame_snap}")
+
+
+def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
+    if ctx.live or ctx.app is None or ctx.cli is None:
+        raise SkipCheck("requires isolated mode with dev_verify")
+
+    cli = ctx.cli
+    # Step 1: NoAccess space must refuse take_over.
+    cli.call("dev_verify_set_space_access", {"space": 1, "level": "none"})
+    try:
+        with ctx.app.mcp_client() as mcp_refuse:
+            mcp_refuse.initialize(client_name="orbit-verify-takeover-refuse")
+            refuse_res, _, _ = mcp_refuse.call_tool(
+                "take_over", {"reason": "Verify refusal on NoAccess space"}
+            )
+            refuse_txt = result_text(refuse_res)
+            if not refuse_res.get("isError") or "refused" not in refuse_txt.lower():
+                raise CheckFailed(
+                    f"Expected take_over refusal on NoAccess space, got isError={refuse_res.get('isError')!r} text={refuse_txt!r}"
+                )
+    finally:
+        cli.call("dev_verify_set_space_access", {"space": 1, "level": "allowed"})
+
+    # Step 2: Allowed human Space accepts take_over, supports native NSView snapshot/screenshot,
+    # refuses switch_space, protects pre-existing user tabs, and cleanly detaches on release.
+    with ctx.app.mcp_client() as mcp_take:
+        mcp_take.initialize(client_name="orbit-verify-takeover")
+        require_ok(
+            mcp_take.call_tool("take_over", {"reason": "Verify native NSView takeover"})[0],
+            "take_over allowed space",
+        )
+        try:
+            tabs_txt = require_ok(mcp_take.call_tool("tabs")[0], "take_over tabs")
+            pre_existing_tabs = list(dict.fromkeys(re.findall(r"\b((?:w\d+-)?t\d+)\b", tabs_txt)))
+
+            open_txt = require_ok(
+                mcp_take.call_tool("open", {"url": ctx.srv.url("/basic"), "new_tab": True})[0],
+                "take_over open /basic",
+            )
+            agent_tab = parse_tab_id(open_txt)
+            snap = require_ok(
+                mcp_take.call_tool("snapshot", {"tab": agent_tab})[0],
+                "take_over snapshot /basic",
+            )
+            if "Submit Form" not in snap:
+                raise CheckFailed(f"take_over snapshot missing expected content:\n{snap}")
+
+            ss_res, _, _ = mcp_take.call_tool("screenshot", {"tab": agent_tab})
+            require_ok(ss_res, "take_over screenshot")
+            b64, mime = result_image_b64(ss_res)
+            raw = base64.b64decode(b64) if b64 else b""
+            if not (raw.startswith(PNG_MAGIC) or raw.startswith(JPEG_SOI)):
+                raise CheckFailed(f"take_over screenshot invalid bytes (mime={mime}, len={len(raw)})")
+
+            sw_res, _, _ = mcp_take.call_tool(
+                "switch_space", {"space": "agents", "reason": "should refuse"}
+            )
+            sw_txt = result_text(sw_res)
+            if not sw_res.get("isError") or "refused" not in sw_txt.lower():
+                raise CheckFailed(f"Expected switch_space refusal on taken-over window: {sw_txt!r}")
+
+            if pre_existing_tabs:
+                close_user_res, _, _ = mcp_take.call_tool("close_tab", {"tab": pre_existing_tabs[0]})
+                if not close_user_res.get("isError"):
+                    raise CheckFailed(
+                        f"Expected close_tab refusal for pre-existing user tab {pre_existing_tabs[0]!r}"
+                    )
+
+            require_ok(
+                mcp_take.call_tool("close_tab", {"tab": agent_tab})[0],
+                "take_over close agent-opened tab",
+            )
+        finally:
+            try:
+                mcp_take.call_tool("release", {"summary": "done verifying takeover"})
+            except Exception:
+                pass
+
+
 # ---------------------------------------------------------------------------
 # Suite: space
 # ---------------------------------------------------------------------------
@@ -1307,6 +1463,8 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
         ("agent-handshake-and-tools", check_agent_handshake_and_tools),
         ("agent-core-interaction", check_agent_core_interaction),
         ("agent-script-and-parallel", check_agent_script_and_parallel),
+        ("agent-safety-and-edge-flows", check_agent_safety_and_edge_flows),
+        ("agent-takeover-lifecycle", check_agent_takeover_lifecycle),
     ],
     "space": [
         ("space-visibility-and-acl", check_space_visibility_and_acl),

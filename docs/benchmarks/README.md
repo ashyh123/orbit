@@ -97,15 +97,14 @@ open, energy at rest, and page speed.
 a real bundled app using a local test server and a throwaway `HOME`.
 
 ```sh
-just test-agent                                                    # E2E correctness & regression suite
+just verify                                                        # lightweight Agent + Space + Defect verification suite (alias: `just test-agent`)
+just verify --live                                                 # non-destructive verification against a running Orbit
 just bench-agent                                                   # latency & payload benchmark suite
 just bench-agent --compare docs/benchmarks/agent/baseline-570a0ca.json  # diff against a baseline (default --regression-pct 20)
 just bench-agent --compare-egolite                                 # head-to-head comparison with EgoLite
-just verify                                                        # lightweight Space + Agent + Defect verification suite
-just verify --live                                                 # non-destructive verification against a running Orbit
 ```
 
-Useful flags forwarded by `just test-agent` / `just bench-agent`: `--bundle <path>`,
+Useful flags forwarded by `just verify` / `just bench-agent`: `--bundle <path>`,
 `--runs <n>` (default 10), `--warmup <n>` (default 2), `--only <name>`, `--skip <name>`,
 `--out <file.json>`, `--compare <file.json>`, `--regression-pct <pct>`, and `--compare-egolite`.
 `just verify` additionally accepts `--profile quick|full` (default `quick`),

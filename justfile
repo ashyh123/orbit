@@ -52,9 +52,9 @@ run: bundle
 smoke *ARGS:
     python3 scripts/smoke_test.py "$@"
 
-# Run the Agent E2E correctness & regression harness. Needs a bundle.
+# Run the lightweight Agent E2E & Space verification suite (alias for `just verify --profile quick`).
 test-agent *ARGS:
-    python3 scripts/agent_harness.py --mode test "$@"
+    python3 scripts/agent_harness.py --mode verify --profile quick "$@"
 
 # Run the Agent performance benchmark harness. Needs a bundle.
 bench-agent *ARGS:

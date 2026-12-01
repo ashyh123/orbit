@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from .bench import run_bench
-from .checks import ALL_CHECKS, run_tests
 from .client import (
     DEFAULT_BUNDLE,
     ROOT,
@@ -39,7 +38,6 @@ from .verify import (
 )
 
 __all__ = [
-    "ALL_CHECKS",
     "CheckFailed",
     "CliClient",
     "CliError",
@@ -65,7 +63,6 @@ __all__ = [
     "result_image_b64",
     "result_text",
     "run_bench",
-    "run_tests",
     "run_verify",
     "sample_orbit_resources",
     "summarize_samples",

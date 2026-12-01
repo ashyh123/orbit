@@ -38,6 +38,6 @@ Run `just doctor` once on a fresh macOS setup. Before claiming any change is don
 - **Fast unit tests (Rust + Python)**: `just test` (`cargo test --workspace` + Python `unittest` discovery under `scripts/`).
 - **Build macOS bundle**: `just bundle` (required before any live browser/agent harness).
 - **Browser CDP smoke E2E**: `just smoke`
-- **Agent E2E & Space verify**: `just test-agent` and `just verify` (or `just verify --live` against a running Orbit).
+- **Agent E2E & Space verify**: `just verify` (`--profile quick` by default, or `just verify --live` against a running Orbit; `just test-agent` is an alias for `just verify --profile quick`).
 - **Website changes**: `cd website && npm run check && npm run build`.
 - **Testing & harness authoring rules**: Follow `.agents/rules/testing-and-harness.md` whenever adding or modifying tests, harnesses, fixtures, benchmarks, or CI workflows.
