@@ -8,6 +8,10 @@ Chromium's, and the sidebar and everything around the page are gpui's.
 Started from [bokuweb/gpui-cef](https://github.com/bokuweb/gpui-cef) (MIT OR Apache-2.0).
 Icons are [Tabler Icons](https://tabler.io/icons) v3.49.0 (MIT, see `app/assets/icons/LICENSE`).
 
+- [docs/agents.md](docs/agents.md): MCP server, 28 agent tools, embedded QuickJS-NG
+  script runtime, and `orbit` CLI.
+- [docs/benchmarks/README.md](docs/benchmarks/README.md): browser and agent
+  benchmarks.
 - [docs/release.md](docs/release.md): release builds, signing, notarizing, the
   Keychain switch, updates, bumping CEF, passkeys.
 - [docs/codecs.md](docs/codecs.md): building CEF with H.264, AAC and HEVC.
@@ -42,15 +46,38 @@ shadowing the complete one in the SDK. The `justfile` works around it through
 
 ## What it does
 
-A sidebar with Spaces, pinned and open tabs that can be renamed, a command bar,
-Chrome extensions (Manifest V3), calls that pop out of the page, and videos
-that float when their tab is left, on sites where the Picture in Picture
-command has floated one before. Links from other apps can be sent to a space
-by site, in Settings. A shift-clicked link opens in a little window over the
-page, as Arc's Peek. Pinned tabs show the unread count a web app puts in its
-title, the command bar answers sums, and copied links leave their tracking
-parameters behind. Other work is landing quickly,
-so `git log` and the checks in `scripts/smoke_test.py` are the current record.
+A sidebar with Spaces and a **Spaces Overview** grid, **multi-pane Splits**,
+pinned and open tabs that can be renamed, a command bar, Chrome extensions
+(Manifest V3), **multi-browser & cookie import** (Chrome, Arc, Dia, Edge, Brave,
+Firefox, Zen, Safari), calls that pop out of the page, and videos that float
+when their tab is left, on sites where the Picture in Picture command has
+floated one before. Links from other apps can be sent to a space by site, in
+Settings. A shift-clicked link opens in a little window over the page, as Arc's
+Peek. Pinned tabs show the unread count a web app puts in its title, the command
+bar answers sums, and copied links leave their tracking parameters behind.
+
+An experimental **Agent MCP & QuickJS Script Runtime** (Settings › Experimental ›
+Let agents use Orbit) lets external agents drive Orbit through a 28-tool MCP
+server (`orbit mcp`) and an embedded QuickJS-NG (`rquickjs`) script engine
+(`orbit run`, `orbit session`, and the MCP `script` tool); see
+[docs/agents.md](docs/agents.md).
+
+### The `orbit` CLI
+
+Bundled at `Contents/MacOS/orbit`:
+
+```sh
+orbit mcp                                  # MCP server on stdin/stdout (28 tools)
+orbit run [-e <code> | <file>] [options]   # run a JavaScript workflow (--session, --reset, --timeout-ms, --json)
+orbit session <list | close <id>>          # manage persistent script sessions
+orbit call <tool> [json]                   # single agent tool call
+orbit tools                                # list MCP agent tools
+orbit import list [--data-path <dir>]      # list detected browsers and profiles (uses cli.sock; no Agents switch needed)
+orbit import --browser <name> [...]        # import cookies, bookmarks, history, extensions
+```
+
+Other work is landing quickly, so `git log` and the checks in
+`scripts/smoke_test.py` and `scripts/agent_harness.py` are the current record.
 
 ## How the page fits in
 
@@ -206,7 +233,11 @@ taking focus. Pointing `HOME` at a scratch folder gives a throwaway profile.
 
 ```sh
 just test          # cargo test --workspace, and the Python tests
+just fmt-check     # cargo fmt --check (matches CI; excludes vendor/)
+just clippy        # cargo clippy --workspace --all-targets -- -D warnings
 just smoke         # runs the bundled app and checks it, see below
+just test-agent    # Agent E2E correctness & regression harness (needs a bundle)
+just bench-agent   # Agent latency & payload benchmarks (see docs/benchmarks/README.md)
 ```
 
 The unit tests cover the pure logic: input translation, URL handling, profile
@@ -359,13 +390,20 @@ Fix: make `Runtime` an `Rc`-backed shared handle and pass the closure a clone.
 app/                    the browser
   src/main.rs           startup: CEF around gpui, the Engine global
   src/browser.rs        the window
-  src/browser/          the window's features, as further impl blocks
+  src/browser/          the window's features, as further impl blocks (splits, spaces overview, agent window, …)
+  src/agent/            agent socket server, access cache, snapshot/page engine, 28 tool handlers
+  src/browser_import/   multi-browser & cookie importers (Chrome, Arc, Dia, Edge, Brave, Firefox, Zen, Safari)
+  src/cli.rs            local cli.sock control server for `orbit import`
   src/extensions/       the orbit-core extension and the extension bridge
   src/updates.rs        Sparkle
-  src/bin/helper.rs     CEF's child process
+  src/bin/helper.rs     CEF's child process (including agent_renderer.js SHM bridge)
+crates/orbit-agent/     the `orbit` CLI, MCP server, socket protocol, and QuickJS-NG (`rquickjs`) script runtime
 crates/gpui-cef/        the engine layer
   src/page.rs           public types
   src/platform/cef/     macOS: the CEF backend
+    capture.rs          zero-copy OSR IOSurface screenshot capture
+    devtools_ffi.rs     per-tab in-process DevTools FFI transport
+    renderer_bridge.rs  browser-to-renderer SHM IPC bridge
     handlers.rs         CEF-side callbacks
     page.rs             dialogs, auth, context menu, downloads, find
     media.rs            permission prompts
@@ -377,8 +415,8 @@ crates/gpui-cef/        the engine layer
 xtask/                  bundling, release, signing, notarizing, installing
   entitlements/         one file per kind of process
   updates.json          the update feed and public key
-scripts/                smoke test, codec build, gpui vendoring
-docs/                   release and codec routines
+scripts/                smoke test, agent E2E & benchmark harness, codec build, gpui vendoring
+docs/                   agents, benchmarks, release, and codec routines
 ```
 
 ## License
