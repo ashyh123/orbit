@@ -33,38 +33,59 @@ class FakeDevTools:
         self.port = self.listener.getsockname()[1]
         self.handle = handle
         self.received = []
+        self._lock = threading.Lock()
+        self._connections = []
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
     def url(self):
         return f"ws://127.0.0.1:{self.port}/devtools/page/1"
 
+    def close(self):
+        self.listener.close()
+        with self._lock:
+            connections = list(self._connections)
+            self._connections.clear()
+        for connection in connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            connection.close()
+        self.thread.join(timeout=2)
+
     def _serve(self):
-        connection, _ = self.listener.accept()
-        buffer = b""
-        while b"\r\n\r\n" not in buffer:
-            buffer += connection.recv(4096)
-        key = next(
-            line.split(": ")[1]
-            for line in buffer.decode().split("\r\n")
-            if line.lower().startswith("sec-websocket-key")
-        )
-        connection.sendall(
-            b"HTTP/1.1 101 Switching Protocols\r\n"
-            b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-            + f"Sec-WebSocket-Accept: {smoke.accept_key(key)}\r\n\r\n".encode()
-        )
-
-        def read(size):
-            data = b""
-            while len(data) < size:
-                chunk = connection.recv(size - len(data))
-                if not chunk:
-                    raise ConnectionError
-                data += chunk
-            return data
-
+        connection = None
         try:
+            connection, _ = self.listener.accept()
+            with self._lock:
+                self._connections.append(connection)
+            buffer = b""
+            while b"\r\n\r\n" not in buffer:
+                chunk = connection.recv(4096)
+                if not chunk:
+                    return
+                buffer += chunk
+            key = next(
+                line.split(": ")[1]
+                for line in buffer.decode().split("\r\n")
+                if line.lower().startswith("sec-websocket-key")
+            )
+            connection.sendall(
+                b"HTTP/1.1 101 Switching Protocols\r\n"
+                b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                + f"Sec-WebSocket-Accept: {smoke.accept_key(key)}\r\n\r\n".encode()
+            )
+
+            def read(size):
+                data = b""
+                while len(data) < size:
+                    chunk = connection.recv(size - len(data))
+                    if not chunk:
+                        raise ConnectionError
+                    data += chunk
+                return data
+
             while True:
                 _, opcode, payload = smoke.read_frame(read)
                 if opcode == smoke.OP_TEXT:
@@ -73,6 +94,10 @@ class FakeDevTools:
                     self.handle(message, connection)
         except (ConnectionError, OSError, ValueError):
             pass
+        finally:
+            if connection is not None:
+                connection.close()
+            self.listener.close()
 
 
 def send_json(connection, value):
@@ -113,6 +138,7 @@ class WebSocketFrames(unittest.TestCase):
 class CdpSession(unittest.TestCase):
     def connect(self, handle):
         server = FakeDevTools(handle)
+        self.addCleanup(server.close)
         cdp = smoke.Cdp(smoke.WebSocket(server.url()))
         self.addCleanup(cdp.socket.close)
         return server, cdp
@@ -168,6 +194,7 @@ class CdpSession(unittest.TestCase):
             send_json(connection, {"id": message["id"], "result": result})
 
         server = FakeDevTools(handle)
+        self.addCleanup(server.close)
         page = smoke.Page({"id": "1", "webSocketDebuggerUrl": server.url()}, server.port)
         self.addCleanup(page.close)
         with self.assertRaisesRegex(smoke.Failed, "TypeError: nope"):
@@ -175,13 +202,14 @@ class CdpSession(unittest.TestCase):
 
 
 class Site(unittest.TestCase):
-    def setUp(self):
-        self.scratch = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.scratch)
-        self.site = smoke.TestSite(self.scratch)
-        self.site.__enter__()
-        self.addCleanup(self.site.__exit__)
-        self.port = self.site.server.server_address[1]
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.scratch)
+        cls.site = smoke.TestSite(cls.scratch)
+        cls.site.__enter__()
+        cls.addClassCleanup(cls.site.__exit__)
+        cls.port = cls.site.server.server_address[1]
 
     def get(self, path, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -572,8 +600,6 @@ class Sources(unittest.TestCase):
         )
         self.assertIn('ORBIT_DEV_COMMANDS="1"', self.script)
         self.assertIn('{"page": "dev", "action": "command", "name": name}', self.script)
-        welcome = self.source("app/src/extensions/welcome.js")
-        self.assertIn("orbit.send('finish', { ads: blockAds })", welcome)
 
     def test_the_files_are_where_orbit_keeps_them(self):
         self.assertIn(f'join("{smoke.SESSION_FILE}")', self.source("app/src/session.rs"))
@@ -622,7 +648,6 @@ class Sources(unittest.TestCase):
             "history.html": ('id="days"',),
             "downloads.html": ('id="list"', 'id="empty"'),
             "reader.html": ('id="title"', 'id="body"', 'id="gone"'),
-            "welcome.html": ('id="default-note"',),
         }
         extensions = self.source("app/src/extensions.rs")
         self.assertIn('BRIDGE_DIR: &str = "orbit_bridge"', extensions)

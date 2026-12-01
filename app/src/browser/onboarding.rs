@@ -15,8 +15,6 @@ use crate::settings::{self, Settings};
 /// Whether a window is a first run right now. One at most: the first to open
 /// on a profile that has not been through it.
 static UNDER_WAY: AtomicBool = AtomicBool::new(false);
-/// And whether one ever was, since the browser started.
-static CLAIMED: AtomicBool = AtomicBool::new(false);
 /// How many times a first run's welcome page has been brought back after a
 /// crash. A page that keeps crashing is left with its card, and Reload.
 static REVIVED: AtomicU32 = AtomicU32::new(0);
@@ -24,19 +22,9 @@ const REVIVALS: u32 = 3;
 /// How long a crashed welcome page waits to load again: its process is
 /// Orbit's own extension's, whose host page is starting again too.
 const REVIVING: Duration = Duration::from_millis(600);
-/// How long a first run waits for its page. It comes from the browser's own
-/// extension, and a browser that cannot load that should still be a browser.
-const PATIENCE: Duration = Duration::from_secs(12);
 /// How long the window takes to grow into a browser's, a little over
 /// macOS's own animation for it.
 const GROWING: Duration = Duration::from_millis(400);
-/// What a first run's one tab shows until the welcome page can load: nothing,
-/// in the welcome page's own ground. The browser's extension, where that page
-/// is, only loads once there is a page of some kind.
-fn waiting_page() -> String {
-    let ground = crate::style::onboarding_ground() >> 8;
-    format!("data:text/html,<body style=\"background:%23{ground:06x}\">")
-}
 
 /// Whether a first run has the browser to itself: no other window opens.
 pub fn under_way() -> bool {
@@ -52,47 +40,19 @@ const BROWSER_WINDOW: (f64, f64) = (1280., 860.);
 /// Whether the next window to open will be a first run, so that it can be
 /// made the size of one.
 pub fn is_next() -> bool {
-    !settings::current().onboarded && !CLAIMED.load(Ordering::Relaxed)
+    false
 }
 
 impl BrowserWindow {
-    /// Makes this window a first run, if the profile has not had one. Its
-    /// one tab is empty: the welcome page comes when there is somewhere to
-    /// load it from (`on_core_ready` in pages.rs).
-    pub(super) fn begin_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if settings::current().onboarded || CLAIMED.swap(true, Ordering::SeqCst) {
-            return false;
-        }
-        self.onboarding = true;
-        // Not only undrawn: put away. What goes with a sidebar that is out,
-        // like the strip down the window's left that takes dropped links,
-        // would otherwise lie over the page and take its clicks.
-        self.show_sidebar = false;
-        UNDER_WAY.store(true, Ordering::Relaxed);
-        // A first run's window gone some other way than its last step, as
-        // by Close Window, takes the first run with it: what holds back
-        // until it is done would otherwise hold back for good.
-        cx.on_release(|this, cx| {
-            if this.onboarding {
-                UNDER_WAY.store(false, Ordering::Relaxed);
-                cx.defer(super::extensions::drop_held);
-            }
-        })
-        .detach();
-        crate::window_chrome::hold_size(window, Some((WINDOW.0 as f64, WINDOW.1 as f64)));
-        self.open_tab(waiting_page(), window, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(PATIENCE).await;
-            this.update_in(cx, |this, window, cx| {
-                if this.onboarding && this.is_waiting(cx) {
-                    log::warn!("the welcome page never came: on with the browser");
-                    this.leave_onboarding(false, window, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-        true
+    /// Marks the profile onboarded so first-time users land straight into the
+    /// full browser window without a locked sidebar-less modal.
+    pub(super) fn begin_onboarding(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        mark_onboarded();
+        false
     }
 
     pub(super) fn is_onboarding(&self) -> bool {

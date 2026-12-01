@@ -18,6 +18,8 @@ use std::{
 
 use serde_json::{json, Value};
 
+#[cfg(feature = "script")]
+use crate::script::{ScriptRequest, SessionManager, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
 use crate::{
     client::Client,
     protocol::{code, Error},
@@ -45,6 +47,8 @@ struct Server<W> {
     output: Mutex<W>,
     agent: Mutex<Agent>,
     orbit: Mutex<Orbit>,
+    #[cfg(feature = "script")]
+    sessions: SessionManager,
 }
 
 /// The connection to Orbit, if there is one.
@@ -67,6 +71,8 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(socket: PathBuf, input: R, o
             version: String::new(),
         }),
         orbit: Mutex::default(),
+        #[cfg(feature = "script")]
+        sessions: SessionManager::new(),
     });
     let mut calls: Vec<JoinHandle<()>> = Vec::new();
     for line in input.lines() {
@@ -181,9 +187,12 @@ impl<W: Write + Send + 'static> Server<W> {
                 return;
             }
         };
-        let outcome = self
-            .orbit()
-            .and_then(|orbit| orbit.call(tool.name, arguments, tool.timeout()));
+        let outcome = if tool.name == "script" {
+            self.call_script(&arguments)
+        } else {
+            self.orbit()
+                .and_then(|orbit| orbit.call(tool.name, arguments, tool.timeout()))
+        };
         let result = match outcome {
             Ok(value) => json!({ "content": content(&value), "isError": false }),
             Err(error) => json!({
@@ -192,6 +201,66 @@ impl<W: Write + Send + 'static> Server<W> {
             }),
         };
         self.answer(id, result);
+    }
+
+    #[cfg(feature = "script")]
+    fn call_script(&self, arguments: &Value) -> Result<Value, Error> {
+        let code = arguments
+            .get("code")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::new(
+                    code::BAD_REQUEST,
+                    "script requires a string `code` argument.",
+                )
+            })?
+            .to_string();
+        let session = match arguments.get("session") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::String(_)) => None,
+            Some(_) => {
+                return Err(Error::new(code::BAD_REQUEST, "`session` must be a string."));
+            }
+        };
+        let reset = match arguments.get("reset") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(Error::new(code::BAD_REQUEST, "`reset` must be a boolean."));
+            }
+        };
+        let timeout_ms = match arguments.get("timeout_ms") {
+            None | Some(Value::Null) => DEFAULT_TIMEOUT_MS,
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| {
+                    Error::new(
+                        code::BAD_REQUEST,
+                        "`timeout_ms` must be a positive integer.",
+                    )
+                })?
+                .clamp(100, MAX_TIMEOUT_MS),
+        };
+        let client = self.orbit()?;
+        let out = self.sessions.run(
+            client,
+            ScriptRequest {
+                code,
+                session,
+                reset,
+                timeout_ms,
+            },
+        )?;
+        Ok(out.to_tool_value())
+    }
+
+    #[cfg(not(feature = "script"))]
+    fn call_script(&self, _arguments: &Value) -> Result<Value, Error> {
+        Err(Error::new(
+            code::NOT_YET,
+            "script support is not enabled in this build",
+        ))
     }
 
     /// The connection to Orbit, made or made again if it went away.
@@ -214,11 +283,15 @@ impl<W: Write + Send + 'static> Server<W> {
     /// both are decided under the one lock, so no connection is made after
     /// this that would be left open.
     fn hang_up(&self) {
-        let mut orbit = self.orbit.lock().unwrap();
-        orbit.leaving = true;
-        if let Some(client) = orbit.client.take() {
-            client.close();
+        {
+            let mut orbit = self.orbit.lock().unwrap();
+            orbit.leaving = true;
+            if let Some(client) = orbit.client.take() {
+                client.close();
+            }
         }
+        #[cfg(feature = "script")]
+        self.sessions.close_all();
     }
 
     fn answer(&self, id: Value, result: Value) {
@@ -411,7 +484,11 @@ mod tests {
             PathBuf::from("/nowhere/agent.sock"),
             &[
                 request(1, "resources/list", json!({})),
-                request(2, "tools/call", json!({ "name": "eval", "arguments": {} })),
+                request(
+                    2,
+                    "tools/call",
+                    json!({ "name": "nonexistent_tool", "arguments": {} }),
+                ),
             ],
         );
         assert_eq!(answers["1"]["error"]["code"], METHOD_NOT_FOUND);
@@ -430,7 +507,7 @@ mod tests {
         assert!(result["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("Settings › Agents"));
+            .contains("Settings › Experimental"));
     }
 
     #[test]
@@ -502,6 +579,8 @@ mod tests {
                 version: String::new(),
             }),
             orbit: Mutex::default(),
+            #[cfg(feature = "script")]
+            sessions: SessionManager::new(),
         };
         assert!(server.orbit().is_ok());
         server.hang_up();
@@ -521,5 +600,96 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("w1-t2"));
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn script_tool_runs_expressions_parallel_calls_and_persists_sessions() {
+        let folder = Folder::new("mcp-script");
+        let path = folder.0.join("agent.sock");
+        let hello = Arc::new(Mutex::new(None));
+        let orbit = fake_orbit(Listener::bind(&path).unwrap(), hello.clone());
+        let output = Output::default();
+        let server = Server {
+            socket: path,
+            output: Mutex::new(output.clone()),
+            agent: Mutex::new(Agent {
+                name: "script-tester".into(),
+                version: "1.0".into(),
+            }),
+            orbit: Mutex::default(),
+            sessions: SessionManager::new(),
+        };
+
+        // 1. Simple expression
+        server.call_tool(
+            json!(1),
+            &json!({ "name": "script", "arguments": { "code": "1 + 2 * 3" } }),
+        );
+        // 2. Concurrent orbit.call("echo", ...) via Promise.all
+        server.call_tool(
+            json!(2),
+            &json!({
+                "name": "script",
+                "arguments": {
+                    "code": "const [a, b] = await Promise.all([orbit.call('echo', { n: 1 }), orbit.call('echo', { n: 2 })]); ({ a: a.text, b: b.text })"
+                }
+            }),
+        );
+        // 3. Persistent session across calls + reset
+        server.call_tool(
+            json!(3),
+            &json!({
+                "name": "script",
+                "arguments": { "code": "const count = 40; count", "session": "mcp-persist" }
+            }),
+        );
+        server.call_tool(
+            json!(4),
+            &json!({
+                "name": "script",
+                "arguments": { "code": "count + 2", "session": "mcp-persist" }
+            }),
+        );
+        server.call_tool(
+            json!(5),
+            &json!({
+                "name": "script",
+                "arguments": { "code": "typeof count", "session": "mcp-persist", "reset": true }
+            }),
+        );
+
+        server.hang_up();
+        orbit.join().unwrap();
+
+        let answers = output.by_id();
+        let r1 = &answers["1"]["result"];
+        assert_eq!(r1["isError"], false, "r1: {r1}");
+        assert!(
+            r1["content"][0]["text"].as_str().unwrap().contains('7'),
+            "r1: {r1}"
+        );
+
+        let r2 = &answers["2"]["result"];
+        assert_eq!(r2["isError"], false, "r2: {r2}");
+        let r2_text = r2["content"][0]["text"].as_str().unwrap();
+        let r2_json: Value = serde_json::from_str(r2_text).expect("r2 text should be JSON");
+        assert_eq!(r2_json["a"], r#"echo {"n":1}"#);
+        assert_eq!(r2_json["b"], r#"echo {"n":2}"#);
+
+        let r3 = &answers["3"]["result"];
+        assert_eq!(r3["isError"], false, "r3: {r3}");
+        assert!(r3["content"][0]["text"].as_str().unwrap().contains("40"));
+
+        let r4 = &answers["4"]["result"];
+        assert_eq!(r4["isError"], false, "r4: {r4}");
+        assert!(r4["content"][0]["text"].as_str().unwrap().contains("42"));
+
+        let r5 = &answers["5"]["result"];
+        assert_eq!(r5["isError"], false, "r5: {r5}");
+        assert!(r5["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("undefined"));
     }
 }

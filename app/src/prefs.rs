@@ -366,22 +366,6 @@ pub fn set_sidebar_width(width: f32) {
     });
 }
 
-/// Whether an agent's window shows its console, the log of the agent's
-/// calls. As the person last left it, in any agent's window: shown until
-/// they put it away, and away until they bring it back.
-pub fn agent_console() -> bool {
-    read()
-        .get("agent_console")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-}
-
-pub fn set_agent_console(shown: bool) {
-    edit("whether the agent console shows", |prefs| {
-        prefs.insert("agent_console".into(), Value::from(shown));
-    });
-}
-
 /// Whether links from other apps open in a little window rather than a tab.
 pub fn little_links() -> bool {
     read()

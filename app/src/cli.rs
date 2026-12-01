@@ -1,0 +1,723 @@
+//! Local CLI control socket (`cli.sock`) for `orbit import`.
+//!
+//! Kept completely separate from `agent.sock` (MCP):
+//! - Runs unconditionally while Orbit is open (does not require turning on
+//!   Experimental › Agents).
+//! - Same-UID peer credential checked by `orbit_agent::socket::Listener`.
+//! - Serves only `hello`, `import_list`, and `import_run` — never exposed to
+//!   MCP clients.
+
+use std::{collections::HashMap, path::PathBuf};
+
+use futures::{channel::mpsc, StreamExt};
+use gpui::{App, Global};
+use orbit_agent::protocol::{self, code, Error, Reply, Request, PROTOCOL};
+use serde_json::{json, Value};
+
+use crate::{
+    agent::server::{self, Inbound, Replies, Serving},
+    browser::{normal_browser_window, shared::SharedSpaces, BrowserWindow, Grant},
+    browser_import::{self, Choice, ImportPlacement, Source},
+};
+
+fn dev_verify_enabled() -> bool {
+    crate::dev::var_os("ORBIT_DEV_VERIFY").is_some()
+}
+
+struct CliServer {
+    _serving: Option<Serving>,
+    connections: HashMap<u64, Replies>,
+}
+
+impl Global for CliServer {}
+
+fn socket_path() -> Option<PathBuf> {
+    if let Some(path) = crate::dev::var_os(protocol::CLI_SOCKET_OVERRIDE).filter(|p| !p.is_empty())
+    {
+        return Some(PathBuf::from(path));
+    }
+    let profile = crate::prefs::profile_dir()?;
+    Some(protocol::cli_socket_for_profile(&profile))
+}
+
+/// Starts listening on `cli.sock` for local `orbit import` commands.
+pub fn init(cx: &mut App) {
+    let (inbound, mut received) = mpsc::unbounded();
+    let serving = socket_path().and_then(|path| match server::serve(&path, inbound) {
+        Ok(serving) => {
+            log::info!("cli socket: listening on {}", path.display());
+            Some(serving)
+        }
+        Err(error) => {
+            log::warn!(
+                "cli socket: could not listen on {}: {error}",
+                path.display()
+            );
+            None
+        }
+    });
+    cx.set_global(CliServer {
+        _serving: serving,
+        connections: HashMap::new(),
+    });
+    cx.spawn(async move |cx| {
+        while let Some(message) = received.next().await {
+            cx.update(|cx| receive(message, cx));
+        }
+    })
+    .detach();
+}
+
+fn send_reply(replies: &Replies, reply: Reply) {
+    replies.send(reply.to_line()).ok();
+}
+
+fn receive(message: Inbound, cx: &mut App) {
+    match message {
+        Inbound::Opened {
+            connection,
+            replies,
+        } => {
+            if cx.has_global::<CliServer>() {
+                cx.global_mut::<CliServer>()
+                    .connections
+                    .insert(connection, replies);
+            }
+        }
+        Inbound::Closed { connection } => {
+            if cx.has_global::<CliServer>() {
+                cx.global_mut::<CliServer>().connections.remove(&connection);
+            }
+        }
+        Inbound::Request {
+            connection,
+            request,
+        } => {
+            let Some(replies) = cx
+                .try_global::<CliServer>()
+                .and_then(|s| s.connections.get(&connection).cloned())
+            else {
+                return;
+            };
+            handle_request(request, replies, cx);
+        }
+    }
+}
+
+fn immediate_reply(request: &Request) -> Option<Reply> {
+    immediate_reply_with_verify(request, dev_verify_enabled())
+}
+
+fn immediate_reply_with_verify(request: &Request, verify_enabled: bool) -> Option<Reply> {
+    match request.method.as_str() {
+        "hello" => {
+            let version = request.params["protocol"].as_u64();
+            if version != Some(PROTOCOL) {
+                Some(Reply::error(
+                    request.id,
+                    Error::new(code::BAD_REQUEST, format!("Expected protocol {PROTOCOL}.")),
+                ))
+            } else {
+                Some(Reply::ok(
+                    request.id,
+                    json!({
+                        "protocol": PROTOCOL,
+                        "orbit": env!("CARGO_PKG_VERSION"),
+                        "channel": "cli",
+                    }),
+                ))
+            }
+        }
+        "import_list" | "import_run" => None,
+        "dev_verify_state"
+        | "dev_verify_open_in_normal"
+        | "dev_verify_toggle_overview"
+        | "dev_verify_set_space_access"
+        | "dev_verify_answer_ask"
+            if verify_enabled =>
+        {
+            None
+        }
+        other => Some(Reply::error(
+            request.id,
+            Error::new(
+                code::UNKNOWN_METHOD,
+                format!("Unknown CLI method {other:?}."),
+            ),
+        )),
+    }
+}
+
+fn handle_request(request: Request, replies: Replies, cx: &mut App) {
+    if let Some(reply) = immediate_reply(&request) {
+        send_reply(&replies, reply);
+        return;
+    }
+    match request.method.as_str() {
+        "import_list" => handle_import_list(request, replies, cx),
+        "import_run" => handle_import_run(request, replies, cx),
+        "dev_verify_state" if dev_verify_enabled() => {
+            send_reply(&replies, handle_dev_verify_state(&request, cx))
+        }
+        "dev_verify_open_in_normal" if dev_verify_enabled() => {
+            send_reply(&replies, handle_dev_verify_open_in_normal(&request, cx))
+        }
+        "dev_verify_toggle_overview" if dev_verify_enabled() => {
+            send_reply(&replies, handle_dev_verify_toggle_overview(&request, cx))
+        }
+        "dev_verify_set_space_access" if dev_verify_enabled() => {
+            send_reply(&replies, handle_dev_verify_set_space_access(&request, cx))
+        }
+        "dev_verify_answer_ask" if dev_verify_enabled() => {
+            send_reply(&replies, handle_dev_verify_answer_ask(&request, cx))
+        }
+        _ => {}
+    }
+}
+
+fn handle_dev_verify_state(request: &Request, cx: &App) -> Reply {
+    let front_first = cx.window_stack().unwrap_or_else(|| cx.windows());
+    let normal_windows: Vec<Value> = front_first
+        .into_iter()
+        .filter_map(|window| window.downcast::<BrowserWindow>())
+        .filter_map(|window| {
+            window
+                .read(cx)
+                .ok()
+                .filter(|this| this.is_normal_window())
+                .map(|this| this.verify_window_snapshot(cx))
+        })
+        .collect();
+    let agent_windows = crate::agent::agent_windows_verify_snapshot(cx);
+    Reply::ok(
+        request.id,
+        json!({
+            "pid": std::process::id(),
+            "normal_windows": normal_windows,
+            "agent_windows": agent_windows,
+        }),
+    )
+}
+
+fn handle_dev_verify_open_in_normal(request: &Request, cx: &mut App) -> Reply {
+    let url = request.params["url"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default();
+    if url.is_empty() {
+        return Reply::error(
+            request.id,
+            Error::new(code::BAD_REQUEST, "`url` must be a non-empty string."),
+        );
+    }
+    let Some(handle) = normal_browser_window(cx) else {
+        return Reply::error(
+            request.id,
+            Error::new(code::FAILED, "No open Orbit browser window found."),
+        );
+    };
+    match handle.update(cx, |this, window, cx| {
+        this.dev_verify_open_tab(url.to_string(), window, cx)
+    }) {
+        Ok(()) => Reply::ok(request.id, json!({ "ok": true })),
+        Err(_) => Reply::error(
+            request.id,
+            Error::new(code::FAILED, "The Orbit window closed."),
+        ),
+    }
+}
+
+fn handle_dev_verify_toggle_overview(request: &Request, cx: &mut App) -> Reply {
+    let open = match request.params.get("open") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(open)) => Some(*open),
+        Some(_) => {
+            return Reply::error(
+                request.id,
+                Error::new(code::BAD_REQUEST, "`open` must be a boolean if provided."),
+            );
+        }
+    };
+    let Some(handle) = normal_browser_window(cx) else {
+        return Reply::error(
+            request.id,
+            Error::new(code::FAILED, "No open Orbit browser window found."),
+        );
+    };
+    match handle.update(cx, |this, window, cx| {
+        this.dev_verify_toggle_overview(open, window, cx)
+    }) {
+        Ok((spaces_overview, overview_opening)) => Reply::ok(
+            request.id,
+            json!({
+                "spaces_overview": spaces_overview,
+                "overview_opening": overview_opening,
+            }),
+        ),
+        Err(_) => Reply::error(
+            request.id,
+            Error::new(code::FAILED, "The Orbit window closed."),
+        ),
+    }
+}
+
+fn handle_dev_verify_set_space_access(request: &Request, cx: &mut App) -> Reply {
+    match crate::agent::set_space_level(&request.params, cx) {
+        Ok(()) => Reply::ok(request.id, json!({ "ok": true })),
+        Err(err) => Reply::error(request.id, Error::new(code::BAD_REQUEST, err)),
+    }
+}
+
+fn handle_dev_verify_answer_ask(request: &Request, cx: &mut App) -> Reply {
+    let grant = match request.params["grant"].as_str() {
+        Some("once") => Grant::Once,
+        Some("always") => Grant::Always,
+        Some("no") => Grant::No,
+        _ => {
+            return Reply::error(
+                request.id,
+                Error::new(code::BAD_REQUEST, "`grant` must be once, always, or no."),
+            );
+        }
+    };
+    let space_id = match request.params.get("space_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(id) => Some(id),
+            None => {
+                return Reply::error(
+                    request.id,
+                    Error::new(code::BAD_REQUEST, "`space_id` must be an unsigned integer."),
+                );
+            }
+        },
+        Some(Value::String(s)) => match s.parse::<u64>() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return Reply::error(
+                    request.id,
+                    Error::new(code::BAD_REQUEST, "`space_id` must be an unsigned integer."),
+                );
+            }
+        },
+        Some(_) => {
+            return Reply::error(
+                request.id,
+                Error::new(code::BAD_REQUEST, "`space_id` must be an unsigned integer."),
+            );
+        }
+    };
+    if crate::agent::dev_answer_any_agent_ask(space_id, grant, cx) {
+        Reply::ok(request.id, json!({ "answered": true }))
+    } else {
+        Reply::error(
+            request.id,
+            Error::new(code::FAILED, "No pending space access prompt"),
+        )
+    }
+}
+
+fn handle_import_list(request: Request, replies: Replies, cx: &mut App) {
+    let data_path = request.params["dataPath"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let spaces: Vec<Value> = SharedSpaces::names(cx)
+        .into_iter()
+        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .collect();
+    cx.spawn(async move |cx| {
+        let sources = cx
+            .background_executor()
+            .spawn(async move {
+                let mut list = browser_import::scan();
+                if let Some(dir) = data_path {
+                    list.extend(browser_import::scan_custom_chromium(&dir, None));
+                }
+                list
+            })
+            .await;
+        let rows: Vec<Value> = sources.iter().map(Source::to_json).collect();
+        send_reply(
+            &replies,
+            Reply::ok(
+                request.id,
+                json!({
+                    "sources": rows,
+                    "spaces": spaces,
+                }),
+            ),
+        );
+    })
+    .detach();
+}
+
+/// Resolves CLI `--browser` / `--profile` / `--data-path` blocks into concrete
+/// `Source::id` values and custom directories.
+fn resolve_cli_choice(params: &Value, scanned: &[Source]) -> Result<Choice, Error> {
+    let cookies = params["cookies"].as_bool().unwrap_or(true);
+    let bookmarks = params["bookmarks"].as_bool().unwrap_or(true);
+    let history = params["history"].as_bool().unwrap_or(true);
+    let extensions = params["extensions"].as_bool().unwrap_or(true);
+    let placement = ImportPlacement::parse(params["placement"].as_str());
+
+    let mut source_ids: Vec<String> = params["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let mut custom_dirs: Vec<(PathBuf, Option<String>)> = Vec::new();
+
+    if let Some(blocks) = params["blocks"].as_array() {
+        for block in blocks {
+            let browser_key = block["browser"].as_str().unwrap_or_default().trim();
+            let wanted_profiles: Vec<String> = block["profiles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            let data_path = block["dataPath"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+
+            let candidates: Vec<Source> = if let Some(dir) = data_path {
+                let known = browser_import::BROWSERS
+                    .iter()
+                    .find(|b| b.key.eq_ignore_ascii_case(browser_key))
+                    .copied();
+                if !custom_dirs.iter().any(|(existing, _)| *existing == dir) {
+                    custom_dirs.push((dir.clone(), known.map(|b| b.key.to_string())));
+                }
+                browser_import::scan_custom_chromium(&dir, known)
+            } else {
+                scanned
+                    .iter()
+                    .filter(|s| !s.is_guided() && s.browser.key.eq_ignore_ascii_case(browser_key))
+                    .cloned()
+                    .collect()
+            };
+
+            if candidates.is_empty() {
+                return Err(Error::new(
+                    code::BAD_REQUEST,
+                    format!(
+                        "No importable profiles found for browser {browser_key:?}. Run `orbit import list` to see available browsers."
+                    ),
+                ));
+            }
+
+            if wanted_profiles.is_empty() {
+                for src in candidates {
+                    if !source_ids.contains(&src.id) {
+                        source_ids.push(src.id);
+                    }
+                }
+            } else {
+                for wanted in &wanted_profiles {
+                    let matched = candidates.iter().find(|src| {
+                        let dir_name = src.id.rsplit_once(':').map_or(src.id.as_str(), |(_, d)| d);
+                        dir_name.eq_ignore_ascii_case(wanted)
+                            || src.profile.eq_ignore_ascii_case(wanted)
+                    });
+                    match matched {
+                        Some(src) => {
+                            if !source_ids.contains(&src.id) {
+                                source_ids.push(src.id.clone());
+                            }
+                        }
+                        None => {
+                            return Err(Error::new(
+                                code::BAD_REQUEST,
+                                format!(
+                                    "Profile {wanted:?} not found for browser {browser_key:?}."
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if source_ids.is_empty() {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "No browser profiles selected to import.",
+        ));
+    }
+
+    Ok(Choice {
+        sources: source_ids,
+        bookmarks,
+        history,
+        cookies,
+        extensions,
+        placement,
+        custom_dirs,
+    })
+}
+
+fn handle_import_run(request: Request, replies: Replies, cx: &mut App) {
+    let params = request.params.clone();
+    cx.spawn(async move |cx| {
+        let scanned = cx
+            .background_executor()
+            .spawn(async { browser_import::scan() })
+            .await;
+        let choice = match resolve_cli_choice(&params, &scanned) {
+            Ok(choice) => choice,
+            Err(error) => {
+                send_reply(&replies, Reply::error(request.id, error));
+                return;
+            }
+        };
+
+        let task = cx.update(|cx| {
+            let Some(handle) = normal_browser_window(cx) else {
+                return Err(Error::new(
+                    code::FAILED,
+                    "No open Orbit browser window found.",
+                ));
+            };
+            handle
+                .update(cx, |this, _, cx| this.run_import(choice, None, cx))
+                .map_err(|_| Error::new(code::FAILED, "The Orbit window closed."))
+        });
+
+        let task = match task {
+            Ok(task) => task,
+            Err(error) => {
+                send_reply(&replies, Reply::error(request.id, error));
+                return;
+            }
+        };
+
+        match task.await {
+            Ok(done) => send_reply(&replies, Reply::ok(request.id, done)),
+            Err(message) => send_reply(
+                &replies,
+                Reply::error(request.id, Error::new(code::FAILED, message)),
+            ),
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser_import::{Browser, SAFARI};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn chrome_browser() -> Browser {
+        *browser_import::BROWSERS
+            .iter()
+            .find(|b| b.key == "chrome")
+            .expect("chrome browser entry")
+    }
+
+    fn make_source(browser: Browser, dir_name: &str, profile: &str) -> Source {
+        Source {
+            id: format!("{}:{dir_name}", browser.key),
+            browser,
+            profile: profile.to_string(),
+            dir: PathBuf::from(format!("/tmp/{}/{dir_name}", browser.key)),
+            bookmarks: 3,
+            history: true,
+            cookies: true,
+            extensions: 0,
+            spaces: 0,
+            permission_denied: false,
+        }
+    }
+
+    fn temp_chromium_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit-cli-test-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let profile = dir.join("Default");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("History"), b"sqlite").unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_cli_choice_matches_case_insensitively_dedups_and_filters_guided() {
+        let chrome = chrome_browser();
+        let scanned = vec![
+            make_source(chrome, "Default", "Personal"),
+            make_source(chrome, "Profile 1", "Work"),
+            Source {
+                id: SAFARI.key.into(),
+                browser: SAFARI,
+                profile: SAFARI.name.into(),
+                dir: PathBuf::new(),
+                bookmarks: 0,
+                history: false,
+                cookies: false,
+                extensions: 0,
+                spaces: 0,
+                permission_denied: false,
+            },
+        ];
+
+        // Selecting all profiles of CHROME (case-insensitive) picks both Chrome profiles.
+        let choice = resolve_cli_choice(
+            &json!({
+                "blocks": [{ "browser": "CHROME" }],
+                "cookies": true,
+                "bookmarks": false,
+                "history": false,
+                "extensions": false,
+                "placement": "new-space",
+            }),
+            &scanned,
+        )
+        .unwrap();
+        assert_eq!(choice.sources, vec!["chrome:Default", "chrome:Profile 1"]);
+        assert!(choice.cookies);
+        assert!(!choice.bookmarks);
+        assert!(!choice.history);
+        assert!(!choice.extensions);
+        assert_eq!(choice.placement, ImportPlacement::NewSpacePerProfile);
+
+        // Matching by profile display name AND dir suffix case-insensitively deduplicates.
+        let deduped = resolve_cli_choice(
+            &json!({
+                "sources": ["chrome:Default"],
+                "blocks": [{
+                    "browser": "chrome",
+                    "profiles": ["personal", "DEFAULT", "work", "profile 1"],
+                }],
+            }),
+            &scanned,
+        )
+        .unwrap();
+        assert_eq!(deduped.sources, vec!["chrome:Default", "chrome:Profile 1"]);
+
+        // Guided sources (Safari) are filtered out and rejected as non-importable.
+        let guided_err =
+            resolve_cli_choice(&json!({ "blocks": [{ "browser": "safari" }] }), &scanned)
+                .unwrap_err();
+        assert_eq!(guided_err.code, code::BAD_REQUEST);
+    }
+
+    #[test]
+    fn resolve_cli_choice_supports_custom_data_path_and_error_paths() {
+        let custom_dir = temp_chromium_dir("datapath");
+        let path_str = custom_dir.display().to_string();
+
+        let choice = resolve_cli_choice(
+            &json!({
+                "blocks": [
+                    { "browser": "chrome", "dataPath": path_str, "profiles": ["default"] },
+                    { "browser": "chrome", "dataPath": path_str }
+                ]
+            }),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(choice.sources.len(), 1);
+        assert_eq!(choice.custom_dirs.len(), 1);
+        assert_eq!(choice.custom_dirs[0].0, custom_dir);
+        assert_eq!(choice.custom_dirs[0].1.as_deref(), Some("chrome"));
+
+        // Unknown profile name errors with BAD_REQUEST.
+        let chrome = chrome_browser();
+        let scanned = vec![make_source(chrome, "Default", "Personal")];
+        let missing_profile = resolve_cli_choice(
+            &json!({
+                "blocks": [{ "browser": "chrome", "profiles": ["Nonexistent"] }]
+            }),
+            &scanned,
+        )
+        .unwrap_err();
+        assert_eq!(missing_profile.code, code::BAD_REQUEST);
+
+        // Empty selection errors with BAD_REQUEST.
+        let empty = resolve_cli_choice(&json!({}), &scanned).unwrap_err();
+        assert_eq!(empty.code, code::BAD_REQUEST);
+
+        std::fs::remove_dir_all(&custom_dir).ok();
+    }
+
+    #[test]
+    fn immediate_reply_validates_protocol_and_rejects_unknown_methods() {
+        let ok_hello = Request {
+            id: 1,
+            method: "hello".into(),
+            params: json!({ "protocol": PROTOCOL }),
+        };
+        let reply = immediate_reply(&ok_hello).unwrap();
+        let result = reply.outcome.unwrap();
+        assert_eq!(result["protocol"], json!(PROTOCOL));
+        assert_eq!(result["channel"], json!("cli"));
+
+        let bad_hello = Request {
+            id: 2,
+            method: "hello".into(),
+            params: json!({ "protocol": PROTOCOL + 1 }),
+        };
+        let err = immediate_reply(&bad_hello).unwrap().outcome.unwrap_err();
+        assert_eq!(err.code, code::BAD_REQUEST);
+
+        let unknown = Request {
+            id: 3,
+            method: "snapshot".into(),
+            params: json!({}),
+        };
+        let err = immediate_reply(&unknown).unwrap().outcome.unwrap_err();
+        assert_eq!(err.code, code::UNKNOWN_METHOD);
+
+        // Async CLI methods are deferred to their handlers.
+        for deferred in ["import_list", "import_run"] {
+            let req = Request {
+                id: 4,
+                method: deferred.into(),
+                params: json!({}),
+            };
+            assert!(immediate_reply(&req).is_none());
+        }
+    }
+
+    #[test]
+    fn dev_verify_methods_return_unknown_method_when_disabled() {
+        let methods = [
+            "dev_verify_state",
+            "dev_verify_open_in_normal",
+            "dev_verify_toggle_overview",
+            "dev_verify_set_space_access",
+            "dev_verify_answer_ask",
+        ];
+        for method in methods {
+            let req = Request {
+                id: 10,
+                method: method.into(),
+                params: json!({}),
+            };
+            let err = immediate_reply_with_verify(&req, false)
+                .unwrap()
+                .outcome
+                .unwrap_err();
+            assert_eq!(err.code, code::UNKNOWN_METHOD, "{method}");
+            if std::env::var_os("ORBIT_DEV_VERIFY").is_none() {
+                let err = immediate_reply(&req).unwrap().outcome.unwrap_err();
+                assert_eq!(err.code, code::UNKNOWN_METHOD, "{method}");
+            }
+            assert!(
+                immediate_reply_with_verify(&req, true).is_none(),
+                "{method}"
+            );
+        }
+    }
+}

@@ -193,6 +193,18 @@ wrap_render_handler! {
     }
 
     impl RenderHandler {
+        fn root_screen_rect(
+            &self,
+            _browser: Option<&mut Browser>,
+            rect: Option<&mut Rect>,
+        ) -> ::std::os::raw::c_int {
+            let Some(rect) = rect else {
+                return 0;
+            };
+            *rect = self.state.shared.window_screen_rect();
+            1
+        }
+
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             let Some(rect) = rect else { return };
             let size = self.state.shared.reported_size();
@@ -204,6 +216,24 @@ wrap_render_handler! {
             log::trace!(target: "perf", "view_rect {}x{}", rect.width, rect.height);
         }
 
+        fn screen_point(
+            &self,
+            _browser: Option<&mut Browser>,
+            view_x: ::std::os::raw::c_int,
+            view_y: ::std::os::raw::c_int,
+            screen_x: Option<&mut ::std::os::raw::c_int>,
+            screen_y: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let (sx, sy) = self.state.shared.screen_point(view_x, view_y);
+            if let Some(screen_x) = screen_x {
+                *screen_x = sx;
+            }
+            if let Some(screen_y) = screen_y {
+                *screen_y = sy;
+            }
+            1
+        }
+
         fn screen_info(
             &self,
             _browser: Option<&mut Browser>,
@@ -212,7 +242,13 @@ wrap_render_handler! {
             let Some(screen_info) = screen_info else {
                 return 0;
             };
+            let (rect, available_rect) = self.state.shared.screen_rects();
             screen_info.device_scale_factor = self.state.shared.scale_factor();
+            screen_info.depth = 24;
+            screen_info.depth_per_component = 8;
+            screen_info.is_monochrome = 0;
+            screen_info.rect = rect;
+            screen_info.available_rect = available_rect;
             1
         }
 
@@ -511,6 +547,7 @@ wrap_display_handler! {
             frame: Option<&mut cef::Frame>,
             url: Option<&CefString>,
         ) {
+            self.state.shared.renderer_bridge().bump_dirty();
             // Every frame reports here, and an iframe's address is not the
             // page's: applications go by this to tell which site they serve.
             if !frame.is_some_and(|frame| frame.is_main() != 0) {
@@ -526,10 +563,10 @@ wrap_display_handler! {
         fn on_console_message(
             &self,
             _browser: Option<&mut Browser>,
-            _level: cef::LogSeverity,
+            level: cef::LogSeverity,
             message: Option<&CefString>,
             source: Option<&CefString>,
-            _line: ::std::os::raw::c_int,
+            line: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             let Some(message) = message.map(|message| message.to_string()) else {
                 return 0;
@@ -552,6 +589,13 @@ wrap_display_handler! {
                     if crate::message_payload(&message).is_some() {
                         log::warn!("ignored a message from a page other than the one expected");
                         log::debug!("it came from {source}, not {required:?}");
+                    } else {
+                        self.state.shared.push_console_log(
+                            console_level(level),
+                            message,
+                            source,
+                            line,
+                        );
                     }
                     0
                 }
@@ -571,6 +615,17 @@ wrap_display_handler! {
             // Returning 1 tells CEF the cursor has been dealt with.
             1
         }
+    }
+}
+
+/// Maps CEF's console log severity to a normalized string level.
+pub(crate) fn console_level(level: cef::LogSeverity) -> &'static str {
+    match level {
+        cef::LogSeverity::VERBOSE => "debug",
+        cef::LogSeverity::INFO | cef::LogSeverity::DEFAULT => "log",
+        cef::LogSeverity::WARNING => "warning",
+        cef::LogSeverity::ERROR | cef::LogSeverity::FATAL => "error",
+        _ => "log",
     }
 }
 
@@ -656,6 +711,7 @@ wrap_load_handler! {
             can_go_back: ::std::os::raw::c_int,
             can_go_forward: ::std::os::raw::c_int,
         ) {
+            self.state.shared.renderer_bridge().bump_dirty();
             self.state.shared.set_load_state(
                 is_loading != 0,
                 can_go_back != 0,
@@ -665,6 +721,15 @@ wrap_load_handler! {
             if is_loading == 0 {
                 self.state.shared.lift_veil(std::time::Duration::ZERO);
             }
+        }
+
+        fn on_load_end(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut cef::Frame>,
+            _http_status_code: ::std::os::raw::c_int,
+        ) {
+            self.state.shared.renderer_bridge().bump_dirty();
         }
 
         fn on_load_error(
@@ -913,11 +978,14 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             LIVE_BROWSERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(browser) = browser {
+                self.shared.renderer_bridge().set_browser(browser.clone());
                 super::popup_created(&self.shared, browser);
             }
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            self.shared.renderer_bridge().clear_browser();
+            self.shared.close_devtools_ffi();
             LIVE_BROWSERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             super::pump::schedule(0.);
         }
@@ -973,6 +1041,7 @@ wrap_life_span_handler! {
 /// What a browser's [`GpuiCefClient`] hands to CEF.
 #[derive(Clone)]
 pub(crate) struct ClientHandlers {
+    shared: Rc<Shared>,
     render: RenderHandler,
     display: DisplayHandler,
     load: LoadHandler,
@@ -993,6 +1062,24 @@ wrap_client! {
     }
 
     impl Client {
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut cef::Frame>,
+            _source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(frame), Some(message)) = (frame, message) else {
+                return 0;
+            };
+            i32::from(
+                self.handlers
+                    .shared
+                    .renderer_bridge()
+                    .on_message_received(frame, message),
+            )
+        }
+
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(self.handlers.permission.clone())
         }
@@ -1050,6 +1137,7 @@ impl GpuiCefClient {
         page: Rc<super::page::PageState>,
     ) -> Client {
         Self::new(ClientHandlers {
+            shared: shared.clone(),
             render: GpuiCefRenderHandler::new(RenderState {
                 shared: shared.clone(),
             }),
@@ -1107,5 +1195,16 @@ mod tests {
             cursor_style(CursorType::NORTHRESIZE),
             cursor_style(CursorType::SOUTHRESIZE)
         );
+    }
+
+    #[test]
+    fn console_level_maps_all_cef_severities() {
+        assert_eq!(console_level(cef::LogSeverity::VERBOSE), "debug");
+        assert_eq!(console_level(cef::LogSeverity::INFO), "log");
+        assert_eq!(console_level(cef::LogSeverity::DEFAULT), "log");
+        assert_eq!(console_level(cef::LogSeverity::WARNING), "warning");
+        assert_eq!(console_level(cef::LogSeverity::ERROR), "error");
+        assert_eq!(console_level(cef::LogSeverity::FATAL), "error");
+        assert_eq!(console_level(cef::LogSeverity::DISABLE), "log");
     }
 }

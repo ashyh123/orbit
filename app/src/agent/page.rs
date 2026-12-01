@@ -1,30 +1,39 @@
 //! Reading a page and acting in it for an agent, over the DevTools pipe.
 //!
 //! Everything here blocks until Chromium answers, so it runs off the main
-//! thread. Each call attaches to the page, does its work and lets go: nothing
-//! is held between an agent's calls but its refs, which `super` keeps.
-//!
-//! An agent cannot run script of its own in a page. The few functions run
-//! here are fixed, and what an agent passes reaches them as arguments, never
-//! as code.
+//! thread. DevTools sessions are pooled per target in [`SESSIONS`] and kept
+//! alive with a lightweight background event-pump thread so domain setup,
+//! navigation tracking, network/console capture, and dialog interception happen
+//! once per tab instead of per call.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock, Weak,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use gpui_cef::devtools::Session;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use gpui_cef::devtools::{DevToolsFfi, Event, Session};
 use serde_json::{json, Value};
 
-use super::snapshot::{self, Options, Snapshot};
+use super::snapshot::{self, Options, Scope, Snapshot, ViewportInfo};
 
-/// How long one DevTools command gets.
+/// How long one DevTools command gets by default.
 const ANSWER: Duration = Duration::from_secs(10);
-/// How often `wait` looks again.
-const LOOK_AGAIN: Duration = Duration::from_millis(150);
 /// The most text `read` gives back, in characters.
 const MAX_READ: usize = 60_000;
+/// Maximum number of console or network log entries retained per tab.
+const MAX_LOGS: usize = 200;
+/// Maximum number of tracked inflight request metadata entries before pruning.
+const MAX_INFLIGHT_META: usize = 500;
+/// How long `settle_after_action` waits to see if an action triggered navigation.
+const SETTLE_DETECT: Duration = Duration::from_millis(15);
+/// How long `Wait::NetworkIdle` requires zero inflight requests.
+const NETWORK_IDLE_QUIET: Duration = Duration::from_millis(300);
 
 /// Why something did not happen, in a way an agent can act on.
 #[derive(Debug, PartialEq)]
@@ -43,50 +52,1079 @@ impl From<String> for Trouble {
     }
 }
 
-/// A page, for the length of one of an agent's calls.
+/// Result of a scoped snapshot, including page metadata and any open JS dialog.
+#[derive(Debug, Clone)]
+pub struct SnapshotResult {
+    pub document: String,
+    pub title: String,
+    pub url: String,
+    pub snapshot: Snapshot,
+    pub dialog: Option<Value>,
+    pub next_ref: usize,
+}
+
+/// Options for [`Page::screenshot_with`].
+#[derive(Debug, Clone)]
+pub struct ScreenshotOptions {
+    pub format: String,
+    pub quality: u8,
+    pub scale_css: bool,
+    pub full_page: bool,
+    pub path: Option<String>,
+}
+
+impl Default for ScreenshotOptions {
+    fn default() -> Self {
+        Self {
+            format: "jpeg".to_string(),
+            quality: 80,
+            scale_css: true,
+            full_page: false,
+            path: None,
+        }
+    }
+}
+
+/// Output of [`Page::screenshot_with`].
+#[derive(Debug, Clone)]
+pub struct ScreenshotOutput {
+    pub data: Option<String>,
+    pub mime: String,
+    pub path: Option<String>,
+    pub bytes: usize,
+}
+
+/// Metadata for an attached out-of-process iframe (OOPIF) child target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildFrame {
+    target_id: String,
+    url: String,
+    title: String,
+}
+
+/// Live state maintained per attached tab by its background event-pump thread.
+struct TabState {
+    dead: bool,
+    loading: bool,
+    nav_seq: u64,
+    load_seq: u64,
+    loader_id: Option<String>,
+    inflight: HashSet<String>,
+    inflight_meta: HashMap<String, (String, String)>,
+    last_inflight_empty: Instant,
+    console_logs: VecDeque<Value>,
+    network_logs: VecDeque<Value>,
+    pending_dialog: Option<Value>,
+    file_chooser_count: u64,
+    child_frames: HashMap<String, ChildFrame>,
+}
+
+impl TabState {
+    fn new() -> Self {
+        Self {
+            dead: false,
+            loading: false,
+            nav_seq: 0,
+            load_seq: 0,
+            loader_id: None,
+            inflight: HashSet::new(),
+            inflight_meta: HashMap::new(),
+            last_inflight_empty: Instant::now(),
+            console_logs: VecDeque::with_capacity(MAX_LOGS),
+            network_logs: VecDeque::with_capacity(MAX_LOGS),
+            pending_dialog: None,
+            file_chooser_count: 0,
+            child_frames: HashMap::new(),
+        }
+    }
+
+    /// Updates tab state from one DevTools event. Returns `true` if waiters on
+    /// the condition variable should be notified.
+    fn apply_event(&mut self, event: &Event) -> bool {
+        match event.method.as_str() {
+            "Page.frameStartedLoading" => {
+                self.loading = true;
+                true
+            }
+            "Page.frameStoppedLoading" | "Page.loadEventFired" => {
+                self.loading = false;
+                self.load_seq = self.load_seq.wrapping_add(1);
+                true
+            }
+            "Page.frameNavigated" => {
+                let frame = &event.params["frame"];
+                let is_main = frame.get("parentId").and_then(Value::as_str).is_none();
+                if is_main {
+                    self.nav_seq = self.nav_seq.wrapping_add(1);
+                    if let Some(loader) = frame.get("loaderId").and_then(Value::as_str) {
+                        self.loader_id = Some(loader.to_string());
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            "Page.navigatedWithinDocument" => {
+                self.nav_seq = self.nav_seq.wrapping_add(1);
+                true
+            }
+            "Network.requestWillBeSent" => {
+                if let Some(req_id) = event.params["requestId"].as_str() {
+                    let url = event.params["request"]["url"].as_str().unwrap_or_default();
+                    let method = event.params["request"]["method"].as_str().unwrap_or("GET");
+                    if !url.ends_with("/favicon.ico") {
+                        self.inflight.insert(req_id.to_string());
+                    }
+                    if self.inflight_meta.len() >= MAX_INFLIGHT_META {
+                        self.inflight_meta.clear();
+                    }
+                    self.inflight_meta
+                        .insert(req_id.to_string(), (method.to_string(), url.to_string()));
+                    return true;
+                }
+                false
+            }
+            "Network.responseReceived" => {
+                if let Some(req_id) = event.params["requestId"].as_str() {
+                    let resp = &event.params["response"];
+                    let (method, meta_url) = self
+                        .inflight_meta
+                        .get(req_id)
+                        .cloned()
+                        .unwrap_or_else(|| ("GET".to_string(), String::new()));
+                    let url = resp["url"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or(meta_url);
+                    let status = resp.get("status").cloned().unwrap_or(Value::Null);
+                    let mime = resp.get("mimeType").cloned().unwrap_or(Value::Null);
+                    push_capped(
+                        &mut self.network_logs,
+                        json!({
+                            "request_id": req_id,
+                            "url": url,
+                            "method": method,
+                            "status": status,
+                            "mime": mime,
+                            "error": Value::Null,
+                        }),
+                    );
+                }
+                false
+            }
+            "Network.loadingFinished" => {
+                if let Some(req_id) = event.params["requestId"].as_str() {
+                    self.inflight.remove(req_id);
+                    self.inflight_meta.remove(req_id);
+                    if self.inflight.is_empty() {
+                        self.last_inflight_empty = Instant::now();
+                    }
+                    return true;
+                }
+                false
+            }
+            "Network.loadingFailed" => {
+                if let Some(req_id) = event.params["requestId"].as_str() {
+                    self.inflight.remove(req_id);
+                    let (method, url) = self
+                        .inflight_meta
+                        .remove(req_id)
+                        .unwrap_or_else(|| ("GET".to_string(), String::new()));
+                    if self.inflight.is_empty() {
+                        self.last_inflight_empty = Instant::now();
+                    }
+                    let error = event.params["errorText"]
+                        .as_str()
+                        .unwrap_or("request failed");
+                    push_capped(
+                        &mut self.network_logs,
+                        json!({
+                            "request_id": req_id,
+                            "url": url,
+                            "method": method,
+                            "status": Value::Null,
+                            "mime": Value::Null,
+                            "error": error,
+                        }),
+                    );
+                    return true;
+                }
+                false
+            }
+            "Runtime.consoleAPICalled" => {
+                let kind = event.params["type"].as_str().unwrap_or("log");
+                let text = format_console_args(event.params["args"].as_array());
+                let timestamp = event.params["timestamp"].as_f64().unwrap_or(0.0);
+                push_capped(
+                    &mut self.console_logs,
+                    json!({
+                        "type": kind,
+                        "text": text,
+                        "timestamp": timestamp,
+                    }),
+                );
+                false
+            }
+            "Page.javascriptDialogOpening" => {
+                self.pending_dialog = Some(json!({
+                    "type": event.params["type"],
+                    "message": event.params["message"],
+                    "default_prompt": event.params["defaultPrompt"],
+                }));
+                true
+            }
+            "Page.javascriptDialogClosed" => {
+                self.pending_dialog = None;
+                true
+            }
+            "Page.fileChooserOpened" => {
+                self.file_chooser_count = self.file_chooser_count.wrapping_add(1);
+                true
+            }
+            "Target.attachedToTarget" => {
+                if let Some(session_id) = event.params["sessionId"].as_str() {
+                    let info = &event.params["targetInfo"];
+                    if info["type"].as_str() == Some("iframe") {
+                        let target_id = info["targetId"].as_str().unwrap_or_default().to_string();
+                        let url = info["url"].as_str().unwrap_or_default().to_string();
+                        let title = info["title"].as_str().unwrap_or_default().to_string();
+                        self.child_frames.insert(
+                            session_id.to_string(),
+                            ChildFrame {
+                                target_id,
+                                url,
+                                title,
+                            },
+                        );
+                        return true;
+                    }
+                }
+                false
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(session_id) = event.params["sessionId"].as_str() {
+                    if self.child_frames.remove(session_id).is_some() {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_oopif_session(&self, frame_id: &str, frame_url: &str) -> Option<String> {
+        if frame_id.is_empty() || frame_id == "main" {
+            return None;
+        }
+        if self.child_frames.contains_key(frame_id) {
+            return Some(frame_id.to_string());
+        }
+        if let Some((sid, _)) = self
+            .child_frames
+            .iter()
+            .find(|(_, cf)| !cf.target_id.is_empty() && cf.target_id == frame_id)
+        {
+            return Some(sid.clone());
+        }
+        if !frame_url.is_empty() {
+            if let Some((sid, _)) = self.child_frames.iter().find(|(_, cf)| cf.url == frame_url) {
+                return Some(sid.clone());
+            }
+            fn norm(u: &str) -> &str {
+                u.split('#').next().unwrap_or(u).trim_end_matches('/')
+            }
+            let target_norm = norm(frame_url);
+            if !target_norm.is_empty() {
+                if let Some((sid, _)) = self
+                    .child_frames
+                    .iter()
+                    .find(|(_, cf)| !cf.url.is_empty() && norm(&cf.url) == target_norm)
+                {
+                    return Some(sid.clone());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn push_capped(buf: &mut VecDeque<Value>, item: Value) {
+    if buf.len() >= MAX_LOGS {
+        buf.pop_front();
+    }
+    buf.push_back(item);
+}
+
+fn format_console_args(args: Option<&Vec<Value>>) -> String {
+    let Some(args) = args else {
+        return String::new();
+    };
+    args.iter()
+        .map(|arg| {
+            if let Some(val) = arg.get("value") {
+                match val {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                }
+            } else if let Some(desc) = arg.get("description").and_then(Value::as_str) {
+                desc.to_string()
+            } else if let Some(unser) = arg.get("unserializableValue").and_then(Value::as_str) {
+                unser.to_string()
+            } else {
+                arg.get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("undefined")
+                    .to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+enum Transport {
+    Ffi(Arc<DevToolsFfi>),
+    Pipe(Session),
+}
+
+struct TabSession {
+    id: u64,
+    transport: Transport,
+    state: Arc<(Mutex<TabState>, Condvar)>,
+}
+
+impl TabSession {
+    fn is_dead(&self) -> bool {
+        let state_dead = self
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dead;
+        if state_dead {
+            return true;
+        }
+        match &self.transport {
+            Transport::Ffi(ffi) => !ffi.is_alive(),
+            Transport::Pipe(_) => false,
+        }
+    }
+
+    fn is_pipe(&self) -> bool {
+        matches!(self.transport, Transport::Pipe(_))
+    }
+
+    fn call_on(
+        &self,
+        child_session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        match &self.transport {
+            Transport::Ffi(ffi) => ffi.call(child_session, method, params, timeout),
+            Transport::Pipe(session) => match child_session {
+                Some(cid) => gpui_cef::devtools::call_session(cid, method, params, timeout),
+                None => session.call(method, params, timeout),
+            },
+        }
+    }
+
+    fn mark_dead(&self) {
+        let mut st = self
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.dead = true;
+        st.loading = false;
+        self.state.1.notify_all();
+    }
+}
+
+/// Process-wide pool of persistent per-target DevTools sessions.
+static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<TabSession>>>> = OnceLock::new();
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn sessions_pool() -> &'static Mutex<HashMap<String, Arc<TabSession>>> {
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn evict_if_same(target: &str, session_id: u64) {
+    let mut pool = sessions_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pool
+        .get(target)
+        .is_some_and(|existing| existing.id == session_id)
+    {
+        pool.remove(target);
+    }
+}
+
+/// Outcome of typing into an optional target node: optional target center and
+/// optional URL navigated to when submitted.
+pub type TypeOutcome = (Option<(f64, f64)>, Option<String>);
+
+/// A handle to a pooled DevTools session for one page target.
 pub struct Page {
-    session: Session,
+    target: String,
+    session: Arc<TabSession>,
 }
 
 impl Page {
-    /// Attaches to the page with DevTools target `target`.
-    pub fn attach(target: &str) -> Result<Self, String> {
+    /// Returns a pooled, live DevTools session for `target`, preferring an
+    /// in-process CEF FFI transport when `ffi` is provided and alive, and
+    /// falling back to the DevTools pipe otherwise. If a cached Pipe session
+    /// exists and a live `ffi` handle is provided, upgrades the pooled session
+    /// to FFI.
+    pub fn attach_with_ffi(target: &str, ffi: Option<Arc<DevToolsFfi>>) -> Result<Self, String> {
+        let live_ffi = ffi.filter(|f| f.is_alive());
+        {
+            let pool = sessions_pool()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = pool.get(target) {
+                let should_upgrade = live_ffi.is_some() && existing.is_pipe();
+                if !existing.is_dead() && !should_upgrade {
+                    return Ok(Self {
+                        target: target.to_string(),
+                        session: Arc::clone(existing),
+                    });
+                }
+            }
+        }
+
+        let (transport, rx) = if let Some(ffi) = live_ffi {
+            let rx = ffi.events(None);
+            (Transport::Ffi(ffi), rx)
+        } else {
+            let session = Session::attach(target)?;
+            let rx = session.events()?;
+            (Transport::Pipe(session), rx)
+        };
+
+        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let state = Arc::new((Mutex::new(TabState::new()), Condvar::new()));
+        let tab_session = Arc::new(TabSession {
+            id: session_id,
+            transport,
+            state: Arc::clone(&state),
+        });
+
+        let pump_state = Arc::clone(&state);
+        let pump_target = target.to_string();
+        let pump_tab: Weak<TabSession> = Arc::downgrade(&tab_session);
+
+        let _ = thread::Builder::new()
+            .name(format!(
+                "devtools-events-{}",
+                &target[..target.len().min(8)]
+            ))
+            .spawn(move || {
+                while let Ok(event) = rx.recv() {
+                    if event.method == "Target.attachedToTarget"
+                        && event.params["waitingForDebugger"].as_bool() == Some(true)
+                    {
+                        if let (Some(cid), Some(tab)) =
+                            (event.params["sessionId"].as_str(), pump_tab.upgrade())
+                        {
+                            let _ = tab.call_on(
+                                Some(cid),
+                                "Runtime.runIfWaitingForDebugger",
+                                json!({}),
+                                Duration::from_secs(2),
+                            );
+                        }
+                    }
+                    let should_notify = {
+                        let mut st = pump_state
+                            .0
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        st.apply_event(&event)
+                    };
+                    if should_notify {
+                        pump_state.1.notify_all();
+                    }
+                }
+                {
+                    let mut st = pump_state
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st.dead = true;
+                    st.loading = false;
+                }
+                pump_state.1.notify_all();
+                evict_if_same(&pump_target, session_id);
+            });
+
+        // Enable domains once per session; ignore non-fatal errors so pages
+        // with restricted targets still work.
+        // Do NOT call `Runtime.enable` eagerly: it activates V8 Inspector
+        // console serialization, which triggers `Error.prepareStackTrace`
+        // anti-bot detection. Console logs are captured natively via CEF
+        // `DisplayHandler::on_console_message` in `Webview::console_logs`.
+        let _ = tab_session.call_on(None, "Page.enable", json!({}), ANSWER);
+        let _ = tab_session.call_on(None, "Network.enable", json!({}), ANSWER);
+        let _ = tab_session.call_on(
+            None,
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
+            ANSWER,
+        );
+        let _ = tab_session.call_on(
+            None,
+            "Target.setAutoAttach",
+            json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": false,
+                "flatten": true,
+            }),
+            ANSWER,
+        );
+        // Allow the event-pump thread to drain any synchronous
+        // `Target.attachedToTarget` events emitted during `setAutoAttach`.
+        thread::sleep(Duration::from_millis(5));
+
+        {
+            let mut pool = sessions_pool()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pool.insert(target.to_string(), Arc::clone(&tab_session));
+        }
+
         Ok(Self {
-            session: Session::attach(target)?,
+            target: target.to_string(),
+            session: tab_session,
         })
     }
 
+    /// Evicts `target` from the session pool, detaching its session when the
+    /// last handle is dropped.
+    pub fn evict(target: &str) {
+        let mut pool = sessions_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.remove(target);
+    }
+
+    /// Evicts `target` from the session pool and asynchronously disables file
+    /// chooser interception on the evicted session so native `<input type="file">`
+    /// pickers work again on borrowed human windows without blocking the caller.
+    pub fn detach_and_evict(target: &str) {
+        let session = {
+            let mut pool = sessions_pool()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pool.remove(target)
+        };
+        if let Some(session) = session {
+            if !session.is_dead() {
+                let _ = thread::spawn(move || {
+                    let _ = session.call_on(
+                        None,
+                        "Page.setInterceptFileChooserDialog",
+                        json!({ "enabled": false }),
+                        Duration::from_millis(500),
+                    );
+                    drop(session);
+                });
+            }
+        }
+    }
+
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.session.call(method, params, ANSWER)
+        self.call_on_timeout(None, method, params, ANSWER)
+    }
+
+    fn call_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.call_on_timeout(None, method, params, timeout)
+    }
+
+    fn call_on(
+        &self,
+        child_session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        self.call_on_timeout(child_session, method, params, ANSWER)
+    }
+
+    fn call_on_timeout(
+        &self,
+        child_session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        match self.session.call_on(child_session, method, params, timeout) {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                if let Some(cid) = child_session {
+                    if is_session_dead_error(&err) {
+                        let mut st = self
+                            .session
+                            .state
+                            .0
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        st.child_frames.remove(cid);
+                    }
+                } else if is_session_dead_error(&err) {
+                    self.session.mark_dead();
+                    evict_if_same(&self.target, self.session.id);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Current navigation sequence counter incremented on main-frame
+    /// navigations and same-document navigations.
+    pub fn nav_seq(&self) -> u64 {
+        self.session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .nav_seq
+    }
+
+    /// Cached main-frame loader id maintained by the DevTools event pump,
+    /// avoiding a CDP round-trip when already known.
+    pub fn cached_loader_id(&self) -> Option<String> {
+        self.session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .loader_id
+            .clone()
+    }
+
+    /// Whether the event pump currently sees the main frame as loading.
+    pub fn is_loading(&self) -> bool {
+        self.session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .loading
+    }
+
+    /// Non-blocking check for any open JavaScript dialog on a pooled session
+    /// without issuing a CDP call or spawning a background task.
+    pub fn cached_pending_dialog(target: &str) -> Option<Value> {
+        let session = {
+            let pool = sessions_pool()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pool.get(target).cloned()?
+        };
+        let st = session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.pending_dialog.clone()
     }
 
     /// What names the document showing. It changes when the page goes
     /// somewhere else, which is when refs into it stop meaning anything.
     pub fn document(&self) -> Result<String, String> {
         let tree = self.call("Page.getFrameTree", json!({}))?;
-        tree["frameTree"]["frame"]["loaderId"]
+        let loader = tree["frameTree"]["frame"]["loaderId"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| "the page has no document".to_string())
+            .ok_or_else(|| "the page has no document".to_string())?;
+        let mut st = self
+            .session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if st.loader_id.is_none() {
+            st.loader_id = Some(loader.clone());
+        }
+        Ok(loader)
     }
 
-    /// The page as an agent reads it: all of it, or the part under the first
-    /// element matching `selector`.
-    pub fn snapshot(&self, interactive: bool, selector: Option<&str>) -> Result<Snapshot, String> {
-        let tree = self.call("Accessibility.getFullAXTree", json!({}))?;
-        let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-        let nodes = match selector {
-            Some(selector) => under(&nodes, self.find(selector)?),
-            None => nodes,
+    /// Zero-CDP renderer shared-memory snapshot fast path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snapshot_fast(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        interactive: bool,
+        scope: Scope,
+        selector: Option<&str>,
+        root_renderer: Option<(String, u32)>,
+        prev_renderer_refs: Option<&HashMap<(String, u32), String>>,
+        next_ref_start: usize,
+    ) -> Result<SnapshotResult, String> {
+        let scope_str = match scope {
+            Scope::Viewport => "viewport",
+            Scope::Full => "full",
+            Scope::Subtree => "subtree",
         };
+        let mut params = json!({
+            "interactive": interactive,
+            "scope": scope_str,
+            "max_refs": 400,
+        });
+        if let Some(sel) = selector {
+            params["selector"] = json!(sel);
+        }
+        if let Some((_, node_id)) = root_renderer {
+            params["root_node_id"] = json!(node_id);
+        }
+        let params_json = params.to_string();
+
+        let payloads = if let Some((ref root_frame, _)) = root_renderer {
+            vec![bridge.request_frame(
+                root_frame,
+                "extract",
+                &params_json,
+                Duration::from_secs(2),
+            )?]
+        } else {
+            bridge.request_all_frames("extract", &params_json, Duration::from_secs(2))?
+        };
+        if payloads.is_empty() {
+            return Err("no renderer frames responded".to_string());
+        }
+
+        let single_target = root_renderer.is_some() || selector.is_some();
+        let mut frames = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            let extract = snapshot::RendererExtract::from_slice(&payload.bytes)?;
+            if !extract.ok {
+                if payload.is_main || single_target {
+                    return Err(extract
+                        .error
+                        .unwrap_or_else(|| "renderer extract failed".to_string()));
+                }
+                continue;
+            }
+            frames.push(snapshot::RendererFrameInput {
+                frame_id: payload.frame_id,
+                is_main: payload.is_main,
+                url: payload.url,
+                data: extract,
+            });
+        }
+        if frames.is_empty() {
+            return Err("no valid renderer frames extracted".to_string());
+        }
+
+        let main = frames.iter().find(|f| f.is_main).unwrap_or(&frames[0]);
+        let title = main.data.title.clone();
+        let url = if !main.data.url.is_empty() {
+            main.data.url.clone()
+        } else {
+            main.url.clone()
+        };
+
+        let (snapshot, next_ref) =
+            snapshot::build_from_renderer(&frames, interactive, prev_renderer_refs, next_ref_start);
+        let document = match self.cached_loader_id() {
+            Some(id) => id,
+            None => self.document()?,
+        };
+
+        Ok(SnapshotResult {
+            document,
+            title,
+            url,
+            snapshot,
+            dialog: self.pending_dialog(),
+            next_ref,
+        })
+    }
+
+    /// Fast, scoped snapshot: no `DOM.getFlattenedDocument`, no `page.read()`.
+    pub fn snapshot_scoped(
+        &self,
+        interactive: bool,
+        scope: Scope,
+        selector: Option<&str>,
+        root_node: Option<i64>,
+    ) -> Result<SnapshotResult, String> {
+        self.snapshot_scoped_with_refs(interactive, scope, selector, root_node, None, 1)
+    }
+
+    /// Fast, scoped snapshot with stable ref preservation across calls and
+    /// OOPIF cross-origin iframe stitching.
+    pub fn snapshot_scoped_with_refs(
+        &self,
+        interactive: bool,
+        scope: Scope,
+        selector: Option<&str>,
+        root_node: Option<i64>,
+        prev_node_to_ref: Option<&HashMap<i64, String>>,
+        next_ref_start: usize,
+    ) -> Result<SnapshotResult, String> {
+        let document = self.document()?;
+        let tree = self.call("Accessibility.getFullAXTree", json!({}))?;
+        let mut nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
+
+        if let Some(sel) = selector {
+            let root_backend_id = self.find(sel)?;
+            nodes = snapshot::filter_subtree(&nodes, root_backend_id);
+        } else if let Some(node_id) = root_node {
+            nodes = snapshot::filter_subtree(&nodes, node_id);
+        }
+
+        // One fast JS evaluation for metadata, viewport geometry, and whether
+        // any secret input fields exist on the page (zero innerText read).
+        let meta = self
+            .ask(
+                "(() => {
+                    let secretCount = 0;
+                    const check = (root) => {
+                        if (!root || !root.querySelectorAll) return;
+                        const inputs = root.querySelectorAll('input[type=\"password\"], input[autocomplete]');
+                        for (const el of inputs) {
+                            if ((el.type || '').toLowerCase() === 'password') {
+                                secretCount++;
+                                continue;
+                            }
+                            const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+                            if (ac.split(/\\s+/).some(t =>
+                                t.startsWith('cc-') ||
+                                t === 'one-time-code' ||
+                                t === 'current-password' ||
+                                t === 'new-password'
+                            )) {
+                                secretCount++;
+                            }
+                        }
+                    };
+                    let iframeCount = 0;
+                    try {
+                        check(document);
+                        const frames = document.querySelectorAll('iframe');
+                        iframeCount = frames.length;
+                        for (const f of frames) {
+                            try {
+                                if (f.contentDocument) check(f.contentDocument);
+                            } catch (_) {
+                                secretCount++;
+                            }
+                        }
+                    } catch (_) {
+                        secretCount = 1;
+                    }
+                    const d = document.documentElement;
+                    const b = document.body;
+                    const pageH = Math.max(
+                        d ? d.scrollHeight : 0,
+                        b ? b.scrollHeight : 0,
+                        window.innerHeight || 0
+                    );
+                    return {
+                        title: document.title || '',
+                        url: location.href || '',
+                        scrollX: window.scrollX || 0,
+                        scrollY: window.scrollY || 0,
+                        viewportW: window.innerWidth || 0,
+                        viewportH: window.innerHeight || 0,
+                        pageH,
+                        secretCount,
+                        iframeCount
+                    };
+                })()",
+            )
+            .unwrap_or_else(|_| {
+                json!({
+                    "title": "",
+                    "url": "",
+                    "scrollX": 0.0,
+                    "scrollY": 0.0,
+                    "viewportW": 0.0,
+                    "viewportH": 0.0,
+                    "pageH": 0.0,
+                    "secretCount": 1,
+                    "iframeCount": 0
+                })
+            });
+
+        let title = meta["title"].as_str().unwrap_or_default().to_string();
+        let url = meta["url"].as_str().unwrap_or_default().to_string();
+        let scroll_x = meta["scrollX"].as_f64().unwrap_or(0.0);
+        let scroll_y = meta["scrollY"].as_f64().unwrap_or(0.0);
+        let viewport_w = meta["viewportW"].as_f64().unwrap_or(0.0);
+        let viewport_h = meta["viewportH"].as_f64().unwrap_or(0.0);
+        let page_h = meta["pageH"].as_f64().unwrap_or(viewport_h);
+        let secret_count = meta["secretCount"].as_u64().unwrap_or(1);
+        let iframe_count = meta["iframeCount"].as_u64().unwrap_or(0);
+
+        let secret = if secret_count == 0 {
+            HashSet::new()
+        } else {
+            self.secret_fields_targeted().map_err(|error| {
+                format!("The page's fields could not be checked for secrets: {error}")
+            })?
+        };
+
+        let viewport = if scope == Scope::Viewport && viewport_w > 0.0 && viewport_h > 0.0 {
+            self.call(
+                "DOMSnapshot.captureSnapshot",
+                json!({ "computedStyles": [] }),
+            )
+            .ok()
+            .and_then(|snap| {
+                compute_viewport_info(
+                    &snap, &nodes, scroll_x, scroll_y, viewport_w, viewport_h, page_h,
+                )
+            })
+        } else {
+            None
+        };
+
         let options = Options {
             interactive,
             ..Options::default()
         };
-        let secret = self.secret_fields().map_err(|error| {
-            format!("The page's fields could not be checked for secrets: {error}")
-        })?;
-        Ok(snapshot::build(&nodes, &secret, options))
+        let (main_snap, mut next_ref) = snapshot::build_with_refs(
+            &nodes,
+            &secret,
+            options,
+            viewport.as_ref(),
+            prev_node_to_ref,
+            next_ref_start,
+        );
+
+        let snapshot = if selector.is_none() && root_node.is_none() {
+            let mut frames: Vec<(String, ChildFrame)> = {
+                let st = self
+                    .session
+                    .state
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.child_frames
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            };
+            if frames.is_empty() && iframe_count == 0 {
+                main_snap
+            } else {
+                frames.sort_by(|a, b| a.0.cmp(&b.0));
+                let empty_secret = HashSet::new();
+                let mut frame_snaps = Vec::new();
+                let mut covered_urls = HashSet::new();
+
+                // 1. Cross-site OOPIF child sessions from Target.setAutoAttach.
+                for (cid, frame) in frames {
+                    let Ok(child_tree) =
+                        self.call_on(Some(&cid), "Accessibility.getFullAXTree", json!({}))
+                    else {
+                        continue;
+                    };
+                    let child_nodes = child_tree["nodes"].as_array().cloned().unwrap_or_default();
+                    if child_nodes.is_empty() {
+                        continue;
+                    }
+                    let (child_snap, updated_next_ref) = snapshot::build_with_refs(
+                        &child_nodes,
+                        &empty_secret,
+                        options,
+                        None,
+                        prev_node_to_ref,
+                        next_ref,
+                    );
+                    next_ref = updated_next_ref;
+                    let label = if !frame.url.is_empty() {
+                        covered_urls.insert(frame.url.clone());
+                        frame.url
+                    } else {
+                        frame.title
+                    };
+                    frame_snaps.push((label, cid, child_snap));
+                }
+
+                // 2. Same-process child iframes (including different-port localhost/127.0.0.1)
+                // via Page.getFrameTree + Accessibility.getFullAXTree({ frameId }).
+                if iframe_count > 0 {
+                    if let Ok(ft) = self.call("Page.getFrameTree", json!({})) {
+                        let mut stack: Vec<&Value> = ft["frameTree"]["childFrames"]
+                            .as_array()
+                            .map(|a| a.iter().collect())
+                            .unwrap_or_default();
+                        while let Some(entry) = stack.pop() {
+                            if let Some(sub) = entry["childFrames"].as_array() {
+                                stack.extend(sub.iter());
+                            }
+                            let Some(fid) = entry["frame"]["id"].as_str() else {
+                                continue;
+                            };
+                            let furl = entry["frame"]["url"].as_str().unwrap_or_default();
+                            if furl.is_empty()
+                                || furl == "about:blank"
+                                || covered_urls.contains(furl)
+                            {
+                                continue;
+                            }
+                            let Ok(child_tree) =
+                                self.call("Accessibility.getFullAXTree", json!({ "frameId": fid }))
+                            else {
+                                continue;
+                            };
+                            let child_nodes =
+                                child_tree["nodes"].as_array().cloned().unwrap_or_default();
+                            if child_nodes.is_empty() {
+                                continue;
+                            }
+                            let (child_snap, updated_next_ref) = snapshot::build_with_refs(
+                                &child_nodes,
+                                &empty_secret,
+                                options,
+                                None,
+                                prev_node_to_ref,
+                                next_ref,
+                            );
+                            next_ref = updated_next_ref;
+                            covered_urls.insert(furl.to_string());
+                            frame_snaps.push((furl.to_string(), String::new(), child_snap));
+                        }
+                    }
+                }
+
+                if frame_snaps.is_empty() {
+                    main_snap
+                } else {
+                    snapshot::merge_frame_snapshots(main_snap, frame_snaps)
+                }
+            }
+        } else {
+            main_snap
+        };
+
+        Ok(SnapshotResult {
+            document,
+            title,
+            url,
+            snapshot,
+            dialog: self.pending_dialog(),
+            next_ref,
+        })
+    }
+
+    /// The page as an agent reads it: all of it, or the part under the first
+    /// element matching `selector`.
+    #[allow(dead_code)]
+    pub fn snapshot(&self, interactive: bool, selector: Option<&str>) -> Result<Snapshot, String> {
+        self.snapshot_scoped(interactive, Scope::Full, selector, None)
+            .map(|r| r.snapshot)
     }
 
     /// The first element matching a CSS selector.
@@ -105,36 +1143,68 @@ impl Page {
             .ok_or_else(|| "the element has no id".to_string())
     }
 
-    /// The fields whose values an agent is never shown: passwords, cards and
-    /// one-time codes, in the page and in the frames and shadow trees in it.
-    ///
-    /// A page whose elements cannot be listed fails here, and so has no
-    /// snapshot: better none than one that may show a card number.
-    fn secret_fields(&self) -> Result<HashSet<i64>, String> {
-        // Listing elements needs this, and it is forgotten with the session.
+    /// Targeted lookup of secret fields (passwords, cards, one-time codes)
+    /// without serializing the entire DOM via `DOM.getFlattenedDocument`.
+    fn secret_fields_targeted(&self) -> Result<HashSet<i64>, String> {
         self.call("DOM.enable", json!({}))?;
-        let listed = self.call(
-            "DOM.getFlattenedDocument",
-            json!({ "depth": -1, "pierce": true }),
+        let _ = self.call("DOM.getDocument", json!({ "depth": 0 }));
+        let search = self.call(
+            "DOM.performSearch",
+            json!({
+                "query": "input[type=\"password\"], input[autocomplete]",
+                "includeUserAgentShadowDOM": true,
+            }),
         )?;
-        let nodes = listed["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        Ok(nodes
-            .iter()
-            .filter(|node| is_secret_field(node))
-            .filter_map(|node| node["backendNodeId"].as_i64())
-            .collect())
+        let search_id = search["searchId"]
+            .as_str()
+            .ok_or_else(|| "DOM.performSearch returned no searchId".to_string())?;
+        let count = search["resultCount"].as_u64().unwrap_or(0);
+        let mut hidden = HashSet::new();
+        let fetch_res = if count > 0 {
+            self.call(
+                "DOM.getSearchResults",
+                json!({
+                    "searchId": search_id,
+                    "fromIndex": 0,
+                    "toIndex": count,
+                }),
+            )
+        } else {
+            Ok(json!({ "nodeIds": [] }))
+        };
+        if let Ok(results) = fetch_res {
+            if let Some(node_ids) = results["nodeIds"].as_array() {
+                for id in node_ids.iter().filter_map(Value::as_i64) {
+                    if id == 0 {
+                        continue;
+                    }
+                    if let Ok(described) = self.call("DOM.describeNode", json!({ "nodeId": id })) {
+                        let node = &described["node"];
+                        if is_secret_field(node) {
+                            if let Some(backend_id) = node["backendNodeId"].as_i64() {
+                                hidden.insert(backend_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.call("DOM.discardSearchResults", json!({ "searchId": search_id }));
+        Ok(hidden)
     }
 
-    /// The middle of an element, in the page's view, after bringing it into
-    /// view.
-    fn middle_of(&self, node: i64) -> Result<(f64, f64), Trouble> {
-        self.call(
-            "DOM.scrollIntoViewIfNeeded",
-            json!({ "backendNodeId": node }),
-        )
-        .map_err(gone_or_failed)?;
+    /// Reads the center of `node` from `DOM.getContentQuads` without scrolling.
+    fn quads_middle_in(
+        &self,
+        child_session: Option<&str>,
+        node: i64,
+    ) -> Result<(f64, f64), Trouble> {
         let quads = self
-            .call("DOM.getContentQuads", json!({ "backendNodeId": node }))
+            .call_on(
+                child_session,
+                "DOM.getContentQuads",
+                json!({ "backendNodeId": node }),
+            )
             .map_err(gone_or_failed)?;
         let quad = quads["quads"]
             .as_array()
@@ -152,10 +1222,49 @@ impl Page {
         Ok((x, y))
     }
 
+    /// The middle of an element, in the page's view, after bringing it into
+    /// view.
+    fn middle_of(&self, node: i64) -> Result<(f64, f64), Trouble> {
+        self.middle_of_in(None, node)
+    }
+
+    /// The middle of an element in `child_session` (or the main frame when
+    /// `None`), after bringing it into view.
+    fn middle_of_in(&self, child_session: Option<&str>, node: i64) -> Result<(f64, f64), Trouble> {
+        self.call_on(
+            child_session,
+            "DOM.scrollIntoViewIfNeeded",
+            json!({ "backendNodeId": node }),
+        )
+        .map_err(gone_or_failed)?;
+        self.quads_middle_in(child_session, node)
+    }
+
+    /// Waits for a single animation frame, strictly capped at 18ms so static
+    /// elements stay fast even when rAF is throttled in background OSR tabs.
+    fn wait_one_frame(&self, child_session: Option<&str>) {
+        let _ = self.call_on_timeout(
+            child_session,
+            "Runtime.evaluate",
+            json!({
+                "expression": "new Promise((resolve) => { const t = setTimeout(resolve, 18); requestAnimationFrame(() => { clearTimeout(t); resolve(); }); })",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            Duration::from_millis(250),
+        );
+    }
+
     /// What is on top at a point, if it is not `node`, something inside it,
     /// or something it is inside.
-    fn cover_at(&self, node: i64, (x, y): (f64, f64)) -> Result<Option<String>, Trouble> {
-        let hit = self.call(
+    fn cover_at_in(
+        &self,
+        child_session: Option<&str>,
+        node: i64,
+        (x, y): (f64, f64),
+    ) -> Result<Option<String>, Trouble> {
+        let hit = self.call_on(
+            child_session,
             "DOM.getNodeForLocation",
             json!({ "x": x.round() as i64, "y": y.round() as i64, "includeUserAgentShadowDOM": true }),
         );
@@ -166,11 +1275,12 @@ impl Page {
         if hit == node {
             return Ok(None);
         }
-        let target = self.object_of(node)?;
-        let Ok(other) = self.object_of(hit) else {
+        let target = self.object_of_in(child_session, node)?;
+        let Ok(other) = self.object_of_in(child_session, hit) else {
             return Ok(None);
         };
-        let answer = self.run_on(
+        let answer = self.run_on_in(
+            child_session,
             &target,
             "function(hit) {
                 const inside = (outer, inner) => {
@@ -197,9 +1307,13 @@ impl Page {
     }
 
     /// The JavaScript object for an element, to run one of our functions on.
-    fn object_of(&self, node: i64) -> Result<String, Trouble> {
+    fn object_of_in(&self, child_session: Option<&str>, node: i64) -> Result<String, Trouble> {
         let resolved = self
-            .call("DOM.resolveNode", json!({ "backendNodeId": node }))
+            .call_on(
+                child_session,
+                "DOM.resolveNode",
+                json!({ "backendNodeId": node }),
+            )
             .map_err(gone_or_failed)?;
         resolved["object"]["objectId"]
             .as_str()
@@ -208,8 +1322,15 @@ impl Page {
     }
 
     /// Runs one of the functions in this file with an element as `this`.
-    fn run_on(&self, object: &str, function: &str, arguments: &[Value]) -> Result<Value, Trouble> {
-        let answer = self.call(
+    fn run_on_in(
+        &self,
+        child_session: Option<&str>,
+        object: &str,
+        function: &str,
+        arguments: &[Value],
+    ) -> Result<Value, Trouble> {
+        let answer = self.call_on(
+            child_session,
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object,
@@ -218,58 +1339,316 @@ impl Page {
                 "returnByValue": true,
             }),
         )?;
-        if let Some(thrown) = answer.get("exceptionDetails") {
-            let why = thrown["exception"]["description"]
-                .as_str()
-                .or(thrown["text"].as_str())
-                .unwrap_or("the page refused");
-            return Err(Trouble::Failed(why.to_string()));
-        }
-        Ok(answer["result"]["value"].clone())
+        extract_eval_result(answer)
     }
 
-    fn mouse(&self, kind: &str, (x, y): (f64, f64), more: Value) -> Result<(), String> {
+    fn mouse_in(
+        &self,
+        child_session: Option<&str>,
+        kind: &str,
+        (x, y): (f64, f64),
+        more: Value,
+    ) -> Result<(), String> {
         let mut event = json!({ "type": kind, "x": x, "y": y });
         if let (Some(event), Some(more)) = (event.as_object_mut(), more.as_object()) {
             event.extend(more.clone());
         }
-        self.call("Input.dispatchMouseEvent", event).map(|_| ())
+        self.call_on(child_session, "Input.dispatchMouseEvent", event)
+            .map(|_| ())
+    }
+
+    /// Event-driven settle after an action: waits up to 15ms on `TabState`
+    /// `Condvar` to detect whether navigation started. If not, returns `None`
+    /// immediately; if navigation started, waits until `!loading` (up to
+    /// `follow_timeout`) and returns the new URL.
+    pub fn settle_after_action(
+        &self,
+        before_loader: &str,
+        before_nav_seq: u64,
+        follow_timeout: Duration,
+    ) -> Option<String> {
+        let (lock, cvar) = &*self.session.state;
+        let detect_deadline = Instant::now() + SETTLE_DETECT;
+        let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !st.dead
+            && !st.loading
+            && st.nav_seq == before_nav_seq
+            && st.loader_id.as_deref().is_none_or(|id| id == before_loader)
+        {
+            let Some(rem) = detect_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, result) = cvar
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st = guard;
+            if result.timed_out() {
+                break;
+            }
+        }
+
+        let navigated = st.loading
+            || st.nav_seq > before_nav_seq
+            || st
+                .loader_id
+                .as_deref()
+                .is_some_and(|id| id != before_loader);
+        if !navigated {
+            return None;
+        }
+
+        let follow_deadline = Instant::now() + follow_timeout;
+        while !st.dead && st.loading {
+            let Some(rem) = follow_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, result) = cvar
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st = guard;
+            if result.timed_out() {
+                break;
+            }
+        }
+        drop(st);
+        self.address().ok()
+    }
+
+    /// TOCTOU-free single-call click: scrolls into view, waits one short
+    /// animation frame (and briefly stabilizes only if moving), checks
+    /// occlusion unless `force`, dispatches click, and settles via events.
+    /// Routes CDP commands to `child_session` when the target element lives
+    /// inside an OOPIF iframe.
+    pub fn click_node_in(
+        &self,
+        child_session: Option<&str>,
+        node: i64,
+        button: &str,
+        double: bool,
+        force: bool,
+    ) -> Result<(f64, f64, Option<String>), Trouble> {
+        let before_loader = self.document()?;
+        let before_nav_seq = self.nav_seq();
+
+        let at1 = self.middle_of_in(child_session, node)?;
+        self.wait_one_frame(child_session);
+        let at2 = self.quads_middle_in(child_session, node)?;
+        let mut at = at2;
+        if (at1.0 - at2.0).hypot(at1.1 - at2.1) > 1.0 {
+            let deadline = Instant::now() + Duration::from_millis(60);
+            let mut prev = at2;
+            while Instant::now() < deadline {
+                self.wait_one_frame(child_session);
+                let cur = self.quads_middle_in(child_session, node)?;
+                let dist = (prev.0 - cur.0).hypot(prev.1 - cur.1);
+                at = cur;
+                if dist <= 1.0 {
+                    break;
+                }
+                prev = cur;
+            }
+        }
+        if !force {
+            if let Some(cover) = self.cover_at_in(child_session, node, at)? {
+                return Err(Trouble::Covered(cover));
+            }
+        }
+        self.click_at_in(child_session, at, button, double)?;
+        let went =
+            self.settle_after_action(&before_loader, before_nav_seq, Duration::from_secs(10));
+        Ok((at.0, at.1, went))
+    }
+
+    /// TOCTOU-free single-call type: scrolls/focuses/clears if `node` is given,
+    /// inserts text, verifies input value (with single native-setter fallback),
+    /// and settles only when `submit` is true. Routes CDP commands to
+    /// `child_session` when the target element lives inside an OOPIF iframe.
+    pub fn type_into_in(
+        &self,
+        child_session: Option<&str>,
+        node: Option<i64>,
+        text: &str,
+        clear: bool,
+        submit: bool,
+    ) -> Result<TypeOutcome, Trouble> {
+        let before_loader = self.document()?;
+        let before_nav_seq = self.nav_seq();
+        let mut at = None;
+
+        if let Some(n) = node {
+            at = Some(self.middle_of_in(child_session, n)?);
+            self.call_on(child_session, "DOM.focus", json!({ "backendNodeId": n }))
+                .map_err(|_| {
+                    Trouble::Failed(
+                        "That element can't be typed in: it doesn't take the keyboard.".into(),
+                    )
+                })?;
+            if clear {
+                let object = self.object_of_in(child_session, n)?;
+                self.run_on_in(
+                    child_session,
+                    &object,
+                    "function() {
+                        if (typeof this.select === 'function') this.select();
+                        else document.execCommand('selectAll', false, null);
+                    }",
+                    &[],
+                )?;
+                self.press_in(child_session, "Backspace", &[])?;
+            }
+        }
+
+        self.call_on(child_session, "Input.insertText", json!({ "text": text }))?;
+
+        if let (Some(n), false) = (node, submit) {
+            if let Ok(object) = self.object_of_in(child_session, n) {
+                let _ = self.run_on_in(
+                    child_session,
+                    &object,
+                    "function(expected, wasClear) {
+                        if (!(this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement)) return true;
+                        const current = this.value || '';
+                        const mismatch = wasClear
+                            ? (current !== expected)
+                            : (expected.length > 0 && current.length === 0);
+                        if (!mismatch) return true;
+                        const proto = this instanceof HTMLTextAreaElement
+                            ? HTMLTextAreaElement.prototype
+                            : HTMLInputElement.prototype;
+                        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                        if (desc && desc.set) desc.set.call(this, expected);
+                        else this.value = expected;
+                        this.dispatchEvent(new Event('input', { bubbles: true }));
+                        this.dispatchEvent(new Event('change', { bubbles: true }));
+                        return true;
+                    }",
+                    &[json!({ "value": text }), json!({ "value": clear })],
+                );
+            }
+        }
+
+        let went = if submit {
+            self.press_in(child_session, "Enter", &[])?;
+            self.settle_after_action(&before_loader, before_nav_seq, Duration::from_secs(10))
+        } else {
+            None
+        };
+
+        Ok((at, went))
+    }
+
+    /// Pastes `text` (and optional `html`) into the currently focused element.
+    ///
+    /// On macOS, temporarily writes the payload to `NSPasteboard.generalPasteboard`
+    /// and restores the user's previous plain-text clipboard afterward. Dispatches
+    /// a synthetic `ClipboardEvent('paste', { clipboardData })` so rich editors
+    /// and unfocused background OSR windows handle paste reliably, falling back
+    /// to `execCommand('insertHTML')` / `Input.insertText` when not intercepted.
+    pub fn paste(&self, text: &str, html: Option<&str>) -> Result<(), Trouble> {
+        #[cfg(target_os = "macos")]
+        let _clipboard_guard = MacPasteboardGuard::set(text, html);
+
+        let text_js = Value::from(text).to_string();
+        let html_js = match html {
+            Some(h) => Value::from(h).to_string(),
+            None => "null".to_string(),
+        };
+        let expr = format!(
+            "(() => {{
+                const text = {text_js};
+                const html = {html_js};
+                const target = document.activeElement || document.body || document.documentElement;
+                if (!target) return false;
+                try {{
+                    const dt = new DataTransfer();
+                    dt.setData('text/plain', text);
+                    if (html !== null) dt.setData('text/html', html);
+                    const ev = new ClipboardEvent('paste', {{
+                        bubbles: true,
+                        cancelable: true,
+                        clipboardData: dt,
+                    }});
+                    target.dispatchEvent(ev);
+                    if (ev.defaultPrevented) return true;
+                }} catch (_) {{}}
+                if (html !== null && target.isContentEditable) {{
+                    try {{
+                        if (document.execCommand('insertHTML', false, html)) return true;
+                    }} catch (_) {{}}
+                }}
+                return false;
+            }})()"
+        );
+
+        let handled = self
+            .ask(&expr)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !handled {
+            self.call("Input.insertText", json!({ "text": text }))?;
+        }
+        Ok(())
     }
 
     /// Where to click an element: its middle, once it is in view. Fails if
     /// something covers it there.
+    #[allow(dead_code)]
     pub fn aim(&self, node: i64) -> Result<(f64, f64), Trouble> {
         let at = self.middle_of(node)?;
-        match self.cover_at(node, at)? {
+        match self.cover_at_in(None, node, at)? {
             Some(cover) => Err(Trouble::Covered(cover)),
             None => Ok(at),
         }
     }
 
-    /// The middle of an element, once it is in view, whatever is over it.
-    pub fn middle(&self, node: i64) -> Result<(f64, f64), Trouble> {
-        self.middle_of(node)
-    }
-
     /// Clicks at a point of the page's view, as [`Self::aim`] gave it.
     pub fn click_at(&self, at: (f64, f64), button: &str, double: bool) -> Result<(), Trouble> {
-        self.mouse("mouseMoved", at, json!({}))?;
+        self.click_at_in(None, at, button, double)
+    }
+
+    fn click_at_in(
+        &self,
+        child_session: Option<&str>,
+        at: (f64, f64),
+        button: &str,
+        double: bool,
+    ) -> Result<(), Trouble> {
+        self.mouse_in(child_session, "mouseMoved", at, json!({}))?;
         for count in 1..=if double { 2 } else { 1 } {
             let press = json!({ "button": button, "clickCount": count });
-            self.mouse("mousePressed", at, press.clone())?;
-            self.mouse("mouseReleased", at, press)?;
+            self.mouse_in(child_session, "mousePressed", at, press.clone())?;
+            self.mouse_in(child_session, "mouseReleased", at, press)?;
         }
         Ok(())
     }
 
     /// Moves the pointer to a point of the page's view.
     pub fn hover_at(&self, at: (f64, f64)) -> Result<(), Trouble> {
-        Ok(self.mouse("mouseMoved", at, json!({}))?)
+        Ok(self.mouse_in(None, "mouseMoved", at, json!({}))?)
     }
 
-    /// Brings an element into view.
-    pub fn scroll_to(&self, node: i64) -> Result<(), Trouble> {
-        self.middle_of(node).map(|_| ())
+    /// Brings `node` (in `child_session` if inside an OOPIF iframe) into view
+    /// and moves the pointer to its center.
+    pub fn hover_node_in(
+        &self,
+        child_session: Option<&str>,
+        node: i64,
+    ) -> Result<(f64, f64), Trouble> {
+        let at = self.middle_of_in(child_session, node)?;
+        self.mouse_in(child_session, "mouseMoved", at, json!({}))?;
+        Ok(at)
+    }
+
+    /// Brings an element in `child_session` (or main frame) into view.
+    pub fn scroll_to_in(&self, child_session: Option<&str>, node: i64) -> Result<(), Trouble> {
+        self.middle_of_in(child_session, node).map(|_| ())
     }
 
     /// Scrolls the page by `(dx, dy)` pixels, as a wheel over its middle
@@ -281,10 +1660,16 @@ impl Page {
             view["clientWidth"].as_f64().unwrap_or(800.) / 2.,
             view["clientHeight"].as_f64().unwrap_or(600.) / 2.,
         );
-        Ok(self.mouse("mouseWheel", middle, json!({ "deltaX": dx, "deltaY": dy }))?)
+        Ok(self.mouse_in(
+            None,
+            "mouseWheel",
+            middle,
+            json!({ "deltaX": dx, "deltaY": dy }),
+        )?)
     }
 
     /// Types into an element, or into whatever has the keyboard.
+    #[allow(dead_code)]
     pub fn type_text(
         &self,
         node: Option<i64>,
@@ -301,8 +1686,9 @@ impl Page {
                     )
                 })?;
             if clear {
-                let object = self.object_of(node)?;
-                self.run_on(
+                let object = self.object_of_in(None, node)?;
+                self.run_on_in(
+                    None,
                     &object,
                     "function() {
                         if (typeof this.select === 'function') this.select();
@@ -322,6 +1708,15 @@ impl Page {
 
     /// Presses a key, with modifiers held.
     pub fn press(&self, key: &str, modifiers: &[String]) -> Result<(), Trouble> {
+        self.press_in(None, key, modifiers)
+    }
+
+    fn press_in(
+        &self,
+        child_session: Option<&str>,
+        key: &str,
+        modifiers: &[String],
+    ) -> Result<(), Trouble> {
         let Some(key) = Key::named(key) else {
             return Err(Trouble::Failed(format!(
                 "There is no key called {key:?}. Use a name such as Enter, Escape, Tab, \
@@ -356,20 +1751,27 @@ impl Page {
             None => "rawKeyDown",
         };
         event["type"] = json!(down);
-        self.call("Input.dispatchKeyEvent", event.clone())?;
+        self.call_on(child_session, "Input.dispatchKeyEvent", event.clone())?;
         event["type"] = json!("keyUp");
         if let Some(event) = event.as_object_mut() {
             event.remove("text");
         }
-        self.call("Input.dispatchKeyEvent", event)?;
+        self.call_on(child_session, "Input.dispatchKeyEvent", event)?;
         Ok(())
     }
 
     /// Chooses the options of a select element whose value or label is one
-    /// of `wanted`, and says which were chosen.
-    pub fn select(&self, node: i64, wanted: &[String]) -> Result<Vec<String>, Trouble> {
-        let object = self.object_of(node)?;
-        let chosen = self.run_on(
+    /// of `wanted`, and says which were chosen. Routes CDP commands to
+    /// `child_session` when the target element lives inside an OOPIF iframe.
+    pub fn select_in(
+        &self,
+        child_session: Option<&str>,
+        node: i64,
+        wanted: &[String],
+    ) -> Result<Vec<String>, Trouble> {
+        let object = self.object_of_in(child_session, node)?;
+        let chosen = self.run_on_in(
+            child_session,
             &object,
             "function(wanted) {
                 if (!(this instanceof HTMLSelectElement)) return null;
@@ -403,6 +1805,206 @@ impl Page {
         }
     }
 
+    /// Renderer-backed fast click: queries fresh geometry + occlusion in the
+    /// renderer (~1-2ms, 0ms sleep), dispatches click at `at + frame_offset`,
+    /// and settles via events.
+    #[allow(clippy::too_many_arguments)]
+    pub fn click_renderer_node(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        frame_id: &str,
+        node_id: u32,
+        frame_offset: (f64, f64),
+        button: &str,
+        double: bool,
+        force: bool,
+    ) -> Result<(f64, f64, Option<String>), Trouble> {
+        let before_loader = match self.cached_loader_id() {
+            Some(id) => id,
+            None => self.document()?,
+        };
+        let before_nav_seq = self.nav_seq();
+
+        let params = json!({ "node_id": node_id, "force": force }).to_string();
+        let payload = bridge
+            .request_frame(frame_id, "aim", &params, Duration::from_secs(3))
+            .map_err(Trouble::Failed)?;
+        let resp = parse_renderer_json(&payload.bytes)?;
+        if resp["ok"].as_bool() != Some(true) {
+            return Err(renderer_trouble(&resp, "renderer aim failed"));
+        }
+        let x = resp["x"]
+            .as_f64()
+            .ok_or_else(|| Trouble::Failed("renderer aim missing x".into()))?
+            + frame_offset.0;
+        let y = resp["y"]
+            .as_f64()
+            .ok_or_else(|| Trouble::Failed("renderer aim missing y".into()))?
+            + frame_offset.1;
+        let at = (x, y);
+
+        self.click_at(at, button, double)?;
+        let went =
+            self.settle_after_action(&before_loader, before_nav_seq, Duration::from_secs(10));
+        Ok((x, y, went))
+    }
+
+    fn resolve_oopif_session(&self, frame_id: &str, frame_url: &str) -> Option<String> {
+        let st = self
+            .session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.resolve_oopif_session(frame_id, frame_url)
+    }
+
+    /// Renderer-backed fast type: focuses/clears in the renderer, inserts text
+    /// via `Input.insertText` (routed to the OOPIF child session when applicable),
+    /// verifies value (unless `submit`), and settles when `submit` is true.
+    #[allow(clippy::too_many_arguments)]
+    pub fn type_renderer_node(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        frame_id: &str,
+        node_id: u32,
+        frame_offset: (f64, f64),
+        text: &str,
+        clear: bool,
+        submit: bool,
+    ) -> Result<TypeOutcome, Trouble> {
+        let before_loader = match self.cached_loader_id() {
+            Some(id) => id,
+            None => self.document()?,
+        };
+        let before_nav_seq = self.nav_seq();
+
+        let params = json!({ "node_id": node_id, "clear": clear }).to_string();
+        let payload = bridge
+            .request_frame(frame_id, "focus_clear", &params, Duration::from_secs(3))
+            .map_err(Trouble::Failed)?;
+        let resp = parse_renderer_json(&payload.bytes)?;
+        if resp["ok"].as_bool() != Some(true) {
+            return Err(renderer_trouble(&resp, "renderer focus_clear failed"));
+        }
+        let at = match (resp["x"].as_f64(), resp["y"].as_f64()) {
+            (Some(x), Some(y)) => Some((x + frame_offset.0, y + frame_offset.1)),
+            _ => None,
+        };
+
+        let child_session = if frame_id != "main" && !frame_id.is_empty() && !payload.is_main {
+            self.resolve_oopif_session(frame_id, &payload.url)
+        } else {
+            None
+        };
+
+        self.call_on(
+            child_session.as_deref(),
+            "Input.insertText",
+            json!({ "text": text }),
+        )?;
+
+        if !submit {
+            let verify_params = json!({
+                "node_id": node_id,
+                "expected": text,
+                "was_clear": clear,
+            })
+            .to_string();
+            let _ = bridge.request_frame(
+                frame_id,
+                "verify_value",
+                &verify_params,
+                Duration::from_secs(2),
+            );
+        }
+
+        let went = if submit {
+            self.press_in(child_session.as_deref(), "Enter", &[])?;
+            self.settle_after_action(&before_loader, before_nav_seq, Duration::from_secs(10))
+        } else {
+            None
+        };
+
+        Ok((at, went))
+    }
+
+    /// Renderer-backed fast `<select>` option selection.
+    pub fn select_renderer_node(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        frame_id: &str,
+        node_id: u32,
+        wanted: &[String],
+    ) -> Result<Vec<String>, Trouble> {
+        let params = json!({ "node_id": node_id, "wanted": wanted }).to_string();
+        let payload = bridge
+            .request_frame(frame_id, "select", &params, Duration::from_secs(3))
+            .map_err(Trouble::Failed)?;
+        let resp = parse_renderer_json(&payload.bytes)?;
+        if resp["ok"].as_bool() != Some(true) {
+            return Err(renderer_trouble(&resp, "renderer select failed"));
+        }
+        let chosen = resp["chosen"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(chosen)
+    }
+
+    /// Renderer-backed fast hover: scrolls into view via renderer `"aim"`
+    /// (`force: true`) and dispatches `mouseMoved` at `at + frame_offset`.
+    pub fn hover_renderer_node(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        frame_id: &str,
+        node_id: u32,
+        frame_offset: (f64, f64),
+    ) -> Result<(f64, f64), Trouble> {
+        let params = json!({ "node_id": node_id, "force": true }).to_string();
+        let payload = bridge
+            .request_frame(frame_id, "aim", &params, Duration::from_secs(3))
+            .map_err(Trouble::Failed)?;
+        let resp = parse_renderer_json(&payload.bytes)?;
+        if resp["ok"].as_bool() != Some(true) {
+            return Err(renderer_trouble(&resp, "renderer aim failed"));
+        }
+        let x = resp["x"]
+            .as_f64()
+            .ok_or_else(|| Trouble::Failed("renderer aim missing x".into()))?
+            + frame_offset.0;
+        let y = resp["y"]
+            .as_f64()
+            .ok_or_else(|| Trouble::Failed("renderer aim missing y".into()))?
+            + frame_offset.1;
+        let at = (x, y);
+        self.hover_at(at)?;
+        Ok(at)
+    }
+
+    /// Renderer-backed fast scroll-into-view via renderer `"aim"`.
+    pub fn scroll_renderer_node(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        frame_id: &str,
+        node_id: u32,
+    ) -> Result<(), Trouble> {
+        let params = json!({ "node_id": node_id, "force": true }).to_string();
+        let payload = bridge
+            .request_frame(frame_id, "aim", &params, Duration::from_secs(3))
+            .map_err(Trouble::Failed)?;
+        let resp = parse_renderer_json(&payload.bytes)?;
+        if resp["ok"].as_bool() != Some(true) {
+            return Err(renderer_trouble(&resp, "renderer aim failed"));
+        }
+        Ok(())
+    }
+
     /// One of the fixed questions this file asks a page.
     fn ask(&self, expression: &str) -> Result<Value, String> {
         let answer = self.call(
@@ -418,31 +2020,200 @@ impl Page {
         Ok(address.as_str().unwrap_or_default().to_string())
     }
 
-    /// Waits until the page has loaded, shows `value` somewhere in its text,
-    /// or has `value` in its address. Says whether that came in time.
+    /// Event-driven wait for page load, arrival, text, selector, URL, or
+    /// network idle. Says whether the condition was met in time.
     pub fn wait(&self, what: Wait, value: &str, timeout: Duration) -> Result<bool, String> {
-        // The value goes in as a string of JSON, which is one of JavaScript.
-        let value = Value::from(value).to_string();
-        let question = match what {
-            Wait::Load => "document.readyState === 'complete'".to_string(),
-            // A page that was just made is an empty one, complete at once,
-            // until it starts for where it was sent.
-            Wait::Arrival => {
-                "location.href !== 'about:blank' && document.readyState === 'complete'".to_string()
-            }
-            Wait::Text => format!("!!document.body && document.body.innerText.includes({value})"),
-            Wait::Url => format!("location.href.includes({value})"),
-        };
         let until = Instant::now() + timeout;
-        loop {
-            // A page between two documents has nothing to ask yet.
-            if self.ask(&question).ok().and_then(|answer| answer.as_bool()) == Some(true) {
-                return Ok(true);
+        match what {
+            Wait::Load | Wait::Arrival => {
+                let question = match what {
+                    Wait::Load => "document.readyState === 'complete'",
+                    Wait::Arrival => {
+                        "location.href !== 'about:blank' && document.readyState === 'complete'"
+                    }
+                    _ => unreachable!(),
+                };
+                let (lock, cvar) = &*self.session.state;
+                loop {
+                    if self.ask(question).ok().and_then(|v| v.as_bool()) == Some(true) {
+                        return Ok(true);
+                    }
+                    let Some(rem) = until.checked_duration_since(Instant::now()) else {
+                        return Ok(false);
+                    };
+                    if rem.is_zero() {
+                        return Ok(false);
+                    }
+                    let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if st.dead {
+                        return Ok(false);
+                    }
+                    let seq = st.load_seq;
+                    let step = rem.min(Duration::from_millis(50));
+                    let (guard, _) = cvar
+                        .wait_timeout(st, step)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st = guard;
+                    if st.dead {
+                        return Ok(false);
+                    }
+                    let _ = seq;
+                }
             }
-            if Instant::now() >= until {
-                return Ok(false);
+            Wait::NetworkIdle => {
+                let (lock, cvar) = &*self.session.state;
+                let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    if st.dead {
+                        return Ok(false);
+                    }
+                    if st.inflight.is_empty() {
+                        let elapsed = st.last_inflight_empty.elapsed();
+                        if elapsed >= NETWORK_IDLE_QUIET {
+                            return Ok(true);
+                        }
+                        let need = NETWORK_IDLE_QUIET - elapsed;
+                        let Some(rem) = until.checked_duration_since(Instant::now()) else {
+                            return Ok(false);
+                        };
+                        if rem.is_zero() {
+                            return Ok(false);
+                        }
+                        let (guard, _) = cvar
+                            .wait_timeout(st, need.min(rem))
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        st = guard;
+                    } else {
+                        let Some(rem) = until.checked_duration_since(Instant::now()) else {
+                            return Ok(false);
+                        };
+                        if rem.is_zero() {
+                            return Ok(false);
+                        }
+                        let (guard, _) = cvar
+                            .wait_timeout(st, rem)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        st = guard;
+                    }
+                }
             }
-            thread::sleep(LOOK_AGAIN);
+            Wait::Text | Wait::Selector => {
+                let needle = Value::from(value).to_string();
+                let is_text = matches!(what, Wait::Text);
+                loop {
+                    let Some(rem) = until.checked_duration_since(Instant::now()) else {
+                        return Ok(false);
+                    };
+                    if rem.is_zero() {
+                        return Ok(false);
+                    }
+                    let rem_ms = rem.as_millis().min(60_000) as u64;
+                    let expr = if is_text {
+                        format!(
+                            "new Promise((resolve) => {{
+                                const needle = {needle};
+                                const check = () => !!(document.body && document.body.innerText.includes(needle));
+                                if (check()) {{ resolve(true); return; }}
+                                let done = false;
+                                const finish = (ok) => {{
+                                    if (done) return;
+                                    done = true;
+                                    observer.disconnect();
+                                    clearTimeout(timer);
+                                    clearInterval(poll);
+                                    resolve(ok);
+                                }};
+                                const observer = new MutationObserver(() => {{ if (check()) finish(true); }});
+                                observer.observe(document.documentElement || document, {{
+                                    childList: true,
+                                    subtree: true,
+                                    characterData: true
+                                }});
+                                const poll = setInterval(() => {{ if (check()) finish(true); }}, 200);
+                                const timer = setTimeout(() => finish(false), {rem_ms});
+                            }})"
+                        )
+                    } else {
+                        format!(
+                            "new Promise((resolve) => {{
+                                const sel = {needle};
+                                const check = () => {{ try {{ return !!document.querySelector(sel); }} catch (_) {{ return false; }} }};
+                                if (check()) {{ resolve(true); return; }}
+                                let done = false;
+                                const finish = (ok) => {{
+                                    if (done) return;
+                                    done = true;
+                                    observer.disconnect();
+                                    clearTimeout(timer);
+                                    resolve(ok);
+                                }};
+                                const observer = new MutationObserver(() => {{ if (check()) finish(true); }});
+                                observer.observe(document.documentElement || document, {{
+                                    childList: true,
+                                    subtree: true,
+                                    attributes: true
+                                }});
+                                const timer = setTimeout(() => finish(false), {rem_ms});
+                            }})"
+                        )
+                    };
+                    let cdp_timeout = rem + Duration::from_secs(2);
+                    match self.call_timeout(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": expr,
+                            "awaitPromise": true,
+                            "returnByValue": true,
+                        }),
+                        cdp_timeout,
+                    ) {
+                        Ok(answer) => {
+                            if answer.get("exceptionDetails").is_some() {
+                                // Likely navigated mid-wait; retry if time remains.
+                                thread::sleep(Duration::from_millis(25));
+                                continue;
+                            }
+                            return Ok(answer["result"]["value"].as_bool() == Some(true));
+                        }
+                        Err(err) if is_session_dead_error(&err) => return Err(err),
+                        Err(_) => {
+                            // Execution context destroyed by navigation; retry if time left.
+                            if Instant::now() >= until {
+                                return Ok(false);
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                }
+            }
+            Wait::Url => {
+                let needle = Value::from(value).to_string();
+                let question = format!("location.href.includes({needle})");
+                let (lock, cvar) = &*self.session.state;
+                loop {
+                    if self.ask(&question).ok().and_then(|v| v.as_bool()) == Some(true) {
+                        return Ok(true);
+                    }
+                    let Some(rem) = until.checked_duration_since(Instant::now()) else {
+                        return Ok(false);
+                    };
+                    if rem.is_zero() {
+                        return Ok(false);
+                    }
+                    let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if st.dead {
+                        return Ok(false);
+                    }
+                    let step = rem.min(Duration::from_millis(40));
+                    let (guard, _) = cvar
+                        .wait_timeout(st, step)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st = guard;
+                    if st.dead {
+                        return Ok(false);
+                    }
+                }
+            }
         }
     }
 
@@ -465,10 +2236,84 @@ impl Page {
         ))
     }
 
-    /// A PNG of what the page shows, of the whole page, or of one element,
-    /// as base64.
-    pub fn screenshot(&self, node: Option<i64>, full_page: bool) -> Result<String, Trouble> {
-        let mut params = json!({ "format": "png" });
+    fn capture_screenshot_params(
+        &self,
+        mut params: Value,
+        opts: &ScreenshotOptions,
+    ) -> Result<ScreenshotOutput, Trouble> {
+        let is_png = opts.format.eq_ignore_ascii_case("png");
+        let format = if is_png { "png" } else { "jpeg" };
+        let mime = if is_png { "image/png" } else { "image/jpeg" }.to_string();
+
+        params["format"] = json!(format);
+        if !is_png {
+            params["quality"] = json!(opts.quality.clamp(1, 100));
+        }
+
+        let shot = self.call("Page.captureScreenshot", params)?;
+        let b64 = shot["data"]
+            .as_str()
+            .ok_or_else(|| Trouble::Failed("Chromium gave no picture".into()))?;
+
+        if let Some(ref path) = opts.path {
+            let raw = BASE64
+                .decode(b64)
+                .map_err(|e| Trouble::Failed(format!("could not decode screenshot: {e}")))?;
+            std::fs::write(path, &raw)
+                .map_err(|e| Trouble::Failed(format!("could not write {path}: {e}")))?;
+            Ok(ScreenshotOutput {
+                data: None,
+                mime,
+                path: Some(path.clone()),
+                bytes: raw.len(),
+            })
+        } else {
+            Ok(ScreenshotOutput {
+                data: Some(b64.to_string()),
+                mime,
+                path: None,
+                bytes: b64.len(),
+            })
+        }
+    }
+
+    /// Captures a screenshot of a renderer-tracked node by querying its
+    /// bounding rect via renderer `"aim"` and clipping `Page.captureScreenshot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn screenshot_renderer_node(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        frame_id: &str,
+        node_id: u32,
+        frame_offset: (f64, f64),
+        opts: &ScreenshotOptions,
+    ) -> Result<ScreenshotOutput, Trouble> {
+        let aim_params = json!({ "node_id": node_id, "force": true }).to_string();
+        let payload = bridge
+            .request_frame(frame_id, "aim", &aim_params, Duration::from_secs(3))
+            .map_err(Trouble::Failed)?;
+        let resp = parse_renderer_json(&payload.bytes)?;
+        if resp["ok"].as_bool() != Some(true) {
+            return Err(renderer_trouble(&resp, "renderer aim failed"));
+        }
+        let (left, top, width, height) = parse_renderer_rect(&resp)?;
+        let metrics = self.call("Page.getLayoutMetrics", json!({}))?;
+        let view = &metrics["cssVisualViewport"];
+        let page_x = view["pageX"].as_f64().unwrap_or(0.);
+        let page_y = view["pageY"].as_f64().unwrap_or(0.);
+        let clip = build_rect_clip(left, top, width, height, frame_offset, page_x, page_y);
+        self.capture_screenshot_params(json!({ "clip": clip }), opts)
+    }
+
+    /// Captures a screenshot with configurable format, quality, CSS 1× scaling,
+    /// full-page mode, and optional direct-to-file saving.
+    pub fn screenshot_with(
+        &self,
+        node: Option<i64>,
+        opts: &ScreenshotOptions,
+    ) -> Result<ScreenshotOutput, Trouble> {
+        let mut params = json!({});
+
         if let Some(node) = node {
             self.middle_of(node)?;
             let model = self
@@ -481,33 +2326,366 @@ impl Page {
             let at = |index: usize| border.get(index).and_then(Value::as_f64).unwrap_or(0.);
             let metrics = self.call("Page.getLayoutMetrics", json!({}))?;
             let view = &metrics["cssVisualViewport"];
-            let scrolled = |key: &str| view[key].as_f64().unwrap_or(0.);
-            params["clip"] = json!({
-                "x": at(0) + scrolled("pageX"),
-                "y": at(1) + scrolled("pageY"),
-                "width": (at(2) - at(0)).max(1.),
-                "height": (at(5) - at(1)).max(1.),
-                "scale": 1,
-            });
-        } else if full_page {
+            let page_x = view["pageX"].as_f64().unwrap_or(0.);
+            let page_y = view["pageY"].as_f64().unwrap_or(0.);
+            params["clip"] = build_rect_clip(
+                at(0),
+                at(1),
+                at(2) - at(0),
+                at(5) - at(1),
+                (0., 0.),
+                page_x,
+                page_y,
+            );
+        } else if opts.full_page {
             params["captureBeyondViewport"] = json!(true);
+        } else if opts.scale_css {
+            let metrics = self.call("Page.getLayoutMetrics", json!({}))?;
+            let view = &metrics["cssVisualViewport"];
+            let x = view["pageX"].as_f64().unwrap_or(0.);
+            let y = view["pageY"].as_f64().unwrap_or(0.);
+            let width = view["clientWidth"].as_f64().unwrap_or(0.);
+            let height = view["clientHeight"].as_f64().unwrap_or(0.);
+            if width > 0. && height > 0. {
+                params["clip"] = json!({
+                    "x": x,
+                    "y": y,
+                    "width": width,
+                    "height": height,
+                    "scale": 1,
+                });
+            }
         }
-        let shot = self.call("Page.captureScreenshot", params)?;
-        shot["data"]
-            .as_str()
-            .map(str::to_string)
+
+        self.capture_screenshot_params(params, opts)
+    }
+
+    /// A PNG of what the page shows, of the whole page, or of one element,
+    /// as base64.
+    #[allow(dead_code)]
+    pub fn screenshot(&self, node: Option<i64>, full_page: bool) -> Result<String, Trouble> {
+        let opts = ScreenshotOptions {
+            format: "png".to_string(),
+            quality: 100,
+            scale_css: false,
+            full_page,
+            path: None,
+        };
+        let out = self.screenshot_with(node, &opts)?;
+        out.data
             .ok_or_else(|| Trouble::Failed("Chromium gave no picture".into()))
+    }
+
+    /// Evaluates a JavaScript expression in the page, awaiting any returned
+    /// Promise and returning its JSON value.
+    pub fn eval(&self, expression: &str, timeout: Duration) -> Result<Value, Trouble> {
+        let answer = self.call_timeout(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            timeout,
+        )?;
+        extract_eval_result(answer)
+    }
+
+    /// Performs an in-page `window.fetch` with `credentials: 'include'`.
+    /// When `save_as` is provided, decodes the response body directly to disk.
+    pub fn fetch(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &Value,
+        body: Option<&str>,
+        save_as: Option<&str>,
+    ) -> Result<Value, Trouble> {
+        let url_js = Value::from(url).to_string();
+        let method_js = Value::from(method).to_string();
+        let headers_js = if headers.is_object() {
+            headers.to_string()
+        } else {
+            "{}".to_string()
+        };
+        let body_js = match body {
+            Some(b) => Value::from(b).to_string(),
+            None => "undefined".to_string(),
+        };
+        let as_binary = save_as.is_some();
+
+        let expression = format!(
+            "(async () => {{
+                const opts = {{
+                    method: {method_js},
+                    headers: {headers_js},
+                    credentials: 'include'
+                }};
+                const reqBody = {body_js};
+                if (reqBody !== undefined && opts.method.toUpperCase() !== 'GET' && opts.method.toUpperCase() !== 'HEAD') {{
+                    opts.body = reqBody;
+                }}
+                const resp = await window.fetch({url_js}, opts);
+                const content_type = resp.headers.get('content-type') || '';
+                if ({as_binary}) {{
+                    const buf = new Uint8Array(await resp.arrayBuffer());
+                    let bin = '';
+                    const chunk = 8192;
+                    for (let i = 0; i < buf.length; i += chunk) {{
+                        bin += String.fromCharCode.apply(null, buf.subarray(i, i + chunk));
+                    }}
+                    return {{
+                        status: resp.status,
+                        ok: resp.ok,
+                        url: resp.url,
+                        content_type,
+                        b64: btoa(bin)
+                    }};
+                }}
+                const text = await resp.text();
+                return {{
+                    status: resp.status,
+                    ok: resp.ok,
+                    url: resp.url,
+                    content_type,
+                    body: text
+                }};
+            }})()"
+        );
+
+        let result = self.eval(&expression, Duration::from_secs(30))?;
+
+        if let Some(path) = save_as {
+            let b64 = result["b64"].as_str().unwrap_or_default();
+            let raw = BASE64
+                .decode(b64)
+                .map_err(|e| Trouble::Failed(format!("could not decode fetched body: {e}")))?;
+            std::fs::write(path, &raw)
+                .map_err(|e| Trouble::Failed(format!("could not write {path}: {e}")))?;
+            Ok(json!({
+                "status": result["status"],
+                "ok": result["ok"],
+                "url": result["url"],
+                "content_type": result["content_type"],
+                "path": path,
+                "bytes": raw.len(),
+            }))
+        } else {
+            Ok(result)
+        }
+    }
+
+    /// Returns up to `limit` most recent network log entries, optionally
+    /// clearing the buffer.
+    pub fn network_logs(&self, clear: bool, limit: usize) -> Vec<Value> {
+        let mut st = self
+            .session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let len = st.network_logs.len();
+        let skip = len.saturating_sub(limit);
+        let out: Vec<Value> = st.network_logs.iter().skip(skip).cloned().collect();
+        if clear {
+            st.network_logs.clear();
+        }
+        out
+    }
+
+    /// Accepts or dismisses an open JavaScript dialog (`alert`, `confirm`,
+    /// `prompt`, or `beforeunload`).
+    pub fn handle_dialog(&self, accept: bool, prompt_text: Option<&str>) -> Result<Value, Trouble> {
+        let mut params = json!({ "accept": accept });
+        if let Some(text) = prompt_text {
+            params["promptText"] = json!(text);
+        }
+        self.call("Page.handleJavaScriptDialog", params)?;
+        {
+            let mut st = self
+                .session
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.pending_dialog = None;
+            self.session.state.1.notify_all();
+        }
+        Ok(json!({ "handled": true, "accept": accept }))
+    }
+
+    /// Returns metadata for the currently open JavaScript dialog, if any.
+    pub fn pending_dialog(&self) -> Option<Value> {
+        self.session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending_dialog
+            .clone()
     }
 }
 
 /// What `wait` waits for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
     Load,
     /// Loaded, somewhere other than the empty page a tab starts on.
     Arrival,
     Text,
     Url,
+    Selector,
+    NetworkIdle,
+}
+
+fn parse_renderer_json(bytes: &[u8]) -> Result<Value, Trouble> {
+    serde_json::from_slice::<Value>(bytes)
+        .map_err(|e| Trouble::Failed(format!("invalid renderer response: {e}")))
+}
+
+fn renderer_trouble(resp: &Value, default_msg: &str) -> Trouble {
+    if resp["gone"].as_bool() == Some(true) {
+        return Trouble::Gone;
+    }
+    if let Some(cover) = resp["covered"].as_str() {
+        return Trouble::Covered(cover.to_string());
+    }
+    let msg = resp["error"].as_str().unwrap_or(default_msg);
+    Trouble::Failed(msg.to_string())
+}
+
+fn parse_renderer_rect(resp: &Value) -> Result<(f64, f64, f64, f64), Trouble> {
+    let rect = &resp["rect"];
+    let left = rect["left"]
+        .as_f64()
+        .ok_or_else(|| Trouble::Failed("renderer aim missing rect.left".into()))?;
+    let top = rect["top"]
+        .as_f64()
+        .ok_or_else(|| Trouble::Failed("renderer aim missing rect.top".into()))?;
+    let width = rect["width"]
+        .as_f64()
+        .ok_or_else(|| Trouble::Failed("renderer aim missing rect.width".into()))?;
+    let height = rect["height"]
+        .as_f64()
+        .ok_or_else(|| Trouble::Failed("renderer aim missing rect.height".into()))?;
+    Ok((left, top, width, height))
+}
+
+fn build_rect_clip(
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    frame_offset: (f64, f64),
+    page_x: f64,
+    page_y: f64,
+) -> Value {
+    json!({
+        "x": left + frame_offset.0 + page_x,
+        "y": top + frame_offset.1 + page_y,
+        "width": width.max(1.0),
+        "height": height.max(1.0),
+        "scale": 1,
+    })
+}
+
+fn extract_eval_result(answer: Value) -> Result<Value, Trouble> {
+    if let Some(thrown) = answer.get("exceptionDetails") {
+        let why = thrown["exception"]["description"]
+            .as_str()
+            .or(thrown["text"].as_str())
+            .unwrap_or("the page refused");
+        return Err(Trouble::Failed(why.to_string()));
+    }
+    Ok(answer["result"]["value"].clone())
+}
+
+fn is_session_dead_error(message: &str) -> bool {
+    const DEAD_SIGNS: &[&str] = &[
+        "the page went away",
+        "Session with given id not found",
+        "Target closed",
+        "Connection closed",
+        "Broken pipe",
+    ];
+    DEAD_SIGNS.iter().any(|sign| message.contains(sign))
+}
+
+/// Computes [`ViewportInfo`] from a `DOMSnapshot.captureSnapshot` response.
+/// Returns `None` if the snapshot has no layout information.
+fn compute_viewport_info(
+    dom_snapshot: &Value,
+    ax_nodes: &[Value],
+    scroll_x: f64,
+    scroll_y: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+    page_h: f64,
+) -> Option<ViewportInfo> {
+    let doc = dom_snapshot["documents"].as_array()?.first()?;
+    let backend_ids = doc["nodes"]["backendNodeId"].as_array()?;
+    let node_indices = doc["layout"]["nodeIndex"].as_array()?;
+    let bounds = doc["layout"]["bounds"].as_array()?;
+    if node_indices.is_empty() || bounds.is_empty() {
+        return None;
+    }
+
+    let ax_ids: HashSet<i64> = ax_nodes
+        .iter()
+        .filter_map(|n| n["backendDOMNodeId"].as_i64())
+        .collect();
+
+    let vp_right = scroll_x + viewport_w;
+    let vp_bottom = scroll_y + viewport_h;
+
+    let mut visible_nodes = HashSet::new();
+    let mut above_nodes = HashSet::new();
+    let mut below_nodes = HashSet::new();
+
+    for (idx_val, rect_val) in node_indices.iter().zip(bounds.iter()) {
+        let Some(node_idx) = idx_val.as_u64().map(|v| v as usize) else {
+            continue;
+        };
+        let Some(backend_id) = backend_ids.get(node_idx).and_then(Value::as_i64) else {
+            continue;
+        };
+        let Some(rect) = rect_val.as_array() else {
+            continue;
+        };
+        if rect.len() < 4 {
+            continue;
+        }
+        let x = rect[0].as_f64().unwrap_or(0.0);
+        let y = rect[1].as_f64().unwrap_or(0.0);
+        let w = rect[2].as_f64().unwrap_or(0.0);
+        let h = rect[3].as_f64().unwrap_or(0.0);
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+
+        let intersects = x < vp_right && (x + w) > scroll_x && y < vp_bottom && (y + h) > scroll_y;
+        if intersects {
+            visible_nodes.insert(backend_id);
+        } else if ax_ids.contains(&backend_id) {
+            if (y + h) <= scroll_y {
+                above_nodes.insert(backend_id);
+            } else if y >= vp_bottom {
+                below_nodes.insert(backend_id);
+            }
+        }
+    }
+
+    above_nodes.retain(|id| !visible_nodes.contains(id));
+    below_nodes.retain(|id| !visible_nodes.contains(id));
+
+    Some(ViewportInfo {
+        scroll_y: scroll_y.round() as i64,
+        viewport_height: viewport_h.round() as i64,
+        page_height: page_h.round() as i64,
+        visible_nodes,
+        above_count: above_nodes.len(),
+        below_count: below_nodes.len(),
+    })
 }
 
 /// A failure of a command that names an element: most often because the
@@ -526,8 +2704,9 @@ fn gone_or_failed(message: String) -> Trouble {
     }
 }
 
-/// Whether a DOM node, as `DOM.getFlattenedDocument` lists it, is a field
-/// whose value is a secret: a password, a card's details, a one-time code.
+/// Whether a DOM node, as `DOM.describeNode` or `DOM.getFlattenedDocument`
+/// lists it, is a field whose value is a secret: a password, a card's details,
+/// or a one-time code.
 fn is_secret_field(node: &Value) -> bool {
     if !node["nodeName"]
         .as_str()
@@ -558,41 +2737,6 @@ fn is_secret_field(node: &Value) -> bool {
                 || matches!(token, "one-time-code" | "current-password" | "new-password")
         })
     })
-}
-
-/// The accessibility nodes under the one for DOM node `root`, with that one
-/// made the tree's root.
-fn under(nodes: &[Value], root: i64) -> Vec<Value> {
-    let Some(top) = nodes
-        .iter()
-        .find(|node| node["backendDOMNodeId"].as_i64() == Some(root))
-    else {
-        return Vec::new();
-    };
-    let mut kept = Vec::new();
-    let mut wanted: Vec<String> = vec![top["nodeId"].as_str().unwrap_or_default().to_string()];
-    let mut seen = HashSet::new();
-    while let Some(id) = wanted.pop() {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        let Some(node) = nodes
-            .iter()
-            .find(|node| node["nodeId"].as_str() == Some(&id))
-        else {
-            continue;
-        };
-        let children = node["childIds"].as_array().into_iter().flatten();
-        wanted.extend(children.filter_map(Value::as_str).map(str::to_string));
-        let mut node = node.clone();
-        if kept.is_empty() {
-            if let Some(top) = node.as_object_mut() {
-                top.remove("parentId");
-            }
-        }
-        kept.push(node);
-    }
-    kept
 }
 
 /// A key as DevTools wants it described.
@@ -654,6 +2798,165 @@ impl Key {
     }
 }
 
+#[cfg(target_os = "macos")]
+static PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "macos")]
+struct MacPasteboardGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    previous_items: Vec<Vec<(String, Vec<u8>)>>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacPasteboardGuard {
+    fn set(text: &str, html: Option<&str>) -> Option<Self> {
+        use std::ffi::CStr;
+
+        use objc2::{
+            msg_send,
+            runtime::{AnyClass, AnyObject, Bool},
+        };
+        use objc2_foundation::NSString;
+
+        let guard = PASTEBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let pb_class = AnyClass::get(c"NSPasteboard")?;
+            let pb: *mut AnyObject = msg_send![pb_class, generalPasteboard];
+            if pb.is_null() {
+                return None;
+            }
+
+            let mut previous_items: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
+            let items: *mut AnyObject = msg_send![pb, pasteboardItems];
+            if !items.is_null() {
+                let item_count: usize = msg_send![items, count];
+                for i in 0..item_count {
+                    let item: *mut AnyObject = msg_send![items, objectAtIndex: i];
+                    if item.is_null() {
+                        continue;
+                    }
+                    let types: *mut AnyObject = msg_send![item, types];
+                    if types.is_null() {
+                        continue;
+                    }
+                    let type_count: usize = msg_send![types, count];
+                    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(type_count);
+                    for j in 0..type_count {
+                        let uti: *mut AnyObject = msg_send![types, objectAtIndex: j];
+                        if uti.is_null() {
+                            continue;
+                        }
+                        let cstr: *const std::ffi::c_char = msg_send![uti, UTF8String];
+                        if cstr.is_null() {
+                            continue;
+                        }
+                        let uti_str = CStr::from_ptr(cstr).to_string_lossy().into_owned();
+                        let data: *mut AnyObject = msg_send![item, dataForType: uti];
+                        if data.is_null() {
+                            continue;
+                        }
+                        let len: usize = msg_send![data, length];
+                        let bytes = if len == 0 {
+                            Vec::new()
+                        } else {
+                            let ptr: *const std::ffi::c_void = msg_send![data, bytes];
+                            if ptr.is_null() {
+                                continue;
+                            }
+                            std::slice::from_raw_parts(ptr as *const u8, len).to_vec()
+                        };
+                        entries.push((uti_str, bytes));
+                    }
+                    if !entries.is_empty() {
+                        previous_items.push(entries);
+                    }
+                }
+            }
+
+            let utf8_type = NSString::from_str("public.utf8-plain-text");
+            let _: isize = msg_send![pb, clearContents];
+            let ns_text = NSString::from_str(text);
+            let _: Bool = msg_send![pb, setString: &*ns_text, forType: &*utf8_type];
+            if let Some(html_str) = html {
+                let html_type = NSString::from_str("public.html");
+                let ns_html = NSString::from_str(html_str);
+                let _: Bool = msg_send![pb, setString: &*ns_html, forType: &*html_type];
+            }
+
+            Some(Self {
+                _guard: guard,
+                previous_items,
+            })
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacPasteboardGuard {
+    fn drop(&mut self) {
+        use objc2::{
+            msg_send,
+            runtime::{AnyClass, AnyObject, Bool},
+        };
+        use objc2_foundation::NSString;
+
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let Some(pb_class) = AnyClass::get(c"NSPasteboard") else {
+                return;
+            };
+            let pb: *mut AnyObject = msg_send![pb_class, generalPasteboard];
+            if pb.is_null() {
+                return;
+            }
+            let _: isize = msg_send![pb, clearContents];
+            if self.previous_items.is_empty() {
+                return;
+            }
+            let Some(item_class) = AnyClass::get(c"NSPasteboardItem") else {
+                return;
+            };
+            let Some(data_class) = AnyClass::get(c"NSData") else {
+                return;
+            };
+            let Some(arr_class) = AnyClass::get(c"NSMutableArray") else {
+                return;
+            };
+            let restored: *mut AnyObject =
+                msg_send![arr_class, arrayWithCapacity: self.previous_items.len()];
+            if restored.is_null() {
+                return;
+            }
+            for entries in &self.previous_items {
+                let raw_item: *mut AnyObject = msg_send![item_class, alloc];
+                let item: *mut AnyObject = msg_send![raw_item, init];
+                if item.is_null() {
+                    continue;
+                }
+                let item: *mut AnyObject = msg_send![item, autorelease];
+                for (uti, bytes) in entries {
+                    let ns_type = NSString::from_str(uti);
+                    let ns_data: *mut AnyObject = msg_send![
+                        data_class,
+                        dataWithBytes: bytes.as_ptr() as *const std::ffi::c_void,
+                        length: bytes.len()
+                    ];
+                    if !ns_data.is_null() {
+                        let _: Bool = msg_send![item, setData: ns_data, forType: &*ns_type];
+                    }
+                }
+                let _: () = msg_send![restored, addObject: item];
+            }
+            let restored_count: usize = msg_send![restored, count];
+            if restored_count > 0 {
+                let _: Bool = msg_send![pb, writeObjects: restored];
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,14 +3009,14 @@ mod tests {
             json!({ "nodeId": "3", "parentId": "2", "childIds": [], "backendDOMNodeId": 30 }),
             json!({ "nodeId": "5", "parentId": "1", "childIds": [], "backendDOMNodeId": 50 }),
         ];
-        let part = under(&nodes, 20);
+        let part = snapshot::filter_subtree(&nodes, 20);
         let ids: Vec<_> = part
             .iter()
             .map(|node| node["nodeId"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["2", "3"]);
         assert!(part[0].get("parentId").is_none());
-        assert!(under(&nodes, 99).is_empty());
+        assert!(snapshot::filter_subtree(&nodes, 99).is_empty());
     }
 
     #[test]
@@ -744,5 +3047,240 @@ mod tests {
             gone_or_failed("something else".into()),
             Trouble::Failed("something else".into())
         );
+    }
+
+    #[test]
+    fn tab_state_tracks_events_and_caps_logs() {
+        let mut st = TabState::new();
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+
+        assert!(st.apply_event(&ev("Page.frameStartedLoading", json!({}))));
+        assert!(st.loading);
+
+        // Subframe navigation should not bump nav_seq.
+        assert!(!st.apply_event(&ev(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "sub", "parentId": "main", "loaderId": "sub-1" } })
+        )));
+        assert_eq!(st.nav_seq, 0);
+
+        // Main frame navigation bumps nav_seq and loader_id.
+        assert!(st.apply_event(&ev(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "main", "loaderId": "L1" } })
+        )));
+        assert_eq!(st.nav_seq, 1);
+        assert_eq!(st.loader_id.as_deref(), Some("L1"));
+
+        assert!(st.apply_event(&ev("Page.navigatedWithinDocument", json!({}))));
+        assert_eq!(st.nav_seq, 2);
+
+        assert!(st.apply_event(&ev("Page.loadEventFired", json!({}))));
+        assert!(!st.loading);
+        assert_eq!(st.load_seq, 1);
+
+        // Favicon is ignored for inflight tracking.
+        st.apply_event(&ev(
+            "Network.requestWillBeSent",
+            json!({ "requestId": "r0", "request": { "url": "https://a.test/favicon.ico", "method": "GET" } }),
+        ));
+        assert!(st.inflight.is_empty());
+
+        st.apply_event(&ev(
+            "Network.requestWillBeSent",
+            json!({ "requestId": "r1", "request": { "url": "https://a.test/api", "method": "POST" } }),
+        ));
+        assert!(st.inflight.contains("r1"));
+
+        st.apply_event(&ev(
+            "Network.responseReceived",
+            json!({ "requestId": "r1", "response": { "url": "https://a.test/api", "status": 201, "mimeType": "application/json" } }),
+        ));
+        assert_eq!(st.network_logs.len(), 1);
+        assert_eq!(st.network_logs[0]["method"], "POST");
+        assert_eq!(st.network_logs[0]["status"], 201);
+
+        st.apply_event(&ev("Network.loadingFinished", json!({ "requestId": "r1" })));
+        assert!(st.inflight.is_empty());
+
+        // Dialog lifecycle & file chooser counter.
+        st.apply_event(&ev(
+            "Page.javascriptDialogOpening",
+            json!({ "type": "confirm", "message": "Sure?", "defaultPrompt": "" }),
+        ));
+        assert_eq!(
+            st.pending_dialog.as_ref().unwrap()["message"],
+            json!("Sure?")
+        );
+        st.apply_event(&ev("Page.javascriptDialogClosed", json!({})));
+        assert!(st.pending_dialog.is_none());
+
+        st.apply_event(&ev("Page.fileChooserOpened", json!({})));
+        assert_eq!(st.file_chooser_count, 1);
+
+        // Console cap at MAX_LOGS.
+        for i in 0..(MAX_LOGS + 10) {
+            st.apply_event(&ev(
+                "Runtime.consoleAPICalled",
+                json!({ "type": "log", "args": [{ "value": format!("msg-{i}") }], "timestamp": i as f64 }),
+            ));
+        }
+        assert_eq!(st.console_logs.len(), MAX_LOGS);
+        assert_eq!(st.console_logs.front().unwrap()["text"], "msg-10");
+    }
+
+    #[test]
+    fn viewport_info_partitions_visible_above_and_below() {
+        let snap = json!({
+            "documents": [{
+                "nodes": { "backendNodeId": [10, 20, 30, 40] },
+                "layout": {
+                    "nodeIndex": [0, 1, 2, 3],
+                    "bounds": [
+                        [0.0, 50.0, 100.0, 40.0],    // above (y+h = 90 <= 200)
+                        [0.0, 250.0, 100.0, 40.0],   // visible (intersects [200, 800])
+                        [0.0, 850.0, 100.0, 40.0],   // below (y = 850 >= 800)
+                        [0.0, 300.0, 0.0, 0.0]       // zero-sized (ignored)
+                    ]
+                }
+            }]
+        });
+        let ax_nodes = vec![
+            json!({ "backendDOMNodeId": 10 }),
+            json!({ "backendDOMNodeId": 20 }),
+            json!({ "backendDOMNodeId": 30 }),
+            json!({ "backendDOMNodeId": 40 }),
+        ];
+        let vp = compute_viewport_info(&snap, &ax_nodes, 0.0, 200.0, 1000.0, 600.0, 2000.0)
+            .expect("viewport info");
+        assert!(vp.visible_nodes.contains(&20));
+        assert!(!vp.visible_nodes.contains(&10));
+        assert!(!vp.visible_nodes.contains(&30));
+        assert!(!vp.visible_nodes.contains(&40));
+        assert_eq!(vp.above_count, 1);
+        assert_eq!(vp.below_count, 1);
+        assert_eq!(vp.scroll_y, 200);
+        assert_eq!(vp.viewport_height, 600);
+        assert_eq!(vp.page_height, 2000);
+
+        // Empty layout falls back to None.
+        let empty = json!({ "documents": [{ "nodes": { "backendNodeId": [] }, "layout": { "nodeIndex": [], "bounds": [] } }] });
+        assert!(compute_viewport_info(&empty, &ax_nodes, 0.0, 0.0, 1000.0, 600.0, 600.0).is_none());
+    }
+
+    #[test]
+    fn dead_session_errors_are_recognized() {
+        assert!(is_session_dead_error("the page went away"));
+        assert!(is_session_dead_error("Session with given id not found"));
+        assert!(is_session_dead_error("Target closed"));
+        assert!(!is_session_dead_error("No node with given id"));
+    }
+
+    #[test]
+    fn tab_state_tracks_oopif_child_frames() {
+        let mut st = TabState::new();
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+
+        // Non-iframe targets (e.g. worker) are ignored.
+        assert!(!st.apply_event(&ev(
+            "Target.attachedToTarget",
+            json!({
+                "sessionId": "S-worker",
+                "targetInfo": { "type": "worker", "url": "https://a.test/w.js", "title": "" }
+            }),
+        )));
+        assert!(st.child_frames.is_empty());
+
+        // Iframe target is tracked by sessionId.
+        assert!(st.apply_event(&ev(
+            "Target.attachedToTarget",
+            json!({
+                "sessionId": "S-iframe-1",
+                "targetInfo": {
+                    "targetId": "T-iframe-1",
+                    "type": "iframe",
+                    "url": "https://embed.example/form",
+                    "title": "Payment"
+                }
+            }),
+        )));
+        assert_eq!(st.child_frames.len(), 1);
+        assert_eq!(
+            st.child_frames.get("S-iframe-1"),
+            Some(&ChildFrame {
+                target_id: "T-iframe-1".to_string(),
+                url: "https://embed.example/form".to_string(),
+                title: "Payment".to_string(),
+            })
+        );
+        assert_eq!(
+            st.resolve_oopif_session("main", "https://embed.example/form"),
+            None
+        );
+        assert_eq!(
+            st.resolve_oopif_session("T-iframe-1", ""),
+            Some("S-iframe-1".to_string())
+        );
+        assert_eq!(
+            st.resolve_oopif_session("cef-frame-42", "https://embed.example/form"),
+            Some("S-iframe-1".to_string())
+        );
+        assert_eq!(
+            st.resolve_oopif_session("cef-frame-42", "https://embed.example/form/#section"),
+            Some("S-iframe-1".to_string())
+        );
+        assert_eq!(
+            st.resolve_oopif_session("cef-frame-99", "https://other.example/"),
+            None
+        );
+
+        // Detaching removes the child frame.
+        assert!(st.apply_event(&ev(
+            "Target.detachedFromTarget",
+            json!({ "sessionId": "S-iframe-1" }),
+        )));
+        assert!(st.child_frames.is_empty());
+    }
+
+    #[test]
+    fn detach_and_evict_missing_target_does_not_panic() {
+        Page::detach_and_evict("nonexistent-target-id-for-unit-test");
+    }
+
+    #[test]
+    fn build_rect_clip_translates_frame_offset_and_scroll_and_clamps_size() {
+        let clip = build_rect_clip(10.0, 20.0, 120.5, 45.0, (30.0, 40.0), 5.0, 200.0);
+        assert_eq!(clip["x"].as_f64(), Some(45.0));
+        assert_eq!(clip["y"].as_f64(), Some(260.0));
+        assert_eq!(clip["width"].as_f64(), Some(120.5));
+        assert_eq!(clip["height"].as_f64(), Some(45.0));
+        assert_eq!(clip["scale"].as_i64(), Some(1));
+
+        let tiny = build_rect_clip(0.0, 0.0, 0.25, 0.0, (0.0, 0.0), 0.0, 0.0);
+        assert_eq!(tiny["width"].as_f64(), Some(1.0));
+        assert_eq!(tiny["height"].as_f64(), Some(1.0));
+    }
+
+    #[test]
+    fn parse_renderer_rect_reads_valid_rect_and_rejects_missing() {
+        let ok = json!({
+            "ok": true,
+            "x": 50.0,
+            "y": 60.0,
+            "rect": { "left": 10.0, "top": 20.0, "width": 80.0, "height": 80.0 }
+        });
+        assert_eq!(
+            parse_renderer_rect(&ok).ok(),
+            Some((10.0, 20.0, 80.0, 80.0))
+        );
+
+        let missing = json!({ "ok": true, "x": 50.0, "y": 60.0 });
+        assert!(parse_renderer_rect(&missing).is_err());
     }
 }

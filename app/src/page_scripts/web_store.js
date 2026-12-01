@@ -387,7 +387,7 @@
     };
     new MutationObserver(schedule).observe(document, { childList: true, subtree: true });
 
-    Object.defineProperty(window, '__orbitWebStore', {
+    Object.defineProperty(window, Symbol.for('gpui.bridge.ws'), {
       value: reply => {
         if (typeof reply?.token === 'string') {
           const first = token === null;

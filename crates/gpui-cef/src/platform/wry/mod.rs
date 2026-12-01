@@ -69,6 +69,8 @@ pub struct Webview {
     is_loading: Rc<Cell<bool>>,
     /// Messages that arrived while gpui was busy, emitted on the next render.
     inbox: Rc<RefCell<Vec<String>>>,
+    /// Stub renderer bridge for API parity with the CEF backend.
+    renderer_bridge: std::sync::Arc<crate::RendererBridge>,
 }
 
 impl Webview {
@@ -131,6 +133,7 @@ impl Webview {
             url: options.url,
             is_loading,
             inbox,
+            renderer_bridge: crate::RendererBridge::new(),
         }
     }
 
@@ -200,6 +203,35 @@ impl Webview {
 
     /// Not supported on this backend yet.
     pub fn set_hidden(&self, _hidden: bool) {}
+
+    /// OSR frame capture is not supported on this backend.
+    pub fn capture_osr_frame(&self) -> Option<crate::OsrFrameHandle> {
+        None
+    }
+
+    /// Not supported on this backend (no-op).
+    pub fn pulse_osr_frame(&self) {}
+
+    /// Not supported on this backend (no-op).
+    pub fn set_osr_hidden(&self, _hidden: bool) {}
+
+    /// Not supported on this backend (no-op).
+    pub fn mark_osr_active(&self) {}
+
+    /// This backend has no CEF FFI DevTools.
+    pub fn devtools_ffi(&self) -> Option<std::sync::Arc<crate::devtools::DevToolsFfi>> {
+        None
+    }
+
+    /// Returns a stub renderer bridge on this backend.
+    pub fn renderer_bridge(&self) -> std::sync::Arc<crate::RendererBridge> {
+        self.renderer_bridge.clone()
+    }
+
+    /// Console log capture is not supported on this backend.
+    pub fn console_logs(&self, _clear: bool, _limit: usize) -> Vec<crate::ConsoleLogEntry> {
+        Vec::new()
+    }
 
     /// Device requests the page is waiting on. Not supported on this backend.
     pub fn permission_requests(&self) -> Vec<crate::PermissionRequest> {

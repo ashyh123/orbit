@@ -1,0 +1,119 @@
+# Orbit Agent & Browser Roadmap
+
+> **定位与核心原则（"Orbit has no AI in it"）**：Orbit 是原生 macOS BYO-Agent（Bring Your Own Agent）浏览器。不内置模型或订阅绑定，而是基于 **0.13ms CEF SHM (`RendererBridge`) + `dirty_epoch` + QuickJS-NG + OSR `IOSurface` + GPUI + CEF 158** 技术栈，为外部 Agent（Claude Code、Cursor、Antigravity、Codex、Gemini CLI、本地模型）提供极致低延迟、高隐蔽、可控安全的人机协同浏览基础设施。
+
+---
+
+## 已完成基线（Phases 0–6 + Post-Phase-6 Bugfix Pass）
+
+### Phases 0–6 核心里程碑
+
+- [x] **Phase 0 — 测试与基准基建**：落地 `scripts/agent_harness.py`、`just test-agent`、`just bench-agent`、`just verify` 全链路 E2E 与性能回归体系。
+- [x] **Phase 1 — 视口快照、极速点击与批处理**：支持 `snapshot(scope="viewport")`、快速点击、TOCTOU 几何复检与 `batch` 多步合并执行。
+- [x] **Phase 2 — `RendererBridge` CEF 共享内存（SHM）与防篡改快照**：在渲染进程隔离环境下直接计算语义快照与遮挡状态（`snapshot_basic` / `snapshot_large` p50 `0.13ms`）。
+- [x] **Phase 3 — `dirty_epoch` 亚毫秒缓存与增量快照**：实现未变更页面亚毫秒命中（`snapshot_cached` p50 `0.11ms`）与 `snapshot(diff=true)` 增量输出。
+- [x] **Phase 4 — OSR `IOSurface` 零拷贝截图与后台并发**：主线程 O(1) 截帧 + 后台编码，Per-Tab `DevToolsFfi` 支持多标签页无竞争并行操作。
+- [x] **Phase 5 — 嵌入式 QuickJS-NG 脚本引擎**：同时提供 MCP `script` 工具与 CLI `orbit run` / `orbit run --session` / `orbit session list|close`，支持跨调用持久化会话与超时安全中止。
+- [x] **Phase 6 — Stealth 隐蔽性、原生 `NSView` 接管与细粒度导入**：
+  - `/stealth` 9/9 反检测指标与 `ego lite` 完全持平；通过 CEF 原生 `DisplayHandler::on_console_message` 捕获控制台日志，避免 `Runtime.enable` 检测泄漏。
+  - 支持 `take_over` 直接接管用户原生 `NSView` 窗口（`109.8ms`），并保护原有用户标签页不被 `close_tab` 误关。
+  - 支持细粒度 `orbit import`（`--only cookies,bookmarks,history,extensions`、`--target current|new-space|space:ID`）。
+  - **基准对比报告**：见 [`docs/benchmarks/agent/phase6-vs-egolite.json`](benchmarks/agent/phase6-vs-egolite.json)（对标 `ego lite` **12/12 项全胜**，`/stealth` **9/9 持平**，原生 `NSView` `take_over` **109.8ms**）。
+
+### Post-Phase-6 Bugfix Pass（本轮回归修复）
+
+- [x] 修复默认 `RendererBridge` SHM 快照 ref 在 `screenshot({ ref })` 时未裁剪而退化为全视口截图的 bug。
+- [x] 修复 `<input type="file">` 在 `agent_renderer.js` 中被误分类为 `textbox` 的问题，统一识别为 `button` 角色。
+- [x] 修复 `take_over` 借用人类窗口在 `release` 或断连时未关闭 `Page.setInterceptFileChooserDialog(false)`，导致用户原有标签页文件选择器失效的回归。
+- [x] 修复 `take_over` 借用窗口中 `window.open` 弹窗路由与 `agent_owned_tabs` 归属问题：弹窗在 `tabs` 中可见且允许 `close_tab`，同时继续保护原有用户标签页。
+- [x] 修正 `crates/orbit-agent/src/client.rs` 未连接引导文案：由 `Settings › Agents › Let agents use Orbit` 改为正确的 `Settings › Experimental › Let agents use Orbit`。
+- [x] 在 `scripts/agent_harness_pkg/checks.py` 补齐对应 E2E 回归断言（元素裁剪 PNG 尺寸校验、`<input type="file">` 角色校验、`take_over` 弹窗可见性与关闭权限校验）。
+
+---
+
+## Phase 7: P0/P1 Agent 能力补齐（对标 `ego lite` 实战缺口）
+
+目标：补齐真实复杂站点自动化中的关键原语，消除 Agent 在文件、下载、弹窗、画布、网络和跨轮次任务中的硬阻塞。
+
+- [ ] **File Upload（文件上传）**：新增 `upload` / `set_files` 工具与 SDK 方法（基于 `DOM.setFileInputFiles` 与已有的 `Page.setInterceptFileChooserDialog` 联动），支持直传文件与拦截 file chooser 对话框。
+- [ ] **Download Tracking（下载生命周期管理）**：新增 `downloads` / `wait_for_download` 工具并暴露下载目标路径覆盖（复用 `gpui-cef` 既有的 `save_next_download` 与 `app/src/downloads.rs` 状态），覆盖点击触发的 `blob:`、`Content-Disposition` 与 POST 导出下载。
+- [ ] **OSR Popup `window.opener` 保真 + Inline Action Receipts**：
+  - [ ] 修复 OSR 窗口 `on_before_popup` 降级为 `OpenUrl` 导致 `window.opener` 丢失的问题（保障 OAuth / SSO / 支付回调 `window.opener.postMessage`）。
+  - [ ] 为 `click` / `type` / `press` 等高频动作返回内联执行回执（`receipt.popups`、`receipt.dialog`），无需额外 `snapshot` 即可感知新弹窗与待处理对话框。
+- [ ] **Coordinate Mouse、`drag_and_drop`、容器滚动与按键保持**：
+  - [ ] 新增坐标级鼠标操作（`mouse_click` / `mouse_move` / `mouse_down` / `mouse_up` / `mouse_wheel`）与 `drag_and_drop(src, dst)`，解锁 Canvas / WebGL / SVG / 地图 / 看板拖拽场景。
+  - [ ] `scroll` 支持指定可滚动容器 `ref`（不再局限于视口中心滚轮）。
+  - [ ] 增强键盘原语：支持 `key_down` / `key_up` 长按、组合键字符串与跨平台 `ControlOrMeta`。
+- [ ] **Direct Semantic Locator Actions（免快照直达操作）**：允许 `click` / `type` / `select` / `hover` 直接接受语义定位器（如 `text=...`、`role:button[name='...']`、`css:...`、`href:...`），支持开放 Shadow DOM 穿透与严格单匹配校验，减少不必要的 `snapshot()` 往返。
+- [ ] **Controlled Raw CDP Escape Hatch + 原生 Storage / PDF / Network 增强**：
+  - [ ] 提供受控的底层逃生舱（`page.cdp(method, params)` / `task.cdp`）以覆盖长尾能力（如设备仿真、Origin 存储清理）。
+  - [ ] 原生暴露 Cookies 管理（含 `HttpOnly` 读写删）与 `storageState` 导入/导出。
+  - [ ] 基于 `Webview::print_to_pdf` 暴露 `pdf` 导出工具；支持音频静音控制（`set_audio_muted`）。
+  - [ ] 增强 `network`：支持请求/响应头、POST body、响应体获取（`Network.getResponseBody`）、HAR 导出以及请求拦截/Mock/屏蔽（`Fetch.*` / `Network.setBlockedURLs`）。
+- [ ] **Cross-Turn Persistent TaskSpace + Selective `release({ keep })`**：
+  - [ ] 将 Agent 工作区与单次 Socket 生命周期解耦，支持跨无状态进程/多轮对话的持久化 `TaskSpace` 查询、认领与恢复（含非阻塞 `hand_off`）。
+  - [ ] `release` 支持选择性保留标签页（`release({ keep: [tabIds] })`），自动清理中间临时标签页。
+- [ ] **`wait` 可见性状态与 `waitForFunction`**：`wait` 支持元素状态判定（`attached` / `visible` / `hidden` / `detached`），并新增 `waitForFunction(fn, arg, { timeout })`。
+- [ ] **并发安全、取消传播与隔离加固**：
+  - [ ] 在 `crates/orbit-agent/src/mcp.rs` 实现 MCP `notifications/cancelled` 取消传播，及时中止长时间运行的 `wait` / `script` / `take_over`。
+  - [ ] 引入 Per-Tab Action Lock，消除 `Promise.all` 并发下的焦点、鼠标与剪贴板竞态；改进 `paste` 避免覆盖用户非纯文本剪贴板。
+  - [ ] 修复 `agents-profile` 跨会话污染，提供按会话/任务隔离的干净 profile（及从已登录 Space 克隆临时 profile 的能力），并对 `screenshot.path` / `fetch.save_as` 增加写路径约束。
+  - [ ] 补强复杂 DOM 边界：改善 `contenteditable` 富文本编辑、嵌套 OOPIF 坐标/输入路由以及 Closed Shadow DOM 兜底。
+
+---
+
+## Phase 8: Agent/开发者接入与生态 DX
+
+目标：将"下载 Orbit 到第一个 Agent 跑通"的接入摩擦降至 1 条命令，并补齐原生窗口人机协同的视觉与安全反馈。
+
+- [ ] **`orbit install-cli`（PATH 软链安装）**：一键将 `.app/Contents/MacOS/orbit` 软链至 `/usr/local/bin/orbit` 或 `~/.local/bin/orbit`（并支持设置页内一键安装）。
+- [ ] **`orbit setup-mcp`（一键多客户端配置）**：自动检测并安全写入 **Claude Code、Cursor、Antigravity、Codex、Gemini CLI、Windsurf** 等客户端的 MCP 配置文件。
+- [ ] **内置 `orbit skill` / `SKILL.md` 与 `orbit install-skill`**：随二进制分发与当前版本严格匹配的 Agent 使用指南，系统化教会 Agent 使用 `orbit run` QuickJS 脚本、持久化 `session`、`take_over` vs `switch_space` 以及 `orbit import`。
+- [ ] **`orbit doctor` / `orbit status` 诊断命令**：一键检查 Orbit 运行状态、Experimental 开关、Socket 权限、活跃 Agent/Session 列表与版本匹配，并保留 `session-host` 守护进程 stderr 日志以便排障。
+- [ ] **原生 `NSView` `take_over` 透明幽灵光标与输入保护 HUD**：通过可穿透点击的透明子 `NSPanel`（或 SHM 覆盖层），在借用的原生人类窗口上完整呈现与 OSR 一致的弹簧缓动光标、当前意图浮标（如 `"Clicking 'Submit' — Esc to stop"`）、窗口边缘呼吸光晕与防误触输入保护层，并支持多窗口场景下指定目标窗口/标签页。
+
+---
+
+## Phase 9: Orbit 原生 Agent 超能力
+
+目标：发挥 Orbit 自研 Rust + GPUI + CEF SHM + QuickJS-NG 架构的独特护城河，打造竞品无法复制的零 Token、亚毫秒级 Agent 原生能力。
+
+- [ ] **Show-Once `orbit record`（"Teach Orbit"）→ 5ms QuickJS Skill**：
+  - 人类在任意 Space 点击录制并演示一次重复性网页工作流，Orbit 基于 `agent_renderer.js` 的语义 role/name 锚点生成干净、可参数化的 QuickJS Skill（`~/.orbit/skills/<name>.js`）。
+  - 支持在 ~5ms、零 LLM Token 消耗下通过 `Cmd+K`、`orbit run` 复用，或自动注册为单次调用的 MCP 工具（`skill:<name>`）。
+- [ ] **Sub-ms Reactive `orbit.watch`（DOM / Network 响应式监听）**：
+  - 依托 `agent_renderer.js` 的 `dirty_epoch` 变更推送与后台线程 `DevToolsFfi` 事件流，支持声明式订阅（`selector`、`textMatches`、`networkUrl`、`attributeChanged`）。
+  - 后台标签页命中条件毫秒级唤醒，彻底告别轮询循环与无效 CPU/Token 消耗。
+- [ ] **Auto API-Discovery → `orbit.fetch` Turbo Mode**：
+  - 在人类或 Agent 浏览应用时自动观测 JSON XHR / GraphQL / Fetch 接口、CSRF/Header 模式与响应结构，合成站点端点映射与 `page.fetch(...)` 辅助调用。
+  - 在真实 Cookie/TLS 会话与 9/9 Stealth 隐蔽性下，以 50x UI 操作速度直接查询与分页。
+- [ ] **First-Class WebMCP（`document.modelContext`）Bridge**：
+  - 自动探测支持 Chrome/W3C 新兴 WebMCP 标准（`document.modelContext` / `navigator.modelContext`）的站点，通过 `orbit mcp`（`tools/list_changed`）动态透传为结构化 MCP 工具。
+  - 在地址栏展示 **"Agent-Ready"** 徽标，支持人类在 `Cmd+K` 中直接调用站点原生工具。
+- [ ] **Zero-Copy Time-Travel Agent Replay & Diff Scrubber**：
+  - 将现有 500 条内存调用控制台升级为 GPUI 120fps 时间轴回放器：每次工具调用零拷贝记录缩略 `IOSurface` 关键帧 + ~300B `snapshot(diff=true)` 增量 + 延迟指标。
+  - 支持拖动时间轴查看每一步 Agent 视角与点击位置、**"Fork / Export QuickJS script from step N"**，并提供持久化 JSONL 审计日志导出。
+
+---
+
+## Phase 10: 人机协同与主力浏览器创新
+
+目标：把 Orbit 打造为开发者与重度用户的首选原生 macOS 日用浏览器，让人机协同和日常浏览体验同时达到最佳状态。
+
+- [ ] **Floating Agent PiP Monitor（"Mission Control PiP"）+ Sidebar Space Badges**：
+  - 复用 `CallWindow`（`app/src/browser/meeting.rs`）悬浮窗架构，将后台 OSR Agent 窗口弹出为置顶画中画实时监视器，在 IDE/终端编码时随时观察光标与意图，一键 **Pause / Take Over / Approve**。
+  - 补齐 `docs/agents.md` 中规划的侧边栏 Space 活跃 Agent 徽标，多 Agent 并行状态一目了然。
+- [ ] **Live Swarm-of-Tabs Mosaic（"Agent Wall"）**：
+  - 当 Agent 通过 `Promise.all` 扇出 4–9 个后台标签页时，一键平铺为基于 GPUI Metal 的实时缩略网格，直观展示各标签页加载、滚动与提取状态，点击任意卡片即可放大查看或接管。
+- [ ] **`Cmd+K` Clean Markdown + Live MCP Pinned Resource（`orbit://context/pinned`）**：
+  - 零 AI 锁定的极速上下文工作流：从 `Cmd+K` 或右键菜单一键 **(a) 复制为精简 Markdown**、**(b) 将当前标签页或选中元素 Pin 为随 `dirty_epoch` 自动刷新的实时 MCP 资源（`orbit://context/pinned`）**、**(c) 在当前页直接运行 QuickJS Skill**。
+- [ ] **Native `adblock-rust` in CEF**：
+  - 在 `crates/gpui-cef` 的 `CefResourceRequestHandler::on_before_resource_load` 中原生嵌入 Brave `adblock-rust` 引擎，按 Space 开关广告、追踪器与 GDPR Cookie 弹窗拦截。
+  - 既填补 Chromium 158 下 MV2 uBlock Origin 退场的空白，也大幅降低 Agent 面对的 DOM 噪音与弹窗遮挡失败率。
+- [ ] **0.13ms Native Keyboard Hint-Mode + Local Site Boosts**：
+  - 复用 `agent_renderer.js` 的 0.13ms 交互元素几何引擎，提供零扩展延迟的 Vimium/SigmaOS 风格键盘提示导航（如 `Cmd+Shift+F`）。
+  - 支持 Arc 风格的按域名本地 CSS/JS "Site Boosts"，实时预览与持久化保存。
+- [ ] **Arc-Refugee Space Rules + 24h Auto-Archive + Tab Suspension**：
+  - 扩展 `links.rs` 支持站内点击按 URL 规则自动路由至目标 Space（Air Traffic Control）。
+  - 支持未固定标签页 24h 自动归档 / SigmaOS 风格 "Mark Done"。
+  - 引入后台标签页自动休眠机制（扩展 `idle.rs`），进一步压低 10-site 场景下的内存占用向 Safari 靠拢。

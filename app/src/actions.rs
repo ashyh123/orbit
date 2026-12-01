@@ -83,6 +83,7 @@ actions!(
         // Orbit's own pages
         ShowAbout,
         ShowSettings,
+        ShowImport,
         ShowHistory,
         ShowDownloads,
         ShowPasswords,
@@ -327,6 +328,12 @@ commands![
         ToggleLittleLinks
     ),
     ("Settings", "preferences options", "settings", ShowSettings),
+    (
+        "Import from Another Browser",
+        "chrome arc safari edge brave firefox cookies bookmarks history migrate",
+        "download",
+        ShowImport
+    ),
     ("History", "visited", "history", ShowHistory),
     ("Downloads", "files", "download", ShowDownloads),
     (
@@ -518,6 +525,8 @@ pub fn menus(recently_closed: &[String]) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Close Tab", CloseTab),
                 MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
+                MenuItem::separator(),
+                MenuItem::action("Import from Another Browser…", ShowImport),
                 MenuItem::separator(),
                 MenuItem::action("Save as PDF…", SaveAsPdf),
                 MenuItem::action("Print…", Print),

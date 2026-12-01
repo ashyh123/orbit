@@ -243,7 +243,7 @@
       };
     }
 
-    Object.defineProperty(window, '__orbitNotifications', {
+    Object.defineProperty(window, Symbol.for('gpui.bridge.n'), {
       value: reply => {
         if (typeof reply.token === 'string') {
           // Anything in the page can bring on a reply, and `ready` tells the

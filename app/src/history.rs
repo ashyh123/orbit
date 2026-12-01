@@ -338,6 +338,14 @@ impl History {
             .map_or(&[], |copy| copy.entries.as_slice())
     }
 
+    /// Up to `limit` most recently visited entries for `profile`, newest first.
+    pub fn recent(&self, profile: &str, limit: usize) -> Vec<Entry> {
+        let mut entries = self.entries(profile).to_vec();
+        entries.sort_by(|a, b| b.last_visit.total_cmp(&a.last_visit));
+        entries.truncate(limit);
+        entries
+    }
+
     pub fn add(&mut self, profile: &str, found: Vec<Entry>, cx: &mut Context<Self>) {
         let copy = self.copies.entry(profile.to_string()).or_default();
         merge(&mut copy.entries, found);
@@ -633,5 +641,30 @@ mod tests {
         let entries = [Entry::new("https://www.a.example/Docs/Page", "", 5, 1, 0.).unwrap()];
         let found = inline_completion("A.example/d", &entries, 0.).unwrap();
         assert_eq!(found.suffix, "ocs/Page");
+    }
+
+    #[test]
+    fn recent_returns_entries_newest_first() {
+        let mut copies = HashMap::new();
+        copies.insert(
+            "default".to_string(),
+            Copy {
+                entries: vec![
+                    entry("https://old.example/", "Old", 5, 1, 10.),
+                    entry("https://newest.example/", "Newest", 1, 0, 0.5),
+                    entry("https://mid.example/", "Mid", 2, 0, 3.),
+                ],
+                refreshed: None,
+            },
+        );
+        let history = History { copies };
+        let urls: Vec<_> = history
+            .recent("default", 2)
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        assert_eq!(urls, ["https://newest.example/", "https://mid.example/"]);
+        assert!(history.recent("other", 5).is_empty());
+        assert!(history.recent("default", 0).is_empty());
     }
 }

@@ -1,0 +1,1352 @@
+(function(notifyDirty) {
+  'use strict';
+
+  // --- Capture ALL native JS & DOM primitives before any page script runs ---
+  // CRITICAL: Do NOT touch document.documentElement or document.body here!
+  const call = Function.prototype.call.bind(Function.prototype.call);
+  const getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  const getProtoOf = Object.getPrototypeOf;
+  const jsonParse = JSON.parse;
+  const jsonStringify = JSON.stringify;
+  const _WeakMap = WeakMap;
+  const _Map = Map;
+  const _WeakRef = WeakRef;
+  const _Set = Set;
+  const _MutationObserver = MutationObserver;
+  const _Event = Event;
+  const _Promise = Promise;
+  const _queueMicrotask = typeof queueMicrotask === 'function' ? queueMicrotask : null;
+  const _parseInt = parseInt;
+  const _isNaN = Number.isNaN;
+  const _isFinite = Number.isFinite;
+  const mathMax = Math.max;
+  const mathRound = Math.round;
+
+  const arrayIsArray = Array.isArray;
+  const arraySlice = Array.prototype.slice;
+  const arrayIndexOf = Array.prototype.indexOf;
+
+  const strToLowerCase = String.prototype.toLowerCase;
+  const strSlice = String.prototype.slice;
+  const strStartsWith = String.prototype.startsWith;
+  const strCharCodeAt = String.prototype.charCodeAt;
+
+  const wmGet = WeakMap.prototype.get;
+  const wmSet = WeakMap.prototype.set;
+  const mapGet = Map.prototype.get;
+  const mapSet = Map.prototype.set;
+  const mapDelete = Map.prototype.delete;
+  const wrDeref = WeakRef.prototype.deref;
+  const setHas = Set.prototype.has;
+  const moObserve = MutationObserver.prototype.observe;
+  const promiseResolve = _Promise.resolve.bind(_Promise);
+  const promiseThen = _Promise.prototype.then;
+
+  const doc = document;
+  const win = window;
+
+  function findDesc(obj, prop) {
+    let cur = obj;
+    while (cur !== null && cur !== undefined) {
+      const d = getOwnPropDesc(cur, prop);
+      if (d) return d;
+      cur = getProtoOf(cur);
+    }
+    return null;
+  }
+
+  function findGetter(obj, prop) {
+    const d = findDesc(obj, prop);
+    return d && typeof d.get === 'function' ? d.get : null;
+  }
+
+  function findSetter(obj, prop) {
+    const d = findDesc(obj, prop);
+    return d && typeof d.set === 'function' ? d.set : null;
+  }
+
+  // Prototype references
+  const DocProto = Document.prototype;
+  const NodeProto = Node.prototype;
+  const ElProto = Element.prototype;
+  const HtmlElProto = HTMLElement.prototype;
+  const InputProto = HTMLInputElement.prototype;
+  const TextAreaProto = HTMLTextAreaElement.prototype;
+  const SelectProto = HTMLSelectElement.prototype;
+  const OptionProto = HTMLOptionElement.prototype;
+  const ButtonProto = HTMLButtonElement.prototype;
+  const AnchorProto = HTMLAnchorElement.prototype;
+  const ImageProto = HTMLImageElement.prototype;
+  const IFrameProto = HTMLIFrameElement.prototype;
+  const ShadowRootProto = typeof ShadowRoot !== 'undefined' ? ShadowRoot.prototype : null;
+  const CSSStyleProto = typeof CSSStyleDeclaration !== 'undefined' ? CSSStyleDeclaration.prototype : null;
+  const RectProto =
+    typeof DOMRectReadOnly !== 'undefined'
+      ? DOMRectReadOnly.prototype
+      : typeof DOMRect !== 'undefined'
+        ? DOMRect.prototype
+        : null;
+  const HTMLCollProto = typeof HTMLCollection !== 'undefined' ? HTMLCollection.prototype : null;
+  const NodeListProto = typeof NodeList !== 'undefined' ? NodeList.prototype : null;
+
+  // Native DOM methods
+  const docQuerySelector = DocProto.querySelector;
+  const docQuerySelectorAll = DocProto.querySelectorAll;
+  const docElementsFromPoint = DocProto.elementsFromPoint;
+  const docGetElementById = DocProto.getElementById;
+  const docExecCommand = DocProto.execCommand;
+  const srElementsFromPoint = ShadowRootProto ? ShadowRootProto.elementsFromPoint : null;
+  const srGetElementById = ShadowRootProto ? ShadowRootProto.getElementById : null;
+
+  const elGetBoundingClientRect = ElProto.getBoundingClientRect;
+  const elGetAttribute = ElProto.getAttribute;
+  const elHasAttribute = ElProto.hasAttribute;
+  const elMatches = ElProto.matches;
+  const elScrollIntoView = ElProto.scrollIntoView;
+  const elClosest = ElProto.closest;
+  const nodeContains = NodeProto.contains;
+  const nodeGetRootNode = NodeProto.getRootNode;
+
+  const htmlFocus = HtmlElProto.focus;
+  const etAddEventListener = EventTarget.prototype.addEventListener;
+  const etDispatchEvent = EventTarget.prototype.dispatchEvent;
+  const winGetComputedStyle =
+    (typeof Window !== 'undefined' && Window.prototype.getComputedStyle) || win.getComputedStyle;
+  const cssGetPropertyValue = CSSStyleProto ? CSSStyleProto.getPropertyValue : null;
+  const inputSelect = InputProto.select;
+  const textAreaSelect = TextAreaProto.select;
+
+  // Native DOM getters / setters
+  const getTagName = findGetter(ElProto, 'tagName');
+  const getElId = findGetter(ElProto, 'id');
+  const getElChildren = findGetter(ElProto, 'children');
+  const getShadowRoot = findGetter(ElProto, 'shadowRoot');
+  const getElScrollHeight = findGetter(ElProto, 'scrollHeight');
+
+  const getNodeType = findGetter(NodeProto, 'nodeType');
+  const getParentNode = findGetter(NodeProto, 'parentNode');
+  const getParentElement = findGetter(NodeProto, 'parentElement');
+  const getTextContent = findGetter(NodeProto, 'textContent');
+  const getIsConnected = findGetter(NodeProto, 'isConnected');
+
+  const getSrHost = ShadowRootProto ? findGetter(ShadowRootProto, 'host') : null;
+  const getSrChildren = ShadowRootProto ? findGetter(ShadowRootProto, 'children') : null;
+
+  const getDocTitle = findGetter(DocProto, 'title');
+  const getDocReadyState = findGetter(DocProto, 'readyState');
+  const getDocBody = findGetter(DocProto, 'body');
+  const getDocElement = findGetter(DocProto, 'documentElement');
+  const getDocURL = findGetter(DocProto, 'URL');
+
+  const getWinInnerWidth = findGetter(win, 'innerWidth');
+  const getWinInnerHeight = findGetter(win, 'innerHeight');
+  const getWinScrollX = findGetter(win, 'scrollX');
+  const getWinScrollY = findGetter(win, 'scrollY');
+
+  const getHtmlHidden = findGetter(HtmlElProto, 'hidden');
+  const getHtmlTitle = findGetter(HtmlElProto, 'title');
+  const getIsContentEditable = findGetter(HtmlElProto, 'isContentEditable');
+
+  const getInputValue = findGetter(InputProto, 'value');
+  const setInputValue = findSetter(InputProto, 'value');
+  const getInputType = findGetter(InputProto, 'type');
+  const getInputChecked = findGetter(InputProto, 'checked');
+  const getInputDisabled = findGetter(InputProto, 'disabled');
+  const getInputRequired = findGetter(InputProto, 'required');
+  const getInputPlaceholder = findGetter(InputProto, 'placeholder');
+  const getInputLabels = findGetter(InputProto, 'labels');
+
+  const getTextAreaValue = findGetter(TextAreaProto, 'value');
+  const setTextAreaValue = findSetter(TextAreaProto, 'value');
+  const getTextAreaDisabled = findGetter(TextAreaProto, 'disabled');
+  const getTextAreaRequired = findGetter(TextAreaProto, 'required');
+  const getTextAreaPlaceholder = findGetter(TextAreaProto, 'placeholder');
+  const getTextAreaLabels = findGetter(TextAreaProto, 'labels');
+
+  const getSelectValue = findGetter(SelectProto, 'value');
+  const setSelectValue = findSetter(SelectProto, 'value');
+  const getSelectMultiple = findGetter(SelectProto, 'multiple');
+  const getSelectDisabled = findGetter(SelectProto, 'disabled');
+  const getSelectRequired = findGetter(SelectProto, 'required');
+  const getSelectOptions = findGetter(SelectProto, 'options');
+  const getSelectSelectedIndex = findGetter(SelectProto, 'selectedIndex');
+  const getSelectLabels = findGetter(SelectProto, 'labels');
+
+  const getOptionValue = findGetter(OptionProto, 'value');
+  const getOptionLabel = findGetter(OptionProto, 'label');
+  const getOptionText = findGetter(OptionProto, 'text');
+  const getOptionSelected = findGetter(OptionProto, 'selected');
+  const setOptionSelected = findSetter(OptionProto, 'selected');
+  const getOptionDisabled = findGetter(OptionProto, 'disabled');
+
+  const getButtonDisabled = findGetter(ButtonProto, 'disabled');
+  const getAnchorHref = findGetter(AnchorProto, 'href');
+  const getImageAlt = findGetter(ImageProto, 'alt');
+  const getIFrameSrc = findGetter(IFrameProto, 'src');
+
+  const getRectLeft = RectProto ? findGetter(RectProto, 'left') : null;
+  const getRectTop = RectProto ? findGetter(RectProto, 'top') : null;
+  const getRectBottom = RectProto ? findGetter(RectProto, 'bottom') : null;
+  const getRectWidth = RectProto ? findGetter(RectProto, 'width') : null;
+  const getRectHeight = RectProto ? findGetter(RectProto, 'height') : null;
+
+  const getHtmlCollLength = HTMLCollProto ? findGetter(HTMLCollProto, 'length') : null;
+  const getNodeListLength = NodeListProto ? findGetter(NodeListProto, 'length') : null;
+
+  // Keep references to unused captured natives that might be useful / required
+  void docQuerySelectorAll;
+  void elMatches;
+  void getNodeType;
+  void getParentElement;
+  void getDocReadyState;
+  void getWinInnerWidth;
+  void getWinScrollX;
+  void getAnchorHref;
+  void inputSelect;
+  void textAreaSelect;
+
+  // --- Static role sets (built at init time while intrinsics are pristine) ---
+  const SKIP_TAGS = new _Set([
+    'SCRIPT',
+    'STYLE',
+    'NOSCRIPT',
+    'TEMPLATE',
+    'HEAD',
+    'META',
+    'LINK',
+    'TITLE',
+  ]);
+
+  const INTERACTIVE_ROLES = new _Set([
+    'button',
+    'link',
+    'textbox',
+    'searchbox',
+    'checkbox',
+    'radio',
+    'combobox',
+    'listbox',
+    'option',
+    'menuitem',
+    'menuitemcheckbox',
+    'menuitemradio',
+    'slider',
+    'spinbutton',
+    'switch',
+    'tab',
+    'treeitem',
+    'DisclosureTriangle',
+    'ColorWell',
+  ]);
+
+  const CONTENT_ROLES = new _Set([
+    'heading',
+    'paragraph',
+    'listitem',
+    'article',
+    'region',
+    'main',
+    'navigation',
+    'banner',
+    'contentinfo',
+    'complementary',
+    'form',
+    'dialog',
+    'alertdialog',
+    'alert',
+    'status',
+    'image',
+    'img',
+    'cell',
+    'columnheader',
+    'rowheader',
+  ]);
+
+  const HAS_VALUE_ROLES = new _Set([
+    'textbox',
+    'searchbox',
+    'combobox',
+    'slider',
+    'spinbutton',
+  ]);
+
+  const KNOWN_ARIA_ROLES = new _Set([
+    'button',
+    'link',
+    'textbox',
+    'searchbox',
+    'checkbox',
+    'radio',
+    'combobox',
+    'listbox',
+    'option',
+    'menuitem',
+    'menuitemcheckbox',
+    'menuitemradio',
+    'slider',
+    'spinbutton',
+    'switch',
+    'tab',
+    'treeitem',
+    'heading',
+    'paragraph',
+    'listitem',
+    'article',
+    'region',
+    'main',
+    'navigation',
+    'banner',
+    'contentinfo',
+    'complementary',
+    'form',
+    'dialog',
+    'alertdialog',
+    'alert',
+    'status',
+    'image',
+    'img',
+    'cell',
+    'columnheader',
+    'rowheader',
+  ]);
+
+  const MAX_NAME_LEN = 200;
+  const MAX_VALUE_LEN = 500;
+
+  // --- Private stable node registry ---
+  const nodeToId = new _WeakMap();
+  const idToRef = new _Map();
+  let nextId = 1;
+
+  function getOrAssignId(el) {
+    let id = call(wmGet, nodeToId, el);
+    if (id === undefined) {
+      id = nextId++;
+      call(wmSet, nodeToId, el, id);
+      call(mapSet, idToRef, id, new _WeakRef(el));
+    }
+    return id;
+  }
+
+  function isElConnected(el) {
+    if (!el || !getIsConnected) return false;
+    try {
+      return !!call(getIsConnected, el);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function lookupNode(id) {
+    if (typeof id !== 'number' || !_isFinite(id)) return null;
+    const ref = call(mapGet, idToRef, id);
+    if (!ref) return null;
+    const el = call(wrDeref, ref);
+    if (!el || !isElConnected(el)) {
+      call(mapDelete, idToRef, id);
+      return null;
+    }
+    return el;
+  }
+
+  // --- Lazy debounced dirty notification ---
+  let dirtyInstalled = false;
+  let dirtyPending = false;
+
+  function scheduleDirty() {
+    if (dirtyPending) return;
+    dirtyPending = true;
+    const flush = function() {
+      dirtyPending = false;
+      try {
+        if (typeof notifyDirty === 'function') notifyDirty();
+      } catch (_) {}
+    };
+    if (_queueMicrotask) {
+      _queueMicrotask(flush);
+    } else {
+      call(promiseThen, promiseResolve(undefined), flush);
+    }
+  }
+
+  function ensureDirtyObservers() {
+    if (dirtyInstalled) return;
+    const root = getDocElement ? call(getDocElement, doc) : null;
+    if (!root) return;
+    dirtyInstalled = true;
+    try {
+      const obs = new _MutationObserver(scheduleDirty);
+      call(moObserve, obs, root, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        characterData: true,
+      });
+    } catch (_) {}
+    const passiveOpts = { passive: true, capture: true };
+    try {
+      call(etAddEventListener, win, 'scroll', scheduleDirty, passiveOpts);
+    } catch (_) {}
+    try {
+      call(etAddEventListener, win, 'resize', scheduleDirty, passiveOpts);
+    } catch (_) {}
+    try {
+      call(etAddEventListener, doc, 'input', scheduleDirty, passiveOpts);
+    } catch (_) {}
+    try {
+      call(etAddEventListener, doc, 'change', scheduleDirty, passiveOpts);
+    } catch (_) {}
+  }
+
+  // --- Tamper-proof string & DOM helpers ---
+  function isSpaceCode(c) {
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11 || c === 160;
+  }
+
+  function collapseWS(str) {
+    if (typeof str !== 'string' || str.length === 0) return '';
+    let out = '';
+    let inSpace = true;
+    for (let i = 0; i < str.length; i++) {
+      const c = call(strCharCodeAt, str, i);
+      if (isSpaceCode(c)) {
+        if (!inSpace) {
+          out += ' ';
+          inSpace = true;
+        }
+      } else {
+        out += str[i];
+        inSpace = false;
+      }
+    }
+    if (out.length > 0 && out[out.length - 1] === ' ') {
+      out = call(strSlice, out, 0, out.length - 1);
+    }
+    return out;
+  }
+
+  function splitWS(str) {
+    const tokens = [];
+    if (typeof str !== 'string' || str.length === 0) return tokens;
+    let start = -1;
+    for (let i = 0; i < str.length; i++) {
+      const c = call(strCharCodeAt, str, i);
+      if (isSpaceCode(c)) {
+        if (start !== -1) {
+          tokens[tokens.length] = call(strSlice, str, start, i);
+          start = -1;
+        }
+      } else if (start === -1) {
+        start = i;
+      }
+    }
+    if (start !== -1) {
+      tokens[tokens.length] = call(strSlice, str, start, str.length);
+    }
+    return tokens;
+  }
+
+  function lower(str) {
+    return typeof str === 'string' ? call(strToLowerCase, str) : '';
+  }
+
+  function truncate(str, maxLen) {
+    if (typeof str !== 'string') return '';
+    return str.length > maxLen ? call(strSlice, str, 0, maxLen) : str;
+  }
+
+  function getTag(el) {
+    try {
+      return getTagName ? call(getTagName, el) : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function getAttr(el, name) {
+    try {
+      return call(elGetAttribute, el, name);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function hasAttr(el, name) {
+    try {
+      return !!call(elHasAttribute, el, name);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function getRect(el) {
+    const r = call(elGetBoundingClientRect, el);
+    return {
+      left: getRectLeft ? call(getRectLeft, r) : r.left,
+      top: getRectTop ? call(getRectTop, r) : r.top,
+      bottom: getRectBottom ? call(getRectBottom, r) : r.bottom,
+      width: getRectWidth ? call(getRectWidth, r) : r.width,
+      height: getRectHeight ? call(getRectHeight, r) : r.height,
+    };
+  }
+
+  function getStyleProp(style, prop) {
+    if (!style) return '';
+    try {
+      return cssGetPropertyValue ? call(cssGetPropertyValue, style, prop) : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function collLength(coll) {
+    if (!coll) return 0;
+    try {
+      if (getHtmlCollLength) return call(getHtmlCollLength, coll);
+    } catch (_) {}
+    try {
+      if (getNodeListLength) return call(getNodeListLength, coll);
+    } catch (_) {}
+    return coll.length || 0;
+  }
+
+  function isSecretField(el, tag) {
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
+    if (tag === 'INPUT') {
+      const t = lower(getAttr(el, 'type') || (getInputType ? call(getInputType, el) : ''));
+      if (t === 'password') return true;
+    }
+    const ac = getAttr(el, 'autocomplete');
+    if (ac) {
+      const tokens = splitWS(lower(ac));
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (
+          call(strStartsWith, tok, 'cc-') ||
+          tok === 'one-time-code' ||
+          tok === 'current-password' ||
+          tok === 'new-password'
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isEditable(el) {
+    try {
+      return getIsContentEditable ? !!call(getIsContentEditable, el) : false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function computeRole(el, tag) {
+    const explicitAttr = getAttr(el, 'role');
+    if (explicitAttr) {
+      const tokens = splitWS(lower(explicitAttr));
+      for (let i = 0; i < tokens.length; i++) {
+        const r = tokens[i];
+        if (r === 'none' || r === 'presentation') return null;
+        if (call(setHas, KNOWN_ARIA_ROLES, r)) return r;
+      }
+    }
+
+    if (tag === 'A') {
+      return hasAttr(el, 'href') ? 'link' : null;
+    }
+    if (tag === 'BUTTON' || tag === 'SUMMARY') return 'button';
+    if (tag === 'INPUT') {
+      const t = lower(getAttr(el, 'type') || 'text');
+      if (t === 'hidden') return null;
+      if (t === 'button' || t === 'submit' || t === 'reset' || t === 'image' || t === 'file') {
+        return 'button';
+      }
+      if (t === 'checkbox') return 'checkbox';
+      if (t === 'radio') return 'radio';
+      if (t === 'range') return 'slider';
+      if (t === 'number') return 'spinbutton';
+      if (t === 'search') return 'searchbox';
+      return 'textbox';
+    }
+    if (tag === 'TEXTAREA') return 'textbox';
+    if (tag === 'SELECT') {
+      try {
+        return getSelectMultiple && call(getSelectMultiple, el) ? 'listbox' : 'combobox';
+      } catch (_) {
+        return 'combobox';
+      }
+    }
+    if (tag === 'OPTION') return 'option';
+    if (
+      tag === 'H1' ||
+      tag === 'H2' ||
+      tag === 'H3' ||
+      tag === 'H4' ||
+      tag === 'H5' ||
+      tag === 'H6'
+    ) {
+      return 'heading';
+    }
+    if (tag === 'P') return 'paragraph';
+    if (tag === 'LI') return 'listitem';
+    if (tag === 'IMG') {
+      const alt = getAttr(el, 'alt');
+      if (alt === '') return null;
+      if (alt || getAttr(el, 'aria-label') || getAttr(el, 'title')) return 'img';
+      return null;
+    }
+    if (tag === 'DIALOG') return 'dialog';
+    if (tag === 'ARTICLE') return 'article';
+    if (tag === 'MAIN') return 'main';
+    if (tag === 'NAV') return 'navigation';
+    if (tag === 'HEADER') return 'banner';
+    if (tag === 'FOOTER') return 'contentinfo';
+    if (tag === 'ASIDE') return 'complementary';
+    if (tag === 'FORM') {
+      if (getAttr(el, 'aria-label') || getAttr(el, 'aria-labelledby')) return 'form';
+      return null;
+    }
+    if (tag === 'TD') return 'cell';
+    if (tag === 'TH') return 'columnheader';
+
+    if (isEditable(el)) {
+      const parent = getParentNode ? call(getParentNode, el) : null;
+      if (!parent || !isEditable(parent)) return 'textbox';
+    }
+    return null;
+  }
+
+  function getElementByIdInRoot(el, id) {
+    try {
+      const root = nodeGetRootNode ? call(nodeGetRootNode, el) : doc;
+      if (root && root !== doc && srGetElementById) {
+        const found = call(srGetElementById, root, id);
+        if (found) return found;
+      }
+    } catch (_) {}
+    try {
+      return call(docGetElementById, doc, id);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function computeName(el, tag, role, secret) {
+    // 1. aria-label
+    const ariaLabel = getAttr(el, 'aria-label');
+    if (ariaLabel) {
+      const cleaned = collapseWS(ariaLabel);
+      if (cleaned) return truncate(cleaned, MAX_NAME_LEN);
+    }
+
+    // 2. aria-labelledby
+    const labelledBy = getAttr(el, 'aria-labelledby');
+    if (labelledBy) {
+      const ids = splitWS(labelledBy);
+      let combined = '';
+      for (let i = 0; i < ids.length; i++) {
+        const target = getElementByIdInRoot(el, ids[i]);
+        if (target && getTextContent) {
+          const t = collapseWS(call(getTextContent, target) || '');
+          if (t) combined = combined ? combined + ' ' + t : t;
+        }
+      }
+      if (combined) return truncate(combined, MAX_NAME_LEN);
+    }
+
+    // 3. <label for="id"> or enclosing <label>
+    let labels = null;
+    try {
+      if (tag === 'INPUT' && getInputLabels) labels = call(getInputLabels, el);
+      else if (tag === 'TEXTAREA' && getTextAreaLabels) labels = call(getTextAreaLabels, el);
+      else if (tag === 'SELECT' && getSelectLabels) labels = call(getSelectLabels, el);
+    } catch (_) {}
+    if (labels) {
+      const len = collLength(labels);
+      let combined = '';
+      for (let i = 0; i < len; i++) {
+        const lbl = labels[i];
+        if (lbl && getTextContent) {
+          const t = collapseWS(call(getTextContent, lbl) || '');
+          if (t) combined = combined ? combined + ' ' + t : t;
+        }
+      }
+      if (combined) return truncate(combined, MAX_NAME_LEN);
+    } else if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      try {
+        const enclosing = call(elClosest, el, 'label');
+        if (enclosing && getTextContent) {
+          const t = collapseWS(call(getTextContent, enclosing) || '');
+          if (t) return truncate(t, MAX_NAME_LEN);
+        }
+      } catch (_) {}
+    }
+
+    // 4. placeholder / alt / title
+    if (tag === 'INPUT' && getInputPlaceholder) {
+      try {
+        const ph = collapseWS(call(getInputPlaceholder, el) || '');
+        if (ph) return truncate(ph, MAX_NAME_LEN);
+      } catch (_) {}
+    } else if (tag === 'TEXTAREA' && getTextAreaPlaceholder) {
+      try {
+        const ph = collapseWS(call(getTextAreaPlaceholder, el) || '');
+        if (ph) return truncate(ph, MAX_NAME_LEN);
+      } catch (_) {}
+    } else if (tag === 'IMG' && getImageAlt) {
+      try {
+        const alt = collapseWS(call(getImageAlt, el) || '');
+        if (alt) return truncate(alt, MAX_NAME_LEN);
+      } catch (_) {}
+    }
+
+    const titleAttr = getAttr(el, 'title') || (getHtmlTitle ? call(getHtmlTitle, el) : '');
+    if (titleAttr) {
+      const t = collapseWS(titleAttr);
+      if (t) return truncate(t, MAX_NAME_LEN);
+    }
+
+    // 5. Button-like <input> value
+    if (tag === 'INPUT' && role === 'button' && !secret) {
+      try {
+        const v = collapseWS(call(getInputValue, el) || '');
+        if (v) return truncate(v, MAX_NAME_LEN);
+      } catch (_) {}
+    }
+
+    // 6. <option> label / text
+    if (tag === 'OPTION') {
+      try {
+        const lbl = collapseWS(
+          (getOptionLabel ? call(getOptionLabel, el) : '') ||
+            (getOptionText ? call(getOptionText, el) : '') ||
+            ''
+        );
+        if (lbl) return truncate(lbl, MAX_NAME_LEN);
+      } catch (_) {}
+    }
+
+    // 7. Trimmed textContent (skip for form inputs / selects whose textContent is all options)
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && getTextContent) {
+      try {
+        const text = collapseWS(call(getTextContent, el) || '');
+        if (text) return truncate(text, MAX_NAME_LEN);
+      } catch (_) {}
+    }
+
+    return '';
+  }
+
+  function computeValue(el, tag, role, secret) {
+    if (secret) return '[hidden]';
+    if (!call(setHas, HAS_VALUE_ROLES, role)) return null;
+
+    if (tag === 'INPUT') {
+      try {
+        return truncate(call(getInputValue, el) || '', MAX_VALUE_LEN);
+      } catch (_) {
+        return null;
+      }
+    }
+    if (tag === 'TEXTAREA') {
+      try {
+        return truncate(call(getTextAreaValue, el) || '', MAX_VALUE_LEN);
+      } catch (_) {
+        return null;
+      }
+    }
+    if (tag === 'SELECT') {
+      try {
+        const opts = getSelectOptions ? call(getSelectOptions, el) : null;
+        const idx = getSelectSelectedIndex ? call(getSelectSelectedIndex, el) : -1;
+        if (opts && idx >= 0 && idx < collLength(opts)) {
+          const opt = opts[idx];
+          const lbl = collapseWS(
+            (getOptionLabel ? call(getOptionLabel, opt) : '') ||
+              (getOptionText ? call(getOptionText, opt) : '') ||
+              (getOptionValue ? call(getOptionValue, opt) : '')
+          );
+          return truncate(lbl, MAX_VALUE_LEN);
+        }
+        return truncate(call(getSelectValue, el) || '', MAX_VALUE_LEN);
+      } catch (_) {
+        return null;
+      }
+    }
+    if (role === 'slider' || role === 'spinbutton') {
+      const vt = getAttr(el, 'aria-valuetext') || getAttr(el, 'aria-valuenow');
+      return vt !== null ? truncate(vt, MAX_VALUE_LEN) : null;
+    }
+    if (isEditable(el) && getTextContent) {
+      try {
+        return truncate(collapseWS(call(getTextContent, el) || ''), MAX_VALUE_LEN);
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function computeLevel(el, tag, role) {
+    if (role !== 'heading') return null;
+    if (tag.length === 2 && tag[0] === 'H') {
+      const n = _parseInt(tag[1], 10);
+      if (n >= 1 && n <= 6) return n;
+    }
+    const ariaLevel = getAttr(el, 'aria-level');
+    if (ariaLevel) {
+      const n = _parseInt(ariaLevel, 10);
+      if (!_isNaN(n) && n >= 1 && n <= 6) return n;
+    }
+    return null;
+  }
+
+  function computeChecked(el, tag, role) {
+    if (role !== 'checkbox' && role !== 'radio' && role !== 'switch') return null;
+    if (tag === 'INPUT' && getInputChecked) {
+      try {
+        return !!call(getInputChecked, el);
+      } catch (_) {}
+    }
+    const ac = getAttr(el, 'aria-checked');
+    if (ac === 'true') return true;
+    if (ac === 'false') return false;
+    return null;
+  }
+
+  function computeSelected(el, tag, role) {
+    if (role !== 'option' && role !== 'tab' && role !== 'treeitem') return null;
+    if (tag === 'OPTION' && getOptionSelected) {
+      try {
+        return !!call(getOptionSelected, el);
+      } catch (_) {}
+    }
+    const as = getAttr(el, 'aria-selected');
+    if (as === 'true') return true;
+    if (as === 'false') return false;
+    return null;
+  }
+
+  function computeExpanded(el) {
+    const ae = getAttr(el, 'aria-expanded');
+    if (ae === 'true') return true;
+    if (ae === 'false') return false;
+    return null;
+  }
+
+  function computeDisabled(el, tag) {
+    try {
+      if (tag === 'INPUT' && getInputDisabled && call(getInputDisabled, el)) return true;
+      if (tag === 'TEXTAREA' && getTextAreaDisabled && call(getTextAreaDisabled, el)) return true;
+      if (tag === 'SELECT' && getSelectDisabled && call(getSelectDisabled, el)) return true;
+      if (tag === 'OPTION' && getOptionDisabled && call(getOptionDisabled, el)) return true;
+      if (tag === 'BUTTON' && getButtonDisabled && call(getButtonDisabled, el)) return true;
+    } catch (_) {}
+    return getAttr(el, 'aria-disabled') === 'true';
+  }
+
+  function computeRequired(el, tag) {
+    try {
+      if (tag === 'INPUT' && getInputRequired && call(getInputRequired, el)) return true;
+      if (tag === 'TEXTAREA' && getTextAreaRequired && call(getTextAreaRequired, el)) return true;
+      if (tag === 'SELECT' && getSelectRequired && call(getSelectRequired, el)) return true;
+    } catch (_) {}
+    return getAttr(el, 'aria-required') === 'true';
+  }
+
+  function isContainedAcrossShadows(ancestor, descendant) {
+    if (!ancestor || !descendant) return false;
+    if (ancestor === descendant) return true;
+    try {
+      if (call(nodeContains, ancestor, descendant)) return true;
+    } catch (_) {}
+    let cur = descendant;
+    let guard = 0;
+    while (cur && guard < 128) {
+      guard++;
+      if (cur === ancestor) return true;
+      let next = null;
+      try {
+        next = getParentNode ? call(getParentNode, cur) : null;
+      } catch (_) {}
+      if (!next && getSrHost) {
+        try {
+          next = call(getSrHost, cur);
+        } catch (_) {}
+      }
+      cur = next;
+    }
+    return false;
+  }
+
+  function describeCover(el) {
+    const tag = lower(getTag(el) || 'element');
+    let id = '';
+    try {
+      id = getElId ? call(getElId, el) || '' : '';
+    } catch (_) {}
+    let text = '';
+    try {
+      text = getTextContent ? truncate(collapseWS(call(getTextContent, el) || ''), 40) : '';
+    } catch (_) {}
+    let desc = tag;
+    if (id) desc += '#' + id;
+    if (text) desc += ' "' + text + '"';
+    return desc;
+  }
+
+  // --- Op 1: extract ---
+  function opExtract(params) {
+    ensureDirtyObservers();
+
+    const interactiveOnly = params.interactive !== false;
+    const scope = typeof params.scope === 'string' ? params.scope : 'viewport';
+    const selector = typeof params.selector === 'string' && params.selector.length > 0 ? params.selector : null;
+    const rootNodeId = typeof params.root_node_id === 'number' ? params.root_node_id : null;
+    const maxRefs =
+      typeof params.max_refs === 'number' && params.max_refs > 0 ? params.max_refs : 400;
+
+    let root = null;
+    if (rootNodeId !== null) {
+      root = lookupNode(rootNodeId);
+      if (!root) {
+        return { ok: false, gone: true, error: 'Root element is no longer on the page.' };
+      }
+    } else if (selector !== null) {
+      try {
+        root = call(docQuerySelector, doc, selector);
+      } catch (_) {
+        return { ok: false, error: 'Invalid CSS selector.' };
+      }
+      if (!root) {
+        return { ok: false, error: 'Selector did not match any element.' };
+      }
+    } else {
+      root = (getDocBody ? call(getDocBody, doc) : null) || (getDocElement ? call(getDocElement, doc) : null);
+    }
+
+    const title = getDocTitle ? call(getDocTitle, doc) || '' : '';
+    const url = getDocURL ? call(getDocURL, doc) || '' : '';
+    const scrollY = mathRound(getWinScrollY ? call(getWinScrollY, win) : 0);
+    const viewportH = mathRound(getWinInnerHeight ? call(getWinInnerHeight, win) : 0);
+
+    const docEl = getDocElement ? call(getDocElement, doc) : null;
+    const docBody = getDocBody ? call(getDocBody, doc) : null;
+    const docElH = docEl && getElScrollHeight ? call(getElScrollHeight, docEl) : 0;
+    const bodyH = docBody && getElScrollHeight ? call(getElScrollHeight, docBody) : 0;
+    const pageH = mathRound(mathMax(docElH, bodyH, viewportH));
+
+    const nodes = [];
+    const iframes = [];
+    let aboveCount = 0;
+    let belowCount = 0;
+
+    if (!root) {
+      return {
+        ok: true,
+        title: title,
+        url: url,
+        scroll_y: scrollY,
+        viewport_h: viewportH,
+        page_h: pageH,
+        above_count: 0,
+        below_count: 0,
+        nodes: nodes,
+        iframes: iframes,
+      };
+    }
+
+    // Iterative DFS stack: parallel arrays [stackEl, stackInVisibleSelect]
+    const stackEl = [root];
+    const stackSel = [false];
+
+    while (stackEl.length > 0) {
+      const idx = stackEl.length - 1;
+      const el = stackEl[idx];
+      const inVisibleSelect = stackSel[idx];
+      stackEl.length = idx;
+      stackSel.length = idx;
+
+      const tag = getTag(el);
+      if (!tag || call(setHas, SKIP_TAGS, tag)) continue;
+
+      // Skip [hidden] and aria-hidden="true"
+      if (hasAttr(el, 'hidden')) continue;
+      try {
+        if (getHtmlHidden && call(getHtmlHidden, el)) continue;
+      } catch (_) {}
+      if (getAttr(el, 'aria-hidden') === 'true') continue;
+
+      // Skip display:none and visibility:hidden
+      let style = null;
+      try {
+        style = call(winGetComputedStyle, win, el);
+      } catch (_) {}
+      if (style) {
+        const display = getStyleProp(style, 'display');
+        if (display === 'none') continue;
+        const vis = getStyleProp(style, 'visibility');
+        if (vis === 'hidden' || vis === 'collapse') continue;
+      }
+
+      // Record visible <iframe> elements for browser-side coordinate mapping
+      if (tag === 'IFRAME') {
+        try {
+          const r = getRect(el);
+          if (r.width > 0 && r.height > 0) {
+            const src = (getIFrameSrc ? call(getIFrameSrc, el) : '') || getAttr(el, 'src') || '';
+            iframes[iframes.length] = {
+              src: src,
+              x: r.left,
+              y: r.top,
+              w: r.width,
+              h: r.height,
+            };
+          }
+        } catch (_) {}
+      }
+
+      let childInVisibleSelect = inVisibleSelect;
+      const role = computeRole(el, tag);
+      if (role !== null) {
+        const isInteractive = call(setHas, INTERACTIVE_ROLES, role);
+        const shouldEmit = interactiveOnly
+          ? isInteractive
+          : isInteractive || call(setHas, CONTENT_ROLES, role);
+
+        if (shouldEmit) {
+          let visibleInViewport = true;
+          if (scope === 'viewport') {
+            if (tag === 'OPTION' && inVisibleSelect) {
+              visibleInViewport = true;
+            } else {
+              const r = getRect(el);
+              if (r.width === 0 && r.height === 0) {
+                visibleInViewport = false;
+              } else if (r.bottom <= 0) {
+                aboveCount++;
+                visibleInViewport = false;
+              } else if (r.top >= viewportH) {
+                belowCount++;
+                visibleInViewport = false;
+              } else if (tag === 'SELECT') {
+                childInVisibleSelect = true;
+              }
+            }
+          } else if (tag === 'SELECT') {
+            childInVisibleSelect = true;
+          }
+
+          if (visibleInViewport && nodes.length < maxRefs) {
+            const secret = isSecretField(el, tag);
+            const name = computeName(el, tag, role, secret);
+            const value = computeValue(el, tag, role, secret);
+            // Skip unnamed non-interactive content wrappers like empty <p> or <li>
+            if (isInteractive || name.length > 0 || (value !== null && value.length > 0)) {
+              nodes[nodes.length] = {
+                id: getOrAssignId(el),
+                role: role,
+                name: name,
+                value: value,
+                hidden: secret,
+                level: computeLevel(el, tag, role),
+                checked: computeChecked(el, tag, role),
+                selected: computeSelected(el, tag, role),
+                expanded: computeExpanded(el),
+                disabled: computeDisabled(el, tag),
+                required: computeRequired(el, tag),
+                interactive: isInteractive,
+              };
+            }
+          }
+        }
+      }
+
+      // Push light DOM children in reverse order so DFS pops in document order
+      let children = null;
+      try {
+        children = getElChildren ? call(getElChildren, el) : null;
+      } catch (_) {}
+      if (children) {
+        const len = collLength(children);
+        for (let i = len - 1; i >= 0; i--) {
+          const child = children[i];
+          if (child) {
+            stackEl[stackEl.length] = child;
+            stackSel[stackSel.length] = childInVisibleSelect;
+          }
+        }
+      }
+
+      // Push open shadowRoot children in reverse order (visited before light DOM)
+      let sr = null;
+      try {
+        sr = getShadowRoot ? call(getShadowRoot, el) : null;
+      } catch (_) {}
+      if (sr) {
+        let srChildren = null;
+        try {
+          srChildren = getSrChildren ? call(getSrChildren, sr) : null;
+        } catch (_) {}
+        if (srChildren) {
+          const len = collLength(srChildren);
+          for (let i = len - 1; i >= 0; i--) {
+            const child = srChildren[i];
+            if (child) {
+              stackEl[stackEl.length] = child;
+              stackSel[stackSel.length] = childInVisibleSelect;
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      title: title,
+      url: url,
+      scroll_y: scrollY,
+      viewport_h: viewportH,
+      page_h: pageH,
+      above_count: aboveCount,
+      below_count: belowCount,
+      nodes: nodes,
+      iframes: iframes,
+    };
+  }
+
+  // --- Op 2: aim ---
+  function opAim(params) {
+    const el = lookupNode(params.node_id);
+    if (!el) return { ok: false, gone: true };
+
+    try {
+      call(elScrollIntoView, el, { block: 'center', inline: 'center', behavior: 'instant' });
+    } catch (_) {}
+
+    const r = getRect(el);
+    if (r.width <= 0 || r.height <= 0) {
+      return {
+        ok: false,
+        error: 'The element takes up no room on the page, so there is nowhere to click it.',
+      };
+    }
+
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+
+    if (!params.force) {
+      let hits = null;
+      try {
+        hits = call(docElementsFromPoint, doc, x, y);
+      } catch (_) {}
+      if (hits && hits.length > 0) {
+        let top = hits[0];
+        // Drill into open shadow roots at (x, y) unless we already hit el
+        let guard = 0;
+        while (top && top !== el && guard < 16) {
+          guard++;
+          let sr = null;
+          try {
+            sr = getShadowRoot ? call(getShadowRoot, top) : null;
+          } catch (_) {}
+          if (!sr || !srElementsFromPoint) break;
+          let srHits = null;
+          try {
+            srHits = call(srElementsFromPoint, sr, x, y);
+          } catch (_) {}
+          if (!srHits || srHits.length === 0 || srHits[0] === top) break;
+          top = srHits[0];
+        }
+
+        if (
+          top &&
+          top !== el &&
+          !isContainedAcrossShadows(el, top) &&
+          !isContainedAcrossShadows(top, el)
+        ) {
+          return { ok: false, covered: describeCover(top) };
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      x: x,
+      y: y,
+      rect: {
+        left: r.left,
+        top: r.top,
+        width: r.width,
+        height: r.height,
+      },
+    };
+  }
+
+  // --- Op 3: focus_clear ---
+  function opFocusClear(params) {
+    const el = lookupNode(params.node_id);
+    if (!el) return { ok: false, gone: true };
+
+    try {
+      call(elScrollIntoView, el, { block: 'center', inline: 'center', behavior: 'instant' });
+    } catch (_) {}
+
+    const r = getRect(el);
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+
+    try {
+      call(htmlFocus, el);
+    } catch (_) {}
+
+    if (params.clear) {
+      const tag = getTag(el);
+      if (tag === 'INPUT' && setInputValue) {
+        try {
+          call(setInputValue, el, '');
+          call(etDispatchEvent, el, new _Event('input', { bubbles: true }));
+        } catch (_) {}
+      } else if (tag === 'TEXTAREA' && setTextAreaValue) {
+        try {
+          call(setTextAreaValue, el, '');
+          call(etDispatchEvent, el, new _Event('input', { bubbles: true }));
+        } catch (_) {}
+      } else if (isEditable(el) && docExecCommand) {
+        try {
+          call(docExecCommand, doc, 'selectAll', false, null);
+          call(docExecCommand, doc, 'delete', false, null);
+        } catch (_) {}
+      }
+    }
+
+    return { ok: true, x: x, y: y };
+  }
+
+  // --- Op 4: verify_value ---
+  function opVerifyValue(params) {
+    const el = lookupNode(params.node_id);
+    if (!el) return { ok: false, gone: true };
+
+    const tag = getTag(el);
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+      return { ok: true };
+    }
+
+    const expected = typeof params.expected === 'string' ? params.expected : '';
+    const wasClear = !!params.was_clear;
+    const current =
+      tag === 'TEXTAREA'
+        ? (getTextAreaValue ? call(getTextAreaValue, el) : '') || ''
+        : (getInputValue ? call(getInputValue, el) : '') || '';
+
+    const mismatch = wasClear
+      ? current !== expected
+      : expected.length > 0 && current.length === 0;
+
+    if (mismatch) {
+      try {
+        if (tag === 'TEXTAREA' && setTextAreaValue) {
+          call(setTextAreaValue, el, expected);
+        } else if (tag === 'INPUT' && setInputValue) {
+          call(setInputValue, el, expected);
+        }
+        call(etDispatchEvent, el, new _Event('input', { bubbles: true }));
+        call(etDispatchEvent, el, new _Event('change', { bubbles: true }));
+      } catch (_) {}
+    }
+
+    return { ok: true };
+  }
+
+  // --- Op 5: select ---
+  function opSelect(params) {
+    const el = lookupNode(params.node_id);
+    if (!el) return { ok: false, gone: true };
+
+    if (getTag(el) !== 'SELECT') {
+      return {
+        ok: false,
+        error: "That isn't a select element. Click it, and then click the choice it shows.",
+      };
+    }
+
+    const rawWanted = params.wanted;
+    const wanted = arrayIsArray(rawWanted)
+      ? rawWanted
+      : typeof rawWanted === 'string'
+        ? [rawWanted]
+        : [];
+
+    const isMultiple = getSelectMultiple ? !!call(getSelectMultiple, el) : false;
+    const opts = getSelectOptions ? call(getSelectOptions, el) : null;
+    const len = collLength(opts);
+    const chosen = [];
+
+    for (let i = 0; i < len; i++) {
+      const opt = opts[i];
+      if (!opt) continue;
+      const val = getOptionValue ? call(getOptionValue, opt) : '';
+      const lbl = collapseWS(
+        (getOptionLabel ? call(getOptionLabel, opt) : '') ||
+          (getOptionText ? call(getOptionText, opt) : '')
+      );
+      const pick =
+        call(arrayIndexOf, wanted, val) !== -1 || call(arrayIndexOf, wanted, lbl) !== -1;
+
+      if (isMultiple) {
+        if (setOptionSelected) call(setOptionSelected, opt, pick);
+      } else if (pick && chosen.length === 0) {
+        if (setSelectValue) call(setSelectValue, el, val);
+      }
+      if (pick) {
+        chosen[chosen.length] = lbl || val;
+      }
+    }
+
+    if (chosen.length === 0) {
+      return {
+        ok: false,
+        error: 'None of its options has such a value or label. Take a snapshot to see them.',
+      };
+    }
+
+    try {
+      call(etDispatchEvent, el, new _Event('input', { bubbles: true }));
+      call(etDispatchEvent, el, new _Event('change', { bubbles: true }));
+    } catch (_) {}
+
+    return {
+      ok: true,
+      chosen: isMultiple ? chosen : call(arraySlice, chosen, 0, 1),
+    };
+  }
+
+  // --- Dispatcher ---
+  return function handle(op, paramsJson) {
+    try {
+      const params =
+        typeof paramsJson === 'string' && paramsJson.length > 0 ? jsonParse(paramsJson) : {};
+      let result;
+      if (op === 'extract') {
+        result = opExtract(params || {});
+      } else if (op === 'aim') {
+        result = opAim(params || {});
+      } else if (op === 'focus_clear') {
+        result = opFocusClear(params || {});
+      } else if (op === 'verify_value') {
+        result = opVerifyValue(params || {});
+      } else if (op === 'select') {
+        result = opSelect(params || {});
+      } else {
+        result = { ok: false, error: 'Unknown agent op: ' + op };
+      }
+      return jsonStringify(result);
+    } catch (err) {
+      const msg = err && typeof err.message === 'string' ? err.message : 'Renderer agent op failed';
+      return jsonStringify({ ok: false, error: msg });
+    }
+  };
+})

@@ -23,6 +23,15 @@ impl Runtime {
         Err(crate::Error::Unsupported("cookies"))
     }
 
+    /// Cookies need a browser store, which this platform does not have.
+    pub fn set_cookies_for_profile(
+        &self,
+        _profile: Option<&std::path::Path>,
+        _cookies: &[crate::CookieSpec],
+    ) -> crate::Result<usize> {
+        Err(crate::Error::Unsupported("cookies"))
+    }
+
     /// There are no runtime events on this backend.
     pub fn on_event(&self, _listener: impl FnMut(crate::RuntimeEvent) + 'static) {}
 
@@ -69,6 +78,7 @@ impl gpui::EventEmitter<crate::WebviewEvent> for Webview {}
 pub struct Webview {
     options: WebviewOptions,
     focus_handle: FocusHandle,
+    renderer_bridge: std::sync::Arc<crate::RendererBridge>,
 }
 
 impl Webview {
@@ -77,6 +87,7 @@ impl Webview {
         Self {
             options,
             focus_handle: cx.focus_handle(),
+            renderer_bridge: crate::RendererBridge::new(),
         }
     }
 
@@ -205,6 +216,35 @@ impl Webview {
 
     /// Shows or hides the page (no-op).
     pub fn set_hidden(&self, _hidden: bool) {}
+
+    /// OSR frame capture is not supported on this backend.
+    pub fn capture_osr_frame(&self) -> Option<crate::OsrFrameHandle> {
+        None
+    }
+
+    /// Not supported on this backend (no-op).
+    pub fn pulse_osr_frame(&self) {}
+
+    /// Not supported on this backend (no-op).
+    pub fn set_osr_hidden(&self, _hidden: bool) {}
+
+    /// Not supported on this backend (no-op).
+    pub fn mark_osr_active(&self) {}
+
+    /// This backend has no CEF FFI DevTools.
+    pub fn devtools_ffi(&self) -> Option<std::sync::Arc<crate::devtools::DevToolsFfi>> {
+        None
+    }
+
+    /// Returns a stub renderer bridge on this backend.
+    pub fn renderer_bridge(&self) -> std::sync::Arc<crate::RendererBridge> {
+        self.renderer_bridge.clone()
+    }
+
+    /// Console log capture is not supported on this backend.
+    pub fn console_logs(&self, _clear: bool, _limit: usize) -> Vec<crate::ConsoleLogEntry> {
+        Vec::new()
+    }
 
     /// Holds the page at a size (no-op).
     pub fn hold_size(&self, _size: Option<gpui::Size<gpui::Pixels>>) {}

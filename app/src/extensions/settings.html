@@ -35,6 +35,10 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8h10a2 2 0 0 1 2 2v7a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-7a2 2 0 0 1 2 -2z"/><path d="M12 4v4"/><path d="M9.5 12.5v1"/><path d="M14.5 12.5v1"/><path d="M10 16h4"/></svg>
     <span>Agents</span>
   </button>
+  <button role="tab" id="tab-import" data-tab="import" aria-controls="pane-import" aria-selected="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2"/><path d="M7 11l5 5l5 -5"/><path d="M12 4l0 12"/></svg>
+    <span>Import</span>
+  </button>
   <button role="tab" id="tab-data" data-tab="data" aria-controls="pane-data" aria-selected="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0"/><path d="M4 6v6a8 3 0 0 0 16 0v-6"/><path d="M4 12v6a8 3 0 0 0 16 0v-6"/></svg>
     <span>Data</span>
@@ -242,6 +246,103 @@
     <div class="row"><div><p class="note">An agent starts in a space of its own, signed in nowhere. In a space of yours it is signed in as you are there, on every site. Ask first puts the question in the agent's window each time one wants in.</p></div></div>
     <div id="agent-spaces"></div>
   </section>
+  </section>
+
+  <section class="pane" id="pane-import" role="tabpanel" aria-labelledby="tab-import" hidden>
+  <div class="group-bar">
+    <h2 class="group">Source browsers</h2>
+    <div class="group-actions">
+      <button id="import-rescan" type="button">Rescan</button>
+      <button id="import-pick-folder" type="button">Choose Folder…</button>
+    </div>
+  </div>
+  <section class="card" id="import-sources-card">
+    <div class="row" id="import-scanning"><div><p class="note">Looking for browsers on this Mac…</p></div></div>
+    <div id="import-sources"></div>
+    <div class="row" id="import-more-row" hidden>
+      <div><button id="import-more-toggle" type="button" class="link-btn"></button></div>
+    </div>
+    <div id="import-safari-guide" class="safari-guide" hidden>
+      <p class="note">Safari keeps its data private. Export a .zip from Safari first:</p>
+      <ol class="safari-steps">
+        <li>Open <b>Safari</b> → <b>File</b> → <b>Export Browsing Data to File…</b></li>
+        <li>Save the <b>.zip</b> file, then choose it below</li>
+      </ol>
+      <div class="safari-actions">
+        <button id="import-safari-choose" type="button" class="primary">Choose .zip File…</button>
+        <span id="import-safari-status" class="note"></span>
+      </div>
+      <ul id="import-safari-warnings" class="import-warnings" hidden></ul>
+    </div>
+  </section>
+
+  <h2 class="group">What to import</h2>
+  <section class="card">
+    <div class="row">
+      <div>
+        Login sessions (Cookies) <span class="badge">Keychain</span>
+        <p class="note">Stay signed in on websites immediately without restarting. macOS asks for your Keychain password once per source browser; decrypted locally and never uploaded.</p>
+      </div>
+      <label class="switch"><input type="checkbox" id="import-opt-cookies" checked aria-label="Import login sessions and cookies"><span></span></label>
+    </div>
+    <div class="row">
+      <div>
+        Bookmarks &amp; Pinned Tabs
+        <p class="note">Added as collapsed folders (or Arc Spaces &amp; Favorites). Duplicates already in Orbit are skipped.</p>
+      </div>
+      <label class="switch"><input type="checkbox" id="import-opt-bookmarks" checked aria-label="Import bookmarks"><span></span></label>
+    </div>
+    <div class="row">
+      <div>
+        Browsing history
+        <p class="note">Searchable right away in the Command Bar (⌘T).</p>
+      </div>
+      <label class="switch"><input type="checkbox" id="import-opt-history" checked aria-label="Import browsing history"><span></span></label>
+    </div>
+    <div class="row">
+      <div>
+        Extensions
+        <p class="note">Installs matching Chrome Web Store (MV3) extensions.</p>
+      </div>
+      <label class="switch"><input type="checkbox" id="import-opt-extensions" checked aria-label="Import extensions"><span></span></label>
+    </div>
+    <div class="row" id="import-passwords-hint" hidden>
+      <div>
+        Passwords
+        <p class="note">Export passwords as CSV from your other browser and import them in Orbit's Passwords manager.</p>
+      </div>
+      <button id="import-open-passwords" type="button">Open Passwords…</button>
+    </div>
+  </section>
+
+  <h2 class="group">Destination in Orbit</h2>
+  <section class="card">
+    <div class="row">
+      <div>
+        <label for="import-placement">Put imported data in</label>
+        <p class="note">Arc spaces keep their own layout. Other browsers follow this choice.</p>
+      </div>
+      <select id="import-placement" aria-label="Destination Space in Orbit">
+        <option value="current">Current Space</option>
+        <option value="new-space">New Space per profile (isolated sign-ins)</option>
+      </select>
+    </div>
+  </section>
+
+  <section class="card import-progress-card" id="import-progress-card" hidden>
+    <div id="import-steps" class="import-steps"></div>
+    <p id="import-summary" class="note import-summary" hidden></p>
+    <p id="import-error" class="error" hidden></p>
+    <ul id="import-warnings" class="import-warnings" hidden></ul>
+    <div id="import-done-actions" class="import-done-actions" hidden>
+      <button id="import-open-space" type="button" class="primary" hidden>Open Imported Space</button>
+    </div>
+  </section>
+
+  <div class="import-footer">
+    <p class="note" id="import-selection-note">Your original browser is never modified.</p>
+    <button id="import-run-btn" type="button" class="primary" disabled>Import Data</button>
+  </div>
   </section>
 
   <section class="pane" id="pane-data" role="tabpanel" aria-labelledby="tab-data" hidden>

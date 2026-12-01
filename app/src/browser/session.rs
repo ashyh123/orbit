@@ -393,7 +393,11 @@ impl BrowserWindow {
             Sessions::store(id, self.saved_window(cx), cx);
             return;
         }
-        let tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+        let tabs = self
+            .spaces
+            .iter()
+            .filter(|space| space.should_persist())
+            .flat_map(|space| &space.tabs);
         let today = tabs.filter(|tab| !tab.pinned);
         let today: Vec<_> = today.map(|tab| (tab.url(cx), tab.title(cx))).collect();
         crate::archive::add(today, crate::session::unix_now());
@@ -406,7 +410,7 @@ impl BrowserWindow {
     /// Remembers the space showing for the next new window. Each window's own
     /// is in the session. Switching spaces is too frequent to wait on a disk.
     pub(super) fn note_shown_space(&self, cx: &mut Context<Self>) {
-        if self.is_private() || self.is_agent() {
+        if self.is_private() || self.is_agent() || !self.space().should_persist() {
             return;
         }
         cx.global_mut::<Sessions>().last_shown = Some(self.space().id);
@@ -435,16 +439,37 @@ impl BrowserWindow {
             last_used: tab.last_used,
             profile: Some(tab.profile.clone()),
         };
+        let in_ephemeral_space = !self.space().should_persist();
+        let current_space = if in_ephemeral_space {
+            self.last_user_space
+                .filter(|id| {
+                    self.spaces
+                        .iter()
+                        .any(|space| space.id == *id && space.should_persist())
+                })
+                .or_else(|| {
+                    self.spaces
+                        .iter()
+                        .find(|space| space.should_persist())
+                        .map(|space| space.id)
+                })
+        } else {
+            Some(self.space().id)
+        };
         SavedWindow {
             placement: self.session.placement,
-            current_space: Some(self.space().id),
-            active: self
-                .active
-                .or(self.session.asleep_active)
-                .and_then(|id| self.tab_ref(id)),
+            current_space,
+            active: if in_ephemeral_space {
+                None
+            } else {
+                self.active
+                    .or(self.session.asleep_active)
+                    .and_then(|id| self.tab_ref(id))
+            },
             spaces: self
                 .spaces
                 .iter()
+                .filter(|space| space.should_persist())
                 .map(|space| SpaceTabs {
                     space: space.id,
                     today: space.tabs[space.pinned_count()..]
@@ -475,15 +500,32 @@ impl BrowserWindow {
                 .chain(&space.tabs)
                 .any(|tab| tab.id == id)
         };
+        let layout_kind = self.links.splits.layout_kind();
+        let multi = layout_kind.slots() >= 3;
         let pairs = self.links.splits.pairs().iter();
         pairs
             .filter(|pair| here(pair.left) && here(pair.right))
             .filter_map(|pair| {
+                let extra: Vec<TabRef> = if multi {
+                    self.links
+                        .splits
+                        .extra_panes()
+                        .iter()
+                        .copied()
+                        .filter(|id| here(*id) && *id != pair.left && *id != pair.right)
+                        .filter_map(|id| self.tab_ref(id))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let layout = multi.then(|| layout_kind.as_str().to_string());
                 Some(SavedSplit {
                     left: self.tab_ref(pair.left)?,
                     right: self.tab_ref(pair.right)?,
                     share: pair.share,
                     row_is_right: pair.host == pair.right,
+                    layout,
+                    extra,
                 })
             })
             .collect()
@@ -557,6 +599,18 @@ impl BrowserWindow {
                         host: if split.row_is_right { right } else { left },
                         ..super::split::Pair::new(left, right)
                     });
+                    if let Some(layout_str) = split.layout.as_deref() {
+                        let kind = super::split::LayoutKind::from_str(layout_str);
+                        if kind.slots() >= 3 {
+                            let extra: Vec<u64> = split
+                                .extra
+                                .iter()
+                                .filter_map(|tab| self.find_restored(tab, space, first_today))
+                                .filter(|id| *id != left && *id != right)
+                                .collect();
+                            self.links.splits.restore_layout(kind, extra);
+                        }
+                    }
                 }
             }
             let last_active = list.last_active.as_ref();

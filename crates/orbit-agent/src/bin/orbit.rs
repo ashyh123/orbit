@@ -1,36 +1,429 @@
-//! `orbit`: lets an agent use the Orbit that is open on this Mac.
+//! `orbit`: command-line interface for the Orbit Browser open on this Mac.
 //!
-//!     orbit mcp                     an MCP server on stdin and stdout
-//!     orbit call <tool> [json]      one call, for trying things by hand
-//!     orbit tools                   what the tools are
-//!
-//! Orbit has to be running, with Settings › Agents › Let agents use Orbit on.
+//!     orbit mcp                                  an MCP server on stdin and stdout
+//!     orbit run [-e <code> | <file>] [options]   run a JavaScript workflow against Orbit
+//!     orbit session <list | close <id>>          manage persistent script sessions
+//!     orbit call <tool> [json]                   one agent tool call
+//!     orbit tools                                list MCP agent tools
+//!     orbit import list [--data-path <dir>]      list detected browsers and profiles
+//!     orbit import --browser <name> [...]        import cookies, bookmarks, history, extensions
 
 use std::process::ExitCode;
 
 #[cfg(unix)]
+use std::time::Duration;
+#[cfg(all(unix, feature = "script"))]
+use std::{io::Read, sync::Arc};
+
+#[cfg(all(unix, feature = "script"))]
+use orbit_agent::script::{
+    session_host, ScriptRequest, SessionManager, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS,
+};
+#[cfg(unix)]
 use orbit_agent::{client::Client, mcp, protocol, tools};
+#[cfg(unix)]
+use serde_json::{json, Value};
+
+const DEFAULT_CLI_TIMEOUT_MS: u64 = 60_000;
+const MAX_CLI_TIMEOUT_MS: u64 = 600_000;
 
 const USAGE: &str = "\
-Lets an agent use the Orbit that is open on this Mac.
+Command-line interface for Orbit Browser.
 
 Usage:
+  orbit import list [--data-path <dir>] [--json]
+  orbit import --browser <browser> [--profile <dir> ...] [--data-path <dir>]
+               [--only <items>] [--target <current|new-space|space:ID>] [--json]
   orbit mcp                  Serve MCP on stdin and stdout. Add it to Claude Code with
                              claude mcp add orbit -- \"<path to this>\" mcp
-  orbit call <tool> [json]   Call one tool, with its arguments as a JSON object
-  orbit tools                List the tools
+  orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]
+                             Run a JavaScript workflow against Orbit (reads stdin if no -e or file)
+  orbit session list [--json]
+                             List active persistent script sessions
+  orbit session close <id>   Close a persistent script session
+  orbit call <tool> [json]   Call one agent tool, with its arguments as a JSON object
+  orbit tools                List the agent tools
   orbit --version
 
-Orbit has to be running, with Settings › Agents › Let agents use Orbit on.";
+For `orbit import`, Orbit Browser only needs to be running (Experimental Agents is not required).
+For `orbit mcp` / `orbit run` / `orbit call`, turn on Settings › Experimental › Let agents use Orbit.";
+
+const RUN_USAGE: &str = "\
+orbit run - Run a JavaScript workflow in Orbit's embedded QuickJS-NG runtime
+
+Usage:
+  orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]
+
+Options:
+  -e, --eval <code>          Inline JavaScript source to execute
+  --session <id>             Persist top-level variables and Page handles across runs
+  --reset                    Reset the named session before running
+  --timeout-ms <ms>          Execution timeout in milliseconds (100-600000, default 60000)
+  --json                     Print JSON { value, logs, duration_ms }
+
+If neither -e nor <file> is provided, source code is read from stdin.";
+
+const SESSION_USAGE: &str = "\
+orbit session - Manage persistent script sessions
+
+Usage:
+  orbit session list [--json]
+  orbit session close <id>";
+
+const IMPORT_USAGE: &str = "\
+orbit import - Import data from other browsers into the running Orbit Browser
+
+Usage:
+  orbit import list [--data-path <dir>] [--json]
+  orbit import --browser <browser> [--profile <dir-name> ...] [--data-path <dir>]
+               [--browser <browser> [--profile <dir-name> ...] [--data-path <dir>] ...]
+               [--only <cookies,bookmarks,history,extensions>]
+               [--target <current|new-space|space:ID>] [--json]
+
+Options:
+  --browser <key>            Browser key (e.g. chrome, arc, dia, edge, brave, firefox, zen)
+  --profile <dir-or-name>... One or more profile directory names or display names for the
+                             most recent --browser block (omit to import all its profiles)
+  --data-path <dir>          Custom Chromium User Data folder for the most recent block
+  --only <csv>               Comma-separated subset of: cookies, bookmarks, history, extensions
+                             (defaults to all four; cookies run first)
+  --target <placement>       current (default), new-space (one Space/profile per source),
+                             or space:<id>
+  --json                     Print raw JSON output
+
+Examples:
+  orbit import list
+  orbit import --browser chrome --profile Default --only cookies
+  orbit import --browser chrome --profile Default \"Profile 1\" --target new-space
+  orbit import --browser arc --profile Default";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrowserBlock {
+    browser: String,
+    profiles: Vec<String>,
+    data_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImportCommand {
+    Help,
+    List {
+        data_path: Option<String>,
+        json: bool,
+    },
+    Run {
+        blocks: Vec<BrowserBlock>,
+        cookies: bool,
+        bookmarks: bool,
+        history: bool,
+        extensions: bool,
+        placement: String,
+        json: bool,
+    },
+}
+
+fn parse_import_args(args: &[&str]) -> Result<ImportCommand, String> {
+    if args.is_empty() || matches!(args, ["help" | "--help" | "-h"]) {
+        return Ok(ImportCommand::Help);
+    }
+
+    if args[0] == "list" {
+        let mut data_path = None;
+        let mut json_out = false;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i] {
+                "--json" => {
+                    json_out = true;
+                    i += 1;
+                }
+                "--data-path" => {
+                    let val = args
+                        .get(i + 1)
+                        .ok_or_else(|| "--data-path requires a directory path".to_string())?;
+                    if val.is_empty() {
+                        return Err("--data-path cannot be empty".into());
+                    }
+                    data_path = Some((*val).to_string());
+                    i += 2;
+                }
+                "--help" | "-h" => return Ok(ImportCommand::Help),
+                other => return Err(format!("unknown option for `orbit import list`: {other}")),
+            }
+        }
+        return Ok(ImportCommand::List {
+            data_path,
+            json: json_out,
+        });
+    }
+
+    let mut blocks: Vec<BrowserBlock> = Vec::new();
+    let mut only: Option<Vec<String>> = None;
+    let mut placement = "current".to_string();
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => return Ok(ImportCommand::Help),
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--browser" => {
+                let name = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--browser requires a browser key".to_string())?;
+                if name.starts_with('-') || name.is_empty() {
+                    return Err("--browser requires a browser key".into());
+                }
+                blocks.push(BrowserBlock {
+                    browser: (*name).to_string(),
+                    profiles: Vec::new(),
+                    data_path: None,
+                });
+                i += 2;
+            }
+            "--profile" => {
+                let block = blocks
+                    .last_mut()
+                    .ok_or_else(|| "--profile must follow a --browser option".to_string())?;
+                i += 1;
+                let start = i;
+                while i < args.len() && !args[i].starts_with("--") {
+                    block.profiles.push(args[i].to_string());
+                    i += 1;
+                }
+                if i == start {
+                    return Err("--profile requires at least one profile name".into());
+                }
+            }
+            "--data-path" => {
+                let block = blocks
+                    .last_mut()
+                    .ok_or_else(|| "--data-path must follow a --browser option".to_string())?;
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--data-path requires a directory path".to_string())?;
+                if val.is_empty() {
+                    return Err("--data-path cannot be empty".into());
+                }
+                block.data_path = Some((*val).to_string());
+                i += 2;
+            }
+            "--only" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--only requires a comma-separated list".to_string())?;
+                let items: Vec<String> = val
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if items.is_empty() {
+                    return Err("--only cannot be empty".into());
+                }
+                for item in &items {
+                    if !matches!(
+                        item.as_str(),
+                        "cookies" | "bookmarks" | "history" | "extensions"
+                    ) {
+                        return Err(format!(
+                            "unknown --only item {item:?}; expected cookies, bookmarks, history, or extensions"
+                        ));
+                    }
+                }
+                only = Some(items);
+                i += 2;
+            }
+            "--target" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "--target requires current, new-space, or space:<id>".to_string()
+                })?;
+                if *val != "current"
+                    && *val != "new-space"
+                    && val
+                        .strip_prefix("space:")
+                        .and_then(|id| id.parse::<u64>().ok())
+                        .is_none()
+                {
+                    return Err(format!(
+                        "invalid --target {val:?}; expected current, new-space, or space:<id>"
+                    ));
+                }
+                placement = (*val).to_string();
+                i += 2;
+            }
+            other => return Err(format!("unknown option: {other}")),
+        }
+    }
+
+    if blocks.is_empty() {
+        return Err("at least one --browser <key> is required (or run `orbit import list`)".into());
+    }
+
+    let (cookies, bookmarks, history, extensions) = match only {
+        Some(items) => (
+            items.iter().any(|s| s == "cookies"),
+            items.iter().any(|s| s == "bookmarks"),
+            items.iter().any(|s| s == "history"),
+            items.iter().any(|s| s == "extensions"),
+        ),
+        None => (true, true, true, true),
+    };
+
+    Ok(ImportCommand::Run {
+        blocks,
+        cookies,
+        bookmarks,
+        history,
+        extensions,
+        placement,
+        json: json_out,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunSource {
+    Eval(String),
+    File(String),
+    Stdin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunCommand {
+    Help,
+    Exec {
+        source: RunSource,
+        session: Option<String>,
+        reset: bool,
+        timeout_ms: u64,
+        json: bool,
+    },
+}
+
+fn parse_run_args(args: &[&str]) -> Result<RunCommand, String> {
+    let mut source: Option<RunSource> = None;
+    let mut session: Option<String> = None;
+    let mut reset = false;
+    let mut timeout_ms = DEFAULT_CLI_TIMEOUT_MS;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i] {
+            "-h" | "--help" => return Ok(RunCommand::Help),
+            "-e" | "--eval" => {
+                let code = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{} requires JavaScript code", args[i]))?;
+                if source.is_some() {
+                    return Err("cannot specify both -e/--eval and a script file".into());
+                }
+                source = Some(RunSource::Eval((*code).to_string()));
+                i += 2;
+            }
+            "--session" => {
+                let id = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--session requires a session id".to_string())?;
+                if id.is_empty() || id.starts_with('-') {
+                    return Err("--session requires a non-empty session id".into());
+                }
+                session = Some((*id).to_string());
+                i += 2;
+            }
+            "--reset" => {
+                reset = true;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    "--timeout-ms requires an integer in milliseconds".to_string()
+                })?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --timeout-ms value {raw:?}"))?;
+                timeout_ms = parsed.clamp(100, MAX_CLI_TIMEOUT_MS);
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--" => {
+                let path = args
+                    .get(i + 1)
+                    .ok_or_else(|| "expected a script file path after `--`".to_string())?;
+                if source.is_some() {
+                    return Err("cannot specify multiple script sources".into());
+                }
+                if i + 2 < args.len() {
+                    return Err(format!("unexpected extra argument: {}", args[i + 2]));
+                }
+                source = Some(RunSource::File((*path).to_string()));
+                break;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option for `orbit run`: {other}"));
+            }
+            file => {
+                if source.is_some() {
+                    return Err(format!("unexpected extra argument: {file}"));
+                }
+                source = Some(RunSource::File((*file).to_string()));
+                i += 1;
+            }
+        }
+    }
+
+    Ok(RunCommand::Exec {
+        source: source.unwrap_or(RunSource::Stdin),
+        session,
+        reset,
+        timeout_ms,
+        json: json_out,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionCommand {
+    Help,
+    List { json: bool },
+    Close { id: String },
+}
+
+fn parse_session_args(args: &[&str]) -> Result<SessionCommand, String> {
+    match args {
+        [] | ["help" | "--help" | "-h"] => Ok(SessionCommand::Help),
+        ["list"] => Ok(SessionCommand::List { json: false }),
+        ["list", "--json"] => Ok(SessionCommand::List { json: true }),
+        ["list", "-h" | "--help"] => Ok(SessionCommand::Help),
+        ["list", other, ..] => Err(format!("unknown option for `orbit session list`: {other}")),
+        ["close", "-h" | "--help"] => Ok(SessionCommand::Help),
+        ["close"] => Err("`orbit session close` requires a session id".into()),
+        ["close", id] if !id.is_empty() && !id.starts_with('-') => {
+            Ok(SessionCommand::Close { id: (*id).into() })
+        }
+        ["close", other, ..] => Err(format!(
+            "invalid session id for `orbit session close`: {other}"
+        )),
+        [other, ..] => Err(format!("unknown subcommand `orbit session {other}`")),
+    }
+}
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments.as_slice() {
         ["mcp"] => serve(),
+        ["run", rest @ ..] => run_script_cli(rest),
+        ["session", rest @ ..] => run_session_cli(rest),
+        ["__session-host", id] => run_session_host(id),
         ["call", tool] => call(tool, "{}"),
         ["call", tool, json] => call(tool, json),
         ["tools"] => list(),
+        ["import", rest @ ..] => run_import_cli(rest),
         ["--version" | "-V"] => {
             println!("orbit {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -55,6 +448,197 @@ fn socket() -> Result<std::path::PathBuf, ExitCode> {
 }
 
 #[cfg(unix)]
+fn cli_socket() -> Result<std::path::PathBuf, ExitCode> {
+    protocol::cli_socket_path().ok_or_else(|| {
+        eprintln!("orbit: HOME isn't set, so Orbit's folder can't be found");
+        ExitCode::FAILURE
+    })
+}
+
+#[cfg(unix)]
+fn connect_cli() -> Result<Client, ExitCode> {
+    let path = cli_socket()?;
+    Client::connect(&path, "orbit import", env!("CARGO_PKG_VERSION")).map_err(|error| {
+        eprintln!(
+            "orbit import: could not reach Orbit Browser ({}). Make sure Orbit Browser is running.",
+            error.message
+        );
+        ExitCode::FAILURE
+    })
+}
+
+#[cfg(unix)]
+fn run_import_cli(args: &[&str]) -> ExitCode {
+    let command = match parse_import_args(args) {
+        Ok(cmd) => cmd,
+        Err(message) => {
+            eprintln!("orbit import: {message}\n\n{IMPORT_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match command {
+        ImportCommand::Help => {
+            println!("{IMPORT_USAGE}");
+            ExitCode::SUCCESS
+        }
+        ImportCommand::List { data_path, json } => {
+            let client = match connect_cli() {
+                Ok(client) => client,
+                Err(code) => return code,
+            };
+            let params = json!({ "dataPath": data_path });
+            match client.call("import_list", params, Some(Duration::from_secs(30))) {
+                Ok(answer) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&answer).unwrap_or_default()
+                        );
+                    } else {
+                        print_import_list(&answer);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("orbit import: {} ({})", error.message, error.code);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ImportCommand::Run {
+            blocks,
+            cookies,
+            bookmarks,
+            history,
+            extensions,
+            placement,
+            json,
+        } => {
+            let client = match connect_cli() {
+                Ok(client) => client,
+                Err(code) => return code,
+            };
+            let blocks_json: Vec<Value> = blocks
+                .iter()
+                .map(|b| {
+                    json!({
+                        "browser": b.browser,
+                        "profiles": b.profiles,
+                        "dataPath": b.data_path,
+                    })
+                })
+                .collect();
+            let params = json!({
+                "blocks": blocks_json,
+                "cookies": cookies,
+                "bookmarks": bookmarks,
+                "history": history,
+                "extensions": extensions,
+                "placement": placement,
+            });
+            match client.call("import_run", params, Some(Duration::from_secs(180))) {
+                Ok(answer) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&answer).unwrap_or_default()
+                        );
+                    } else {
+                        print_import_result(&answer);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("orbit import: {} ({})", error.message, error.code);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn print_import_list(answer: &Value) {
+    let sources = answer["sources"].as_array().map_or(&[][..], Vec::as_slice);
+    if sources.is_empty() {
+        println!("No importable browsers found on this Mac.");
+        return;
+    }
+    println!(
+        "{:<14} {:<18} {:<20} DATA",
+        "BROWSER", "PROFILE DIR", "NAME"
+    );
+    for src in sources {
+        if src["guided"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let key = src["key"].as_str().unwrap_or("-");
+        if src["permissionDenied"].as_bool().unwrap_or(false) {
+            println!(
+                "{:<14} {:<18} {:<20} macOS blocked access (grant Full Disk Access to Orbit Browser in System Settings)",
+                key, "-", "Permission needed"
+            );
+            continue;
+        }
+        let id = src["id"].as_str().unwrap_or("");
+        let dir = id.rsplit_once(':').map_or(id, |(_, d)| d);
+        let name = src["profile"].as_str().unwrap_or("-");
+        let mut parts = Vec::new();
+        if src["cookies"].as_bool().unwrap_or(false) {
+            parts.push("cookies".to_string());
+        }
+        if let Some(s) = src["spaces"].as_u64().filter(|&n| n > 0) {
+            parts.push(format!("{s} spaces"));
+        }
+        if let Some(b) = src["bookmarks"].as_u64().filter(|&n| n > 0) {
+            parts.push(format!("{b} bookmarks"));
+        }
+        if src["history"].as_bool().unwrap_or(false) {
+            parts.push("history".to_string());
+        }
+        if let Some(e) = src["extensions"].as_u64().filter(|&n| n > 0) {
+            parts.push(format!("{e} ext"));
+        }
+        println!("{:<14} {:<18} {:<20} {}", key, dir, name, parts.join(", "));
+    }
+}
+
+#[cfg(unix)]
+fn print_import_result(answer: &Value) {
+    let cookies = answer["cookies"].as_u64().unwrap_or(0);
+    let cookies_skipped = answer["cookiesSkipped"].as_u64().unwrap_or(0);
+    let spaces = answer["spaces"].as_u64().unwrap_or(0);
+    let bookmarks = answer["bookmarks"].as_u64().unwrap_or(0);
+    let history = answer["history"].as_u64().unwrap_or(0);
+    let extensions = answer["extensions"].as_u64().unwrap_or(0);
+
+    println!("Import complete:");
+    if cookies > 0 || cookies_skipped > 0 {
+        println!("  cookies:    {cookies} imported ({cookies_skipped} skipped)");
+    }
+    if spaces > 0 {
+        println!("  spaces:     {spaces} created");
+    }
+    if bookmarks > 0 {
+        println!("  bookmarks:  {bookmarks} added");
+    }
+    if history > 0 {
+        println!("  history:    {history} visits indexed");
+    }
+    if extensions > 0 {
+        println!("  extensions: {extensions} installed");
+    }
+    if let Some(warnings) = answer["warnings"].as_array().filter(|w| !w.is_empty()) {
+        println!("Warnings:");
+        for warning in warnings {
+            if let Some(text) = warning.as_str() {
+                println!("  - {text}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 fn serve() -> ExitCode {
     let socket = match socket() {
         Ok(socket) => socket,
@@ -62,6 +646,198 @@ fn serve() -> ExitCode {
     };
     mcp::serve(socket, std::io::stdin().lock(), std::io::stdout());
     ExitCode::SUCCESS
+}
+
+#[cfg(all(unix, feature = "script"))]
+fn run_script_cli(args: &[&str]) -> ExitCode {
+    let command = match parse_run_args(args) {
+        Ok(cmd) => cmd,
+        Err(message) => {
+            eprintln!("orbit run: {message}\n\n{RUN_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let RunCommand::Exec {
+        source,
+        session,
+        reset,
+        timeout_ms,
+        json: json_out,
+    } = command
+    else {
+        println!("{RUN_USAGE}");
+        return ExitCode::SUCCESS;
+    };
+
+    let code = match source {
+        RunSource::Eval(code) => code,
+        RunSource::File(path) => match std::fs::read_to_string(&path) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("orbit run: could not read {path:?}: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+        RunSource::Stdin => {
+            let mut buf = String::new();
+            if let Err(error) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("orbit run: could not read stdin: {error}");
+                return ExitCode::FAILURE;
+            }
+            buf
+        }
+    };
+
+    let socket = match socket() {
+        Ok(socket) => socket,
+        Err(code) => return code,
+    };
+    let req = ScriptRequest {
+        code,
+        session: session.clone(),
+        reset,
+        timeout_ms: timeout_ms.clamp(100, MAX_TIMEOUT_MS),
+    };
+    let outcome = match session {
+        Some(id) => session_host::run_in_session(&socket, &id, req),
+        None => Client::connect(&socket, "orbit run", env!("CARGO_PKG_VERSION"))
+            .and_then(|client| SessionManager::new().run(Arc::new(client), req)),
+    };
+    match outcome {
+        Ok(out) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "value": out.value,
+                        "logs": out.logs,
+                        "duration_ms": out.duration_ms,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                for line in &out.logs {
+                    println!("{line}");
+                }
+                if !(out.value.is_null() && !out.logs.is_empty()) {
+                    match &out.value {
+                        Value::String(s) => println!("{s}"),
+                        other => println!(
+                            "{}",
+                            serde_json::to_string_pretty(other).unwrap_or_default()
+                        ),
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("orbit run: {} ({})", error.message, error.code);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(all(unix, feature = "script")))]
+fn run_script_cli(args: &[&str]) -> ExitCode {
+    if matches!(parse_run_args(args), Ok(RunCommand::Help)) {
+        println!("{RUN_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("orbit run: script support is not enabled in this build");
+    ExitCode::FAILURE
+}
+
+#[cfg(all(unix, feature = "script"))]
+fn run_session_cli(args: &[&str]) -> ExitCode {
+    let command = match parse_session_args(args) {
+        Ok(cmd) => cmd,
+        Err(message) => {
+            eprintln!("orbit session: {message}\n\n{SESSION_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match command {
+        SessionCommand::Help => {
+            println!("{SESSION_USAGE}");
+            ExitCode::SUCCESS
+        }
+        SessionCommand::List { json: json_out } => {
+            let socket = match socket() {
+                Ok(socket) => socket,
+                Err(code) => return code,
+            };
+            let sessions = session_host::list_sessions(&socket);
+            if json_out {
+                let items: Vec<Value> = sessions
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "id": s.id,
+                            "pid": s.pid,
+                            "socket": s.socket.display().to_string(),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).unwrap_or_default()
+                );
+            } else if sessions.is_empty() {
+                println!("No active script sessions.");
+            } else {
+                println!("{:<20} {:<8} SOCKET", "SESSION", "PID");
+                for s in sessions {
+                    println!("{:<20} {:<8} {}", s.id, s.pid, s.socket.display());
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        SessionCommand::Close { id } => {
+            let socket = match socket() {
+                Ok(socket) => socket,
+                Err(code) => return code,
+            };
+            match session_host::close_session(&socket, &id) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("orbit session close: {} ({})", error.message, error.code);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(all(unix, feature = "script")))]
+fn run_session_cli(args: &[&str]) -> ExitCode {
+    if matches!(parse_session_args(args), Ok(SessionCommand::Help)) {
+        println!("{SESSION_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("orbit session: script support is not enabled in this build");
+    ExitCode::FAILURE
+}
+
+#[cfg(all(unix, feature = "script"))]
+fn run_session_host(id: &str) -> ExitCode {
+    let socket = match socket() {
+        Ok(socket) => socket,
+        Err(code) => return code,
+    };
+    match session_host::serve_session(&socket, id, Duration::from_secs(1800)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("orbit __session-host: {} ({})", error.message, error.code);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(all(unix, feature = "script")))]
+fn run_session_host(_id: &str) -> ExitCode {
+    eprintln!("orbit __session-host: script support is not enabled in this build");
+    ExitCode::FAILURE
 }
 
 #[cfg(unix)]
@@ -81,8 +857,12 @@ fn call(tool: &str, json: &str) -> ExitCode {
         Ok(socket) => socket,
         Err(code) => return code,
     };
-    let outcome = Client::connect(&socket, "orbit call", env!("CARGO_PKG_VERSION"))
-        .and_then(|client| client.call(found.name, arguments, found.timeout()));
+    let outcome = if found.name == "script" {
+        call_script_local(&socket, &arguments)
+    } else {
+        Client::connect(&socket, "orbit call", env!("CARGO_PKG_VERSION"))
+            .and_then(|client| client.call(found.name, arguments, found.timeout()))
+    };
     match outcome {
         Ok(answer) => {
             println!(
@@ -96,6 +876,85 @@ fn call(tool: &str, json: &str) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(all(unix, feature = "script"))]
+fn call_script_local(
+    socket: &std::path::Path,
+    arguments: &Value,
+) -> Result<Value, protocol::Error> {
+    let code = arguments
+        .get("code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            protocol::Error::new(
+                protocol::code::BAD_REQUEST,
+                "script requires a string `code` argument.",
+            )
+        })?
+        .to_string();
+    let session = match arguments.get("session") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::String(_)) => None,
+        Some(_) => {
+            return Err(protocol::Error::new(
+                protocol::code::BAD_REQUEST,
+                "`session` must be a string.",
+            ));
+        }
+    };
+    let reset = match arguments.get("reset") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(protocol::Error::new(
+                protocol::code::BAD_REQUEST,
+                "`reset` must be a boolean.",
+            ));
+        }
+    };
+    let timeout_ms = match arguments.get("timeout_ms") {
+        None | Some(Value::Null) => DEFAULT_TIMEOUT_MS,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| {
+                protocol::Error::new(
+                    protocol::code::BAD_REQUEST,
+                    "`timeout_ms` must be a positive integer.",
+                )
+            })?
+            .clamp(100, MAX_TIMEOUT_MS),
+    };
+    let req = ScriptRequest {
+        code,
+        session: session.clone(),
+        reset,
+        timeout_ms,
+    };
+    let out = match session {
+        Some(id) => session_host::run_in_session(socket, &id, req)?,
+        None => {
+            let client = Arc::new(Client::connect(
+                socket,
+                "orbit call",
+                env!("CARGO_PKG_VERSION"),
+            )?);
+            SessionManager::new().run(client, req)?
+        }
+    };
+    Ok(out.to_tool_value())
+}
+
+#[cfg(all(unix, not(feature = "script")))]
+fn call_script_local(
+    _socket: &std::path::Path,
+    _arguments: &Value,
+) -> Result<Value, protocol::Error> {
+    Err(protocol::Error::new(
+        protocol::code::NOT_YET,
+        "script support is not enabled in this build",
+    ))
 }
 
 #[cfg(unix)]
@@ -122,7 +981,153 @@ fn list() -> ExitCode {
 }
 
 #[cfg(not(unix))]
+fn run_import_cli(_args: &[&str]) -> ExitCode {
+    unsupported()
+}
+
+#[cfg(not(unix))]
 fn unsupported() -> ExitCode {
     eprintln!("orbit: Orbit runs on macOS");
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_import_list_flags() {
+        assert_eq!(
+            parse_import_args(&["list"]),
+            Ok(ImportCommand::List {
+                data_path: None,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_import_args(&["list", "--data-path", "/tmp/chrome", "--json"]),
+            Ok(ImportCommand::List {
+                data_path: Some("/tmp/chrome".into()),
+                json: true,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_multi_browser_blocks_only_and_target() {
+        let cmd = parse_import_args(&[
+            "--browser",
+            "chrome",
+            "--profile",
+            "Default",
+            "Profile 1",
+            "--browser",
+            "edge",
+            "--data-path",
+            "/tmp/edge",
+            "--only",
+            "cookies,bookmarks",
+            "--target",
+            "new-space",
+            "--json",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            cmd,
+            ImportCommand::Run {
+                blocks: vec![
+                    BrowserBlock {
+                        browser: "chrome".into(),
+                        profiles: vec!["Default".into(), "Profile 1".into()],
+                        data_path: None,
+                    },
+                    BrowserBlock {
+                        browser: "edge".into(),
+                        profiles: Vec::new(),
+                        data_path: Some("/tmp/edge".into()),
+                    },
+                ],
+                cookies: true,
+                bookmarks: true,
+                history: false,
+                extensions: false,
+                placement: "new-space".into(),
+                json: true,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_import_flags() {
+        assert!(parse_import_args(&["--profile", "Default"]).is_err());
+        assert!(parse_import_args(&["--browser", "chrome", "--only", "passwords"]).is_err());
+        assert!(parse_import_args(&["--browser", "chrome", "--target", "space:abc"]).is_err());
+    }
+
+    #[test]
+    fn parses_run_flags_and_sources() {
+        assert_eq!(
+            parse_run_args(&[]),
+            Ok(RunCommand::Exec {
+                source: RunSource::Stdin,
+                session: None,
+                reset: false,
+                timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_run_args(&[
+                "-e",
+                "1 + 2",
+                "--session",
+                "work",
+                "--reset",
+                "--timeout-ms",
+                "5000",
+                "--json"
+            ]),
+            Ok(RunCommand::Exec {
+                source: RunSource::Eval("1 + 2".into()),
+                session: Some("work".into()),
+                reset: true,
+                timeout_ms: 5000,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_run_args(&["workflow.js"]),
+            Ok(RunCommand::Exec {
+                source: RunSource::File("workflow.js".into()),
+                session: None,
+                reset: false,
+                timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
+                json: false,
+            })
+        );
+        assert_eq!(parse_run_args(&["--help"]), Ok(RunCommand::Help));
+        assert!(parse_run_args(&["-e", "1", "file.js"]).is_err());
+        assert!(parse_run_args(&["--timeout-ms", "nope"]).is_err());
+        assert!(parse_run_args(&["--session"]).is_err());
+    }
+
+    #[test]
+    fn parses_session_subcommands() {
+        assert_eq!(parse_session_args(&[]), Ok(SessionCommand::Help));
+        assert_eq!(
+            parse_session_args(&["list"]),
+            Ok(SessionCommand::List { json: false })
+        );
+        assert_eq!(
+            parse_session_args(&["list", "--json"]),
+            Ok(SessionCommand::List { json: true })
+        );
+        assert_eq!(
+            parse_session_args(&["close", "s1"]),
+            Ok(SessionCommand::Close { id: "s1".into() })
+        );
+        assert!(parse_session_args(&["close"]).is_err());
+        assert!(parse_session_args(&["bogus"]).is_err());
+    }
 }

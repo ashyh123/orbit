@@ -896,6 +896,15 @@ fn row_height(compact: bool) -> f32 {
     }
 }
 
+/// Width of an anchored command bar over the top toolbar's address pill:
+/// keeps the pill's full width on wide windows, expands up to `COMPACT_WIDTH`
+/// on narrow ones, and never overflows the viewport's right edge.
+fn anchored_bar_width(field: f32, anchor_x: f32, viewport_width: f32, out: f32) -> f32 {
+    let max_right = (viewport_width - anchor_x - 12.).max(field);
+    let grown = field.max(COMPACT_WIDTH).min(max_right);
+    (field + (grown - field) * out).max(field)
+}
+
 impl Focusable for CommandBar {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.focus_handle(cx)
@@ -1001,14 +1010,25 @@ impl Render for CommandBar {
             }
         }
 
-        // Over the address field it has the field's corners and grows from
-        // the field's width to its own, never narrower than the field.
-        let radius = if compact { 10. } else { 14. };
-        let width = match self.anchor {
-            Some((_, field)) => {
-                let grown = field.max(COMPACT_WIDTH);
-                px((field + (grown - field) * out).max(field))
+        // Over the address field it matches the top address pill's rounded
+        // shape when collapsed and transitions to a crisp dropdown card when
+        // suggestions open.
+        let radius = if compact {
+            if list_height > 0.25 {
+                12.
+            } else {
+                16.
             }
+        } else {
+            14.
+        };
+        let width = match self.anchor {
+            Some((anchor, field)) => px(anchored_bar_width(
+                field,
+                f32::from(anchor.x),
+                f32::from(size.width),
+                out,
+            )),
             None => px(600.).min(size.width * 0.9),
         };
         let origin = match self.anchor {
@@ -1246,5 +1266,16 @@ mod tests {
             ..settings::Settings::default()
         };
         assert!(!asks_engine("rust borrow checker", &off, false));
+    }
+
+    #[test]
+    fn anchored_bar_width_respects_field_and_viewport_right_edge() {
+        // Wide top address bar keeps its full width without shrinking.
+        assert_eq!(anchored_bar_width(720., 340., 1440., 1.), 720.);
+        // Narrow address bar expands up to COMPACT_WIDTH when room allows.
+        assert_eq!(anchored_bar_width(240., 340., 1440., 1.), COMPACT_WIDTH);
+        // Very tight viewport clamps to the right margin (12px) and never shrinks below field.
+        assert_eq!(anchored_bar_width(240., 340., 700., 1.), 348.);
+        assert_eq!(anchored_bar_width(240., 340., 500., 1.), 240.);
     }
 }

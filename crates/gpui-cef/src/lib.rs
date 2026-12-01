@@ -60,9 +60,39 @@ pub use page::{
 };
 pub use panics::guard;
 pub use platform::{
-    engine_version, floats_videos, init, profile_ready, saves_passwords, EphemeralStore, Runtime,
-    Webview,
+    engine_version, floats_videos, init, profile_ready, saves_passwords, EphemeralStore,
+    OsrFrameHandle, RendererBridge, Runtime, Webview,
 };
+
+/// Raw UTF-8 JSON payload returned from a single renderer frame over
+/// [`RendererBridge`].
+#[derive(Debug, Clone)]
+pub struct FramePayload {
+    pub frame_id: String,
+    pub is_main: bool,
+    pub url: String,
+    pub bytes: Vec<u8>,
+}
+
+/// An encoded screenshot captured from an off-screen rendered webview frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedImage {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A console message captured from a web page via CEF's native
+/// `DisplayHandler::on_console_message` callback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsoleLogEntry {
+    pub level: String,
+    pub text: String,
+    pub source: String,
+    pub line: i32,
+    pub timestamp: f64,
+}
 
 /// Controls Chromium's extension system. Needs
 /// [`RuntimeOptions::extensions_enabled`]. Every function here blocks until
@@ -72,12 +102,12 @@ pub mod extensions {
 }
 
 /// A page's DevTools, for reading and driving it from code over the private
-/// pipe (see [`RuntimeOptions::extensions_enabled`]). A [`devtools::Session`]
-/// is attached to one page by its [`Webview::target_id`]; every call blocks
-/// until Chromium answers, so keep them off the main thread.
+/// pipe (see [`RuntimeOptions::extensions_enabled`]) or directly per-tab via
+/// [`devtools::DevToolsFfi`]. Every call blocks until Chromium answers, so keep
+/// them off the main thread.
 pub mod devtools {
     pub use crate::devtools_router::Event;
-    pub use crate::platform::devtools::Session;
+    pub use crate::platform::devtools::{call_session, events_for_session, DevToolsFfi, Session};
 }
 
 /// A step of page zoom, as Chrome's Cmd-+, Cmd-- and Cmd-0 take it.

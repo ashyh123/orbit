@@ -201,7 +201,7 @@
       enumerable: true,
     });
 
-    defineProperty(window, '__orbitDisplayCapture', {
+    defineProperty(window, Symbol.for('gpui.bridge.dc'), {
       __proto__: null,
       value: reply => {
         // The page can call this too, so a reply counts only with the token,

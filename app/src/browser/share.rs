@@ -41,7 +41,7 @@ use super::{
     BrowserWindow,
 };
 use crate::{
-    page_channel::{is_page_id, open_envelope, origin_of, reply_script},
+    page_channel::{is_page_id, open_envelope, origin_of, symbol_reply_script},
     screen_capture::{self, Source, SourceKind},
     style::*,
     url::display_host,
@@ -49,7 +49,7 @@ use crate::{
 
 /// What the script's messages start with, among a page's.
 pub(super) const PREFIX: &str = "orbit-share:";
-const RECEIVER: &str = "__orbitDisplayCapture";
+const RECEIVER: &str = "gpui.bridge.dc";
 /// How long a chosen source waits for the page to start capturing it.
 const TICKET_LIFETIME: Duration = Duration::from_secs(10);
 /// How long an armed ticket waits for the engine to report the script's
@@ -270,7 +270,7 @@ pub(super) struct Sharing {
 /// Answers a script's hello with its token.
 fn say_hello(webview: &Entity<Webview>, origin: &str, cx: &mut App) {
     let token = open_channel(webview, origin, cx);
-    let reply = reply_script(RECEIVER, &json!({ "token": token }));
+    let reply = symbol_reply_script(RECEIVER, &json!({ "token": token }));
     webview.read(cx).eval(&reply);
 }
 
@@ -282,7 +282,9 @@ fn reply_to_share(webview: &Entity<Webview>, mut reply: Value, cx: &mut App) {
         return;
     };
     reply["token"] = Value::String(open_channel(webview, &origin, cx));
-    webview.read(cx).eval(&reply_script(RECEIVER, &reply));
+    webview
+        .read(cx)
+        .eval(&symbol_reply_script(RECEIVER, &reply));
 }
 
 /// See [`super::page_events::wants_a_tab`].

@@ -1,0 +1,182 @@
+{
+  "meta": {
+    "git_sha": "570a0ca",
+    "timestamp": "2026-11-30T23:47:36Z",
+    "macos_version": "27.0.1",
+    "arch": "arm64",
+    "bundle": "/Users/ashyh666/.gemini/antigravity/scratch/orbit/target/bundle/orbit-browser.app",
+    "orbit_cli_version": "orbit 0.1.5",
+    "warmup": 2,
+    "runs": 5
+  },
+  "metrics": {
+    "mcp_first_open": {
+      "runs": 1,
+      "p50_ms": 213.56,
+      "p95_ms": 213.56,
+      "min_ms": 213.56,
+      "max_ms": 213.56,
+      "samples_ms": [
+        213.56
+      ],
+      "payload_bytes_p50": 149,
+      "est_tokens_p50": 37
+    },
+    "open_basic": {
+      "runs": 5,
+      "p50_ms": 58.34,
+      "p95_ms": 89.49,
+      "min_ms": 49.63,
+      "max_ms": 97.12,
+      "samples_ms": [
+        58.34,
+        58.97,
+        97.12,
+        49.63,
+        58.14
+      ],
+      "payload_bytes_p50": 150,
+      "est_tokens_p50": 37
+    },
+    "snapshot_basic": {
+      "runs": 5,
+      "p50_ms": 1.93,
+      "p95_ms": 9.86,
+      "min_ms": 1.72,
+      "max_ms": 11.58,
+      "samples_ms": [
+        11.58,
+        1.93,
+        3.01,
+        1.89,
+        1.72
+      ],
+      "payload_bytes_p50": 361,
+      "est_tokens_p50": 90
+    },
+    "snapshot_large": {
+      "runs": 5,
+      "p50_ms": 146.06,
+      "p95_ms": 290.8,
+      "min_ms": 117.87,
+      "max_ms": 324.65,
+      "samples_ms": [
+        324.65,
+        155.42,
+        146.06,
+        124.37,
+        117.87
+      ],
+      "payload_bytes_p50": 332,
+      "est_tokens_p50": 83
+    },
+    "click_only": {
+      "runs": 5,
+      "p50_ms": 77.99,
+      "p95_ms": 98.46,
+      "min_ms": 19.44,
+      "max_ms": 100.21,
+      "samples_ms": [
+        91.5,
+        100.21,
+        65.42,
+        77.99,
+        19.44
+      ]
+    },
+    "click_and_type": {
+      "runs": 5,
+      "p50_ms": 98.02,
+      "p95_ms": 145.17,
+      "min_ms": 89.83,
+      "max_ms": 150.8,
+      "samples_ms": [
+        98.02,
+        122.64,
+        150.8,
+        97.93,
+        89.83
+      ]
+    },
+    "screenshot_viewport": {
+      "runs": 5,
+      "p50_ms": 10.91,
+      "p95_ms": 14.7,
+      "min_ms": 10.45,
+      "max_ms": 15.36,
+      "samples_ms": [
+        15.36,
+        12.07,
+        10.45,
+        10.91,
+        10.79
+      ],
+      "payload_bytes_p50": 57289,
+      "est_tokens_p50": 14322
+    },
+    "e2e_form_flow": {
+      "runs": 5,
+      "p50_ms": 202.79,
+      "p95_ms": 217.77,
+      "min_ms": 161.32,
+      "max_ms": 218.44,
+      "samples_ms": [
+        218.44,
+        202.79,
+        161.32,
+        196.21,
+        215.08
+      ],
+      "payload_bytes_p50": 1441,
+      "est_tokens_p50": 360
+    },
+    "e2e_form_flow_batch": {
+      "runs": 5,
+      "p50_ms": 214.13,
+      "p95_ms": 234.47,
+      "min_ms": 120.37,
+      "max_ms": 236.96,
+      "samples_ms": [
+        224.53,
+        120.37,
+        236.96,
+        184.14,
+        214.13
+      ],
+      "payload_bytes_p50": 1133,
+      "est_tokens_p50": 283
+    },
+    "snapshot_diff": {
+      "runs": 5,
+      "p50_ms": 19.32,
+      "p95_ms": 22.19,
+      "min_ms": 1.39,
+      "max_ms": 22.59,
+      "samples_ms": [
+        20.58,
+        1.39,
+        19.32,
+        22.59,
+        7.22
+      ],
+      "payload_bytes_p50": 306,
+      "est_tokens_p50": 76
+    },
+    "concurrent_4_tabs": {
+      "runs": 5,
+      "p50_ms": 11.15,
+      "p95_ms": 27.49,
+      "min_ms": 2.57,
+      "max_ms": 29.33,
+      "samples_ms": [
+        29.33,
+        11.15,
+        4.07,
+        2.57,
+        20.11
+      ],
+      "payload_bytes_p50": 1024,
+      "est_tokens_p50": 256
+    }
+  }
+}

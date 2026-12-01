@@ -146,20 +146,36 @@ const showAgents = ({ agents: on }, spaces, tool) => {
   }));
 };
 
-orbit.listen(({ settings, choices, defaultBrowser, openAtLogin, savesPasswords, usageCounts, error, sites, spaces, agentSpaces, agentTool: tool }) => {
+orbit.listen((message) => {
+  if (message.openTab) {
+    wantedTab = null;
+    showTab(message.openTab);
+    return;
+  }
+  if (message.import) {
+    handleImportMessage(message.import);
+    return;
+  }
+  if (message.safari) {
+    handleSafariMessage(message.safari);
+    return;
+  }
+  const { settings, choices, defaultBrowser, openAtLogin, savesPasswords, usageCounts, error, sites, spaces, agentSpaces, agentTool: tool } = message;
   // Word of the spaces alone: one was added, renamed or removed.
   if (!settings && spaces) {
     if (current) showRoutes(current, spaces);
+    updateImportSpaces(spaces);
     return;
   }
-  const message = element('error');
-  message.hidden = !error;
-  message.textContent = error ?? '';
+  const messageEl = element('error');
+  messageEl.hidden = !error;
+  messageEl.textContent = error ?? '';
   if (!settings) return;
   current = settings;
   showEngines(settings, choices.engines);
   showKeywords(settings);
   showRoutes(settings, spaces ?? []);
+  updateImportSpaces(spaces ?? []);
   showChoices(settings, choices);
   showIcons(settings, choices.app_icons);
   showSites(sites ?? []);
@@ -174,6 +190,7 @@ orbit.listen(({ settings, choices, defaultBrowser, openAtLogin, savesPasswords, 
     : 'Links from other apps open somewhere else.';
   element('default-browser').disabled = defaultBrowser;
   element('passwords-row').hidden = !savesPasswords;
+  element('import-passwords-hint').hidden = !savesPasswords;
   // Only an official release can send them; elsewhere there is nothing to turn on.
   element('usage-row').hidden = !usageCounts;
   // Asked of macOS each time, since System Settings can change it too.
@@ -255,6 +272,303 @@ orbit.confirmed(element('clear'), 'Really clear?', async () => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Import from another browser (Settings › Import tab)
+// ---------------------------------------------------------------------------
+const IMPORT_PRIORITY = ['arc', 'chrome', 'ego-lite', 'safari', 'dia', 'brave', 'edge', 'firefox', 'zen', 'custom'];
+let importScanned = false;
+let importRunning = false;
+let importSources = [];
+let importSelected = new Set();
+let importCustomDirs = [];
+let importShowMore = false;
+let importSafariOpen = false;
+let importCreatedSpaceId = null;
+
+const importPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const isPngDataUrl = (icon) => typeof icon === 'string' && icon.startsWith('data:image/png;base64,');
+
+const describeSource = (source) => {
+  const parts = [];
+  if (source.spaces > 0) parts.push(importPlural(source.spaces, 'space', 'spaces'));
+  if (source.bookmarks > 0) parts.push(importPlural(source.bookmarks, 'bookmark', 'bookmarks'));
+  if (source.history) parts.push('history');
+  if (source.cookies) parts.push('cookies');
+  if (source.extensions > 0) parts.push(importPlural(source.extensions, 'ext', 'ext'));
+  return parts.join(' · ') || 'No data found';
+};
+
+const updateImportSpaces = (spaces) => {
+  const select = element('import-placement');
+  if (!select) return;
+  const previous = select.value;
+  const options = [
+    option('current', 'Current Space'),
+    option('new-space', 'New Space per profile (isolated sign-ins)'),
+  ];
+  for (const { id, name } of spaces) {
+    options.push(option(`space:${id}`, `Existing Space: ${name || 'Untitled'}`));
+  }
+  select.replaceChildren(...options);
+  if ([...select.options].some((o) => o.value === previous)) {
+    select.value = previous;
+  }
+};
+
+const updateImportButton = () => {
+  const anyType = ['cookies', 'bookmarks', 'history', 'extensions']
+    .some((k) => element(`import-opt-${k}`).checked);
+  const count = importSelected.size;
+  element('import-run-btn').disabled = importRunning || count === 0 || !anyType;
+  element('import-selection-note').textContent = count > 0
+    ? `${importPlural(count, 'profile', 'profiles')} selected. Your original browser is never modified.`
+    : 'Your original browser is never modified.';
+};
+
+const renderImportSources = () => {
+  element('import-scanning').hidden = true;
+  const byKey = new Map();
+  for (const source of importSources) {
+    const key = source.key ?? source.browser;
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        key,
+        name: key === 'chrome' ? 'Google Chrome' : source.browser,
+        icon: source.icon,
+        guided: Boolean(source.guided),
+        profiles: [],
+      });
+    }
+    byKey.get(key).profiles.push(source);
+  }
+  const order = (b) => {
+    const idx = IMPORT_PRIORITY.indexOf(b.key);
+    return idx === -1 ? IMPORT_PRIORITY.length : idx;
+  };
+  const groups = [...byKey.values()].sort((a, b) => order(a) - order(b));
+  const primary = groups.filter((g) => IMPORT_PRIORITY.includes(g.key));
+  const extra = groups.filter((g) => !IMPORT_PRIORITY.includes(g.key));
+  const visible = importShowMore ? [...primary, ...extra] : (primary.length ? primary : groups);
+
+  const container = element('import-sources');
+  if (visible.length === 0) {
+    container.replaceChildren(orbit.node('div', 'row', 'No other browsers were found on this Mac.'));
+    element('import-more-row').hidden = true;
+    updateImportButton();
+    return;
+  }
+
+  const nodes = visible.map((group) => {
+    const wrap = orbit.node('div', 'import-browser-group');
+    const head = orbit.node('div', 'import-browser-head');
+    if (isPngDataUrl(group.icon)) {
+      const img = orbit.node('img', 'import-browser-icon');
+      img.src = group.icon;
+      img.alt = '';
+      head.append(img);
+    } else {
+      head.append(orbit.node('span', 'import-browser-initial', group.name.slice(0, 1)));
+    }
+    head.append(orbit.node('span', 'import-browser-name', group.name));
+    if (group.guided) {
+      const btn = orbit.node('button', '', importSafariOpen ? 'Hide Guide' : 'Import .zip…');
+      btn.type = 'button';
+      btn.onclick = () => {
+        importSafariOpen = !importSafariOpen;
+        element('import-safari-guide').hidden = !importSafariOpen;
+        renderImportSources();
+      };
+      head.append(btn);
+      wrap.append(head);
+      return wrap;
+    }
+    if (group.profiles.some((p) => p.permissionDenied)) {
+      head.append(orbit.node('span', 'badge', 'Permission needed'));
+      const btn = orbit.node('button', '', 'Open Privacy Settings…');
+      btn.type = 'button';
+      btn.onclick = () => orbit.send('import-open-privacy');
+      head.append(btn);
+      wrap.append(head);
+      const hint = orbit.node('div', 'import-profile-list');
+      hint.append(orbit.node('p', 'note', 'macOS blocked reading this browser\'s data. Grant Full Disk Access to Orbit Browser in System Settings, then click Rescan.'));
+      wrap.append(hint);
+      return wrap;
+    }
+    head.append(orbit.node('span', 'import-browser-meta', importPlural(group.profiles.length, 'profile', 'profiles')));
+    wrap.append(head);
+
+    const list = orbit.node('div', 'import-profile-list');
+    for (const source of group.profiles) {
+      const row = orbit.node('label', 'import-profile-row');
+      const box = orbit.node('input');
+      box.type = 'checkbox';
+      box.checked = importSelected.has(source.id);
+      box.disabled = importRunning;
+      box.onchange = () => {
+        if (box.checked) importSelected.add(source.id);
+        else importSelected.delete(source.id);
+        updateImportButton();
+      };
+      row.append(
+        box,
+        orbit.node('span', 'import-profile-title', source.profile),
+        orbit.node('span', 'import-profile-desc', describeSource(source)),
+      );
+      list.append(row);
+    }
+    wrap.append(list);
+    return wrap;
+  });
+
+  container.replaceChildren(...nodes);
+  const moreRow = element('import-more-row');
+  if (extra.length > 0 && primary.length > 0) {
+    moreRow.hidden = false;
+    element('import-more-toggle').textContent = importShowMore
+      ? 'Show fewer browsers'
+      : `Show ${extra.length} more ${extra.length === 1 ? 'browser' : 'browsers'} (${extra.map((g) => g.name).join(', ')})`;
+  } else {
+    moreRow.hidden = true;
+  }
+  updateImportButton();
+};
+
+const renderImportSteps = (steps) => {
+  const icons = { done: '✓', running: '◌', warning: '⚠', error: '✕', pending: '·' };
+  element('import-steps').replaceChildren(...steps.map((step) => {
+    const row = orbit.node('div', 'import-step-row');
+    row.dataset.state = step.state || 'pending';
+    row.append(
+      orbit.node('span', 'import-step-mark', icons[step.state] ?? '·'),
+      orbit.node('span', 'import-step-label', step.label),
+      orbit.node('span', 'import-step-detail', step.detail ?? ''),
+    );
+    return row;
+  }));
+};
+
+const handleImportMessage = (state) => {
+  if (state.sources) {
+    importSources = state.sources;
+    const valid = new Set(importSources.map((s) => s.id));
+    importSelected = new Set([...importSelected].filter((id) => valid.has(id)));
+    renderImportSources();
+    return;
+  }
+  if (state.customSources) {
+    if (state.customDir && !importCustomDirs.includes(state.customDir)) {
+      importCustomDirs.push(state.customDir);
+    }
+    const existing = new Set(importSources.map((s) => s.id));
+    for (const s of state.customSources) {
+      if (!existing.has(s.id)) {
+        importSources.push(s);
+        importSelected.add(s.id);
+      }
+    }
+    renderImportSources();
+    return;
+  }
+  const card = element('import-progress-card');
+  card.hidden = false;
+  if (state.running) {
+    importRunning = true;
+    element('import-error').hidden = true;
+    element('import-summary').hidden = true;
+    element('import-warnings').hidden = true;
+    element('import-done-actions').hidden = true;
+    if (Array.isArray(state.steps)) renderImportSteps(state.steps);
+    renderImportSources();
+    return;
+  }
+  importRunning = false;
+  renderImportSources();
+  if (state.error) {
+    const err = element('import-error');
+    err.hidden = false;
+    err.textContent = `Import failed: ${state.error}`;
+    return;
+  }
+  if (state.done) {
+    const d = state.done;
+    const parts = [];
+    if (d.cookies) parts.push(importPlural(d.cookies, 'cookie', 'cookies'));
+    if (d.spaces) parts.push(importPlural(d.spaces, 'space', 'spaces'));
+    if (d.bookmarks) parts.push(importPlural(d.bookmarks, 'bookmark', 'bookmarks'));
+    if (d.history) parts.push(importPlural(d.history, 'history visit', 'history visits'));
+    if (d.extensions) parts.push(importPlural(d.extensions, 'extension', 'extensions'));
+    const summary = element('import-summary');
+    summary.hidden = false;
+    summary.textContent = parts.length
+      ? `Imported ${parts.join(', ')}.`
+      : 'Nothing new was imported.';
+    const warnings = d.warnings ?? [];
+    element('import-warnings').hidden = warnings.length === 0;
+    element('import-warnings').replaceChildren(...warnings.map((w) => orbit.node('li', '', w)));
+    importCreatedSpaceId = d.createdSpaceId ?? null;
+    element('import-done-actions').hidden = !importCreatedSpaceId;
+    element('import-open-space').hidden = !importCreatedSpaceId;
+  }
+};
+
+const handleSafariMessage = (state) => {
+  const statusEl = element('import-safari-status');
+  const btn = element('import-safari-choose');
+  btn.disabled = Boolean(state.running);
+  if (state.running) {
+    statusEl.textContent = state.step ?? 'Importing Safari export…';
+    return;
+  }
+  if (state.error) {
+    statusEl.textContent = `Failed: ${state.error}`;
+    return;
+  }
+  if (state.done) {
+    const parts = [];
+    if (state.done.bookmarks) parts.push(importPlural(state.done.bookmarks, 'bookmark', 'bookmarks'));
+    if (state.done.history) parts.push(importPlural(state.done.history, 'history visit', 'history visits'));
+    statusEl.textContent = parts.length ? `Imported ${parts.join(', ')}.` : 'Nothing new in that file.';
+    const warnings = state.done.warnings ?? [];
+    element('import-safari-warnings').hidden = warnings.length === 0;
+    element('import-safari-warnings').replaceChildren(...warnings.map((w) => orbit.node('li', '', w)));
+  }
+};
+
+const scanImportSources = () => {
+  importScanned = true;
+  element('import-scanning').hidden = false;
+  orbit.send('import-scan');
+};
+
+element('import-rescan').onclick = () => scanImportSources();
+element('import-pick-folder').onclick = () => orbit.send('import-pick-folder');
+element('import-more-toggle').onclick = () => {
+  importShowMore = !importShowMore;
+  renderImportSources();
+};
+element('import-safari-choose').onclick = () => orbit.send('import-safari');
+element('import-open-passwords').onclick = () => orbit.send('passwords');
+element('import-open-space').onclick = () => {
+  if (importCreatedSpaceId) orbit.send('import-open-space', { spaceId: importCreatedSpaceId });
+};
+for (const key of ['cookies', 'bookmarks', 'history', 'extensions']) {
+  element(`import-opt-${key}`).onchange = updateImportButton;
+}
+element('import-run-btn').onclick = () => {
+  if (importRunning || importSelected.size === 0) return;
+  importRunning = true;
+  updateImportButton();
+  orbit.send('import-run', {
+    sources: [...importSelected],
+    customDirs: importCustomDirs,
+    cookies: element('import-opt-cookies').checked,
+    bookmarks: element('import-opt-bookmarks').checked,
+    history: element('import-opt-history').checked,
+    extensions: element('import-opt-extensions').checked,
+    placement: element('import-placement').value,
+  });
+};
+
 // The tabs across the top: one pane shows at a time, and the address keeps
 // which, so a reload comes back to it. A tab that is hidden, such as Agents
 // while agents are off, can't be the one.
@@ -273,6 +587,7 @@ const showTab = (name, remember = true) => {
   }
   document.querySelector('.panes').scrollTop = 0;
   if (remember) history.replaceState(null, '', `#${tab.dataset.tab}`);
+  if (tab.dataset.tab === 'import' && !importScanned) scanImportSources();
 };
 // Shows or hides a tab's button. The Agents tab, hidden while it is showing,
 // gives way to Experimental, where its switch is. The address's tab is

@@ -2,7 +2,7 @@
 //! the menus do to it, and the match count in the find bar. The strips above
 //! the page are in `page_requests`.
 
-use std::path::PathBuf;
+use std::{cell::RefCell, path::PathBuf};
 
 use gpui::{div, prelude::*, rgba, AnyElement, ClipboardItem, Context, Div, Window, WindowHandle};
 use gpui_cef::{
@@ -16,6 +16,23 @@ use crate::{actions::*, style::*};
 const MAX_SUGGESTIONS: usize = 5;
 /// The first command id of the suggestions, which take one id each.
 const FIRST_SUGGESTION: u32 = 100;
+/// The first command id for "Move to Space" submenu items (below extension
+/// menus' `FIRST_COMMAND = 1000`).
+const FIRST_MOVE_SPACE: u32 = 200;
+const MAX_MOVE_SPACES: usize = 64;
+
+thread_local! {
+    /// Target spaces `(space_id, space_name)` other than the active space,
+    /// kept in a thread-local because CEF builds context menus via a plain
+    /// function on the main thread.
+    static MOVE_SPACE_TARGETS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Updates the target spaces offered under the page right-click "Move to Space"
+/// submenu. Empty in private/agent windows or when only one space exists.
+pub(super) fn set_move_space_targets(targets: Vec<(u64, String)>) {
+    MOVE_SPACE_TARGETS.with(|slot| *slot.borrow_mut() = targets);
+}
 /// How much of a selection is put in a search, and in the menu's label for it.
 const MAX_SEARCH: usize = 1000;
 const MAX_SEARCH_LABEL: usize = 28;
@@ -52,6 +69,8 @@ enum Command {
     CopyLinkToHighlight,
     /// Replace the misspelled word with this one of its suggestions.
     Suggestion(usize),
+    /// Move this page's tab into another space from `MOVE_SPACE_TARGETS`.
+    MoveToSpace(usize),
 }
 
 impl Command {
@@ -83,10 +102,15 @@ impl Command {
             Self::AddToDictionary => 10,
             Self::CopyLinkToHighlight => 11,
             Self::Suggestion(index) => FIRST_SUGGESTION + index as u32,
+            Self::MoveToSpace(index) => FIRST_MOVE_SPACE + index as u32,
         }
     }
 
     fn from_id(id: u32) -> Option<Self> {
+        if id >= FIRST_MOVE_SPACE {
+            let index = (id - FIRST_MOVE_SPACE) as usize;
+            return (index < MAX_MOVE_SPACES).then_some(Self::MoveToSpace(index));
+        }
         if id >= FIRST_SUGGESTION {
             let index = (id - FIRST_SUGGESTION) as usize;
             return (index < MAX_SUGGESTIONS).then_some(Self::Suggestion(index));
@@ -251,6 +275,21 @@ fn page_entries(target: &ContextTarget) -> Vec<MenuEntry> {
 /// page offers.
 pub(super) fn context_menu(target: &ContextTarget) -> Vec<MenuEntry> {
     let mut menu = private_context_menu(target);
+    let move_items: Vec<MenuEntry> = MOVE_SPACE_TARGETS.with(|slot| {
+        slot.borrow()
+            .iter()
+            .take(MAX_MOVE_SPACES)
+            .enumerate()
+            .map(|(index, (_, name))| Command::MoveToSpace(index).entry(menu_text(name)))
+            .collect()
+    });
+    if !move_items.is_empty() {
+        menu.push(MenuEntry::Separator);
+        menu.push(MenuEntry::Submenu {
+            label: "Move to Space".into(),
+            items: move_items,
+        });
+    }
     let extensions = super::extensions::context_menu_items(target);
     if !extensions.is_empty() {
         menu.push(MenuEntry::Separator);
@@ -443,6 +482,15 @@ impl BrowserWindow {
             Command::Suggestion(index) => {
                 if let (Some(page), Some(word)) = (page, target.suggestions.get(index)) {
                     page.read(cx).replace_misspelling(word);
+                }
+            }
+            Command::MoveToSpace(index) => {
+                let space_id =
+                    MOVE_SPACE_TARGETS.with(|slot| slot.borrow().get(index).map(|(id, _)| *id));
+                if let Some(target_idx) =
+                    space_id.and_then(|id| self.spaces.iter().position(|space| space.id == id))
+                {
+                    self.move_tab_to_space(tab_id, target_idx, window, cx);
                 }
             }
         }
@@ -851,5 +899,38 @@ mod tests {
         assert!(
             window_title(Some(&"x".repeat(500)), false).chars().count() <= MAX_WINDOW_TITLE + 1
         );
+    }
+
+    #[test]
+    fn page_context_menu_offers_move_to_space_submenu_when_targets_exist() {
+        struct ResetTargets;
+        impl Drop for ResetTargets {
+            fn drop(&mut self) {
+                set_move_space_targets(Vec::new());
+            }
+        }
+        let _reset = ResetTargets;
+        set_move_space_targets(vec![(10, "Work & Ops".into()), (20, "Reading".into())]);
+        let entries = context_menu(&page());
+        let submenu = entries.iter().find_map(|entry| match entry {
+            MenuEntry::Submenu { label, items } if label == "Move to Space" => Some(items),
+            _ => None,
+        });
+        let items = submenu.expect("Move to Space submenu should be present");
+        assert_eq!(items.len(), 2);
+        match &items[0] {
+            MenuEntry::Item { command, label, .. } => {
+                assert_eq!(label, "Work && Ops");
+                assert_eq!(Command::from_id(*command), Some(Command::MoveToSpace(0)));
+            }
+            other => panic!("unexpected entry: {other:?}"),
+        }
+        match &items[1] {
+            MenuEntry::Item { command, label, .. } => {
+                assert_eq!(label, "Reading");
+                assert_eq!(Command::from_id(*command), Some(Command::MoveToSpace(1)));
+            }
+            other => panic!("unexpected entry: {other:?}"),
+        }
     }
 }

@@ -14,9 +14,8 @@
 //! - [`page`]: reading a page and acting in it, over DevTools.
 //!
 //! What is built so far: the socket, the agent's window, the tools that work
-//! in it, and going into those of the person's spaces they have opened to
-//! agents. Taking over the person's own windows is not built: `take_over` is
-//! left out of the tool list.
+//! in it, going into those of the person's spaces they have opened to agents,
+//! and taking over the person's own windows via `take_over`.
 
 pub mod access;
 pub mod page;
@@ -39,9 +38,10 @@ use orbit_agent::protocol::{self, code, Error, Reply, Request, PROTOCOL};
 use serde_json::{json, Value};
 
 use self::{
-    access::{Access, Level},
+    access::{Access, AccessCache, Level},
     server::{Inbound, Replies, Serving},
 };
+use crate::browser::Keep;
 
 /// One agent, for as long as its connection lasts.
 struct Agent {
@@ -49,18 +49,24 @@ struct Agent {
     /// Who it says it is, once it has said hello. Its own word, so shown,
     /// never trusted.
     name: Option<String>,
-    /// Its window, once it has opened something. It stays when the agent
-    /// leaves, so what it did can be looked at.
+    /// Its host window, once it has opened something or claimed a space.
     window: Option<WindowHandle<crate::browser::BrowserWindow>>,
+    /// The Space ID inside `window` controlled by this agent (either a task
+    /// space created by `open`, or a user space claimed via `take_over`).
+    /// `None` only for a fallback standalone agent window.
+    space_id: Option<u64>,
+    /// Whether `space_id` is an existing user space attached via `take_over`,
+    /// rather than a task-created space or fallback standalone window.
+    claimed_user_space: bool,
     /// The refs of its latest snapshot of each tab.
     refs: HashMap<u64, tools::TabRefs>,
-    /// The person closed its window, which stops it for good.
+    /// The person closed its space or window, which stops it for good.
     stopped: bool,
-    /// Which of the person's spaces its window is in, and on what terms:
+    /// Which of the person's spaces its workspace is in, and on what terms:
     /// `None` in the Agents space.
     in_space: Option<(u64, Entry)>,
-    /// What its next call is told instead of being done: why its window was
-    /// sent back to the Agents space.
+    /// What its next call is told instead of being done: why its workspace was
+    /// sent back to the Agents space or detached.
     notice: Option<Error>,
     /// Ends when the agent goes, or is sent out of a space, so that what its
     /// calls still had on the way is not done.
@@ -128,6 +134,7 @@ struct Agents {
     serving: Option<Serving>,
     agents: HashMap<u64, Agent>,
     inbound: mpsc::UnboundedSender<Inbound>,
+    access: AccessCache,
 }
 
 impl Global for Agents {}
@@ -139,6 +146,7 @@ pub fn init(cx: &mut App) {
         serving: None,
         agents: HashMap::new(),
         inbound,
+        access: AccessCache::default(),
     });
     cx.spawn(async move |cx| {
         while let Some(message) = received.next().await {
@@ -178,8 +186,28 @@ pub fn apply_setting(cx: &mut App) {
             }
             // Dropping them ends what any of their calls had on the way.
             let gone: Vec<Agent> = agents.agents.drain().map(|(_, agent)| agent).collect();
-            for window in gone.iter().filter_map(|agent| agent.window) {
-                window.update(cx, |this, _, cx| this.agent_left(cx)).ok();
+            for agent in &gone {
+                if let Some(window) = agent.window {
+                    if let Some(space_id) = agent.space_id {
+                        let targets = window
+                            .read(cx)
+                            .ok()
+                            .map(|this| this.agent_tab_targets(Some(space_id), cx))
+                            .unwrap_or_default();
+                        for target in targets {
+                            page::Page::detach_and_evict(&target);
+                        }
+                        window
+                            .update(cx, |this, win, cx| {
+                                this.finish_agent_space(space_id, Keep::None, false, win, cx);
+                            })
+                            .ok();
+                    } else {
+                        window
+                            .update(cx, |this, win, cx| this.agent_close_window(win, cx))
+                            .ok();
+                    }
+                }
             }
             drop(gone);
             log::info!("agents: stopped listening");
@@ -209,6 +237,8 @@ fn receive(message: Inbound, cx: &mut App) {
                     replies,
                     name: None,
                     window: None,
+                    space_id: None,
+                    claimed_user_space: false,
                     refs: HashMap::new(),
                     stopped: false,
                     in_space: None,
@@ -221,9 +251,29 @@ fn receive(message: Inbound, cx: &mut App) {
             if let Some(agent) = cx.global_mut::<Agents>().agents.remove(&connection) {
                 let name = agent.name.as_deref().unwrap_or("An agent");
                 log::info!("agents: {name} left");
-                // Its window stays, and says it has finished.
+                // Finish any controlled space (auto-destroys empty task spaces
+                // or cleanly detaches from claimed user spaces); close fallback
+                // standalone agent windows.
                 if let Some(window) = agent.window {
-                    window.update(cx, |this, _, cx| this.agent_left(cx)).ok();
+                    if let Some(space_id) = agent.space_id {
+                        let targets = window
+                            .read(cx)
+                            .ok()
+                            .map(|this| this.agent_tab_targets(Some(space_id), cx))
+                            .unwrap_or_default();
+                        for target in targets {
+                            page::Page::detach_and_evict(&target);
+                        }
+                        window
+                            .update(cx, |this, win, cx| {
+                                this.finish_agent_space(space_id, Keep::None, false, win, cx);
+                            })
+                            .ok();
+                    } else {
+                        window
+                            .update(cx, |this, win, cx| this.agent_close_window(win, cx))
+                            .ok();
+                    }
                 }
             }
         }
@@ -335,24 +385,46 @@ fn clean_name(name: &str) -> String {
 /// The spaces agents may use. The Agents space is always there; the
 /// person's own spaces only at the level they chose for each.
 fn spaces(connection: u64, cx: &mut App) -> Value {
-    // Which of them its window is in now, if it has a window.
-    let window = cx
+    // Which of them its workspace is in now, if it has one.
+    let (window, space_id) = cx
         .global::<Agents>()
         .agents
         .get(&connection)
-        .and_then(|agent| agent.window);
+        .map(|agent| (agent.window, agent.space_id))
+        .unwrap_or((None, None));
     let current = window
-        .and_then(|window| window.update(cx, |this, _, _| this.agent_space()).ok())
+        .and_then(|window| {
+            window
+                .update(cx, |this, _, _| this.agent_space(space_id))
+                .ok()
+        })
         .flatten();
-    let access = Access::load();
-    let mut listed = vec![json!({ "id": "agents", "name": "Agents", "level": "allowed" })];
+    let ownership_by_id: HashMap<u64, &'static str> = crate::browser::frontmost_window(cx)
+        .and_then(|win| win.read(cx).ok().map(|this| this.all_spaces_info()))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, _, ownership, _, _)| (id, ownership.as_str()))
+        .collect();
+    let access = cx.global_mut::<Agents>().access.get().clone();
+    let mut listed = vec![json!({
+        "id": "agents",
+        "name": "Agents",
+        "level": "allowed",
+        "ownership": "agent",
+    })];
     let mut lines = vec!["- Agents (yours; signed in nowhere)".to_string()];
     for (id, name) in crate::browser::space_names(cx) {
         let level = access.level(id);
         if level == Level::NoAccess {
             continue;
         }
-        listed.push(json!({ "id": id.to_string(), "name": name, "level": level.as_str() }));
+        let ownership = ownership_by_id.get(&id).copied().unwrap_or("user");
+        listed.push(json!({
+            "id": id.to_string(),
+            "name": name,
+            "level": level.as_str(),
+            "ownership": ownership,
+        }));
         let how = match level {
             Level::Ask => "asks the person first",
             _ => "allowed",
@@ -403,10 +475,27 @@ pub(crate) fn note_space(connection: u64, space: Option<(u64, Entry)>, cx: &mut 
     }
 }
 
+/// Called when the user manually closes/deletes an agent-controlled Space from
+/// Orbit's UI, stopping that agent session for good.
+pub(crate) fn on_agent_space_closed(connection: u64, cx: &mut App) {
+    if !cx.has_global::<Agents>() {
+        return;
+    }
+    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+        agent.stopped = true;
+        agent.window = None;
+        agent.space_id = None;
+        agent.claimed_user_space = false;
+        agent.in_space = None;
+        agent.refs.clear();
+        agent.live.end();
+    }
+}
+
 /// The check every call makes, as it starts and again before it does
-/// anything to a page: whether the space the agent's window is in still
-/// lets it in, at the level it has now. If not, the window goes back to the
-/// Agents space, its tabs in that space close, and the agent is told why.
+/// anything to a page: whether the space the agent is in still lets it in, at
+/// the level it has now. If not, the agent goes back to the Agents space, its
+/// tabs in that space close, and the agent is told why.
 pub(crate) fn check_space(connection: u64, cx: &mut App) -> Result<(), Error> {
     let agent = cx
         .global_mut::<Agents>()
@@ -416,12 +505,12 @@ pub(crate) fn check_space(connection: u64, cx: &mut App) -> Result<(), Error> {
     if let Some(notice) = agent.notice.take() {
         return Err(notice);
     }
-    let (window, noted) = (agent.window, agent.in_space);
+    let (window, space_id, noted) = (agent.window, agent.space_id, agent.in_space);
     let Some(window) = window else {
         return Ok(());
     };
     let here = window
-        .update(cx, |this, _, _| this.agent_space())
+        .update(cx, |this, _, _| this.agent_space(space_id))
         .ok()
         .flatten();
     let Some((space, name)) = here else {
@@ -432,7 +521,7 @@ pub(crate) fn check_space(connection: u64, cx: &mut App) -> Result<(), Error> {
     let entry = noted
         .filter(|(noted, _)| *noted == space)
         .map_or(Entry::Allowed, |(_, entry)| entry);
-    let level = Access::load().level(space);
+    let level = cx.global_mut::<Agents>().access.get().level(space);
     if may_stay(level, entry) {
         return Ok(());
     }
@@ -443,20 +532,71 @@ pub(crate) fn check_space(connection: u64, cx: &mut App) -> Result<(), Error> {
         .unwrap_or_else(tools::gone))
 }
 
-/// Sends an agent's window out of one of the person's spaces, back to the
-/// Agents space, and closes its tabs there. What its calls had on the way
-/// is not done, and its next call is told why.
+/// Sends an agent out of one of the person's spaces, back to the Agents space,
+/// and closes its tabs there. What its calls had on the way is not done, and
+/// its next call is told why.
 fn send_back(connection: u64, space: u64, name: &str, level: Level, cx: &mut App) {
     let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) else {
         return;
     };
+    let claimed = agent.claimed_user_space;
     let window = agent.window;
+    let space_id = agent.space_id;
     let was_in = agent.in_space.is_some_and(|(noted, _)| noted == space);
+    if claimed {
+        let in_window_space = window
+            .and_then(|window| {
+                window
+                    .update(cx, |this, _, _| {
+                        this.agent_space(space_id)
+                            .is_some_and(|(id, _)| id == space)
+                    })
+                    .ok()
+            })
+            .unwrap_or(false);
+        if !(in_window_space || was_in) {
+            return;
+        }
+        if let (Some(window), Some(sid)) = (window, space_id) {
+            let targets = window
+                .read(cx)
+                .ok()
+                .map(|this| this.agent_tab_targets(Some(sid), cx))
+                .unwrap_or_default();
+            for target in targets {
+                page::Page::detach_and_evict(&target);
+            }
+            window
+                .update(cx, |this, win, cx| {
+                    this.finish_agent_space(sid, Keep::None, false, win, cx);
+                })
+                .ok();
+        }
+        let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) else {
+            return;
+        };
+        agent.window = None;
+        agent.space_id = None;
+        agent.claimed_user_space = false;
+        agent.in_space = None;
+        agent.refs.clear();
+        agent.live.end();
+        agent.live = Live::new();
+        agent.notice = Some(Error::new(
+            code::REFUSED,
+            format!(
+                "The person's space ({name}) is no longer open to agents, so Orbit detached you \
+                 from their space."
+            ),
+        ));
+        log::info!("agents: detached an agent from a claimed user space whose access was lowered");
+        return;
+    }
     let left = window
         .and_then(|window| {
             window
                 .update(cx, |this, window, cx| {
-                    this.agent_leaves_space(space, window, cx)
+                    this.agent_leaves_space(space_id, space, window, cx)
                 })
                 .ok()
         })
@@ -478,30 +618,36 @@ fn send_back(connection: u64, space: u64, name: &str, level: Level, cx: &mut App
     agent.notice = Some(Error::new(
         code::REFUSED,
         format!(
-            "Nothing was done: the person {what}, so your window is back in the Agents \
+            "Nothing was done: the person {what}, so your workspace is back in the Agents \
              space, signed in nowhere, and the tabs you had in {name} are closed. Tell them \
              what you were doing there. `spaces` lists where you may go now."
         ),
     ));
-    log::info!("agents: sent an agent's window out of a space it may no longer be in");
+    log::info!("agents: sent an agent out of a space it may no longer be in");
 }
 
-/// After a space's level is lowered: every agent's window in it goes back
-/// to the Agents space, with its tabs there closed, and a question about
-/// going into a space now closed is taken back.
+/// After a space's level is lowered: every agent in it goes back to the Agents
+/// space, with its tabs there closed, and a question about going into a space
+/// now closed is taken back.
 fn lowered(space: u64, name: &str, level: Level, cx: &mut App) {
     let Some(agents) = cx.try_global::<Agents>() else {
         return;
     };
-    let windows: Vec<(u64, WindowHandle<crate::browser::BrowserWindow>)> = agents
+    let active: Vec<(
+        u64,
+        WindowHandle<crate::browser::BrowserWindow>,
+        Option<u64>,
+    )> = agents
         .agents
         .iter()
-        .filter_map(|(connection, agent)| Some((*connection, agent.window?)))
+        .filter_map(|(connection, agent)| Some((*connection, agent.window?, agent.space_id)))
         .collect();
-    for (connection, window) in windows {
+    for (connection, window, space_id) in active {
         if level == Level::NoAccess {
             window
-                .update(cx, |this, _, cx| this.agent_withdraws_question(space, cx))
+                .update(cx, |this, _, cx| {
+                    this.agent_withdraws_question(space_id, space, cx)
+                })
                 .ok();
         }
         send_back(connection, space, name, level, cx);
@@ -527,14 +673,100 @@ pub fn set_space_level(request: &Value, cx: &mut App) -> Result<(), String> {
         .as_str()
         .and_then(Level::parse)
         .ok_or("A space's level is none, ask or allowed")?;
-    let saved = Access::load()
-        .set(space, level)
-        .map_err(|error| format!("Could not save which spaces agents may use: {error}"));
+    let saved = if cx.has_global::<Agents>() {
+        cx.global_mut::<Agents>().access.set(space, level)
+    } else {
+        Access::load().set(space, level)
+    }
+    .map_err(|error| format!("Could not save which spaces agents may use: {error}"));
     // Even if it could not be saved: what the person asked for is less.
     if level != Level::Allowed {
         lowered(space, &name, level, cx);
     }
     saved
+}
+
+/// Dev-only snapshot of every active agent workspace for `cli.sock` `dev_verify_state`.
+pub(crate) fn agent_windows_verify_snapshot(cx: &App) -> Vec<Value> {
+    let Some(agents) = cx.try_global::<Agents>() else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(u64, Value)> = agents
+        .agents
+        .iter()
+        .filter_map(|(&connection, agent)| {
+            let window = agent.window?;
+            let space_id = agent.space_id;
+            let this = window.read(cx).ok()?;
+            if let Some(sid) = space_id {
+                if !this.has_controlled_space(sid) {
+                    return None;
+                }
+            }
+            let in_space = this.agent_space(space_id).map(|(id, _)| id);
+            let mode = if agent.claimed_user_space {
+                "claimed"
+            } else if space_id.is_some() {
+                "space"
+            } else {
+                "window"
+            };
+            Some((
+                connection,
+                json!({
+                    "connection": connection,
+                    "name": agent.name.as_deref().unwrap_or("An agent"),
+                    "mode": mode,
+                    "space_id": space_id,
+                    "in_space": in_space,
+                    "tab_count": this.agent_tab_count(space_id),
+                    "paused": this.agent_is_paused(space_id),
+                    "asking_space_id": this.agent_asking_space_id(space_id),
+                }),
+            ))
+        })
+        .collect();
+    rows.sort_by_key(|(connection, _)| *connection);
+    rows.into_iter().map(|(_, value)| value).collect()
+}
+
+/// Dev-only helper: answers a pending space-access prompt on any open agent
+/// workspace (matching `space_id` if provided).
+pub(crate) fn dev_answer_any_agent_ask(
+    space_id: Option<u64>,
+    grant: crate::browser::Grant,
+    cx: &mut App,
+) -> bool {
+    let Some(agents) = cx.try_global::<Agents>() else {
+        return false;
+    };
+    let mut active: Vec<(
+        u64,
+        WindowHandle<crate::browser::BrowserWindow>,
+        Option<u64>,
+    )> = agents
+        .agents
+        .iter()
+        .filter_map(|(&connection, agent)| Some((connection, agent.window?, agent.space_id)))
+        .collect();
+    active.sort_by_key(|(connection, _, _)| *connection);
+    for (_, window, owner_space_id) in active {
+        let matches = window
+            .read(cx)
+            .ok()
+            .and_then(|this| this.agent_asking_space_id(owner_space_id))
+            .is_some_and(|asking_id| space_id.is_none_or(|wanted| wanted == asking_id));
+        if matches
+            && window
+                .update(cx, |this, _, cx| {
+                    this.dev_answer_agent_ask(owner_space_id, grant, cx)
+                })
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

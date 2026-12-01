@@ -1144,6 +1144,7 @@ mod tests {
             pins_collapsed: false,
             folders,
             profile: None,
+            control: None,
         }
     }
 

@@ -169,7 +169,7 @@ impl BrowserWindow {
         .detach();
     }
 
-    /// Dev tool: ORBIT_DEV_CALL=<url> opens that page, allows whatever
+    /// Dev tool: `ORBIT_DEV_CALL=<url>` opens that page, allows whatever
     /// devices it asks for, then after a few seconds opens another tab, so
     /// the call pops out. Pair it with GPUI_CEF_FAKE_MEDIA=1
     /// to use a synthetic camera and microphone instead of the real ones.

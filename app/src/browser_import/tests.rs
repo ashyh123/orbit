@@ -997,7 +997,7 @@ fn a_scan_lists_each_profile_with_its_name_and_counts() {
         sources[0].to_json(),
         json!({
             "id": "chrome:Default", "key": "chrome", "browser": "Google Chrome", "profile": "Person 1",
-            "bookmarks": 4, "history": true, "extensions": 1, "spaces": 0,
+            "bookmarks": 4, "history": true, "cookies": false, "extensions": 1, "spaces": 0,
         })
     );
     assert_eq!(sources[1].profile, "Work");
@@ -1062,7 +1062,7 @@ fn reading_what_was_picked_names_each_profile_and_dedups_extensions() {
     let folders: Vec<_> = read
         .bookmarks
         .iter()
-        .map(|(name, _)| name.as_str())
+        .map(|bm| bm.folder_name.as_str())
         .collect();
     assert_eq!(
         folders,
@@ -1091,8 +1091,10 @@ fn a_choice_with_nothing_ticked_reads_nothing() {
         dir: "/nowhere".into(),
         bookmarks: 3,
         history: true,
+        cookies: true,
         extensions: 1,
         spaces: 0,
+        permission_denied: false,
     };
     let read = read_chosen(&[source], &choice);
     assert!(read.bookmarks.is_empty() && read.history.is_empty() && read.extensions.is_empty());
@@ -1365,7 +1367,7 @@ fn reading_a_zen_profile_brings_bookmarks_and_history_but_no_extensions() {
     let folders: Vec<_> = read
         .bookmarks
         .iter()
-        .map(|(name, _)| name.as_str())
+        .map(|bm| bm.folder_name.as_str())
         .collect();
     assert_eq!(folders, ["Zen bookmarks"]);
     assert!(read.extensions.is_empty());
@@ -1813,7 +1815,7 @@ fn safari_is_always_offered_and_never_read_from_a_folder() {
         row,
         json!({
             "id": "safari", "key": "safari", "browser": "Safari", "guided": true,
-            "bookmarks": 0, "history": false, "extensions": 0, "spaces": 0,
+            "bookmarks": 0, "history": false, "cookies": false, "extensions": 0, "spaces": 0,
         })
     );
     assert_eq!(BROWSERS[1].key, "chrome");
@@ -1824,9 +1826,106 @@ fn safari_is_always_offered_and_never_read_from_a_folder() {
             sources: vec!["safari".into()],
             bookmarks: true,
             history: true,
+            cookies: true,
             extensions: true,
+            placement: ImportPlacement::CurrentSpace,
+            custom_dirs: Vec::new(),
         },
     );
     assert!(read.bookmarks.is_empty() && read.history.is_empty() && read.extensions.is_empty());
     assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+}
+
+#[test]
+fn choice_parses_cookies_placement_and_custom_dirs() {
+    let choice = Choice::from_request(&json!({
+        "sources": ["chrome:Default"],
+        "cookies": true,
+        "bookmarks": false,
+        "history": true,
+        "extensions": false,
+        "placement": "new-space",
+        "dataPath": "/tmp/custom-chrome"
+    }));
+    assert!(choice.cookies);
+    assert!(!choice.bookmarks);
+    assert!(choice.history);
+    assert_eq!(choice.placement, ImportPlacement::NewSpacePerProfile);
+    assert_eq!(
+        choice.custom_dirs,
+        vec![(PathBuf::from("/tmp/custom-chrome"), None)]
+    );
+
+    let by_space = Choice::from_request(&json!({ "placement": "space:42" }));
+    assert_eq!(by_space.placement, ImportPlacement::ExistingSpace(42));
+}
+
+#[test]
+fn plan_sources_new_space_per_profile_is_idempotent_and_maps_profiles() {
+    let existing = Existing {
+        spaces: vec![ExistingSpace {
+            name: "Main".into(),
+            profile: None,
+            pins: Vec::new(),
+            folders: Vec::new(),
+        }],
+        current: 0,
+        favorites: Vec::new(),
+    };
+    let source_spaces = vec![("chrome:Default".into(), "Google Chrome".into())];
+    let bookmarks = vec![SourceBookmarks {
+        source_id: "chrome:Default".into(),
+        space_name: "Google Chrome".into(),
+        folder_name: "From Google Chrome".into(),
+        items: vec![plan::Item::Link(plan::Link {
+            url: "https://example.com".into(),
+            title: "Example".into(),
+        })],
+    }];
+
+    let mut first = plan::Plan::default();
+    plan::plan_sources(
+        &source_spaces,
+        &bookmarks,
+        &ImportPlacement::NewSpacePerProfile,
+        &existing,
+        &mut first,
+    );
+    assert_eq!(first.new_spaces(), 1);
+    assert_eq!(
+        first.source_profiles.get("chrome:Default"),
+        Some(&Some("Google Chrome".to_string()))
+    );
+
+    // Running again against an existing Space of the same name creates no duplicate space.
+    let after = Existing {
+        spaces: vec![
+            existing.spaces[0].clone(),
+            ExistingSpace {
+                name: "Google Chrome".into(),
+                profile: Some("Google Chrome".into()),
+                pins: vec!["https://example.com".into()],
+                folders: vec![plan::ExistingFolder {
+                    id: 1,
+                    parent: None,
+                    name: "From Google Chrome".into(),
+                }],
+            },
+        ],
+        current: 0,
+        favorites: Vec::new(),
+    };
+    let mut second = plan::Plan::default();
+    plan::plan_sources(
+        &source_spaces,
+        &bookmarks,
+        &ImportPlacement::NewSpacePerProfile,
+        &after,
+        &mut second,
+    );
+    assert_eq!(second.new_spaces(), 0);
+    assert_eq!(
+        second.source_profiles.get("chrome:Default"),
+        Some(&Some("Google Chrome".to_string()))
+    );
 }

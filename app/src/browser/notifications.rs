@@ -18,7 +18,7 @@ use crate::{
         system_id, Center, Deliveries, Delivery, Gate, Message, Notice, Passed, Permission,
         SystemNotice, RECEIVER,
     },
-    page_channel::{origin_of, reply_script},
+    page_channel::{origin_of, symbol_reply_script},
     url::display_host,
 };
 
@@ -147,7 +147,9 @@ fn say_hello(webview: &Entity<Webview>, origin: Option<&str>, answer: Option<boo
     let permission = Permission::of(origin, answer);
     let token = origin.map(|origin| open_channel(webview, origin, cx));
     let reply = json!({ "token": token, "permission": permission.as_str() });
-    webview.read(cx).eval(&reply_script(RECEIVER, &reply));
+    webview
+        .read(cx)
+        .eval(&symbol_reply_script(RECEIVER, &reply));
 }
 
 /// See [`super::page_events::wants_a_tab`].
@@ -176,7 +178,9 @@ impl BrowserWindow {
     fn notify_page(&self, tab_id: u64, page_id: &str, event: &str, cx: &mut Context<Self>) {
         if let Some(webview) = self.tab_webview(tab_id) {
             let reply = json!({ "id": page_id, "event": event });
-            webview.read(cx).eval(&reply_script(RECEIVER, &reply));
+            webview
+                .read(cx)
+                .eval(&symbol_reply_script(RECEIVER, &reply));
         }
     }
 
@@ -229,7 +233,7 @@ impl BrowserWindow {
             }
             Message::Ask if permission != Permission::Default => {
                 let reply = json!({ "permission": permission.as_str() });
-                page.eval(&reply_script(RECEIVER, &reply));
+                page.eval(&symbol_reply_script(RECEIVER, &reply));
             }
             Message::Ask => {
                 self.asking.strips.entry(tab_id).or_insert_with(|| {
@@ -245,7 +249,7 @@ impl BrowserWindow {
             }
             Message::Show(notice) => {
                 let reply = json!({ "id": notice.id, "event": "failed" });
-                page.eval(&reply_script(RECEIVER, &reply));
+                page.eval(&symbol_reply_script(RECEIVER, &reply));
             }
             Message::Close { id } => {
                 let owner = window.window_handle().downcast().map(|window| Owner {
@@ -326,7 +330,7 @@ impl BrowserWindow {
         }
         let permission = Permission::of(Some(origin), Some(allow));
         let reply = json!({ "permission": permission.as_str() });
-        let script = reply_script(RECEIVER, &reply);
+        let script = symbol_reply_script(RECEIVER, &reply);
         for tab in self.all_tabs() {
             if let Some(webview) = &tab.webview {
                 let page = webview.read(cx);

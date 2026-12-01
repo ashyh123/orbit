@@ -21,7 +21,7 @@ display-name = "Orbit Browser"
 [dependencies]
 gpui-cef = { path = "../crates/gpui-cef" }
 # The agent socket's protocol and checks, shared with `orbit mcp`.
-orbit-agent = { path = "../crates/orbit-agent" }
+orbit-agent = { path = "../crates/orbit-agent", default-features = false }
 gpui.workspace = true
 # runtime_shaders: hand the shader source to Metal at runtime instead of
 # compiling it with `xcrun metal` at build time, which removes the need for a
@@ -39,7 +39,7 @@ sha2 = "0.10"
 ring = "0.17"
 base64 = "0.22"
 # Saving pinned sites' icons between launches.
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # macOS reports on notifications from threads of its own.
 futures = "0.3"
 # Reading other browsers' history and keeping what came of it for the command

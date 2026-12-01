@@ -52,6 +52,18 @@ run: bundle
 smoke *ARGS:
     python3 scripts/smoke_test.py "$@"
 
+# Run the Agent E2E correctness & regression harness. Needs a bundle.
+test-agent *ARGS:
+    python3 scripts/agent_harness.py --mode test "$@"
+
+# Run the Agent performance benchmark harness. Needs a bundle.
+bench-agent *ARGS:
+    python3 scripts/agent_harness.py --mode bench "$@"
+
+# Run the lightweight Space-style verification suite (isolated or --live).
+verify *ARGS:
+    python3 scripts/agent_harness.py --mode verify "$@"
+
 test:
     cargo test --workspace
     python3 -m unittest discover -s scripts -p 'test_*.py'
@@ -77,7 +89,10 @@ install:
     cargo run -p xtask -- install
 
 fmt:
-    cargo fmt --all
+    cargo fmt
+
+fmt-check:
+    cargo fmt --check
 
 clippy:
-    cargo clippy --workspace --all-targets
+    cargo clippy --workspace --all-targets -- -D warnings
