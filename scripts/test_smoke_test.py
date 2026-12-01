@@ -566,7 +566,12 @@ class Order(unittest.TestCase):
 
     def test_none_of_the_new_checks_is_expected_to_fail(self):
         new = self.ids[self.ids.index("url-handler") :]
-        expected = set(smoke.expected_failures(False)) - {"renderer-crash", "crash-reload"}
+        expected = set(smoke.expected_failures(False)) - {
+            "renderer-crash",
+            "crash-reload",
+            "float-video",
+            "float-video-own-handler",
+        }
         self.assertEqual(expected & set(new), set())
 
 

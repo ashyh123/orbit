@@ -87,6 +87,8 @@ CODEC_FAILURES = {
     "codec-aac": "stock CEF, see docs/codecs.md",
     "codec-hevc": "stock CEF, see docs/codecs.md",
     "codec-h264-mse": "stock CEF, see docs/codecs.md",
+    "float-video": "stock CEF lacks H.264/AAC and cef-media-float.patch, see docs/codecs.md",
+    "float-video-own-handler": "stock CEF lacks H.264/AAC and cef-media-float.patch, see docs/codecs.md",
 }
 
 CODECS = [

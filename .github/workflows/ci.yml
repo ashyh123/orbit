@@ -114,8 +114,11 @@ jobs:
         with:
           path: .cef
           key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+          save-always: true
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - run: rustup component add clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings

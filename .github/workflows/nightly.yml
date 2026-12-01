@@ -48,8 +48,11 @@ jobs:
         with:
           path: .cef
           key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+          save-always: true
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Build the .app bundle
         run: cargo run -p xtask
