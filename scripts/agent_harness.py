@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Orbit Agent E2E correctness & performance benchmark harness.
+"""Orbit Agent E2E verification harness.
 
 Standard library only. Launches the bundled Orbit app in a throwaway HOME
 with `agents: true`, `ORBIT_DEV_BACKGROUND=1`, and private realpath
@@ -11,9 +11,7 @@ Usage:
     python3 scripts/agent_harness.py --mode verify --profile quick
     python3 scripts/agent_harness.py --mode verify --live
     python3 scripts/agent_harness.py --mode verify --list
-    python3 scripts/agent_harness.py --mode bench --runs 5 --out docs/benchmarks/agent/baseline.json
-    python3 scripts/agent_harness.py --mode bench --runs 5 --compare docs/benchmarks/agent/baseline.json
-    python3 scripts/agent_harness.py --mode bench --runs 5 --compare-egolite
+    python3 scripts/agent_harness.py --mode verify --compare baseline.json
 """
 
 from __future__ import annotations
@@ -45,7 +43,6 @@ from agent_harness_pkg import (  # noqa: E402
     parse_suite_selection,
     parse_tab_id,
     percentile,
-    run_bench,
     run_verify,
     sample_orbit_resources,
     summarize_samples,
@@ -53,8 +50,8 @@ from agent_harness_pkg import (  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Orbit Agent E2E verification & benchmark harness")
-    parser.add_argument("--mode", choices=["verify", "bench", "test"], default="verify")
+    parser = argparse.ArgumentParser(description="Orbit Agent E2E verification harness")
+    parser.add_argument("--mode", choices=["verify", "test"], default="verify")
     parser.add_argument("--bundle", type=pathlib.Path, default=DEFAULT_BUNDLE)
     parser.add_argument("--out", type=str, default=None)
     parser.add_argument("--keep-scratch", action="store_true")
@@ -63,12 +60,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--only", action="append", default=[])
     parser.add_argument("--skip", action="append", default=[])
-    # Bench mode flags
-    parser.add_argument("--runs", type=int, default=10)
-    parser.add_argument("--warmup", type=int, default=2)
+    # Baseline comparison flags
     parser.add_argument("--compare", type=str, default=None)
     parser.add_argument("--regression-pct", type=float, default=20.0)
-    parser.add_argument("--compare-egolite", action="store_true")
     # Verify mode flags
     parser.add_argument("--profile", choices=["quick", "full"], default="quick")
     parser.add_argument("--live", action="store_true")
@@ -79,9 +73,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.mode in ("verify", "test"):
-        return run_verify(args)
-    return run_bench(args)
+    return run_verify(args)
 
 
 __all__ = [

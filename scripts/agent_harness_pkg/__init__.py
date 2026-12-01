@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from .bench import run_bench
 from .client import (
     DEFAULT_BUNDLE,
     ROOT,
@@ -62,7 +61,6 @@ __all__ = [
     "require_ok",
     "result_image_b64",
     "result_text",
-    "run_bench",
     "run_verify",
     "sample_orbit_resources",
     "summarize_samples",

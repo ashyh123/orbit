@@ -40,7 +40,8 @@ build:
     cargo build -p orbit-browser
 
 # Assemble the .app bundle. CEF finds its framework and helper processes through
-# the bundle layout, so this is not optional on macOS.
+# the bundle layout. GitHub Actions CI runs this automatically on PRs (optional
+# locally when debugging macOS GUI/CEF/Agent changes).
 bundle:
     cargo run -p xtask
 
@@ -48,19 +49,18 @@ bundle:
 run: bundle
     open target/bundle/orbit-browser.app
 
-# Run the app for real and drive it over CDP. Needs a bundle.
+# Run the app for real and drive it over CDP. Needs a bundle. GitHub Actions CI
+# runs this automatically on PRs (optional locally when debugging macOS GUI/CEF/Agent changes).
 smoke *ARGS:
     python3 scripts/smoke_test.py "$@"
 
 # Run the lightweight Agent E2E & Space verification suite (alias for `just verify --profile quick`).
+# GitHub Actions CI runs this automatically on PRs (optional locally when debugging macOS GUI/CEF/Agent changes).
 test-agent *ARGS:
     python3 scripts/agent_harness.py --mode verify --profile quick "$@"
 
-# Run the Agent performance benchmark harness. Needs a bundle.
-bench-agent *ARGS:
-    python3 scripts/agent_harness.py --mode bench "$@"
-
 # Run the lightweight Space-style verification suite (isolated or --live).
+# GitHub Actions CI runs this automatically on PRs (optional locally when debugging macOS GUI/CEF/Agent changes).
 verify *ARGS:
     python3 scripts/agent_harness.py --mode verify "$@"
 

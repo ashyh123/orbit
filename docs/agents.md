@@ -82,9 +82,9 @@ an agent is active in.
 4. Run `orbit call open '{"url": "https://example.com"}'` or run a workflow via
    `orbit run -e 'const p = await orbit.open("https://example.com"); return await p.snapshot();'`.
    For multi-step MCP sessions, connect a client to `orbit mcp`.
-5. Run the automated suites with the lightweight Space/Agent verifier `just verify`
-   (alias `just test-agent`, or `just verify --live` against a running Orbit) or
-   `just bench-agent` (see [docs/benchmarks/README.md](benchmarks/README.md)).
+5. Run the automated suite with the lightweight Space/Agent verifier `just verify`
+   (alias `just test-agent`, or `just verify --live` against a running Orbit;
+   see [docs/benchmarks/README.md](benchmarks/README.md)).
 
 ## What the person sees
 

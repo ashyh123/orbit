@@ -99,17 +99,13 @@ a real bundled app using a local test server and a throwaway `HOME`.
 ```sh
 just verify                                                        # lightweight Agent + Space + Defect verification suite (alias: `just test-agent`)
 just verify --live                                                 # non-destructive verification against a running Orbit
-just bench-agent                                                   # latency & payload benchmark suite
-just bench-agent --compare docs/benchmarks/agent/baseline-570a0ca.json  # diff against a baseline (default --regression-pct 20)
-just bench-agent --compare-egolite                                 # head-to-head comparison with EgoLite
+just verify --compare docs/benchmarks/agent/baseline-570a0ca.json  # diff against a baseline (default --regression-pct 20)
 ```
 
-Useful flags forwarded by `just verify` / `just bench-agent`: `--bundle <path>`,
-`--runs <n>` (default 10), `--warmup <n>` (default 2), `--only <name>`, `--skip <name>`,
-`--out <file.json>`, `--compare <file.json>`, `--regression-pct <pct>`, and `--compare-egolite`.
-`just verify` additionally accepts `--profile quick|full` (default `quick`),
-`--suite agent,space,defect`, `--live`, `--max-rss-growth-mb <mb>` (default `150.0`),
-`--out <report.json>`, and `--compare <baseline.json>`.
+Useful flags forwarded by `just verify`: `--bundle <path>`, `--profile quick|full`
+(default `quick`), `--suite agent,space,defect`, `--live`, `--only <name>`,
+`--skip <name>`, `--max-rss-growth-mb <mb>` (default `150.0`),
+`--out <report.json>`, `--compare <baseline.json>`, and `--regression-pct <pct>`.
 
 ### Recorded milestones
 

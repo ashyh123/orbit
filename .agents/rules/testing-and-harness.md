@@ -32,9 +32,10 @@ description: "在 Orbit 仓库中编写、修改、重构或运行单元测试�
 - **结构化产物**：E2E Harness 应输出机器可读结果（JSON，并逐步补齐 JUnit XML 以接入 CI 趋势/抖动追踪）。
 - **清理过期 xfail**：`EXPECTED_FAILURES` 命中 `FIXED` 时应显式告警或支持严格模式失败，避免过时豁免长期堆积。
 
-## 5. 确定性门禁 vs. 随机评测 / 性能基准分层
+## 5. 本地快速门禁 vs. CI 确定性门禁 / 随机评测与性能基准分层
+- **本地开发与 Coding Agent 默认门禁**：默认只跑快速无头检查（`just fmt-check`、`just clippy`、`just test`，涉及官网时加跑 `website` 的 `npm run check && npm run build`）。将耗时的 `.app` 打包（`just bundle`）与实时 GUI E2E（`smoke_test`、`verify`）交由 GitHub Actions CI 自动执行，除非当前正在专门排查 macOS GUI/CEF/Agent 行为问题。
 - **PR 确定性门禁（要求 ~100% 通过）**：只放零 LLM、零公网的确定性检查（`fmt`、`clippy`、`cargo test`、`cargo doc`、Python 单测、`website` check/build、本地 Fixture 的 `smoke_test` 与轻量化 `verify --profile quick`）。
-- **随机 LLM 评测与性能基准（不阻塞 PR）**：真实模型参与的 Agent 评测（按 `pass@k` + `pass^k` 统计并保存 transcript）以及 wall-clock 性能基准（`bench.py`、`bench-agent`、`video_compare`）放到 Nightly、手动触发或专用 Apple Silicon 机器上运行，避免共享云 Runner 噪声拖垮 PR 吞吐。
+- **随机 LLM 评测与性能基准（不阻塞 PR）**：真实模型参与的 Agent 评测（按 `pass@k` + `pass^k` 统计并保存 transcript）以及 wall-clock 性能基准（`bench.py`）放到 Nightly、手动触发或专用 Apple Silicon 机器上运行，避免共享云 Runner 噪声拖垮 PR 吞吐。
 
 ## 6. GitHub Actions CI 规范
 - 所有 Workflow / Job 必须显式声明最小 `permissions:` 与 `timeout-minutes:`。

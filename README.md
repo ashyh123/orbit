@@ -235,9 +235,8 @@ taking focus. Pointing `HOME` at a scratch folder gives a throwaway profile.
 just test          # cargo test --workspace, and the Python tests
 just fmt-check     # cargo fmt --check (matches CI; excludes vendor/)
 just clippy        # cargo clippy --workspace --all-targets -- -D warnings
-just smoke         # runs the bundled app and checks it, see below
-just verify        # lightweight Agent E2E, Space & defect verification harness (needs a bundle; alias: `just test-agent`)
-just bench-agent   # Agent latency & payload benchmarks (see docs/benchmarks/README.md)
+just smoke         # runs the bundled app and checks it (runs automatically in GitHub CI; optional locally)
+just verify        # lightweight Agent E2E, Space & defect verification harness (needs a bundle; runs automatically in GitHub CI, optional locally; alias: `just test-agent`)
 ```
 
 The unit tests cover the pure logic: input translation, URL handling, profile
