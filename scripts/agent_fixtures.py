@@ -525,6 +525,143 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/upload":
+            body = _html_page(
+                "Orbit Upload Fixture",
+                """
+                <h1>Upload Fixture</h1>
+                <input id="file-direct" type="file" aria-label="Direct Upload">
+                <input id="file-hidden" type="file" style="display:none">
+                <button id="btn-trigger-upload" type="button" onclick="document.getElementById('file-hidden').click()">Choose Via Button</button>
+                <div id="upload-status">none</div>
+                <script>
+                  function handleUploadChange(e) {
+                    const summary = Array.from(e.target.files).map((f) => f.name + ':' + f.size).join(',');
+                    document.getElementById('upload-status').textContent = 'uploaded:' + summary;
+                  }
+                  document.getElementById('file-direct').addEventListener('change', handleUploadChange);
+                  document.getElementById('file-hidden').addEventListener('change', handleUploadChange);
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/download-file":
+            self._send(
+                b"ORBIT_DOWNLOAD_OK\n",
+                content_type="application/octet-stream",
+                status=200,
+                extra_headers=[("Content-Disposition", 'attachment; filename="report.txt"')],
+            )
+            return
+
+        if path == "/download":
+            body = _html_page(
+                "Orbit Download Fixture",
+                """
+                <h1>Download Fixture</h1>
+                <a id="dl-link" href="/download-file" download="report.txt">Download File</a>
+                <button id="dl-blob" type="button">Download Blob</button>
+                <script>
+                  document.getElementById('dl-blob').addEventListener('click', () => {
+                    const blob = new Blob(['ORBIT_BLOB_OK\\n'], { type: 'text/plain' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'blob.txt';
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    setTimeout(() => URL.revokeObjectURL(url), 100);
+                  });
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/canvas-drag":
+            body = _html_page(
+                "Orbit Canvas And Drag Fixture",
+                """
+                <h1>Canvas, Drag, Scroll &amp; Key Fixture</h1>
+                <canvas id="pad" width="300" height="200" style="display:block;border:1px solid #888"></canvas>
+                <div id="mouse-log">none</div>
+                <div id="drag-src" role="button" tabindex="0" style="width:80px;height:40px;background:#48f;color:#fff">Drag Source</div>
+                <div id="drag-dst" role="button" aria-label="Drop Target" tabindex="0" style="width:120px;height:60px;background:#eee;margin-top:16px">Drop Target</div>
+                <div id="drag-status">idle</div>
+                <div id="scroll-box" role="listbox" aria-label="Inner Scroll Box" tabindex="0" style="width:260px;height:120px;overflow-y:auto;border:1px solid #999"><div style="height:800px">Scrollable Inner Content</div></div>
+                <div id="scroll-top">0</div>
+                <div id="key-log">none</div>
+                <script>
+                  const pad = document.getElementById('pad');
+                  const mouseLog = document.getElementById('mouse-log');
+                  const mouseEvents = [];
+                  pad.addEventListener('click', (e) => {
+                    mouseEvents.push(`click:${Math.round(e.clientX)},${Math.round(e.clientY)}`);
+                    mouseLog.textContent = mouseEvents.join(',');
+                  });
+                  pad.addEventListener('wheel', (e) => {
+                    e.preventDefault();
+                    mouseEvents.push(`wheel:${Math.round(e.deltaX)},${Math.round(e.deltaY)}`);
+                    mouseLog.textContent = mouseEvents.join(',');
+                  }, { passive: false });
+
+                  const dragSrc = document.getElementById('drag-src');
+                  const dragDst = document.getElementById('drag-dst');
+                  const dragStatus = document.getElementById('drag-status');
+                  let dragging = false;
+                  let dragMoved = false;
+                  function startDrag() {
+                    dragging = true;
+                    dragMoved = false;
+                  }
+                  function moveDrag() {
+                    if (dragging) dragMoved = true;
+                  }
+                  function endDrag(e) {
+                    if (!dragging) return;
+                    dragging = false;
+                    const rect = dragDst.getBoundingClientRect();
+                    if (
+                      e.clientX >= rect.left &&
+                      e.clientX <= rect.right &&
+                      e.clientY >= rect.top &&
+                      e.clientY <= rect.bottom
+                    ) {
+                      dragStatus.textContent = 'DROPPED';
+                    }
+                  }
+                  dragSrc.addEventListener('pointerdown', startDrag);
+                  dragSrc.addEventListener('mousedown', startDrag);
+                  window.addEventListener('pointermove', moveDrag);
+                  window.addEventListener('mousemove', moveDrag);
+                  window.addEventListener('pointerup', endDrag);
+                  window.addEventListener('mouseup', endDrag);
+
+                  const scrollBox = document.getElementById('scroll-box');
+                  const scrollTopEl = document.getElementById('scroll-top');
+                  scrollBox.addEventListener('scroll', () => {
+                    scrollTopEl.textContent = String(Math.round(scrollBox.scrollTop));
+                  });
+
+                  const keyLog = document.getElementById('key-log');
+                  const keyEvents = [];
+                  window.addEventListener('keydown', (e) => {
+                    keyEvents.push(`down:${e.key}:${e.shiftKey}:${e.ctrlKey}`);
+                    keyLog.textContent = keyEvents.join(',');
+                  });
+                  window.addEventListener('keyup', (e) => {
+                    keyEvents.push(`up:${e.key}:${e.shiftKey}:${e.ctrlKey}`);
+                    keyLog.textContent = keyEvents.join(',');
+                  });
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
         self._send(b"Not Found", content_type="text/plain; charset=utf-8", status=404)
 
 

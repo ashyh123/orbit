@@ -125,6 +125,12 @@ pub(crate) fn control_download(id: u32, action: DownloadAction) {
     });
 }
 
+/// How the next download's destination was overridden.
+enum SaveNext {
+    ExactUrl(String, PathBuf),
+    NextAny(PathBuf),
+}
+
 /// One webview's requests and everything else the page has going on.
 pub(crate) struct PageState {
     shared: Rc<Shared>,
@@ -142,8 +148,8 @@ pub(crate) struct PageState {
     /// would hold the page forever. Read from CEF's IO thread too, which is
     /// fine as it never changes.
     answers_requests: bool,
-    /// Where the download of this address goes, once it starts.
-    save_as: RefCell<Option<(String, PathBuf)>>,
+    /// Where the next download goes, once it starts.
+    save_as: RefCell<Option<SaveNext>>,
     /// Where the main frame is headed, which the tab's address only says
     /// once it has arrived.
     navigating: RefCell<String>,
@@ -218,17 +224,67 @@ impl PageState {
 
     /// Sends the next download of `url` to `path`.
     pub(crate) fn save_next_download(&self, url: &str, path: &Path) {
-        *self.save_as.borrow_mut() = Some((url.to_string(), path.to_path_buf()));
+        *self.save_as.borrow_mut() = Some(SaveNext::ExactUrl(url.to_string(), path.to_path_buf()));
+    }
+
+    /// Sends the next download (of any URL) to `path` (file or directory).
+    pub(crate) fn save_next_download_to(&self, path: &Path) {
+        *self.save_as.borrow_mut() = Some(SaveNext::NextAny(path.to_path_buf()));
     }
 
     /// Where a download of `url` was asked to go, if it was.
-    fn take_save_path(&self, url: &str) -> Option<PathBuf> {
+    fn take_save_path(
+        &self,
+        url: &str,
+        suggested_name: &str,
+        reserved: &[PathBuf],
+    ) -> Option<PathBuf> {
         let mut save_as = self.save_as.borrow_mut();
-        let matches = save_as.as_ref().is_some_and(|(wanted, _)| wanted == url);
-        matches
-            .then(|| save_as.take())
-            .flatten()
-            .map(|(_, path)| path)
+        match save_as.as_ref()? {
+            SaveNext::ExactUrl(wanted, _) => {
+                if wanted != url {
+                    return None;
+                }
+                match save_as.take() {
+                    Some(SaveNext::ExactUrl(_, path)) => Some(path),
+                    _ => None,
+                }
+            }
+            SaveNext::NextAny(_) => {
+                let Some(SaveNext::NextAny(target)) = save_as.take() else {
+                    return None;
+                };
+                if target.is_dir()
+                    || target
+                        .to_string_lossy()
+                        .ends_with(std::path::MAIN_SEPARATOR)
+                {
+                    if let Err(err) = std::fs::create_dir_all(&target) {
+                        log::warn!(
+                            "could not create download directory {}: {err}",
+                            target.display()
+                        );
+                    }
+                    Some(crate::unique_download_path(
+                        &target,
+                        suggested_name,
+                        reserved,
+                    ))
+                } else {
+                    if let Some(parent) = target.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            if let Err(err) = std::fs::create_dir_all(parent) {
+                                log::warn!(
+                                    "could not create download parent directory {}: {err}",
+                                    parent.display()
+                                );
+                            }
+                        }
+                    }
+                    Some(target)
+                }
+            }
+        }
     }
 
     fn next_id(&self) -> u64 {
@@ -865,17 +921,14 @@ wrap_download_handler! {
             let Some(callback) = callback else { return 0 };
             let Some(item) = download_item else { return 0 };
             let id = item.id();
+            let reserved =
+                DESTINATIONS.with(|paths| paths.borrow().values().cloned().collect::<Vec<_>>());
+            let suggested = string(suggested_name);
             let path = self
                 .page
-                .take_save_path(&text(&item.original_url()))
+                .take_save_path(&text(&item.original_url()), &suggested, &reserved)
                 .unwrap_or_else(|| {
-                    let reserved = DESTINATIONS
-                        .with(|paths| paths.borrow().values().cloned().collect::<Vec<_>>());
-                    crate::unique_download_path(
-                        &self.page.download_dir,
-                        &string(suggested_name),
-                        &reserved,
-                    )
+                    crate::unique_download_path(&self.page.download_dir, &suggested, &reserved)
                 });
             DESTINATIONS.with(|paths| paths.borrow_mut().insert(id, path.clone()));
             let path = path.to_string_lossy();
@@ -1132,5 +1185,90 @@ mod tests {
             crash_kind(TerminationStatus::ABNORMAL_TERMINATION),
             CrashKind::Crashed
         );
+    }
+
+    fn test_page_state(download_dir: PathBuf) -> Rc<PageState> {
+        PageState::new(
+            Shared::new("https://example.com".into()),
+            None,
+            download_dir,
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn save_next_download_matches_exact_url_only_once() {
+        let page = test_page_state(std::env::temp_dir());
+        let dest = PathBuf::from("/tmp/exact-download.bin");
+        page.save_next_download("https://example.com/a.bin", &dest);
+
+        assert_eq!(
+            page.take_save_path("https://example.com/other.bin", "other.bin", &[]),
+            None
+        );
+        assert_eq!(
+            page.take_save_path("https://example.com/a.bin", "a.bin", &[]),
+            Some(dest)
+        );
+        assert_eq!(
+            page.take_save_path("https://example.com/a.bin", "a.bin", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn save_next_download_to_file_path_creates_parent_and_takes_once() {
+        let root =
+            std::env::temp_dir().join(format!("gpui-cef-save-next-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let page = test_page_state(root.clone());
+        let target = root.join("nested/report.csv");
+
+        page.save_next_download_to(&target);
+        assert_eq!(
+            page.take_save_path("https://any.example/download", "ignored.csv", &[]),
+            Some(target.clone())
+        );
+        assert!(target.parent().unwrap().is_dir());
+        assert_eq!(
+            page.take_save_path("https://any.example/download", "ignored.csv", &[]),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_next_download_to_directory_path_uses_unique_suggested_name() {
+        let root =
+            std::env::temp_dir().join(format!("gpui-cef-save-next-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let page = test_page_state(root.clone());
+
+        // Existing directory path
+        let existing_dir = root.join("existing");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let reserved = vec![existing_dir.join("data.zip")];
+        page.save_next_download_to(&existing_dir);
+        assert_eq!(
+            page.take_save_path("https://any.example/1", "data.zip", &reserved),
+            Some(existing_dir.join("data (1).zip"))
+        );
+
+        // Non-existent directory path indicated by trailing separator
+        let trailing_dir = PathBuf::from(format!(
+            "{}{}",
+            root.join("created_dir").display(),
+            std::path::MAIN_SEPARATOR
+        ));
+        page.save_next_download_to(&trailing_dir);
+        assert_eq!(
+            page.take_save_path("https://any.example/2", "notes.txt", &[]),
+            Some(trailing_dir.join("notes.txt"))
+        );
+        assert!(trailing_dir.is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

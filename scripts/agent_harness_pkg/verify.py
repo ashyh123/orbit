@@ -84,6 +84,11 @@ EXPECTED_TOOLS = {
     "wait_for_control",
     "script",
     "release",
+    "upload",
+    "downloads",
+    "wait_for_download",
+    "mouse",
+    "drag_and_drop",
 }
 
 PERF_METRIC_KEYS = (
@@ -823,6 +828,188 @@ def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
                 pass
 
 
+def check_agent_phase7a_primitives(ctx: VerifyContext) -> None:
+    with tempfile.TemporaryDirectory(prefix="orbit-p7a-") as tmp_dir:
+        tmp_path = pathlib.Path(tmp_dir)
+        sample_path = tmp_path / "sample.txt"
+        sample_path.write_text("ORBIT_UPLOAD_PAYLOAD", encoding="utf-8")
+        dl_path = tmp_path / "report.txt"
+        blob_path = tmp_path / "blob.txt"
+
+        # 1. File upload: direct <input type="file"> and intercepted file chooser
+        ensure_tab(ctx.mcp, ctx.srv.url("/upload"))
+        upload_snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /upload")
+        direct_ref = find_ref(upload_snap, "Direct Upload")
+        require_ok(
+            ctx.mcp.call_tool("upload", {"ref": direct_ref, "files": [str(sample_path)]})[0],
+            "upload direct file input",
+        )
+        upload_read = require_ok(ctx.mcp.call_tool("read")[0], "read /upload direct")
+        if "uploaded:sample.txt:20" not in upload_read:
+            raise CheckFailed(f"Direct upload status missing 'uploaded:sample.txt:20':\n{upload_read}")
+
+        require_ok(
+            ctx.mcp.call_tool(
+                "eval",
+                {"expression": "document.getElementById('upload-status').textContent = 'none'; true"},
+            )[0],
+            "reset /upload status",
+        )
+        btn_ref = find_ref(upload_snap, "Choose Via Button")
+        require_ok(ctx.mcp.call_tool("click", {"ref": btn_ref})[0], "click Choose Via Button")
+        require_ok(
+            ctx.mcp.call_tool("upload", {"files": [str(sample_path)]})[0],
+            "upload via intercepted file chooser",
+        )
+        chooser_read = require_ok(ctx.mcp.call_tool("read")[0], "read /upload chooser")
+        if "uploaded:sample.txt:20" not in chooser_read:
+            raise CheckFailed(
+                f"Intercepted chooser upload status missing 'uploaded:sample.txt:20':\n{chooser_read}"
+            )
+
+        # 2. Download tracking & wait_for_download (HTTP attachment + blob: download via script Promise.all)
+        download_url = ctx.srv.url("/download")
+        dl_code = f"""
+const p = await orbit.open({json.dumps(download_url)});
+try {{
+  const snap = await p.snapshot();
+  const linkRef = findRef(snap, "Download File");
+  const [dlRes] = await Promise.all([
+    p.waitForDownload({{ save_as: {json.dumps(str(dl_path))}, timeout_ms: 15000 }}),
+    p.click(linkRef),
+  ]);
+  const listRes = await orbit.downloads({{ limit: 20 }});
+  const blobRef = findRef(snap, "Download Blob");
+  const [blobRes] = await Promise.all([
+    p.waitForDownload({{ save_as: {json.dumps(str(blob_path))}, timeout_ms: 15000 }}),
+    p.click(blobRef),
+  ]);
+  return JSON.stringify({{ dlRes, listRes, blobRes }});
+}} finally {{
+  await p.close().catch(() => null);
+}}
+"""
+        dl_script_res, _, _ = ctx.mcp.call_tool("script", {"code": dl_code}, timeout=35.0)
+        dl_script_txt = require_ok(dl_script_res, "script /download")
+        try:
+            dl_payload = json.loads(dl_script_txt)
+        except Exception as exc:
+            raise CheckFailed(f"script /download returned invalid JSON: {dl_script_txt!r}") from exc
+
+        if not dl_path.exists():
+            raise CheckFailed(f"Expected downloaded file at {dl_path}, payload={dl_payload!r}")
+        dl_content = dl_path.read_text(encoding="utf-8").strip()
+        if dl_content != "ORBIT_DOWNLOAD_OK":
+            raise CheckFailed(f"Unexpected report.txt content: {dl_content!r}")
+        if "report.txt" not in str(dl_payload.get("listRes", "")):
+            raise CheckFailed(f"downloads() output missing 'report.txt': {dl_payload.get('listRes')!r}")
+
+        downloads_txt = require_ok(ctx.mcp.call_tool("downloads", {"limit": 20})[0], "downloads list")
+        if "report.txt" not in downloads_txt:
+            raise CheckFailed(f"MCP downloads tool output missing 'report.txt':\n{downloads_txt}")
+
+        if not blob_path.exists():
+            raise CheckFailed(f"Expected blob download at {blob_path}, payload={dl_payload!r}")
+        blob_content = blob_path.read_text(encoding="utf-8").strip()
+        if blob_content != "ORBIT_BLOB_OK":
+            raise CheckFailed(f"Unexpected blob.txt content: {blob_content!r}")
+
+        # 3. Coordinate mouse, drag_and_drop, container scroll, and key hold/combo
+        ensure_tab(ctx.mcp, ctx.srv.url("/canvas-drag"))
+        cd_snap = require_ok(
+            ctx.mcp.call_tool("snapshot", {"interactive": False})[0],
+            "snapshot /canvas-drag",
+        )
+
+        # 3a. mouse click + wheel on canvas
+        pad_txt = require_ok(
+            ctx.mcp.call_tool(
+                "eval",
+                {
+                    "expression": (
+                        "(() => { const r = document.getElementById('pad').getBoundingClientRect();"
+                        " return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()"
+                    )
+                },
+            )[0],
+            "eval #pad bounding rect",
+        )
+        pad_pt = json.loads(pad_txt)
+        require_ok(
+            ctx.mcp.call_tool("mouse", {"action": "click", "x": pad_pt["x"], "y": pad_pt["y"]})[0],
+            "mouse click #pad",
+        )
+        require_ok(
+            ctx.mcp.call_tool(
+                "mouse",
+                {"action": "wheel", "x": pad_pt["x"], "y": pad_pt["y"], "delta_x": 0, "delta_y": 120},
+            )[0],
+            "mouse wheel #pad",
+        )
+        mouse_log = require_ok(
+            ctx.mcp.call_tool("eval", {"expression": "document.getElementById('mouse-log').textContent"})[0],
+            "eval #mouse-log",
+        )
+        if "click:" not in mouse_log or "wheel:" not in mouse_log:
+            raise CheckFailed(f"Expected click: and wheel: in #mouse-log, got: {mouse_log!r}")
+
+        # 3b. drag_and_drop
+        src_ref = find_ref(cd_snap, "Drag Source")
+        dst_ref = find_ref(cd_snap, "Drop Target")
+        require_ok(
+            ctx.mcp.call_tool("drag_and_drop", {"source_ref": src_ref, "target_ref": dst_ref})[0],
+            "drag_and_drop source to target",
+        )
+        drag_status = require_ok(
+            ctx.mcp.call_tool("eval", {"expression": "document.getElementById('drag-status').textContent"})[0],
+            "eval #drag-status",
+        )
+        if "DROPPED" not in drag_status:
+            raise CheckFailed(f"Expected #drag-status == DROPPED, got: {drag_status!r}")
+
+        # 3c. Container scroll
+        scroll_box_ref = find_ref(cd_snap, "Inner Scroll Box")
+        require_ok(
+            ctx.mcp.call_tool(
+                "scroll",
+                {"ref": scroll_box_ref, "direction": "down", "amount": 240},
+            )[0],
+            "container scroll #scroll-box",
+        )
+
+        def _read_scroll_top() -> float:
+            raw = require_ok(
+                ctx.mcp.call_tool(
+                    "eval",
+                    {"expression": "Number(document.getElementById('scroll-box').scrollTop)"},
+                )[0],
+                "eval #scroll-box.scrollTop",
+            )
+            return float(json.loads(raw))
+
+        scroll_top = _poll_until(
+            _read_scroll_top,
+            lambda v: v > 0,
+            timeout=2.0,
+            interval=0.05,
+        )
+        if not scroll_top or scroll_top <= 0:
+            raise CheckFailed(f"Expected #scroll-box.scrollTop > 0 after container scroll, got: {scroll_top!r}")
+
+        # 3d. Key hold (down/press/up) and combo string
+        require_ok(ctx.mcp.call_tool("press", {"key": "Shift", "action": "down"})[0], "press Shift down")
+        require_ok(ctx.mcp.call_tool("press", {"key": "ArrowDown", "action": "press"})[0], "press ArrowDown")
+        require_ok(ctx.mcp.call_tool("press", {"key": "Shift", "action": "up"})[0], "press Shift up")
+        require_ok(ctx.mcp.call_tool("press", {"key": "Shift+ArrowDown"})[0], "press Shift+ArrowDown combo")
+        key_log = require_ok(
+            ctx.mcp.call_tool("eval", {"expression": "document.getElementById('key-log').textContent"})[0],
+            "eval #key-log",
+        )
+        for expected_tok in ("down:Shift", "down:ArrowDown:true", "up:Shift"):
+            if expected_tok not in key_log:
+                raise CheckFailed(f"Expected {expected_tok!r} in #key-log, got: {key_log!r}")
+
+
 # ---------------------------------------------------------------------------
 # Suite: space
 # ---------------------------------------------------------------------------
@@ -1465,6 +1652,7 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
         ("agent-script-and-parallel", check_agent_script_and_parallel),
         ("agent-safety-and-edge-flows", check_agent_safety_and_edge_flows),
         ("agent-takeover-lifecycle", check_agent_takeover_lifecycle),
+        ("agent-phase7a-primitives", check_agent_phase7a_primitives),
     ],
     "space": [
         ("space-visibility-and-acl", check_space_visibility_and_acl),

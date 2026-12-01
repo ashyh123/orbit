@@ -8,7 +8,7 @@ Chromium's, and the sidebar and everything around the page are gpui's.
 Started from [bokuweb/gpui-cef](https://github.com/bokuweb/gpui-cef) (MIT OR Apache-2.0).
 Icons are [Tabler Icons](https://tabler.io/icons) v3.49.0 (MIT, see `app/assets/icons/LICENSE`).
 
-- [docs/agents.md](docs/agents.md): MCP server, 28 agent tools, embedded QuickJS-NG
+- [docs/agents.md](docs/agents.md): MCP server, 33 agent tools, embedded QuickJS-NG
   script runtime, and `orbit` CLI.
 - [docs/benchmarks/README.md](docs/benchmarks/README.md): browser and agent
   benchmarks.
@@ -57,7 +57,7 @@ Peek. Pinned tabs show the unread count a web app puts in its title, the command
 bar answers sums, and copied links leave their tracking parameters behind.
 
 An experimental **Agent MCP & QuickJS Script Runtime** (Settings › Experimental ›
-Let agents use Orbit) lets external agents drive Orbit through a 28-tool MCP
+Let agents use Orbit) lets external agents drive Orbit through a 33-tool MCP
 server (`orbit mcp`) and an embedded QuickJS-NG (`rquickjs`) script engine
 (`orbit run`, `orbit session`, and the MCP `script` tool); see
 [docs/agents.md](docs/agents.md).
@@ -67,7 +67,7 @@ server (`orbit mcp`) and an embedded QuickJS-NG (`rquickjs`) script engine
 Bundled at `Contents/MacOS/orbit`:
 
 ```sh
-orbit mcp                                  # MCP server on stdin/stdout (28 tools)
+orbit mcp                                  # MCP server on stdin/stdout (33 tools)
 orbit run [-e <code> | <file>] [options]   # run a JavaScript workflow (--session, --reset, --timeout-ms, --json)
 orbit session <list | close <id>>          # manage persistent script sessions
 orbit call <tool> [json]                   # single agent tool call
@@ -390,7 +390,7 @@ app/                    the browser
   src/main.rs           startup: CEF around gpui, the Engine global
   src/browser.rs        the window
   src/browser/          the window's features, as further impl blocks (splits, spaces overview, agent window, …)
-  src/agent/            agent socket server, access cache, snapshot/page engine, 28 tool handlers
+  src/agent/            agent socket server, access cache, snapshot/page engine, 33 tool handlers
   src/browser_import/   multi-browser & cookie importers (Chrome, Arc, Dia, Edge, Brave, Firefox, Zen, Safari)
   src/cli.rs            local cli.sock control server for `orbit import`
   src/extensions/       the orbit-core extension and the extension bridge

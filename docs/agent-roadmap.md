@@ -35,15 +35,15 @@
 
 目标：补齐真实复杂站点自动化中的关键原语，消除 Agent 在文件、下载、弹窗、画布、网络和跨轮次任务中的硬阻塞。
 
-- [ ] **File Upload（文件上传）**：新增 `upload` / `set_files` 工具与 SDK 方法（基于 `DOM.setFileInputFiles` 与已有的 `Page.setInterceptFileChooserDialog` 联动），支持直传文件与拦截 file chooser 对话框。
-- [ ] **Download Tracking（下载生命周期管理）**：新增 `downloads` / `wait_for_download` 工具并暴露下载目标路径覆盖（复用 `gpui-cef` 既有的 `save_next_download` 与 `app/src/downloads.rs` 状态），覆盖点击触发的 `blob:`、`Content-Disposition` 与 POST 导出下载。
+- [x] **File Upload（文件上传）**：新增 `upload` / `set_files` 工具与 SDK 方法（基于 `DOM.setFileInputFiles` 与已有的 `Page.setInterceptFileChooserDialog` 联动），支持直传文件与拦截 file chooser 对话框。
+- [x] **Download Tracking（下载生命周期管理）**：新增 `downloads` / `wait_for_download` 工具并暴露下载目标路径覆盖（复用 `gpui-cef` 既有的 `save_next_download` 与 `app/src/downloads.rs` 状态），覆盖点击触发的 `blob:`、`Content-Disposition` 与 POST 导出下载。
 - [ ] **OSR Popup `window.opener` 保真 + Inline Action Receipts**：
   - [ ] 修复 OSR 窗口 `on_before_popup` 降级为 `OpenUrl` 导致 `window.opener` 丢失的问题（保障 OAuth / SSO / 支付回调 `window.opener.postMessage`）。
   - [ ] 为 `click` / `type` / `press` 等高频动作返回内联执行回执（`receipt.popups`、`receipt.dialog`），无需额外 `snapshot` 即可感知新弹窗与待处理对话框。
-- [ ] **Coordinate Mouse、`drag_and_drop`、容器滚动与按键保持**：
-  - [ ] 新增坐标级鼠标操作（`mouse_click` / `mouse_move` / `mouse_down` / `mouse_up` / `mouse_wheel`）与 `drag_and_drop(src, dst)`，解锁 Canvas / WebGL / SVG / 地图 / 看板拖拽场景。
-  - [ ] `scroll` 支持指定可滚动容器 `ref`（不再局限于视口中心滚轮）。
-  - [ ] 增强键盘原语：支持 `key_down` / `key_up` 长按、组合键字符串与跨平台 `ControlOrMeta`。
+- [x] **Coordinate Mouse、`drag_and_drop`、容器滚动与按键保持**：
+  - [x] 新增坐标级鼠标操作（`mouse_click` / `mouse_move` / `mouse_down` / `mouse_up` / `mouse_wheel`）与 `drag_and_drop(src, dst)`，解锁 Canvas / WebGL / SVG / 地图 / 看板拖拽场景。
+  - [x] `scroll` 支持指定可滚动容器 `ref`（不再局限于视口中心滚轮）。
+  - [x] 增强键盘原语：支持 `key_down` / `key_up` 长按、组合键字符串与跨平台 `ControlOrMeta`。
 - [ ] **Direct Semantic Locator Actions（免快照直达操作）**：允许 `click` / `type` / `select` / `hover` 直接接受语义定位器（如 `text=...`、`role:button[name='...']`、`css:...`、`href:...`），支持开放 Shadow DOM 穿透与严格单匹配校验，减少不必要的 `snapshot()` 往返。
 - [ ] **Controlled Raw CDP Escape Hatch + 原生 Storage / PDF / Network 增强**：
   - [ ] 提供受控的底层逃生舱（`page.cdp(method, params)` / `task.cdp`）以覆盖长尾能力（如设备仿真、Origin 存储清理）。
