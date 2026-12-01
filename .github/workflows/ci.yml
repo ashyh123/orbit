@@ -10,6 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -47,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Unit tests for smoke/agent scripts. The real app runs happen in the macOS job.
+      # Unit tests for smoke/agent scripts. The real app runs happen in the macOS jobs.
       - run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
   website:
@@ -75,10 +76,10 @@ jobs:
         working-directory: website
         run: npm run build
 
-  macos:
-    name: macOS (CEF backend)
+  macos-check:
+    name: macOS Check & Unit Tests
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 35
     env:
       # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
       CEF_PATH: ${{ github.workspace }}/.cef
@@ -107,17 +108,16 @@ jobs:
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # The download and the libcef_dll_wrapper build dominate the job, so keep
-      # the extracted distribution around between runs.
-      - name: Cache the CEF distribution
-        uses: actions/cache@v4
+      - name: Restore CEF distribution cache
+        id: cache-cef
+        uses: actions/cache/restore@v4
         with:
           path: .cef
           key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
-          save-always: true
 
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: macos-check
           cache-on-failure: true
 
       - run: rustup component add clippy
@@ -126,6 +126,58 @@ jobs:
 
       - name: Check rustdoc links
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+      - name: Save CEF distribution cache
+        if: always() && steps.cache-cef.outputs.cache-hit != 'true' && hashFiles('.cef/**') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+
+  macos-e2e:
+    name: macOS Bundle & E2E
+    runs-on: macos-latest
+    timeout-minutes: 35
+    env:
+      # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
+      CEF_PATH: ${{ github.workspace }}/.cef
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ninja
+        run: brew install ninja
+
+      - name: Cache vendored Zed
+        id: cache-zed
+        uses: actions/cache@v4
+        with:
+          path: vendor/zed
+          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
+
+      # gpui comes from a patched copy of Zed that is not in git.
+      - name: Vendor gpui
+        if: steps.cache-zed.outputs.cache-hit != 'true'
+        run: bash scripts/vendor-gpui.sh
+
+      - name: Extract CEF version from Cargo.lock
+        id: cef-ver
+        run: |
+          version=$(awk '/^name = "cef"$/{getline; gsub(/.*= "|"$/, ""); print; exit}' Cargo.lock)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore CEF distribution cache
+        id: cache-cef
+        uses: actions/cache/restore@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-e2e
+          cache-on-failure: true
 
       # CEF locates its framework and helper processes through the bundle layout,
       # so a bundle that fails to assemble means the app cannot start at all.
@@ -142,21 +194,88 @@ jobs:
       - name: Agent quick verification
         run: python3 scripts/agent_harness.py --mode verify --profile quick --bundle target/bundle/orbit-browser.app --out smoke/verify-quick.json
 
+      - name: Upload the smoke test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-dev
+          path: smoke
+          if-no-files-found: warn
+
+      - name: Save CEF distribution cache
+        if: always() && steps.cache-cef.outputs.cache-hit != 'true' && hashFiles('.cef/**') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+
+  macos-release:
+    name: macOS Release Smoke
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
+      CEF_PATH: ${{ github.workspace }}/.cef
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ninja
+        run: brew install ninja
+
+      - name: Cache vendored Zed
+        id: cache-zed
+        uses: actions/cache@v4
+        with:
+          path: vendor/zed
+          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
+
+      # gpui comes from a patched copy of Zed that is not in git.
+      - name: Vendor gpui
+        if: steps.cache-zed.outputs.cache-hit != 'true'
+        run: bash scripts/vendor-gpui.sh
+
+      - name: Extract CEF version from Cargo.lock
+        id: cef-ver
+        run: |
+          version=$(awk '/^name = "cef"$/{getline; gsub(/.*= "|"$/, ""); print; exit}' Cargo.lock)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore CEF distribution cache
+        id: cache-cef
+        uses: actions/cache/restore@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-release
+          cache-on-failure: true
+
       # Slow, thin LTO over all of gpui, so only once a change has landed. It
       # is run as well as built because its layout differs from the dev bundle:
       # a sealed signature and the versioned framework.
       - name: Build the release bundle
-        if: github.event_name == 'push'
         run: cargo run -p xtask -- release
 
       - name: Smoke test the release bundle
-        if: github.event_name == 'push'
         run: python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app" --out smoke/release
 
       - name: Upload the smoke test output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: smoke-test
+          name: smoke-test-release
           path: smoke
           if-no-files-found: warn
+
+      - name: Save CEF distribution cache
+        if: always() && steps.cache-cef.outputs.cache-hit != 'true' && hashFiles('.cef/**') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
