@@ -559,6 +559,9 @@ pub static TOOLS: &[Tool] = &[
                 json!({
                     "reason": { "type": "string", "description": "Why you want to take over the window, in a sentence the person will read." },
                     "space": { "type": "string", "description": "Optional space name or id to prefer when multiple windows are open." },
+                    "window_id": { "type": "string", "description": "Optional window id (for example \"w1\") from `spaces` to target a specific window." },
+                    "space_id": { "type": "string", "description": "Optional space id from `spaces` to target a specific space." },
+                    "tab_id": { "type": "string", "description": "Optional tab id (for example \"t3\") to focus when taking over the space." },
                 }),
                 &["reason"],
             )
@@ -941,6 +944,9 @@ mod tests {
         assert_eq!(schema["required"], json!(["reason"]));
         assert_eq!(schema["properties"]["reason"]["type"], "string");
         assert_eq!(schema["properties"]["space"]["type"], "string");
+        assert_eq!(schema["properties"]["window_id"]["type"], "string");
+        assert_eq!(schema["properties"]["space_id"]["type"], "string");
+        assert_eq!(schema["properties"]["tab_id"]["type"], "string");
     }
 
     #[test]

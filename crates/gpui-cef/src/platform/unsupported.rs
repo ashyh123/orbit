@@ -358,6 +358,29 @@ impl Webview {
     pub fn add_to_dictionary(&self, _word: &str) {}
 }
 
+/// Stub for unsupported platforms matching the macOS `TakeOverOverlay` API.
+pub struct TakeOverOverlay {
+    _never: (),
+}
+
+impl TakeOverOverlay {
+    pub fn attach(_window: &Window) -> Option<Self> {
+        None
+    }
+
+    pub fn set_bounds(&self, _bounds: gpui::Bounds<gpui::Pixels>, _window: &Window) {}
+
+    pub fn set_visible(&self, _visible: bool) {}
+
+    pub fn set_input_shield(&self, _shielded: bool) {}
+
+    pub fn set_intent(&self, _text: &str, _accent_rgb: u32, _paused: bool) {}
+
+    pub fn move_cursor(&self, _x: f32, _y: f32, _click: bool) {}
+
+    pub fn detach(&mut self) {}
+}
+
 impl gpui::Focusable for Webview {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()

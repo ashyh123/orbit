@@ -578,13 +578,51 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
                 .ok()
         })
         .flatten();
-    let ownership_by_id: HashMap<u64, &'static str> = crate::browser::frontmost_window(cx)
-        .and_then(|win| win.read(cx).ok().map(|this| this.all_spaces_info()))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, _, ownership, _, _)| (id, ownership.as_str()))
-        .collect();
     let access = cx.global_mut::<Agents>().access.get().clone();
+    let mut ownership_by_id: HashMap<u64, &'static str> = HashMap::new();
+    let mut window_by_space_id: HashMap<u64, String> = HashMap::new();
+    let mut windows_summary: Vec<Value> = Vec::new();
+    for handle in cx.window_stack().unwrap_or_else(|| cx.windows()) {
+        let Some(win_handle) = handle.downcast::<crate::browser::BrowserWindow>() else {
+            continue;
+        };
+        let Ok(Some((win_id, current_space_id, spaces_info))) =
+            win_handle.update(cx, |this, win, _| {
+                if !this.is_normal_human_window() {
+                    return None;
+                }
+                let win_id = crate::window_chrome::window_number(win).map(|n| format!("w{n}"));
+                Some((win_id, this.current_space_id(), this.all_spaces_info()))
+            })
+        else {
+            continue;
+        };
+        let mut win_spaces = Vec::new();
+        for (id, name, ownership, tab_count, _) in spaces_info {
+            ownership_by_id.insert(id, ownership.as_str());
+            if let Some(ref wid) = win_id {
+                window_by_space_id.insert(id, wid.clone());
+            }
+            let level = access.level(id);
+            if level == Level::NoAccess {
+                continue;
+            }
+            win_spaces.push(json!({
+                "id": id.to_string(),
+                "name": name,
+                "level": level.as_str(),
+                "ownership": ownership.as_str(),
+                "tabs": tab_count,
+            }));
+        }
+        if let Some(wid) = win_id {
+            windows_summary.push(json!({
+                "window_id": wid,
+                "current_space_id": current_space_id.to_string(),
+                "spaces": win_spaces,
+            }));
+        }
+    }
     let mut listed = vec![json!({
         "id": "agents",
         "name": "Agents",
@@ -598,17 +636,26 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
             continue;
         }
         let ownership = ownership_by_id.get(&id).copied().unwrap_or("user");
-        listed.push(json!({
+        let window_id = window_by_space_id.get(&id).cloned();
+        let mut entry = json!({
             "id": id.to_string(),
             "name": name,
             "level": level.as_str(),
             "ownership": ownership,
-        }));
+        });
+        if let Some(ref wid) = window_id {
+            entry["window_id"] = Value::String(wid.clone());
+        }
+        listed.push(entry);
         let how = match level {
             Level::Ask => "asks the person first",
             _ => "allowed",
         };
-        lines.push(format!("- {name} (id {id}; {how})"));
+        let win_suffix = window_id
+            .as_deref()
+            .map(|w| format!("; window {w}"))
+            .unwrap_or_default();
+        lines.push(format!("- {name} (id {id}; {how}{win_suffix})"));
     }
     let (here, at) = match &current {
         Some((id, name)) => (id.to_string(), name.as_str()),
@@ -618,6 +665,7 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
     json!({
         "text": lines.join("\n"),
         "spaces": listed,
+        "windows": windows_summary,
         "current": here,
     })
 }

@@ -61,7 +61,7 @@ pub use page::{
 pub use panics::guard;
 pub use platform::{
     engine_version, floats_videos, init, profile_ready, saves_passwords, EphemeralStore,
-    OsrFrameHandle, RendererBridge, Runtime, Webview,
+    OsrFrameHandle, RendererBridge, Runtime, TakeOverOverlay, Webview,
 };
 
 /// Raw UTF-8 JSON payload returned from a single renderer frame over

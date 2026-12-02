@@ -782,13 +782,36 @@ def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
     finally:
         cli.call("dev_verify_set_space_access", {"space": 1, "level": "allowed"})
 
-    # Step 2: Allowed human Space accepts take_over, supports native NSView snapshot/screenshot,
+    # Step 2: Allowed human Space accepts take_over (including window_id / space_id targeting),
+    # supports native NSView snapshot/screenshot/click (exercising TakeOverOverlay),
     # refuses switch_space, protects pre-existing user tabs, and cleanly detaches on release.
     with ctx.app.mcp_client() as mcp_take:
         mcp_take.initialize(client_name="orbit-verify-takeover")
+        spaces_res, _, _ = mcp_take.call_tool("spaces")
+        spaces_txt = require_ok(spaces_res, "take_over spaces")
+        m_space_win = re.search(r"\(id (\d+);[^)]*window (w\d+)\)", spaces_txt)
+        if not m_space_win:
+            raise CheckFailed(
+                f"Expected spaces output to include space id and window_id (e.g. 'window w1'):\n{spaces_txt}"
+            )
+        target_space_id, target_window_id = m_space_win.group(1), m_space_win.group(2)
+        structured = spaces_res.get("structuredContent")
+        if isinstance(structured, dict):
+            if "windows" not in structured or not structured["windows"]:
+                raise CheckFailed(f"Expected non-empty 'windows' in spaces structuredContent: {structured!r}")
+            if not any(s.get("window_id") == target_window_id for s in structured.get("spaces", [])):
+                raise CheckFailed(f"Expected window_id={target_window_id!r} in spaces entries: {structured!r}")
+
         require_ok(
-            mcp_take.call_tool("take_over", {"reason": "Verify native NSView takeover"})[0],
-            "take_over allowed space",
+            mcp_take.call_tool(
+                "take_over",
+                {
+                    "reason": "Verify native NSView takeover",
+                    "window_id": target_window_id,
+                    "space_id": target_space_id,
+                },
+            )[0],
+            "take_over allowed space with window_id/space_id",
         )
         try:
             tabs_txt = require_ok(mcp_take.call_tool("tabs")[0], "take_over tabs")
@@ -805,6 +828,12 @@ def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
             )
             if "Submit Form" not in snap:
                 raise CheckFailed(f"take_over snapshot missing expected content:\n{snap}")
+
+            submit_ref = find_ref(snap, "Submit Form")
+            require_ok(
+                mcp_take.call_tool("click", {"tab": agent_tab, "ref": submit_ref})[0],
+                "take_over click Submit Form (TakeOverOverlay)",
+            )
 
             ss_res, _, _ = mcp_take.call_tool("screenshot", {"tab": agent_tab})
             require_ok(ss_res, "take_over screenshot")

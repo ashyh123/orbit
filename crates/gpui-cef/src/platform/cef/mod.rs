@@ -23,6 +23,7 @@ mod input;
 mod media;
 mod native;
 mod nsapp;
+pub mod overlay;
 mod page;
 pub mod passwords;
 mod pump;

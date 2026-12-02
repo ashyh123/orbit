@@ -17,7 +17,33 @@ pub use imp::{init, EphemeralStore, Runtime, Webview};
 #[cfg(target_os = "macos")]
 pub use imp::capture::OsrFrameHandle;
 #[cfg(target_os = "macos")]
+pub use imp::overlay::TakeOverOverlay;
+#[cfg(target_os = "macos")]
 pub use imp::renderer_bridge::RendererBridge;
+
+#[cfg(not(target_os = "macos"))]
+pub struct TakeOverOverlay {
+    _never: (),
+}
+
+#[cfg(not(target_os = "macos"))]
+impl TakeOverOverlay {
+    pub fn attach(_window: &gpui::Window) -> Option<Self> {
+        None
+    }
+
+    pub fn set_bounds(&self, _bounds: gpui::Bounds<gpui::Pixels>, _window: &gpui::Window) {}
+
+    pub fn set_visible(&self, _visible: bool) {}
+
+    pub fn set_input_shield(&self, _shielded: bool) {}
+
+    pub fn set_intent(&self, _text: &str, _accent_rgb: u32, _paused: bool) {}
+
+    pub fn move_cursor(&self, _x: f32, _y: f32, _click: bool) {}
+
+    pub fn detach(&mut self) {}
+}
 
 #[cfg(not(target_os = "macos"))]
 pub struct OsrFrameHandle {
