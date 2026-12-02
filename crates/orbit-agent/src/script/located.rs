@@ -33,7 +33,7 @@ pub struct Place {
 /// Finds the innermost stack frame in `script_file` and returns its
 /// `(line, column)` in the wrapped script. QuickJS frames read
 /// `    at name (<script#1>:12:5)`.
-fn first_script_frame_in(stack: &str, script_file: &str) -> Option<(usize, usize)> {
+pub(super) fn first_script_frame_in(stack: &str, script_file: &str) -> Option<(usize, usize)> {
     let marker = format!("{script_file}:");
     stack.lines().find_map(|frame| {
         let rest = &frame[frame.find(&marker)? + marker.len()..];
@@ -100,7 +100,7 @@ fn dotted_before(chars: &[char], paren: usize) -> Option<(String, usize)> {
 /// (`orbit.eval(n)`, on `n`), so this takes the name right before the call's
 /// `(`: the one following the identifier at `column`, or else the nearest
 /// unclosed `(` to its left.
-fn callee_at(line: &str, column: usize) -> Option<(String, usize)> {
+pub(super) fn callee_at(line: &str, column: usize) -> Option<(String, usize)> {
     let chars: Vec<char> = line.chars().collect();
     let at = column.checked_sub(1)?.min(chars.len());
     let mut end = at;

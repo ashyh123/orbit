@@ -17,6 +17,9 @@
       code: (e && e.code) ? String(e.code) : "failed",
       message: (e && e.message) ? String(e.message) : String(e),
       stack: (e && e.stack) ? String(e.stack) : "",
+      // Where the script made the Orbit call that failed: the rejection
+      // itself has no script frames on its stack.
+      site: (e && e.site) ? String(e.site) : "",
     });
   };
 
@@ -42,14 +45,18 @@
     const entry = _pending.get(id);
     if (!entry) return;
     _pending.delete(id);
-    entry.reject(new OrbitError(code || "failed", message != null ? String(message) : "Orbit call failed"));
+    const err = new OrbitError(code || "failed", message != null ? String(message) : "Orbit call failed");
+    if (entry.site) err.site = entry.site;
+    entry.reject(err);
   };
 
   function _call(method, args) {
+    // The script's own frames, so a failure can name the line that called.
+    const site = String(new Error().stack || "");
     return new Promise((resolve, reject) => {
       const id = _nextId++;
-      _pending.set(id, { resolve, reject });
-      __orbit_start(id, String(method), JSON.stringify(args ?? {}));
+      _pending.set(id, { resolve, reject, site });
+      __orbit_start(id, String(method), JSON.stringify(args ?? {}), site);
     });
   }
 

@@ -926,6 +926,7 @@ fn rewrite_statement(src: &str, slice: &[Token], auto_return: bool, out: &mut St
 
     let core_tokens = &slice[first_sig_rel..=last_sig_rel];
     let first_text = core_tokens[0].text(src);
+    let core_out_start = out.len();
 
     if auto_return {
         let core_str = src[core_start..core_end].trim_end();
@@ -944,6 +945,16 @@ fn rewrite_statement(src: &str, slice: &[Token], auto_return: bool, out: &mut St
         rewrite_fn_decl(src, core_tokens, true, out);
     } else {
         out.push_str(&src[core_start..core_end]);
+    }
+
+    // Keep every line where it was, so an error's line number in the
+    // transformed script is its line in the script the model wrote: a
+    // rewrite that dropped line breaks (`const x =\n  1, y = 2`) gets them
+    // back at its end.
+    let lines_in = src[core_start..core_end].matches('\n').count();
+    let lines_out = out[core_out_start..].matches('\n').count();
+    for _ in lines_out..lines_in {
+        out.push('\n');
     }
 
     // Emit trailing trivia verbatim.
@@ -1330,6 +1341,27 @@ return (msg.match(re));"#;
             transform_script(src),
             "globalThis.x = await orbit\n  .open(\"https://example.com\")\nreturn (x.id);"
         );
+    }
+
+    #[test]
+    fn rewrites_keep_every_line_break() {
+        let sources = [
+            "const x =\n  1,\n  y = 2;\nfoo()",
+            "let a = 1\nconst b =\n  await orbit.open(\"u\")\nthrow new Error(\"x\")",
+            "const { a,\n  b } = obj\nfunction f(\n) {\n}\na\n  + b\n;",
+            "var x\n\n// note\nx",
+        ];
+        for src in sources {
+            let out = transform_script(src);
+            assert_eq!(
+                out.matches('\n').count(),
+                src.matches('\n').count(),
+                "{src:?} became {out:?}"
+            );
+        }
+        // A statement after a shrunk one stays on its line.
+        let out = transform_script("const x =\n  1;\nboom()");
+        assert_eq!(out.lines().nth(2), Some("return (boom());"), "{out:?}");
     }
 
     #[test]
