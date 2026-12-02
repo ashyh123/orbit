@@ -266,7 +266,7 @@ fn teardown_agent_space(
     window: WindowHandle<crate::browser::BrowserWindow>,
     space_id: u64,
     keep: Keep,
-    save_session: bool,
+    notify_agent_closed: bool,
     cx: &mut App,
 ) {
     let tab_ids = window
@@ -287,7 +287,7 @@ fn teardown_agent_space(
     }
     window
         .update(cx, |this, win, cx| {
-            this.finish_agent_space(space_id, keep, save_session, win, cx);
+            this.finish_agent_space(space_id, keep, notify_agent_closed, win, cx);
         })
         .ok();
 }

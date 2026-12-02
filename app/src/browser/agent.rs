@@ -812,24 +812,6 @@ impl BrowserWindow {
         Some(rx)
     }
 
-    /// Clears a pending claim on `space_id` and declines any waiting consent prompt.
-    pub(crate) fn detach_pending_claim(&mut self, space_id: u64, cx: &mut Context<Self>) {
-        let Some(idx) = self.spaces.iter().position(|space| space.id == space_id) else {
-            return;
-        };
-        if let Some(mut control) = self.spaces[idx].control.take() {
-            if let Some(answer) = control
-                .mark
-                .asking
-                .take()
-                .and_then(|mut asking| asking.answer.take())
-            {
-                answer.send(Grant::No).ok();
-            }
-            cx.notify();
-        }
-    }
-
     /// Finishes agent control over `space_id`.
     /// - Closes and CDP-evicts unkept `TabOrigin::Agent` tabs + stashed tabs.
     /// - Never closes `TabOrigin::User` tabs, pinned tabs, or favorites.
@@ -2065,13 +2047,15 @@ impl BrowserWindow {
     }
 
     fn active_tab_is_user_tab(&self) -> bool {
-        self.active.is_some_and(|active_id| {
-            self.spaces.get(self.current).is_some_and(|space| {
+        self.spaces.get(self.current).is_some_and(|space| {
+            is_user_tab_active(
+                self.active,
                 space
                     .tabs
                     .iter()
-                    .any(|tab| tab.id == active_id && tab.origin == super::TabOrigin::User)
-            })
+                    .chain(&space.favorites)
+                    .map(|tab| (tab.id, tab.origin)),
+            )
         })
     }
 
@@ -2917,6 +2901,16 @@ fn should_follow_agent_tab_decision(
     window_active && !active_is_user_tab
 }
 
+fn is_user_tab_active(
+    active: Option<u64>,
+    tabs: impl IntoIterator<Item = (u64, super::TabOrigin)>,
+) -> bool {
+    active.is_some_and(|active_id| {
+        tabs.into_iter()
+            .any(|(id, origin)| id == active_id && origin == super::TabOrigin::User)
+    })
+}
+
 fn should_guard_agent_input_decision(
     is_working: bool,
     agents_quiet: bool,
@@ -2996,6 +2990,19 @@ mod tests {
         assert!(!should_follow_agent_tab_decision(true, true, true));
         // Quiet mode follows only when user is actively watching an agent tab in the space.
         assert!(should_follow_agent_tab_decision(true, true, false));
+    }
+
+    #[test]
+    fn is_user_tab_active_recognizes_regular_and_favorite_user_tabs() {
+        let tabs = [(1, super::TabOrigin::User), (2, super::TabOrigin::Agent)];
+        let favorites = [(3, super::TabOrigin::User)];
+        let all = || tabs.into_iter().chain(favorites);
+
+        assert!(is_user_tab_active(Some(1), all()));
+        assert!(!is_user_tab_active(Some(2), all()));
+        assert!(is_user_tab_active(Some(3), all()));
+        assert!(!is_user_tab_active(Some(99), all()));
+        assert!(!is_user_tab_active(None, all()));
     }
 
     #[test]

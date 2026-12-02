@@ -1108,12 +1108,7 @@ async fn take_over(
         }
     }
     let entry = Entry::Allowed;
-    if let Err(err) = acting(connection, cancel.as_ref(), cx) {
-        window
-            .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
-            .ok();
-        return Err(err);
-    }
+    acting(connection, cancel.as_ref(), cx)?;
     let claimed = window
         .update(cx, |this, _, cx| {
             this.claim_space(space_id, connection, agent_name, cx)
@@ -1204,10 +1199,36 @@ async fn take_over(
 
 // Spaces
 
+fn resolve_switch_space_target(
+    wanted: &str,
+    load_spaces: impl FnOnce() -> Vec<crate::prefs::SavedSpace>,
+) -> Result<Option<crate::prefs::SavedSpace>, Error> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "`space` is the name or id of a space from `spaces`.",
+        ));
+    }
+    if wanted.eq_ignore_ascii_case("agents") {
+        return Ok(None);
+    }
+    load_spaces()
+        .into_iter()
+        .find(|space| {
+            space.id.to_string() == wanted || space.name.trim().eq_ignore_ascii_case(wanted)
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            Error::new(
+                code::REFUSED,
+                format!("There is no space called {wanted:?}. `spaces` lists them."),
+            )
+        })
+}
+
 /// Moves an agent's window into one of the person's spaces, or back to the
-/// Agents space. A space the person has not opened to agents is not there
-/// to go into; one that asks first puts the question in the agent's window
-/// and waits for what they press.
+/// Agents space.
 async fn switch_space(
     connection: u64,
     params: &Value,
@@ -1215,6 +1236,12 @@ async fn switch_space(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     use super::Entry;
+
+    let wanted = params
+        .get("space")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let target = resolve_switch_space_target(wanted, || crate::prefs::spaces().0)?;
 
     cx.update(|cx| {
         let claimed = cx
@@ -1227,19 +1254,8 @@ async fn switch_space(
         }
     });
 
-    let wanted = params
-        .get("space")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if wanted.is_empty() {
-        return Err(Error::new(
-            code::BAD_REQUEST,
-            "`space` is the name or id of a space from `spaces`.",
-        ));
-    }
     let (window, space_id) = cx.update(|cx| workspace_or_new(connection, None, None, cx))?;
-    if wanted.eq_ignore_ascii_case("agents") {
+    let Some(space) = target else {
         window
             .update(cx, |this, window, cx| {
                 this.agent_enters(space_id, None, window, cx)
@@ -1250,20 +1266,7 @@ async fn switch_space(
             "text": "Your workspace is back in the Agents space, signed in nowhere.",
             "current": "agents",
         }));
-    }
-    let no_such = || {
-        Error::new(
-            code::REFUSED,
-            format!("There is no space called {wanted:?}. `spaces` lists them."),
-        )
     };
-    let (spaces, _) = crate::prefs::spaces();
-    let space = spaces
-        .into_iter()
-        .find(|space| {
-            space.id.to_string() == wanted || space.name.trim().eq_ignore_ascii_case(wanted)
-        })
-        .ok_or_else(no_such)?;
     let entry = Entry::Allowed;
     acting(connection, cancel.as_ref(), cx)?;
     window
@@ -6438,5 +6441,61 @@ mod tests {
         let err = live.check().unwrap_err();
         assert_eq!(err.code, code::REFUSED);
         assert_eq!(err.message, "Cancelled.");
+    }
+
+    #[test]
+    fn resolve_switch_space_target_validates_before_mutating() {
+        let sample = || {
+            vec![crate::prefs::SavedSpace {
+                id: 7,
+                name: " Work ".to_string(),
+                icon: String::new(),
+                theme: crate::style::SpaceTheme {
+                    colors: Vec::new(),
+                    intensity: 0.0,
+                    grain: false,
+                },
+                pins: Vec::new(),
+                favorites: Vec::new(),
+                folders: Vec::new(),
+                pins_collapsed: false,
+                profile: None,
+            }]
+        };
+        let panic_loader = || -> Vec<crate::prefs::SavedSpace> {
+            panic!("load_spaces should not run for empty or Agents targets");
+        };
+
+        assert_eq!(
+            resolve_switch_space_target("   ", panic_loader)
+                .err()
+                .expect("empty space should fail")
+                .code,
+            code::BAD_REQUEST
+        );
+        assert!(resolve_switch_space_target("Agents", panic_loader)
+            .expect("Agents should resolve")
+            .is_none());
+        assert_eq!(
+            resolve_switch_space_target("work", sample)
+                .expect("case-insensitive name should match")
+                .expect("should resolve to space")
+                .id,
+            7
+        );
+        assert_eq!(
+            resolve_switch_space_target("7", sample)
+                .expect("numeric id should match")
+                .expect("should resolve to space")
+                .id,
+            7
+        );
+        assert_eq!(
+            resolve_switch_space_target("missing", sample)
+                .err()
+                .expect("unknown space should fail")
+                .code,
+            code::REFUSED
+        );
     }
 }
