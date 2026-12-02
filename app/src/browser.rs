@@ -1873,6 +1873,7 @@ impl BrowserWindow {
         if self.command_bar.is_none() {
             window.focus(&webview.focus_handle(cx), cx);
         }
+        self.sync_current_takeover_overlay(window, cx);
         cx.notify();
     }
 
@@ -1993,6 +1994,7 @@ impl BrowserWindow {
             self.save_spaces(cx);
             self.show_toast("Removed. ⌘Z brings it back.", cx);
         }
+        self.sync_current_takeover_overlay(window, cx);
     }
 
     /// Keeps what one act closed, for Cmd-Z, and takes Cmd-Z from the pages
@@ -2583,6 +2585,7 @@ impl BrowserWindow {
             None => self.activate_most_recent(window, cx),
         }
         self.note_shown_space(cx);
+        self.sync_current_takeover_overlay(window, cx);
         cx.notify();
     }
 
