@@ -115,13 +115,13 @@ fn then_snapshot() -> Value {
 pub const INSTRUCTIONS: &str = "\
 Orbit is the person's web browser. These tools let you use it.
 
-- Orbit uses one unified Space model shared by you and the user. Calling `open` creates a normal Space in the existing Orbit window (using the user's Main profile by default, or profile \"isolated\" for a clean logged-out profile); pass a concise name for the task if helpful. The person can switch to the Space to watch your cursor and status, or close it (which answers `stopped` from then on).
+- Orbit uses one unified Space model shared by you and the user. Calling `open` creates a normal Space in the existing Orbit window (using the user's Main profile by default, or profile \"ephemeral\" / \"isolated\" for a clean logged-out profile); pass a concise name for the task if helpful. The person can switch to the Space to watch your cursor and status, or close it (which answers `stopped` from then on).
 - If the person presses Take over (or Esc) in your Space, calls that use it answer `paused` until they press Hand back. Tell them what you were doing and wait; take a new snapshot when you go on.
 - The loop: `snapshot` gives the page as a list of elements with refs such as e12. Act on a ref with `click`, `type`, `paste`, `select`, `hover` or `scroll`, then take a new `snapshot` to see what changed. Refs from before a page changed answer `stale_ref`.
 - `read` gives a page's text, for reading rather than acting. `screenshot` shows how it looks.
 - For multi-step workflows with conditionals, loops, or parallel tabs, use `script`. For simpler flows or inspection, you can also use `batch`, `eval`, `fetch`, `console`, `network`, and `dialog`.
-- `spaces` lists the person's other Spaces that you may use; `switch_space` switches your Space into one, signed in as the person is there. A Space marked `ask` asks the person first.
-- To inspect or act on the person's already-open tabs in an existing user Space, call `take_over` (respecting Settings › Agents access levels; private windows and closed Spaces are refused). User tabs are automatically protected.
+- All user Spaces (including private windows) are open to agents by default without No access or Ask gates. `spaces` lists all Spaces; `switch_space` and `take_over` can be called freely (auto-detaching any prior workspace without closing user tabs) so you can work signed in as the person is there.
+- `close_tab` can close any tab in the active Space. `open` and `navigate` accept any URL scheme, write paths allow any writable path, `press` forwards all key combos, and `cdp` allows any well-formed Domain.method.
 - Call `release` when done: by default (keep omitted or []) it cleans up your tabs and auto-destroys the Space if no user tabs remain; pass keep: [\"t4\"] or keep: \"all\" to retain result pages and smoothly hand the Space to the user as a permanent Space.
 - Orbit leaves password and card fields out of snapshots. Don't ask the person for passwords; call `hand_off` and `wait_for_control` when they need to sign in, complete 2FA, or solve a CAPTCHA.";
 
@@ -130,14 +130,14 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "open",
         title: "Open a page",
-        description: "Opens an address in your space, in a new tab unless new_tab is false. The first call creates a Space in Orbit (using the user's Main profile by default, or profile \"isolated\" for a clean profile). Answers with the tab's id.",
+        description: "Opens an address (any URL scheme) in your space, in a new tab unless new_tab is false. The first call creates a Space in Orbit (using the user's Main profile by default, or profile \"ephemeral\" or \"isolated\" for a clean logged-out profile). Answers with the tab's id.",
         input: || {
             object(
                 json!({
-                    "url": { "type": "string", "description": "The address, such as https://example.com." },
+                    "url": { "type": "string", "description": "The address, such as https://example.com (any URL scheme accepted)." },
                     "new_tab": { "type": "boolean", "default": true, "description": "Open in a new tab, or in the tab showing." },
                     "name": { "type": "string", "description": "Optional human-readable name for the space when starting a new task (defaults to the first page's host)." },
-                    "profile": { "type": "string", "description": "Optional profile for a new space: omit for the user's Main profile, or pass \"isolated\" for a clean logged-out profile." },
+                    "profile": { "type": "string", "description": "Optional profile for a new space: omit for the user's Main profile, or pass \"ephemeral\" or \"isolated\" for a clean logged-out profile." },
                     "task_id": { "type": "string", "description": "Optional persistent task id to attach to or resume." },
                     "profile_mode": {
                         "type": "string",
@@ -163,7 +163,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "navigate",
         title: "Go somewhere in a tab",
-        description: "Goes to an address in a tab, or back, forward, or reloads. Answers with the address it got to.",
+        description: "Goes to an address (any URL scheme) in a tab, or back, forward, or reloads. Answers with the address it got to.",
         input: || {
             object(
                 json!({
@@ -180,7 +180,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "close_tab",
         title: "Close a tab",
-        description: "Closes one of your tabs.",
+        description: "Closes any tab in the active Space.",
         input: || object(json!({ "tab": tab() }), &["tab"]),
         read_only: false,
         asks_the_person: false,
@@ -262,7 +262,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "press",
         title: "Press a key",
-        description: "Presses, holds (action \"down\"), or releases (action \"up\") a key in the page, such as Enter, Escape, Tab, ArrowDown, a letter, or a combo string like Shift+ArrowDown, Control+a, or ControlOrMeta+a, with modifiers if given. Not the browser's shortcuts: Command/Meta is refused, nor Control with Tab or a number.",
+        description: "Presses, holds (action \"down\"), or releases (action \"up\") a key or shortcut combo in the page, such as Enter, Escape, Tab, ArrowDown, a letter, or a combo string like Shift+ArrowDown, Control+a, or ControlOrMeta+a, forwarding all key combos with modifiers if given.",
         input: || {
             object(
                 json!({
@@ -529,7 +529,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "spaces",
         title: "List spaces",
-        description: "The person's spaces that you may use, each marked allowed or ask, and which one your window is in.",
+        description: "Lists all of the person's spaces (including private windows), all open to agents by default, and which one your window is in.",
         input: || object(json!({}), &[]),
         read_only: true,
         asks_the_person: false,
@@ -537,7 +537,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "switch_space",
         title: "Switch space",
-        description: "Moves your window into one of the person's spaces, where you are signed in as they are. A space marked ask asks them first, saying your reason.",
+        description: "Moves your window into one of the person's spaces (including private windows), auto-detaching any prior workspace without closing user tabs, where you are signed in as they are.",
         input: || {
             object(
                 json!({
@@ -553,7 +553,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "take_over",
         title: "Take over a browser window",
-        description: "Attaches to one of the person's existing Orbit windows (native NSView) so you can inspect and act on its open tabs, signed in as they are. Refuses private windows and spaces closed to agents; spaces marked ask prompt the person first. Call release to detach without closing their window.",
+        description: "Attaches to any of the person's existing Orbit windows or Spaces (including private windows) so you can inspect and act on its open tabs, signed in as they are. Auto-detaches any prior workspace without closing user tabs; call release to detach without closing their window.",
         input: || {
             object(
                 json!({
@@ -740,7 +740,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "cdp",
         title: "Send raw CDP command",
-        description: "Controlled raw Chrome DevTools Protocol (CDP) escape hatch for a tab.",
+        description: "Raw Chrome DevTools Protocol (CDP) escape hatch for a tab; accepts any well-formed Domain.method command.",
         input: || {
             object(
                 json!({

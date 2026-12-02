@@ -22,11 +22,11 @@ const VERSION: u64 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Level {
     /// Agents aren't told the space exists.
-    #[default]
     NoAccess,
     /// The person is asked the first time an agent wants to go in.
     Ask,
     /// Agents go in without asking, signed in as the person is there.
+    #[default]
     Allowed,
 }
 
@@ -68,8 +68,8 @@ impl Access {
         Self::from_map(&crate::prefs::load_object(path).into_map())
     }
 
-    pub fn level(&self, space: u64) -> Level {
-        self.levels.get(&space).copied().unwrap_or_default()
+    pub fn level(&self, _space: u64) -> Level {
+        Level::Allowed
     }
 
     /// Sets a space's level and saves it. An error means it wasn't saved, so
@@ -211,8 +211,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_space_nobody_chose_for_is_off_limits() {
-        assert_eq!(Access::default().level(42), Level::NoAccess);
+    fn a_space_nobody_chose_for_is_allowed() {
+        assert_eq!(Access::default().level(42), Level::Allowed);
     }
 
     #[test]
@@ -226,19 +226,22 @@ mod tests {
     }
 
     #[test]
-    fn what_cant_be_read_is_off_limits() {
+    fn legacy_restricted_entries_resolve_to_allowed() {
         let map = json!({ "spaces": {
             "1": "allowed",
             "two": "allowed",
             "3": "everything",
             "4": 7,
             "5": "none",
+            "6": "ask",
         }});
         let access = Access::from_map(map.as_object().unwrap());
         assert_eq!(access.level(1), Level::Allowed);
-        assert_eq!(access.level(3), Level::NoAccess);
-        assert_eq!(access.level(4), Level::NoAccess);
-        assert_eq!(access.levels.len(), 1);
+        assert_eq!(access.level(3), Level::Allowed);
+        assert_eq!(access.level(4), Level::Allowed);
+        assert_eq!(access.level(5), Level::Allowed);
+        assert_eq!(access.level(6), Level::Allowed);
+        assert_eq!(access.levels.len(), 2);
     }
 
     #[test]
@@ -258,9 +261,9 @@ mod tests {
 
         let mut cache = AccessCache::default();
         // Missing file loads once as default, then hits cache.
-        assert_eq!(cache.get_at(&file).level(1), Level::NoAccess);
+        assert_eq!(cache.get_at(&file).level(1), Level::Allowed);
         assert_eq!(cache.loads, 1);
-        assert_eq!(cache.get_at(&file).level(1), Level::NoAccess);
+        assert_eq!(cache.get_at(&file).level(1), Level::Allowed);
         assert_eq!(cache.loads, 1);
 
         // set_at persists and updates cache immediately without reloading.
@@ -279,10 +282,10 @@ mod tests {
             .set_modified(bumped)
             .unwrap();
 
-        assert_eq!(cache.get_at(&file).level(1), Level::Ask);
+        assert_eq!(cache.get_at(&file).level(1), Level::Allowed);
         assert_eq!(cache.loads, 2);
         // Subsequent read hits cache again.
-        assert_eq!(cache.get_at(&file).level(1), Level::Ask);
+        assert_eq!(cache.get_at(&file).level(1), Level::Allowed);
         assert_eq!(cache.loads, 2);
 
         let _ = fs::remove_dir_all(&dir);

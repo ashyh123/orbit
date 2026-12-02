@@ -189,22 +189,26 @@ mod tests {
 
     #[test]
     fn a_file_never_turns_agents_on() {
+        let here_off = Settings {
+            agents: false,
+            ..Settings::default()
+        };
         let file = json!({
             "orbit_export": 1,
             "settings": { "agents": true, "suggestions": false },
         })
         .to_string();
-        let imported = parse(&file, &Settings::default()).unwrap();
+        let imported = parse(&file, &here_off).unwrap();
         assert!(!imported.settings.agents);
         // The rest of the file's settings still come.
         assert!(!imported.settings.suggestions);
         // Nor off, where they are on here.
-        let here = Settings {
+        let here_on = Settings {
             agents: true,
             ..Settings::default()
         };
         let file = json!({ "orbit_export": 1, "settings": { "agents": false } }).to_string();
-        assert!(parse(&file, &here).unwrap().settings.agents);
+        assert!(parse(&file, &here_on).unwrap().settings.agents);
     }
 
     #[test]

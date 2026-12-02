@@ -201,7 +201,7 @@ impl Drop for SpaceControl {
 /// `(AgentProfileMode, Option<String>)`.
 fn resolve_task_profile_arg(profile: Option<String>) -> (AgentProfileMode, Option<String>) {
     match profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None => (AgentProfileMode::Ephemeral, None),
+        None => (AgentProfileMode::Persistent, None),
         Some(raw) if raw.eq_ignore_ascii_case("ephemeral") => (AgentProfileMode::Ephemeral, None),
         Some(raw)
             if raw.eq_ignore_ascii_case("persistent")
@@ -314,8 +314,7 @@ impl BrowserWindow {
     /// space ID or case-insensitive name), or an uncontrolled default space
     /// when `space_filter` is `None`.
     pub(crate) fn can_claim_space(&self, space_filter: Option<&str>) -> Option<(u64, String)> {
-        if self.is_private() || self.is_opening() || self.is_agent() || self.is_borrowed_by_agent()
-        {
+        if self.is_opening() || self.is_agent() || self.is_borrowed_by_agent() {
             return None;
         }
         if let Some(filter) = space_filter.map(str::trim).filter(|s| !s.is_empty()) {
@@ -407,6 +406,7 @@ impl BrowserWindow {
     }
 
     /// Whether `tab_id` was opened by an agent (`TabOrigin::Agent`).
+    #[allow(dead_code)]
     pub(crate) fn is_agent_owned_tab(&self, space_id: Option<u64>, tab_id: u64) -> bool {
         match space_id {
             Some(sid) => self
@@ -755,7 +755,7 @@ impl BrowserWindow {
     /// Prompts the user inline to allow `agent_name` to claim `space_id`.
     /// Attaches a pending `SpaceControl` in `TakenOver` state with `asking: Some(...)`;
     /// if declined via `agent_is_told_for`, `space.control` is cleared back to `None`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn ask_claim_space(
         &mut self,
         space_id: u64,
@@ -810,24 +810,6 @@ impl BrowserWindow {
         });
         cx.notify();
         Some(rx)
-    }
-
-    /// Clears a pending claim on `space_id` and declines any waiting consent prompt.
-    pub(crate) fn detach_pending_claim(&mut self, space_id: u64, cx: &mut Context<Self>) {
-        let Some(idx) = self.spaces.iter().position(|space| space.id == space_id) else {
-            return;
-        };
-        if let Some(mut control) = self.spaces[idx].control.take() {
-            if let Some(answer) = control
-                .mark
-                .asking
-                .take()
-                .and_then(|mut asking| asking.answer.take())
-            {
-                answer.send(Grant::No).ok();
-            }
-            cx.notify();
-        }
     }
 
     /// Finishes agent control over `space_id`.
@@ -1035,10 +1017,9 @@ impl BrowserWindow {
         self.space().id
     }
 
-    /// Whether this window is a normal user window (not private, opening, or
-    /// dedicated agent).
+    /// Whether this window is a normal user window (not opening or dedicated agent).
     pub(crate) fn is_normal_human_window(&self) -> bool {
-        !self.is_private() && !self.is_opening() && !self.is_agent()
+        !self.is_opening() && !self.is_agent()
     }
 
     /// Whether the active tab's webview in this window is rendered natively
@@ -1385,6 +1366,7 @@ impl BrowserWindow {
             if let Some(next) = next_tab {
                 self.activate(next, window, cx);
             }
+            self.sync_current_takeover_overlay(window, cx);
         }
         cx.notify();
         true
@@ -1412,6 +1394,9 @@ impl BrowserWindow {
             agent.cursor = None;
             agent.asking = None;
             agent.state = AgentState::Finished;
+            if let Some(mut overlay) = agent.overlay.take() {
+                overlay.detach();
+            }
         }
         window.remove_window();
     }
@@ -1576,6 +1561,7 @@ impl BrowserWindow {
                 if let Some(tab_id) = next_active {
                     self.activate(tab_id, window, cx);
                 }
+                self.sync_current_takeover_overlay(window, cx);
             }
             cx.notify();
             return;
@@ -1674,6 +1660,7 @@ impl BrowserWindow {
                 if let Some(tab_id) = self.spaces[idx].last_active {
                     self.activate(tab_id, window, cx);
                 }
+                self.sync_current_takeover_overlay(window, cx);
             }
             if was_in || had_tabs {
                 cx.notify();
@@ -1719,6 +1706,7 @@ impl BrowserWindow {
     /// Asks the person whether the agent may go into a space. What they press
     /// comes back on the channel; a question that is replaced or dropped
     /// answers nothing, which is a no.
+    #[allow(dead_code)]
     pub(crate) fn agent_asks(
         &mut self,
         owner_space_id: Option<u64>,
@@ -1748,23 +1736,7 @@ impl BrowserWindow {
         Some(heard)
     }
 
-    /// The space a question is about was closed to agents while it was up:
-    /// the answer is no, whatever might have been pressed.
-    pub(crate) fn agent_withdraws_question(
-        &mut self,
-        owner_space_id: Option<u64>,
-        space: u64,
-        cx: &mut Context<Self>,
-    ) {
-        let asks_it = self
-            .agent_mark_for(owner_space_id)
-            .and_then(|agent| agent.asking.as_ref())
-            .is_some_and(|asking| asking.space_id == space);
-        if asks_it {
-            self.agent_is_told_for(owner_space_id, Grant::No, cx);
-        }
-    }
-
+    /// Tells the agent whether it may go into a space.
     fn agent_is_told_for(
         &mut self,
         owner_space_id: Option<u64>,
@@ -2065,25 +2037,44 @@ impl BrowserWindow {
                 agent.needs_user = false;
                 agent.doing = SharedString::default();
                 agent.cursor = None;
+                if let Some(overlay) = agent.overlay.as_ref() {
+                    overlay.set_intent("", agent.color >> 8, true);
+                    overlay.set_input_shield(false);
+                }
                 cx.notify();
             }
         }
+    }
+
+    fn active_tab_is_user_tab(&self) -> bool {
+        self.spaces.get(self.current).is_some_and(|space| {
+            is_user_tab_active(
+                self.active,
+                space
+                    .tabs
+                    .iter()
+                    .chain(&space.favorites)
+                    .map(|tab| (tab.id, tab.origin)),
+            )
+        })
+    }
+
+    fn should_guard_agent_input(&self) -> bool {
+        should_guard_agent_input_decision(
+            self.agent_is_working(),
+            crate::settings::current().agents_quiet,
+            self.active_tab_is_user_tab(),
+        )
     }
 
     pub(super) fn should_follow_agent_tab(&self, space_idx: usize, window: &Window) -> bool {
         if self.current != space_idx {
             return false;
         }
-        let active_is_user_tab = self.active.is_some_and(|active_id| {
-            self.spaces[space_idx]
-                .tabs
-                .iter()
-                .any(|tab| tab.id == active_id && tab.origin == super::TabOrigin::User)
-        });
         should_follow_agent_tab_decision(
             crate::settings::current().agents_quiet,
             window.is_window_active(),
-            active_is_user_tab,
+            self.active_tab_is_user_tab(),
         )
     }
 
@@ -2121,7 +2112,11 @@ impl BrowserWindow {
 
     /// The person hands the current space/window back to the agent to continue.
     fn agent_resume(&mut self, cx: &mut Context<Self>) {
-        let quiet = crate::settings::current().agents_quiet;
+        let guard_input = should_guard_agent_input_decision(
+            true,
+            crate::settings::current().agents_quiet,
+            self.active_tab_is_user_tab(),
+        );
         if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::TakenOver {
                 agent.state = AgentState::Working;
@@ -2129,11 +2124,21 @@ impl BrowserWindow {
                 agent.doing = SharedString::default();
                 if let Some(overlay) = agent.overlay.as_ref() {
                     overlay.set_intent("", agent.color >> 8, false);
-                    overlay.set_input_shield(!quiet);
+                    overlay.set_input_shield(guard_input);
                 }
                 cx.notify();
             }
         }
+    }
+
+    /// Syncs the native `TakeOverOverlay` for the currently visible space.
+    pub(crate) fn sync_current_takeover_overlay(&mut self, window: &Window, cx: &Context<Self>) {
+        let space_id = if self.links.agent.is_some() {
+            None
+        } else {
+            self.spaces.get(self.current).map(|space| space.id)
+        };
+        self.sync_takeover_overlay(space_id, window, cx);
     }
 
     /// Lazily attaches and syncs the native CoreAnimation `TakeOverOverlay`
@@ -2164,6 +2169,7 @@ impl BrowserWindow {
         let windowed = self.agent_window_is_windowed(cx);
         let area = self.page_area();
         let quiet = crate::settings::current().agents_quiet;
+        let active_is_user_tab = self.active_tab_is_user_tab();
 
         let mark = match space_id {
             Some(sid) => self
@@ -2185,7 +2191,11 @@ impl BrowserWindow {
         }
         if let Some(overlay) = mark.overlay.as_ref() {
             let paused = mark.state == AgentState::TakenOver;
-            let working_shield = mark.state == AgentState::Working && !quiet;
+            let working_shield = should_guard_agent_input_decision(
+                mark.state == AgentState::Working,
+                quiet,
+                active_is_user_tab,
+            );
             overlay.set_bounds(area, window);
             overlay.set_intent(&mark.doing, mark.color >> 8, paused);
             overlay.set_input_shield(working_shield);
@@ -2256,7 +2266,7 @@ impl BrowserWindow {
     /// Esc in an agent's window takes it over from the agent, before the
     /// page hears the key.
     pub(super) fn agent_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if !self.agent_is_working() {
+        if !self.should_guard_agent_input() {
             return;
         }
         let held = event.keystroke.modifiers;
@@ -2284,7 +2294,7 @@ impl BrowserWindow {
     /// click, press and scroll, so the page is the agent's alone until the
     /// person takes over. A press on it says how.
     pub(super) fn render_agent_guard(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.agent_is_working() {
+        if !self.should_guard_agent_input() {
             return None;
         }
         Some(
@@ -2891,6 +2901,30 @@ fn should_follow_agent_tab_decision(
     window_active && !active_is_user_tab
 }
 
+fn is_user_tab_active(
+    active: Option<u64>,
+    tabs: impl IntoIterator<Item = (u64, super::TabOrigin)>,
+) -> bool {
+    active.is_some_and(|active_id| {
+        tabs.into_iter()
+            .any(|(id, origin)| id == active_id && origin == super::TabOrigin::User)
+    })
+}
+
+fn should_guard_agent_input_decision(
+    is_working: bool,
+    agents_quiet: bool,
+    active_is_user_tab: bool,
+) -> bool {
+    if !is_working {
+        return false;
+    }
+    if !agents_quiet {
+        return true;
+    }
+    !active_is_user_tab
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2959,6 +2993,36 @@ mod tests {
     }
 
     #[test]
+    fn is_user_tab_active_recognizes_regular_and_favorite_user_tabs() {
+        let tabs = [(1, super::TabOrigin::User), (2, super::TabOrigin::Agent)];
+        let favorites = [(3, super::TabOrigin::User)];
+        let all = || tabs.into_iter().chain(favorites);
+
+        assert!(is_user_tab_active(Some(1), all()));
+        assert!(!is_user_tab_active(Some(2), all()));
+        assert!(is_user_tab_active(Some(3), all()));
+        assert!(!is_user_tab_active(Some(99), all()));
+        assert!(!is_user_tab_active(None, all()));
+    }
+
+    #[test]
+    fn should_guard_agent_input_decision_covers_all_branches() {
+        // Not working: never guard input regardless of quiet mode or active tab.
+        assert!(!should_guard_agent_input_decision(false, false, false));
+        assert!(!should_guard_agent_input_decision(false, false, true));
+        assert!(!should_guard_agent_input_decision(false, true, false));
+        assert!(!should_guard_agent_input_decision(false, true, true));
+
+        // Working and not quiet: always guard input.
+        assert!(should_guard_agent_input_decision(true, false, false));
+        assert!(should_guard_agent_input_decision(true, false, true));
+
+        // Working and quiet: guard agent tabs, never user tabs.
+        assert!(should_guard_agent_input_decision(true, true, false));
+        assert!(!should_guard_agent_input_decision(true, true, true));
+    }
+
+    #[test]
     fn aurora_color_helpers_blend_and_override_alpha() {
         assert_eq!(blend_rgba(0x0000_0000, 0xffff_ffff, 0.), 0x0000_0000);
         assert_eq!(blend_rgba(0x0000_0000, 0xffff_ffff, 1.), 0xffff_ffff);
@@ -2966,14 +3030,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_task_profile_arg_defaults_to_ephemeral() {
+    fn resolve_task_profile_arg_defaults_to_main() {
         assert_eq!(
             resolve_task_profile_arg(None),
-            (AgentProfileMode::Ephemeral, None)
+            (AgentProfileMode::Persistent, None)
         );
         assert_eq!(
             resolve_task_profile_arg(Some("".into())),
-            (AgentProfileMode::Ephemeral, None)
+            (AgentProfileMode::Persistent, None)
         );
         assert_eq!(
             resolve_task_profile_arg(Some("ephemeral".into())),

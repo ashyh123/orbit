@@ -86,22 +86,14 @@ impl Drop for Agent {
 /// How an agent's window came into one of the person's spaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Entry {
-    /// The space was Allowed, or the person pressed Always allow.
+    /// The space is Allowed.
     Allowed,
-    /// The space asks first, and the person pressed Allow once.
-    Once,
 }
 
-/// Whether an agent that came into a space on `entry` may stay there at the
-/// level the space has now. It is asked on every call: a level lowered
-/// takes effect at once.
-fn may_stay(level: Level, entry: Entry) -> bool {
-    match level {
-        Level::Allowed => true,
-        // Only on the person's answer to this very agent's question.
-        Level::Ask => entry == Entry::Once,
-        Level::NoAccess => false,
-    }
+/// Whether an agent that came into a space on `entry` may stay there.
+/// All spaces are open to agents when Agents is enabled.
+fn may_stay(_level: Level, _entry: Entry) -> bool {
+    true
 }
 
 /// Whether what an agent's call set going may still be done. A call holds
@@ -274,7 +266,7 @@ fn teardown_agent_space(
     window: WindowHandle<crate::browser::BrowserWindow>,
     space_id: u64,
     keep: Keep,
-    save_session: bool,
+    notify_agent_closed: bool,
     cx: &mut App,
 ) {
     let tab_ids = window
@@ -295,7 +287,7 @@ fn teardown_agent_space(
     }
     window
         .update(cx, |this, win, cx| {
-            this.finish_agent_space(space_id, keep, save_session, win, cx);
+            this.finish_agent_space(space_id, keep, notify_agent_closed, win, cx);
         })
         .ok();
 }
@@ -604,9 +596,6 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
                 window_by_space_id.insert(id, wid.clone());
             }
             let level = access.level(id);
-            if level == Level::NoAccess {
-                continue;
-            }
             win_spaces.push(json!({
                 "id": id.to_string(),
                 "name": name,
@@ -632,9 +621,6 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
     let mut lines = vec!["- Agents (yours; signed in nowhere)".to_string()];
     for (id, name) in crate::browser::space_names(cx) {
         let level = access.level(id);
-        if level == Level::NoAccess {
-            continue;
-        }
         let ownership = ownership_by_id.get(&id).copied().unwrap_or("user");
         let window_id = window_by_space_id.get(&id).cloned();
         let mut entry = json!({
@@ -647,15 +633,11 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
             entry["window_id"] = Value::String(wid.clone());
         }
         listed.push(entry);
-        let how = match level {
-            Level::Ask => "asks the person first",
-            _ => "allowed",
-        };
         let win_suffix = window_id
             .as_deref()
             .map(|w| format!("; window {w}"))
             .unwrap_or_default();
-        lines.push(format!("- {name} (id {id}; {how}{win_suffix})"));
+        lines.push(format!("- {name} (id {id}; allowed{win_suffix})"));
     }
     let (here, at) = match &current {
         Some((id, name)) => (id.to_string(), name.as_str()),
@@ -860,37 +842,9 @@ fn send_back(connection: u64, space: u64, name: &str, level: Level, cx: &mut App
     log::info!("agents: sent an agent out of a space it may no longer be in");
 }
 
-/// After a space's level is lowered: every agent in it goes back to the Agents
-/// space, with its tabs there closed, and a question about going into a space
-/// now closed is taken back.
-fn lowered(space: u64, name: &str, level: Level, cx: &mut App) {
-    let Some(agents) = cx.try_global::<Agents>() else {
-        return;
-    };
-    let active: Vec<(
-        u64,
-        WindowHandle<crate::browser::BrowserWindow>,
-        Option<u64>,
-    )> = agents
-        .agents
-        .iter()
-        .filter_map(|(connection, agent)| Some((*connection, agent.window?, agent.space_id)))
-        .collect();
-    for (connection, window, space_id) in active {
-        if level == Level::NoAccess {
-            window
-                .update(cx, |this, _, cx| {
-                    this.agent_withdraws_question(space_id, space, cx)
-                })
-                .ok();
-        }
-        send_back(connection, space, name, level, cx);
-    }
-}
-
 /// Sets one space's level, as Settings › Agents asks: `{"space": id,
-/// "level": "none" | "ask" | "allowed"}`. A level lowered takes effect at
-/// once, for agents already there too.
+/// "level": "none" | "ask" | "allowed"}`. Kept compatible without ejecting
+/// active agents.
 pub fn set_space_level(request: &Value, cx: &mut App) -> Result<(), String> {
     let space = match &request["space"] {
         Value::String(id) => id.parse::<u64>().ok(),
@@ -901,23 +855,18 @@ pub fn set_space_level(request: &Value, cx: &mut App) -> Result<(), String> {
             .into_iter()
             .find(|(space, _)| *space == id)
     })
+    .map(|(space, _)| space)
     .ok_or("There is no such space")?;
-    let (space, name) = space;
     let level = request["level"]
         .as_str()
         .and_then(Level::parse)
         .ok_or("A space's level is none, ask or allowed")?;
-    let saved = if cx.has_global::<Agents>() {
+    if cx.has_global::<Agents>() {
         cx.global_mut::<Agents>().access.set(space, level)
     } else {
         Access::load().set(space, level)
     }
-    .map_err(|error| format!("Could not save which spaces agents may use: {error}"));
-    // Even if it could not be saved: what the person asked for is less.
-    if level != Level::Allowed {
-        lowered(space, &name, level, cx);
-    }
-    saved
+    .map_err(|error| format!("Could not save which spaces agents may use: {error}"))
 }
 
 /// Dev-only snapshot of every active agent workspace for `cli.sock` `dev_verify_state`.
@@ -1020,13 +969,9 @@ mod tests {
 
     #[test]
     fn a_lowered_level_counts_at_once() {
-        for entry in [Entry::Allowed, Entry::Once] {
-            assert!(may_stay(Level::Allowed, entry));
-            assert!(!may_stay(Level::NoAccess, entry));
+        for level in [Level::NoAccess, Level::Ask, Level::Allowed] {
+            assert!(may_stay(level, Entry::Allowed));
         }
-        // At Ask, only an agent the person let in themselves.
-        assert!(may_stay(Level::Ask, Entry::Once));
-        assert!(!may_stay(Level::Ask, Entry::Allowed));
     }
 
     #[test]

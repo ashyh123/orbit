@@ -488,6 +488,10 @@ impl TakeOverOverlay {
                 let _: () = msg_send![self.ripple_layer, setStrokeColor: accent];
                 CGColorRelease(accent);
 
+                if paused {
+                    let _: () = msg_send![self.cursor_layer, setHidden: Bool::YES];
+                }
+
                 if display.is_empty() {
                     let _: () = msg_send![self.pill_layer, setHidden: Bool::YES];
                 } else {

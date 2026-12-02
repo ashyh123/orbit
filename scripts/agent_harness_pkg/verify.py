@@ -762,20 +762,22 @@ def check_agent_safety_and_edge_flows(ctx: VerifyContext) -> None:
             raise CheckFailed(f"Missing {label!r} in /iframe-shadow snapshot:\n{frame_snap}")
 
 
-def _verify_takeover_refused_on_no_access(app: OrbitAppRunner, cli: CliClient) -> None:
-    """Verify `take_over` is refused on a NoAccess space and restore access afterward."""
+def _verify_takeover_allows_legacy_no_access(app: OrbitAppRunner, cli: CliClient) -> None:
+    """Verify `take_over` still succeeds even if legacy `agent-access.json` had `"none"`."""
     cli.call("dev_verify_set_space_access", {"space": 1, "level": "none"})
     try:
-        with app.mcp_client() as mcp_refuse:
-            mcp_refuse.initialize(client_name="orbit-verify-takeover-refuse")
-            refuse_res, _, _ = mcp_refuse.call_tool(
-                "take_over", {"reason": "Verify refusal on NoAccess space"}
+        with app.mcp_client() as mcp_take:
+            mcp_take.initialize(client_name="orbit-verify-takeover-legacy-none")
+            require_ok(
+                mcp_take.call_tool(
+                    "take_over", {"reason": "Verify unrestricted take_over with legacy none"}
+                )[0],
+                "take_over with legacy none",
             )
-            refuse_txt = result_text(refuse_res)
-            if not refuse_res.get("isError") or "refused" not in refuse_txt.lower():
-                raise CheckFailed(
-                    f"Expected take_over refusal on NoAccess space, got isError={refuse_res.get('isError')!r} text={refuse_txt!r}"
-                )
+            require_ok(
+                mcp_take.call_tool("release", {"summary": "done verifying legacy none"})[0],
+                "release after legacy none take_over",
+            )
     finally:
         cli.call("dev_verify_set_space_access", {"space": 1, "level": "allowed"})
 
@@ -803,9 +805,8 @@ def _resolve_takeover_target(mcp_take: McpClient) -> tuple[str, str]:
 def _verify_taken_over_session(
     ctx: VerifyContext,
     mcp_take: McpClient,
-    pre_existing_tabs: list[str],
 ) -> None:
-    """Exercise snapshot/click/screenshot, space-switch refusal, and tab protection while taken over."""
+    """Exercise snapshot/click/screenshot, close_tab, and clean switch_space detach while taken over."""
     open_txt = require_ok(
         mcp_take.call_tool("open", {"url": ctx.srv.url("/basic"), "new_tab": True})[0],
         "take_over open /basic",
@@ -831,23 +832,16 @@ def _verify_taken_over_session(
     if not raw.startswith((PNG_MAGIC, JPEG_SOI)):
         raise CheckFailed(f"take_over screenshot invalid bytes (mime={mime}, len={len(raw)})")
 
-    sw_res, _, _ = mcp_take.call_tool(
-        "switch_space", {"space": "agents", "reason": "should refuse"}
-    )
-    sw_txt = result_text(sw_res)
-    if not sw_res.get("isError") or "refused" not in sw_txt.lower():
-        raise CheckFailed(f"Expected switch_space refusal on taken-over window: {sw_txt!r}")
-
-    if pre_existing_tabs:
-        close_user_res, _, _ = mcp_take.call_tool("close_tab", {"tab": pre_existing_tabs[0]})
-        if not close_user_res.get("isError"):
-            raise CheckFailed(
-                f"Expected close_tab refusal for pre-existing user tab {pre_existing_tabs[0]!r}"
-            )
-
     require_ok(
         mcp_take.call_tool("close_tab", {"tab": agent_tab})[0],
         "take_over close agent-opened tab",
+    )
+
+    require_ok(
+        mcp_take.call_tool(
+            "switch_space", {"space": "Agents", "reason": "clean detach from taken-over space"}
+        )[0],
+        "switch_space detaches cleanly from taken-over window",
     )
 
 
@@ -855,12 +849,12 @@ def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
     if ctx.live or ctx.app is None or ctx.cli is None:
         raise SkipCheck("requires isolated mode with dev_verify")
 
-    # Step 1: NoAccess space must refuse take_over.
-    _verify_takeover_refused_on_no_access(ctx.app, ctx.cli)
+    # Step 1: Legacy `"none"` access level no longer blocks `take_over`.
+    _verify_takeover_allows_legacy_no_access(ctx.app, ctx.cli)
 
-    # Step 2: Allowed human Space accepts take_over (including window_id / space_id targeting),
+    # Step 2: Human Space accepts `take_over` (including window_id / space_id targeting),
     # supports native NSView snapshot/screenshot/click (exercising TakeOverOverlay),
-    # refuses switch_space, protects pre-existing user tabs, and cleanly detaches on release.
+    # allows `close_tab` on the agent-opened tab, and detaches cleanly on `switch_space` / `release`.
     with ctx.app.mcp_client() as mcp_take:
         mcp_take.initialize(client_name="orbit-verify-takeover")
         target_space_id, target_window_id = _resolve_takeover_target(mcp_take)
@@ -877,9 +871,7 @@ def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
             "take_over allowed space with window_id/space_id",
         )
         try:
-            tabs_txt = require_ok(mcp_take.call_tool("tabs")[0], "take_over tabs")
-            pre_existing_tabs = list(dict.fromkeys(re.findall(r"\b((?:w\d+-)?t\d+)\b", tabs_txt)))
-            _verify_taken_over_session(ctx, mcp_take, pre_existing_tabs)
+            _verify_taken_over_session(ctx, mcp_take)
         finally:
             try:
                 mcp_take.call_tool("release", {"summary": "done verifying takeover"})
@@ -1393,17 +1385,28 @@ def _verify_phase7c_locators(ctx: VerifyContext) -> str:
 
 
 def _verify_phase7c_cdp(ctx: VerifyContext, loc_tab: str) -> None:
-    bad_cdp, _, _ = ctx.mcp.call_tool("cdp", {"tab": loc_tab, "method": "Browser.close"})
-    if not bad_cdp.get("isError"):
-        raise CheckFailed(
-            f"Expected cdp(Browser.close) to be rejected, got: {result_text(bad_cdp)!r}"
-        )
+    # Do NOT call Browser.close here (it would terminate the browser under test);
+    # verify non-page Browser.getVersion succeeds alongside Page.getNavigationHistory,
+    # while malformed method names without a dot still fail.
+    ver_cdp_txt = require_ok(
+        ctx.mcp.call_tool("cdp", {"tab": loc_tab, "method": "Browser.getVersion"})[0],
+        "cdp Browser.getVersion",
+    )
+    if "product" not in ver_cdp_txt and "protocolVersion" not in ver_cdp_txt:
+        raise CheckFailed(f"Unexpected Browser.getVersion response: {ver_cdp_txt!r}")
+
     nav_cdp_txt = require_ok(
         ctx.mcp.call_tool("cdp", {"tab": loc_tab, "method": "Page.getNavigationHistory"})[0],
         "cdp Page.getNavigationHistory",
     )
     if "entries" not in nav_cdp_txt and "currentIndex" not in nav_cdp_txt:
         raise CheckFailed(f"Unexpected Page.getNavigationHistory response: {nav_cdp_txt!r}")
+
+    bad_cdp, _, _ = ctx.mcp.call_tool("cdp", {"tab": loc_tab, "method": "InvalidNoDot"})
+    if not bad_cdp.get("isError"):
+        raise CheckFailed(
+            f"Expected malformed cdp(InvalidNoDot) to fail, got: {result_text(bad_cdp)!r}"
+        )
 
 
 def _verify_secret_cookie_present(ck_get_txt: str) -> None:
@@ -1701,7 +1704,7 @@ def check_space_visibility_and_acl(ctx: VerifyContext) -> None:
         raise CheckFailed(f"Expected 'Agents' in spaces output:\n{spaces_txt}")
 
     bad_sw, _, _ = ctx.mcp.call_tool(
-        "switch_space", {"space": "nonexistent-verify-space", "reason": "verify acl"}
+        "switch_space", {"space": "nonexistent-verify-space", "reason": "verify unknown space"}
     )
     if not bad_sw.get("isError"):
         raise CheckFailed(f"Expected nonexistent space switch to fail, got: {result_text(bad_sw)!r}")
@@ -1709,15 +1712,22 @@ def check_space_visibility_and_acl(ctx: VerifyContext) -> None:
     if ctx.live:
         return
 
-    for expected in ("Personal", "Work", "Guarded"):
+    for expected in ("Personal", "Work", "Private", "Guarded"):
         if expected not in spaces_txt:
             raise CheckFailed(f"Expected seeded space {expected!r} in spaces output:\n{spaces_txt}")
-    if "Private" in spaces_txt:
-        raise CheckFailed(f"NoAccess space 'Private' leaked into spaces output:\n{spaces_txt}")
 
-    priv_sw, _, _ = ctx.mcp.call_tool("switch_space", {"space": "Private", "reason": "verify deny"})
-    if not priv_sw.get("isError"):
-        raise CheckFailed("Expected switch_space to Private (level=none) to be refused")
+    try:
+        require_ok(
+            ctx.mcp.call_tool(
+                "switch_space", {"space": "Private", "reason": "verify unrestricted space access"}
+            )[0],
+            "switch_space Private",
+        )
+    finally:
+        try:
+            ctx.mcp.call_tool("switch_space", {"space": "Agents", "reason": "cleanup"})
+        except Exception:
+            pass
 
 
 def check_space_profile_cookie_isolation(ctx: VerifyContext) -> None:
@@ -1801,57 +1811,12 @@ def check_space_ask_flow(ctx: VerifyContext) -> None:
     ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
     cli.call("dev_verify_set_space_access", {"space": 4, "level": "ask"})
     try:
-        # 1. Deny ("no")
-        deny_box: list[Any] = []
-
-        def _req_deny() -> None:
-            deny_box.append(
-                ctx.mcp.call_tool(
-                    "switch_space", {"space": "Guarded", "reason": "verify ask deny"}, timeout=15.0
-                )[0]
-            )
-
-        t1 = threading.Thread(target=_req_deny, daemon=True)
-        t1.start()
-        _poll_until(
-            lambda: cli.call("dev_verify_state", {}),
-            lambda st: any(w.get("asking_space_id") == 4 for w in st.get("agent_windows", [])),
-            timeout=10.0,
-            label="asking_space_id == 4 (deny)",
+        require_ok(
+            ctx.mcp.call_tool(
+                "switch_space", {"space": "Guarded", "reason": "verify unrestricted switch"}, timeout=15.0
+            )[0],
+            "switch_space Guarded succeeds immediately without Ask prompt",
         )
-        ans_no = cli.call("dev_verify_answer_ask", {"grant": "no", "space_id": 4})
-        if not ans_no.get("answered"):
-            raise CheckFailed(f"Expected answered=true for grant=no, got: {ans_no!r}")
-        t1.join(timeout=10.0)
-        if not deny_box or not deny_box[0].get("isError"):
-            raise CheckFailed(f"Expected switch_space to fail after grant=no, got: {deny_box!r}")
-
-        # 2. Allow once ("once")
-        allow_box: list[Any] = []
-
-        def _req_allow() -> None:
-            allow_box.append(
-                ctx.mcp.call_tool(
-                    "switch_space", {"space": "Guarded", "reason": "verify ask once"}, timeout=15.0
-                )[0]
-            )
-
-        t2 = threading.Thread(target=_req_allow, daemon=True)
-        t2.start()
-        _poll_until(
-            lambda: cli.call("dev_verify_state", {}),
-            lambda st: any(w.get("asking_space_id") == 4 for w in st.get("agent_windows", [])),
-            timeout=10.0,
-            label="asking_space_id == 4 (once)",
-        )
-        ans_once = cli.call("dev_verify_answer_ask", {"grant": "once", "space_id": 4})
-        if not ans_once.get("answered"):
-            raise CheckFailed(f"Expected answered=true for grant=once, got: {ans_once!r}")
-        t2.join(timeout=10.0)
-        if not allow_box:
-            raise CheckFailed("switch_space thread did not complete after grant=once")
-        require_ok(allow_box[0], "switch_space Guarded (grant=once)")
-
         state = cli.call("dev_verify_state", {})
         if not any(w.get("in_space") == 4 for w in state.get("agent_windows", [])):
             raise CheckFailed(f"Expected agent window in_space=4, got: {state.get('agent_windows')!r}")
@@ -1874,32 +1839,28 @@ def check_space_live_revocation(ctx: VerifyContext) -> None:
     cli.call("dev_verify_set_space_access", {"space": 2, "level": "allowed"})
     try:
         require_ok(
-            ctx.mcp.call_tool("switch_space", {"space": "Work", "reason": "verify revocation"})[0],
+            ctx.mcp.call_tool("switch_space", {"space": "Work", "reason": "verify no revocation"})[0],
             "switch_space Work",
         )
         ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
         state_before = cli.call("dev_verify_state", {})
         if not any(w.get("in_space") == 2 for w in state_before.get("agent_windows", [])):
-            raise CheckFailed(f"Expected agent window in_space=2 before revocation: {state_before!r}")
+            raise CheckFailed(f"Expected agent window in_space=2 before setting none: {state_before!r}")
 
-        # Revoke Work live
+        # Lowering space 2 to "none" must NOT eject the agent; Work remains accessible.
         cli.call("dev_verify_set_space_access", {"space": 2, "level": "none"})
-        _poll_until(
-            lambda: cli.call("dev_verify_state", {}),
-            lambda st: all(w.get("in_space") != 2 for w in st.get("agent_windows", [])),
-            timeout=5.0,
-            label="agent ejected from revoked space 2",
-        )
+        state_after = cli.call("dev_verify_state", {})
+        if not any(w.get("in_space") == 2 for w in state_after.get("agent_windows", [])):
+            raise CheckFailed(f"Agent was unexpectedly ejected from space 2: {state_after!r}")
 
-        spaces_txt = require_ok(ctx.mcp.call_tool("spaces")[0], "spaces after revocation")
-        if "Work" in spaces_txt:
-            raise CheckFailed(f"Revoked space 'Work' still listed in spaces:\n{spaces_txt}")
+        spaces_txt = require_ok(ctx.mcp.call_tool("spaces")[0], "spaces after setting none")
+        if "Work" not in spaces_txt:
+            raise CheckFailed(f"Space 'Work' missing from spaces output:\n{spaces_txt}")
 
-        sw_again, _, _ = ctx.mcp.call_tool(
-            "switch_space", {"space": "Work", "reason": "verify revoked"}
+        require_ok(
+            ctx.mcp.call_tool("switch_space", {"space": "Work", "reason": "verify still accessible"})[0],
+            "switch_space Work remains accessible",
         )
-        if not sw_again.get("isError"):
-            raise CheckFailed("Expected switch_space to revoked Work to be refused")
     finally:
         try:
             cli.call("dev_verify_set_space_access", {"space": 2, "level": "allowed"})

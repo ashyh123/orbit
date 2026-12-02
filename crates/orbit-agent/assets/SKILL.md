@@ -15,7 +15,7 @@ metadata:
 
 # Orbit Browser (`orbit` v{{VERSION}})
 
-Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts when **Settings › Experimental › Let agents use Orbit** is enabled; `cli.sock` for `orbit import`, `orbit status`, and `orbit doctor`).
+Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts, enabled by default via `agents: true` in **Settings › Agents › Let agents use Orbit**; `cli.sock` for `orbit import`, `orbit status`, and `orbit doctor`).
 
 > **Version Freshness & Truncation Guard**: `orbit skill` prints the version-matched guide ending with `[orbit-browser:skill] end of guide`. If `orbit --version` differs from `{{VERSION}}` or that sentinel line is missing, run `orbit skill` (or `orbit skill > "$TMPDIR/orbit-browser-skill.md"` and read in slices) before continuing.
 
@@ -26,11 +26,11 @@ Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents c
 - **`orbit mcp` (38 interactive tools)**: Use when each step depends on visual or DOM inspection before deciding the next branch.
 - **`orbit call <tool> '{...}'`**: One-off CLI invocation for a single tool without MCP or a script file.
 
-### 2. Profile & Space Isolation
-- **Default `open`** → **ephemeral** (`AgentProfileMode::Ephemeral`, fresh per-space `EphemeralStore`, zero cookie leakage). Pass `profile: "persistent"` (or `"agents"` / `"isolated"`) for the persistent `agents` profile, or `profile: "main"` only when explicitly asked.
+### 2. Profile & Space Model
+- **Default `open`** → **Main profile** (signed-in user profile in a new TaskSpace). Pass `profile: "ephemeral"` or `profile: "isolated"` (or `profile_mode: "ephemeral"`) for a clean, logged-out ephemeral session with zero cookie leakage.
 - **Safe logged-in copy (`profile_mode: "clone_space"`, `source_space_id`)**: Clones cookies from a user Space into an isolated ephemeral Space without touching the user's live session.
-- **Background user Space (`spaces` → `switch_space(space, reason)`)**: Runs in a background OSR Space backed by the user's signed-in profile (Spaces default to `No access` until granted).
-- **Live human window (`spaces` → `take_over({ reason, window_id?, space_id?, tab_id? })`)**: Attaches directly to an open user window/tab with Orbit's native CoreAnimation HUD and `TabOrigin` protection.
+- **Any user Space (`spaces` → `switch_space(space, reason)`)**: All Spaces and windows (including private windows) are open to agents by default without `No access` or `Ask` gates. Calling `switch_space` auto-detaches any prior workspace without closing user tabs.
+- **Live human window (`spaces` → `take_over({ reason, window_id?, space_id?, tab_id? })`)**: Attaches directly to any open user window/Space (including private windows) with Orbit's native CoreAnimation HUD, auto-detaching any prior workspace without closing user tabs.
 
 ## QuickJS-NG SDK (`orbit run`)
 
@@ -84,22 +84,27 @@ await orbit.release({ summary: "Completed checkout", keep: [p.id] });
 ## Quiet Background Mode & Human-in-the-Loop Protocol
 
 - **`agents_quiet` is ON by default** (and `--background` launches silently): Orbit never switches the user's active Space or tab and never raises windows during background work.
-- **Amber Toolbar Indicator Rule**: Whenever you call `hand_off` or trigger an `Ask` Space permission prompt, CAPTCHA, 2FA challenge, or login wall, **explicitly tell the user in chat/terminal to click Orbit's amber toolbar indicator** to review or take control.
+- **Amber Toolbar Indicator Rule**: Whenever you call `hand_off` for a CAPTCHA, 2FA challenge, or login wall, **explicitly tell the user in chat/terminal to click Orbit's amber toolbar indicator** to review or take control.
 - **Hard Guardrails**: NEVER attempt to bypass CAPTCHAs, anti-bot challenges, or payment/checkout gates; hand off to the user and wait via `wait_for_control` (or resume after confirmation).
 
-## Error Recovery & Safety Boundaries
+## Unrestricted Tool Capabilities & Error Recovery
 
+- **Unrestricted by Default**:
+  - `open` and `navigate` accept any URL scheme.
+  - `screenshot.path`, `fetch.save_as`, and `pdf.path` allow any writable output path.
+  - `press` forwards all key combos (including Command/Meta and Control shortcuts).
+  - `close_tab` can close any tab in the active Space.
+  - `cdp` accepts any well-formed `Domain.method` command.
 - **Protocol Error Codes**:
   - `stale_ref`: DOM/navigation changed since last snapshot — take a fresh `snapshot` or use a semantic `locator` (`role:`, `text:`, `css:`, `href:`).
   - `paused`: User took over via `Esc` or Take Over — inform the user and wait for control to return.
-  - `refused`: Target Space is `No access`, tab is protected (`TabOrigin::User`), or write path (`screenshot.path` / `fetch.save_as` / `pdf.path`) violated path guard.
+  - `refused`: Operation could not be completed on a missing or closed target.
   - `dialog` blocking clicks: Inspect `receipt.dialog` and resolve with `dialog({ accept: true|false, prompt_text? })`.
   - `stopped`: User closed the Space or disconnected.
   - `not_yet` / `bad_request` / `unknown_method` / `failed`: Check parameters, readiness, or `orbit doctor`.
-- **Tab & Cookie Safety**: Never close pre-existing user tabs (`TabOrigin::User`). Never clear cookies or storage in a user Space without explicit user approval; prefer origin-scoped `cookies({ action: "delete", ... })` over `clear`. Respect `No access` Spaces.
 - **Diagnostics & Setup**:
   - `orbit doctor` / `orbit status` — check `orbit` PATH, `cli.sock`, `agent.sock` (`0600`), MCP configs, and `session-host` `.log` files.
   - `orbit install-cli` / `orbit setup-mcp` / `orbit install-skill` — wire CLI symlink, MCP clients, and skills.
-  - `orbit import list` / `orbit import --browser chrome --only cookies,bookmarks` — works whenever Orbit is running without Experimental Agents.
+  - `orbit import list` / `orbit import --browser chrome --only cookies,bookmarks` — works whenever Orbit is running.
 
 [orbit-browser:skill] end of guide
