@@ -433,6 +433,8 @@ fn nudge(along: f32) -> f32 {
         1. - back * back * (3. - 2. * back)
     }
 }
+/// Horizontal padding inside the sidebar container and the top toolbar.
+const SIDEBAR_PAD_X: f32 = 10.;
 /// GPUI-owned divider strip between the docked sidebar and the page webview so
 /// native CEF views never swallow pointer hover/drag on the sidebar border.
 const SIDEBAR_DIVIDER_GAP: f32 = 3.;
@@ -456,28 +458,27 @@ fn sidebar_resize_hit_span(card_left: f32, sidebar_width: f32, floating: bool) -
     )
 }
 
-/// Computes the sidebar card rectangle `(left, top, width, height)` in window
-/// coordinates for the current slide state.
+/// Computes the sidebar rectangle `(left, top, width, height)` in window
+/// coordinates for the current slide progress.
 ///
-/// When `float > 0.`, the card sits below `TITLEBAR_HEIGHT` (if
-/// `has_top_toolbar`) and is inset from the window edges by
-/// `FLOATING_SIDEBAR_INSET * float`.
-fn sidebar_card_rect(
-    viewport_height: f32,
-    sidebar_width: f32,
-    shown: f32,
-    float: f32,
-    has_top_toolbar: bool,
-) -> (f32, f32, f32, f32) {
-    let inset = FLOATING_SIDEBAR_INSET * float;
-    let left = inset - (sidebar_width + inset) * (1. - shown);
-    let top = if has_top_toolbar {
-        TITLEBAR_HEIGHT * float + inset
+/// Both docked and temporary peeking sidebars sit flush against the window's
+/// left, top, and bottom edges (`left = 0` when fully shown, `top = 0`,
+/// `height = viewport_height`); the only difference when peeking is that the
+/// sidebar overlays the page without pushing `page_left`.
+fn sidebar_card_rect(viewport_height: f32, sidebar_width: f32, shown: f32) -> (f32, f32, f32, f32) {
+    let left = -sidebar_width * (1. - shown);
+    (left, 0., sidebar_width, viewport_height.max(0.))
+}
+
+/// Horizontal origin (`x`) of the unified sidebar toggle button in window
+/// coordinates, shared by the top toolbar (collapsed) and the sidebar titlebar
+/// (peeking or docked) so the button never duplicates or shifts across states.
+fn sidebar_toggle_left(fullscreen: bool) -> f32 {
+    if fullscreen {
+        SIDEBAR_PAD_X
     } else {
-        inset
-    };
-    let height = (viewport_height - top - inset).max(0.);
-    (left, top, sidebar_width, height)
+        TRAFFIC_LIGHTS_WIDTH
+    }
 }
 
 /// The address pill's hover group: what shows only while the pointer is on
@@ -491,9 +492,7 @@ const PEEK_OPEN_DELAY: Duration = Duration::from_millis(90);
 /// How long after the pointer leaves a peeking sidebar it goes away.
 const PEEK_CLOSE_DELAY: Duration = Duration::from_millis(150);
 
-/// How far the peeking sidebar floats in from the window's edges.
-const FLOATING_SIDEBAR_INSET: f32 = 8.;
-/// How round the peeking sidebar's corners are.
+/// Corner radius shared by floating dialogs and prompts.
 pub(in crate::browser) const FLOATING_SIDEBAR_RADIUS: f32 = 12.;
 /// How long the peeking sidebar takes to float in.
 pub(crate) const PEEK_SLIDE_IN: Duration = Duration::from_millis(210);
@@ -824,12 +823,6 @@ pub struct BrowserWindow {
     /// How far the traffic lights are drawn off their place, riding with
     /// the sidebar, and how solid.
     traffic_lights_at: (f32, f32),
-    /// How far the sidebar is inset from the window's edges while it floats.
-    /// Set each render.
-    sidebar_inset: f32,
-    /// How much the sidebar is floating, from `0.` (docked) to `1.` (floating).
-    /// Set each render.
-    sidebar_float: f32,
     /// While the sidebar's edge is being dragged: how far right of the
     /// sidebar's width the pointer grabbed it, so the edge stays under it.
     sidebar_drag: Option<f32>,
@@ -982,8 +975,6 @@ impl BrowserWindow {
             dragging_tab: None,
             traffic_lights_hidden: false,
             traffic_lights_at: (0., 1.),
-            sidebar_inset: 0.,
-            sidebar_float: 0.,
             sidebar_slide: None,
             dock_slide: None,
             held_page: None,
@@ -1398,7 +1389,7 @@ impl BrowserWindow {
         let peeking = self.peeking;
         let wanted = if peeking {
             // Keep it out while the pointer is over it, or close to it.
-            x <= self.sidebar_inset + self.visible_sidebar_width + 24.
+            x <= self.visible_sidebar_width + 24.
         } else {
             x <= PEEK_EDGE
         };
@@ -2949,11 +2940,6 @@ impl BrowserWindow {
         let (left, width) =
             sidebar_resize_hit_span(card_left, self.visible_sidebar_width, floating);
         let dragging = self.sidebar_drag.is_some();
-        let corner_inset = if floating {
-            FLOATING_SIDEBAR_RADIUS
-        } else {
-            0.
-        };
         let line_width = if dragging { 2. } else { 1. };
         div()
             .id("sidebar-resize")
@@ -2984,8 +2970,8 @@ impl BrowserWindow {
             .child(
                 div()
                     .absolute()
-                    .top(px(corner_inset))
-                    .bottom(px(corner_inset))
+                    .top_0()
+                    .bottom_0()
                     .when(!floating, |line| line.left(px(SIDEBAR_RESIZE_INSIDE)))
                     .when(floating, |line| line.right_0())
                     .w(px(line_width))
@@ -3641,18 +3627,11 @@ impl BrowserWindow {
                 .child(self.render_sidebar_toggle("sidebar", cx))
                 .child(div().flex_1())
                 .child(filter_toggle),
-            SidebarLayout::Window => {
-                // Docked, the sidebar sits under the traffic lights; floating,
-                // it sits below the top toolbar so no traffic-light inset is needed.
-                let traffic_lights_pad = TRAFFIC_LIGHTS_WIDTH * (1. - self.sidebar_float);
-                strip
-                    .when(traffic_lights_pad > 0., |strip| {
-                        strip.pl(px(traffic_lights_pad))
-                    })
-                    .child(self.render_sidebar_toggle("sidebar", cx))
-                    .child(div().flex_1())
-                    .child(filter_toggle)
-            }
+            SidebarLayout::Window => strip
+                .pl(px(sidebar_toggle_left(false) - SIDEBAR_PAD_X))
+                .child(self.render_sidebar_toggle("sidebar", cx))
+                .child(div().flex_1())
+                .child(filter_toggle),
         }
     }
 
@@ -3821,7 +3800,7 @@ impl BrowserWindow {
     /// Full-width 44px top toolbar above the page area: navigation, full-width
     /// address pill, extensions, and Spaces Overview.
     fn render_top_toolbar(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_collapsed_toggle = !self.show_sidebar && !fullscreen;
+        let show_collapsed_toggle = !self.show_sidebar;
 
         let grid_dot = || div().size(px(4.)).rounded(px(1.)).bg(rgba(colors().text));
         let agent_indicator = self.toolbar_agent_indicator();
@@ -3892,9 +3871,9 @@ impl BrowserWindow {
             .items_center()
             .w_full()
             .h(px(TITLEBAR_HEIGHT))
-            .px(px(10.))
+            .px(px(SIDEBAR_PAD_X))
             .when(show_collapsed_toggle, |bar| {
-                bar.pl(px(TRAFFIC_LIGHTS_WIDTH))
+                bar.pl(px(sidebar_toggle_left(fullscreen)))
             })
             .gap(px(8.))
             .bg(rgba(canvas_bg()))
@@ -4519,8 +4498,8 @@ impl BrowserWindow {
             .bg(rgba(rail_bg()))
             .border_r_1()
             .border_color(rgba(colors().stroke))
-            .pl(px(10.))
-            .pr(px(10.))
+            .pl(px(SIDEBAR_PAD_X))
+            .pr(px(SIDEBAR_PAD_X))
             .pb(px(10.))
             .gap(px(2.))
             .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(rgba(colors().glass_hover)))
@@ -5425,22 +5404,14 @@ impl BrowserWindow {
         self.visible_sidebar_width = self.sidebar_width.min(Self::sidebar_max_width(window));
         let sidebar_width = self.visible_sidebar_width;
         let windowed = self.page_is_windowed(cx);
-        // Peeking, the sidebar is a rounded card floating below the top toolbar
-        // and inset from the window's edges. As it docks it grows into the
-        // plain sidebar, flush with the window.
+        // Both docked and peeking sidebars sit flush against the window's left,
+        // top, and bottom edges. Peeking simply overlays the page without
+        // pushing `page_left`.
         let floating = shown > docked + 0.001;
-        let float = if floating { 1. - docked } else { 0. };
-        let inset = FLOATING_SIDEBAR_INSET * float;
-        self.sidebar_inset = inset;
-        self.sidebar_float = float;
-        let radius = FLOATING_SIDEBAR_RADIUS * float;
-        let has_top_toolbar = !onboarding && !self.is_agent();
         let (card_left, card_top, card_width, card_height) = sidebar_card_rect(
             f32::from(window.viewport_size().height),
             sidebar_width,
             shown,
-            float,
-            has_top_toolbar,
         );
         let card = Bounds::new(
             point(px(card_left), px(card_top)),
@@ -5454,7 +5425,6 @@ impl BrowserWindow {
                 .top(card.origin.y)
                 .w(card.size.width)
                 .h(card.size.height)
-                .rounded(px(radius))
                 .overflow_hidden()
                 // Floating over an off-screen page, keep the pointer off the
                 // page beneath. Kept open, nothing is beneath, and occluding
@@ -5468,11 +5438,7 @@ impl BrowserWindow {
                 } else {
                     shown
                 })
-                .when(floating, |card| {
-                    card.border_1()
-                        .border_color(rgba(colors().stroke))
-                        .shadow(floating_card_shadow())
-                })
+                .when(floating, |card| card.shadow(floating_card_shadow()))
                 // Its own background, in the space's color: a windowed page
                 // has a hole cut where the card is, and an off-screen one is
                 // drawn under the card and needs covering.
@@ -5490,7 +5456,7 @@ impl BrowserWindow {
                         &self.space().theme,
                         window.viewport_size(),
                         card_bounds,
-                        radius,
+                        0.,
                     ))
                 })
                 .child(self.render_sidebar(
@@ -5503,7 +5469,7 @@ impl BrowserWindow {
                 ))
         });
         let page_left = (sidebar_width + SIDEBAR_DIVIDER_GAP) * docked;
-        let overlay = floating.then_some((card, px(radius), FLOATING_SIDEBAR_PAGE_OPACITY));
+        let overlay = floating.then_some((card, px(0.), FLOATING_SIDEBAR_PAGE_OPACITY));
         if sliding {
             log::debug!(target: "input", "slide: out {shown:.2}, docked {docked:.2}, floating {floating}, windowed {windowed}");
         }
@@ -5646,13 +5612,12 @@ impl BrowserWindow {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     log::debug!(
                         target: "input",
-                        "window down {:?}: sidebar kept {}, peeking {}, out {:?}, docked {:?}, inset {}, page windowed {}, window {:?}",
+                        "window down {:?}: sidebar kept {}, peeking {}, out {:?}, docked {:?}, page windowed {}, window {:?}",
                         event.position,
                         this.show_sidebar,
                         this.peeking,
                         this.sidebar_progress(),
                         this.dock_progress(),
-                        this.sidebar_inset,
                         this.page_is_windowed(cx),
                         window.viewport_size(),
                     )
@@ -6079,40 +6044,38 @@ mod tests {
             assert!(hit_width >= 10.);
             assert!(left + hit_width <= width + SIDEBAR_DIVIDER_GAP);
 
-            let card_left = FLOATING_SIDEBAR_INSET;
-            let (float_left, float_hit_width) = sidebar_resize_hit_span(card_left, width, true);
-            assert!(float_left > card_left && float_left < card_left + width);
+            let (float_left, float_hit_width) = sidebar_resize_hit_span(0., width, true);
+            assert!(float_left > 0. && float_left < width);
             assert_eq!(float_hit_width, SIDEBAR_RESIZE_INSIDE);
-            assert_eq!(float_left + float_hit_width, card_left + width);
+            assert_eq!(float_left + float_hit_width, width);
         }
     }
 
     #[test]
-    fn floating_sidebar_card_sits_below_top_toolbar() {
+    fn sidebar_card_is_flush_with_window_edges() {
         let viewport_height = 900.;
         let width = SIDEBAR_WIDTH;
 
-        let docked = sidebar_card_rect(viewport_height, width, 1., 0., true);
-        assert_eq!(docked, (0., 0., width, viewport_height));
-
-        let (left, top, card_width, height) =
-            sidebar_card_rect(viewport_height, width, 1., 1., true);
-        assert_eq!(left, FLOATING_SIDEBAR_INSET);
-        assert_eq!(top, TITLEBAR_HEIGHT + FLOATING_SIDEBAR_INSET);
-        assert_eq!(card_width, width);
         assert_eq!(
-            height,
-            viewport_height - TITLEBAR_HEIGHT - 2. * FLOATING_SIDEBAR_INSET
+            sidebar_card_rect(viewport_height, width, 1.),
+            (0., 0., width, viewport_height)
         );
-        assert_eq!(top + height, viewport_height - FLOATING_SIDEBAR_INSET);
-
-        let (mid_left, mid_top, _, mid_height) =
-            sidebar_card_rect(viewport_height, width, 1., 0.5, true);
-        assert_eq!(mid_left, 0.5 * FLOATING_SIDEBAR_INSET);
-        assert!(mid_top > 0. && mid_top < top);
         assert_eq!(
-            mid_top + mid_height,
-            viewport_height - 0.5 * FLOATING_SIDEBAR_INSET
+            sidebar_card_rect(viewport_height, width, 0.),
+            (-width, 0., width, viewport_height)
         );
+        assert_eq!(
+            sidebar_card_rect(viewport_height, width, 0.5),
+            (-0.5 * width, 0., width, viewport_height)
+        );
+    }
+
+    #[test]
+    fn sidebar_toggle_position_matches_toolbar_and_sidebar() {
+        assert_eq!(
+            SIDEBAR_PAD_X + (TRAFFIC_LIGHTS_WIDTH - SIDEBAR_PAD_X),
+            sidebar_toggle_left(false)
+        );
+        assert_eq!(SIDEBAR_PAD_X, sidebar_toggle_left(true));
     }
 }
