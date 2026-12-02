@@ -105,6 +105,20 @@ pub(super) struct AgentMark {
 }
 
 impl AgentMark {
+    fn new(name: String, borrowed: bool, color: u32) -> Self {
+        Self {
+            name: name.into(),
+            doing: SharedString::default(),
+            state: AgentState::Working,
+            needs_user: false,
+            asking: None,
+            color,
+            cursor: None,
+            borrowed,
+            overlay: None,
+        }
+    }
+
     fn is_dedicated(&self) -> bool {
         !self.borrowed
     }
@@ -215,6 +229,39 @@ fn resolve_task_profile_arg(profile: Option<String>) -> (AgentProfileMode, Optio
         }
         Some(raw) => (AgentProfileMode::Persistent, Some(raw.to_string())),
     }
+}
+
+/// Ends what the agent side holds on `tab`'s page: its per-tab call lock and
+/// its DevTools session. A page that stays open (`stays_open`), now the
+/// person's, also gets its file chooser back; one about to close does not
+/// need the round trip.
+fn release_agent_hold(tab: &Tab, stays_open: bool, cx: &App) {
+    crate::agent::tools::evict_tab_lock(tab.id);
+    let Some(target) = tab
+        .webview
+        .as_ref()
+        .and_then(|webview| webview.read(cx).target_id())
+    else {
+        return;
+    };
+    if stays_open {
+        crate::agent::page::Page::detach_and_evict(&target);
+    } else {
+        crate::agent::page::Page::evict(&target);
+    }
+}
+
+/// Whether a space already runs as `wanted` asks, so applying it would change
+/// nothing but throw away its cookie store or re-copy its cloned profile.
+/// `Persistent` here means the shared Agents profile, which is what
+/// `agent_set_space_profile_mode` gives it.
+fn profile_mode_in_place(
+    current: &AgentProfileMode,
+    default_profile: Option<&str>,
+    wanted: &AgentProfileMode,
+) -> bool {
+    current == wanted
+        && (*wanted != AgentProfileMode::Persistent || default_profile == Some(profiles::AGENTS))
 }
 
 impl SpaceControl {
@@ -517,17 +564,7 @@ impl BrowserWindow {
             AgentProfileMode::Ephemeral => gpui_cef::EphemeralStore::new(),
             AgentProfileMode::Persistent | AgentProfileMode::CloneSpace(_) => None,
         };
-        let mark = AgentMark {
-            name: agent_name.into(),
-            doing: SharedString::default(),
-            state: AgentState::Working,
-            needs_user: false,
-            asking: None,
-            color: next_arrow_color(),
-            cursor: None,
-            borrowed: false,
-            overlay: None,
-        };
+        let mark = AgentMark::new(agent_name, false, next_arrow_color());
         self.spaces.push(Space {
             id,
             name: display_name,
@@ -589,6 +626,18 @@ impl BrowserWindow {
         let Some(idx) = self.space_index_of(space_id) else {
             return Err(format!("Agent space {space_id} not found"));
         };
+        // `open` passes the mode on every call: applying it again would give
+        // new tabs a fresh cookie store (splitting the space's sign-ins) or
+        // copy the source profile all over again.
+        if self.spaces[idx].control.as_ref().is_some_and(|control| {
+            profile_mode_in_place(
+                &control.profile_mode,
+                control.default_profile.as_deref(),
+                &mode,
+            )
+        }) {
+            return Ok(());
+        }
 
         let (ephemeral_store, default_profile, temp_profile_dir) = match &mode {
             AgentProfileMode::Ephemeral => (gpui_cef::EphemeralStore::new(), None, None),
@@ -729,17 +778,7 @@ impl BrowserWindow {
         self.spaces[idx].control = Some(SpaceControl {
             connection,
             created_for_task: false,
-            mark: AgentMark {
-                name: agent_name.into(),
-                doing: SharedString::default(),
-                state: AgentState::Working,
-                needs_user: false,
-                asking: None,
-                color,
-                cursor: None,
-                borrowed: true,
-                overlay: None,
-            },
+            mark: AgentMark::new(agent_name, true, color),
             active_tab,
             bound_space: None,
             stashed_tabs: HashMap::new(),
@@ -784,10 +823,7 @@ impl BrowserWindow {
             connection,
             created_for_task: false,
             mark: AgentMark {
-                name: agent_name.into(),
-                doing: SharedString::default(),
                 state: AgentState::TakenOver,
-                needs_user: false,
                 asking: Some(Asking {
                     space_id,
                     space: space_name.into(),
@@ -795,10 +831,7 @@ impl BrowserWindow {
                     answer: Some(tx),
                     seen: Instant::now(),
                 }),
-                color: next_arrow_color(),
-                cursor: None,
-                borrowed: true,
-                overlay: None,
+                ..AgentMark::new(agent_name, true, next_arrow_color())
             },
             active_tab,
             bound_space: None,
@@ -884,21 +917,12 @@ impl BrowserWindow {
         }
         self.spaces[idx].tabs = surviving_tabs;
 
-        for tab in tabs_to_drop {
-            if let Some(webview) = &tab.webview {
-                if let Some(target) = webview.read(cx).target_id() {
-                    crate::agent::page::Page::detach_and_evict(&target);
-                }
-                webview.read(cx).set_hidden(true);
-            }
-            self.recent.retain(|recent| *recent != tab.id);
-            self.floated.remove(&tab.id);
-            self.links.splits.leave(tab.id);
-            self.links.opened_by.remove(&tab.id);
-            if self.active == Some(tab.id) {
-                self.active = None;
-            }
+        // What stays is the person's now: the agent lets go of its pages too.
+        let space = &self.spaces[idx];
+        for tab in space.tabs.iter().chain(&space.favorites) {
+            release_agent_hold(tab, true, cx);
         }
+        self.discard_agent_tabs(tabs_to_drop, cx);
 
         let should_destroy = created_for_task
             && self.spaces[idx].tabs.is_empty()
@@ -1037,17 +1061,7 @@ impl BrowserWindow {
         // No sidebar: the window is the agent's, and the strip over its
         // page says all there is to say.
         self.show_sidebar = false;
-        self.links.agent = Some(AgentMark {
-            name: name.into(),
-            doing: SharedString::default(),
-            state: AgentState::Working,
-            needs_user: false,
-            asking: None,
-            color: next_arrow_color(),
-            cursor: None,
-            borrowed: false,
-            overlay: None,
-        });
+        self.links.agent = Some(AgentMark::new(name, false, next_arrow_color()));
         self.spaces = vec![Space {
             id: crate::prefs::new_space_id(),
             name: "Agents".into(),
@@ -1155,35 +1169,27 @@ impl BrowserWindow {
             .collect()
     }
 
-    /// CDP target IDs of all loaded tabs belonging to this agent.
-    pub(crate) fn agent_tab_targets(&self, space_id: Option<u64>, cx: &App) -> Vec<String> {
-        match space_id {
-            Some(sid) => {
-                let Some(idx) = self.space_index_of(sid) else {
-                    return Vec::new();
-                };
-                let space = &self.spaces[idx];
-                let mut targets: Vec<String> = space
-                    .tabs
-                    .iter()
-                    .chain(&space.favorites)
-                    .filter_map(|tab| tab.webview.as_ref()?.read(cx).target_id())
-                    .collect();
-                if let Some(control) = space.control.as_ref() {
-                    for (stashed, _) in control.stashed_tabs.values() {
-                        targets.extend(
-                            stashed
-                                .iter()
-                                .filter_map(|tab| tab.webview.as_ref()?.read(cx).target_id()),
-                        );
-                    }
-                }
-                targets
+    /// Lets go of a tab an agent's space no longer has: what the agent held
+    /// on its page, and every place the window still names it. The tab, and
+    /// with it its page, goes when the caller drops it.
+    fn forget_closed_agent_tab(&mut self, tab: &Tab, cx: &App) {
+        release_agent_hold(tab, false, cx);
+        if let Some(webview) = &tab.webview {
+            webview.read(cx).set_hidden(true);
+        }
+        self.recent.retain(|recent| *recent != tab.id);
+        self.floated.remove(&tab.id);
+        self.links.splits.leave(tab.id);
+        self.links.opened_by.remove(&tab.id);
+    }
+
+    /// Closes tabs already taken out of an agent's space.
+    fn discard_agent_tabs(&mut self, tabs: Vec<Tab>, cx: &App) {
+        for tab in tabs {
+            self.forget_closed_agent_tab(&tab, cx);
+            if self.active == Some(tab.id) {
+                self.active = None;
             }
-            None => self
-                .all_tabs()
-                .filter_map(|tab| tab.webview.as_ref()?.read(cx).target_id())
-                .collect(),
         }
     }
 
@@ -1331,6 +1337,9 @@ impl BrowserWindow {
             if self.index_of(tab).is_none() {
                 return false;
             }
+            if let Some(closing) = self.all_tabs().find(|t| t.id == tab) {
+                release_agent_hold(closing, false, cx);
+            }
             self.remove_tab(tab, window, cx);
             self.agent_cursor_goes(None);
             return true;
@@ -1342,13 +1351,7 @@ impl BrowserWindow {
             return false;
         };
         let removed = self.spaces[idx].tabs.remove(pos);
-        if let Some(webview) = &removed.webview {
-            webview.read(cx).set_hidden(true);
-        }
-        self.recent.retain(|recent| *recent != tab);
-        self.floated.remove(&tab);
-        self.links.splits.leave(tab);
-        self.links.opened_by.remove(&tab);
+        self.forget_closed_agent_tab(&removed, cx);
 
         let next_tab = self.spaces[idx].tabs.last().map(|t| t.id);
         if let Some(control) = self.spaces[idx].control.as_mut() {
@@ -1385,7 +1388,10 @@ impl BrowserWindow {
             .spaces
             .iter()
             .flat_map(|space| space.tabs.iter().chain(&space.favorites))
-            .map(|tab| tab.id)
+            .map(|tab| {
+                release_agent_hold(tab, false, cx);
+                tab.id
+            })
             .collect();
         for tab in closing {
             self.remove_tab(tab, window, cx);
@@ -1640,21 +1646,7 @@ impl BrowserWindow {
                 }
             }
             let had_tabs = !closing_tabs.is_empty();
-            for tab in closing_tabs {
-                if let Some(webview) = &tab.webview {
-                    if let Some(target) = webview.read(cx).target_id() {
-                        crate::agent::page::Page::detach_and_evict(&target);
-                    }
-                    webview.read(cx).set_hidden(true);
-                }
-                self.recent.retain(|recent| *recent != tab.id);
-                self.floated.remove(&tab.id);
-                self.links.splits.leave(tab.id);
-                self.links.opened_by.remove(&tab.id);
-                if self.active == Some(tab.id) {
-                    self.active = None;
-                }
-            }
+            self.discard_agent_tabs(closing_tabs, cx);
             if was_in && self.current == idx {
                 self.close_find(window, cx);
                 if let Some(tab_id) = self.spaces[idx].last_active {
@@ -1686,7 +1678,10 @@ impl BrowserWindow {
             .tabs
             .iter()
             .chain(&self.spaces[index].favorites)
-            .map(|tab| tab.id)
+            .map(|tab| {
+                release_agent_hold(tab, false, cx);
+                tab.id
+            })
             .collect();
         for tab in closing {
             self.remove_tab(tab, window, cx);
@@ -3027,6 +3022,32 @@ mod tests {
         assert_eq!(blend_rgba(0x0000_0000, 0xffff_ffff, 0.), 0x0000_0000);
         assert_eq!(blend_rgba(0x0000_0000, 0xffff_ffff, 1.), 0xffff_ffff);
         assert_eq!(with_alpha(AGENT_AURORA_A, 0x40), 0x7b9c_ff40);
+    }
+
+    #[test]
+    fn profile_mode_is_reapplied_only_when_it_would_change_something() {
+        use AgentProfileMode::*;
+        let agents = Some(profiles::AGENTS);
+
+        // Asked again for what it already is: nothing to do.
+        assert!(profile_mode_in_place(&Ephemeral, None, &Ephemeral));
+        assert!(profile_mode_in_place(&Persistent, agents, &Persistent));
+        assert!(profile_mode_in_place(
+            &CloneSpace(7),
+            Some("clone"),
+            &CloneSpace(7)
+        ));
+
+        // A space on Main (the default) asked for the shared Agents profile.
+        assert!(!profile_mode_in_place(&Persistent, None, &Persistent));
+        // A different mode, or a clone of a different space.
+        assert!(!profile_mode_in_place(&Persistent, agents, &Ephemeral));
+        assert!(!profile_mode_in_place(&Ephemeral, None, &Persistent));
+        assert!(!profile_mode_in_place(
+            &CloneSpace(7),
+            Some("clone"),
+            &CloneSpace(8)
+        ));
     }
 
     #[test]

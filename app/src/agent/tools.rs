@@ -105,7 +105,7 @@ fn tab_lock(tab: u64) -> Arc<futures::lock::Mutex<()>> {
     )
 }
 
-pub(super) fn evict_tab_lock(tab: u64) {
+pub(crate) fn evict_tab_lock(tab: u64) {
     if let Some(map) = TAB_LOCKS.get() {
         let mut guard = map
             .lock()
@@ -756,17 +756,7 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
                 ));
             }
         }
-        let (targets, tab_ids) = cx.update(|cx| {
-            let tab_ids = window
-                .read(cx)
-                .ok()
-                .map(|this| this.agent_tab_ids(Some(sid)))
-                .unwrap_or_default();
-            let targets = window
-                .read(cx)
-                .ok()
-                .map(|this| this.agent_tab_targets(Some(sid), cx))
-                .unwrap_or_default();
+        cx.update(|cx| {
             let agents = cx.global_mut::<Agents>();
             let removed_tid = if let Some(agent) = agents.agents.get_mut(&connection) {
                 agent.window = None;
@@ -783,14 +773,7 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
             if let Some(tid) = removed_tid {
                 agents.tasks.remove(&tid);
             }
-            (targets, tab_ids)
         });
-        for tab_id in tab_ids {
-            evict_tab_lock(tab_id);
-        }
-        for target in targets {
-            Page::detach_and_evict(&target);
-        }
         let outcome = window
             .update(cx, |this, win, cx| {
                 this.finish_agent_space(sid, keep, false, win, cx)
@@ -1768,20 +1751,14 @@ fn close_tab(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value
         .update(cx, |this, _, _| this.agent_tab(space_id, named))
         .map_err(|_| no_window())?
         .ok_or_else(no_tab)?;
+    // Closing lets go of its page too: one asleep is not woken just to go.
     let closed = window
         .update(cx, |this, window, cx| {
-            if let Some(target) = this
-                .agent_page_bg(space_id, tab, window, cx)
-                .and_then(|page| page.read(cx).target_id())
-            {
-                Page::evict(&target);
-            }
             this.agent_close(space_id, tab, window, cx).then_some(tab)
         })
         .map_err(|_| no_window())?
         .ok_or_else(no_tab)?;
     forget_refs(connection, closed, cx);
-    evict_tab_lock(closed);
     Ok(json!({ "text": format!("Closed {}.", tab_name(closed)) }))
 }
 
@@ -5388,27 +5365,6 @@ fn task_close(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
             "closed_tabs": [],
         }));
     };
-    let (targets, tab_ids) = cx.update(|cx| {
-        let tab_ids = task
-            .window
-            .read(cx)
-            .ok()
-            .map(|this| this.agent_tab_ids(Some(task.space_id)))
-            .unwrap_or_default();
-        let targets = task
-            .window
-            .read(cx)
-            .ok()
-            .map(|this| this.agent_tab_targets(Some(task.space_id), cx))
-            .unwrap_or_default();
-        (targets, tab_ids)
-    });
-    for tab_id in tab_ids {
-        evict_tab_lock(tab_id);
-    }
-    for target in targets {
-        Page::detach_and_evict(&target);
-    }
     let outcome = task
         .window
         .update(cx, |this, win, cx| {

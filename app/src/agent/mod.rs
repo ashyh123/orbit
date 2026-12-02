@@ -269,22 +269,6 @@ fn teardown_agent_space(
     notify_agent_closed: bool,
     cx: &mut App,
 ) {
-    let tab_ids = window
-        .read(cx)
-        .ok()
-        .map(|this| this.agent_tab_ids(Some(space_id)))
-        .unwrap_or_default();
-    for tab_id in tab_ids {
-        tools::evict_tab_lock(tab_id);
-    }
-    let targets = window
-        .read(cx)
-        .ok()
-        .map(|this| this.agent_tab_targets(Some(space_id), cx))
-        .unwrap_or_default();
-    for target in targets {
-        page::Page::detach_and_evict(&target);
-    }
     window
         .update(cx, |this, win, cx| {
             this.finish_agent_space(space_id, keep, notify_agent_closed, win, cx);
@@ -774,14 +758,6 @@ fn send_back(connection: u64, space: u64, name: &str, level: Level, cx: &mut App
             return;
         }
         if let (Some(window), Some(sid)) = (window, space_id) {
-            let targets = window
-                .read(cx)
-                .ok()
-                .map(|this| this.agent_tab_targets(Some(sid), cx))
-                .unwrap_or_default();
-            for target in targets {
-                page::Page::detach_and_evict(&target);
-            }
             window
                 .update(cx, |this, win, cx| {
                     this.finish_agent_space(sid, Keep::None, false, win, cx);
