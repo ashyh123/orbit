@@ -104,9 +104,19 @@ fn skill_and_install_skill_round_trip() {
 
     let payload = run_orbit_json(&["skill", "--json"], &env);
     assert_eq!(payload["name"], "orbit-browser");
-    assert!(payload["content"]
-        .as_str()
-        .is_some_and(|text| text.contains("name: orbit-browser")));
+    let content = payload["content"].as_str().expect("skill content string");
+    for required in [
+        "name: orbit-browser",
+        "[orbit-browser:skill] end of guide",
+        "ephemeral",
+        "window_id",
+        "space_id",
+        "tab_id",
+        "agents_quiet",
+        "amber",
+    ] {
+        assert!(content.contains(required), "SKILL.md missing {required:?}");
+    }
 
     let dest_dir = home.path().join("custom-skills");
     let dest_str = dest_dir.to_str().expect("utf8 dest");
@@ -122,6 +132,31 @@ fn skill_and_install_skill_round_trip() {
     );
     assert_eq!(uninstalled[0]["action"], "uninstalled");
     assert!(!skill_file.exists());
+
+    let gemini_inst = run_orbit_json(&["install-skill", "--client", "gemini", "--json"], &env);
+    assert_eq!(gemini_inst[0]["target"], "gemini");
+    assert_eq!(gemini_inst[0]["action"], "installed");
+    let gemini_file = home
+        .path()
+        .join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("orbit-browser")
+        .join("SKILL.md");
+    assert!(gemini_file.is_file());
+
+    let agy_uninst = run_orbit_json(
+        &[
+            "install-skill",
+            "--client",
+            "antigravity",
+            "--uninstall",
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(agy_uninst[0]["action"], "uninstalled");
+    assert!(!gemini_file.exists());
 }
 
 #[test]

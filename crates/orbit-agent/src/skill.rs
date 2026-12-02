@@ -18,11 +18,12 @@ pub enum SkillClient {
     Agents,
     Claude,
     Codex,
+    Gemini,
 }
 
 impl SkillClient {
     /// All built-in skill targets.
-    pub const ALL: &[Self] = &[Self::Agents, Self::Claude, Self::Codex];
+    pub const ALL: &[Self] = &[Self::Agents, Self::Claude, Self::Codex, Self::Gemini];
 
     /// Canonical CLI identifier for `--client`.
     pub fn id(self) -> &'static str {
@@ -30,6 +31,7 @@ impl SkillClient {
             Self::Agents => "agents",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -39,8 +41,9 @@ impl SkillClient {
             "agents" => Ok(Self::Agents),
             "claude" | "claude-code" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
+            "gemini" | "antigravity" => Ok(Self::Gemini),
             other => Err(format!(
-                "Unknown skill client {other:?}. Expected one of: agents, claude, codex, all"
+                "Unknown skill client {other:?}. Expected one of: agents, claude, codex, gemini, antigravity, all"
             )),
         }
     }
@@ -51,6 +54,7 @@ impl SkillClient {
             Self::Agents => home.join(".agents"),
             Self::Claude => home.join(".claude"),
             Self::Codex => home.join(".codex"),
+            Self::Gemini => home.join(".gemini").join("config"),
         };
         base.join("skills").join(SKILL_DIR_NAME).join("SKILL.md")
     }
@@ -60,6 +64,7 @@ impl SkillClient {
             Self::Agents => true,
             Self::Claude => home.join(".claude").is_dir() || home.join(".claude.json").is_file(),
             Self::Codex => home.join(".codex").is_dir(),
+            Self::Gemini => home.join(".gemini").is_dir(),
         }
     }
 }
@@ -213,6 +218,41 @@ mod tests {
         assert!(md.starts_with("---\nname: orbit-browser\n"));
         assert!(md.contains(env!("CARGO_PKG_VERSION")));
         assert!(!md.contains("{{VERSION}}"));
+        assert!(md
+            .trim_end()
+            .ends_with("[orbit-browser:skill] end of guide"));
+    }
+
+    #[test]
+    fn gemini_and_antigravity_parse_detect_and_resolve_path() {
+        assert_eq!(SkillClient::parse("gemini"), Ok(SkillClient::Gemini));
+        assert_eq!(SkillClient::parse("antigravity"), Ok(SkillClient::Gemini));
+        assert!(SkillClient::ALL.contains(&SkillClient::Gemini));
+
+        let home = Folder::new("skill-gemini");
+        let expected = home
+            .0
+            .join(".gemini")
+            .join("config")
+            .join("skills")
+            .join(SKILL_DIR_NAME)
+            .join("SKILL.md");
+        assert_eq!(SkillClient::Gemini.skill_path(&home.0), expected);
+        assert!(!SkillClient::Gemini.is_detected(&home.0));
+
+        fs::create_dir_all(home.0.join(".gemini")).unwrap();
+        assert!(SkillClient::Gemini.is_detected(&home.0));
+
+        let installed = install_skill(&home.0, None, &[]).unwrap();
+        assert!(installed
+            .iter()
+            .any(|o| o.target == "gemini" && o.path == expected && o.action == "installed"));
+        assert!(expected.is_file());
+
+        let removed = uninstall_skill(&home.0, None, &[SkillClient::Gemini]).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].action, "uninstalled");
+        assert!(!expected.exists());
     }
 
     #[test]

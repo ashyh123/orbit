@@ -66,11 +66,11 @@
 
 目标：将"下载 Orbit 到第一个 Agent 跑通"的接入摩擦降至 1 条命令，并补齐原生窗口人机协同的视觉与安全反馈。
 
-- [ ] **`orbit install-cli`（PATH 软链安装）**：一键将 `.app/Contents/MacOS/orbit` 软链至 `/usr/local/bin/orbit` 或 `~/.local/bin/orbit`（并支持设置页内一键安装）。
-- [ ] **`orbit setup-mcp`（一键多客户端配置）**：自动检测并安全写入 **Claude Code、Cursor、Antigravity、Codex、Gemini CLI、Windsurf** 等客户端的 MCP 配置文件。
-- [ ] **内置 `orbit skill` / `SKILL.md` 与 `orbit install-skill`**：随二进制分发与当前版本严格匹配的 Agent 使用指南，系统化教会 Agent 使用 `orbit run` QuickJS 脚本、持久化 `session`、`take_over` vs `switch_space` 以及 `orbit import`。
-- [ ] **`orbit doctor` / `orbit status` 诊断命令**：一键检查 Orbit 运行状态、Experimental 开关、Socket 权限、活跃 Agent/Session 列表与版本匹配，并保留 `session-host` 守护进程 stderr 日志以便排障。
-- [ ] **原生 `NSView` `take_over` 透明幽灵光标与输入保护 HUD**：通过可穿透点击的透明子 `NSPanel`（或 SHM 覆盖层），在借用的原生人类窗口上完整呈现与 OSR 一致的弹簧缓动光标、当前意图浮标（如 `"Clicking 'Submit' — Esc to stop"`）、窗口边缘呼吸光晕与防误触输入保护层，并支持多窗口场景下指定目标窗口/标签页。
+- [x] **`orbit install-cli`（PATH 软链安装）**：一键将 `.app/Contents/MacOS/orbit` 软链至 `/usr/local/bin/orbit` 或 `~/.local/bin/orbit`（并支持设置页内一键安装）。
+- [x] **`orbit setup-mcp`（一键多客户端配置）**：自动检测并安全写入 **Claude Code、Cursor、Antigravity、Codex、Gemini CLI、Windsurf** 等客户端的 MCP 配置文件。
+- [x] **内置 `orbit skill` / `SKILL.md` 与 `orbit install-skill`**：随二进制分发与当前版本严格匹配的 Agent 使用指南，系统化教会 Agent 使用 `orbit run` QuickJS 脚本、持久化 `session`、`take_over` vs `switch_space` 以及 `orbit import`。
+- [x] **`orbit doctor` / `orbit status` 诊断命令**：一键检查 Orbit 运行状态、Experimental 开关、Socket 权限、活跃 Agent/Session 列表与版本匹配，并保留 `session-host` 守护进程 stderr 日志以便排障。
+- [x] **原生 `NSView` `take_over` 透明幽灵光标与输入保护 HUD**：通过可穿透点击的透明子 `NSPanel`（或 SHM 覆盖层），在借用的原生人类窗口上完整呈现与 OSR 一致的弹簧缓动光标、当前意图浮标（如 `"Clicking 'Submit' — Esc to stop"`）、窗口边缘呼吸光晕与防误触输入保护层，并支持多窗口场景下指定目标窗口/标签页。
 
 ---
 

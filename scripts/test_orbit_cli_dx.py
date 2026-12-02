@@ -22,8 +22,19 @@ class OrbitCliDxContractTests(unittest.TestCase):
             "switch_space",
             "orbit import",
             "orbit doctor",
+            "[orbit-browser:skill] end of guide",
+            "ephemeral",
+            "window_id",
+            "space_id",
+            "tab_id",
+            "agents_quiet",
+            "amber",
         ):
             self.assertIn(required, content, f"SKILL.md missing {required!r}")
+        self.assertTrue(
+            content.rstrip().endswith("[orbit-browser:skill] end of guide"),
+            "SKILL.md must end with the truncation sentinel",
+        )
 
     def test_orbit_bin_exposes_phase8a_subcommands(self) -> None:
         orbit_rs = (ROOT / "crates" / "orbit-agent" / "src" / "bin" / "orbit.rs").read_text(
@@ -36,6 +47,7 @@ class OrbitCliDxContractTests(unittest.TestCase):
             '"install-skill"',
             '"doctor"',
             '"status"',
+            "gemini|antigravity",
         ):
             self.assertIn(subcommand, orbit_rs, f"orbit.rs missing {subcommand}")
 

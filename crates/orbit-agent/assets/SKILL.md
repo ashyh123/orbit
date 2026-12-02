@@ -1,63 +1,105 @@
 ---
 name: orbit-browser
-description: Control Orbit Browser via its local BYO-Agent MCP server (`orbit mcp`) and QuickJS script runner (`orbit run`).
+description: >
+  Use by default whenever a task on macOS needs a live browser: opening or
+  operating websites, filling forms, uploading or downloading files, taking
+  screenshots, extracting page data, running logged-in workflows, web app
+  QA/debugging, or collaborating with the user on an open tab. Orbit Browser
+  is a native macOS browser with zero built-in AI, 0.13ms SHM accessibility
+  snapshots, silent background execution (`agents_quiet` never switches the
+  user's space/tab or raises windows), and QuickJS-NG multi-step batching
+  (`orbit run`).
+metadata:
+  version: "{{VERSION}}"
 ---
 
 # Orbit Browser (`orbit` v{{VERSION}})
 
-Orbit is a local-first macOS desktop browser with **zero built-in AI**. External agents connect to it over local Unix sockets (`agent.sock` for MCP/scripts, `cli.sock` for `orbit import` and `orbit status`).
+Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts when **Settings › Experimental › Let agents use Orbit** is enabled; `cli.sock` for `orbit import`, `orbit status`, and `orbit doctor`).
 
-## Prerequisites & Diagnostics
+> **Version Freshness & Truncation Guard**: `orbit skill` prints the version-matched guide ending with `[orbit-browser:skill] end of guide`. If `orbit --version` differs from `{{VERSION}}` or that sentinel line is missing, run `orbit skill` (or `orbit skill > "$TMPDIR/orbit-browser-skill.md"` and read in slices) before continuing.
 
-1. Enable **Settings › Experimental › Let agents use Orbit** before using `orbit mcp`, `orbit run`, or `orbit call`.
-2. Run `orbit doctor` (or `orbit status`) to verify:
-   - `orbit` binary is in `PATH` (`orbit install-cli` if missing)
-   - Orbit Browser is running and `cli.sock` responds
-   - `agent.sock` exists with `0600` permissions
-   - MCP client configs are wired (`orbit setup-mcp`)
-   - Active `orbit run --session <id>` daemons and their `0600` `.log` files
+## Fast Decision Trees
 
-## MCP Tools (`orbit mcp` — 38 Tools)
+### 1. Execution Surface
+- **`orbit run --session <id>` (QuickJS-NG, preferred for multi-step flows)**: Execute open, act, wait, and snapshot in **one call** without LLM round-trips. Persistent sessions keep top-level bindings and `Page` handles across invocations; clean up with `orbit session close <id>`.
+- **`orbit mcp` (38 interactive tools)**: Use when each step depends on visual or DOM inspection before deciding the next branch.
+- **`orbit call <tool> '{...}'`**: One-off CLI invocation for a single tool without MCP or a script file.
 
-- **Navigation & Tabs**: `open`, `tabs`, `navigate`, `close_tab`
-- **Observation**: `snapshot`, `read`, `screenshot`, `console`, `network`, `pdf`
-- **Interaction**: `click`, `type`, `paste`, `press`, `select`, `hover`, `scroll`, `mouse`, `drag_and_drop`, `upload`, `dialog`, `wait`, `batch`
-- **Page & Browser State**: `eval`, `fetch`, `cookies`, `downloads`, `wait_for_download`, `set_audio_muted`, `cdp`
-- **Spaces, Handoff & Tasks**: `spaces`, `switch_space`, `take_over`, `hand_off`, `wait_for_control`, `task`, `release`
-- **Scripting**: `script`
+### 2. Profile & Space Isolation
+- **Default `open`** → **ephemeral** (`AgentProfileMode::Ephemeral`, fresh per-space `EphemeralStore`, zero cookie leakage). Pass `profile: "persistent"` (or `"agents"` / `"isolated"`) for the persistent `agents` profile, or `profile: "main"` only when explicitly asked.
+- **Safe logged-in copy (`profile_mode: "clone_space"`, `source_space_id`)**: Clones cookies from a user Space into an isolated ephemeral Space without touching the user's live session.
+- **Background user Space (`spaces` → `switch_space(space, reason)`)**: Runs in a background OSR Space backed by the user's signed-in profile (Spaces default to `No access` until granted).
+- **Live human window (`spaces` → `take_over({ reason, window_id?, space_id?, tab_id? })`)**: Attaches directly to an open user window/tab with Orbit's native CoreAnimation HUD and `TabOrigin` protection.
 
-Standard interaction loop:
-1. Call `open` (uses Main profile by default, or `profile: "isolated"` for a clean logged-out profile).
-2. Call `snapshot` to get element refs (`e12`, etc.).
-3. Act with `click`, `type`, `paste`, `select`, `hover`, `scroll`, or `batch`, then take a fresh `snapshot` (`stale_ref` means the page changed).
+## QuickJS-NG SDK (`orbit run`)
 
-## QuickJS Script Runner (`orbit run`)
+Run inline (`-e`), from a file (`orbit run workflow.js`), or via stdin (`orbit run --session work`). Global helpers: `OrbitError`, `sleep(ms)`, `console.*`, `fs.{readText, writeText, readJson, writeJson, exists, mkdir, list}`, `env`, `cwd`, `btoa`/`atob`, `URL`/`URLSearchParams`, `findRef(snap, query)`, `findRefs(snap, query)`.
 
-Run multi-step workflows in a single call using Orbit's embedded QuickJS-NG runtime:
+```js
+// Open ephemeral page, snapshot viewport, act with string ref or semantic locator
+const p = await orbit.open("https://example.com");
+const snap = await p.snapshot({ scope: "viewport" });
+await p.click("e4"); // string ref ("e4" / "@e4") or locator ("text=Sign in")
+await p.locator("role:button[name='Submit']", { strict: true }).click();
 
-```sh
-orbit run -e 'const p = await orbit.open("https://example.com"); return await p.snapshot();'
-orbit run --session work -e 'const p = await orbit.open("https://github.com");'
-orbit run --session work -e 'await p.click({ ref: "e4" });'
-orbit session list
-orbit session close work
+// Forms, waits, and incremental diff
+await p.fill("css:input[name='email']", "ada@example.com");
+await p.type("css:input[name='code']", "4242", { submit: true });
+await p.select("e7", ["pro"]);
+await p.hover("text=Details");
+await p.waitForSelector(".dashboard", { state: "visible", timeoutMs: 10000 });
+await p.waitForFunction(() => document.readyState === "complete", null, { timeoutMs: 5000 });
+const delta = await p.diff();
+
+// Files, storage state, network interception, PDF, and raw CDP
+await p.upload("e9", ["/path/to/report.pdf"]);
+const dl = await p.waitForDownload({ saveAs: "report.pdf" });
+const cookies = await p.cookies();
+const state = await p.exportStorageState();
+await p.importStorageState(state);
+await p.blockUrls(["*://*.doubleclick.net/*"]);
+await p.mockRoute([{ url_pattern: "**/api/flags", status: 200, body: '{"beta":true}' }]);
+const reqs = await p.network({ limit: 20 });
+await p.exportHar({ saveAs: "trace.har" });
+await p.pdf({ path: "page.pdf", printBackground: true });
+await p.cdp("Emulation.setTimezoneOverride", { timezoneId: "UTC" });
+
+// Tasks, handoff, and release (keep specific tab IDs or "all")
+await orbit.task({ action: "create", label: "checkout" });
+await orbit.release({ summary: "Completed checkout", keep: [p.id] });
 ```
 
-Use `--session <id>` to persist top-level bindings and `Page` handles across invocations. Session host stderr is logged to `<session-socket>.log` (`0600`).
+## Complete 38-Tool Reference (`orbit mcp` / `orbit call`)
 
-## Spaces, `take_over` vs `switch_space`, and Quiet Mode
+| Group | Tools & Key Parameters |
+| :--- | :--- |
+| **Navigation & Tabs** | `open(url, new_tab?, name?, profile?, profile_mode?, source_space_id?, task_id?)` · `tabs()` · `navigate(tab?, url?, action?: "back"\|"forward"\|"reload")` · `close_tab(tab)` |
+| **Observation** | `snapshot(tab?, interactive?, selector?, scope?: "viewport"\|"full"\|"subtree", root?, diff?)` · `read(tab?)` · `screenshot(tab?, ref?, full_page?, format?, quality?, scale?, path?)` · `console(tab?, clear?, limit?)` · `network(tab?, action?: "list"\|"body"\|"har"\|"block"\|"mock"\|"clear_rules", clear?, limit?, request_id?, save_as?, urls?, rules?)` · `pdf(path, landscape?, print_background?, scale?, tab?)` |
+| **Interaction** | `click(tab?, ref?, locator?, nth?, strict?, double?, button?, force?, then_snapshot?)` · `type(text, tab?, ref?, locator?, nth?, strict?, clear?, submit?, then_snapshot?)` · `paste(text, html?, tab?)` · `press(key, tab?, modifiers?, action?, then_snapshot?)` · `select(values, tab?, ref?, locator?, nth?, strict?, then_snapshot?)` · `hover(tab?, ref?, locator?, nth?, strict?)` · `scroll(tab?, ref?, direction?, amount?, then_snapshot?)` · `mouse(action, x, y, tab?, button?, double?, delta_x?, delta_y?, modifiers?, then_snapshot?)` · `drag_and_drop(tab?, source_ref?, target_ref?, source_x?, source_y?, target_x?, target_y?, steps?, then_snapshot?)` · `upload(files, tab?, ref?, then_snapshot?)` · `dialog(tab?, accept?, prompt_text?)` · `wait(for: "load"\|"text"\|"url"\|"selector"\|"networkidle"\|"function", tab?, value?, state?, arg?, timeout_ms?)` · `batch(steps, stop_on_error?, then_snapshot?)` |
+| **Page & State** | `eval(expression, tab?, timeout_ms?)` · `fetch(url, tab?, method?, headers?, body?, save_as?)` · `cookies(action: "get"\|"set"\|"delete"\|"clear"\|"export_state"\|"import_state", urls?, cookies?, name?, url?, domain?, path?, state?, tab?)` · `downloads(limit?, active_only?)` · `wait_for_download(tab?, save_as?, timeout_ms?, since_key?)` · `set_audio_muted(muted, tab?)` · `cdp(method, params?, tab?)` |
+| **Spaces & Tasks** | `spaces()` · `switch_space(space, reason)` · `take_over(reason, space?, window_id?, space_id?, tab_id?)` · `hand_off(reason, non_blocking?)` · `wait_for_control(timeout_ms?)` · `task(action: "list"\|"create"\|"claim"\|"detach"\|"close", task_id?, label?, keep?)` · `release(summary?, keep?, close?)` |
+| **Scripting** | `script(code, session?, reset?, timeout_ms?)` |
 
-- **`switch_space`**: moves your agent workspace to a Space the user has granted access to (`Allowed` or `Ask first`). Spaces default to `No access`.
-- **`take_over`**: claims an existing user Space directly while protecting pre-existing user tabs (`TabOrigin` guard).
-- **`hand_off` / `wait_for_control`**: pauses for the user to complete login, 2FA, or CAPTCHA, then resumes.
-- **`release`**: finishes a task, optionally keeping the Space open with a summary.
-- **Quiet background mode** (`agents_quiet`, on by default in Settings › Agents): agents work silently without switching the user's active space/tab or raising windows.
+## Quiet Background Mode & Human-in-the-Loop Protocol
 
-## Browser Import (`orbit import`)
+- **`agents_quiet` is ON by default** (and `--background` launches silently): Orbit never switches the user's active Space or tab and never raises windows during background work.
+- **Amber Toolbar Indicator Rule**: Whenever you call `hand_off` or trigger an `Ask` Space permission prompt, CAPTCHA, 2FA challenge, or login wall, **explicitly tell the user in chat/terminal to click Orbit's amber toolbar indicator** to review or take control.
+- **Hard Guardrails**: NEVER attempt to bypass CAPTCHAs, anti-bot challenges, or payment/checkout gates; hand off to the user and wait via `wait_for_control` (or resume after confirmation).
 
-`orbit import` works whenever Orbit Browser is running (Experimental Agents does **not** need to be enabled):
+## Error Recovery & Safety Boundaries
 
-```sh
-orbit import list
-orbit import --browser chrome --profile Default --only cookies,bookmarks
-```
+- **Protocol Error Codes**:
+  - `stale_ref`: DOM/navigation changed since last snapshot — take a fresh `snapshot` or use a semantic `locator` (`role:`, `text:`, `css:`, `href:`).
+  - `paused`: User took over via `Esc` or Take Over — inform the user and wait for control to return.
+  - `refused`: Target Space is `No access`, tab is protected (`TabOrigin::User`), or write path (`screenshot.path` / `fetch.save_as` / `pdf.path`) violated path guard.
+  - `dialog` blocking clicks: Inspect `receipt.dialog` and resolve with `dialog({ accept: true|false, prompt_text? })`.
+  - `stopped`: User closed the Space or disconnected.
+  - `not_yet` / `bad_request` / `unknown_method` / `failed`: Check parameters, readiness, or `orbit doctor`.
+- **Tab & Cookie Safety**: Never close pre-existing user tabs (`TabOrigin::User`). Never clear cookies or storage in a user Space without explicit user approval; prefer origin-scoped `cookies({ action: "delete", ... })` over `clear`. Respect `No access` Spaces.
+- **Diagnostics & Setup**:
+  - `orbit doctor` / `orbit status` — check `orbit` PATH, `cli.sock`, `agent.sock` (`0600`), MCP configs, and `session-host` `.log` files.
+  - `orbit install-cli` / `orbit setup-mcp` / `orbit install-skill` — wire CLI symlink, MCP clients, and skills.
+  - `orbit import list` / `orbit import --browser chrome --only cookies,bookmarks` — works whenever Orbit is running without Experimental Agents.
+
+[orbit-browser:skill] end of guide

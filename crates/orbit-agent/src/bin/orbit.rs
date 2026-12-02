@@ -50,7 +50,7 @@ Usage:
   orbit setup-mcp [--client <name>] [--command <path>] [--dry-run] [--uninstall] [--json]
                              Configure Claude Code, Cursor, Antigravity, Codex, Gemini CLI, or Windsurf
   orbit skill [--json]       Print the built-in Orbit Browser SKILL.md
-  orbit install-skill [--dir <path>] [--client <claude|agents|codex|all>] [--uninstall] [--json]
+  orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]
                              Install or remove the built-in Orbit Browser skill
   orbit doctor [--json]      Check Orbit CLI, sockets, sessions, and MCP client setup
   orbit status [--json]      Show live Orbit Browser & agent status
@@ -1183,7 +1183,7 @@ fn parse_install_skill_args(args: &[&str]) -> Result<Option<InstallSkillArgs>, E
         match args[i] {
             "--help" | "-h" => {
                 println!(
-                    "Usage: orbit install-skill [--dir <path>] [--client <claude|agents|codex|all>] [--uninstall] [--json]"
+                    "Usage: orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]"
                 );
                 return Ok(None);
             }
@@ -1616,5 +1616,24 @@ mod tests {
         );
         assert!(parse_session_args(&["close"]).is_err());
         assert!(parse_session_args(&["bogus"]).is_err());
+    }
+
+    #[test]
+    fn parses_install_skill_gemini_and_antigravity_clients() {
+        let gemini = parse_install_skill_args(&["--client", "gemini", "--json"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(gemini.clients, vec![skill::SkillClient::Gemini]);
+        assert!(gemini.json_out);
+
+        let agy = parse_install_skill_args(&["--client", "antigravity"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(agy.clients, vec![skill::SkillClient::Gemini]);
+
+        let all = parse_install_skill_args(&["--client", "all"])
+            .unwrap()
+            .unwrap();
+        assert!(all.clients.contains(&skill::SkillClient::Gemini));
     }
 }
