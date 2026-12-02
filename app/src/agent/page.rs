@@ -2642,15 +2642,11 @@ impl Page {
             if rem.is_zero() {
                 return Ok((false, Value::Null));
             }
-            let cdp_timeout = rem.min(Duration::from_secs(5)) + Duration::from_secs(1);
+            let attempt = rem.min(Duration::from_secs(5));
             match self.call_timeout(
                 "Runtime.evaluate",
-                json!({
-                    "expression": js,
-                    "awaitPromise": true,
-                    "returnByValue": true,
-                }),
-                cdp_timeout,
+                user_eval_params(&js, attempt),
+                attempt + Duration::from_secs(1),
             ) {
                 Ok(answer) => {
                     if answer.get("exceptionDetails").is_none() {
@@ -2661,6 +2657,9 @@ impl Page {
                     }
                 }
                 Err(err) if is_session_dead_error(&err) => return Err(err),
+                Err(err) if is_timeout_error(&err) => {
+                    self.stop_runaway_script();
+                }
                 Err(_) => {}
             }
             if is_cancelled(cancel) {
@@ -2836,18 +2835,58 @@ impl Page {
     }
 
     /// Evaluates a JavaScript expression in the page, awaiting any returned
-    /// Promise and returning its JSON value.
+    /// Promise and returning its JSON value. Script still running past
+    /// `timeout` is stopped so the tab stays usable.
     pub fn eval(&self, expression: &str, timeout: Duration) -> Result<Value, Trouble> {
-        let answer = self.call_timeout(
+        match self.call_timeout(
             "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "awaitPromise": true,
-                "returnByValue": true,
-            }),
-            timeout,
-        )?;
-        extract_eval_result(answer)
+            user_eval_params(expression, timeout),
+            timeout + USER_EVAL_GRACE,
+        ) {
+            Ok(answer) => extract_eval_result(answer),
+            Err(err) if is_terminated_error(&err) => {
+                Err(Trouble::Failed(eval_overrun_message(timeout, true)))
+            }
+            Err(err) if is_timeout_error(&err) => {
+                let stopped = self.stop_runaway_script();
+                Err(Trouble::Failed(eval_overrun_message(timeout, stopped)))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Called after user JS outlived its client-side deadline. Chromium's
+    /// evaluate `timeout` only covers the synchronous part, so a busy loop
+    /// after an `await` can still hold the renderer. Terminates execution
+    /// only when the main thread is actually busy: on an idle isolate the
+    /// termination would instead kill the page's next unrelated script.
+    /// A script parked in a JS dialog is waiting on the person, not
+    /// spinning, so it is left for the `dialog` tool. Says whether it
+    /// terminated anything.
+    fn stop_runaway_script(&self) -> bool {
+        if self
+            .session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending_dialog
+            .is_some()
+        {
+            return false;
+        }
+        let idle = self
+            .call_timeout(
+                "Runtime.evaluate",
+                json!({ "expression": "0", "returnByValue": true }),
+                USER_EVAL_PROBE,
+            )
+            .is_ok();
+        if idle {
+            return false;
+        }
+        let _ = self.call_timeout("Runtime.terminateExecution", json!({}), ANSWER);
+        true
     }
 
     /// Performs an in-page `window.fetch` with `credentials: 'include'`.
@@ -3603,6 +3642,49 @@ fn build_rect_clip(
         "height": height.max(1.0),
         "scale": 1,
     })
+}
+
+/// Extra client-side wait past a user eval's `timeout_ms`, so Chromium's own
+/// termination of a synchronous overrun answers first.
+const USER_EVAL_GRACE: Duration = Duration::from_millis(500);
+/// How long `stop_runaway_script` waits to see whether the page is idle.
+const USER_EVAL_PROBE: Duration = Duration::from_millis(300);
+
+/// `Runtime.evaluate` params for user-supplied JS. `timeout` makes V8
+/// terminate synchronous execution that runs past it.
+fn user_eval_params(expression: &str, timeout: Duration) -> Value {
+    json!({
+        "expression": expression,
+        "awaitPromise": true,
+        "returnByValue": true,
+        "timeout": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX).max(1),
+    })
+}
+
+/// V8 answers this when evaluate's `timeout` (or `terminateExecution`)
+/// stopped the script.
+fn is_terminated_error(message: &str) -> bool {
+    message.contains("Execution was terminated")
+}
+
+/// The DevTools transport's client-side deadline error (`"{method} timed out"`).
+fn is_timeout_error(message: &str) -> bool {
+    message.ends_with("timed out")
+}
+
+fn eval_overrun_message(timeout: Duration, stopped: bool) -> String {
+    let ms = timeout.as_millis();
+    if stopped {
+        format!(
+            "The script was stopped because it ran past timeout_ms ({ms} ms). \
+             The tab is usable again."
+        )
+    } else {
+        format!(
+            "The script did not finish within timeout_ms ({ms} ms). It was left alone \
+             because it is waiting (on a Promise or an open dialog), not running."
+        )
+    }
 }
 
 fn extract_eval_result(answer: Value) -> Result<Value, Trouble> {
@@ -4556,6 +4638,35 @@ mod tests {
     #[test]
     fn detach_and_evict_missing_target_does_not_panic() {
         Page::detach_and_evict("nonexistent-target-id-for-unit-test");
+    }
+
+    #[test]
+    fn user_eval_params_ask_v8_to_terminate_at_the_timeout() {
+        let params = user_eval_params("while(true){}", Duration::from_millis(1500));
+        assert_eq!(params["expression"], "while(true){}");
+        assert_eq!(params["timeout"].as_u64(), Some(1500));
+        assert_eq!(params["awaitPromise"], true);
+        assert_eq!(params["returnByValue"], true);
+        let tiny = user_eval_params("1", Duration::from_micros(10));
+        assert_eq!(tiny["timeout"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn eval_errors_are_classified_as_terminated_or_timed_out() {
+        assert!(is_terminated_error("Execution was terminated"));
+        assert!(!is_terminated_error("Runtime.evaluate timed out"));
+        assert!(is_timeout_error("Runtime.evaluate timed out"));
+        assert!(!is_timeout_error("Execution was terminated"));
+        assert!(!is_timeout_error("Target closed"));
+    }
+
+    #[test]
+    fn eval_overrun_message_names_timeout_and_whether_script_was_stopped() {
+        let stopped = eval_overrun_message(Duration::from_millis(1500), true);
+        assert!(stopped.contains("stopped because it ran past timeout_ms (1500 ms)"));
+        let pending = eval_overrun_message(Duration::from_millis(1500), false);
+        assert!(pending.contains("timeout_ms (1500 ms)"));
+        assert!(!pending.contains("stopped"));
     }
 
     #[test]
