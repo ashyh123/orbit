@@ -2580,9 +2580,8 @@ fn interpret_renderer_locate_response(
             called,
         ));
     }
-    match resp["code"].as_str() {
-        Some("ambiguous") => Err(format_ambiguous_locator_error(locator, resp)),
-        Some("not_found") => {
+    match classify_locate_failure(locator, resp) {
+        LocateFailure::NotFound(err) => {
             if let Ok(Some(node)) = page.locate_via_cdp_pierce(locator) {
                 return Ok((
                     RefTarget::Cdp {
@@ -2592,18 +2591,45 @@ fn interpret_renderer_locate_response(
                     format!("the element matching {locator:?}"),
                 ));
             }
-            let msg = resp["message"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("No element matched locator {locator:?}."));
-            Err(Error::new(code::FAILED, msg))
+            Err(err)
         }
+        LocateFailure::Fatal(err) => Err(err),
+    }
+}
+
+/// A renderer `locate` response that did not resolve to an element.
+#[derive(Debug)]
+enum LocateFailure {
+    /// Nothing matched; the caller may still try the CDP pierce fallback.
+    NotFound(Error),
+    /// Ambiguous match, malformed locator, or a renderer exception.
+    Fatal(Error),
+}
+
+/// Maps a non-`ok` renderer `locate` response to an agent error. Only the
+/// renderer's explicit `invalid_locator` / `invalid_selector` codes are the
+/// caller's fault; a renderer exception (`{ok:false, error}`) is reported as
+/// a failure with its real message instead of being blamed on the locator.
+fn classify_locate_failure(locator: &str, resp: &Value) -> LocateFailure {
+    let message = resp["message"].as_str().map(str::to_string);
+    match resp["code"].as_str() {
+        Some("ambiguous") => LocateFailure::Fatal(format_ambiguous_locator_error(locator, resp)),
+        Some("not_found") => LocateFailure::NotFound(failed(
+            message.unwrap_or_else(|| format!("No element matched locator {locator:?}.")),
+        )),
+        Some("invalid_locator" | "invalid_selector") => LocateFailure::Fatal(Error::new(
+            code::BAD_REQUEST,
+            message.unwrap_or_else(|| format!("Invalid locator {locator:?}.")),
+        )),
         _ => {
-            let msg = resp["message"]
+            let detail = resp["error"]
                 .as_str()
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("Invalid locator {locator:?}."));
-            Err(Error::new(code::BAD_REQUEST, msg))
+                .or(message)
+                .unwrap_or_else(|| "unexpected renderer response".to_string());
+            LocateFailure::Fatal(failed(format!(
+                "Could not resolve locator {locator:?}: {detail}"
+            )))
         }
     }
 }
@@ -5611,6 +5637,58 @@ async fn batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn locate_error(resp: Value) -> (bool, Error) {
+        match classify_locate_failure("text=Learn more", &resp) {
+            LocateFailure::NotFound(e) => (true, e),
+            LocateFailure::Fatal(e) => (false, e),
+        }
+    }
+
+    #[test]
+    fn renderer_exception_during_locate_is_a_failure_not_a_bad_locator() {
+        let (not_found, err) = locate_error(json!({ "ok": false, "error": "Illegal invocation" }));
+        assert!(!not_found);
+        assert_eq!(err.code, code::FAILED);
+        assert!(
+            err.message.contains("Illegal invocation"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("Invalid locator"), "{}", err.message);
+
+        let (_, err) = locate_error(json!({ "ok": false }));
+        assert_eq!(err.code, code::FAILED);
+    }
+
+    #[test]
+    fn renderer_locate_codes_map_to_agent_errors() {
+        let (not_found, err) = locate_error(json!({
+            "ok": false, "code": "invalid_locator", "message": "Invalid or unsupported locator: x"
+        }));
+        assert!(!not_found);
+        assert_eq!(err.code, code::BAD_REQUEST);
+        assert_eq!(err.message, "Invalid or unsupported locator: x");
+
+        let (_, err) = locate_error(json!({ "ok": false, "code": "invalid_selector" }));
+        assert_eq!(err.code, code::BAD_REQUEST);
+
+        let (not_found, err) = locate_error(json!({ "ok": false, "code": "not_found" }));
+        assert!(not_found);
+        assert_eq!(err.code, code::FAILED);
+
+        let (not_found, err) = locate_error(json!({
+            "ok": false, "code": "ambiguous", "count": 2,
+            "candidates": [{ "role": "link", "name": "A" }, { "role": "link", "name": "B" }]
+        }));
+        assert!(!not_found);
+        assert_eq!(err.code, code::FAILED);
+        assert!(
+            err.message.contains("matched 2 elements"),
+            "{}",
+            err.message
+        );
+    }
 
     #[test]
     fn any_url_scheme_can_be_opened() {

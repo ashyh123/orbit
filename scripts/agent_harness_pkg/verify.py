@@ -1342,16 +1342,18 @@ def _verify_phase7c_locators(ctx: VerifyContext) -> str:
     if "SHADOW_CLICKED" not in shadow_out:
         raise CheckFailed(f"Expected SHADOW_CLICKED after shadow locator click, got: {shadow_out!r}")
 
-    ambig_res, _, _ = ctx.mcp.call_tool(
-        "click", {"tab": loc_tab, "locator": "text=Duplicate", "strict": True}
-    )
-    ambig_txt = result_text(ambig_res)
-    if not ambig_res.get("isError") or (
-        "ambiguous" not in ambig_txt.lower() and "multiple" not in ambig_txt.lower()
-    ):
-        raise CheckFailed(
-            f"Expected ambiguity error for strict text=Duplicate, got isError={ambig_res.get('isError')!r} text={ambig_txt!r}"
+    # `strict` defaults to true, so omitting it must also report ambiguity.
+    for strict_args in ({"strict": True}, {}):
+        ambig_res, _, _ = ctx.mcp.call_tool(
+            "click", {"tab": loc_tab, "locator": "text=Duplicate", **strict_args}
         )
+        ambig_txt = result_text(ambig_res)
+        if not ambig_res.get("isError") or (
+            "ambiguous" not in ambig_txt.lower() and "multiple" not in ambig_txt.lower()
+        ):
+            raise CheckFailed(
+                f"Expected ambiguity error for text=Duplicate {strict_args!r}, got isError={ambig_res.get('isError')!r} text={ambig_txt!r}"
+            )
 
     require_ok(
         ctx.mcp.call_tool("click", {"tab": loc_tab, "locator": "text=Duplicate", "nth": 1})[0],
