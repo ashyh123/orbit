@@ -57,6 +57,7 @@ COOKIE_PATH = "/cookie"
 COOKIE_NONE_MARKER = "COOKIE_VAL=NONE"
 LOCATOR_OUT_EXPR = "document.getElementById('locator-out').textContent"
 API_ECHO_PATH = "/api/echo"
+SUBMIT_FORM_LABEL = "Submit Form"
 
 ALL_SUITES = ("agent", "space", "defect")
 
@@ -620,7 +621,7 @@ def check_agent_core_interaction(ctx: VerifyContext) -> None:
     ref_name = find_ref(snap, "Name")
     ref_email = find_ref(snap, "Email")
     ref_role = find_ref(snap, "Role")
-    ref_submit = find_ref(snap, "Submit Form")
+    ref_submit = find_ref(snap, SUBMIT_FORM_LABEL)
 
     require_ok(ctx.mcp.call_tool("type", {"ref": ref_name, "text": "Ada", "clear": True})[0], "type name")
     require_ok(
@@ -761,15 +762,11 @@ def check_agent_safety_and_edge_flows(ctx: VerifyContext) -> None:
             raise CheckFailed(f"Missing {label!r} in /iframe-shadow snapshot:\n{frame_snap}")
 
 
-def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
-    if ctx.live or ctx.app is None or ctx.cli is None:
-        raise SkipCheck("requires isolated mode with dev_verify")
-
-    cli = ctx.cli
-    # Step 1: NoAccess space must refuse take_over.
+def _verify_takeover_refused_on_no_access(app: OrbitAppRunner, cli: CliClient) -> None:
+    """Verify `take_over` is refused on a NoAccess space and restore access afterward."""
     cli.call("dev_verify_set_space_access", {"space": 1, "level": "none"})
     try:
-        with ctx.app.mcp_client() as mcp_refuse:
+        with app.mcp_client() as mcp_refuse:
             mcp_refuse.initialize(client_name="orbit-verify-takeover-refuse")
             refuse_res, _, _ = mcp_refuse.call_tool(
                 "take_over", {"reason": "Verify refusal on NoAccess space"}
@@ -782,55 +779,107 @@ def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
     finally:
         cli.call("dev_verify_set_space_access", {"space": 1, "level": "allowed"})
 
-    # Step 2: Allowed human Space accepts take_over, supports native NSView snapshot/screenshot,
+
+def _resolve_takeover_target(mcp_take: McpClient) -> tuple[str, str]:
+    """Query `spaces` and validate the target `(space_id, window_id)` pair."""
+    spaces_res, _, _ = mcp_take.call_tool("spaces")
+    spaces_txt = require_ok(spaces_res, "take_over spaces")
+    m_space_win = re.search(r"\(id (\d+);[^)]*window (w\d+)\)", spaces_txt)
+    if not m_space_win:
+        raise CheckFailed(
+            f"Expected spaces output to include space id and window_id (e.g. 'window w1'):\n{spaces_txt}"
+        )
+    target_space_id, target_window_id = m_space_win.group(1), m_space_win.group(2)
+    structured = spaces_res.get("structuredContent")
+    if not isinstance(structured, dict):
+        return target_space_id, target_window_id
+    if not structured.get("windows"):
+        raise CheckFailed(f"Expected non-empty 'windows' in spaces structuredContent: {structured!r}")
+    if not any(s.get("window_id") == target_window_id for s in structured.get("spaces", [])):
+        raise CheckFailed(f"Expected window_id={target_window_id!r} in spaces entries: {structured!r}")
+    return target_space_id, target_window_id
+
+
+def _verify_taken_over_session(
+    ctx: VerifyContext,
+    mcp_take: McpClient,
+    pre_existing_tabs: list[str],
+) -> None:
+    """Exercise snapshot/click/screenshot, space-switch refusal, and tab protection while taken over."""
+    open_txt = require_ok(
+        mcp_take.call_tool("open", {"url": ctx.srv.url("/basic"), "new_tab": True})[0],
+        "take_over open /basic",
+    )
+    agent_tab = parse_tab_id(open_txt)
+    snap = require_ok(
+        mcp_take.call_tool("snapshot", {"tab": agent_tab})[0],
+        "take_over snapshot /basic",
+    )
+    if SUBMIT_FORM_LABEL not in snap:
+        raise CheckFailed(f"take_over snapshot missing expected content:\n{snap}")
+
+    submit_ref = find_ref(snap, SUBMIT_FORM_LABEL)
+    require_ok(
+        mcp_take.call_tool("click", {"tab": agent_tab, "ref": submit_ref})[0],
+        "take_over click Submit Form (TakeOverOverlay)",
+    )
+
+    ss_res, _, _ = mcp_take.call_tool("screenshot", {"tab": agent_tab})
+    require_ok(ss_res, "take_over screenshot")
+    b64, mime = result_image_b64(ss_res)
+    raw = base64.b64decode(b64) if b64 else b""
+    if not raw.startswith((PNG_MAGIC, JPEG_SOI)):
+        raise CheckFailed(f"take_over screenshot invalid bytes (mime={mime}, len={len(raw)})")
+
+    sw_res, _, _ = mcp_take.call_tool(
+        "switch_space", {"space": "agents", "reason": "should refuse"}
+    )
+    sw_txt = result_text(sw_res)
+    if not sw_res.get("isError") or "refused" not in sw_txt.lower():
+        raise CheckFailed(f"Expected switch_space refusal on taken-over window: {sw_txt!r}")
+
+    if pre_existing_tabs:
+        close_user_res, _, _ = mcp_take.call_tool("close_tab", {"tab": pre_existing_tabs[0]})
+        if not close_user_res.get("isError"):
+            raise CheckFailed(
+                f"Expected close_tab refusal for pre-existing user tab {pre_existing_tabs[0]!r}"
+            )
+
+    require_ok(
+        mcp_take.call_tool("close_tab", {"tab": agent_tab})[0],
+        "take_over close agent-opened tab",
+    )
+
+
+def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
+    if ctx.live or ctx.app is None or ctx.cli is None:
+        raise SkipCheck("requires isolated mode with dev_verify")
+
+    # Step 1: NoAccess space must refuse take_over.
+    _verify_takeover_refused_on_no_access(ctx.app, ctx.cli)
+
+    # Step 2: Allowed human Space accepts take_over (including window_id / space_id targeting),
+    # supports native NSView snapshot/screenshot/click (exercising TakeOverOverlay),
     # refuses switch_space, protects pre-existing user tabs, and cleanly detaches on release.
     with ctx.app.mcp_client() as mcp_take:
         mcp_take.initialize(client_name="orbit-verify-takeover")
+        target_space_id, target_window_id = _resolve_takeover_target(mcp_take)
+
         require_ok(
-            mcp_take.call_tool("take_over", {"reason": "Verify native NSView takeover"})[0],
-            "take_over allowed space",
+            mcp_take.call_tool(
+                "take_over",
+                {
+                    "reason": "Verify native NSView takeover",
+                    "window_id": target_window_id,
+                    "space_id": target_space_id,
+                },
+            )[0],
+            "take_over allowed space with window_id/space_id",
         )
         try:
             tabs_txt = require_ok(mcp_take.call_tool("tabs")[0], "take_over tabs")
             pre_existing_tabs = list(dict.fromkeys(re.findall(r"\b((?:w\d+-)?t\d+)\b", tabs_txt)))
-
-            open_txt = require_ok(
-                mcp_take.call_tool("open", {"url": ctx.srv.url("/basic"), "new_tab": True})[0],
-                "take_over open /basic",
-            )
-            agent_tab = parse_tab_id(open_txt)
-            snap = require_ok(
-                mcp_take.call_tool("snapshot", {"tab": agent_tab})[0],
-                "take_over snapshot /basic",
-            )
-            if "Submit Form" not in snap:
-                raise CheckFailed(f"take_over snapshot missing expected content:\n{snap}")
-
-            ss_res, _, _ = mcp_take.call_tool("screenshot", {"tab": agent_tab})
-            require_ok(ss_res, "take_over screenshot")
-            b64, mime = result_image_b64(ss_res)
-            raw = base64.b64decode(b64) if b64 else b""
-            if not (raw.startswith(PNG_MAGIC) or raw.startswith(JPEG_SOI)):
-                raise CheckFailed(f"take_over screenshot invalid bytes (mime={mime}, len={len(raw)})")
-
-            sw_res, _, _ = mcp_take.call_tool(
-                "switch_space", {"space": "agents", "reason": "should refuse"}
-            )
-            sw_txt = result_text(sw_res)
-            if not sw_res.get("isError") or "refused" not in sw_txt.lower():
-                raise CheckFailed(f"Expected switch_space refusal on taken-over window: {sw_txt!r}")
-
-            if pre_existing_tabs:
-                close_user_res, _, _ = mcp_take.call_tool("close_tab", {"tab": pre_existing_tabs[0]})
-                if not close_user_res.get("isError"):
-                    raise CheckFailed(
-                        f"Expected close_tab refusal for pre-existing user tab {pre_existing_tabs[0]!r}"
-                    )
-
-            require_ok(
-                mcp_take.call_tool("close_tab", {"tab": agent_tab})[0],
-                "take_over close agent-opened tab",
-            )
+            _verify_taken_over_session(ctx, mcp_take, pre_existing_tabs)
         finally:
             try:
                 mcp_take.call_tool("release", {"summary": "done verifying takeover"})

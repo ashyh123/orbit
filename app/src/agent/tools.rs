@@ -471,7 +471,10 @@ fn says(connection: u64, doing: impl Into<gpui::SharedString>, cx: &mut App) {
     let (window, space_id) = (agent.window, agent.space_id);
     if let Some(window) = window {
         window
-            .update(cx, |this, _, cx| this.agent_does(space_id, doing, cx))
+            .update(cx, |this, win, cx| {
+                this.agent_does(space_id, doing, cx);
+                this.sync_takeover_overlay(space_id, win, cx);
+            })
             .ok();
     }
 }
@@ -480,8 +483,10 @@ fn says(connection: u64, doing: impl Into<gpui::SharedString>, cx: &mut App) {
 fn points(connection: u64, at: (f64, f64), clicks: bool, cx: &mut AsyncApp) {
     if let Some((window, space_id)) = cx.update(|cx| workspace_of(connection, cx)) {
         window
-            .update(cx, |this, _, cx| {
-                this.agent_points(space_id, at.0, at.1, clicks, cx)
+            .update(cx, |this, win, cx| {
+                this.agent_points(space_id, at.0, at.1, clicks, cx);
+                this.sync_takeover_overlay(space_id, win, cx);
+                this.move_takeover_cursor(space_id, at.0 as f32, at.1 as f32, clicks, cx);
             })
             .ok();
     }
@@ -872,7 +877,33 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
     }))
 }
 
-fn parse_take_over_params(params: &Value) -> Result<(String, Option<String>), Error> {
+#[derive(Debug, PartialEq, Eq)]
+struct TakeOverParams {
+    reason: String,
+    space_filter: Option<String>,
+    window_number: Option<isize>,
+    tab_id: Option<u64>,
+}
+
+fn parse_window_id(name: &str) -> Result<isize, Error> {
+    let trimmed = name.trim();
+    let digits = trimmed
+        .strip_prefix('w')
+        .or_else(|| trimmed.strip_prefix('W'))
+        .unwrap_or(trimmed);
+    digits
+        .parse::<isize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                format!("{name:?} is not a window id. `spaces` lists open windows, such as w1."),
+            )
+        })
+}
+
+fn parse_take_over_params(params: &Value) -> Result<TakeOverParams, Error> {
     let reason: String = params
         .get("reason")
         .and_then(Value::as_str)
@@ -889,27 +920,64 @@ fn parse_take_over_params(params: &Value) -> Result<(String, Option<String>), Er
             "`reason` is required: explain in a sentence why you want to take over the window.",
         ));
     }
+    let space_id = params
+        .get("space_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let space = params
         .get("space")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    Ok((reason, space))
+    let window_number = params
+        .get("window_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_window_id)
+        .transpose()?;
+    let tab_id = params
+        .get("tab_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_tab_id)
+        .transpose()?;
+    Ok(TakeOverParams {
+        reason,
+        space_filter: space_id.or(space),
+        window_number,
+        tab_id,
+    })
 }
 
 fn find_human_window(
     space_filter: Option<&str>,
+    window_number_filter: Option<isize>,
     cx: &mut App,
-) -> Option<(WindowHandle<BrowserWindow>, u64, String)> {
+) -> Option<(WindowHandle<BrowserWindow>, u64, String, Option<String>)> {
     cx.window_stack()
         .unwrap_or_else(|| cx.windows())
         .into_iter()
         .filter_map(|window| window.downcast::<BrowserWindow>())
         .find_map(|window| {
-            let this = window.read(cx).ok()?;
-            let (space_id, space_name) = this.can_claim_space(space_filter)?;
-            Some((window, space_id, space_name))
+            window
+                .update(cx, |this, win, _| {
+                    let win_num = crate::window_chrome::window_number(win);
+                    if let Some(target_num) = window_number_filter {
+                        if win_num != Some(target_num) {
+                            return None;
+                        }
+                    }
+                    let (space_id, space_name) = this.can_claim_space(space_filter)?;
+                    let win_id = win_num.map(|n| format!("w{n}"));
+                    Some((window, space_id, space_name, win_id))
+                })
+                .ok()
+                .flatten()
         })
 }
 
@@ -1003,7 +1071,11 @@ async fn take_over(
 ) -> Result<Value, Error> {
     use super::{access::Level, Entry};
 
-    let (reason, space_filter) = parse_take_over_params(params)?;
+    let parsed = parse_take_over_params(params)?;
+    let reason = parsed.reason;
+    let space_filter = parsed.space_filter;
+    let window_number_filter = parsed.window_number;
+    let target_tab_id = parsed.tab_id;
     let (claimed_user_space, has_window, agent_name) = cx.update(|cx| {
         let agent = cx
             .global::<Agents>()
@@ -1028,20 +1100,43 @@ async fn take_over(
             "You already have an agent space open. Call `release` first.",
         ));
     }
-    let (window, space_id, space_name) = cx
-        .update(|cx| find_human_window(space_filter.as_deref(), cx))
+    let (window, space_id, space_name, window_id) = cx
+        .update(|cx| find_human_window(space_filter.as_deref(), window_number_filter, cx))
         .ok_or_else(|| {
-            let message = match &space_filter {
-                Some(wanted) => format!(
+            let message = match (&space_filter, window_number_filter) {
+                (Some(wanted), Some(win_num)) => format!(
+                    "No eligible open browser space was found matching {wanted:?} in window w{win_num}. Private windows and spaces already used by an agent cannot be taken over."
+                ),
+                (Some(wanted), None) => format!(
                     "No eligible open browser space was found matching {wanted:?}. Private \
                      windows and spaces already used by an agent cannot be taken over."
                 ),
-                None => "No eligible open browser space was found. Private windows and spaces \
+                (None, Some(win_num)) => format!(
+                    "No eligible open browser space was found in window w{win_num}. Private \
+                     windows and spaces already used by an agent cannot be taken over."
+                ),
+                (None, None) => "No eligible open browser space was found. Private windows and spaces \
                          already used by an agent cannot be taken over."
                     .to_string(),
             };
             Error::new(code::FAILED, message)
         })?;
+    if let Some(tab_id) = target_tab_id {
+        let has_tab = window
+            .update(cx, |this, _, _| {
+                this.agent_tab_ids(Some(space_id)).contains(&tab_id)
+            })
+            .map_err(|_| Error::new(code::FAILED, "The browser window was closed."))?;
+        if !has_tab {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                format!(
+                    "Tab {} was not found in space {space_name}.",
+                    tab_name(tab_id)
+                ),
+            ));
+        }
+    }
     let level = cx.update(|cx| cx.global_mut::<Agents>().access.get().level(space_id));
     let entry = match level {
         Level::NoAccess => {
@@ -1110,7 +1205,11 @@ async fn take_over(
         }
     });
     let (tabs, windowed) = window
-        .update(cx, |this, _, cx| {
+        .update(cx, |this, win, cx| {
+            if let Some(tab_id) = target_tab_id {
+                this.agent_page(Some(space_id), tab_id, win, cx);
+            }
+            this.sync_takeover_overlay(Some(space_id), win, cx);
             (
                 this.agent_tabs(Some(space_id), cx),
                 this.agent_window_is_windowed(cx),
@@ -1160,13 +1259,17 @@ async fn take_over(
         })
         .collect();
     let summary = lines.join("\n");
-    Ok(json!({
+    let mut response = json!({
         "text": summary,
         "space": space_name,
         "space_id": space_id.to_string(),
         "tabs": tab_list,
         "windowed": windowed,
-    }))
+    });
+    if let Some(wid) = window_id {
+        response["window_id"] = Value::String(wid);
+    }
+    Ok(response)
 }
 
 // Spaces
@@ -6084,22 +6187,42 @@ mod tests {
                 .code,
             code::BAD_REQUEST
         );
-        let (reason, space) = parse_take_over_params(&json!({
+        let parsed = parse_take_over_params(&json!({
             "reason": "  Inspect\n\tthe   open\tpage  ",
             "space": "  ",
         }))
         .unwrap();
-        assert_eq!(reason, "Inspect the open page");
-        assert_eq!(space, None);
+        assert_eq!(parsed.reason, "Inspect the open page");
+        assert_eq!(parsed.space_filter, None);
+        assert_eq!(parsed.window_number, None);
+        assert_eq!(parsed.tab_id, None);
 
         let long_reason = "a".repeat(250);
-        let (capped, space) = parse_take_over_params(&json!({
+        let capped = parse_take_over_params(&json!({
             "reason": long_reason,
             "space": "  Personal  ",
+            "space_id": "  42  ",
+            "window_id": "w2",
+            "tab_id": "t7",
         }))
         .unwrap();
-        assert_eq!(capped.chars().count(), 200);
-        assert_eq!(space.as_deref(), Some("Personal"));
+        assert_eq!(capped.reason.chars().count(), 200);
+        assert_eq!(capped.space_filter.as_deref(), Some("42"));
+        assert_eq!(capped.window_number, Some(2));
+        assert_eq!(capped.tab_id, Some(7));
+
+        assert_eq!(
+            parse_take_over_params(&json!({ "reason": "Test", "window_id": "bad" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_take_over_params(&json!({ "reason": "Test", "tab_id": "bad" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
     }
 
     #[test]

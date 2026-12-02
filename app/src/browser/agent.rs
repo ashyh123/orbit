@@ -100,6 +100,8 @@ pub(super) struct AgentMark {
     /// Whether this agent is borrowing an existing human window rather than
     /// owning a dedicated agent window.
     borrowed: bool,
+    /// Native macOS CoreAnimation HUD overlay when active over a windowed page.
+    overlay: Option<gpui_cef::TakeOverOverlay>,
 }
 
 impl AgentMark {
@@ -524,6 +526,7 @@ impl BrowserWindow {
             color: next_arrow_color(),
             cursor: None,
             borrowed: false,
+            overlay: None,
         };
         self.spaces.push(Space {
             id,
@@ -735,6 +738,7 @@ impl BrowserWindow {
                 color,
                 cursor: None,
                 borrowed: true,
+                overlay: None,
             },
             active_tab,
             bound_space: None,
@@ -794,6 +798,7 @@ impl BrowserWindow {
                 color: next_arrow_color(),
                 cursor: None,
                 borrowed: true,
+                overlay: None,
             },
             active_tab,
             bound_space: None,
@@ -854,6 +859,9 @@ impl BrowserWindow {
         let connection = control.connection;
         let created_for_task = control.created_for_task;
 
+        if let Some(mut overlay) = control.mark.overlay.take() {
+            overlay.detach();
+        }
         if let Some(answer) = control
             .mark
             .asking
@@ -1022,6 +1030,17 @@ impl BrowserWindow {
         }
     }
 
+    /// Returns the ID of the currently viewed space in this window.
+    pub(crate) fn current_space_id(&self) -> u64 {
+        self.space().id
+    }
+
+    /// Whether this window is a normal user window (not private, opening, or
+    /// dedicated agent).
+    pub(crate) fn is_normal_human_window(&self) -> bool {
+        !self.is_private() && !self.is_opening() && !self.is_agent()
+    }
+
     /// Whether the active tab's webview in this window is rendered natively
     /// (windowed NSView) rather than offscreen (OSR).
     pub(crate) fn agent_window_is_windowed(&self, cx: &Context<Self>) -> bool {
@@ -1046,6 +1065,7 @@ impl BrowserWindow {
             color: next_arrow_color(),
             cursor: None,
             borrowed: false,
+            overlay: None,
         });
         self.spaces = vec![Space {
             id: crate::prefs::new_space_id(),
@@ -1479,6 +1499,9 @@ impl BrowserWindow {
     /// window or any of its tabs. Any pending consent prompt is declined.
     pub(crate) fn agent_detach_borrowed(&mut self, cx: &mut Context<Self>) {
         if let Some(mut agent) = self.links.agent.take() {
+            if let Some(mut overlay) = agent.overlay.take() {
+                overlay.detach();
+            }
             if let Some(answer) = agent
                 .asking
                 .take()
@@ -2092,18 +2115,107 @@ impl BrowserWindow {
                 crate::window_chrome::show_in_front_quietly(window, cx);
             }
         }
+        self.sync_takeover_overlay(space_id, window, cx);
         cx.notify();
     }
 
     /// The person hands the current space/window back to the agent to continue.
     fn agent_resume(&mut self, cx: &mut Context<Self>) {
+        let quiet = crate::settings::current().agents_quiet;
         if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::TakenOver {
                 agent.state = AgentState::Working;
                 agent.needs_user = false;
                 agent.doing = SharedString::default();
+                if let Some(overlay) = agent.overlay.as_ref() {
+                    overlay.set_intent("", agent.color >> 8, false);
+                    overlay.set_input_shield(!quiet);
+                }
                 cx.notify();
             }
+        }
+    }
+
+    /// Lazily attaches and syncs the native CoreAnimation `TakeOverOverlay`
+    /// to `self.page_area()` when `self.current == idx` and the active tab is
+    /// windowed; hides any non-current or non-windowed overlay.
+    pub(crate) fn sync_takeover_overlay(
+        &mut self,
+        space_id: Option<u64>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let current_idx = self.current;
+        for (i, space) in self.spaces.iter().enumerate() {
+            if i != current_idx {
+                if let Some(overlay) = space
+                    .control
+                    .as_ref()
+                    .and_then(|control| control.mark.overlay.as_ref())
+                {
+                    overlay.set_visible(false);
+                }
+            }
+        }
+        let target_is_current = match space_id {
+            Some(sid) => self.space_index_of(sid) == Some(current_idx),
+            None => self.links.agent.is_some(),
+        };
+        let windowed = self.agent_window_is_windowed(cx);
+        let area = self.page_area();
+        let quiet = crate::settings::current().agents_quiet;
+
+        let mark = match space_id {
+            Some(sid) => self
+                .space_index_of(sid)
+                .and_then(|idx| self.spaces[idx].control.as_mut().map(|c| &mut c.mark)),
+            None => self.links.agent.as_mut(),
+        };
+        let Some(mark) = mark else {
+            return;
+        };
+        if !target_is_current || !windowed {
+            if let Some(overlay) = mark.overlay.as_ref() {
+                overlay.set_visible(false);
+            }
+            return;
+        }
+        if mark.overlay.is_none() {
+            mark.overlay = gpui_cef::TakeOverOverlay::attach(window);
+        }
+        if let Some(overlay) = mark.overlay.as_ref() {
+            let paused = mark.state == AgentState::TakenOver;
+            let working_shield = mark.state == AgentState::Working && !quiet;
+            overlay.set_bounds(area, window);
+            overlay.set_intent(&mark.doing, mark.color >> 8, paused);
+            overlay.set_input_shield(working_shield);
+            overlay.set_visible(true);
+        }
+    }
+
+    /// Moves the ghost cursor on the active `TakeOverOverlay`, if attached and
+    /// currently visible over a windowed tab.
+    pub(crate) fn move_takeover_cursor(
+        &mut self,
+        space_id: Option<u64>,
+        x: f32,
+        y: f32,
+        click: bool,
+        cx: &Context<Self>,
+    ) {
+        let current_idx = self.current;
+        let target_is_current = match space_id {
+            Some(sid) => self.space_index_of(sid) == Some(current_idx),
+            None => self.links.agent.is_some(),
+        };
+        if !target_is_current || !self.agent_window_is_windowed(cx) {
+            return;
+        }
+        if let Some(overlay) = self
+            .agent_mark_for(space_id)
+            .and_then(|mark| mark.overlay.as_ref())
+        {
+            overlay.move_cursor(x, y, click);
         }
     }
 
@@ -2654,6 +2766,17 @@ impl BrowserWindow {
     /// The agent's cursor, over its page. It takes no clicks: the pointer
     /// goes through it to the page.
     pub(super) fn render_agent_cursor(&self) -> Option<AnyElement> {
+        for (i, space) in self.spaces.iter().enumerate() {
+            if i != self.current {
+                if let Some(overlay) = space
+                    .control
+                    .as_ref()
+                    .and_then(|control| control.mark.overlay.as_ref())
+                {
+                    overlay.set_visible(false);
+                }
+            }
+        }
         let agent = self.active_space_agent()?;
         let cursor = agent.cursor?;
         let whole = GLIDE + RIPPLE;
@@ -2782,6 +2905,7 @@ mod tests {
             color: ARROW_COLORS[0],
             cursor: None,
             borrowed,
+            overlay: None,
         }
     }
 
