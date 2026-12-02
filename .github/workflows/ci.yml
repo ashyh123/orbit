@@ -137,6 +137,7 @@ jobs:
 
   macos-e2e:
     name: macOS Bundle & E2E
+    needs: macos-check
     runs-on: macos-latest
     timeout-minutes: 35
     env:
@@ -212,7 +213,8 @@ jobs:
 
   macos-release:
     name: macOS Release Smoke
-    if: github.event_name == 'push'
+    needs: macos-e2e
+    if: success() && github.event_name == 'push'
     runs-on: macos-latest
     timeout-minutes: 45
     env:
