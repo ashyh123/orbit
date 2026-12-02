@@ -88,7 +88,7 @@ const SILENT: &[&str] = &[
 const MAX_NAME: usize = 200;
 
 /// Which part of the page a snapshot covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Scope {
     #[default]
     Viewport,
