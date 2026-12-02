@@ -129,11 +129,25 @@ const showAgentSetup = () => {
   element('agent-command').textContent = agentTool ? setup.text(agentTool) : '';
 };
 // The Agents tab is there only while the switch under Experimental is on.
-const showAgents = ({ agents: on }, spaces, tool) => {
+const showAgents = ({ agents: on }, spaces, tool, cli) => {
   agentTool = tool;
   showAgentSetup();
   showTabButton('agents', on);
   element('agent-setup').hidden = !tool;
+  const cliStatus = element('agent-cli-status');
+  const cliAction = element('agent-cli-action');
+  if (cli?.installed) {
+    const pathNote = cli.inPath ? ' (in PATH)' : ' (directory not in PATH)';
+    cliStatus.textContent = `Installed at ${cli.linkPath}${pathNote}`;
+    cliAction.textContent = 'Uninstall';
+    cliAction.onclick = () => orbit.send('agent-cli-uninstall');
+  } else {
+    cliStatus.textContent = cli?.linkPath
+      ? `Not installed (will link ${cli.linkPath})`
+      : 'Not installed in PATH.';
+    cliAction.textContent = 'Install CLI';
+    cliAction.onclick = () => orbit.send('agent-cli-install');
+  }
   element('agent-spaces').replaceChildren(...spaces.map(({ id, name, level }) => {
     const row = orbit.node('div', 'row');
     const select = orbit.node('select');
@@ -160,7 +174,7 @@ orbit.listen((message) => {
     handleSafariMessage(message.safari);
     return;
   }
-  const { settings, choices, defaultBrowser, openAtLogin, savesPasswords, usageCounts, error, sites, spaces, agentSpaces, agentTool: tool } = message;
+  const { settings, choices, defaultBrowser, openAtLogin, savesPasswords, usageCounts, error, sites, spaces, agentSpaces, agentTool: tool, agentCli } = message;
   // Word of the spaces alone: one was added, renamed or removed.
   if (!settings && spaces) {
     if (current) showRoutes(current, spaces);
@@ -179,7 +193,7 @@ orbit.listen((message) => {
   showChoices(settings, choices);
   showIcons(settings, choices.app_icons);
   showSites(sites ?? []);
-  showAgents(settings, agentSpaces ?? [], tool);
+  showAgents(settings, agentSpaces ?? [], tool, agentCli);
   for (const toggle of document.querySelectorAll('[data-setting]')) {
     toggle.checked = settings[toggle.dataset.setting];
   }

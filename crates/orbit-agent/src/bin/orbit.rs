@@ -19,8 +19,10 @@ use std::{io::Read, sync::Arc};
 use orbit_agent::script::{
     session_host, ScriptRequest, SessionManager, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS,
 };
+#[cfg(not(unix))]
+use orbit_agent::skill;
 #[cfg(unix)]
-use orbit_agent::{client::Client, mcp, protocol, tools};
+use orbit_agent::{client::Client, doctor, install, mcp, protocol, setup, skill, tools};
 #[cfg(unix)]
 use serde_json::{json, Value};
 
@@ -43,6 +45,15 @@ Usage:
   orbit session close <id>   Close a persistent script session
   orbit call <tool> [json]   Call one agent tool, with its arguments as a JSON object
   orbit tools                List the agent tools
+  orbit install-cli [--path <dest>] [--source <bin>] [--uninstall] [--json]
+                             Install or remove the `orbit` symlink in PATH
+  orbit setup-mcp [--client <name>] [--command <path>] [--dry-run] [--uninstall] [--json]
+                             Configure Claude Code, Cursor, Antigravity, Codex, Gemini CLI, or Windsurf
+  orbit skill [--json]       Print the built-in Orbit Browser SKILL.md
+  orbit install-skill [--dir <path>] [--client <claude|agents|codex|all>] [--uninstall] [--json]
+                             Install or remove the built-in Orbit Browser skill
+  orbit doctor [--json]      Check Orbit CLI, sockets, sessions, and MCP client setup
+  orbit status [--json]      Show live Orbit Browser & agent status
   orbit --version
 
 For `orbit import`, Orbit Browser only needs to be running (Experimental Agents is not required).
@@ -423,6 +434,12 @@ fn main() -> ExitCode {
         ["call", tool] => call(tool, "{}"),
         ["call", tool, json] => call(tool, json),
         ["tools"] => list(),
+        ["install-cli", rest @ ..] => run_install_cli(rest),
+        ["setup-mcp", rest @ ..] => run_setup_mcp(rest),
+        ["skill", rest @ ..] => run_skill_cli(rest),
+        ["install-skill", rest @ ..] => run_install_skill_cli(rest),
+        ["doctor", rest @ ..] => run_doctor_cli(rest),
+        ["status", rest @ ..] => run_status_cli(rest),
         ["import", rest @ ..] => run_import_cli(rest),
         ["--version" | "-V"] => {
             println!("orbit {}", env!("CARGO_PKG_VERSION"));
@@ -777,6 +794,7 @@ fn run_session_cli(args: &[&str]) -> ExitCode {
                             "id": s.id,
                             "pid": s.pid,
                             "socket": s.socket.display().to_string(),
+                            "log": s.log.display().to_string(),
                         })
                     })
                     .collect();
@@ -839,6 +857,395 @@ fn run_session_host(id: &str) -> ExitCode {
 fn run_session_host(_id: &str) -> ExitCode {
     eprintln!("orbit __session-host: script support is not enabled in this build");
     ExitCode::FAILURE
+}
+
+#[cfg(unix)]
+fn run_install_cli(args: &[&str]) -> ExitCode {
+    let mut source: Option<std::path::PathBuf> = None;
+    let mut dest: Option<std::path::PathBuf> = None;
+    let mut uninstall = false;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => {
+                println!("Usage: orbit install-cli [--path <dest>] [--source <bin>] [--uninstall] [--json]");
+                return ExitCode::SUCCESS;
+            }
+            "--uninstall" => {
+                uninstall = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--path" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("orbit install-cli: --path requires a destination path");
+                    return ExitCode::from(2);
+                };
+                dest = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--source" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("orbit install-cli: --source requires a binary path");
+                    return ExitCode::from(2);
+                };
+                source = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("orbit install-cli: unknown option {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let result = if uninstall {
+        install::uninstall_cli(dest.as_deref())
+    } else {
+        install::install_cli(source.as_deref(), dest.as_deref())
+    };
+    match result {
+        Ok(res) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res.to_json()).unwrap_or_default()
+                );
+            } else {
+                println!("{}: {}", res.action, res.link_path.display());
+                if !uninstall && !res.in_path {
+                    if let Some(dir) = res.link_path.parent() {
+                        println!(
+                            "Note: {} is not in PATH. Add `export PATH=\"{}:$PATH\"` to your shell profile.",
+                            dir.display(),
+                            dir.display()
+                        );
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("orbit install-cli: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_setup_mcp(args: &[&str]) -> ExitCode {
+    let mut clients: Vec<setup::McpClient> = Vec::new();
+    let mut command: Option<String> = None;
+    let mut dry_run = false;
+    let mut uninstall = false;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => {
+                println!("Usage: orbit setup-mcp [--client <name>] [--command <path>] [--dry-run] [--uninstall] [--json]");
+                return ExitCode::SUCCESS;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--uninstall" => {
+                uninstall = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--command" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("orbit setup-mcp: --command requires a path");
+                    return ExitCode::from(2);
+                };
+                command = Some((*val).to_string());
+                i += 2;
+            }
+            "--client" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("orbit setup-mcp: --client requires a client name");
+                    return ExitCode::from(2);
+                };
+                for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if part.eq_ignore_ascii_case("all") {
+                        for &c in setup::McpClient::ALL {
+                            if !clients.contains(&c) {
+                                clients.push(c);
+                            }
+                        }
+                    } else {
+                        match setup::McpClient::parse(part) {
+                            Ok(c) => {
+                                if !clients.contains(&c) {
+                                    clients.push(c);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("orbit setup-mcp: {err}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("orbit setup-mcp: unknown option {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        eprintln!("orbit setup-mcp: HOME is not set");
+        return ExitCode::FAILURE;
+    };
+
+    let outcome = if uninstall {
+        setup::uninstall_clients(&home, &clients, dry_run)
+    } else {
+        let cmd = match command {
+            Some(c) => c,
+            None => match setup::default_mcp_command() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("orbit setup-mcp: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+        };
+        setup::setup_clients(&home, &clients, &cmd, dry_run)
+    };
+
+    match outcome {
+        Ok(items) => {
+            if json_out {
+                let arr: Vec<Value> = items.iter().map(setup::SetupOutcome::to_json).collect();
+                println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_default());
+            } else if items.is_empty() {
+                println!(
+                    "No supported MCP clients detected. Pass `--client <name>` or `--client all`."
+                );
+            } else {
+                for item in items {
+                    let prefix = if item.dry_run { "[dry-run] " } else { "" };
+                    println!(
+                        "{prefix}{:<12} {:<18} {}",
+                        item.client.id(),
+                        item.action,
+                        item.config_path.display()
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("orbit setup-mcp: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_skill_cli(args: &[&str]) -> ExitCode {
+    let mut json_out = false;
+    for &arg in args {
+        match arg {
+            "--help" | "-h" => {
+                println!("Usage: orbit skill [--json]");
+                return ExitCode::SUCCESS;
+            }
+            "--json" => json_out = true,
+            other => {
+                eprintln!("orbit skill: unknown option {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let md = skill::skill_markdown();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": skill::SKILL_DIR_NAME,
+                "version": env!("CARGO_PKG_VERSION"),
+                "content": md,
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        print!("{md}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_install_skill_cli(args: &[&str]) -> ExitCode {
+    let mut dir: Option<std::path::PathBuf> = None;
+    let mut clients: Vec<skill::SkillClient> = Vec::new();
+    let mut uninstall = false;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => {
+                println!("Usage: orbit install-skill [--dir <path>] [--client <claude|agents|codex|all>] [--uninstall] [--json]");
+                return ExitCode::SUCCESS;
+            }
+            "--uninstall" => {
+                uninstall = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("orbit install-skill: --dir requires a directory path");
+                    return ExitCode::from(2);
+                };
+                dir = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--client" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("orbit install-skill: --client requires a client name");
+                    return ExitCode::from(2);
+                };
+                for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if part.eq_ignore_ascii_case("all") {
+                        for &c in skill::SkillClient::ALL {
+                            if !clients.contains(&c) {
+                                clients.push(c);
+                            }
+                        }
+                    } else {
+                        match skill::SkillClient::parse(part) {
+                            Ok(c) => {
+                                if !clients.contains(&c) {
+                                    clients.push(c);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("orbit install-skill: {err}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("orbit install-skill: unknown option {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        eprintln!("orbit install-skill: HOME is not set");
+        return ExitCode::FAILURE;
+    };
+
+    let outcome = if uninstall {
+        skill::uninstall_skill(&home, dir.as_deref(), &clients)
+    } else {
+        skill::install_skill(&home, dir.as_deref(), &clients)
+    };
+
+    match outcome {
+        Ok(items) => {
+            if json_out {
+                let arr: Vec<serde_json::Value> =
+                    items.iter().map(skill::SkillOutcome::to_json).collect();
+                println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_default());
+            } else {
+                for item in items {
+                    println!(
+                        "{:<10} {:<18} {}",
+                        item.target,
+                        item.action,
+                        item.path.display()
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("orbit install-skill: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_doctor_cli(args: &[&str]) -> ExitCode {
+    let mut json_out = false;
+    for &arg in args {
+        match arg {
+            "--help" | "-h" => {
+                println!("Usage: orbit doctor [--json]");
+                return ExitCode::SUCCESS;
+            }
+            "--json" => json_out = true,
+            other => {
+                eprintln!("orbit doctor: unknown option {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let report = doctor::collect_report();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
+        );
+    } else {
+        println!("{}", report.format_doctor());
+    }
+    if report.has_failures() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(unix)]
+fn run_status_cli(args: &[&str]) -> ExitCode {
+    let mut json_out = false;
+    for &arg in args {
+        match arg {
+            "--help" | "-h" => {
+                println!("Usage: orbit status [--json]");
+                return ExitCode::SUCCESS;
+            }
+            "--json" => json_out = true,
+            other => {
+                eprintln!("orbit status: unknown option {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let report = doctor::collect_report();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
+        );
+    } else {
+        println!("{}", report.format_status());
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(unix)]
