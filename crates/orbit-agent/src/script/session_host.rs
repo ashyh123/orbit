@@ -559,6 +559,7 @@ fn handle_connection(
                 session: Some(session_id.to_string()),
                 reset,
                 timeout_ms,
+                cancel: None,
             };
 
             match sessions.run(client, script_req) {
@@ -815,6 +816,7 @@ mod tests {
                 session: Some(session_id.into()),
                 reset: false,
                 timeout_ms: 5000,
+                cancel: None,
             },
         )
         .unwrap();
@@ -829,6 +831,7 @@ mod tests {
                 session: Some(session_id.into()),
                 reset: false,
                 timeout_ms: 5000,
+                cancel: None,
             },
         )
         .unwrap();

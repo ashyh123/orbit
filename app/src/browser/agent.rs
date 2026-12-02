@@ -11,6 +11,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -21,6 +22,7 @@ use gpui::{
 };
 use gpui_cef::Webview;
 
+pub(crate) use super::profiles::AgentProfileMode;
 use super::{profiles, BrowserWindow, Space, SpaceTheme, Tab, TabOrigin, ThemeColor};
 use crate::style::{
     colors, glass, icon, rail_bg, window_drag_handle, TITLEBAR_HEIGHT, TRAFFIC_LIGHTS_WIDTH,
@@ -167,6 +169,50 @@ pub(super) struct SpaceControl {
     /// user space) so `switch_space` isolates cookies and tabs while keeping a
     /// single visual Space in the window.
     pub(super) stashed_tabs: HashMap<Option<u64>, (Vec<Tab>, Option<u64>)>,
+    /// Profile isolation mode for this agent space.
+    pub(super) profile_mode: AgentProfileMode,
+    /// In-memory CEF request context when `profile_mode == AgentProfileMode::Ephemeral`.
+    pub(super) ephemeral_store: Option<gpui_cef::EphemeralStore>,
+    /// Temporary profile directory on disk when `profile_mode == AgentProfileMode::CloneSpace(_)`.
+    /// Cleaned up automatically when `SpaceControl` is dropped.
+    pub(super) temp_profile_dir: Option<PathBuf>,
+    /// Default profile name restored when switching back from a bound user space.
+    pub(super) default_profile: Option<String>,
+}
+
+impl Drop for SpaceControl {
+    fn drop(&mut self) {
+        if let Some(dir) = self.temp_profile_dir.take() {
+            if let Err(err) = std::fs::remove_dir_all(&dir) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "failed to clean up temp agent profile {}: {err}",
+                        dir.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Resolves an optional profile argument passed to `create_task_space` into
+/// `(AgentProfileMode, Option<String>)`.
+fn resolve_task_profile_arg(profile: Option<String>) -> (AgentProfileMode, Option<String>) {
+    match profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => (AgentProfileMode::Ephemeral, None),
+        Some(raw) if raw.eq_ignore_ascii_case("ephemeral") => (AgentProfileMode::Ephemeral, None),
+        Some(raw)
+            if raw.eq_ignore_ascii_case("persistent")
+                || raw.eq_ignore_ascii_case("agents")
+                || raw.eq_ignore_ascii_case("isolated") =>
+        {
+            (AgentProfileMode::Persistent, Some(profiles::AGENTS.into()))
+        }
+        Some(raw) if raw.eq_ignore_ascii_case("main") || raw.eq_ignore_ascii_case("default") => {
+            (AgentProfileMode::Persistent, None)
+        }
+        Some(raw) => (AgentProfileMode::Persistent, Some(raw.to_string())),
+    }
 }
 
 impl SpaceControl {
@@ -445,9 +491,10 @@ impl BrowserWindow {
     }
 
     /// Creates a new task `Space` inside this `BrowserWindow` without switching
-    /// the user's currently viewed Space. Defaults to the Main profile (`None`)
-    /// unless `"isolated"` or `"agents"` is requested; uses natural naming
-    /// without any `"Agent · "` prefix.
+    /// the user's currently viewed Space. Defaults to `AgentProfileMode::Ephemeral`
+    /// (fresh per-space `EphemeralStore` so sessions never leak cookies/storage)
+    /// unless `"persistent"` / `"agents"` / `"isolated"` / `"main"` or a named
+    /// profile is requested; uses natural naming without any `"Agent · "` prefix.
     pub(crate) fn create_task_space(
         &mut self,
         connection: u64,
@@ -463,21 +510,11 @@ impl BrowserWindow {
             .filter(|s| !s.is_empty())
             .unwrap_or("")
             .to_string();
-        let resolved_profile = profile.and_then(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("main")
-                || trimmed.eq_ignore_ascii_case("default")
-            {
-                None
-            } else if trimmed.eq_ignore_ascii_case("isolated")
-                || trimmed.eq_ignore_ascii_case("agents")
-            {
-                Some(profiles::AGENTS.into())
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
+        let (profile_mode, resolved_profile) = resolve_task_profile_arg(profile);
+        let ephemeral_store = match profile_mode {
+            AgentProfileMode::Ephemeral => gpui_cef::EphemeralStore::new(),
+            AgentProfileMode::Persistent | AgentProfileMode::CloneSpace(_) => None,
+        };
         let mark = AgentMark {
             name: agent_name.into(),
             doing: SharedString::default(),
@@ -505,7 +542,7 @@ impl BrowserWindow {
             last_active: None,
             pins_collapsed: false,
             folders: Vec::new(),
-            profile: resolved_profile,
+            profile: resolved_profile.clone(),
             control: Some(SpaceControl {
                 connection,
                 created_for_task: true,
@@ -513,10 +550,149 @@ impl BrowserWindow {
                 active_tab: None,
                 bound_space: None,
                 stashed_tabs: HashMap::new(),
+                profile_mode,
+                ephemeral_store,
+                temp_profile_dir: None,
+                default_profile: resolved_profile,
             }),
         });
         cx.notify();
         id
+    }
+
+    /// Returns the per-space `EphemeralStore` for `tab_id` when it belongs to
+    /// an ephemeral agent space that is not currently bound to a user space.
+    pub(super) fn agent_ephemeral_store_for_tab(
+        &self,
+        tab_id: u64,
+    ) -> Option<gpui_cef::EphemeralStore> {
+        let (space_idx, _) = self.find_tab(tab_id)?;
+        let control = self.spaces.get(space_idx)?.control.as_ref()?;
+        if control.bound_space.is_none() && control.profile_mode == AgentProfileMode::Ephemeral {
+            control.ephemeral_store.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Reconfigures the profile isolation mode (`Ephemeral`, `Persistent`, or
+    /// `CloneSpace(source_space_id)`) of an agent-controlled space.
+    pub(crate) fn agent_set_space_profile_mode(
+        &mut self,
+        space_id: u64,
+        mode: AgentProfileMode,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(idx) = self.space_index_of(space_id) else {
+            return Err(format!("Agent space {space_id} not found"));
+        };
+
+        let (ephemeral_store, default_profile, temp_profile_dir) = match &mode {
+            AgentProfileMode::Ephemeral => (gpui_cef::EphemeralStore::new(), None, None),
+            AgentProfileMode::Persistent => (None, Some(profiles::AGENTS.into()), None),
+            AgentProfileMode::CloneSpace(source_space_id) => {
+                let source_profile = self
+                    .spaces
+                    .iter()
+                    .find(|s| s.id == *source_space_id)
+                    .map(|s| s.profile.clone())
+                    .or_else(|| {
+                        crate::prefs::spaces()
+                            .0
+                            .into_iter()
+                            .find(|s| s.id == *source_space_id)
+                            .map(|s| s.profile)
+                    })
+                    .ok_or_else(|| format!("Source space {source_space_id} not found"))?;
+                let source_dir = match source_profile.as_deref() {
+                    Some(name) => profiles::folder(name),
+                    None => crate::prefs::profile_dir(),
+                }
+                .ok_or_else(|| "Profile directory unavailable".to_string())?;
+                let clone_name = profiles::new_clone_profile_name(space_id);
+                let dest_dir = profiles::folder(&clone_name)
+                    .ok_or_else(|| "Profile directory unavailable".to_string())?;
+                profiles::copy_profile_session_files(&source_dir, &dest_dir)
+                    .map_err(|err| format!("Failed to clone profile: {err}"))?;
+                (None, Some(clone_name), Some(dest_dir))
+            }
+        };
+
+        let bound_to_user = self.spaces[idx]
+            .control
+            .as_ref()
+            .is_some_and(|c| c.bound_space.is_some());
+        if let Some(control) = self.spaces[idx].control.as_mut() {
+            if let Some(old_dir) = control.temp_profile_dir.take() {
+                std::fs::remove_dir_all(&old_dir).ok();
+            }
+            control.profile_mode = mode;
+            control.ephemeral_store = ephemeral_store;
+            control.temp_profile_dir = temp_profile_dir;
+            control.default_profile = default_profile.clone();
+        }
+        if !bound_to_user {
+            self.spaces[idx].profile = default_profile;
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// Detaches the active agent connection from a persistent task space while
+    /// keeping the Space and all of its tabs alive for later reclaim.
+    pub(crate) fn agent_detach_task_space(&mut self, space_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.space_index_of(space_id) else {
+            return;
+        };
+        if let Some(control) = self.spaces[idx].control.as_mut() {
+            control.connection = 0;
+            control.mark.cursor = None;
+            if let Some(answer) = control
+                .mark
+                .asking
+                .take()
+                .and_then(|mut asking| asking.answer.take())
+            {
+                answer.send(Grant::No).ok();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Reclaims an existing agent-controlled task space for a new connection,
+    /// preserving any explicit user pause (`TakenOver`).
+    pub(crate) fn agent_reclaim_task_space(
+        &mut self,
+        space_id: u64,
+        new_connection: u64,
+        agent_name: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(idx) = self.space_index_of(space_id) else {
+            return false;
+        };
+        let Some(control) = self.spaces[idx].control.as_mut() else {
+            return false;
+        };
+        control.connection = new_connection;
+        control.mark.name = agent_name.into();
+        if control.mark.state != AgentState::TakenOver {
+            control.mark.state = AgentState::Working;
+        }
+        cx.notify();
+        true
+    }
+
+    /// Returns the IDs of all active tabs in the agent's space (for fast
+    /// before/after popup diffing).
+    pub(crate) fn agent_tab_ids(&self, space_id: Option<u64>) -> Vec<u64> {
+        match space_id {
+            Some(sid) => self
+                .space_index_of(sid)
+                .map(|idx| self.spaces[idx].tabs.iter().map(|t| t.id).collect())
+                .unwrap_or_default(),
+            None => self.tabs().iter().map(|t| t.id).collect(),
+        }
     }
 
     /// Claims an existing user space for an agent connection (attaching
@@ -546,6 +722,7 @@ impl BrowserWindow {
             .as_ref()
             .map(|c| c.mark.color)
             .unwrap_or_else(next_arrow_color);
+        let default_profile = self.spaces[idx].profile.clone();
         self.spaces[idx].control = Some(SpaceControl {
             connection,
             created_for_task: false,
@@ -562,6 +739,10 @@ impl BrowserWindow {
             active_tab,
             bound_space: None,
             stashed_tabs: HashMap::new(),
+            profile_mode: AgentProfileMode::Persistent,
+            ephemeral_store: None,
+            temp_profile_dir: None,
+            default_profile,
         });
         cx.notify();
         true
@@ -592,6 +773,7 @@ impl BrowserWindow {
         } else {
             self.spaces[idx].last_active
         };
+        let default_profile = self.spaces[idx].profile.clone();
         self.spaces[idx].control = Some(SpaceControl {
             connection,
             created_for_task: false,
@@ -614,6 +796,10 @@ impl BrowserWindow {
             active_tab,
             bound_space: None,
             stashed_tabs: HashMap::new(),
+            profile_mode: AgentProfileMode::Persistent,
+            ephemeral_store: None,
+            temp_profile_dir: None,
+            default_profile,
         });
         cx.notify();
         Some(rx)
@@ -770,6 +956,13 @@ impl BrowserWindow {
             };
         }
 
+        if self.spaces[idx]
+            .profile
+            .as_deref()
+            .is_some_and(profiles::is_agent_clone)
+        {
+            self.spaces[idx].profile = None;
+        }
         if self.spaces[idx].name.trim().is_empty() {
             let fallback = self.spaces[idx]
                 .tabs
@@ -925,6 +1118,7 @@ impl BrowserWindow {
         }
         self.spaces[idx].last_active = Some(id);
         if self.current == idx {
+            self.load_osr_tab_when_ready(id, window, cx);
             self.activate(id, window, cx);
         } else {
             self.load_osr_tab_when_ready(id, window, cx);
@@ -1059,6 +1253,9 @@ impl BrowserWindow {
         }
         self.spaces[idx].last_active = Some(tab);
         if self.current == idx {
+            if self.page_of(tab).is_none() {
+                self.load_osr_tab_when_ready(tab, window, cx);
+            }
             if self.active != Some(tab) || self.page_of(tab).is_none() {
                 self.activate(tab, window, cx);
             }
@@ -1335,10 +1532,14 @@ impl BrowserWindow {
                     .remove(&target_key)
                     .unwrap_or_else(|| (Vec::new(), None))
             };
+            let default_profile = self.spaces[idx]
+                .control
+                .as_ref()
+                .and_then(|c| c.default_profile.clone());
             self.spaces[idx].tabs = next_tabs;
             self.spaces[idx].profile = match space {
                 Some(saved) => saved.profile.clone(),
-                None => Some(profiles::AGENTS.into()),
+                None => default_profile,
             };
             if let Some(control) = self.spaces[idx].control.as_mut() {
                 control.active_tab = next_active;
@@ -1414,8 +1615,12 @@ impl BrowserWindow {
                     .as_mut()
                     .and_then(|c| c.stashed_tabs.remove(&None))
                     .unwrap_or_else(|| (Vec::new(), None));
+                let default_profile = self.spaces[idx]
+                    .control
+                    .as_ref()
+                    .and_then(|c| c.default_profile.clone());
                 self.spaces[idx].tabs = agents_tabs;
-                self.spaces[idx].profile = Some(profiles::AGENTS.into());
+                self.spaces[idx].profile = default_profile;
                 self.spaces[idx].last_active = agents_active;
                 if let Some(control) = self.spaces[idx].control.as_mut() {
                     control.bound_space = None;
@@ -2588,5 +2793,63 @@ mod tests {
         assert_eq!(blend_rgba(0x0000_0000, 0xffff_ffff, 0.), 0x0000_0000);
         assert_eq!(blend_rgba(0x0000_0000, 0xffff_ffff, 1.), 0xffff_ffff);
         assert_eq!(with_alpha(AGENT_AURORA_A, 0x40), 0x7b9c_ff40);
+    }
+
+    #[test]
+    fn resolve_task_profile_arg_defaults_to_ephemeral() {
+        assert_eq!(
+            resolve_task_profile_arg(None),
+            (AgentProfileMode::Ephemeral, None)
+        );
+        assert_eq!(
+            resolve_task_profile_arg(Some("".into())),
+            (AgentProfileMode::Ephemeral, None)
+        );
+        assert_eq!(
+            resolve_task_profile_arg(Some("ephemeral".into())),
+            (AgentProfileMode::Ephemeral, None)
+        );
+        assert_eq!(
+            resolve_task_profile_arg(Some("persistent".into())),
+            (AgentProfileMode::Persistent, Some(profiles::AGENTS.into()))
+        );
+        assert_eq!(
+            resolve_task_profile_arg(Some("agents".into())),
+            (AgentProfileMode::Persistent, Some(profiles::AGENTS.into()))
+        );
+        assert_eq!(
+            resolve_task_profile_arg(Some("main".into())),
+            (AgentProfileMode::Persistent, None)
+        );
+        assert_eq!(
+            resolve_task_profile_arg(Some("Work".into())),
+            (AgentProfileMode::Persistent, Some("Work".into()))
+        );
+    }
+
+    #[test]
+    fn space_control_drop_removes_temp_profile_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit-space-control-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cookies"), b"data").unwrap();
+        assert!(dir.exists());
+
+        {
+            let _control = SpaceControl {
+                connection: 1,
+                created_for_task: true,
+                mark: sample_mark(false, AgentState::Working, false),
+                active_tab: None,
+                bound_space: None,
+                stashed_tabs: HashMap::new(),
+                profile_mode: AgentProfileMode::CloneSpace(99),
+                ephemeral_store: None,
+                temp_profile_dir: Some(dir.clone()),
+                default_profile: None,
+            };
+        }
+
+        assert!(!dir.exists());
     }
 }

@@ -1,11 +1,52 @@
 //! What pages tell the window they are in. Each kind of event is handled with
 //! the feature it belongs to; this only sorts them.
 
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
 use gpui::{App, AsyncApp, Context, Entity, Global, Window};
 use gpui_cef::{RuntimeEvent, Webview, WebviewEvent};
 
 use super::BrowserWindow;
 use crate::page_channel::Channels;
+
+fn pdf_waiters() -> &'static Mutex<HashMap<PathBuf, futures::channel::oneshot::Sender<bool>>> {
+    static WAITERS: OnceLock<Mutex<HashMap<PathBuf, futures::channel::oneshot::Sender<bool>>>> =
+        OnceLock::new();
+    WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Registers a one-shot waiter for an agent-triggered `print_to_pdf` at `path`.
+pub(crate) fn register_pdf_waiter(path: PathBuf) -> futures::channel::oneshot::Receiver<bool> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    if let Ok(mut waiters) = pdf_waiters().lock() {
+        waiters.insert(path, tx);
+    }
+    rx
+}
+
+/// Cancels a previously registered PDF completion waiter for `path`.
+pub(crate) fn cancel_pdf_waiter(path: &Path) {
+    if let Ok(mut waiters) = pdf_waiters().lock() {
+        waiters.remove(path);
+    }
+}
+
+fn resolve_pdf_waiter(path: &Path, ok: bool) -> bool {
+    let tx = pdf_waiters()
+        .lock()
+        .ok()
+        .and_then(|mut waiters| waiters.remove(path));
+    if let Some(tx) = tx {
+        let _ = tx.send(ok);
+        true
+    } else {
+        false
+    }
+}
 
 /// Every page's line to its scripts, app-wide: a page outlives its window.
 #[derive(Default)]
@@ -53,6 +94,16 @@ pub(super) fn wants_a_tab(webview: &Entity<Webview>, message: &str, cx: &mut App
 }
 
 impl BrowserWindow {
+    /// Registers a one-shot waiter for an agent-triggered `print_to_pdf` at `path`.
+    pub(crate) fn register_pdf_waiter(path: PathBuf) -> futures::channel::oneshot::Receiver<bool> {
+        register_pdf_waiter(path)
+    }
+
+    /// Cancels a previously registered PDF completion waiter for `path`.
+    pub(crate) fn cancel_pdf_waiter(path: &Path) {
+        cancel_pdf_waiter(path)
+    }
+
     /// Calls and extensions listen for their own messages.
     pub(super) fn on_page_message(
         &mut self,
@@ -133,7 +184,11 @@ impl BrowserWindow {
                 self.on_page_close_requested(tab_id, window, cx)
             }
             WebviewEvent::StatusText(text) => self.on_status_text(tab_id, text, cx),
-            WebviewEvent::PdfSaved { ok, .. } => self.on_pdf_saved(*ok, cx),
+            WebviewEvent::PdfSaved { path, ok } => {
+                if !resolve_pdf_waiter(path, *ok) {
+                    self.on_pdf_saved(*ok, cx);
+                }
+            }
         }
     }
 }
@@ -145,4 +200,31 @@ pub fn on_runtime_event(event: RuntimeEvent, cx: &mut AsyncApp) {
         RuntimeEvent::Relaunched(arguments) => super::links::open_arguments(&arguments, cx),
         RuntimeEvent::Download(update) => crate::downloads::update(update, cx),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_waiter_resolves_registered_path_and_returns_false_for_unknown() {
+        let path = PathBuf::from(format!("/tmp/orbit-pdf-test-{}.pdf", std::process::id()));
+        let mut rx = register_pdf_waiter(path.clone());
+        assert!(resolve_pdf_waiter(&path, true));
+        assert_eq!(rx.try_recv().unwrap(), Some(true));
+        // Second resolution for the same path has no waiter left.
+        assert!(!resolve_pdf_waiter(&path, true));
+    }
+
+    #[test]
+    fn pdf_waiter_cancel_drops_sender() {
+        let path = PathBuf::from(format!(
+            "/tmp/orbit-pdf-cancel-test-{}.pdf",
+            std::process::id()
+        ));
+        let mut rx = register_pdf_waiter(path.clone());
+        cancel_pdf_waiter(&path);
+        assert!(rx.try_recv().is_err());
+        assert!(!resolve_pdf_waiter(&path, false));
+    }
 }

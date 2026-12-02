@@ -662,6 +662,232 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/popup-opener":
+            body = _html_page(
+                "Orbit Popup Opener Fixture",
+                """
+                <h1>Popup Opener &amp; Inline Dialog Fixture</h1>
+                <button id="open-popup" type="button"
+                  onclick="window.open('/popup-child', 'oauth_popup', 'width=400,height=300');">
+                  Open OAuth Popup
+                </button>
+                <button id="alert-btn" type="button" onclick="alert('inline-dialog-check');">
+                  Trigger Inline Alert
+                </button>
+                <div id="msg">waiting</div>
+                <script>
+                  window.addEventListener('message', (e) => {
+                    document.getElementById('msg').textContent = String(e.data);
+                  });
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/popup-child":
+            body = _html_page(
+                "Orbit Popup Child Fixture",
+                """
+                <h1>Popup Child</h1>
+                <div id="has-opener">pending</div>
+                <button id="send-msg" type="button">Send Message</button>
+                <script>
+                  function notifyOpener() {
+                    document.getElementById('has-opener').textContent = String(Boolean(window.opener));
+                    if (window.opener) {
+                      window.opener.postMessage('hello-from-popup', '*');
+                    }
+                  }
+                  document.getElementById('send-msg').addEventListener('click', notifyOpener);
+                  window.addEventListener('load', notifyOpener);
+                  notifyOpener();
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/locators":
+            body = _html_page(
+                "Orbit Locators Fixture",
+                """
+                <h1>Semantic Locators Fixture</h1>
+                <div id="shadow-host"></div>
+                <div>
+                  <button id="dup-0" type="button" onclick="document.getElementById('locator-out').textContent='DUP_0';">Duplicate</button>
+                  <button id="dup-1" type="button" onclick="document.getElementById('locator-out').textContent='DUP_1';">Duplicate</button>
+                </div>
+                <div>
+                  <button id="save-draft" type="button" aria-label="Save Draft"
+                    onclick="document.getElementById('locator-out').textContent='SAVE_DRAFT';">Save</button>
+                </div>
+                <p><a id="target-link" href="/target-link">Go Target</a></p>
+                <div id="locator-out">Idle</div>
+                <script>
+                  const host = document.getElementById('shadow-host');
+                  const root = host.attachShadow({ mode: 'open' });
+                  const btn = document.createElement('button');
+                  btn.id = 'shadow-btn';
+                  btn.type = 'button';
+                  btn.textContent = 'Shadow Action';
+                  btn.addEventListener('click', () => {
+                    document.getElementById('locator-out').textContent = 'SHADOW_CLICKED';
+                  });
+                  root.appendChild(btn);
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/target-link":
+            body = _html_page(
+                "Orbit Target Link Destination",
+                """
+                <h1>Target Link Destination</h1>
+                <p id="target-link-marker">Reached /target-link.</p>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/wait-states":
+            body = _html_page(
+                "Orbit Wait States Fixture",
+                """
+                <h1>Wait States &amp; Function Fixture</h1>
+                <div id="delayed" style="display:none">Now Visible</div>
+                <button id="hide-me" type="button">Hide Target</button>
+                <div id="vanish">Will Vanish</div>
+                <script>
+                  setTimeout(() => {
+                    document.getElementById('delayed').style.display = 'block';
+                  }, 200);
+                  document.getElementById('hide-me').addEventListener('click', () => {
+                    const el = document.getElementById('vanish');
+                    if (el) el.remove();
+                  });
+                  setTimeout(() => {
+                    window.__readyVal = 42;
+                  }, 200);
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/contenteditable":
+            body = _html_page(
+                "Orbit ContentEditable Fixture",
+                """
+                <h1>ContentEditable Fixture</h1>
+                <div id="editor" contenteditable="true" role="textbox" aria-label="Rich Editor"
+                  style="border:1px solid #888; padding:8px; min-height:40px;">initial text</div>
+                <div id="mirror">initial text</div>
+                <script>
+                  const editor = document.getElementById('editor');
+                  const mirror = document.getElementById('mirror');
+                  editor.addEventListener('input', () => {
+                    mirror.textContent = editor.innerText;
+                  });
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/network-mock":
+            body = _html_page(
+                "Orbit Network Mock Fixture",
+                """
+                <h1>Network Mock, Block &amp; HAR Fixture</h1>
+                <button id="btn-echo" type="button">Fetch Echo</button>
+                <button id="btn-mock" type="button">Fetch Mocked</button>
+                <button id="btn-block" type="button">Fetch Blocked</button>
+                <pre id="echo-out">idle</pre>
+                <pre id="mock-out">idle</pre>
+                <pre id="block-out">idle</pre>
+                <script>
+                  window.runEcho = async function() {
+                    const res = await fetch('/api/echo', {
+                      method: 'POST',
+                      headers: { 'X-Test': '1', 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ hello: 'orbit' }),
+                    });
+                    const data = await res.json();
+                    document.getElementById('echo-out').textContent = JSON.stringify(data);
+                    return data;
+                  };
+                  window.runMocked = async function() {
+                    const res = await fetch('/api/mocked');
+                    const text = await res.text();
+                    document.getElementById('mock-out').textContent = text;
+                    return text;
+                  };
+                  window.runBlocked = async function() {
+                    try {
+                      const res = await fetch('/api/blocked');
+                      const text = await res.text();
+                      document.getElementById('block-out').textContent = text;
+                      return text;
+                    } catch (err) {
+                      const msg = 'BLOCKED:' + String(err && err.message ? err.message : err);
+                      document.getElementById('block-out').textContent = msg;
+                      return msg;
+                    }
+                  };
+                  document.getElementById('btn-echo').addEventListener('click', () => { window.runEcho(); });
+                  document.getElementById('btn-mock').addEventListener('click', () => { window.runMocked(); });
+                  document.getElementById('btn-block').addEventListener('click', () => { window.runBlocked(); });
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/api/mocked":
+            payload = json.dumps({"mocked": False, "source": "server"}).encode("utf-8")
+            self._send(payload, content_type="application/json; charset=utf-8")
+            return
+
+        if path == "/api/blocked":
+            payload = json.dumps({"blocked": False, "source": "server"}).encode("utf-8")
+            self._send(payload, content_type="application/json; charset=utf-8")
+            return
+
+        if path == "/cookies-state":
+            body = _html_page(
+                "Orbit Cookies State Fixture",
+                """
+                <h1>Cookies &amp; Storage State Fixture</h1>
+                <p id="cookies-state-marker">HttpOnly cookie set.</p>
+                """,
+            )
+            self._send(
+                body,
+                extra_headers=[("Set-Cookie", "orbit_secret=httponly_val; HttpOnly; Path=/")],
+            )
+            return
+
+        if path == "/cookies-check":
+            payload = json.dumps({"cookie": self.headers.get("Cookie", "")}).encode("utf-8")
+            self._send(payload, content_type="application/json; charset=utf-8")
+            return
+
+        self._send(b"Not Found", content_type="text/plain; charset=utf-8", status=404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/api/echo":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            body_str = raw_body.decode("utf-8", errors="replace")
+            header_val = self.headers.get("X-Test", "")
+            payload = json.dumps({"echoed": body_str, "header": header_val}).encode("utf-8")
+            self._send(payload, content_type="application/json; charset=utf-8")
+            return
+
         self._send(b"Not Found", content_type="text/plain; charset=utf-8", status=404)
 
 

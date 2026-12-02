@@ -737,6 +737,7 @@ impl BrowserWindow {
                             return;
                         }
                     }
+                    self.load_osr_tab_when_ready(id, window, cx);
                 }
                 self.activate(id, window, cx);
             }
@@ -803,7 +804,16 @@ impl BrowserWindow {
             .is_some_and(|tab| tab.origin == super::TabOrigin::Agent);
         let is_agent_tab =
             opener_is_agent_origin || opener_controlled_space.is_some() || self.has_agent();
-        match place(disposition, window.is_fullscreen() || is_agent_tab) {
+        let target_place = if opener_controlled_space.is_some() {
+            if disposition == Disposition::BackgroundTab {
+                Place::BackgroundTab
+            } else {
+                Place::Tab
+            }
+        } else {
+            place(disposition, window.is_fullscreen() || is_agent_tab)
+        };
+        match target_place {
             Place::LittlePopup => self.open_popup_window(popup, profile, window, cx),
             Place::Peek => self.open_peek(Some(popup), url, profile, window, cx),
             Place::Window => {

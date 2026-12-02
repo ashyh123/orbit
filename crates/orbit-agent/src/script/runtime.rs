@@ -65,6 +65,7 @@ struct RunState {
     run_gen: u64,
     client: Option<Arc<Client>>,
     deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
     completion_tx: mpsc::Sender<Completion>,
     timers: Vec<(Instant, u64)>,
     logs: Vec<String>,
@@ -72,6 +73,7 @@ struct RunState {
 
 enum RunFailure {
     Timeout,
+    Cancelled,
     JsError(Error),
 }
 
@@ -302,6 +304,7 @@ impl JsEngine {
             run_gen: 0,
             client: None,
             deadline: Instant::now(),
+            cancel: None,
             completion_tx,
             timers: Vec::new(),
             logs: Vec::new(),
@@ -322,7 +325,32 @@ impl JsEngine {
         })
     }
 
+    fn set_interrupt_handler(&self, external_cancel: Option<Arc<AtomicBool>>) {
+        let dl = self.deadline_ms.clone();
+        let cancel = self.cancelled.clone();
+        let base_instant = self.base_instant;
+        self._rt.set_interrupt_handler(Some(Box::new(move || {
+            if cancel.load(Ordering::Relaxed) {
+                return true;
+            }
+            if let Some(ext) = external_cancel.as_ref() {
+                if ext.load(Ordering::SeqCst) {
+                    return true;
+                }
+            }
+            let limit = dl.load(Ordering::Relaxed);
+            limit != 0 && (base_instant.elapsed().as_millis() as u64) >= limit
+        })));
+    }
+
     fn execute(&mut self, client: Arc<Client>, req: &ScriptRequest) -> Result<ScriptOutput, Error> {
+        if req
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::SeqCst))
+        {
+            return Err(Error::new(code::REFUSED, "Cancelled."));
+        }
         let start = Instant::now();
         let timeout_ms = if req.timeout_ms == 0 {
             DEFAULT_TIMEOUT_MS
@@ -339,6 +367,7 @@ impl JsEngine {
             st.run_gen = st.run_gen.wrapping_add(1);
             st.client = Some(client);
             st.deadline = deadline;
+            st.cancel = req.cancel.clone();
             st.timers.clear();
             st.logs.clear();
             st.run_gen
@@ -347,17 +376,20 @@ impl JsEngine {
         let now_ms = self.base_instant.elapsed().as_millis() as u64;
         self.deadline_ms
             .store(now_ms.saturating_add(timeout_ms).max(1), Ordering::Relaxed);
+        self.set_interrupt_handler(req.cancel.clone());
 
         let body = transform::transform_script(&req.code);
         let wrapped = wrap_script(&body);
 
-        let run_result = self.run_loop(&wrapped, current_gen, deadline);
+        let run_result = self.run_loop(&wrapped, current_gen, deadline, req.cancel.as_deref());
 
         // Always disarm the interrupt deadline and detach the client/timers.
         self.deadline_ms.store(0, Ordering::Relaxed);
+        self.set_interrupt_handler(None);
         let logs = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.client = None;
+            st.cancel = None;
             st.timers.clear();
             std::mem::take(&mut st.logs)
         };
@@ -376,6 +408,10 @@ impl JsEngine {
                     format!("Script timed out after {timeout_ms} ms"),
                 ))
             }
+            Err(RunFailure::Cancelled) => {
+                self.tainted = true;
+                Err(Error::new(code::REFUSED, "Cancelled."))
+            }
             Err(RunFailure::JsError(err)) => Err(err),
         }
     }
@@ -385,14 +421,19 @@ impl JsEngine {
         wrapped: &str,
         current_gen: u64,
         deadline: Instant,
+        ext_cancel: Option<&AtomicBool>,
     ) -> Result<Value, RunFailure> {
+        let is_ext_cancelled = || ext_cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+
         // Initial evaluation of the async IIFE wrapper.
         let eval_res = self.ctx.with(|ctx| -> Result<(), RunFailure> {
             match ctx.eval::<(), _>(wrapped) {
                 Ok(()) => Ok(()),
                 Err(_) => {
                     let msg = extract_caught_error(&ctx);
-                    if self.is_timed_out_or_interrupted(deadline, &msg) {
+                    if is_ext_cancelled() {
+                        Err(RunFailure::Cancelled)
+                    } else if self.is_timed_out_or_interrupted(deadline, &msg) {
                         Err(RunFailure::Timeout)
                     } else {
                         Err(RunFailure::JsError(Error::new(code::FAILED, msg)))
@@ -409,7 +450,9 @@ impl JsEngine {
                     Ok(()) => Ok(()),
                     Err(job_err) => {
                         let msg = extract_job_error(&ctx, job_err);
-                        if self.is_timed_out_or_interrupted(deadline, &msg) {
+                        if is_ext_cancelled() {
+                            Err(RunFailure::Cancelled)
+                        } else if self.is_timed_out_or_interrupted(deadline, &msg) {
                             Err(RunFailure::Timeout)
                         } else {
                             Err(RunFailure::JsError(Error::new(code::FAILED, msg)))
@@ -427,7 +470,10 @@ impl JsEngine {
                 };
             }
 
-            // 3. Check deadline.
+            // 3. Check cancellation and deadline.
+            if is_ext_cancelled() {
+                return Err(RunFailure::Cancelled);
+            }
             let now = Instant::now();
             if now >= deadline || self.cancelled.load(Ordering::Relaxed) {
                 return Err(RunFailure::Timeout);
@@ -446,7 +492,10 @@ impl JsEngine {
             let next_wake = next_timer_instant(&self.state)
                 .map(|t| t.min(deadline))
                 .unwrap_or(deadline);
-            let wait_dur = next_wake.saturating_duration_since(Instant::now());
+            let mut wait_dur = next_wake.saturating_duration_since(Instant::now());
+            if ext_cancel.is_some() {
+                wait_dur = wait_dur.min(Duration::from_millis(25));
+            }
 
             match self.completion_rx.recv_timeout(wait_dur) {
                 Ok(Completion::Call {
@@ -470,7 +519,7 @@ impl JsEngine {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // Loop back to fire expired timers or check deadline.
+                    // Loop back to fire expired timers or check cancellation/deadline.
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(RunFailure::JsError(Error::new(
@@ -499,12 +548,13 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
             let func = Function::new(
                 ctx.clone(),
                 move |id: u64, method: String, params_json: String| {
-                    let (client, run_gen, deadline, tx) = {
+                    let (client, run_gen, deadline, cancel, tx) = {
                         let st = state.lock().unwrap_or_else(|p| p.into_inner());
                         (
                             st.client.clone(),
                             st.run_gen,
                             st.deadline,
+                            st.cancel.clone(),
                             st.completion_tx.clone(),
                         )
                     };
@@ -549,7 +599,12 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
                         thread::Builder::new()
                             .name("orbit-js-call".into())
                             .spawn(move || {
-                                let outcome = client.call(&method, params, call_timeout);
+                                let outcome = match cancel {
+                                    Some(ref flag) => {
+                                        client.call_cancellable(&method, params, call_timeout, flag)
+                                    }
+                                    None => client.call(&method, params, call_timeout),
+                                };
                                 let _ = call_tx.send(Completion::Call {
                                     run_gen,
                                     id,
@@ -862,6 +917,7 @@ mod tests {
                         json!({
                             "clicked": req.params,
                             "text": "Clicked",
+                            "receipt": { "action": "click", "ok": true },
                         }),
                     ),
                     "upload" | "downloads" | "wait_for_download" | "mouse" | "drag_and_drop"
@@ -870,6 +926,15 @@ mod tests {
                         json!({
                             "method": req.method,
                             "params": req.params,
+                        }),
+                    ),
+                    "wait" | "type" | "select" | "hover" | "cdp" | "cookies" | "pdf"
+                    | "set_audio_muted" | "network" | "task" | "release" | "hand_off" => Reply::ok(
+                        req.id,
+                        json!({
+                            "method": req.method,
+                            "params": req.params,
+                            "receipt": { "method": req.method },
                         }),
                     ),
                     other => Reply::error(
@@ -909,6 +974,7 @@ mod tests {
                     session: Some("t-session".into()),
                     reset: false,
                     timeout_ms: 200,
+                    cancel: None,
                 },
             )
             .unwrap_err();
@@ -931,6 +997,7 @@ mod tests {
                     session: Some("t-session".into()),
                     reset: false,
                     timeout_ms: 5_000,
+                    cancel: None,
                 },
             )
             .unwrap();
@@ -963,6 +1030,7 @@ mod tests {
                     session: None,
                     reset: false,
                     timeout_ms: 5_000,
+                    cancel: None,
                 },
             )
             .unwrap();
@@ -986,6 +1054,7 @@ mod tests {
                     session: Some("p-session".into()),
                     reset: false,
                     timeout_ms: 5_000,
+                    cancel: None,
                 },
             )
             .unwrap();
@@ -999,6 +1068,7 @@ mod tests {
                     session: Some("p-session".into()),
                     reset: false,
                     timeout_ms: 5_000,
+                    cancel: None,
                 },
             )
             .unwrap();
@@ -1012,6 +1082,7 @@ mod tests {
                     session: Some("p-session".into()),
                     reset: true,
                     timeout_ms: 5_000,
+                    cancel: None,
                 },
             )
             .unwrap();
@@ -1035,6 +1106,7 @@ mod tests {
                     session: None,
                     reset: false,
                     timeout_ms: 5_000,
+                    cancel: None,
                 },
             )
             .unwrap_err();
@@ -1048,6 +1120,7 @@ mod tests {
                     session: None,
                     reset: false,
                     timeout_ms: 5_000,
+                    cancel: None,
                 },
             )
             .unwrap_err();
@@ -1078,6 +1151,7 @@ mod tests {
                     session: None,
                     reset: false,
                     timeout_ms: 5_000,
+                    cancel: None,
                 },
             )
             .unwrap();
@@ -1150,6 +1224,7 @@ mod tests {
                     session: None,
                     reset: false,
                     timeout_ms: 5_000,
+                    cancel: None,
                 },
             )
             .unwrap();
@@ -1218,6 +1293,7 @@ mod tests {
                     session: None,
                     reset: false,
                     timeout_ms: 5_000,
+                    cancel: None,
                 },
             )
             .unwrap();
@@ -1319,6 +1395,279 @@ mod tests {
                 "method": "press",
                 "params": { "tab": "t42", "key": "Shift", "action": "up", "modifiers": ["control"] }
             })
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn external_cancel_aborts_running_script_cleanly() {
+        let (_folder, client, server) = connect_mock("ext-cancel");
+        let mgr = SessionManager::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let start = Instant::now();
+        let err = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "while (true) {}".into(),
+                    session: Some("cancel-session".into()),
+                    reset: false,
+                    timeout_ms: 30_000,
+                    cancel: Some(cancel),
+                },
+            )
+            .unwrap_err();
+        trigger.join().unwrap();
+
+        assert_eq!(err.code, code::REFUSED);
+        assert_eq!(err.message, "Cancelled.");
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        // Session recovers cleanly on the next run.
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "21 + 21".into(),
+                    session: Some("cancel-session".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.value, json!(42));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sdk_phase_7b_7c_helpers_and_receipts() {
+        let (_folder, client, server) = connect_mock("7bc");
+        let mgr = SessionManager::new();
+
+        let code = r##"
+            const page = await orbit.open("https://example.com");
+
+            const wSel = await page.waitForSelector("#ready", { state: "visible", timeout_ms: 4000 });
+            const wFn = await page.waitForFunction((n) => window.count >= n, 3, { timeout_ms: 3000 });
+
+            const loc = page.locator("role:button[name='Save']", { strict: true });
+            const locClick = await loc.click();
+            const locType = await loc.type("hello");
+            const locSelect = await loc.select(["a", "b"]);
+            const locHover = await loc.hover();
+            const locWait = await page.locator("css:.modal").waitFor({ state: "hidden" });
+
+            const directClick = await page.click("text=Continue", { nth: 1 });
+            const directType = await page.type("css:#email", "a@b.com", { clear: true });
+            const directSelect = await page.select("css:#country", "US");
+            const directHover = await page.hover("href:/docs");
+
+            const cdpRes = await page.cdp("Page.getLayoutMetrics", { foo: 1 });
+            const cookiesGet = await page.cookies(["https://example.com"]);
+            const cookiesSet = await page.setCookies([{ name: "sid", value: "123" }]);
+            const cookiesDel = await page.deleteCookies({ name: "sid", domain: "example.com" });
+            const cookiesClear = await page.clearCookies();
+            const stateExp = await page.exportStorageState();
+            const stateImp = await page.importStorageState({ cookies: [] });
+            const pdfRes = await page.pdf({ path: "/tmp/out.pdf", landscape: true, print_background: true, scale: 0.9 });
+            const muteRes = await page.setAudioMuted(true);
+
+            const netBody = await page.networkBody("req-1");
+            const netHar = await page.exportHar({ save_as: "/tmp/out.har" });
+            const netBlock = await page.blockUrls(["*.png"]);
+            const netMock = await page.mockRoute([{ url_pattern: "*api*", status: 200, body: "{}" }]);
+            const netClear = await page.clearNetworkRules();
+
+            const taskRes = await orbit.task({ action: "create", label: "Research" });
+            const handOffRes = await orbit.handOff("2FA required", { non_blocking: true });
+            const relRes = await orbit.release({ summary: "done", keep: [page] });
+
+            return {
+                wSel,
+                wFn,
+                locClick,
+                locType,
+                locSelect,
+                locHover,
+                locWait,
+                directClick,
+                directType,
+                directSelect,
+                directHover,
+                cdpRes,
+                cookiesGet,
+                cookiesSet,
+                cookiesDel,
+                cookiesClear,
+                stateExp,
+                stateImp,
+                pdfRes,
+                muteRes,
+                netBody,
+                netHar,
+                netBlock,
+                netMock,
+                netClear,
+                taskRes,
+                handOffRes,
+                relRes,
+            };
+        "##;
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: code.into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            out.value["wSel"]["params"],
+            json!({ "tab": "t42", "for": "selector", "value": "#ready", "state": "visible", "timeout_ms": 4000 })
+        );
+        assert_eq!(out.value["wFn"]["params"]["for"], json!("function"));
+        assert!(out.value["wFn"]["params"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("window.count"));
+        assert_eq!(out.value["wFn"]["params"]["arg"], json!(3));
+        assert_eq!(out.value["wFn"]["params"]["timeout_ms"], json!(3000));
+
+        assert_eq!(
+            out.value["locClick"]["clicked"],
+            json!({ "tab": "t42", "locator": "role:button[name='Save']", "strict": true })
+        );
+        assert_eq!(
+            out.value["locClick"]["receipt"],
+            json!({ "action": "click", "ok": true })
+        );
+        assert_eq!(
+            out.value["locType"]["params"],
+            json!({ "tab": "t42", "locator": "role:button[name='Save']", "strict": true, "text": "hello" })
+        );
+        assert_eq!(
+            out.value["locSelect"]["params"],
+            json!({ "tab": "t42", "locator": "role:button[name='Save']", "strict": true, "values": ["a", "b"] })
+        );
+        assert_eq!(
+            out.value["locHover"]["params"],
+            json!({ "tab": "t42", "locator": "role:button[name='Save']", "strict": true })
+        );
+        assert_eq!(
+            out.value["locWait"]["params"],
+            json!({ "tab": "t42", "for": "selector", "value": ".modal", "state": "hidden" })
+        );
+
+        assert_eq!(
+            out.value["directClick"]["clicked"],
+            json!({ "tab": "t42", "locator": "text=Continue", "nth": 1 })
+        );
+        assert_eq!(
+            out.value["directType"]["params"],
+            json!({ "tab": "t42", "locator": "css:#email", "text": "a@b.com", "clear": true })
+        );
+        assert_eq!(
+            out.value["directSelect"]["params"],
+            json!({ "tab": "t42", "locator": "css:#country", "values": ["US"] })
+        );
+        assert_eq!(
+            out.value["directHover"]["params"],
+            json!({ "tab": "t42", "locator": "href:/docs" })
+        );
+        assert_eq!(
+            out.value["directType"]["receipt"],
+            json!({ "method": "type" })
+        );
+
+        assert_eq!(
+            out.value["cdpRes"]["params"],
+            json!({ "tab": "t42", "method": "Page.getLayoutMetrics", "params": { "foo": 1 } })
+        );
+        assert_eq!(
+            out.value["cookiesGet"]["params"],
+            json!({ "tab": "t42", "action": "get", "urls": ["https://example.com"] })
+        );
+        assert_eq!(
+            out.value["cookiesSet"]["params"],
+            json!({ "tab": "t42", "action": "set", "cookies": [{ "name": "sid", "value": "123" }] })
+        );
+        assert_eq!(
+            out.value["cookiesDel"]["params"],
+            json!({ "tab": "t42", "action": "delete", "name": "sid", "domain": "example.com" })
+        );
+        assert_eq!(
+            out.value["cookiesClear"]["params"],
+            json!({ "tab": "t42", "action": "clear" })
+        );
+        assert_eq!(
+            out.value["stateExp"]["params"],
+            json!({ "tab": "t42", "action": "export_state" })
+        );
+        assert_eq!(
+            out.value["stateImp"]["params"],
+            json!({ "tab": "t42", "action": "import_state", "state": { "cookies": [] } })
+        );
+        assert_eq!(
+            out.value["pdfRes"]["params"],
+            json!({ "tab": "t42", "path": "/tmp/out.pdf", "landscape": true, "print_background": true, "scale": 0.9 })
+        );
+        assert_eq!(
+            out.value["muteRes"]["params"],
+            json!({ "tab": "t42", "muted": true })
+        );
+
+        assert_eq!(
+            out.value["netBody"]["params"],
+            json!({ "tab": "t42", "action": "body", "request_id": "req-1" })
+        );
+        assert_eq!(
+            out.value["netHar"]["params"],
+            json!({ "tab": "t42", "action": "har", "save_as": "/tmp/out.har" })
+        );
+        assert_eq!(
+            out.value["netBlock"]["params"],
+            json!({ "tab": "t42", "action": "block", "urls": ["*.png"] })
+        );
+        assert_eq!(
+            out.value["netMock"]["params"],
+            json!({ "tab": "t42", "action": "mock", "rules": [{ "url_pattern": "*api*", "status": 200, "body": "{}" }] })
+        );
+        assert_eq!(
+            out.value["netClear"]["params"],
+            json!({ "tab": "t42", "action": "clear_rules" })
+        );
+
+        assert_eq!(
+            out.value["taskRes"]["params"],
+            json!({ "action": "create", "label": "Research" })
+        );
+        assert_eq!(
+            out.value["handOffRes"]["params"],
+            json!({ "reason": "2FA required", "non_blocking": true })
+        );
+        assert_eq!(
+            out.value["relRes"]["params"],
+            json!({ "summary": "done", "keep": ["t42"] })
         );
 
         mgr.close_all();

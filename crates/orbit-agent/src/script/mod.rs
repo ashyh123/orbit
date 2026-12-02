@@ -5,6 +5,8 @@ pub mod runtime;
 pub mod session_host;
 pub mod transform;
 
+use std::sync::{atomic::AtomicBool, Arc};
+
 use serde_json::{json, Value};
 
 pub use runtime::SessionManager;
@@ -25,6 +27,7 @@ pub struct ScriptRequest {
     pub session: Option<String>,
     pub reset: bool,
     pub timeout_ms: u64,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// The result of executing a JavaScript snippet.

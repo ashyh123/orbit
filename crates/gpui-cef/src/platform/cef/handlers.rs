@@ -890,6 +890,35 @@ pub(crate) fn live_browsers() -> usize {
     LIVE_BROWSERS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Configures `window_info` for either a windowed popup (when `parent` is
+/// `Some`) or an off-screen rendered popup (when `template` has `osr == true`).
+/// Returns `false` when neither mode is available and the caller must fall back
+/// to opening the URL as an ordinary tab.
+fn configure_popup_window_info(
+    window_info: &mut WindowInfo,
+    parent: Option<*mut std::ffi::c_void>,
+    template: Option<&super::PopupTemplate>,
+) -> bool {
+    if let Some(parent) = parent {
+        window_info.parent_view = parent.cast();
+        window_info.runtime_style = cef::RuntimeStyle::ALLOY;
+        window_info.bounds = cef::Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        true
+    } else if let Some(template) = template.filter(|t| t.osr) {
+        window_info.windowless_rendering_enabled = 1;
+        window_info.shared_texture_enabled = template.accelerated as _;
+        window_info.external_begin_frame_enabled = template.accelerated as _;
+        true
+    } else {
+        false
+    }
+}
+
 wrap_life_span_handler! {
     pub(crate) struct GpuiCefLifeSpanHandler {
         shared: Rc<Shared>,
@@ -901,8 +930,9 @@ wrap_life_span_handler! {
         /// which sign-in windows depend on; the application is told once it
         /// exists, and gives it a tab (see `Webview::adopt`).
         ///
-        /// Off-screen there is no view to put it in, so the address is
-        /// opened as an ordinary tab instead, without an opener.
+        /// Both windowed and off-screen rendered (OSR) tabs keep real popups
+        /// when a parent view or OSR popup template is available; otherwise
+        /// the address falls back to `WebviewEvent::OpenUrl`.
         ///
         /// A window nobody asked for by clicking is refused, as Chrome does:
         /// otherwise any page can bury the screen in them. That goes for an
@@ -946,21 +976,18 @@ wrap_life_span_handler! {
                 .filter(|features| features.width_set != 0 && features.height_set != 0)
                 .map(|features| (features.width, features.height));
             let parent = self.shared.native_parent_view();
-            let (Some(parent), Some(window_info), Some(client)) = (parent, window_info, client)
-            else {
+            let template = self.shared.popup_template();
+            let Some((window_info, client)) = window_info.zip(client) else {
                 self.shared
                     .push_event(crate::WebviewEvent::OpenUrl { url, disposition });
                 return 1;
             };
+            if !configure_popup_window_info(window_info, parent, template.as_ref()) {
+                self.shared
+                    .push_event(crate::WebviewEvent::OpenUrl { url, disposition });
+                return 1;
+            }
             let popup = super::PopupSeed::prepare(&self.shared, popup_id, url, disposition, size);
-            window_info.parent_view = parent.cast();
-            window_info.runtime_style = cef::RuntimeStyle::ALLOY;
-            window_info.bounds = cef::Rect {
-                x: 0,
-                y: 0,
-                width: 800,
-                height: 600,
-            };
             *client = Some(popup.client());
             0
         }
@@ -1206,5 +1233,80 @@ mod tests {
         assert_eq!(console_level(cef::LogSeverity::ERROR), "error");
         assert_eq!(console_level(cef::LogSeverity::FATAL), "error");
         assert_eq!(console_level(cef::LogSeverity::DISABLE), "log");
+    }
+
+    fn popup_template(osr: bool, accelerated: bool) -> super::super::PopupTemplate {
+        super::super::PopupTemplate {
+            context_menu: None,
+            reserved_shortcuts: Vec::new(),
+            corner_radius: 0.,
+            private: false,
+            answers_requests: false,
+            osr,
+            accelerated,
+        }
+    }
+
+    #[test]
+    fn osr_accelerated_popup_configures_windowless_shared_texture() {
+        let mut info = WindowInfo::default();
+        let template = popup_template(true, true);
+        assert!(configure_popup_window_info(
+            &mut info,
+            None,
+            Some(&template)
+        ));
+        assert_eq!(info.windowless_rendering_enabled, 1);
+        assert_eq!(info.shared_texture_enabled, 1);
+        assert_eq!(info.external_begin_frame_enabled, 1);
+        assert!(info.parent_view.is_null());
+    }
+
+    #[test]
+    fn osr_software_popup_configures_windowless_without_shared_texture() {
+        let mut info = WindowInfo::default();
+        let template = popup_template(true, false);
+        assert!(configure_popup_window_info(
+            &mut info,
+            None,
+            Some(&template)
+        ));
+        assert_eq!(info.windowless_rendering_enabled, 1);
+        assert_eq!(info.shared_texture_enabled, 0);
+        assert_eq!(info.external_begin_frame_enabled, 0);
+        assert!(info.parent_view.is_null());
+    }
+
+    #[test]
+    fn windowed_popup_configures_alloy_parent_view() {
+        let mut info = WindowInfo::default();
+        let mut sentinel = 0u8;
+        let parent = (&mut sentinel as *mut u8).cast::<std::ffi::c_void>();
+        let template = popup_template(false, false);
+        assert!(configure_popup_window_info(
+            &mut info,
+            Some(parent),
+            Some(&template)
+        ));
+        assert_eq!(info.parent_view, parent.cast());
+        assert_eq!(info.runtime_style, cef::RuntimeStyle::ALLOY);
+        assert_eq!(info.bounds.width, 800);
+        assert_eq!(info.bounds.height, 600);
+        assert_eq!(info.windowless_rendering_enabled, 0);
+    }
+
+    #[test]
+    fn popup_without_parent_or_osr_template_falls_back() {
+        let mut info = WindowInfo::default();
+        assert!(!configure_popup_window_info(&mut info, None, None));
+        assert_eq!(info.windowless_rendering_enabled, 0);
+
+        let non_osr = popup_template(false, true);
+        assert!(!configure_popup_window_info(
+            &mut info,
+            None,
+            Some(&non_osr)
+        ));
+        assert_eq!(info.windowless_rendering_enabled, 0);
     }
 }

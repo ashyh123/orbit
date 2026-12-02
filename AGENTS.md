@@ -5,9 +5,9 @@ Core product rule: **Orbit has no AI in it.** No model, no chat UI, no API key, 
 
 ## Repository Map
 
-- `app/` (`orbit-browser`) — Main macOS app: startup (`src/main.rs`), window & spaces (`src/browser.rs`, `src/browser/`), agent server & 33 tool handlers (`src/agent/`), multi-browser importer (`src/browser_import/`), extensions (`src/extensions/`), `cli.sock` handler (`src/cli.rs`), dev env gates (`src/dev.rs`).
+- `app/` (`orbit-browser`) — Main macOS app: startup (`src/main.rs`), window & spaces (`src/browser.rs`, `src/browser/`), agent server & 38 tool handlers (`src/agent/`), multi-browser importer (`src/browser_import/`), extensions (`src/extensions/`), `cli.sock` handler (`src/cli.rs`), dev env gates (`src/dev.rs`).
 - `crates/gpui-cef/` — GPUI + CEF 158 bridge: `DevToolsFfi`, `RendererBridge` (SHM), OSR `IOSurface` capture (`capture.rs`), macOS `NSApp`/pump integration (`src/platform/cef/`). Treat `src/platform/wry/` as unmaintained history; do not extend it.
-- `crates/orbit-agent/` — `orbit` CLI binary & MCP stdio server (33 tools in `src/tools.rs`, QuickJS-NG script runtime in `src/script/`, Unix socket security in `src/socket.rs`).
+- `crates/orbit-agent/` — `orbit` CLI binary & MCP stdio server (38 tools in `src/tools.rs`, QuickJS-NG script runtime in `src/script/`, Unix socket security in `src/socket.rs`).
 - `crates/ztracing-stub/` — No-op replacement for Zed's `ztracing` crate.
 - `xtask/` — macOS `.app` bundling, code signing, notarization, DMG, Sparkle release pipeline.
 - `scripts/` — E2E smoke harness (`smoke_test.py`), Agent E2E/verify harness (`agent_harness.py`, `agent_harness_pkg/`, `agent_fixtures.py`), launch/memory bench (`bench.py`), CEF watcher (`cef_watch.py`), GPUI vendoring (`vendor-gpui.sh`).
@@ -28,7 +28,7 @@ Core product rule: **Orbit has no AI in it.** No model, no chat UI, no API key, 
 - **Socket separation**: `agent.sock` serves MCP/script sessions (only exists when `agents` setting is on); `cli.sock` serves `orbit import` and gated dev verification. Both enforce private dir ownership, `0600` perms, `flock`, and `getpeereid` same-UID verification (`crates/orbit-agent/src/socket.rs`).
 - **Signed release lockdown**: Dev overrides (`ORBIT_DEV_*`, `ORBIT_DEBUG_PORT`, etc. in `app/src/dev.rs`) must remain disabled in signed releases.
 - **User Space & Tab protection**: Spaces default to `No access`. `take_over` must respect per-space access levels and protect pre-existing user tabs via `TabOrigin`.
-- **Single source of truth for MCP tools**: `crates/orbit-agent/src/tools.rs` is authoritative (currently 33 tools). Whenever tools change, update `docs/agents.md`, `README.md`, and harness expectations together.
+- **Single source of truth for MCP tools**: `crates/orbit-agent/src/tools.rs` is authoritative (currently 38 tools). Whenever tools change, update `docs/agents.md`, `README.md`, and harness expectations together.
 
 ## Standard Commands & Verification Gates
 
