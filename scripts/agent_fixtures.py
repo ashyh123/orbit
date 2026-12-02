@@ -60,6 +60,8 @@ def _build_large_page() -> bytes:
 
 
 LARGE_PAGE_BYTES = _build_large_page()
+JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+TEXT_CONTENT_TYPE = "text/plain; charset=utf-8"
 
 
 class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
@@ -79,6 +81,7 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         if extra_headers:
             for key, val in extra_headers:
                 self.send_header(key, val)
@@ -436,7 +439,7 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             payload = json.dumps(
                 {"ok": True, "items": [1, 2, 3], "source": "orbit-fixture"}
             ).encode("utf-8")
-            self._send(payload, content_type="application/json; charset=utf-8")
+            self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
         if path == "/cookie":
@@ -463,7 +466,7 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/cookie":
             val = self._read_verify_cookie()
             payload = json.dumps({"cookie": val}).encode("utf-8")
-            self._send(payload, content_type="application/json; charset=utf-8")
+            self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
         if path == "/visual-red":
@@ -848,12 +851,12 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/mocked":
             payload = json.dumps({"mocked": False, "source": "server"}).encode("utf-8")
-            self._send(payload, content_type="application/json; charset=utf-8")
+            self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
         if path == "/api/blocked":
             payload = json.dumps({"blocked": False, "source": "server"}).encode("utf-8")
-            self._send(payload, content_type="application/json; charset=utf-8")
+            self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
         if path == "/cookies-state":
@@ -871,24 +874,25 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/cookies-check":
-            payload = json.dumps({"cookie": self.headers.get("Cookie", "")}).encode("utf-8")
-            self._send(payload, content_type="application/json; charset=utf-8")
+            cookie_val = html.escape(self.headers.get("Cookie", ""))
+            payload = json.dumps({"cookie": cookie_val}).encode("utf-8")
+            self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
-        self._send(b"Not Found", content_type="text/plain; charset=utf-8", status=404)
+        self._send(b"Not Found", content_type=TEXT_CONTENT_TYPE, status=404)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/api/echo":
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw_body = self.rfile.read(length) if length > 0 else b""
-            body_str = raw_body.decode("utf-8", errors="replace")
-            header_val = self.headers.get("X-Test", "")
+            body_str = html.escape(raw_body.decode("utf-8", errors="replace"))
+            header_val = html.escape(self.headers.get("X-Test", ""))
             payload = json.dumps({"echoed": body_str, "header": header_val}).encode("utf-8")
-            self._send(payload, content_type="application/json; charset=utf-8")
+            self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
-        self._send(b"Not Found", content_type="text/plain; charset=utf-8", status=404)
+        self._send(b"Not Found", content_type=TEXT_CONTENT_TYPE, status=404)
 
 
 class _CrossOriginHandler(http.server.BaseHTTPRequestHandler):

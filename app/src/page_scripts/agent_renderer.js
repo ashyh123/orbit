@@ -20,12 +20,14 @@
   const _isNaN = Number.isNaN;
   const _isFinite = Number.isFinite;
   const mathMax = Math.max;
+  const mathMin = Math.min;
   const mathRound = Math.round;
   const mathFloor = Math.floor;
 
   const arrayIsArray = Array.isArray;
   const arraySlice = Array.prototype.slice;
   const arrayIndexOf = Array.prototype.indexOf;
+  const arrayPop = Array.prototype.pop;
 
   const strToLowerCase = String.prototype.toLowerCase;
   const strSlice = String.prototype.slice;
@@ -33,6 +35,7 @@
   const strCharCodeAt = String.prototype.charCodeAt;
   const strTrim = String.prototype.trim;
   const strIndexOf = String.prototype.indexOf;
+  const strAt = String.prototype.at;
 
   const wmGet = WeakMap.prototype.get;
   const wmSet = WeakMap.prototype.set;
@@ -101,7 +104,6 @@
   const docElementsFromPoint = DocProto.elementsFromPoint;
   const docGetElementById = DocProto.getElementById;
   const docCreateRange = DocProto.createRange;
-  const docExecCommand = DocProto.execCommand;
   const srElementsFromPoint = ShadowRootProto ? ShadowRootProto.elementsFromPoint : null;
   const srGetElementById = ShadowRootProto ? ShadowRootProto.getElementById : null;
   const srQuerySelectorAll = ShadowRootProto ? ShadowRootProto.querySelectorAll : null;
@@ -205,7 +207,6 @@
   const getImageAlt = findGetter(ImageProto, 'alt');
   const getIFrameSrc = findGetter(IFrameProto, 'src');
   const getIFrameContentDocument = findGetter(IFrameProto, 'contentDocument');
-  const getIFrameContentWindow = findGetter(IFrameProto, 'contentWindow');
 
   const getRectLeft = RectProto ? findGetter(RectProto, 'left') : null;
   const getRectTop = RectProto ? findGetter(RectProto, 'top') : null;
@@ -218,7 +219,6 @@
 
   // Keep references to unused captured natives that might be useful / required
   void docQuerySelectorAll;
-  void docExecCommand;
   void elMatches;
   void getNodeType;
   void getParentElement;
@@ -226,7 +226,6 @@
   void getWinInnerWidth;
   void getWinScrollX;
   void getAnchorHref;
-  void getIFrameContentWindow;
   void inputSelect;
   void textAreaSelect;
 
@@ -529,6 +528,7 @@
     try {
       return (getOwnerDocument ? call(getOwnerDocument, el) : el.ownerDocument) || doc;
     } catch (_) {
+      // Fall back to main document if node is detached or cross-origin.
       return doc;
     }
   }
@@ -536,8 +536,9 @@
   function getOwnerWin(el) {
     try {
       const d = getOwnerDoc(el);
-      return (d && getDocDefaultView ? call(getDocDefaultView, d) : d && d.defaultView) || win;
+      return (d && getDocDefaultView ? call(getDocDefaultView, d) : d?.defaultView) || win;
     } catch (_) {
+      // Fall back to main window when defaultView cannot be read.
       return win;
     }
   }
@@ -546,15 +547,20 @@
     const targetWin = elWin || getOwnerWin(el);
     try {
       return call(winGetComputedStyle, targetWin, el);
-    } catch (_) {}
+    } catch (_) {
+      // Cross-realm getComputedStyle failed; try realm method next.
+    }
     try {
       if (targetWin && typeof targetWin.getComputedStyle === 'function') {
         return targetWin.getComputedStyle(el);
       }
-    } catch (_) {}
+    } catch (_) {
+      // Realm getComputedStyle unavailable; fall back to main window.
+    }
     try {
       return call(winGetComputedStyle, win, el);
     } catch (_) {
+      // Style cannot be computed for detached or inaccessible elements.
       return null;
     }
   }
@@ -569,6 +575,7 @@
       const root = getDocElement ? call(getDocElement, childDoc) : childDoc.documentElement;
       return root ? childDoc : null;
     } catch (_) {
+      // Cross-origin iframe throws SecurityError when accessing contentDocument.
       return null;
     }
   }
@@ -584,6 +591,7 @@
       try {
         frameEl = curWin.frameElement;
       } catch (_) {
+        // Cross-origin frame boundary; stop accumulating parent offsets.
         break;
       }
       if (!frameEl) break;
@@ -592,6 +600,7 @@
         ox += fr.left;
         oy += fr.top;
       } catch (_) {
+        // Frame bounding rect unavailable; stop accumulating parent offsets.
         break;
       }
       const parentWin = getOwnerWin(frameEl);
@@ -965,7 +974,9 @@
       if (tag === 'SELECT' && getSelectDisabled && call(getSelectDisabled, el)) return true;
       if (tag === 'OPTION' && getOptionDisabled && call(getOptionDisabled, el)) return true;
       if (tag === 'BUTTON' && getButtonDisabled && call(getButtonDisabled, el)) return true;
-    } catch (_) {}
+    } catch (_) {
+      // Ignore native getter errors on custom or detached nodes; fall back to aria-disabled.
+    }
     return getAttr(el, 'aria-disabled') === 'true';
   }
 
@@ -974,7 +985,9 @@
       if (tag === 'INPUT' && getInputRequired && call(getInputRequired, el)) return true;
       if (tag === 'TEXTAREA' && getTextAreaRequired && call(getTextAreaRequired, el)) return true;
       if (tag === 'SELECT' && getSelectRequired && call(getSelectRequired, el)) return true;
-    } catch (_) {}
+    } catch (_) {
+      // Ignore native getter errors on custom or detached nodes; fall back to aria-required.
+    }
     return getAttr(el, 'aria-required') === 'true';
   }
 
@@ -1017,6 +1030,119 @@
     if (id) desc += '#' + id;
     if (text) desc += ' "' + text + '"';
     return desc;
+  }
+
+  function getDocRootElement(targetDoc) {
+    if (!targetDoc) return null;
+    return (
+      (getDocBody ? call(getDocBody, targetDoc) : targetDoc.body) ||
+      (getDocElement ? call(getDocElement, targetDoc) : targetDoc.documentElement) ||
+      null
+    );
+  }
+
+  function pushCollectionReverse(stack, coll) {
+    if (!coll) return;
+    const len = collLength(coll);
+    for (let i = len - 1; i >= 0; i--) {
+      if (coll[i]) stack[stack.length] = coll[i];
+    }
+  }
+
+  function getElChildrenSafe(el) {
+    try {
+      return getElChildren ? call(getElChildren, el) : null;
+    } catch (_) {
+      // Ignore children getter failures on non-standard or detached nodes.
+      return null;
+    }
+  }
+
+  function getShadowRootSafe(el) {
+    try {
+      return getShadowRoot ? call(getShadowRoot, el) : null;
+    } catch (_) {
+      // Ignore shadowRoot getter failures on elements without open shadow roots.
+      return null;
+    }
+  }
+
+  function getShadowChildrenSafe(sr) {
+    try {
+      return getSrChildren ? call(getSrChildren, sr) : null;
+    } catch (_) {
+      // Ignore shadowRoot children getter failures on detached shadow trees.
+      return null;
+    }
+  }
+
+  function pushChildrenAndShadow(stack, el) {
+    pushCollectionReverse(stack, getElChildrenSafe(el));
+    const sr = getShadowRootSafe(el);
+    if (sr) {
+      pushCollectionReverse(stack, getShadowChildrenSafe(sr));
+    }
+  }
+
+  function isHtmlHiddenSafe(el) {
+    try {
+      return !!(getHtmlHidden && call(getHtmlHidden, el));
+    } catch (_) {
+      // Non-HTMLElement nodes (e.g. SVG) may throw on HTMLElement.prototype.hidden.
+      return false;
+    }
+  }
+
+  function isExtractNodeHidden(el, ownerWin) {
+    if (hasAttr(el, 'hidden') || isHtmlHiddenSafe(el)) return true;
+    if (getAttr(el, 'aria-hidden') === 'true') return true;
+    const cStyle = getElComputedStyle(el, ownerWin);
+    if (!cStyle) return false;
+    const disp = getStyleProp(cStyle, 'display');
+    if (disp === 'none') return true;
+    const vis = getStyleProp(cStyle, 'visibility');
+    return vis === 'hidden' || vis === 'collapse';
+  }
+
+  function recordVisibleIframe(el, baseX, baseY, depth, iframes) {
+    try {
+      const cr = getRect(el);
+      if (cr.width <= 0 || cr.height <= 0) return;
+      const accX = baseX + cr.left;
+      const accY = baseY + cr.top;
+      const cSrc = (getIFrameSrc ? call(getIFrameSrc, el) : '') || getAttr(el, 'src') || '';
+      iframes[iframes.length] = {
+        src: cSrc,
+        x: accX,
+        y: accY,
+        w: cr.width,
+        h: cr.height,
+      };
+      const nestedDoc = getAccessibleIframeDoc(el);
+      if (nestedDoc) {
+        collectNestedIframes(nestedDoc, accX, accY, depth + 1, iframes);
+      }
+    } catch (_) {
+      // Ignore layout or cross-origin access errors while recording nested iframes.
+    }
+  }
+
+  function collectNestedIframes(iframeDoc, baseX, baseY, depth, iframes) {
+    if (!iframeDoc || depth >= 16) return;
+    const iframeRoot = getDocRootElement(iframeDoc);
+    if (!iframeRoot) return;
+    const iframeWin = getOwnerWin(iframeRoot);
+    const subStack = [iframeRoot];
+    while (subStack.length > 0) {
+      const cur = call(arrayPop, subStack);
+      const cTag = getTag(cur);
+      if (!cTag || call(setHas, SKIP_TAGS, cTag)) continue;
+      if (isExtractNodeHidden(cur, iframeWin)) continue;
+      if (cTag === 'IFRAME') {
+        recordVisibleIframe(cur, baseX, baseY, depth, iframes);
+      }
+      pushChildrenAndShadow(subStack, cur);
+    }
   }
 
   // --- Op 1: extract ---
@@ -1082,81 +1208,6 @@
 
     const baseOffset = getFrameOffsetForElement(root);
 
-    function collectNestedIframes(iframeDoc, baseX, baseY, depth) {
-      if (!iframeDoc || depth >= 16) return;
-      const iframeRoot =
-        (getDocBody ? call(getDocBody, iframeDoc) : iframeDoc.body) ||
-        (getDocElement ? call(getDocElement, iframeDoc) : iframeDoc.documentElement);
-      if (!iframeRoot) return;
-      const iframeWin = getOwnerWin(iframeRoot);
-      const subStack = [iframeRoot];
-      while (subStack.length > 0) {
-        const cur = subStack[subStack.length - 1];
-        subStack.length = subStack.length - 1;
-        const cTag = getTag(cur);
-        if (!cTag || call(setHas, SKIP_TAGS, cTag)) continue;
-        if (hasAttr(cur, 'hidden')) continue;
-        try {
-          if (getHtmlHidden && call(getHtmlHidden, cur)) continue;
-        } catch (_) {}
-        if (getAttr(cur, 'aria-hidden') === 'true') continue;
-        const cStyle = getElComputedStyle(cur, iframeWin);
-        if (cStyle) {
-          const disp = getStyleProp(cStyle, 'display');
-          if (disp === 'none') continue;
-          const vis = getStyleProp(cStyle, 'visibility');
-          if (vis === 'hidden' || vis === 'collapse') continue;
-        }
-        if (cTag === 'IFRAME') {
-          try {
-            const cr = getRect(cur);
-            if (cr.width > 0 && cr.height > 0) {
-              const accX = baseX + cr.left;
-              const accY = baseY + cr.top;
-              const cSrc = (getIFrameSrc ? call(getIFrameSrc, cur) : '') || getAttr(cur, 'src') || '';
-              iframes[iframes.length] = {
-                src: cSrc,
-                x: accX,
-                y: accY,
-                w: cr.width,
-                h: cr.height,
-              };
-              const nestedDoc = getAccessibleIframeDoc(cur);
-              if (nestedDoc) {
-                collectNestedIframes(nestedDoc, accX, accY, depth + 1);
-              }
-            }
-          } catch (_) {}
-        }
-        let cKids = null;
-        try {
-          cKids = getElChildren ? call(getElChildren, cur) : null;
-        } catch (_) {}
-        if (cKids) {
-          const cLen = collLength(cKids);
-          for (let i = cLen - 1; i >= 0; i--) {
-            if (cKids[i]) subStack[subStack.length] = cKids[i];
-          }
-        }
-        let cSr = null;
-        try {
-          cSr = getShadowRoot ? call(getShadowRoot, cur) : null;
-        } catch (_) {}
-        if (cSr) {
-          let cSrKids = null;
-          try {
-            cSrKids = getSrChildren ? call(getSrChildren, cSr) : null;
-          } catch (_) {}
-          if (cSrKids) {
-            const srLen = collLength(cSrKids);
-            for (let i = srLen - 1; i >= 0; i--) {
-              if (cSrKids[i]) subStack[subStack.length] = cSrKids[i];
-            }
-          }
-        }
-      }
-    }
-
     // Iterative DFS stack: parallel arrays [stackEl, stackInVisibleSelect]
     const stackEl = [root];
     const stackSel = [false];
@@ -1204,7 +1255,7 @@
             };
             const childDoc = getAccessibleIframeDoc(el);
             if (childDoc) {
-              collectNestedIframes(childDoc, accX, accY, 1);
+              collectNestedIframes(childDoc, accX, accY, 1, iframes);
             }
           }
         } catch (_) {}
@@ -1461,6 +1512,7 @@
           }
           call(etDispatchEvent, el, new _Event('input', { bubbles: true }));
         } catch (_) {
+          // Range selection/delete failed on this contenteditable; fall back to clearing textContent.
           try {
             if (setTextContent) {
               call(setTextContent, el, '');
@@ -1468,7 +1520,9 @@
               el.textContent = '';
             }
             call(etDispatchEvent, el, new _Event('input', { bubbles: true }));
-          } catch (_2) {}
+          } catch (_2) {
+            // Ignore secondary fallback errors if the element became detached.
+          }
         }
       }
     }
@@ -1489,11 +1543,14 @@
 
     const expected = typeof params.expected === 'string' ? params.expected : '';
     const wasClear = !!params.was_clear;
-    const current = editable
-      ? readEditableText(el)
-      : tag === 'TEXTAREA'
-        ? (getTextAreaValue ? call(getTextAreaValue, el) : '') || ''
-        : (getInputValue ? call(getInputValue, el) : '') || '';
+    let current;
+    if (editable) {
+      current = readEditableText(el);
+    } else if (tag === 'TEXTAREA') {
+      current = (getTextAreaValue ? call(getTextAreaValue, el) : '') || '';
+    } else {
+      current = (getInputValue ? call(getInputValue, el) : '') || '';
+    }
 
     const expectedCmp = editable ? call(strTrim, expected) : expected;
     const mismatch = wasClear
@@ -1629,7 +1686,7 @@
   function unquoteStr(s) {
     if (typeof s !== 'string' || s.length < 2) return null;
     const first = s[0];
-    const last = s[s.length - 1];
+    const last = call(strAt, s, -1);
     if ((first !== '"' && first !== "'") || first !== last) return null;
     const inner = call(strSlice, s, 1, s.length - 1);
     let out = '';
@@ -1647,50 +1704,26 @@
     return out;
   }
 
-  function parseLocator(raw) {
-    if (typeof raw !== 'string') return null;
-    const trimmed = call(strTrim, raw);
-    if (trimmed.length === 0) return null;
-
-    if (call(strStartsWith, trimmed, 'text=')) {
-      const rest = call(strSlice, trimmed, 5);
-      const unquoted = unquoteStr(rest);
-      if (unquoted !== null) {
-        const t = call(strTrim, unquoted);
-        return {
-          kind: 'text_exact',
-          text: t,
-          collapsed: collapseWS(t),
-        };
-      }
-      const sub = lower(call(strTrim, rest));
-      if (sub.length === 0) return null;
-      return { kind: 'text_substr', text: sub };
+  function parseTextLocator(rest) {
+    const unquoted = unquoteStr(rest);
+    if (unquoted !== null) {
+      const t = call(strTrim, unquoted);
+      return {
+        kind: 'text_exact',
+        text: t,
+        collapsed: collapseWS(t),
+      };
     }
+    const sub = lower(call(strTrim, rest));
+    if (sub.length === 0) return null;
+    return { kind: 'text_substr', text: sub };
+  }
 
-    if (call(strStartsWith, trimmed, 'role:')) {
-      const rest = call(strTrim, call(strSlice, trimmed, 5));
-      if (rest.length === 0) return null;
-      const bracketIdx = call(strIndexOf, rest, '[');
-      if (bracketIdx !== -1 && rest[rest.length - 1] === ']') {
-        const rolePart = lower(call(strTrim, call(strSlice, rest, 0, bracketIdx)));
-        if (rolePart.length === 0) return null;
-        const inner = call(strTrim, call(strSlice, rest, bracketIdx + 1, rest.length - 1));
-        const eqIdx = call(strIndexOf, inner, '=');
-        if (eqIdx === -1) return null;
-        const attrKey = lower(call(strTrim, call(strSlice, inner, 0, eqIdx)));
-        if (attrKey !== 'name') return null;
-        const rawVal = call(strTrim, call(strSlice, inner, eqIdx + 1));
-        const unq = unquoteStr(rawVal);
-        const nameVal = call(strTrim, unq !== null ? unq : rawVal);
-        return {
-          kind: 'role',
-          role: rolePart,
-          name: nameVal,
-          nameCollapsed: collapseWS(nameVal),
-          nameLower: lower(collapseWS(nameVal)),
-        };
-      }
+  function parseRoleLocator(rawRest) {
+    const rest = call(strTrim, rawRest);
+    if (rest.length === 0) return null;
+    const bracketIdx = call(strIndexOf, rest, '[');
+    if (bracketIdx === -1 || call(strAt, rest, -1) !== ']') {
       return {
         kind: 'role',
         role: lower(rest),
@@ -1699,58 +1732,90 @@
         nameLower: '',
       };
     }
+    const rolePart = lower(call(strTrim, call(strSlice, rest, 0, bracketIdx)));
+    if (rolePart.length === 0) return null;
+    const inner = call(strTrim, call(strSlice, rest, bracketIdx + 1, rest.length - 1));
+    const eqIdx = call(strIndexOf, inner, '=');
+    if (eqIdx === -1) return null;
+    const attrKey = lower(call(strTrim, call(strSlice, inner, 0, eqIdx)));
+    if (attrKey !== 'name') return null;
+    const rawVal = call(strTrim, call(strSlice, inner, eqIdx + 1));
+    const unq = unquoteStr(rawVal);
+    const nameVal = call(strTrim, unq === null ? rawVal : unq);
+    return {
+      kind: 'role',
+      role: rolePart,
+      name: nameVal,
+      nameCollapsed: collapseWS(nameVal),
+      nameLower: lower(collapseWS(nameVal)),
+    };
+  }
 
+  function parseCssLocator(rawRest) {
+    const selector = call(strTrim, rawRest);
+    return selector.length === 0 ? null : { kind: 'css', selector: selector };
+  }
+
+  function parseHrefLocator(rawRest) {
+    const rest = call(strTrim, rawRest);
+    const unq = unquoteStr(rest);
+    const sub = lower(unq === null ? rest : unq);
+    return sub.length === 0 ? null : { kind: 'href', substr: sub };
+  }
+
+  function parseLocator(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = call(strTrim, raw);
+    if (trimmed.length === 0) return null;
+    if (call(strStartsWith, trimmed, 'text=')) {
+      return parseTextLocator(call(strSlice, trimmed, 5));
+    }
+    if (call(strStartsWith, trimmed, 'role:')) {
+      return parseRoleLocator(call(strSlice, trimmed, 5));
+    }
     if (call(strStartsWith, trimmed, 'css:')) {
-      const selector = call(strTrim, call(strSlice, trimmed, 4));
-      if (selector.length === 0) return null;
-      return { kind: 'css', selector: selector };
+      return parseCssLocator(call(strSlice, trimmed, 4));
     }
-
     if (call(strStartsWith, trimmed, 'href:')) {
-      const rest = call(strTrim, call(strSlice, trimmed, 5));
-      const unq = unquoteStr(rest);
-      const sub = lower(unq !== null ? unq : rest);
-      if (sub.length === 0) return null;
-      return { kind: 'href', substr: sub };
+      return parseHrefLocator(call(strSlice, trimmed, 5));
     }
-
     return null;
+  }
+
+  function safeStringGetter(getter, el) {
+    if (!getter) return '';
+    try {
+      return call(getter, el) || '';
+    } catch (_) {
+      // Native property getter failed on detached or non-matching element.
+      return '';
+    }
+  }
+
+  function getSelectValueText(el) {
+    try {
+      const opts = getSelectOptions ? call(getSelectOptions, el) : null;
+      const idx = getSelectSelectedIndex ? call(getSelectSelectedIndex, el) : -1;
+      if (opts && idx >= 0 && idx < collLength(opts)) {
+        const opt = opts[idx];
+        return (
+          safeStringGetter(getOptionLabel, opt) ||
+          safeStringGetter(getOptionText, opt) ||
+          safeStringGetter(getOptionValue, opt)
+        );
+      }
+      return safeStringGetter(getSelectValue, el);
+    } catch (_) {
+      // Return empty text if select option lookup throws on detached element.
+      return '';
+    }
   }
 
   function getLocateValueText(el, tag, secret) {
     if (secret) return '';
-    if (tag === 'INPUT') {
-      try {
-        return (getInputValue ? call(getInputValue, el) : '') || '';
-      } catch (_) {
-        return '';
-      }
-    }
-    if (tag === 'TEXTAREA') {
-      try {
-        return (getTextAreaValue ? call(getTextAreaValue, el) : '') || '';
-      } catch (_) {
-        return '';
-      }
-    }
-    if (tag === 'SELECT') {
-      try {
-        const opts = getSelectOptions ? call(getSelectOptions, el) : null;
-        const idx = getSelectSelectedIndex ? call(getSelectSelectedIndex, el) : -1;
-        if (opts && idx >= 0 && idx < collLength(opts)) {
-          const opt = opts[idx];
-          return (
-            (getOptionLabel ? call(getOptionLabel, opt) : '') ||
-            (getOptionText ? call(getOptionText, opt) : '') ||
-            (getOptionValue ? call(getOptionValue, opt) : '') ||
-            ''
-          );
-        }
-        return (getSelectValue ? call(getSelectValue, el) : '') || '';
-      } catch (_) {
-        return '';
-      }
-    }
+    if (tag === 'INPUT') return safeStringGetter(getInputValue, el);
+    if (tag === 'TEXTAREA') return safeStringGetter(getTextAreaValue, el);
+    if (tag === 'SELECT') return getSelectValueText(el);
     return '';
   }
 
@@ -1768,52 +1833,355 @@
     };
   }
 
+  function hasPreferredDescendantMatch(matches, idx) {
+    const candidate = matches[idx];
+    for (let j = 0; j < matches.length; j++) {
+      if (j === idx) continue;
+      const other = matches[j];
+      if (candidate.el !== other.el && isContainedAcrossShadows(candidate.el, other.el)) {
+        // Prefer deeper interactive element over any ancestor, and drop non-interactive ancestors.
+        if (other.interactive || !candidate.interactive) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isInsideSurvivingInteractive(matches, drop, idx) {
+    const child = matches[idx];
+    for (let j = 0; j < matches.length; j++) {
+      if (j === idx || drop[j] || !matches[j].interactive) continue;
+      if (matches[j].el !== child.el && isContainedAcrossShadows(matches[j].el, child.el)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function filterDeepestTextMatches(matches) {
     if (matches.length <= 1) return matches;
     const len = matches.length;
     const drop = [];
-    for (let i = 0; i < len; i++) drop[i] = false;
-
     for (let i = 0; i < len; i++) {
-      const a = matches[i];
-      for (let j = 0; j < len; j++) {
-        if (i === j) continue;
-        const b = matches[j];
-        if (a.el !== b.el && isContainedAcrossShadows(a.el, b.el)) {
-          // a is a strict ancestor of b
-          if (b.interactive) {
-            // Prefer deeper interactive element over any ancestor
-            drop[i] = true;
-            break;
-          }
-          if (!a.interactive) {
-            // Non-interactive ancestor (e.g. <body>, <div>) should not swallow deeper match
-            drop[i] = true;
-            break;
-          }
-        }
-      }
+      drop[i] = hasPreferredDescendantMatch(matches, i);
     }
-
     // If a non-interactive match is inside a surviving interactive match (e.g. <button><span>Save</span></button>),
     // prefer the interactive ancestor so we don't report a false ambiguity.
     for (let i = 0; i < len; i++) {
-      if (drop[i] || matches[i].interactive) continue;
-      const child = matches[i];
-      for (let j = 0; j < len; j++) {
-        if (i === j || drop[j] || !matches[j].interactive) continue;
-        if (matches[j].el !== child.el && isContainedAcrossShadows(matches[j].el, child.el)) {
-          drop[i] = true;
-          break;
-        }
+      if (!drop[i] && !matches[i].interactive && isInsideSurvivingInteractive(matches, drop, i)) {
+        drop[i] = true;
       }
     }
-
     const filtered = [];
     for (let i = 0; i < len; i++) {
       if (!drop[i]) filtered[filtered.length] = matches[i];
     }
     return filtered;
+  }
+
+  function checkLocateSelfVisible(el, elWin, includeHidden) {
+    if (includeHidden) return true;
+    if (hasAttr(el, 'hidden') || isHtmlHiddenSafe(el)) return false;
+    const style = getElComputedStyle(el, elWin);
+    if (style) {
+      const display = getStyleProp(style, 'display');
+      if (display === 'none') return false;
+      const vis = getStyleProp(style, 'visibility');
+      if (vis === 'hidden' || vis === 'collapse') return false;
+    }
+    try {
+      const r = getRect(el);
+      return r.width > 0 && r.height > 0;
+    } catch (_) {
+      // Treat elements whose bounding rect cannot be read as not visible.
+      return false;
+    }
+  }
+
+  function isLocateSubtreeHidden(el, elWin, includeHidden) {
+    if (includeHidden) return false;
+    if (hasAttr(el, 'hidden') || isHtmlHiddenSafe(el)) return true;
+    const style = getElComputedStyle(el, elWin);
+    return !!(style && getStyleProp(style, 'display') === 'none');
+  }
+
+  function queryRootSelector(rootObj, isShadow, selector) {
+    try {
+      if (isShadow) {
+        return srQuerySelectorAll
+          ? call(srQuerySelectorAll, rootObj, selector)
+          : rootObj.querySelectorAll(selector);
+      }
+      return call(docQuerySelectorAll, rootObj, selector);
+    } catch (_) {
+      // Selector query failed on this root (e.g. detached shadow root); skip matches for this root.
+      return null;
+    }
+  }
+
+  function collectCssMatches(found, seen, ownerWin, offsetX, offsetY, ctx) {
+    if (!found) return;
+    const fLen = collLength(found);
+    for (let i = 0; i < fLen; i++) {
+      const el = found[i];
+      if (!el || call(setHas, seen, el)) continue;
+      call(setAdd, seen, el);
+      const tag = getTag(el);
+      if (!tag || call(setHas, SKIP_TAGS, tag)) continue;
+      if (!checkLocateSelfVisible(el, ownerWin, ctx.includeHidden)) continue;
+      const role = computeRole(el, tag);
+      const secret = isSecretField(el, tag);
+      const name = computeName(el, tag, role, secret);
+      ctx.matches[ctx.matches.length] = buildLocateMatch(
+        el,
+        tag,
+        role,
+        name,
+        offsetX,
+        offsetY,
+        ctx.frameId
+      );
+    }
+  }
+
+  function initCssWalkStack(rootObj, isShadow) {
+    const walkStack = [];
+    if (isShadow) {
+      pushCollectionReverse(walkStack, getShadowChildrenSafe(rootObj));
+    } else {
+      const startEl = getDocRootElement(rootObj);
+      if (startEl) walkStack[0] = startEl;
+    }
+    return walkStack;
+  }
+
+  function visitCssIframe(iframeEl, offsetX, offsetY, depth, seen, ctx) {
+    const childDoc = getAccessibleIframeDoc(iframeEl);
+    if (!childDoc) return;
+    try {
+      const ir = getRect(iframeEl);
+      if (!ctx.includeHidden && (ir.width <= 0 || ir.height <= 0)) return;
+      const childDocEl = getDocElement ? call(getDocElement, childDoc) : childDoc.documentElement;
+      const childWin = getOwnerWin(childDocEl || childDoc);
+      visitCssRoot(childDoc, false, childWin, offsetX + ir.left, offsetY + ir.top, depth + 1, seen, ctx);
+    } catch (_) {
+      // Ignore layout or cross-origin errors when descending into iframe for CSS locate.
+    }
+  }
+
+  function visitCssRoot(rootObj, isShadow, ownerWin, offsetX, offsetY, depth, seen, ctx) {
+    if (!rootObj || depth >= 16) return;
+    const found = queryRootSelector(rootObj, isShadow, ctx.parsed.selector);
+    collectCssMatches(found, seen, ownerWin, offsetX, offsetY, ctx);
+
+    // Walk light DOM inside rootObj to discover open Shadow DOMs and accessible same-origin iframes
+    const walkStack = initCssWalkStack(rootObj, isShadow);
+    while (walkStack.length > 0) {
+      const cur = call(arrayPop, walkStack);
+      const cTag = getTag(cur);
+      if (!cTag || call(setHas, SKIP_TAGS, cTag)) continue;
+      if (isLocateSubtreeHidden(cur, ownerWin, ctx.includeHidden)) continue;
+      if (cTag === 'IFRAME') {
+        visitCssIframe(cur, offsetX, offsetY, depth, seen, ctx);
+      }
+      const sr = getShadowRootSafe(cur);
+      if (sr) {
+        visitCssRoot(sr, true, ownerWin, offsetX, offsetY, depth, seen, ctx);
+      }
+      pushCollectionReverse(walkStack, getElChildrenSafe(cur));
+    }
+  }
+
+  function matchRoleElement(el, tag, offsetX, offsetY, ctx) {
+    if (!ctx.includeHidden && getAttr(el, 'aria-hidden') === 'true') return;
+    const role = computeRole(el, tag);
+    if (!role || lower(role) !== ctx.parsed.role) return;
+    const secret = isSecretField(el, tag);
+    const name = computeName(el, tag, role, secret);
+    const entry = buildLocateMatch(el, tag, role, name, offsetX, offsetY, ctx.frameId);
+    if (ctx.parsed.name === null) {
+      ctx.roleExactMatches[ctx.roleExactMatches.length] = entry;
+      return;
+    }
+    const nameCollapsed = collapseWS(name);
+    if (name === ctx.parsed.name || nameCollapsed === ctx.parsed.nameCollapsed) {
+      ctx.roleExactMatches[ctx.roleExactMatches.length] = entry;
+      return;
+    }
+    const nameLower = lower(nameCollapsed);
+    if (nameLower === ctx.parsed.nameLower) {
+      ctx.roleCiExactMatches[ctx.roleCiExactMatches.length] = entry;
+    } else if (
+      ctx.parsed.nameLower.length > 0 &&
+      call(strIndexOf, nameLower, ctx.parsed.nameLower) !== -1
+    ) {
+      ctx.roleCiSubstrMatches[ctx.roleCiSubstrMatches.length] = entry;
+    }
+  }
+
+  function matchHrefElement(el, tag, offsetX, offsetY, ctx) {
+    if (!hasAttr(el, 'href')) return;
+    const rawHref = getAttr(el, 'href') || '';
+    const resolvedHref = tag === 'A' ? safeStringGetter(getAnchorHref, el) : '';
+    const rawMatch = call(strIndexOf, lower(rawHref), ctx.parsed.substr) !== -1;
+    const resolvedMatch =
+      resolvedHref.length > 0 && call(strIndexOf, lower(resolvedHref), ctx.parsed.substr) !== -1;
+    if (!rawMatch && !resolvedMatch) return;
+    const role = computeRole(el, tag);
+    const secret = isSecretField(el, tag);
+    const name = computeName(el, tag, role, secret);
+    ctx.matches[ctx.matches.length] = buildLocateMatch(
+      el,
+      tag,
+      role,
+      name,
+      offsetX,
+      offsetY,
+      ctx.frameId
+    );
+  }
+
+  function matchesExactText(parsed, name, textContent, valText) {
+    if (name === parsed.text || name === parsed.collapsed) return true;
+    const tcTrim = call(strTrim, textContent);
+    const tcCollapsed = collapseWS(textContent);
+    if (tcTrim === parsed.text || tcCollapsed === parsed.collapsed) return true;
+    if (valText.length === 0) return false;
+    return call(strTrim, valText) === parsed.text || collapseWS(valText) === parsed.collapsed;
+  }
+
+  function matchesSubstrText(needle, name, textContent, valText) {
+    if (name.length > 0 && call(strIndexOf, lower(name), needle) !== -1) return true;
+    if (textContent.length > 0 && call(strIndexOf, lower(collapseWS(textContent)), needle) !== -1) {
+      return true;
+    }
+    return valText.length > 0 && call(strIndexOf, lower(valText), needle) !== -1;
+  }
+
+  function matchTextElement(el, tag, offsetX, offsetY, ctx) {
+    const role = computeRole(el, tag);
+    const secret = isSecretField(el, tag);
+    const name = computeName(el, tag, role, secret);
+    const isFormControl = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    const textContent = isFormControl ? '' : safeStringGetter(getTextContent, el);
+    const valText = getLocateValueText(el, tag, secret);
+    const matched =
+      ctx.parsed.kind === 'text_exact'
+        ? matchesExactText(ctx.parsed, name, textContent, valText)
+        : matchesSubstrText(ctx.parsed.text, name, textContent, valText);
+    if (matched) {
+      ctx.matches[ctx.matches.length] = buildLocateMatch(
+        el,
+        tag,
+        role,
+        name,
+        offsetX,
+        offsetY,
+        ctx.frameId
+      );
+    }
+  }
+
+  function evaluateLocateNode(el, tag, offsetX, offsetY, ctx) {
+    if (ctx.parsed.kind === 'role') {
+      matchRoleElement(el, tag, offsetX, offsetY, ctx);
+    } else if (ctx.parsed.kind === 'href') {
+      matchHrefElement(el, tag, offsetX, offsetY, ctx);
+    } else if (ctx.parsed.kind === 'text_exact' || ctx.parsed.kind === 'text_substr') {
+      matchTextElement(el, tag, offsetX, offsetY, ctx);
+    }
+  }
+
+  function visitTreeIframe(el, offsetX, offsetY, depth, ctx) {
+    const childDoc = getAccessibleIframeDoc(el);
+    if (!childDoc) return;
+    try {
+      const ir = getRect(el);
+      if (!ctx.includeHidden && (ir.width <= 0 || ir.height <= 0)) return;
+      const childRoot = getDocRootElement(childDoc);
+      if (childRoot) {
+        visitTree(childRoot, getOwnerWin(childRoot), offsetX + ir.left, offsetY + ir.top, depth + 1, ctx);
+      }
+    } catch (_) {
+      // Ignore layout or cross-origin access errors when descending into nested iframes.
+    }
+  }
+
+  function visitTree(rootEl, ownerWin, offsetX, offsetY, depth, ctx) {
+    if (!rootEl || depth >= 16) return;
+    const stack = [rootEl];
+    while (stack.length > 0) {
+      const el = call(arrayPop, stack);
+      const tag = getTag(el);
+      if (!tag || call(setHas, SKIP_TAGS, tag)) continue;
+      if (isLocateSubtreeHidden(el, ownerWin, ctx.includeHidden)) continue;
+      if (tag === 'IFRAME') {
+        visitTreeIframe(el, offsetX, offsetY, depth, ctx);
+      }
+      if (checkLocateSelfVisible(el, ownerWin, ctx.includeHidden)) {
+        evaluateLocateNode(el, tag, offsetX, offsetY, ctx);
+      }
+      pushChildrenAndShadow(stack, el);
+    }
+  }
+
+  function resolveRoleMatches(ctx) {
+    if (ctx.roleExactMatches.length > 0) return ctx.roleExactMatches;
+    if (ctx.roleCiExactMatches.length > 0) return ctx.roleCiExactMatches;
+    return ctx.roleCiSubstrMatches;
+  }
+
+  function selectLocateMatch(matches, locator, hasNth, nth, strict) {
+    if (matches.length === 0) {
+      return {
+        ok: false,
+        code: 'not_found',
+        message: 'No element matched locator: ' + locator,
+      };
+    }
+    if (hasNth) {
+      const invalidNth =
+        typeof nth !== 'number' ||
+        !_isFinite(nth) ||
+        mathFloor(nth) !== nth ||
+        nth < 0 ||
+        nth >= matches.length;
+      if (invalidNth) {
+        return {
+          ok: false,
+          code: 'not_found',
+          message:
+            'Locator matched ' +
+            matches.length +
+            ' element(s), but nth=' +
+            nth +
+            ' is out of range: ' +
+            locator,
+        };
+      }
+      return { ok: true, chosen: matches[nth] };
+    }
+    if (strict && matches.length > 1) {
+      const candidates = [];
+      const cap = mathMin(matches.length, 5);
+      for (let i = 0; i < cap; i++) {
+        const m = matches[i];
+        candidates[candidates.length] = {
+          role: m.role,
+          name: m.name,
+          tag: m.tag,
+        };
+      }
+      return {
+        ok: false,
+        code: 'ambiguous',
+        count: matches.length,
+        message: 'Locator matched ' + matches.length + ' elements (expected 1): ' + locator,
+        candidates: candidates,
+      };
+    }
+    return { ok: true, chosen: matches[0] };
   }
 
   function opLocate(params) {
@@ -1836,452 +2204,45 @@
     const frameId =
       typeof params.frame_id === 'string' && params.frame_id.length > 0 ? params.frame_id : 'main';
 
-    let matches = [];
-    const roleExactMatches = [];
-    const roleCiExactMatches = [];
-    const roleCiSubstrMatches = [];
-
-    function checkSelfVisible(el, elWin) {
-      if (includeHidden) return true;
-      if (hasAttr(el, 'hidden')) return false;
-      try {
-        if (getHtmlHidden && call(getHtmlHidden, el)) return false;
-      } catch (_) {}
-      const style = getElComputedStyle(el, elWin);
-      if (style) {
-        const display = getStyleProp(style, 'display');
-        if (display === 'none') return false;
-        const vis = getStyleProp(style, 'visibility');
-        if (vis === 'hidden' || vis === 'collapse') return false;
-      }
-      try {
-        const r = getRect(el);
-        if (r.width <= 0 || r.height <= 0) return false;
-      } catch (_) {
-        return false;
-      }
-      return true;
-    }
-
-    function isSubtreeHidden(el, elWin) {
-      if (includeHidden) return false;
-      if (hasAttr(el, 'hidden')) return true;
-      try {
-        if (getHtmlHidden && call(getHtmlHidden, el)) return true;
-      } catch (_) {}
-      const style = getElComputedStyle(el, elWin);
-      if (style) {
-        const display = getStyleProp(style, 'display');
-        if (display === 'none') return true;
-      }
-      return false;
-    }
+    const ctx = {
+      parsed: parsed,
+      includeHidden: includeHidden,
+      frameId: frameId,
+      matches: [],
+      roleExactMatches: [],
+      roleCiExactMatches: [],
+      roleCiSubstrMatches: [],
+    };
 
     if (parsed.kind === 'css') {
       // Validate selector syntax up front on main doc
       try {
         call(docQuerySelectorAll, doc, parsed.selector);
       } catch (_) {
+        // Invalid CSS selector syntax reported explicitly to the caller.
         return {
           ok: false,
           code: 'invalid_selector',
           message: 'Invalid CSS selector: ' + parsed.selector,
         };
       }
-
-      const seen = new _Set();
-
-      function visitCssRoot(rootObj, isShadow, ownerWin, offsetX, offsetY, depth) {
-        if (!rootObj || depth >= 16) return;
-
-        let found = null;
-        try {
-          if (isShadow) {
-            found = srQuerySelectorAll
-              ? call(srQuerySelectorAll, rootObj, parsed.selector)
-              : rootObj.querySelectorAll(parsed.selector);
-          } else {
-            found = call(docQuerySelectorAll, rootObj, parsed.selector);
-          }
-        } catch (_) {}
-
-        if (found) {
-          const fLen = collLength(found);
-          for (let i = 0; i < fLen; i++) {
-            const el = found[i];
-            if (!el || call(setHas, seen, el)) continue;
-            call(setAdd, seen, el);
-            const tag = getTag(el);
-            if (!tag || call(setHas, SKIP_TAGS, tag)) continue;
-            if (!checkSelfVisible(el, ownerWin)) continue;
-            const role = computeRole(el, tag);
-            const secret = isSecretField(el, tag);
-            const name = computeName(el, tag, role, secret);
-            matches[matches.length] = buildLocateMatch(
-              el,
-              tag,
-              role,
-              name,
-              offsetX,
-              offsetY,
-              frameId
-            );
-          }
-        }
-
-        // Walk light DOM inside rootObj to discover open Shadow DOMs and accessible same-origin iframes
-        const walkStack = [];
-        if (isShadow) {
-          let srKids = null;
-          try {
-            srKids = getSrChildren ? call(getSrChildren, rootObj) : null;
-          } catch (_) {}
-          if (srKids) {
-            const kLen = collLength(srKids);
-            for (let i = kLen - 1; i >= 0; i--) {
-              if (srKids[i]) walkStack[walkStack.length] = srKids[i];
-            }
-          }
-        } else {
-          const startEl =
-            (getDocBody ? call(getDocBody, rootObj) : rootObj.body) ||
-            (getDocElement ? call(getDocElement, rootObj) : rootObj.documentElement);
-          if (startEl) walkStack[0] = startEl;
-        }
-
-        while (walkStack.length > 0) {
-          const cur = walkStack[walkStack.length - 1];
-          walkStack.length = walkStack.length - 1;
-          const cTag = getTag(cur);
-          if (!cTag || call(setHas, SKIP_TAGS, cTag)) continue;
-          if (isSubtreeHidden(cur, ownerWin)) continue;
-
-          if (cTag === 'IFRAME') {
-            const childDoc = getAccessibleIframeDoc(cur);
-            if (childDoc) {
-              try {
-                const ir = getRect(cur);
-                if (includeHidden || (ir.width > 0 && ir.height > 0)) {
-                  const childWin = getOwnerWin(
-                    (getDocElement ? call(getDocElement, childDoc) : childDoc.documentElement) ||
-                      childDoc
-                  );
-                  visitCssRoot(
-                    childDoc,
-                    false,
-                    childWin,
-                    offsetX + ir.left,
-                    offsetY + ir.top,
-                    depth + 1
-                  );
-                }
-              } catch (_) {}
-            }
-          }
-
-          let sr = null;
-          try {
-            sr = getShadowRoot ? call(getShadowRoot, cur) : null;
-          } catch (_) {}
-          if (sr) {
-            visitCssRoot(sr, true, ownerWin, offsetX, offsetY, depth);
-          }
-
-          let kids = null;
-          try {
-            kids = getElChildren ? call(getElChildren, cur) : null;
-          } catch (_) {}
-          if (kids) {
-            const kLen = collLength(kids);
-            for (let i = kLen - 1; i >= 0; i--) {
-              if (kids[i]) walkStack[walkStack.length] = kids[i];
-            }
-          }
-        }
-      }
-
-      visitCssRoot(doc, false, win, 0, 0, 0);
+      visitCssRoot(doc, false, win, 0, 0, 0, new _Set(), ctx);
     } else {
-      function visitTree(rootEl, ownerWin, offsetX, offsetY, depth) {
-        if (!rootEl || depth >= 16) return;
-        const stack = [rootEl];
-
-        while (stack.length > 0) {
-          const el = stack[stack.length - 1];
-          stack.length = stack.length - 1;
-
-          const tag = getTag(el);
-          if (!tag || call(setHas, SKIP_TAGS, tag)) continue;
-          if (isSubtreeHidden(el, ownerWin)) continue;
-
-          if (tag === 'IFRAME') {
-            const childDoc = getAccessibleIframeDoc(el);
-            if (childDoc) {
-              try {
-                const ir = getRect(el);
-                if (includeHidden || (ir.width > 0 && ir.height > 0)) {
-                  const childRoot =
-                    (getDocBody ? call(getDocBody, childDoc) : childDoc.body) ||
-                    (getDocElement ? call(getDocElement, childDoc) : childDoc.documentElement);
-                  if (childRoot) {
-                    visitTree(
-                      childRoot,
-                      getOwnerWin(childRoot),
-                      offsetX + ir.left,
-                      offsetY + ir.top,
-                      depth + 1
-                    );
-                  }
-                }
-              } catch (_) {}
-            }
-          }
-
-          const selfVisible = checkSelfVisible(el, ownerWin);
-          if (selfVisible) {
-            if (parsed.kind === 'role') {
-              if (includeHidden || getAttr(el, 'aria-hidden') !== 'true') {
-                const role = computeRole(el, tag);
-                if (role && lower(role) === parsed.role) {
-                  const secret = isSecretField(el, tag);
-                  const name = computeName(el, tag, role, secret);
-                  if (parsed.name === null) {
-                    roleExactMatches[roleExactMatches.length] = buildLocateMatch(
-                      el,
-                      tag,
-                      role,
-                      name,
-                      offsetX,
-                      offsetY,
-                      frameId
-                    );
-                  } else {
-                    const nameCollapsed = collapseWS(name);
-                    if (name === parsed.name || nameCollapsed === parsed.nameCollapsed) {
-                      roleExactMatches[roleExactMatches.length] = buildLocateMatch(
-                        el,
-                        tag,
-                        role,
-                        name,
-                        offsetX,
-                        offsetY,
-                        frameId
-                      );
-                    } else {
-                      const nameLower = lower(nameCollapsed);
-                      if (nameLower === parsed.nameLower) {
-                        roleCiExactMatches[roleCiExactMatches.length] = buildLocateMatch(
-                          el,
-                          tag,
-                          role,
-                          name,
-                          offsetX,
-                          offsetY,
-                          frameId
-                        );
-                      } else if (
-                        parsed.nameLower.length > 0 &&
-                        call(strIndexOf, nameLower, parsed.nameLower) !== -1
-                      ) {
-                        roleCiSubstrMatches[roleCiSubstrMatches.length] = buildLocateMatch(
-                          el,
-                          tag,
-                          role,
-                          name,
-                          offsetX,
-                          offsetY,
-                          frameId
-                        );
-                      }
-                    }
-                  }
-                }
-              }
-            } else if (parsed.kind === 'href') {
-              if (hasAttr(el, 'href')) {
-                const rawHref = getAttr(el, 'href') || '';
-                let resolvedHref = '';
-                if (tag === 'A' && getAnchorHref) {
-                  try {
-                    resolvedHref = call(getAnchorHref, el) || '';
-                  } catch (_) {}
-                }
-                if (
-                  call(strIndexOf, lower(rawHref), parsed.substr) !== -1 ||
-                  (resolvedHref && call(strIndexOf, lower(resolvedHref), parsed.substr) !== -1)
-                ) {
-                  const role = computeRole(el, tag);
-                  const secret = isSecretField(el, tag);
-                  const name = computeName(el, tag, role, secret);
-                  matches[matches.length] = buildLocateMatch(
-                    el,
-                    tag,
-                    role,
-                    name,
-                    offsetX,
-                    offsetY,
-                    frameId
-                  );
-                }
-              }
-            } else if (parsed.kind === 'text_exact' || parsed.kind === 'text_substr') {
-              const role = computeRole(el, tag);
-              const secret = isSecretField(el, tag);
-              const name = computeName(el, tag, role, secret);
-              let textContent = '';
-              if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && getTextContent) {
-                try {
-                  textContent = call(getTextContent, el) || '';
-                } catch (_) {}
-              }
-              const valText = getLocateValueText(el, tag, secret);
-
-              let matched = false;
-              if (parsed.kind === 'text_exact') {
-                const tcTrim = call(strTrim, textContent);
-                const tcCollapsed = collapseWS(textContent);
-                const valTrim = call(strTrim, valText);
-                const valCollapsed = collapseWS(valText);
-                if (
-                  name === parsed.text ||
-                  name === parsed.collapsed ||
-                  tcTrim === parsed.text ||
-                  tcCollapsed === parsed.collapsed ||
-                  (valText.length > 0 &&
-                    (valTrim === parsed.text || valCollapsed === parsed.collapsed))
-                ) {
-                  matched = true;
-                }
-              } else {
-                const needle = parsed.text;
-                if (
-                  (name.length > 0 && call(strIndexOf, lower(name), needle) !== -1) ||
-                  (textContent.length > 0 &&
-                    call(strIndexOf, lower(collapseWS(textContent)), needle) !== -1) ||
-                  (valText.length > 0 && call(strIndexOf, lower(valText), needle) !== -1)
-                ) {
-                  matched = true;
-                }
-              }
-
-              if (matched) {
-                matches[matches.length] = buildLocateMatch(
-                  el,
-                  tag,
-                  role,
-                  name,
-                  offsetX,
-                  offsetY,
-                  frameId
-                );
-              }
-            }
-          }
-
-          // Push light DOM children in reverse order so DFS pops in document order
-          let children = null;
-          try {
-            children = getElChildren ? call(getElChildren, el) : null;
-          } catch (_) {}
-          if (children) {
-            const cLen = collLength(children);
-            for (let i = cLen - 1; i >= 0; i--) {
-              if (children[i]) stack[stack.length] = children[i];
-            }
-          }
-
-          // Push open shadowRoot children in reverse order
-          let sr = null;
-          try {
-            sr = getShadowRoot ? call(getShadowRoot, el) : null;
-          } catch (_) {}
-          if (sr) {
-            let srChildren = null;
-            try {
-              srChildren = getSrChildren ? call(getSrChildren, sr) : null;
-            } catch (_) {}
-            if (srChildren) {
-              const srLen = collLength(srChildren);
-              for (let i = srLen - 1; i >= 0; i--) {
-                if (srChildren[i]) stack[stack.length] = srChildren[i];
-              }
-            }
-          }
-        }
-      }
-
-      const rootEl =
-        (getDocBody ? call(getDocBody, doc) : null) ||
-        (getDocElement ? call(getDocElement, doc) : null);
+      const rootEl = getDocRootElement(doc);
       if (rootEl) {
-        visitTree(rootEl, win, 0, 0, 0);
+        visitTree(rootEl, win, 0, 0, 0, ctx);
       }
-
       if (parsed.kind === 'role') {
-        if (roleExactMatches.length > 0) {
-          matches = roleExactMatches;
-        } else if (roleCiExactMatches.length > 0) {
-          matches = roleCiExactMatches;
-        } else {
-          matches = roleCiSubstrMatches;
-        }
+        ctx.matches = resolveRoleMatches(ctx);
       } else if (parsed.kind === 'text_exact' || parsed.kind === 'text_substr') {
-        matches = filterDeepestTextMatches(matches);
+        ctx.matches = filterDeepestTextMatches(ctx.matches);
       }
     }
 
-    if (matches.length === 0) {
-      return {
-        ok: false,
-        code: 'not_found',
-        message: 'No element matched locator: ' + locator,
-      };
-    }
+    const selection = selectLocateMatch(ctx.matches, locator, hasNth, nth, strict);
+    if (!selection.ok) return selection;
 
-    let chosen = null;
-    if (hasNth) {
-      if (
-        typeof nth !== 'number' ||
-        !_isFinite(nth) ||
-        mathFloor(nth) !== nth ||
-        nth < 0 ||
-        nth >= matches.length
-      ) {
-        return {
-          ok: false,
-          code: 'not_found',
-          message:
-            'Locator matched ' +
-            matches.length +
-            ' element(s), but nth=' +
-            nth +
-            ' is out of range: ' +
-            locator,
-        };
-      }
-      chosen = matches[nth];
-    } else if (strict && matches.length > 1) {
-      const candidates = [];
-      const cap = matches.length < 5 ? matches.length : 5;
-      for (let i = 0; i < cap; i++) {
-        const m = matches[i];
-        candidates[candidates.length] = {
-          role: m.role,
-          name: m.name,
-          tag: m.tag,
-        };
-      }
-      return {
-        ok: false,
-        code: 'ambiguous',
-        count: matches.length,
-        message: 'Locator matched ' + matches.length + ' elements (expected 1): ' + locator,
-        candidates: candidates,
-      };
-    } else {
-      chosen = matches[0];
-    }
-
+    const chosen = selection.chosen;
     const nodeId = getOrAssignId(chosen.el);
     const r = getRect(chosen.el);
 

@@ -789,36 +789,32 @@
     locator(expr, opts = {}) {
       const locatorExpr = String(expr);
       const baseOpts = opts && typeof opts === "object" ? { ...opts } : {};
-      const page = this;
       return {
-        click(callOpts = {}) {
-          return _call("click", { tab: page.id, ...baseOpts, ...callOpts, locator: locatorExpr });
-        },
-        type(text, callOpts = {}) {
-          return _call("type", {
-            tab: page.id,
+        click: (callOpts = {}) =>
+          _call("click", { tab: this.id, ...baseOpts, ...callOpts, locator: locatorExpr }),
+        type: (text, callOpts = {}) =>
+          _call("type", {
+            tab: this.id,
             ...baseOpts,
             ...callOpts,
             locator: locatorExpr,
             text: String(text),
-          });
-        },
-        select(values, callOpts = {}) {
+          }),
+        select: (values, callOpts = {}) => {
           const list = Array.isArray(values) ? values.map(String) : [String(values)];
           return _call("select", {
-            tab: page.id,
+            tab: this.id,
             ...baseOpts,
             ...callOpts,
             locator: locatorExpr,
             values: list,
           });
         },
-        hover(callOpts = {}) {
-          return _call("hover", { tab: page.id, ...baseOpts, ...callOpts, locator: locatorExpr });
-        },
-        waitFor(callOpts = {}) {
+        hover: (callOpts = {}) =>
+          _call("hover", { tab: this.id, ...baseOpts, ...callOpts, locator: locatorExpr }),
+        waitFor: (callOpts = {}) => {
           const waitValue = locatorExpr.startsWith("css:") ? locatorExpr.slice(4) : locatorExpr;
-          return page.waitForSelector(waitValue, { ...baseOpts, ...callOpts });
+          return this.waitForSelector(waitValue, { ...baseOpts, ...callOpts });
         },
       };
     }

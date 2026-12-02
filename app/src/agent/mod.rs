@@ -270,6 +270,78 @@ pub fn init(cx: &mut App) {
     apply_setting(cx);
 }
 
+fn teardown_agent_space(
+    window: WindowHandle<crate::browser::BrowserWindow>,
+    space_id: u64,
+    keep: Keep,
+    save_session: bool,
+    cx: &mut App,
+) {
+    let tab_ids = window
+        .read(cx)
+        .ok()
+        .map(|this| this.agent_tab_ids(Some(space_id)))
+        .unwrap_or_default();
+    for tab_id in tab_ids {
+        tools::evict_tab_lock(tab_id);
+    }
+    let targets = window
+        .read(cx)
+        .ok()
+        .map(|this| this.agent_tab_targets(Some(space_id), cx))
+        .unwrap_or_default();
+    for target in targets {
+        page::Page::detach_and_evict(&target);
+    }
+    window
+        .update(cx, |this, win, cx| {
+            this.finish_agent_space(space_id, keep, save_session, win, cx);
+        })
+        .ok();
+}
+
+fn teardown_agent_window(agent: &Agent, cx: &mut App) {
+    let Some(window) = agent.window else {
+        return;
+    };
+    if let Some(space_id) = agent.space_id {
+        teardown_agent_space(window, space_id, Keep::None, false, cx);
+    } else {
+        window
+            .update(cx, |this, win, cx| this.agent_close_window(win, cx))
+            .ok();
+    }
+}
+
+fn stop_serving(cx: &mut App) {
+    let (detached_tasks, gone) = {
+        let agents = cx.global_mut::<Agents>();
+        if let Some(serving) = agents.serving.take() {
+            serving.stop();
+        }
+        for (_, flag) in agents.in_flight.drain() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let detached_tasks: Vec<PersistentTask> = agents
+            .tasks
+            .drain()
+            .map(|(_, task)| task)
+            .filter(|task| task.owner_connection.is_none())
+            .collect();
+        // Dropping them ends what any of their calls had on the way.
+        let gone: Vec<Agent> = agents.agents.drain().map(|(_, agent)| agent).collect();
+        (detached_tasks, gone)
+    };
+    for agent in &gone {
+        teardown_agent_window(agent, cx);
+    }
+    for task in detached_tasks {
+        teardown_agent_space(task.window, task.space_id, Keep::None, false, cx);
+    }
+    drop(gone);
+    log::info!("agents: stopped listening");
+}
+
 /// Listens, or stops listening, as the setting now says. Turning agents off
 /// hangs up on every agent at once.
 pub fn apply_setting(cx: &mut App) {
@@ -292,81 +364,7 @@ pub fn apply_setting(cx: &mut App) {
                 Err(error) => log::warn!("agents: could not listen at {}: {error}", path.display()),
             }
         }
-        (false, true) => {
-            let agents = cx.global_mut::<Agents>();
-            if let Some(serving) = agents.serving.take() {
-                serving.stop();
-            }
-            for (_, flag) in agents.in_flight.drain() {
-                flag.store(true, Ordering::SeqCst);
-            }
-            let detached_tasks: Vec<PersistentTask> = agents
-                .tasks
-                .drain()
-                .map(|(_, task)| task)
-                .filter(|task| task.owner_connection.is_none())
-                .collect();
-            // Dropping them ends what any of their calls had on the way.
-            let gone: Vec<Agent> = agents.agents.drain().map(|(_, agent)| agent).collect();
-            for agent in &gone {
-                if let Some(window) = agent.window {
-                    if let Some(space_id) = agent.space_id {
-                        let tab_ids = window
-                            .read(cx)
-                            .ok()
-                            .map(|this| this.agent_tab_ids(Some(space_id)))
-                            .unwrap_or_default();
-                        for tab_id in tab_ids {
-                            tools::evict_tab_lock(tab_id);
-                        }
-                        let targets = window
-                            .read(cx)
-                            .ok()
-                            .map(|this| this.agent_tab_targets(Some(space_id), cx))
-                            .unwrap_or_default();
-                        for target in targets {
-                            page::Page::detach_and_evict(&target);
-                        }
-                        window
-                            .update(cx, |this, win, cx| {
-                                this.finish_agent_space(space_id, Keep::None, false, win, cx);
-                            })
-                            .ok();
-                    } else {
-                        window
-                            .update(cx, |this, win, cx| this.agent_close_window(win, cx))
-                            .ok();
-                    }
-                }
-            }
-            for task in detached_tasks {
-                let tab_ids = task
-                    .window
-                    .read(cx)
-                    .ok()
-                    .map(|this| this.agent_tab_ids(Some(task.space_id)))
-                    .unwrap_or_default();
-                for tab_id in tab_ids {
-                    tools::evict_tab_lock(tab_id);
-                }
-                let targets = task
-                    .window
-                    .read(cx)
-                    .ok()
-                    .map(|this| this.agent_tab_targets(Some(task.space_id), cx))
-                    .unwrap_or_default();
-                for target in targets {
-                    page::Page::detach_and_evict(&target);
-                }
-                task.window
-                    .update(cx, |this, win, cx| {
-                        this.finish_agent_space(task.space_id, Keep::None, false, win, cx);
-                    })
-                    .ok();
-            }
-            drop(gone);
-            log::info!("agents: stopped listening");
-        }
+        (false, true) => stop_serving(cx),
         _ => {}
     }
 }
@@ -378,6 +376,48 @@ fn socket_path() -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
     Some(protocol::socket_for_profile(&crate::prefs::profile_dir()?))
+}
+
+fn handle_connection_closed(connection: u64, cx: &mut App) {
+    let (removed, detached_persistent) = {
+        let agents = cx.global_mut::<Agents>();
+        agents.in_flight.retain(|&(conn, _), flag| {
+            if conn == connection {
+                flag.store(true, Ordering::SeqCst);
+                false
+            } else {
+                true
+            }
+        });
+        let removed = agents.agents.remove(&connection);
+        let detached_persistent = removed.as_ref().and_then(|agent| {
+            let tid = agent.task_id.as_ref()?;
+            let task = agents.tasks.get_mut(tid)?;
+            task.owner_connection = None;
+            if task.state == TaskState::Active {
+                task.state = TaskState::Detached;
+            }
+            Some((task.window, task.space_id))
+        });
+        (removed, detached_persistent)
+    };
+    let Some(agent) = removed else {
+        return;
+    };
+    let name = agent.name.as_deref().unwrap_or("An agent");
+    log::info!("agents: {name} left");
+    if let Some((window, space_id)) = detached_persistent {
+        window
+            .update(cx, |this, _, cx| {
+                this.agent_detach_task_space(space_id, cx);
+            })
+            .ok();
+    } else {
+        // Finish any controlled space (auto-destroys empty task spaces
+        // or cleanly detaches from claimed user spaces); close fallback
+        // standalone agent windows.
+        teardown_agent_window(&agent, cx);
+    }
 }
 
 fn receive(message: Inbound, cx: &mut App) {
@@ -403,72 +443,7 @@ fn receive(message: Inbound, cx: &mut App) {
                 },
             );
         }
-        Inbound::Closed { connection } => {
-            let (removed, detached_persistent) = {
-                let agents = cx.global_mut::<Agents>();
-                agents.in_flight.retain(|&(conn, _), flag| {
-                    if conn == connection {
-                        flag.store(true, Ordering::SeqCst);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                let removed = agents.agents.remove(&connection);
-                let detached_persistent = removed.as_ref().and_then(|agent| {
-                    let tid = agent.task_id.as_ref()?;
-                    let task = agents.tasks.get_mut(tid)?;
-                    task.owner_connection = None;
-                    if task.state == TaskState::Active {
-                        task.state = TaskState::Detached;
-                    }
-                    Some((task.window, task.space_id))
-                });
-                (removed, detached_persistent)
-            };
-            if let Some(agent) = removed {
-                let name = agent.name.as_deref().unwrap_or("An agent");
-                log::info!("agents: {name} left");
-                if let Some((window, space_id)) = detached_persistent {
-                    window
-                        .update(cx, |this, _, cx| {
-                            this.agent_detach_task_space(space_id, cx);
-                        })
-                        .ok();
-                } else if let Some(window) = agent.window {
-                    // Finish any controlled space (auto-destroys empty task spaces
-                    // or cleanly detaches from claimed user spaces); close fallback
-                    // standalone agent windows.
-                    if let Some(space_id) = agent.space_id {
-                        let tab_ids = window
-                            .read(cx)
-                            .ok()
-                            .map(|this| this.agent_tab_ids(Some(space_id)))
-                            .unwrap_or_default();
-                        for tab_id in tab_ids {
-                            tools::evict_tab_lock(tab_id);
-                        }
-                        let targets = window
-                            .read(cx)
-                            .ok()
-                            .map(|this| this.agent_tab_targets(Some(space_id), cx))
-                            .unwrap_or_default();
-                        for target in targets {
-                            page::Page::detach_and_evict(&target);
-                        }
-                        window
-                            .update(cx, |this, win, cx| {
-                                this.finish_agent_space(space_id, Keep::None, false, win, cx);
-                            })
-                            .ok();
-                    } else {
-                        window
-                            .update(cx, |this, win, cx| this.agent_close_window(win, cx))
-                            .ok();
-                    }
-                }
-            }
-        }
+        Inbound::Closed { connection } => handle_connection_closed(connection, cx),
         Inbound::Request {
             connection,
             request,

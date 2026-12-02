@@ -95,7 +95,9 @@ static TAB_LOCKS: OnceLock<std::sync::Mutex<HashMap<u64, Arc<futures::lock::Mute
 
 fn tab_lock(tab: u64) -> Arc<futures::lock::Mutex<()>> {
     let map = TAB_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Arc::clone(
         guard
             .entry(tab)
@@ -105,7 +107,9 @@ fn tab_lock(tab: u64) -> Arc<futures::lock::Mutex<()>> {
 
 pub(super) fn evict_tab_lock(tab: u64) {
     if let Some(map) = TAB_LOCKS.get() {
-        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(&tab);
     }
 }
@@ -907,6 +911,88 @@ fn find_human_window(
         })
 }
 
+struct SpaceGrantRequest<'a> {
+    window: WindowHandle<BrowserWindow>,
+    space_id: u64,
+    connection: u64,
+    agent_name: String,
+    space_name: &'a str,
+    reason: String,
+}
+
+async fn request_space_grant(
+    req: SpaceGrantRequest<'_>,
+    cancel: Option<&Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<super::Entry, Error> {
+    use super::{access::Level, Entry};
+    use crate::browser::Grant;
+
+    let SpaceGrantRequest {
+        window,
+        space_id,
+        connection,
+        agent_name,
+        space_name,
+        reason,
+    } = req;
+    let asked = window
+        .update(cx, |this, win, cx| {
+            this.ask_claim_space(
+                space_id,
+                connection,
+                agent_name,
+                space_name.to_string(),
+                reason,
+                win,
+                cx,
+            )
+        })
+        .map_err(|_| Error::new(code::FAILED, "The browser window was closed."))?;
+    let said = match asked {
+        Some(mut heard) => loop {
+            if let Err(err) = check_cancel(cancel) {
+                window
+                    .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
+                    .ok();
+                return Err(err);
+            }
+            match heard.try_recv() {
+                Ok(Some(grant)) => break grant,
+                Ok(None) => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                Err(_) => break Grant::No,
+            }
+        },
+        None => Grant::No,
+    };
+    match said {
+        Grant::No => {
+            window
+                .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
+                .ok();
+            Err(Error::new(
+                code::REFUSED,
+                format!("The person did not let you take over their space in {space_name}."),
+            ))
+        }
+        Grant::Once => Ok(Entry::Once),
+        Grant::Always => {
+            if let Err(error) = cx.update(|cx| {
+                cx.global_mut::<Agents>()
+                    .access
+                    .set(space_id, Level::Allowed)
+            }) {
+                log::warn!("agents: could not save that a space is allowed: {error}");
+            }
+            Ok(Entry::Allowed)
+        }
+    }
+}
+
 async fn take_over(
     connection: u64,
     params: &Value,
@@ -914,7 +1000,6 @@ async fn take_over(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     use super::{access::Level, Entry};
-    use crate::browser::Grant;
 
     let (reason, space_filter) = parse_take_over_params(params)?;
     let (claimed_user_space, has_window, agent_name) = cx.update(|cx| {
@@ -968,63 +1053,19 @@ async fn take_over(
         }
         Level::Allowed => Entry::Allowed,
         Level::Ask => {
-            let asked = window
-                .update(cx, |this, win, cx| {
-                    this.ask_claim_space(
-                        space_id,
-                        connection,
-                        agent_name.clone(),
-                        space_name.clone(),
-                        reason.clone(),
-                        win,
-                        cx,
-                    )
-                })
-                .map_err(|_| Error::new(code::FAILED, "The browser window was closed."))?;
-            let said = match asked {
-                Some(mut heard) => loop {
-                    if let Err(err) = check_cancel(cancel.as_ref()) {
-                        window
-                            .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
-                            .ok();
-                        return Err(err);
-                    }
-                    match heard.try_recv() {
-                        Ok(Some(grant)) => break grant,
-                        Ok(None) => {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(50))
-                                .await;
-                        }
-                        Err(_) => break Grant::No,
-                    }
+            request_space_grant(
+                SpaceGrantRequest {
+                    window,
+                    space_id,
+                    connection,
+                    agent_name: agent_name.clone(),
+                    space_name: &space_name,
+                    reason,
                 },
-                None => Grant::No,
-            };
-            match said {
-                Grant::No => {
-                    window
-                        .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
-                        .ok();
-                    return Err(Error::new(
-                        code::REFUSED,
-                        format!(
-                            "The person did not let you take over their space in {space_name}."
-                        ),
-                    ));
-                }
-                Grant::Once => Entry::Once,
-                Grant::Always => {
-                    if let Err(error) = cx.update(|cx| {
-                        cx.global_mut::<Agents>()
-                            .access
-                            .set(space_id, Level::Allowed)
-                    }) {
-                        log::warn!("agents: could not save that a space is allowed: {error}");
-                    }
-                    Entry::Allowed
-                }
-            }
+                cancel.as_ref(),
+                cx,
+            )
+            .await?
         }
     };
     if let Err(err) = acting(connection, cancel.as_ref(), cx) {
@@ -2107,18 +2148,21 @@ async fn with_optional_snapshot(
     Ok(out)
 }
 
-async fn snapshot(
+struct ParsedSnapshotArgs {
+    interactive: bool,
+    diff: bool,
+    selector: Option<String>,
+    scope: Scope,
+    root_lookup: Option<(String, RefTarget, String)>,
+    cache_key: SnapshotCacheKey,
+}
+
+fn parse_snapshot_args(
     connection: u64,
+    tab: u64,
     params: &Value,
-    cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
-) -> Result<Value, Error> {
-    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
-    let tab = ph.tab;
-    let target = ph.target;
-    let ffi = ph.ffi;
-    let bridge = ph.bridge;
-    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
+) -> Result<ParsedSnapshotArgs, Error> {
     let interactive = params
         .get("interactive")
         .and_then(Value::as_bool)
@@ -2176,40 +2220,122 @@ async fn snapshot(
             "`root` or `selector` is required when `scope` is \"subtree\".",
         ));
     }
+    let cache_key: SnapshotCacheKey = (interactive, scope, selector.clone(), root_ref);
+    Ok(ParsedSnapshotArgs {
+        interactive,
+        diff,
+        selector,
+        scope,
+        root_lookup,
+        cache_key,
+    })
+}
 
-    let cache_key: SnapshotCacheKey = (interactive, scope, selector.clone(), root_ref.clone());
-    let epoch = bridge.dirty_epoch();
-
-    // CACHE HIT (< 1-2ms, zero CDP, zero IPC): unchanged dirty epoch & same view params.
-    if epoch > 0 {
-        let hit = cx.update(|cx| {
-            let agent = cx.global::<Agents>().agents.get(&connection)?;
-            let refs = agent.refs.get(&tab)?;
-            if refs.cached_epoch == epoch && refs.cached_key.as_ref() == Some(&cache_key) {
-                Some((
-                    refs.cached_heading.clone(),
-                    refs.last_text.clone(),
-                    refs.nodes.len(),
-                ))
-            } else {
-                None
-            }
-        });
-        if let Some((heading, last_text, ref_count)) = hit {
-            if Page::cached_pending_dialog(&target).is_none() {
-                let body = if diff {
-                    "(no changes since last snapshot)\n".to_string()
-                } else {
-                    last_text
-                };
-                let text = format!("{heading}\n\n{body}");
-                return Ok(json!({
-                    "text": text,
-                    "tab": tab_name(tab),
-                    "refs": ref_count,
-                }));
-            }
+fn try_snapshot_cache_hit(
+    connection: u64,
+    tab: u64,
+    target: &str,
+    epoch: u64,
+    cache_key: &SnapshotCacheKey,
+    diff: bool,
+    cx: &mut AsyncApp,
+) -> Option<Value> {
+    if epoch == 0 || Page::cached_pending_dialog(target).is_some() {
+        return None;
+    }
+    let (heading, last_text, ref_count) = cx.update(|cx| {
+        let agent = cx.global::<Agents>().agents.get(&connection)?;
+        let refs = agent.refs.get(&tab)?;
+        if refs.cached_epoch == epoch && refs.cached_key.as_ref() == Some(cache_key) {
+            Some((
+                refs.cached_heading.clone(),
+                refs.last_text.clone(),
+                refs.nodes.len(),
+            ))
+        } else {
+            None
         }
+    })?;
+    let body = if diff {
+        "(no changes since last snapshot)\n".to_string()
+    } else {
+        last_text
+    };
+    Some(json!({
+        "text": format!("{heading}\n\n{body}"),
+        "tab": tab_name(tab),
+        "refs": ref_count,
+    }))
+}
+
+struct SnapshotRefTables {
+    nodes: HashMap<String, RefEntry>,
+    node_to_ref: HashMap<i64, String>,
+    renderer_refs: HashMap<(String, u32), String>,
+}
+
+fn build_snapshot_ref_tables(
+    refs: &[snapshot::Ref],
+    mut node_to_ref: HashMap<i64, String>,
+    mut renderer_refs: HashMap<(String, u32), String>,
+) -> SnapshotRefTables {
+    let nodes: HashMap<String, RefEntry> = refs
+        .iter()
+        .map(|found| {
+            let called = if found.name.is_empty() {
+                format!("the {} {}", found.role, found.id)
+            } else {
+                format!("the {} \"{}\"", found.role, found.name)
+            };
+            let target = if let Some((ref frame_id, node_id)) = found.renderer_ref {
+                renderer_refs.insert((frame_id.clone(), node_id), found.id.clone());
+                RefTarget::Renderer {
+                    frame_id: frame_id.clone(),
+                    node_id,
+                    frame_offset: found.frame_offset,
+                }
+            } else {
+                node_to_ref.insert(found.node, found.id.clone());
+                RefTarget::Cdp {
+                    node: found.node,
+                    child_session: found.session_id.clone(),
+                }
+            };
+            (found.id.clone(), RefEntry { called, target })
+        })
+        .collect();
+    SnapshotRefTables {
+        nodes,
+        node_to_ref,
+        renderer_refs,
+    }
+}
+
+async fn snapshot(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let tab = ph.tab;
+    let target = ph.target;
+    let ffi = ph.ffi;
+    let bridge = ph.bridge;
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
+    let args = parse_snapshot_args(connection, tab, params, cx)?;
+
+    let epoch = bridge.dirty_epoch();
+    if let Some(cached) = try_snapshot_cache_hit(
+        connection,
+        tab,
+        &target,
+        epoch,
+        &args.cache_key,
+        args.diff,
+        cx,
+    ) {
+        return Ok(cached);
     }
 
     let prev_state = cx.update(|cx| {
@@ -2224,19 +2350,23 @@ async fn snapshot(
         ))
     });
 
-    let root_renderer = root_lookup.as_ref().and_then(|(_, t, _)| match t {
+    let root_renderer = args.root_lookup.as_ref().and_then(|(_, t, _)| match t {
         RefTarget::Renderer {
             frame_id, node_id, ..
         } => Some((frame_id.clone(), *node_id)),
         RefTarget::Cdp { .. } => None,
     });
-    let root_cdp_node = root_lookup.as_ref().and_then(|(_, t, _)| match t {
+    let root_cdp_node = args.root_lookup.as_ref().and_then(|(_, t, _)| match t {
         RefTarget::Cdp { node, .. } => Some(*node),
         RefTarget::Renderer { .. } => None,
     });
     let allow_renderer_fast = root_cdp_node.is_none();
 
     let bridge_bg = Arc::clone(&bridge);
+    let interactive = args.interactive;
+    let scope = args.scope;
+    let selector = args.selector;
+    let root_lookup = args.root_lookup;
     let outcome = off_main(cx, move || {
         let page = attach_to_act(&target, ffi, &live)?;
         if let Some((ref doc, _, ref rname)) = root_lookup {
@@ -2304,45 +2434,26 @@ async fn snapshot(
     let (result, prev_cdp_map, prev_renderer_map, prev_text, used_renderer, cached_epoch) =
         forget_if_stale(connection, tab, outcome, cx)?;
 
-    let mut node_to_ref = prev_cdp_map.unwrap_or_default();
-    let mut renderer_refs = prev_renderer_map.unwrap_or_default();
-    let nodes: HashMap<String, RefEntry> = result
-        .snapshot
-        .refs
-        .iter()
-        .map(|found| {
-            let called = match found.name.is_empty() {
-                true => format!("the {} {}", found.role, found.id),
-                false => format!("the {} \"{}\"", found.role, found.name),
-            };
-            let target = if let Some((ref frame_id, node_id)) = found.renderer_ref {
-                renderer_refs.insert((frame_id.clone(), node_id), found.id.clone());
-                RefTarget::Renderer {
-                    frame_id: frame_id.clone(),
-                    node_id,
-                    frame_offset: found.frame_offset,
-                }
-            } else {
-                node_to_ref.insert(found.node, found.id.clone());
-                RefTarget::Cdp {
-                    node: found.node,
-                    child_session: found.session_id.clone(),
-                }
-            };
-            (found.id.clone(), RefEntry { called, target })
-        })
-        .collect();
+    let SnapshotRefTables {
+        nodes,
+        node_to_ref,
+        renderer_refs,
+    } = build_snapshot_ref_tables(
+        &result.snapshot.refs,
+        prev_cdp_map.unwrap_or_default(),
+        prev_renderer_map.unwrap_or_default(),
+    );
     let full_text = result.snapshot.text;
-    let body = if diff {
-        if let Some(ref prev) = prev_text {
-            snapshot::diff_snapshots(prev, &full_text)
-        } else {
-            full_text.clone()
-        }
+    let body = if args.diff {
+        prev_text
+            .as_deref()
+            .map(|prev| snapshot::diff_snapshots(prev, &full_text))
+            .unwrap_or_else(|| full_text.clone())
     } else {
         full_text.clone()
     };
     let heading = format!("{}\n{}", result.title, result.url);
+    let cache_key = args.cache_key;
     cx.update(|cx| {
         if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
             agent.refs.insert(
@@ -2448,6 +2559,93 @@ async fn element(
     })
 }
 
+fn format_ambiguous_locator_error(locator: &str, resp: &Value) -> Error {
+    let count = resp["count"].as_u64().unwrap_or(0);
+    let names: Vec<String> = resp["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let role = c["role"].as_str().unwrap_or("element");
+            let name = c["name"].as_str().unwrap_or_default();
+            if name.is_empty() {
+                role.to_string()
+            } else {
+                format!("{role} \"{name}\"")
+            }
+        })
+        .collect();
+    let detail = if names.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", names.join(", "))
+    };
+    Error::new(
+        code::FAILED,
+        format!(
+            "Ambiguous locator {locator:?}: matched {count} elements{detail}. \
+             Pass `nth` or narrow the locator."
+        ),
+    )
+}
+
+fn interpret_renderer_locate_response(
+    page: &Page,
+    locator: &str,
+    resp: &Value,
+) -> Result<(RefTarget, String), Error> {
+    if resp["ok"].as_bool() == Some(true) {
+        let frame_id = resp["frame_id"].as_str().unwrap_or("main").to_string();
+        let node_id = resp["node_id"]
+            .as_u64()
+            .ok_or_else(|| failed("Renderer locate returned no node_id.".into()))?
+            as u32;
+        let ox = resp["frame_offset"]["x"].as_f64().unwrap_or(0.0);
+        let oy = resp["frame_offset"]["y"].as_f64().unwrap_or(0.0);
+        let role = resp["role"].as_str().unwrap_or("element");
+        let name = resp["name"].as_str().unwrap_or_default();
+        let called = if name.is_empty() {
+            format!("the {role} matching {locator:?}")
+        } else {
+            format!("the {role} \"{name}\"")
+        };
+        return Ok((
+            RefTarget::Renderer {
+                frame_id,
+                node_id,
+                frame_offset: (ox, oy),
+            },
+            called,
+        ));
+    }
+    match resp["code"].as_str() {
+        Some("ambiguous") => Err(format_ambiguous_locator_error(locator, resp)),
+        Some("not_found") => {
+            if let Ok(Some(node)) = page.locate_via_cdp_pierce(locator) {
+                return Ok((
+                    RefTarget::Cdp {
+                        node,
+                        child_session: None,
+                    },
+                    format!("the element matching {locator:?}"),
+                ));
+            }
+            let msg = resp["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("No element matched locator {locator:?}."));
+            Err(Error::new(code::FAILED, msg))
+        }
+        _ => {
+            let msg = resp["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Invalid locator {locator:?}."));
+            Err(Error::new(code::BAD_REQUEST, msg))
+        }
+    }
+}
+
 /// Resolves an element by either `ref` (from `snapshot`) or direct semantic
 /// `locator` (`text=...`, `role:...`, `css:...`, `href:...`) with renderer-first
 /// lookup and Closed Shadow DOM CDP pierce fallback.
@@ -2499,86 +2697,7 @@ async fn resolve_element(
     let (ref_target, called) = off_main(cx, move || {
         let page = attach_to_act(&target, ffi, &live)?;
         match page.locate_in_renderer(&bridge, &loc_bg, nth, strict) {
-            Ok(resp) => {
-                if resp["ok"].as_bool() == Some(true) {
-                    let frame_id = resp["frame_id"].as_str().unwrap_or("main").to_string();
-                    let node_id = resp["node_id"]
-                        .as_u64()
-                        .ok_or_else(|| failed("Renderer locate returned no node_id.".into()))?
-                        as u32;
-                    let ox = resp["frame_offset"]["x"].as_f64().unwrap_or(0.0);
-                    let oy = resp["frame_offset"]["y"].as_f64().unwrap_or(0.0);
-                    let role = resp["role"].as_str().unwrap_or("element");
-                    let name = resp["name"].as_str().unwrap_or_default();
-                    let called = if name.is_empty() {
-                        format!("the {role} matching {loc_bg:?}")
-                    } else {
-                        format!("the {role} \"{name}\"")
-                    };
-                    return Ok((
-                        RefTarget::Renderer {
-                            frame_id,
-                            node_id,
-                            frame_offset: (ox, oy),
-                        },
-                        called,
-                    ));
-                }
-                match resp["code"].as_str() {
-                    Some("ambiguous") => {
-                        let count = resp["count"].as_u64().unwrap_or(0);
-                        let names: Vec<String> = resp["candidates"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|c| {
-                                let role = c["role"].as_str().unwrap_or("element");
-                                let name = c["name"].as_str().unwrap_or_default();
-                                if name.is_empty() {
-                                    role.to_string()
-                                } else {
-                                    format!("{role} \"{name}\"")
-                                }
-                            })
-                            .collect();
-                        let detail = if names.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {}", names.join(", "))
-                        };
-                        Err(Error::new(
-                            code::FAILED,
-                            format!(
-                                "Ambiguous locator {loc_bg:?}: matched {count} elements{detail}. \
-                                 Pass `nth` or narrow the locator."
-                            ),
-                        ))
-                    }
-                    Some("not_found") => {
-                        if let Ok(Some(node)) = page.locate_via_cdp_pierce(&loc_bg) {
-                            return Ok((
-                                RefTarget::Cdp {
-                                    node,
-                                    child_session: None,
-                                },
-                                format!("the element matching {loc_bg:?}"),
-                            ));
-                        }
-                        let msg = resp["message"]
-                            .as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("No element matched locator {loc_bg:?}."));
-                        Err(Error::new(code::FAILED, msg))
-                    }
-                    _ => {
-                        let msg = resp["message"]
-                            .as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("Invalid locator {loc_bg:?}."));
-                        Err(Error::new(code::BAD_REQUEST, msg))
-                    }
-                }
-            }
+            Ok(resp) => interpret_renderer_locate_response(&page, &loc_bg, &resp),
             Err(err) => {
                 if let Ok(Some(node)) = page.locate_via_cdp_pierce(&loc_bg) {
                     return Ok((
@@ -3852,16 +3971,7 @@ async fn network_tool(
             })
             .await?;
             if let Some(dest) = save_as {
-                let bytes = off_main(cx, move || {
-                    let serialized = serde_json::to_string_pretty(&har)
-                        .map_err(|e| failed(format!("Could not serialize HAR: {e}")))?;
-                    let len = serialized.len();
-                    std::fs::write(&dest, serialized).map_err(|e| {
-                        failed(format!("Could not write HAR to {}: {e}", dest.display()))
-                    })?;
-                    Ok((dest, len))
-                })
-                .await?;
+                let bytes = off_main(cx, move || write_har_file(dest, &har)).await?;
                 Ok(json!({
                     "text": format!("Saved HAR to {} ({} bytes).", bytes.0.display(), bytes.1),
                     "path": bytes.0.to_string_lossy(),
@@ -4958,6 +5068,32 @@ async fn cookies_tool(
     }
 }
 
+fn write_har_file(dest: PathBuf, har: &Value) -> Result<(PathBuf, usize), Error> {
+    let serialized = serde_json::to_string_pretty(har)
+        .map_err(|e| failed(format!("Could not serialize HAR: {e}")))?;
+    let len = serialized.len();
+    std::fs::write(&dest, serialized)
+        .map_err(|e| failed(format!("Could not write HAR to {}: {e}", dest.display())))?;
+    Ok((dest, len))
+}
+
+fn is_valid_pdf_file(path: &Path) -> bool {
+    std::fs::read(path)
+        .map(|bytes| bytes.starts_with(b"%PDF"))
+        .unwrap_or(false)
+}
+
+fn write_pdf_file(dest: &Path, bytes: &[u8]) -> Result<(), Error> {
+    std::fs::write(dest, bytes)
+        .map_err(|e| failed(format!("Could not write PDF to {}: {e}", dest.display())))
+}
+
+fn pdf_file_len(path: &Path) -> Result<u64, Error> {
+    std::fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| failed(format!("PDF file not found at {}: {e}", path.display())))
+}
+
 async fn pdf_tool(
     connection: u64,
     params: &Value,
@@ -5018,9 +5154,8 @@ async fn pdf_tool(
             }
         }
         if native_ok {
-            let valid = std::fs::read(&path)
-                .map(|bytes| bytes.starts_with(b"%PDF"))
-                .unwrap_or(false);
+            let check_path = path.clone();
+            let valid = off_main(cx, move || Ok(is_valid_pdf_file(&check_path))).await?;
             if !valid {
                 native_ok = false;
             }
@@ -5036,16 +5171,14 @@ async fn pdf_tool(
             if !bytes.starts_with(b"%PDF") {
                 return Err(failed("PDF renderer returned invalid PDF data.".into()));
             }
-            std::fs::write(&dest, &bytes)
-                .map_err(|e| failed(format!("Could not write PDF to {}: {e}", dest.display())))?;
+            write_pdf_file(&dest, &bytes)?;
             Ok(())
         })
         .await?;
     }
 
-    let meta_bytes = std::fs::metadata(&path)
-        .map(|m| m.len())
-        .map_err(|e| failed(format!("PDF file not found at {}: {e}", path.display())))?;
+    let meta_path = path.clone();
+    let meta_bytes = off_main(cx, move || pdf_file_len(&meta_path)).await?;
     Ok(json!({
         "text": format!("Saved PDF to {} ({meta_bytes} bytes).", path.display()),
         "path": path.to_string_lossy(),
@@ -5077,6 +5210,375 @@ async fn set_audio_muted_tool(
     }))
 }
 
+fn task_tabs_json(window: WindowHandle<BrowserWindow>, space_id: u64, cx: &mut App) -> Vec<Value> {
+    window
+        .update(cx, |this, _, cx| this.agent_tabs(Some(space_id), cx))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|tab| {
+            json!({
+                "id": tab_name(tab.id),
+                "title": tab.title,
+                "url": tab.url,
+                "loading": tab.loading,
+                "showing": tab.showing,
+            })
+        })
+        .collect()
+}
+
+fn resolve_task_id_param(
+    connection: u64,
+    params: &Value,
+    missing_code: &'static str,
+    missing_msg: &str,
+    cx: &mut AsyncApp,
+) -> Result<String, Error> {
+    if let Some(tid) = params
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(tid.to_string());
+    }
+    cx.update(|cx| {
+        cx.global::<Agents>()
+            .agents
+            .get(&connection)
+            .and_then(|a| a.task_id.clone())
+    })
+    .ok_or_else(|| Error::new(missing_code, missing_msg))
+}
+
+fn task_create(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let task_id = params
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(next_task_id);
+    let label = params
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| task_id.clone());
+    let (space_id, task_id_out) = cx.update(|cx| {
+        if cx.global::<Agents>().tasks.contains(&task_id) {
+            return Err(Error::new(
+                code::FAILED,
+                format!(
+                    "Task {task_id:?} already exists. Use `task(action=\"claim\")` to attach to it."
+                ),
+            ));
+        }
+        let (window, space_id) = workspace_or_new(connection, Some(label.clone()), None, cx)?;
+        let sid = space_id.ok_or_else(|| {
+            Error::new(
+                code::FAILED,
+                "Persistent tasks require an Orbit host window with Spaces.",
+            )
+        })?;
+        let agents = cx.global_mut::<Agents>();
+        agents.tasks.insert(PersistentTask {
+            task_id: task_id.clone(),
+            label: label.clone(),
+            window,
+            space_id: sid,
+            state: TaskState::Active,
+            owner_connection: Some(connection),
+            hand_off_reason: None,
+        });
+        if let Some(agent) = agents.agents.get_mut(&connection) {
+            agent.task_id = Some(task_id.clone());
+        }
+        Ok((sid, task_id))
+    })?;
+    Ok(json!({
+        "text": format!("Created persistent task {task_id_out} (space {space_id})."),
+        "task_id": task_id_out,
+        "space_id": space_id.to_string(),
+        "state": TaskState::Active.as_str(),
+    }))
+}
+
+fn task_list(cx: &mut AsyncApp) -> Result<Value, Error> {
+    let tasks_json: Vec<Value> = cx.update(|cx| {
+        let live_set: HashSet<String> = cx
+            .global::<Agents>()
+            .tasks
+            .values()
+            .filter(|t| {
+                t.window
+                    .read(cx)
+                    .ok()
+                    .is_some_and(|w| w.has_controlled_space(t.space_id))
+            })
+            .map(|t| t.task_id.clone())
+            .collect();
+        cx.global_mut::<Agents>()
+            .tasks
+            .retain(|id, _| live_set.contains(id));
+
+        let mut snapshot_tasks: Vec<PersistentTask> =
+            cx.global::<Agents>().tasks.values().cloned().collect();
+        snapshot_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        snapshot_tasks
+            .into_iter()
+            .map(|t| {
+                let tabs = task_tabs_json(t.window, t.space_id, cx);
+                json!({
+                    "task_id": t.task_id,
+                    "label": t.label,
+                    "space_id": t.space_id.to_string(),
+                    "state": t.state.as_str(),
+                    "tabs": tabs,
+                    "hand_off_reason": t.hand_off_reason,
+                })
+            })
+            .collect()
+    });
+    let text = if tasks_json.is_empty() {
+        "No persistent tasks.".to_string()
+    } else {
+        tasks_json
+            .iter()
+            .map(|t| {
+                let id = t["task_id"].as_str().unwrap_or_default();
+                let label = t["label"].as_str().unwrap_or_default();
+                let state = t["state"].as_str().unwrap_or_default();
+                let tab_count = t["tabs"].as_array().map_or(0, Vec::len);
+                format!("- {id} ({label}; {state}; {tab_count} tab(s))")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Ok(json!({ "text": text, "tasks": tasks_json }))
+}
+
+fn task_claim(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let task_id = params
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "`task_id` is required when `action` is \"claim\".",
+            )
+        })?
+        .to_string();
+    let (space_id, tab_list) = cx.update(|cx| {
+        let task = cx
+            .global::<Agents>()
+            .tasks
+            .get(&task_id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    code::FAILED,
+                    format!("No persistent task {task_id:?} found."),
+                )
+            })?;
+        if task.owner_connection.is_some_and(|other| {
+            other != connection && cx.global::<Agents>().agents.contains_key(&other)
+        }) {
+            return Err(Error::new(
+                code::FAILED,
+                format!("Task {task_id:?} is currently owned by another active connection."),
+            ));
+        }
+        let agent_name = cx
+            .global::<Agents>()
+            .agents
+            .get(&connection)
+            .and_then(|a| a.name.clone())
+            .unwrap_or_else(|| "An agent".to_string());
+        let reclaimed = task
+            .window
+            .update(cx, |this, _, cx| {
+                this.agent_reclaim_task_space(task.space_id, connection, agent_name, cx)
+            })
+            .unwrap_or(false);
+        if !reclaimed {
+            cx.global_mut::<Agents>().tasks.remove(&task_id);
+            return Err(Error::new(
+                code::FAILED,
+                format!("Task {task_id:?} is no longer open."),
+            ));
+        }
+        let agents = cx.global_mut::<Agents>();
+        if let Some(t) = agents.tasks.get_mut(&task_id) {
+            t.owner_connection = Some(connection);
+            t.state = TaskState::Active;
+            t.hand_off_reason = None;
+        }
+        if let Some(agent) = agents.agents.get_mut(&connection) {
+            agent.window = Some(task.window);
+            agent.space_id = Some(task.space_id);
+            agent.claimed_user_space = false;
+            agent.task_id = Some(task_id.clone());
+            agent.refs.clear();
+        }
+        let tabs = task_tabs_json(task.window, task.space_id, cx);
+        Ok((task.space_id, tabs))
+    })?;
+    Ok(json!({
+        "text": format!(
+            "Claimed task {task_id} (space {space_id}, {} tab(s)).",
+            tab_list.len()
+        ),
+        "task_id": task_id,
+        "space_id": space_id.to_string(),
+        "state": TaskState::Active.as_str(),
+        "tabs": tab_list,
+    }))
+}
+
+fn task_detach(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let task_id = resolve_task_id_param(
+        connection,
+        params,
+        code::FAILED,
+        "You are not attached to a persistent task.",
+        cx,
+    )?;
+    let new_state = cx.update(|cx| {
+        let (window, space_id, new_state) = {
+            let agents = cx.global_mut::<Agents>();
+            let task = agents.tasks.get_mut(&task_id).ok_or_else(|| {
+                Error::new(
+                    code::FAILED,
+                    format!("No persistent task {task_id:?} found."),
+                )
+            })?;
+            if task.owner_connection.is_some_and(|c| c != connection) {
+                return Err(Error::new(
+                    code::REFUSED,
+                    format!("Task {task_id:?} is owned by another connection."),
+                ));
+            }
+            task.owner_connection = None;
+            if task.state == TaskState::Active {
+                task.state = TaskState::Detached;
+            }
+            let info = (task.window, task.space_id, task.state);
+            if let Some(agent) = agents
+                .agents
+                .get_mut(&connection)
+                .filter(|a| a.task_id.as_deref() == Some(task_id.as_str()))
+            {
+                agent.window = None;
+                agent.space_id = None;
+                agent.task_id = None;
+                agent.refs.clear();
+            }
+            info
+        };
+        window
+            .update(cx, |this, _, cx| {
+                this.agent_detach_task_space(space_id, cx);
+            })
+            .ok();
+        Ok(new_state)
+    })?;
+    Ok(json!({
+        "text": format!("Detached from task {task_id}. Its space and tabs remain alive."),
+        "task_id": task_id,
+        "state": new_state.as_str(),
+    }))
+}
+
+fn task_close(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let keep = parse_release_keep(params)?;
+    let task_id = resolve_task_id_param(
+        connection,
+        params,
+        code::BAD_REQUEST,
+        "`task_id` is required when not currently attached to a task.",
+        cx,
+    )?;
+    let removed = cx.update(|cx| {
+        let agents = cx.global_mut::<Agents>();
+        let task = agents.tasks.remove(&task_id);
+        if let Some(owner) = task.as_ref().and_then(|t| t.owner_connection) {
+            if let Some(agent) = agents
+                .agents
+                .get_mut(&owner)
+                .filter(|a| a.task_id.as_deref() == Some(task_id.as_str()))
+            {
+                agent.window = None;
+                agent.space_id = None;
+                agent.claimed_user_space = false;
+                agent.in_space = None;
+                agent.task_id = None;
+                agent.refs.clear();
+                agent.live.end();
+                agent.live = Live::new();
+            }
+        }
+        task
+    });
+    let Some(task) = removed else {
+        return Ok(json!({
+            "text": format!("Task {task_id} is already closed."),
+            "task_id": task_id,
+            "closed": false,
+            "destroyed": false,
+            "kept_tabs": [],
+            "closed_tabs": [],
+        }));
+    };
+    let (targets, tab_ids) = cx.update(|cx| {
+        let tab_ids = task
+            .window
+            .read(cx)
+            .ok()
+            .map(|this| this.agent_tab_ids(Some(task.space_id)))
+            .unwrap_or_default();
+        let targets = task
+            .window
+            .read(cx)
+            .ok()
+            .map(|this| this.agent_tab_targets(Some(task.space_id), cx))
+            .unwrap_or_default();
+        (targets, tab_ids)
+    });
+    for tab_id in tab_ids {
+        evict_tab_lock(tab_id);
+    }
+    for target in targets {
+        Page::detach_and_evict(&target);
+    }
+    let outcome = task
+        .window
+        .update(cx, |this, win, cx| {
+            this.finish_agent_space(task.space_id, keep, false, win, cx)
+        })
+        .unwrap_or(FinishOutcome {
+            destroyed: false,
+            closed_tabs: Vec::new(),
+            kept_tabs: Vec::new(),
+        });
+    let text = if outcome.destroyed {
+        format!("Closed task {task_id} and its space.")
+    } else {
+        format!("Closed task {task_id}; space handed to the person.")
+    };
+    Ok(json!({
+        "text": text,
+        "task_id": task_id,
+        "closed": outcome.destroyed,
+        "destroyed": outcome.destroyed,
+        "kept_tabs": outcome.kept_tabs.iter().map(|id| tab_name(*id)).collect::<Vec<_>>(),
+        "closed_tabs": outcome.closed_tabs.iter().map(|id| tab_name(*id)).collect::<Vec<_>>(),
+    }))
+}
+
 async fn task_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
     let action = params
         .get("action")
@@ -5088,384 +5590,11 @@ async fn task_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result
             )
         })?;
     match action {
-        "create" => {
-            let task_id = params
-                .get("task_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(next_task_id);
-            let label = params
-                .get("label")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| task_id.clone());
-            let (space_id, task_id_out) = cx.update(|cx| {
-                if cx.global::<Agents>().tasks.contains(&task_id) {
-                    return Err(Error::new(
-                        code::FAILED,
-                        format!(
-                            "Task {task_id:?} already exists. Use `task(action=\"claim\")` to attach to it."
-                        ),
-                    ));
-                }
-                let (window, space_id) =
-                    workspace_or_new(connection, Some(label.clone()), None, cx)?;
-                let sid = space_id.ok_or_else(|| {
-                    Error::new(
-                        code::FAILED,
-                        "Persistent tasks require an Orbit host window with Spaces.",
-                    )
-                })?;
-                let agents = cx.global_mut::<Agents>();
-                agents.tasks.insert(PersistentTask {
-                    task_id: task_id.clone(),
-                    label: label.clone(),
-                    window,
-                    space_id: sid,
-                    state: TaskState::Active,
-                    owner_connection: Some(connection),
-                    hand_off_reason: None,
-                });
-                if let Some(agent) = agents.agents.get_mut(&connection) {
-                    agent.task_id = Some(task_id.clone());
-                }
-                Ok((sid, task_id))
-            })?;
-            Ok(json!({
-                "text": format!("Created persistent task {task_id_out} (space {space_id})."),
-                "task_id": task_id_out,
-                "space_id": space_id.to_string(),
-                "state": TaskState::Active.as_str(),
-            }))
-        }
-        "list" => {
-            let tasks_json: Vec<Value> = cx.update(|cx| {
-                let live_ids: Vec<String> = cx
-                    .global::<Agents>()
-                    .tasks
-                    .values()
-                    .filter(|t| {
-                        t.window
-                            .read(cx)
-                            .ok()
-                            .is_some_and(|w| w.has_controlled_space(t.space_id))
-                    })
-                    .map(|t| t.task_id.clone())
-                    .collect();
-                let live_set: HashSet<String> = live_ids.into_iter().collect();
-                cx.global_mut::<Agents>()
-                    .tasks
-                    .retain(|id, _| live_set.contains(id));
-
-                let mut snapshot_tasks: Vec<PersistentTask> =
-                    cx.global::<Agents>().tasks.values().cloned().collect();
-                snapshot_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-                snapshot_tasks
-                    .into_iter()
-                    .map(|t| {
-                        let tabs: Vec<Value> = t
-                            .window
-                            .update(cx, |this, _, cx| this.agent_tabs(Some(t.space_id), cx))
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|tab| {
-                                json!({
-                                    "id": tab_name(tab.id),
-                                    "title": tab.title,
-                                    "url": tab.url,
-                                    "loading": tab.loading,
-                                    "showing": tab.showing,
-                                })
-                            })
-                            .collect();
-                        json!({
-                            "task_id": t.task_id,
-                            "label": t.label,
-                            "space_id": t.space_id.to_string(),
-                            "state": t.state.as_str(),
-                            "tabs": tabs,
-                            "hand_off_reason": t.hand_off_reason,
-                        })
-                    })
-                    .collect()
-            });
-            let text = if tasks_json.is_empty() {
-                "No persistent tasks.".to_string()
-            } else {
-                tasks_json
-                    .iter()
-                    .map(|t| {
-                        let id = t["task_id"].as_str().unwrap_or_default();
-                        let label = t["label"].as_str().unwrap_or_default();
-                        let state = t["state"].as_str().unwrap_or_default();
-                        let tab_count = t["tabs"].as_array().map_or(0, Vec::len);
-                        format!("- {id} ({label}; {state}; {tab_count} tab(s))")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            Ok(json!({ "text": text, "tasks": tasks_json }))
-        }
-        "claim" => {
-            let task_id = params
-                .get("task_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    Error::new(
-                        code::BAD_REQUEST,
-                        "`task_id` is required when `action` is \"claim\".",
-                    )
-                })?
-                .to_string();
-            let (space_id, tab_list) = cx.update(|cx| {
-                let task = cx
-                    .global::<Agents>()
-                    .tasks
-                    .get(&task_id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        Error::new(
-                            code::FAILED,
-                            format!("No persistent task {task_id:?} found."),
-                        )
-                    })?;
-                if let Some(other) = task.owner_connection {
-                    if other != connection && cx.global::<Agents>().agents.contains_key(&other) {
-                        return Err(Error::new(
-                            code::FAILED,
-                            format!(
-                                "Task {task_id:?} is currently owned by another active connection."
-                            ),
-                        ));
-                    }
-                }
-                let agent_name = cx
-                    .global::<Agents>()
-                    .agents
-                    .get(&connection)
-                    .and_then(|a| a.name.clone())
-                    .unwrap_or_else(|| "An agent".to_string());
-                let reclaimed = task
-                    .window
-                    .update(cx, |this, _, cx| {
-                        this.agent_reclaim_task_space(task.space_id, connection, agent_name, cx)
-                    })
-                    .unwrap_or(false);
-                if !reclaimed {
-                    cx.global_mut::<Agents>().tasks.remove(&task_id);
-                    return Err(Error::new(
-                        code::FAILED,
-                        format!("Task {task_id:?} is no longer open."),
-                    ));
-                }
-                let agents = cx.global_mut::<Agents>();
-                if let Some(t) = agents.tasks.get_mut(&task_id) {
-                    t.owner_connection = Some(connection);
-                    t.state = TaskState::Active;
-                    t.hand_off_reason = None;
-                }
-                if let Some(agent) = agents.agents.get_mut(&connection) {
-                    agent.window = Some(task.window);
-                    agent.space_id = Some(task.space_id);
-                    agent.claimed_user_space = false;
-                    agent.task_id = Some(task_id.clone());
-                    agent.refs.clear();
-                }
-                let tabs: Vec<Value> = task
-                    .window
-                    .update(cx, |this, _, cx| this.agent_tabs(Some(task.space_id), cx))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|tab| {
-                        json!({
-                            "id": tab_name(tab.id),
-                            "title": tab.title,
-                            "url": tab.url,
-                            "loading": tab.loading,
-                            "showing": tab.showing,
-                        })
-                    })
-                    .collect();
-                Ok((task.space_id, tabs))
-            })?;
-            Ok(json!({
-                "text": format!(
-                    "Claimed task {task_id} (space {space_id}, {} tab(s)).",
-                    tab_list.len()
-                ),
-                "task_id": task_id,
-                "space_id": space_id.to_string(),
-                "state": TaskState::Active.as_str(),
-                "tabs": tab_list,
-            }))
-        }
-        "detach" => {
-            let task_id = match params
-                .get("task_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(tid) => tid.to_string(),
-                None => cx
-                    .update(|cx| {
-                        cx.global::<Agents>()
-                            .agents
-                            .get(&connection)
-                            .and_then(|a| a.task_id.clone())
-                    })
-                    .ok_or_else(|| {
-                        Error::new(code::FAILED, "You are not attached to a persistent task.")
-                    })?,
-            };
-            let new_state = cx.update(|cx| {
-                let (window, space_id, new_state) = {
-                    let agents = cx.global_mut::<Agents>();
-                    let task = agents.tasks.get_mut(&task_id).ok_or_else(|| {
-                        Error::new(
-                            code::FAILED,
-                            format!("No persistent task {task_id:?} found."),
-                        )
-                    })?;
-                    if task.owner_connection.is_some_and(|c| c != connection) {
-                        return Err(Error::new(
-                            code::REFUSED,
-                            format!("Task {task_id:?} is owned by another connection."),
-                        ));
-                    }
-                    task.owner_connection = None;
-                    if task.state == TaskState::Active {
-                        task.state = TaskState::Detached;
-                    }
-                    let info = (task.window, task.space_id, task.state);
-                    if let Some(agent) = agents.agents.get_mut(&connection) {
-                        if agent.task_id.as_deref() == Some(task_id.as_str()) {
-                            agent.window = None;
-                            agent.space_id = None;
-                            agent.task_id = None;
-                            agent.refs.clear();
-                        }
-                    }
-                    info
-                };
-                window
-                    .update(cx, |this, _, cx| {
-                        this.agent_detach_task_space(space_id, cx);
-                    })
-                    .ok();
-                Ok(new_state)
-            })?;
-            Ok(json!({
-                "text": format!("Detached from task {task_id}. Its space and tabs remain alive."),
-                "task_id": task_id,
-                "state": new_state.as_str(),
-            }))
-        }
-        "close" => {
-            let keep = parse_release_keep(params)?;
-            let task_id = match params
-                .get("task_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(tid) => tid.to_string(),
-                None => cx
-                    .update(|cx| {
-                        cx.global::<Agents>()
-                            .agents
-                            .get(&connection)
-                            .and_then(|a| a.task_id.clone())
-                    })
-                    .ok_or_else(|| {
-                        Error::new(
-                            code::BAD_REQUEST,
-                            "`task_id` is required when not currently attached to a task.",
-                        )
-                    })?,
-            };
-            let removed = cx.update(|cx| {
-                let agents = cx.global_mut::<Agents>();
-                let task = agents.tasks.remove(&task_id);
-                if let Some(ref t) = task {
-                    if let Some(owner) = t.owner_connection {
-                        if let Some(agent) = agents.agents.get_mut(&owner) {
-                            if agent.task_id.as_deref() == Some(task_id.as_str()) {
-                                agent.window = None;
-                                agent.space_id = None;
-                                agent.claimed_user_space = false;
-                                agent.in_space = None;
-                                agent.task_id = None;
-                                agent.refs.clear();
-                                agent.live.end();
-                                agent.live = Live::new();
-                            }
-                        }
-                    }
-                }
-                task
-            });
-            let Some(task) = removed else {
-                return Ok(json!({
-                    "text": format!("Task {task_id} is already closed."),
-                    "task_id": task_id,
-                    "closed": false,
-                    "destroyed": false,
-                    "kept_tabs": [],
-                    "closed_tabs": [],
-                }));
-            };
-            let (targets, tab_ids) = cx.update(|cx| {
-                let tab_ids = task
-                    .window
-                    .read(cx)
-                    .ok()
-                    .map(|this| this.agent_tab_ids(Some(task.space_id)))
-                    .unwrap_or_default();
-                let targets = task
-                    .window
-                    .read(cx)
-                    .ok()
-                    .map(|this| this.agent_tab_targets(Some(task.space_id), cx))
-                    .unwrap_or_default();
-                (targets, tab_ids)
-            });
-            for tab_id in tab_ids {
-                evict_tab_lock(tab_id);
-            }
-            for target in targets {
-                Page::detach_and_evict(&target);
-            }
-            let outcome = task
-                .window
-                .update(cx, |this, win, cx| {
-                    this.finish_agent_space(task.space_id, keep, false, win, cx)
-                })
-                .unwrap_or(FinishOutcome {
-                    destroyed: false,
-                    closed_tabs: Vec::new(),
-                    kept_tabs: Vec::new(),
-                });
-            let text = if outcome.destroyed {
-                format!("Closed task {task_id} and its space.")
-            } else {
-                format!("Closed task {task_id}; space handed to the person.")
-            };
-            Ok(json!({
-                "text": text,
-                "task_id": task_id,
-                "closed": outcome.destroyed,
-                "destroyed": outcome.destroyed,
-                "kept_tabs": outcome.kept_tabs.iter().map(|id| tab_name(*id)).collect::<Vec<_>>(),
-                "closed_tabs": outcome.closed_tabs.iter().map(|id| tab_name(*id)).collect::<Vec<_>>(),
-            }))
-        }
+        "create" => task_create(connection, params, cx),
+        "list" => task_list(cx),
+        "claim" => task_claim(connection, params, cx),
+        "detach" => task_detach(connection, params, cx),
+        "close" => task_close(connection, params, cx),
         other => Err(Error::new(
             code::BAD_REQUEST,
             format!(

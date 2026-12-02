@@ -608,6 +608,90 @@ pub struct Page {
     session: Arc<TabSession>,
 }
 
+fn handle_fetch_request_paused(
+    event: &Event,
+    pump_tab: &Weak<TabSession>,
+    pump_state: &Arc<(Mutex<TabState>, Condvar)>,
+) {
+    let (Some(req_id), Some(tab)) = (event.params["requestId"].as_str(), pump_tab.upgrade()) else {
+        return;
+    };
+    let req_id = req_id.to_string();
+    let url = event.params["request"]["url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let matched_rule = {
+        let st = pump_state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.mock_rules
+            .iter()
+            .find(|rule| mock_rule_matches(&rule.url_pattern, &url))
+            .cloned()
+    };
+    let _ = thread::spawn(move || {
+        if let Some(rule) = matched_rule {
+            let response_headers: Vec<Value> = rule
+                .headers
+                .iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            let body_b64 = BASE64.encode(rule.body.as_bytes());
+            let _ = tab.call_on(
+                None,
+                "Fetch.fulfillRequest",
+                json!({
+                    "requestId": req_id,
+                    "responseCode": rule.status,
+                    "responseHeaders": response_headers,
+                    "body": body_b64,
+                }),
+                Duration::from_secs(5),
+            );
+        } else {
+            let _ = tab.call_on(
+                None,
+                "Fetch.continueRequest",
+                json!({ "requestId": req_id }),
+                Duration::from_secs(5),
+            );
+        }
+    });
+}
+
+fn dispatch_devtools_event(
+    event: &Event,
+    pump_tab: &Weak<TabSession>,
+    pump_state: &Arc<(Mutex<TabState>, Condvar)>,
+) {
+    if event.method == "Target.attachedToTarget"
+        && event.params["waitingForDebugger"].as_bool() == Some(true)
+    {
+        if let (Some(cid), Some(tab)) = (event.params["sessionId"].as_str(), pump_tab.upgrade()) {
+            let _ = tab.call_on(
+                Some(cid),
+                "Runtime.runIfWaitingForDebugger",
+                json!({}),
+                Duration::from_secs(2),
+            );
+        }
+    } else if event.method == "Fetch.requestPaused" {
+        handle_fetch_request_paused(event, pump_tab, pump_state);
+    }
+    let should_notify = {
+        let mut st = pump_state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.apply_event(event)
+    };
+    if should_notify {
+        pump_state.1.notify_all();
+    }
+}
+
 impl Page {
     /// Returns a pooled, live DevTools session for `target`, preferring an
     /// in-process CEF FFI transport when `ffi` is provided and alive, and
@@ -619,7 +703,7 @@ impl Page {
         {
             let pool = sessions_pool()
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = pool.get(target) {
                 let should_upgrade = live_ffi.is_some() && existing.is_pipe();
                 if !existing.is_dead() && !should_upgrade {
@@ -659,84 +743,13 @@ impl Page {
             ))
             .spawn(move || {
                 while let Ok(event) = rx.recv() {
-                    if event.method == "Target.attachedToTarget"
-                        && event.params["waitingForDebugger"].as_bool() == Some(true)
-                    {
-                        if let (Some(cid), Some(tab)) =
-                            (event.params["sessionId"].as_str(), pump_tab.upgrade())
-                        {
-                            let _ = tab.call_on(
-                                Some(cid),
-                                "Runtime.runIfWaitingForDebugger",
-                                json!({}),
-                                Duration::from_secs(2),
-                            );
-                        }
-                    } else if event.method == "Fetch.requestPaused" {
-                        if let (Some(req_id), Some(tab)) =
-                            (event.params["requestId"].as_str(), pump_tab.upgrade())
-                        {
-                            let req_id = req_id.to_string();
-                            let url = event.params["request"]["url"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_string();
-                            let matched_rule = {
-                                let st = pump_state
-                                    .0
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                st.mock_rules
-                                    .iter()
-                                    .find(|rule| mock_rule_matches(&rule.url_pattern, &url))
-                                    .cloned()
-                            };
-                            let _ = thread::spawn(move || {
-                                if let Some(rule) = matched_rule {
-                                    let response_headers: Vec<Value> = rule
-                                        .headers
-                                        .iter()
-                                        .map(|(k, v)| json!({ "name": k, "value": v }))
-                                        .collect();
-                                    let body_b64 = BASE64.encode(rule.body.as_bytes());
-                                    let _ = tab.call_on(
-                                        None,
-                                        "Fetch.fulfillRequest",
-                                        json!({
-                                            "requestId": req_id,
-                                            "responseCode": rule.status,
-                                            "responseHeaders": response_headers,
-                                            "body": body_b64,
-                                        }),
-                                        Duration::from_secs(5),
-                                    );
-                                } else {
-                                    let _ = tab.call_on(
-                                        None,
-                                        "Fetch.continueRequest",
-                                        json!({ "requestId": req_id }),
-                                        Duration::from_secs(5),
-                                    );
-                                }
-                            });
-                        }
-                    }
-                    let should_notify = {
-                        let mut st = pump_state
-                            .0
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        st.apply_event(&event)
-                    };
-                    if should_notify {
-                        pump_state.1.notify_all();
-                    }
+                    dispatch_devtools_event(&event, &pump_tab, &pump_state);
                 }
                 {
                     let mut st = pump_state
                         .0
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     st.dead = true;
                     st.loading = false;
                 }
@@ -2451,207 +2464,148 @@ impl Page {
             return Err("Cancelled.".into());
         }
         match what {
-            Wait::Load | Wait::Arrival => {
-                let question = match what {
-                    Wait::Load => "document.readyState === 'complete'",
-                    Wait::Arrival => {
-                        "location.href !== 'about:blank' && document.readyState === 'complete'"
-                    }
-                    _ => unreachable!(),
-                };
-                let (lock, cvar) = &*self.session.state;
-                loop {
-                    if is_cancelled(cancel) {
-                        return Err("Cancelled.".into());
-                    }
-                    if self.ask(question).ok().and_then(|v| v.as_bool()) == Some(true) {
-                        return Ok(true);
-                    }
-                    let Some(rem) = until.checked_duration_since(Instant::now()) else {
-                        return Ok(false);
-                    };
-                    if rem.is_zero() {
-                        return Ok(false);
-                    }
-                    let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if st.dead {
-                        return Ok(false);
-                    }
-                    let seq = st.load_seq;
-                    let step = rem.min(Duration::from_millis(50));
-                    let (guard, _) = cvar
-                        .wait_timeout(st, step)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    st = guard;
-                    if st.dead {
-                        return Ok(false);
-                    }
-                    let _ = seq;
-                }
-            }
-            Wait::NetworkIdle => {
-                let (lock, cvar) = &*self.session.state;
-                let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                loop {
-                    if is_cancelled(cancel) {
-                        return Err("Cancelled.".into());
-                    }
-                    if st.dead {
-                        return Ok(false);
-                    }
-                    if st.inflight.is_empty() {
-                        let elapsed = st.last_inflight_empty.elapsed();
-                        if elapsed >= NETWORK_IDLE_QUIET {
-                            return Ok(true);
-                        }
-                        let need = NETWORK_IDLE_QUIET - elapsed;
-                        let Some(rem) = until.checked_duration_since(Instant::now()) else {
-                            return Ok(false);
-                        };
-                        if rem.is_zero() {
-                            return Ok(false);
-                        }
-                        let step = need.min(rem).min(Duration::from_millis(50));
-                        let (guard, _) = cvar
-                            .wait_timeout(st, step)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        st = guard;
-                    } else {
-                        let Some(rem) = until.checked_duration_since(Instant::now()) else {
-                            return Ok(false);
-                        };
-                        if rem.is_zero() {
-                            return Ok(false);
-                        }
-                        let step = rem.min(Duration::from_millis(50));
-                        let (guard, _) = cvar
-                            .wait_timeout(st, step)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        st = guard;
-                    }
-                }
-            }
-            Wait::Text | Wait::Selector | Wait::SelectorState(_) => {
-                let needle = Value::from(value).to_string();
-                let max_chunk_ms: u64 = if cancel.is_some() { 50 } else { 200 };
-                loop {
-                    if is_cancelled(cancel) {
-                        return Err("Cancelled.".into());
-                    }
-                    let Some(rem) = until.checked_duration_since(Instant::now()) else {
-                        return Ok(false);
-                    };
-                    if rem.is_zero() {
-                        return Ok(false);
-                    }
-                    let chunk_ms = rem.as_millis().min(max_chunk_ms as u128).max(1) as u64;
-                    let expr = match what {
-                        Wait::Text => format!(
-                            "new Promise((resolve) => {{
-                                const needle = {needle};
-                                const check = () => !!(document.body && document.body.innerText.includes(needle));
-                                if (check()) {{ resolve(true); return; }}
-                                let done = false;
-                                const finish = (ok) => {{
-                                    if (done) return;
-                                    done = true;
-                                    observer.disconnect();
-                                    clearTimeout(timer);
-                                    clearInterval(poll);
-                                    resolve(ok);
-                                }};
-                                const observer = new MutationObserver(() => {{ if (check()) finish(true); }});
-                                observer.observe(document.documentElement || document, {{
-                                    childList: true,
-                                    subtree: true,
-                                    characterData: true
-                                }});
-                                const poll = setInterval(() => {{ if (check()) finish(true); }}, 50);
-                                const timer = setTimeout(() => finish(false), {chunk_ms});
-                            }})"
-                        ),
-                        Wait::Selector => selector_state_wait_js(
-                            &needle,
-                            SelectorState::Attached,
-                            chunk_ms,
-                        ),
-                        Wait::SelectorState(state) => {
-                            selector_state_wait_js(&needle, state, chunk_ms)
-                        }
-                        _ => unreachable!(),
-                    };
-                    let cdp_timeout = Duration::from_millis(chunk_ms) + Duration::from_secs(2);
-                    match self.call_timeout(
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": expr,
-                            "awaitPromise": true,
-                            "returnByValue": true,
-                        }),
-                        cdp_timeout,
-                    ) {
-                        Ok(answer) => {
-                            if answer.get("exceptionDetails").is_some() {
-                                if is_cancelled(cancel) {
-                                    return Err("Cancelled.".into());
-                                }
-                                thread::sleep(Duration::from_millis(25));
-                                continue;
-                            }
-                            if answer["result"]["value"].as_bool() == Some(true) {
-                                return Ok(true);
-                            }
-                            if Instant::now() >= until {
-                                return Ok(false);
-                            }
-                        }
-                        Err(err) if is_session_dead_error(&err) => return Err(err),
-                        Err(_) => {
-                            if is_cancelled(cancel) {
-                                return Err("Cancelled.".into());
-                            }
-                            if Instant::now() >= until {
-                                return Ok(false);
-                            }
-                            thread::sleep(Duration::from_millis(25));
-                        }
-                    }
-                }
-            }
+            Wait::Load => self.wait_js_predicate(
+                "document.readyState === 'complete'",
+                until,
+                Duration::from_millis(50),
+                cancel,
+            ),
+            Wait::Arrival => self.wait_js_predicate(
+                "location.href !== 'about:blank' && document.readyState === 'complete'",
+                until,
+                Duration::from_millis(50),
+                cancel,
+            ),
             Wait::Url => {
                 let needle = Value::from(value).to_string();
                 let question = format!("location.href.includes({needle})");
-                let (lock, cvar) = &*self.session.state;
-                loop {
-                    if is_cancelled(cancel) {
-                        return Err("Cancelled.".into());
-                    }
-                    if self.ask(&question).ok().and_then(|v| v.as_bool()) == Some(true) {
-                        return Ok(true);
-                    }
-                    let Some(rem) = until.checked_duration_since(Instant::now()) else {
-                        return Ok(false);
-                    };
-                    if rem.is_zero() {
-                        return Ok(false);
-                    }
-                    let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if st.dead {
-                        return Ok(false);
-                    }
-                    let step = rem.min(Duration::from_millis(40));
-                    let (guard, _) = cvar
-                        .wait_timeout(st, step)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    st = guard;
-                    if st.dead {
-                        return Ok(false);
-                    }
-                }
+                self.wait_js_predicate(&question, until, Duration::from_millis(40), cancel)
+            }
+            Wait::NetworkIdle => self.wait_network_idle(until, cancel),
+            Wait::Text | Wait::Selector | Wait::SelectorState(_) => {
+                self.wait_dom_mutation(what, value, until, cancel)
             }
             Wait::Function => self
                 .wait_for_function(value, &Value::Null, timeout, cancel)
                 .map(|(ok, _)| ok),
+        }
+    }
+
+    fn wait_js_predicate(
+        &self,
+        question: &str,
+        until: Instant,
+        poll_cap: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<bool, String> {
+        let (lock, cvar) = &*self.session.state;
+        loop {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            if self.ask(question).ok().and_then(|v| v.as_bool()) == Some(true) {
+                return Ok(true);
+            }
+            let Some(rem) = remaining_before(until) else {
+                return Ok(false);
+            };
+            let st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.dead {
+                return Ok(false);
+            }
+            let (guard, _) = cvar
+                .wait_timeout(st, rem.min(poll_cap))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.dead {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn wait_network_idle(
+        &self,
+        until: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<bool, String> {
+        let (lock, cvar) = &*self.session.state;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            if st.dead {
+                return Ok(false);
+            }
+            let wait_cap = if st.inflight.is_empty() {
+                let elapsed = st.last_inflight_empty.elapsed();
+                if elapsed >= NETWORK_IDLE_QUIET {
+                    return Ok(true);
+                }
+                (NETWORK_IDLE_QUIET - elapsed).min(Duration::from_millis(50))
+            } else {
+                Duration::from_millis(50)
+            };
+            let Some(rem) = remaining_before(until) else {
+                return Ok(false);
+            };
+            let (guard, _) = cvar
+                .wait_timeout(st, rem.min(wait_cap))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
+        }
+    }
+
+    fn wait_dom_mutation(
+        &self,
+        what: Wait,
+        value: &str,
+        until: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<bool, String> {
+        let needle = Value::from(value).to_string();
+        let max_chunk_ms: u64 = if cancel.is_some() { 50 } else { 200 };
+        loop {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            let Some(rem) = remaining_before(until) else {
+                return Ok(false);
+            };
+            let chunk_ms = rem.as_millis().min(max_chunk_ms as u128).max(1) as u64;
+            let expr = dom_wait_expression(what, &needle, chunk_ms);
+            let cdp_timeout = Duration::from_millis(chunk_ms) + Duration::from_secs(2);
+            match self.call_timeout(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                }),
+                cdp_timeout,
+            ) {
+                Ok(answer) if answer.get("exceptionDetails").is_none() => {
+                    if answer["result"]["value"].as_bool() == Some(true) {
+                        return Ok(true);
+                    }
+                    if Instant::now() >= until {
+                        return Ok(false);
+                    }
+                }
+                Err(err) if is_session_dead_error(&err) => return Err(err),
+                _ => {
+                    if is_cancelled(cancel) {
+                        return Err("Cancelled.".into());
+                    }
+                    if Instant::now() >= until {
+                        return Ok(false);
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
         }
     }
 
@@ -2988,7 +2942,7 @@ impl Page {
             .state
             .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let len = st.network_logs.len();
         let skip = len.saturating_sub(limit);
         let out: Vec<Value> = st.network_logs.iter().skip(skip).cloned().collect();
@@ -3012,7 +2966,7 @@ impl Page {
                 .state
                 .0
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.pending_dialog = None;
             self.session.state.1.notify_all();
         }
@@ -3025,7 +2979,7 @@ impl Page {
             .state
             .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending_dialog
             .clone()
     }
@@ -3302,63 +3256,51 @@ impl Page {
     /// Imports cookies and matching current-origin `localStorage` entries from a
     /// `storageState` JSON payload.
     pub fn import_storage_state(&self, state: &Value) -> Result<Value, Trouble> {
-        let mut cookies_set = 0usize;
-        if let Some(cookies) = state["cookies"].as_array() {
-            if !cookies.is_empty() {
+        let cookies_set = match state["cookies"].as_array() {
+            Some(cookies) if !cookies.is_empty() => {
                 self.set_cookies(cookies)?;
-                cookies_set = cookies.len();
+                cookies.len()
             }
-        }
-
-        let mut local_storage_set = 0usize;
-        if let Some(origins) = state["origins"].as_array() {
-            if !origins.is_empty() {
-                let current_origin = self
-                    .ask("location.origin || ''")
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default();
-                if !current_origin.is_empty() && current_origin != "null" {
-                    let mut pairs: Vec<Value> = Vec::new();
-                    for entry in origins {
-                        if entry["origin"].as_str() == Some(current_origin.as_str()) {
-                            if let Some(items) = entry["localStorage"].as_array() {
-                                for item in items {
-                                    if let (Some(name), Some(value)) =
-                                        (item["name"].as_str(), item["value"].as_str())
-                                    {
-                                        pairs.push(json!({ "name": name, "value": value }));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !pairs.is_empty() {
-                        let pairs_json = Value::Array(pairs).to_string();
-                        let expr = format!(
-                            "(() => {{
-                                const items = {pairs_json};
-                                let count = 0;
-                                for (const item of items) {{
-                                    try {{
-                                        localStorage.setItem(item.name, item.value);
-                                        count++;
-                                    }} catch (_) {{}}
-                                }}
-                                return count;
-                            }})()"
-                        );
-                        local_storage_set =
-                            self.ask(&expr).ok().and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    }
-                }
-            }
-        }
-
+            _ => 0,
+        };
+        let local_storage_set = match state["origins"].as_array() {
+            Some(origins) if !origins.is_empty() => self.import_origin_local_storage(origins),
+            _ => 0,
+        };
         Ok(json!({
             "cookies_set": cookies_set,
             "local_storage_set": local_storage_set,
         }))
+    }
+
+    fn import_origin_local_storage(&self, origins: &[Value]) -> usize {
+        let current_origin = self
+            .ask("location.origin || ''")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        if current_origin.is_empty() || current_origin == "null" {
+            return 0;
+        }
+        let pairs = collect_origin_storage_pairs(origins, &current_origin);
+        if pairs.is_empty() {
+            return 0;
+        }
+        let pairs_json = Value::Array(pairs).to_string();
+        let expr = format!(
+            "(() => {{
+                const items = {pairs_json};
+                let count = 0;
+                for (const item of items) {{
+                    try {{
+                        localStorage.setItem(item.name, item.value);
+                        count++;
+                    }} catch (_) {{}}
+                }}
+                return count;
+            }})()"
+        );
+        self.ask(&expr).ok().and_then(|v| v.as_u64()).unwrap_or(0) as usize
     }
 
     /// Renders the current page to PDF bytes via CDP `Page.printToPDF`.
@@ -3412,7 +3354,7 @@ impl Page {
                 .state
                 .0
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.network_logs.iter().cloned().collect()
         };
         build_har_from_logs(&logs)
@@ -3435,7 +3377,7 @@ impl Page {
                 .state
                 .0
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.mock_rules = rules;
         }
         if empty {
@@ -3458,7 +3400,7 @@ impl Page {
                 .state
                 .0
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.mock_rules.clear();
         }
         let _ = self.call("Fetch.disable", json!({}));
@@ -4219,80 +4161,131 @@ fn collect_node_text(node: &Value, out: &mut String) {
     }
 }
 
-fn find_pierced_node(root: &Value, locator: &str) -> Option<i64> {
-    let trimmed = locator.trim();
-    enum Query<'a> {
-        Css(&'a str),
-        TextExact(&'a str),
-        TextSubstr(String),
+fn remaining_before(until: Instant) -> Option<Duration> {
+    let rem = until.checked_duration_since(Instant::now())?;
+    if rem.is_zero() {
+        None
+    } else {
+        Some(rem)
+    }
+}
+
+fn dom_wait_expression(what: Wait, needle: &str, chunk_ms: u64) -> String {
+    match what {
+        Wait::Text => format!(
+            "new Promise((resolve) => {{
+                const needle = {needle};
+                const check = () => !!(document.body && document.body.innerText.includes(needle));
+                if (check()) {{ resolve(true); return; }}
+                let done = false;
+                const finish = (ok) => {{
+                    if (done) return;
+                    done = true;
+                    observer.disconnect();
+                    clearTimeout(timer);
+                    clearInterval(poll);
+                    resolve(ok);
+                }};
+                const observer = new MutationObserver(() => {{ if (check()) finish(true); }});
+                observer.observe(document.documentElement || document, {{
+                    childList: true,
+                    subtree: true,
+                    characterData: true
+                }});
+                const poll = setInterval(() => {{ if (check()) finish(true); }}, 50);
+                const timer = setTimeout(() => finish(false), {chunk_ms});
+            }})"
+        ),
+        Wait::Selector => selector_state_wait_js(needle, SelectorState::Attached, chunk_ms),
+        Wait::SelectorState(state) => selector_state_wait_js(needle, state, chunk_ms),
+        _ => unreachable!(),
+    }
+}
+
+fn collect_origin_storage_pairs(origins: &[Value], current_origin: &str) -> Vec<Value> {
+    origins
+        .iter()
+        .filter(|entry| entry["origin"].as_str() == Some(current_origin))
+        .filter_map(|entry| entry["localStorage"].as_array())
+        .flatten()
+        .filter_map(|item| {
+            let name = item["name"].as_str()?;
+            let value = item["value"].as_str()?;
+            Some(json!({ "name": name, "value": value }))
+        })
+        .collect()
+}
+
+enum PiercedQuery<'a> {
+    Css(&'a str),
+    TextExact(&'a str),
+    TextSubstr(String),
+}
+
+impl<'a> PiercedQuery<'a> {
+    fn parse(locator: &'a str) -> Option<Self> {
+        let trimmed = locator.trim();
+        if let Some(sel) = trimmed.strip_prefix("css:") {
+            return Some(Self::Css(sel.trim()));
+        }
+        let rest = trimmed.strip_prefix("text=")?.trim();
+        let is_quoted = rest.len() >= 2
+            && ((rest.starts_with('"') && rest.ends_with('"'))
+                || (rest.starts_with('\'') && rest.ends_with('\'')));
+        if is_quoted {
+            Some(Self::TextExact(&rest[1..rest.len() - 1]))
+        } else {
+            Some(Self::TextSubstr(rest.to_ascii_lowercase()))
+        }
     }
 
-    let query = if let Some(sel) = trimmed.strip_prefix("css:") {
-        Query::Css(sel.trim())
-    } else {
-        let rest = trimmed.strip_prefix("text=")?.trim();
-        if (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
-            || (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2)
-        {
-            Query::TextExact(&rest[1..rest.len() - 1])
-        } else {
-            Query::TextSubstr(rest.to_ascii_lowercase())
+    fn matches_element(&self, node: &Value) -> bool {
+        match self {
+            Self::Css(sel) => node_matches_simple_css(node, sel),
+            Self::TextExact(expected) => {
+                let mut text = String::new();
+                collect_node_text(node, &mut text);
+                text.trim() == *expected
+            }
+            Self::TextSubstr(needle_lower) => {
+                if needle_lower.is_empty() {
+                    return false;
+                }
+                let mut text = String::new();
+                collect_node_text(node, &mut text);
+                text.to_ascii_lowercase().contains(needle_lower)
+            }
         }
-    };
+    }
+}
 
+fn push_pierced_children<'a>(node: &'a Value, stack: &mut Vec<&'a Value>) {
+    if let Some(content_doc) = node.get("contentDocument").filter(|v| v.is_object()) {
+        stack.push(content_doc);
+    }
+    if let Some(shadows) = node["shadowRoots"].as_array() {
+        stack.extend(shadows.iter().rev());
+    }
+    if let Some(children) = node["children"].as_array() {
+        stack.extend(children.iter().rev());
+    }
+}
+
+fn find_pierced_node(root: &Value, locator: &str) -> Option<i64> {
+    let query = PiercedQuery::parse(locator)?;
     let mut stack: Vec<&Value> = vec![root];
     let mut best_text_match: Option<i64> = None;
 
     while let Some(node) = stack.pop() {
-        let is_element = node["nodeType"].as_i64() == Some(1);
-        if is_element {
-            match &query {
-                Query::Css(sel) => {
-                    if node_matches_simple_css(node, sel) {
-                        if let Some(bid) = node["backendNodeId"].as_i64() {
-                            return Some(bid);
-                        }
-                    }
+        if node["nodeType"].as_i64() == Some(1) && query.matches_element(node) {
+            if let Some(bid) = node["backendNodeId"].as_i64() {
+                if matches!(query, PiercedQuery::Css(_)) {
+                    return Some(bid);
                 }
-                Query::TextExact(expected) => {
-                    let mut text = String::new();
-                    collect_node_text(node, &mut text);
-                    if text.trim() == *expected {
-                        if let Some(bid) = node["backendNodeId"].as_i64() {
-                            best_text_match = Some(bid);
-                        }
-                    }
-                }
-                Query::TextSubstr(needle_lower) => {
-                    if !needle_lower.is_empty() {
-                        let mut text = String::new();
-                        collect_node_text(node, &mut text);
-                        if text.to_ascii_lowercase().contains(needle_lower) {
-                            if let Some(bid) = node["backendNodeId"].as_i64() {
-                                best_text_match = Some(bid);
-                            }
-                        }
-                    }
-                }
+                best_text_match = Some(bid);
             }
         }
-
-        // Push shadowRoots, contentDocument, and children in reverse order for DFS.
-        if let Some(content_doc) = node.get("contentDocument") {
-            if content_doc.is_object() {
-                stack.push(content_doc);
-            }
-        }
-        if let Some(shadows) = node["shadowRoots"].as_array() {
-            for sr in shadows.iter().rev() {
-                stack.push(sr);
-            }
-        }
-        if let Some(children) = node["children"].as_array() {
-            for child in children.iter().rev() {
-                stack.push(child);
-            }
-        }
+        push_pierced_children(node, &mut stack);
     }
 
     best_text_match
