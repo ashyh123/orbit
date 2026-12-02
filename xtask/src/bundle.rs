@@ -135,16 +135,27 @@ fn team_of_hash(hash: &str, listing: &str) -> Option<String> {
 
 /// Builds and lays out a bundle. A release is left unsigned: the caller signs
 /// it, once nothing in it changes any more. `allow_stock_cef` lets a signed
-/// release have stock CEF, see [`cef_kind::check_release`].
+/// release have stock CEF, see [`cef_kind::check_release`]. When `no_build` is
+/// `true` (only valid for [`Profile::Dev`]), `cargo build` is skipped and the
+/// pre-built binaries under `profile.binaries(target)` are validated instead.
 pub fn assemble(
     profile: Profile,
     signed: bool,
     allow_stock_cef: bool,
+    no_build: bool,
     target: &Path,
 ) -> anyhow::Result<PathBuf> {
     let identity = std::env::var(sign::IDENTITY_VAR).ok();
     let signing = Signing::of(signed, identity.as_deref().filter(|id| !id.is_empty()));
-    build_binaries(profile, signed, &signing)?;
+    if no_build {
+        anyhow::ensure!(
+            profile == Profile::Dev,
+            "--no-build is only supported for the dev profile"
+        );
+        ensure_binaries_exist(&profile.binaries(target))?;
+    } else {
+        build_binaries(profile, signed, &signing)?;
+    }
     let resources = match (icon::build(target), profile) {
         (Ok(resources), _) => Some(resources),
         (Err(error), Profile::Release) => {
@@ -207,6 +218,19 @@ fn add_agent_cli(app: &Path, binaries: &Path) -> anyhow::Result<()> {
     let to = app.join("Contents/MacOS").join(AGENT_CLI);
     fs::copy(&from, &to)
         .with_context(|| format!("could not copy {} into the bundle", from.display()))?;
+    Ok(())
+}
+
+fn ensure_binaries_exist(binaries_dir: &Path) -> anyhow::Result<()> {
+    for bin in [EXECUTABLE, HELPER, AGENT_CLI] {
+        let path = binaries_dir.join(bin);
+        if !path.is_file() {
+            anyhow::bail!(
+                "missing pre-built binary {}; run `cargo build --workspace --bins` first",
+                path.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -398,5 +422,22 @@ mod tests {
         version_framework(&framework).unwrap();
         assert!(framework.join("Versions/A/Resources").is_dir());
         assert!(!framework.join("Versions/A/Versions").exists());
+    }
+
+    #[test]
+    fn no_build_requires_all_binaries_to_exist() {
+        let dir = crate::test_dir("ensure_binaries_exist");
+        let err = ensure_binaries_exist(&dir).unwrap_err().to_string();
+        assert!(err.contains(EXECUTABLE), "{err}");
+        assert!(err.contains("cargo build --workspace --bins"), "{err}");
+
+        fs::write(dir.join(EXECUTABLE), "").unwrap();
+        fs::write(dir.join(HELPER), "").unwrap();
+        let err = ensure_binaries_exist(&dir).unwrap_err().to_string();
+        assert!(err.contains(AGENT_CLI), "{err}");
+        assert!(err.contains("cargo build --workspace --bins"), "{err}");
+
+        fs::write(dir.join(AGENT_CLI), "").unwrap();
+        ensure_binaries_exist(&dir).unwrap();
     }
 }
