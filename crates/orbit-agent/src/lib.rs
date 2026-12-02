@@ -9,6 +9,7 @@
 //! - [`socket`]: the checks both ends make on the socket and on each other.
 //! - [`client`]: one connection to Orbit, for `orbit mcp` and `orbit call`.
 //! - [`mcp`] and [`tools`]: the MCP server, and the tools it offers.
+//! - [`scope`]: the guardrails an agent may declare for itself.
 
 #[cfg(unix)]
 pub mod client;
@@ -19,6 +20,7 @@ pub mod install;
 #[cfg(unix)]
 pub mod mcp;
 pub mod protocol;
+pub mod scope;
 #[cfg(all(unix, feature = "script"))]
 pub mod script;
 #[cfg(unix)]

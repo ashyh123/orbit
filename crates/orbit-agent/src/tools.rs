@@ -18,6 +18,9 @@ pub struct Tool {
     pub input: fn() -> Value,
     /// It only looks; it changes nothing in the browser.
     pub read_only: bool,
+    /// What a call of it does, as an agent's `read_only` workspace judges
+    /// it: see [`Effect`].
+    pub effect: Effect,
     /// It may wait for the person to answer a question, which takes as long
     /// as it takes.
     pub asks_the_person: bool,
@@ -65,6 +68,51 @@ pub const SCRIPT_DESCRIPTION: &str = concat!(
     "API:\n",
     include_str!("script/sdk.d.ts"),
 );
+
+/// What a tool does to the browser, as a workspace opened with
+/// `read_only: true` judges it. The one place each tool is classified, so
+/// the guard and the tool list cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Only looks at pages, tabs, downloads or Orbit's state (it may write
+    /// what it saw to a local file, as `screenshot` or `pdf` do).
+    Reads,
+    /// Goes to an address. Allowed in a read-only workspace; held to the
+    /// workspace's `allowed_domains`.
+    Navigates,
+    /// Manages the agent's own workspace or session, or runs other tools,
+    /// each of which is judged on its own as it reaches Orbit (`batch`,
+    /// `script`).
+    Manages,
+    /// Changes a page, the browser, or what a site sees.
+    Acts,
+    /// Reads when `param` (or `default` when it is left out) is one of
+    /// `reads`; acts otherwise.
+    ReadsWhen {
+        param: &'static str,
+        default: Option<&'static str>,
+        reads: &'static [&'static str],
+    },
+}
+
+impl Tool {
+    /// Whether a call of this tool with `args` acts, so a read-only
+    /// workspace refuses it.
+    pub fn acts(&self, args: &Value) -> bool {
+        match self.effect {
+            Effect::Reads | Effect::Navigates | Effect::Manages => false,
+            Effect::Acts => true,
+            Effect::ReadsWhen {
+                param,
+                default,
+                reads,
+            } => {
+                let given = args.get(param).and_then(Value::as_str).or(default);
+                !given.is_some_and(|value| reads.contains(&value))
+            }
+        }
+    }
+}
 
 /// The tool called `name`.
 pub fn find(name: &str) -> Option<&'static Tool> {
@@ -160,11 +208,23 @@ pub static TOOLS: &[Tool] = &[
                         "description": "Profile isolation mode for the space."
                     },
                     "source_space_id": { "type": "string", "description": "Source space id to clone when `profile_mode` is \"clone_space\"." },
+                    "allowed_domains": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "Optional opt-in guardrail: hosts your tabs may go to, such as [\"example.com\"] (subdomains included). Once set, it holds for the rest of this connection (and for its task_id), and navigation elsewhere is refused. Omit for no limit."
+                    },
+                    "read_only": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Optional opt-in guardrail: refuse every tool that acts on a page or the browser (click, type, eval, cookies set, ...) for the rest of this connection, leaving reading and navigating."
+                    },
                 }),
                 &["url"],
             )
         },
         read_only: false,
+        effect: Effect::Navigates,
         asks_the_person: false,
     },
     Tool {
@@ -173,6 +233,7 @@ pub static TOOLS: &[Tool] = &[
         description: "The tabs in your window. Each has an id, a title, an address, whether it is loading, and which one shows.",
         input: || object(json!({}), &[]),
         read_only: true,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -190,6 +251,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Navigates,
         asks_the_person: false,
     },
     Tool {
@@ -198,6 +260,7 @@ pub static TOOLS: &[Tool] = &[
         description: "Closes any tab in the active Space.",
         input: || object(json!({ "tab": tab() }), &["tab"]),
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -218,6 +281,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: true,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -226,6 +290,7 @@ pub static TOOLS: &[Tool] = &[
         description: "The page's visible text, for reading.",
         input: || object(json!({ "tab": tab() }), &[]),
         read_only: true,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -249,6 +314,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -272,6 +338,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -294,6 +361,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -313,6 +381,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -334,6 +403,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -353,6 +423,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -373,6 +444,11 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: true,
+        effect: Effect::ReadsWhen {
+            param: "for",
+            default: None,
+            reads: &["load", "text", "url", "selector", "networkidle"],
+        },
         asks_the_person: false,
     },
     Tool {
@@ -394,6 +470,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: true,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -423,6 +500,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Manages,
         asks_the_person: false,
     },
     Tool {
@@ -440,6 +518,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -460,6 +539,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -477,6 +557,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: true,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -522,6 +603,11 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("list"),
+            reads: &["list", "body", "har"],
+        },
         asks_the_person: false,
     },
     Tool {
@@ -539,6 +625,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -547,6 +634,7 @@ pub static TOOLS: &[Tool] = &[
         description: "Lists all of the person's spaces (including private windows), all open to agents by default, and which one your window is in.",
         input: || object(json!({}), &[]),
         read_only: true,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -563,6 +651,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Manages,
         asks_the_person: false,
     },
     Tool {
@@ -582,6 +671,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Manages,
         asks_the_person: false,
     },
     Tool {
@@ -599,6 +689,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -617,6 +708,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -633,6 +725,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: true,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -651,6 +744,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -678,6 +772,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -701,6 +796,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -717,6 +813,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Manages,
         asks_the_person: false,
     },
     Tool {
@@ -732,6 +829,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: true,
+        effect: Effect::Reads,
         asks_the_person: true,
     },
     Tool {
@@ -750,6 +848,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Manages,
         asks_the_person: false,
     },
     Tool {
@@ -767,6 +866,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -802,6 +902,11 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: None,
+            reads: &["get", "export_state"],
+        },
         asks_the_person: false,
     },
     Tool {
@@ -821,6 +926,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Reads,
         asks_the_person: false,
     },
     Tool {
@@ -837,6 +943,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Acts,
         asks_the_person: false,
     },
     Tool {
@@ -865,6 +972,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Manages,
         asks_the_person: false,
     },
     Tool {
@@ -888,6 +996,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
+        effect: Effect::Manages,
         asks_the_person: false,
     },
 ];
@@ -922,6 +1031,130 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_tool_is_classified_for_read_only_workspaces() {
+        assert_eq!(TOOLS.len(), 38, "a tool was added or removed");
+        let reads = |tool: &Tool| !tool.acts(&json!({}));
+        let classified: Vec<(&str, Effect)> = TOOLS.iter().map(|t| (t.name, t.effect)).collect();
+        for (name, effect) in &classified {
+            let tool = find(name).unwrap();
+            match effect {
+                // An `Effect` that depends on a parameter names one the
+                // schema has, and values its enum offers.
+                Effect::ReadsWhen {
+                    param,
+                    default,
+                    reads: values,
+                } => {
+                    let schema = (tool.input)();
+                    let property = &schema["properties"][param];
+                    let offered: Vec<&str> = property["enum"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{name}.{param} has no enum"))
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    for value in values.iter().chain(default.iter()) {
+                        assert!(offered.contains(value), "{name}.{param} has no {value:?}");
+                    }
+                    if let Some(default) = default {
+                        assert_eq!(property["default"], *default, "{name}.{param}");
+                    }
+                    // Values that are not reads act.
+                    for value in offered.iter().filter(|value| !values.contains(value)) {
+                        let mut args = serde_json::Map::new();
+                        args.insert(param.to_string(), json!(value));
+                        assert!(tool.acts(&Value::Object(args)), "{name} {value}");
+                    }
+                }
+                Effect::Acts => assert!(!reads(tool), "{name}"),
+                Effect::Reads | Effect::Navigates | Effect::Manages => {
+                    assert!(reads(tool), "{name}")
+                }
+            }
+            // MCP's read-only hint never claims a tool that acts only looks.
+            if tool.read_only {
+                assert!(
+                    matches!(effect, Effect::Reads | Effect::ReadsWhen { .. }),
+                    "{name} is hinted read-only but is {effect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_refuses_what_acts_and_leaves_what_reads() {
+        let acts = |name: &str, args: Value| find(name).unwrap().acts(&args);
+        for name in [
+            "click",
+            "type",
+            "paste",
+            "select",
+            "press",
+            "mouse",
+            "drag_and_drop",
+            "upload",
+            "eval",
+            "fetch",
+            "cdp",
+            "dialog",
+            "close_tab",
+            "set_audio_muted",
+        ] {
+            assert!(acts(name, json!({})), "{name}");
+        }
+        for name in [
+            "snapshot",
+            "read",
+            "screenshot",
+            "tabs",
+            "console",
+            "network",
+            "pdf",
+            "downloads",
+            "wait_for_download",
+            "spaces",
+            "wait_for_control",
+            "scroll",
+            "hover",
+            "open",
+            "navigate",
+            "batch",
+            "script",
+            "hand_off",
+            "release",
+            "task",
+            "take_over",
+            "switch_space",
+        ] {
+            assert!(!acts(name, json!({})), "{name}");
+        }
+        assert!(!acts("network", json!({ "action": "har" })));
+        assert!(acts("network", json!({ "action": "mock" })));
+        assert!(acts("network", json!({ "action": "block" })));
+        assert!(acts("network", json!({ "action": "clear_rules" })));
+        assert!(!acts("cookies", json!({ "action": "get" })));
+        assert!(!acts("cookies", json!({ "action": "export_state" })));
+        for action in ["set", "delete", "clear", "import_state"] {
+            assert!(acts("cookies", json!({ "action": action })), "{action}");
+        }
+        // Left out, a required action is judged as acting.
+        assert!(acts("cookies", json!({})));
+        assert!(!acts("wait", json!({ "for": "load" })));
+        // A predicate is JavaScript the page runs.
+        assert!(acts("wait", json!({ "for": "function" })));
+    }
+
+    #[test]
+    fn open_takes_the_guardrails() {
+        let schema = (find("open").unwrap().input)();
+        assert_eq!(schema["properties"]["allowed_domains"]["type"], "array");
+        assert_eq!(schema["properties"]["allowed_domains"]["minItems"], 1);
+        assert_eq!(schema["properties"]["read_only"]["type"], "boolean");
+        assert_eq!(schema["properties"]["read_only"]["default"], false);
+        assert_eq!(schema["required"], json!(["url"]));
     }
 
     #[test]
