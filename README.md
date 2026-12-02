@@ -75,6 +75,12 @@ orbit run [-e <code> | <file>] [options]   # run a JavaScript workflow (--sessio
 orbit session <list | close <id>>          # manage persistent script sessions
 orbit call <tool> [json]                   # single agent tool call
 orbit tools                                # list MCP agent tools
+orbit install-cli [--path <dest>] [--uninstall] [--json]   # symlink `orbit` into PATH
+orbit setup-mcp [--client <name>] [--dry-run] [--json]     # configure Claude Code, Cursor, Antigravity, Codex, Gemini CLI, Windsurf
+orbit skill [--json]                       # print the built-in Orbit Browser SKILL.md
+orbit install-skill [--dir <path>] [--client <name>]       # install SKILL.md for agent clients
+orbit doctor [--json]                      # check CLI, sockets, sessions, and MCP setup
+orbit status [--json]                      # show live Orbit Browser & agent status
 orbit import list [--data-path <dir>]      # list detected browsers and profiles (uses cli.sock; no Agents switch needed)
 orbit import --browser <name> [...]        # import cookies, bookmarks, history, extensions
 ```

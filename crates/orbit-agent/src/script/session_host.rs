@@ -33,6 +33,7 @@ pub struct SessionInfo {
     pub id: String,
     pub pid: u32,
     pub socket: PathBuf,
+    pub log: PathBuf,
 }
 
 /// Computes the deterministic Unix socket path for `session_id` beside `orbit_socket`.
@@ -89,6 +90,11 @@ fn short_folder() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|folder| !folder.is_empty())
         .map(PathBuf::from)
+}
+
+/// Returns the stderr log file path corresponding to a session socket path.
+pub fn log_path_for(sock_path: &Path) -> PathBuf {
+    sock_path.with_extension("log")
 }
 
 fn meta_path_for(sock_path: &Path) -> PathBuf {
@@ -191,6 +197,10 @@ fn spawn_session_host(orbit_socket: &Path, session_id: &str) -> Result<(), Error
             )
         })?;
     }
+    let sock_path = session_socket_path(orbit_socket, session_id);
+    let log_path = log_path_for(&sock_path);
+    let stderr = open_session_log(&log_path).map_or_else(|_| Stdio::null(), Stdio::from);
+
     let exe = std::env::current_exe().map_err(|err| {
         Error::new(
             code::FAILED,
@@ -203,7 +213,7 @@ fn spawn_session_host(orbit_socket: &Path, session_id: &str) -> Result<(), Error
         .env(SOCKET_OVERRIDE, orbit_socket)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .map_err(|err| {
             Error::new(
@@ -212,6 +222,14 @@ fn spawn_session_host(orbit_socket: &Path, session_id: &str) -> Result<(), Error
             )
         })?;
     Ok(())
+}
+
+fn open_session_log(log_path: &Path) -> io::Result<fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(log_path)
 }
 
 fn wait_for_session_socket(sock_path: &Path, timeout: Duration) -> Result<UnixStream, Error> {
@@ -705,10 +723,13 @@ pub fn list_sessions(orbit_socket: &Path) -> Vec<SessionInfo> {
                 continue;
             };
             if pid_is_alive(pid) {
+                let socket_path = PathBuf::from(socket);
+                let log = log_path_for(&socket_path);
                 sessions.push(SessionInfo {
                     id: id.to_string(),
                     pid,
-                    socket: PathBuf::from(socket),
+                    socket: socket_path,
+                    log,
                 });
             }
         }
@@ -806,6 +827,7 @@ mod tests {
         assert_eq!(listed[0].id, session_id);
         assert_eq!(listed[0].pid, std::process::id());
         assert_eq!(listed[0].socket, sess_sock);
+        assert_eq!(listed[0].log, log_path_for(&sess_sock));
 
         // Call 1: define a variable and call mock Orbit `echo`.
         let out1 = run_in_session(
@@ -857,5 +879,20 @@ mod tests {
 
         assert!(!sess_sock.exists());
         assert!(!sess_meta.exists());
+    }
+
+    #[test]
+    fn log_path_and_permissions_are_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = Folder::new("sess-log");
+        let sock = folder.0.join("orbit-js-0123456789abcdef.sock");
+        let log = log_path_for(&sock);
+        assert_eq!(log, folder.0.join("orbit-js-0123456789abcdef.log"));
+
+        let file = open_session_log(&log).unwrap();
+        drop(file);
+        let mode = fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

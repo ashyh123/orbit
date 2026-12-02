@@ -1,0 +1,260 @@
+#![cfg(unix)]
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::{json, Value};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str, base: Option<&Path>) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = base
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = root.join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_orbit(args: &[&str], env_overrides: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit"));
+    cmd.args(args);
+    for (key, value) in env_overrides {
+        cmd.env(key, value);
+    }
+    cmd.output().expect("run orbit binary")
+}
+
+fn run_orbit_json(args: &[&str], env_overrides: &[(&str, &str)]) -> Value {
+    let out = run_orbit(args, env_overrides);
+    assert!(
+        out.status.success(),
+        "orbit {:?} failed: stdout={} stderr={}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("parse orbit json stdout")
+}
+
+fn handle_mock_cli_conn(stream: std::os::unix::net::UnixStream, version: &str) {
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut writer = writer_stream;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let req: Value = serde_json::from_str(line.trim()).expect("valid request json");
+        let method = req["method"].as_str().unwrap_or_default();
+        let result = match method {
+            "hello" => json!({ "protocol": 1, "orbit": version, "channel": "cli" }),
+            "status" => json!({
+                "orbit": version,
+                "protocol": 1,
+                "agents_enabled": true,
+                "agents_quiet": true,
+                "windows": 1,
+                "active_agents": 1,
+                "active_tasks": 1
+            }),
+            _ => json!({}),
+        };
+        let reply = json!({ "id": req["id"], "result": result });
+        let _ = writeln!(writer, "{reply}");
+        let _ = writer.flush();
+        line.clear();
+    }
+}
+
+#[test]
+fn skill_and_install_skill_round_trip() {
+    let home = TempDir::new("orbit-dx-skill", None);
+    let home_str = home.path().to_str().expect("utf8 home");
+    let env = [("HOME", home_str)];
+
+    let payload = run_orbit_json(&["skill", "--json"], &env);
+    assert_eq!(payload["name"], "orbit-browser");
+    assert!(payload["content"]
+        .as_str()
+        .is_some_and(|text| text.contains("name: orbit-browser")));
+
+    let dest_dir = home.path().join("custom-skills");
+    let dest_str = dest_dir.to_str().expect("utf8 dest");
+    let installed = run_orbit_json(&["install-skill", "--dir", dest_str, "--json"], &env);
+    assert_eq!(installed[0]["action"], "installed");
+
+    let skill_file = dest_dir.join("orbit-browser").join("SKILL.md");
+    assert!(skill_file.is_file());
+
+    let uninstalled = run_orbit_json(
+        &["install-skill", "--dir", dest_str, "--uninstall", "--json"],
+        &env,
+    );
+    assert_eq!(uninstalled[0]["action"], "uninstalled");
+    assert!(!skill_file.exists());
+}
+
+#[test]
+fn install_cli_and_setup_mcp_isolated() {
+    let home = TempDir::new("orbit-dx-setup", None);
+    let home_str = home.path().to_str().expect("utf8 home");
+    let bin_dir = home.path().join("bin");
+    let link_path = bin_dir.join("orbit");
+    let link_str = link_path.to_str().expect("utf8 link");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let env = [("HOME", home_str), ("PATH", path_env.as_str())];
+
+    let inst = run_orbit_json(
+        &[
+            "install-cli",
+            "--source",
+            env!("CARGO_BIN_EXE_orbit"),
+            "--path",
+            link_str,
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(inst["action"], "installed");
+    assert_eq!(inst["inPath"], true);
+    assert!(fs::symlink_metadata(&link_path)
+        .expect("symlink metadata")
+        .file_type()
+        .is_symlink());
+
+    let _dry = run_orbit_json(
+        &[
+            "setup-mcp",
+            "--client",
+            "all",
+            "--command",
+            link_str,
+            "--dry-run",
+            "--json",
+        ],
+        &env,
+    );
+    assert!(!home.path().join(".claude.json").exists());
+    assert!(!home.path().join(".codex").join("config.toml").exists());
+
+    let setup = run_orbit_json(
+        &[
+            "setup-mcp",
+            "--client",
+            "all",
+            "--command",
+            link_str,
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(setup.as_array().map(Vec::len), Some(6));
+    assert!(home.path().join(".claude.json").is_file());
+    let codex_toml =
+        fs::read_to_string(home.path().join(".codex").join("config.toml")).expect("codex toml");
+    assert!(codex_toml.contains("[mcp_servers.orbit]"));
+
+    let _unsetup = run_orbit_json(
+        &["setup-mcp", "--client", "all", "--uninstall", "--json"],
+        &env,
+    );
+    let codex_after =
+        fs::read_to_string(home.path().join(".codex").join("config.toml")).expect("codex toml");
+    assert!(!codex_after.contains("[mcp_servers.orbit]"));
+
+    let _uninst = run_orbit_json(
+        &["install-cli", "--path", link_str, "--uninstall", "--json"],
+        &env,
+    );
+    assert!(!link_path.exists());
+}
+
+#[test]
+fn doctor_and_status_against_mock_cli_socket() {
+    let base = TempDir::new("orbit-dx-doc", Some(Path::new("/tmp")));
+    let base_str = base.path().to_str().expect("utf8 base");
+    let cli_sock = base.path().join("cli.sock");
+    let agent_sock = base.path().join("agent.sock");
+    fs::write(&agent_sock, b"").expect("create dummy agent sock");
+    fs::set_permissions(&agent_sock, fs::Permissions::from_mode(0o600)).expect("chmod agent sock");
+
+    let skill_info = run_orbit_json(&["skill", "--json"], &[("HOME", base_str)]);
+    let version = skill_info["version"]
+        .as_str()
+        .expect("version string")
+        .to_string();
+
+    let listener = UnixListener::bind(&cli_sock).expect("bind mock cli socket");
+    fs::set_permissions(&cli_sock, fs::Permissions::from_mode(0o600)).expect("chmod cli sock");
+    listener.set_nonblocking(true).expect("set nonblocking");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    handle_mock_cli_conn(stream, &version);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let cli_sock_str = cli_sock.to_str().expect("utf8 cli sock");
+    let agent_sock_str = agent_sock.to_str().expect("utf8 agent sock");
+    let env = [
+        ("HOME", base_str),
+        ("ORBIT_DEV_CLI_SOCKET", cli_sock_str),
+        ("ORBIT_DEV_AGENT_SOCKET", agent_sock_str),
+    ];
+
+    let doc = run_orbit_json(&["doctor", "--json"], &env);
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["orbit_running"], true);
+    assert_eq!(doc["orbit_status"]["active_agents"], 1);
+
+    let st = run_orbit_json(&["status", "--json"], &env);
+    assert_eq!(st["orbit_status"]["windows"], 1);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

@@ -19,9 +19,21 @@ not exist.
   - `orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
     runs programmable JavaScript workflows in the embedded QuickJS-NG
     (`rquickjs`) runtime;
-  - `orbit session <list | close <id>>`: manages persistent script sessions;
+  - `orbit session <list | close <id>>`: manages persistent script sessions
+    (with `0600` stderr logging to `<session-socket>.log`);
   - `orbit call <tool> [json]` and `orbit tools`: single-shot tool calls and
     tool listing;
+  - `orbit install-cli [--path <dest>] [--uninstall] [--json]`: symlinks
+    `orbit` into `/usr/local/bin` or `~/.local/bin` (also exposed in
+    Settings › Agents);
+  - `orbit setup-mcp [--client <name>] [--command <path>] [--dry-run] [--uninstall] [--json]`:
+    auto-detects and configures Claude Code, Cursor, Antigravity, Codex, Gemini
+    CLI, and Windsurf with `.bak` backups;
+  - `orbit skill [--json]` and `orbit install-skill [--dir <path>] [--client <claude|agents|codex|all>] [--uninstall] [--json]`:
+    outputs or installs the built-in `orbit-browser` `SKILL.md`;
+  - `orbit doctor [--json]` and `orbit status [--json]`: checks CLI/PATH,
+    `cli.sock` `status` RPC, `agent.sock` `0600` permissions, active script
+    sessions, and MCP client configs;
   - `orbit import list` / `orbit import --browser <name> [...]`: multi-browser
     profile and cookie/bookmark/history/extension import over a separate
     `cli.sock`;

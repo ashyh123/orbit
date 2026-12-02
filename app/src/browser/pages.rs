@@ -186,6 +186,7 @@ fn send_settings(error: Option<String>, cx: &App) {
             "spaces": space_choices(cx),
             "agentSpaces": crate::agent::space_levels(cx),
             "agentTool": crate::agent::tool_path(),
+            "agentCli": orbit_agent::install::cli_install_status().to_json(),
             "error": error,
         }),
         cx,
@@ -290,6 +291,14 @@ fn on_page_request(request: &Value, cx: &mut App) {
         ("settings", "set") => change_setting(request, cx),
         ("settings", "agent-access") => {
             let error = crate::agent::set_space_level(request, cx).err();
+            send_settings(error, cx);
+        }
+        ("settings", "agent-cli-install") => {
+            let error = orbit_agent::install::install_cli(None, None).err();
+            send_settings(error, cx);
+        }
+        ("settings", "agent-cli-uninstall") => {
+            let error = orbit_agent::install::uninstall_cli(None).err();
             send_settings(error, cx);
         }
         ("settings", "pick-downloads") => pick_downloads_folder(cx),

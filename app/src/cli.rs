@@ -128,7 +128,7 @@ fn immediate_reply_with_verify(request: &Request, verify_enabled: bool) -> Optio
                 ))
             }
         }
-        "import_list" | "import_run" => None,
+        "import_list" | "import_run" | "status" => None,
         "dev_verify_state"
         | "dev_verify_open_in_normal"
         | "dev_verify_toggle_overview"
@@ -156,6 +156,7 @@ fn handle_request(request: Request, replies: Replies, cx: &mut App) {
     match request.method.as_str() {
         "import_list" => handle_import_list(request, replies, cx),
         "import_run" => handle_import_run(request, replies, cx),
+        "status" => send_reply(&replies, handle_status(&request, cx)),
         "dev_verify_state" if dev_verify_enabled() => {
             send_reply(&replies, handle_dev_verify_state(&request, cx))
         }
@@ -173,6 +174,41 @@ fn handle_request(request: Request, replies: Replies, cx: &mut App) {
         }
         _ => {}
     }
+}
+
+fn handle_status(request: &Request, cx: &App) -> Reply {
+    let settings = crate::settings::current();
+    let windows = cx.windows();
+    let mut active_agents = 0usize;
+    let mut active_tasks = 0usize;
+    for window in &windows {
+        if let Some(browser) = window.downcast::<BrowserWindow>() {
+            if let Ok(this) = browser.read(cx) {
+                for (_, _, ownership, _, created_for_task) in this.all_spaces_info() {
+                    if ownership.as_str() != "user" {
+                        active_agents += 1;
+                        if created_for_task {
+                            active_tasks += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Reply::ok(
+        request.id,
+        json!({
+            "orbit": env!("CARGO_PKG_VERSION"),
+            "protocol": PROTOCOL,
+            "agents_enabled": settings.agents,
+            "agents_quiet": settings.agents_quiet,
+            "agent_socket": protocol::socket_path().map(|p| p.display().to_string()),
+            "cli_socket": socket_path().map(|p| p.display().to_string()),
+            "windows": windows.len(),
+            "active_agents": active_agents,
+            "active_tasks": active_tasks,
+        }),
+    )
 }
 
 fn handle_dev_verify_state(request: &Request, cx: &App) -> Reply {
@@ -679,8 +715,8 @@ mod tests {
         let err = immediate_reply(&unknown).unwrap().outcome.unwrap_err();
         assert_eq!(err.code, code::UNKNOWN_METHOD);
 
-        // Async CLI methods are deferred to their handlers.
-        for deferred in ["import_list", "import_run"] {
+        // Async/deferred CLI methods are dispatched to their handlers.
+        for deferred in ["import_list", "import_run", "status"] {
             let req = Request {
                 id: 4,
                 method: deferred.into(),
