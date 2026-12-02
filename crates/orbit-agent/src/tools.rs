@@ -51,6 +51,21 @@ impl Tool {
     }
 }
 
+/// The `script` tool's description: how to use it, then the whole script API
+/// as TypeScript declarations (`script/sdk.d.ts`, checked against `sdk.js`).
+pub const SCRIPT_DESCRIPTION: &str = concat!(
+    "Runs JavaScript in Orbit's embedded QuickJS-NG runtime, so one call can do a whole multi-step browser task ",
+    "(await, if/else, loops, try/catch, Promise.all) instead of one tool call per step. ",
+    "The code is the body of an async function: `return` a value, or end with a bare expression, and it comes back as JSON; ",
+    "console.log lines come back as logs. Keep the result small: JSON over 32 KB is cut off, so filter inside the script. ",
+    "If the script throws or times out, the error names the failing line and the orbit calls that finished first. ",
+    "With `session`, top-level const/let/var/function and Page handles persist across calls; `reset` starts it over. ",
+    "This is not a page: there is no DOM, window or global fetch here; use page.eval and page.fetch.\n",
+    "Typical: const p = await orbit.open(url); const s = await p.snapshot(); await p.click(findRef(s, \"Sign in\")); return await p.read();\n",
+    "API:\n",
+    include_str!("script/sdk.d.ts"),
+);
+
 /// The tool called `name`.
 pub fn find(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.name == name)
@@ -722,7 +737,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "script",
         title: "Run JavaScript workflow",
-        description: "Runs programmable JavaScript (top-level await, if/else, loops, Promise.all, orbit.*, Page, findRef, sleep, fs) in Orbit's fast embedded QuickJS-NG runtime, optionally persisting variables and Page handles across calls with session.",
+        description: SCRIPT_DESCRIPTION,
         input: || {
             object(
                 json!({
@@ -1299,6 +1314,101 @@ mod tests {
         assert_eq!(
             hand_off_schema["properties"]["non_blocking"]["default"],
             false
+        );
+    }
+
+    /// Every name called like a function in `text` (`name(` or `name<`…`>(`),
+    /// ignoring `//` comments.
+    fn called_names(text: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        for line in text.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            let bytes = code.as_bytes();
+            let mut start = None;
+            for (i, &b) in bytes.iter().enumerate() {
+                let ident = b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+                match (ident, start) {
+                    (true, None) => start = Some(i),
+                    (false, Some(s)) => {
+                        if b == b'(' && !bytes[s].is_ascii_digit() {
+                            names.push(code[s..i].to_string());
+                        }
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        names
+    }
+
+    /// Whether `sdk.js` defines `name` as a method, a function or a global.
+    fn sdk_defines(sdk: &str, name: &str) -> bool {
+        sdk.lines().any(|line| {
+            let line = line.trim_start();
+            let line = line.strip_prefix("async ").unwrap_or(line);
+            line.starts_with(&format!("{name}("))
+                || line.starts_with(&format!("{name}: ("))
+                || line.starts_with(&format!("{name}: function"))
+                || line.contains(&format!("globalThis.{name} = "))
+        })
+    }
+
+    /// The methods `sdk.js` defines at four spaces in, between `from` and `to`:
+    /// the members of the `Page` class or of the `orbit` object.
+    fn sdk_members(sdk: &str, from: &str, to: &str) -> Vec<String> {
+        let start = sdk.find(from).unwrap();
+        let end = start + sdk[start..].find(to).unwrap();
+        sdk[start..end]
+            .lines()
+            .filter_map(|line| {
+                let member = line.strip_prefix("    ")?;
+                if member.starts_with(' ') {
+                    return None;
+                }
+                let member = member.strip_prefix("async ").unwrap_or(member);
+                let name = &member[..member.find('(')?];
+                (!name.is_empty()
+                    && name != "constructor"
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                .then(|| name.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_script_api_declaration_matches_the_sdk() {
+        let sdk = include_str!("script/sdk.js");
+        let declaration = include_str!("script/sdk.d.ts");
+        let declared: HashSet<String> = called_names(declaration).into_iter().collect();
+        assert!(declared.len() > 60, "parsed only {declared:?}");
+        for name in &declared {
+            assert!(
+                sdk_defines(sdk, name),
+                "sdk.d.ts declares {name}(), which sdk.js does not define"
+            );
+        }
+        let page = sdk_members(sdk, "class Page {", "globalThis.Page = Page;");
+        let orbit = sdk_members(sdk, "globalThis.orbit = {", "})();");
+        assert!(page.len() > 50 && orbit.len() > 10, "{page:?} {orbit:?}");
+        for name in page.iter().chain(&orbit) {
+            assert!(
+                declared.contains(name),
+                "sdk.js defines {name}(), which sdk.d.ts does not declare"
+            );
+        }
+    }
+
+    #[test]
+    fn the_script_description_carries_the_api_and_stays_compact() {
+        let script = find("script").unwrap();
+        assert!(script.description.contains("declare class Page"));
+        assert!(script.description.contains("declare const orbit"));
+        // Roughly 1.5k tokens at ~3.5 bytes a token for dense code.
+        assert!(
+            script.description.len() < 5_500,
+            "the script description grew to {} bytes",
+            script.description.len()
         );
     }
 }
