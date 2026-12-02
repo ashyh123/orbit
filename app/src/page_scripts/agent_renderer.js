@@ -1575,7 +1575,27 @@
       } catch (_) {}
     }
 
-    return { ok: true };
+    // Read the value back so the agent hears when the field didn't take the
+    // text (a time or date input given text it can't parse stays empty).
+    let kind;
+    let type = '';
+    let value;
+    try {
+      if (editable) {
+        kind = 'editable';
+        value = readEditableText(el);
+      } else if (tag === 'TEXTAREA') {
+        kind = 'textarea';
+        value = (getTextAreaValue ? call(getTextAreaValue, el) : '') || '';
+      } else {
+        kind = 'input';
+        type = lower((getInputType ? call(getInputType, el) : '') || getAttr(el, 'type') || 'text');
+        value = (getInputValue ? call(getInputValue, el) : '') || '';
+      }
+    } catch (_) {
+      return { ok: true };
+    }
+    return { ok: true, kind: kind, type: type, value: typeof value === 'string' ? value : '' };
   }
 
   // --- Op 5: select ---
