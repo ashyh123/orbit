@@ -272,7 +272,7 @@ never trusting external clients over the socket:
 
 MCP clients expose these as `mcp__orbit__<name>`. `tab` is optional on most
 tools and defaults to the active tab in the agent window (tab ids look like
-`w2-t14`). `then_snapshot` (default `false`) is supported on `click`, `type`,
+`t14`, as `open` and `tabs` return them). `then_snapshot` (default `false`) is supported on `click`, `type`,
 `press`, `scroll`, `select`, `upload`, `mouse`, `drag_and_drop`, and `batch`
 to return a fresh snapshot in the same round trip. `click`, `type`, `select`,
 and `hover` accept either a snapshot `ref` or a direct semantic `locator`

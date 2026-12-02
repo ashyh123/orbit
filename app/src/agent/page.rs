@@ -32,6 +32,9 @@ const MAX_LOGS: usize = 200;
 const MAX_INFLIGHT_META: usize = 500;
 /// How long `settle_after_action` waits to see if an action triggered navigation.
 const SETTLE_DETECT: Duration = Duration::from_millis(15);
+/// How long `settle_after_action` waits for a requested main-frame navigation
+/// (form submit, script) to start loading before giving up on it.
+const PENDING_NAV_GRACE: Duration = Duration::from_secs(1);
 /// How long `Wait::NetworkIdle` requires zero inflight requests.
 const NETWORK_IDLE_QUIET: Duration = Duration::from_millis(300);
 
@@ -137,6 +140,14 @@ struct TabState {
     nav_seq: u64,
     load_seq: u64,
     loader_id: Option<String>,
+    /// Id of the main frame, learned from `Page.getFrameTree` or a
+    /// main-frame `Page.frameNavigated`.
+    main_frame_id: Option<String>,
+    /// URL of the main frame's latest committed navigation.
+    main_url: Option<String>,
+    /// Set when the main frame asked to navigate (form submit, script,
+    /// link) and that navigation has not committed or stopped yet.
+    pending_nav: Option<String>,
     inflight: HashSet<String>,
     inflight_meta: HashMap<String, InflightMeta>,
     last_inflight_empty: Instant,
@@ -157,6 +168,9 @@ impl TabState {
             nav_seq: 0,
             load_seq: 0,
             loader_id: None,
+            main_frame_id: None,
+            main_url: None,
+            pending_nav: None,
             inflight: HashSet::new(),
             inflight_meta: HashMap::new(),
             last_inflight_empty: Instant::now(),
@@ -170,6 +184,21 @@ impl TabState {
         }
     }
 
+    /// Whether `frame_id` names the main frame. Unknown main frame ids count
+    /// as not main, so subframe activity never reads as the page moving.
+    fn is_main_frame(&self, frame_id: Option<&str>) -> bool {
+        matches!((frame_id, self.main_frame_id.as_deref()), (Some(f), Some(m)) if f == m)
+    }
+
+    /// Records that the main frame started a navigation that has not
+    /// committed yet. Bumps `nav_seq` so `settle_after_action` notices it even
+    /// before `Page.frameStartedLoading` arrives (form submissions and script
+    /// navigations start a task later than the click that caused them).
+    fn note_requested_navigation(&mut self, url: &str) {
+        self.nav_seq = self.nav_seq.wrapping_add(1);
+        self.pending_nav = Some(url.to_string());
+    }
+
     /// Updates tab state from one DevTools event. Returns `true` if waiters on
     /// the condition variable should be notified.
     fn apply_event(&mut self, event: &Event) -> bool {
@@ -181,7 +210,25 @@ impl TabState {
             "Page.frameStoppedLoading" | "Page.loadEventFired" => {
                 self.loading = false;
                 self.load_seq = self.load_seq.wrapping_add(1);
+                // A requested navigation that never commits (204, download,
+                // cancelled) ends with the main frame stopping.
+                let frame_id = event.params.get("frameId").and_then(Value::as_str);
+                if event.method == "Page.loadEventFired" || self.is_main_frame(frame_id) {
+                    self.pending_nav = None;
+                }
                 true
+            }
+            "Page.frameRequestedNavigation" => {
+                let frame_id = event.params.get("frameId").and_then(Value::as_str);
+                let disposition = event.params.get("disposition").and_then(Value::as_str);
+                let here = disposition.is_none_or(|d| d == "currentTab");
+                if here && self.is_main_frame(frame_id) {
+                    let url = event.params["url"].as_str().unwrap_or_default();
+                    self.note_requested_navigation(url);
+                    true
+                } else {
+                    false
+                }
             }
             "Page.frameNavigated" => {
                 let frame = &event.params["frame"];
@@ -189,8 +236,19 @@ impl TabState {
                 if is_main {
                     self.nav_seq = self.nav_seq.wrapping_add(1);
                     self.last_file_chooser = None;
+                    self.pending_nav = None;
                     if let Some(loader) = frame.get("loaderId").and_then(Value::as_str) {
                         self.loader_id = Some(loader.to_string());
+                    }
+                    if let Some(id) = frame.get("id").and_then(Value::as_str) {
+                        self.main_frame_id = Some(id.to_string());
+                    }
+                    if let Some(url) = frame.get("url").and_then(Value::as_str) {
+                        let fragment = frame
+                            .get("urlFragment")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        self.main_url = Some(format!("{url}{fragment}"));
                     }
                     true
                 } else {
@@ -199,9 +257,30 @@ impl TabState {
             }
             "Page.navigatedWithinDocument" => {
                 self.nav_seq = self.nav_seq.wrapping_add(1);
+                let frame_id = event.params.get("frameId").and_then(Value::as_str);
+                if self.is_main_frame(frame_id) {
+                    self.pending_nav = None;
+                    if let Some(url) = event.params.get("url").and_then(Value::as_str) {
+                        self.main_url = Some(url.to_string());
+                    }
+                }
                 true
             }
             "Network.requestWillBeSent" => {
+                // A main-frame document request with a new loader is a
+                // navigation starting (covers POST form submissions).
+                let params = &event.params;
+                if params.get("type").and_then(Value::as_str) == Some("Document")
+                    && self.is_main_frame(params.get("frameId").and_then(Value::as_str))
+                    && params
+                        .get("loaderId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|l| self.loader_id.as_deref() != Some(l))
+                {
+                    let url = params["request"]["url"].as_str().unwrap_or_default();
+                    let url = url.to_string();
+                    self.note_requested_navigation(&url);
+                }
                 if let Some(req_id) = event.params["requestId"].as_str() {
                     let req = &event.params["request"];
                     let url = req["url"].as_str().unwrap_or_default();
@@ -916,6 +995,18 @@ impl Page {
             .loading
     }
 
+    /// Whether the page has not finished loading: the event pump sees the
+    /// main frame loading, or `document.readyState` is not yet "complete".
+    /// Asks the page only when the event pump thinks it is done.
+    pub fn still_loading(&self) -> bool {
+        self.is_loading()
+            || self
+                .ask("document.readyState")
+                .ok()
+                .and_then(|state| state.as_str().map(|s| s != "complete"))
+                .unwrap_or(false)
+    }
+
     /// Non-blocking check for any open JavaScript dialog on a pooled session
     /// without issuing a CDP call or spawning a background task.
     pub fn cached_pending_dialog(target: &str) -> Option<Value> {
@@ -949,6 +1040,11 @@ impl Page {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if st.loader_id.is_none() {
             st.loader_id = Some(loader.clone());
+        }
+        if st.main_frame_id.is_none() {
+            if let Some(id) = tree["frameTree"]["frame"]["id"].as_str() {
+                st.main_frame_id = Some(id.to_string());
+            }
         }
         Ok(loader)
     }
@@ -1669,24 +1765,44 @@ impl Page {
             return None;
         }
 
-        let follow_deadline = Instant::now() + follow_timeout;
-        while !st.dead && st.loading {
-            let Some(rem) = follow_deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if rem.is_zero() {
+        let now = Instant::now();
+        let follow_deadline = now + follow_timeout;
+        // A requested navigation that never starts loading (cancelled, or
+        // turned into a download) only holds the action this long.
+        let pending_deadline = now + PENDING_NAV_GRACE;
+        loop {
+            if st.dead || st.pending_dialog.is_some() {
                 break;
             }
-            let (guard, result) = cvar
+            let deadline = if st.loading {
+                follow_deadline
+            } else if st.pending_nav.is_some() {
+                pending_deadline.min(follow_deadline)
+            } else {
+                break;
+            };
+            let Some(rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|rem| !rem.is_zero())
+            else {
+                break;
+            };
+            let (guard, _) = cvar
                 .wait_timeout(st, rem)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             st = guard;
-            if result.timed_out() {
-                break;
+        }
+        // Still loading a requested navigation: say where it is going.
+        if st.loading {
+            if let Some(url) = st.pending_nav.clone().filter(|u| !u.is_empty()) {
+                return Some(url);
             }
         }
+        let committed = st.main_url.clone();
         drop(st);
-        self.address().ok()
+        // `location.href` can fail while a document is being swapped; the
+        // last committed main-frame URL is the same answer.
+        self.address().ok().filter(|u| !u.is_empty()).or(committed)
     }
 
     /// TOCTOU-free single-call click: scrolls into view, waits one short
@@ -4352,6 +4468,70 @@ mod tests {
             gone_or_failed("something else".into()),
             Trouble::Failed("something else".into())
         );
+    }
+
+    #[test]
+    fn tab_state_sees_requested_main_frame_navigations() {
+        let mut st = TabState::new();
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+        // Unknown main frame: nothing counts as the page moving.
+        assert!(!st.apply_event(&ev(
+            "Page.frameRequestedNavigation",
+            json!({ "frameId": "main", "url": "https://a.test/x", "disposition": "currentTab" })
+        )));
+        assert_eq!(st.nav_seq, 0);
+
+        st.apply_event(&ev(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "main", "loaderId": "L1", "url": "https://a.test/form" } }),
+        ));
+        assert_eq!(st.main_url.as_deref(), Some("https://a.test/form"));
+        let before = st.nav_seq;
+
+        // Subframes and new-tab dispositions are not this page navigating.
+        assert!(!st.apply_event(&ev(
+            "Page.frameRequestedNavigation",
+            json!({ "frameId": "sub", "url": "https://b.test/", "disposition": "currentTab" })
+        )));
+        assert!(!st.apply_event(&ev(
+            "Page.frameRequestedNavigation",
+            json!({ "frameId": "main", "url": "https://b.test/", "disposition": "newTab" })
+        )));
+        assert_eq!(st.nav_seq, before);
+        assert!(st.pending_nav.is_none());
+
+        // A form POST shows up as a main-frame document request with a new loader.
+        st.apply_event(&ev(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": "L2", "loaderId": "L2", "frameId": "main", "type": "Document",
+                "request": { "url": "https://a.test/post", "method": "POST" }
+            }),
+        ));
+        assert!(st.nav_seq > before);
+        assert_eq!(st.pending_nav.as_deref(), Some("https://a.test/post"));
+
+        st.apply_event(&ev(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "main", "loaderId": "L2", "url": "https://a.test/post" } }),
+        ));
+        assert!(st.pending_nav.is_none());
+        assert_eq!(st.loader_id.as_deref(), Some("L2"));
+
+        // A script navigation that never commits ends when the main frame stops.
+        assert!(st.apply_event(&ev(
+            "Page.frameRequestedNavigation",
+            json!({ "frameId": "main", "url": "https://a.test/dl", "reason": "scriptInitiated" })
+        )));
+        assert!(st.pending_nav.is_some());
+        st.apply_event(&ev(
+            "Page.frameStoppedLoading",
+            json!({ "frameId": "main" }),
+        ));
+        assert!(st.pending_nav.is_none());
     }
 
     #[test]
