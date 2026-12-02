@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,7 +16,7 @@ env:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
@@ -51,6 +53,10 @@ jobs:
               website=true
               changed=""
             fi
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            # Manual dispatch on main warms caches and always runs Rust/macOS CI.
+            rust=true
+            changed=""
           else
             base="${{ github.event.pull_request.base.sha }}"
             if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
@@ -67,7 +73,7 @@ jobs:
             while IFS= read -r file; do
               [ -z "$file" ] && continue
               case "$file" in
-                website/*|docs/*|*.md|.gitignore|LICENSE*) ;;
+                website/*|docs/*|*.md|.gitignore|LICENSE*|.agents/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE*) ;;
                 *) rust=true ;;
               esac
               case "$file" in
@@ -150,10 +156,45 @@ jobs:
         working-directory: website
         run: npm run build
 
+  orbit-agent-linux:
+    name: orbit-agent (Linux)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache vendored Zed
+        id: cache-zed
+        uses: actions/cache@v4
+        with:
+          path: vendor/zed
+          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
+
+      # Cargo reads every path dependency's manifest, and vendor/ is not in git.
+      - name: Vendor gpui
+        if: steps.cache-zed.outputs.cache-hit != 'true'
+        run: bash scripts/vendor-gpui.sh
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-orbit-agent
+          cache-on-failure: true
+
+      - run: rustup component add clippy
+      - run: cargo clippy -p orbit-agent --all-targets --config 'profile.dev.package."*".opt-level=1' -- -D warnings
+      - run: cargo test -p orbit-agent --config 'profile.dev.package."*".opt-level=1'
+
   macos:
     name: macOS Check, Build & E2E
     needs: [changes, fmt, python-tests]
-    if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' && needs.fmt.result != 'failure' && needs.python-tests.result != 'failure' }}
+    if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' && needs.fmt.result != 'failure' && needs.python-tests.result != 'failure' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: macos-latest
     timeout-minutes: 45
     permissions:
@@ -161,6 +202,8 @@ jobs:
     env:
       # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
       CEF_PATH: ${{ github.workspace }}/.cef
+      CARGO_PROFILE_DEV_OPT_LEVEL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
 
@@ -195,20 +238,23 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: macos-ci
+          shared-key: macos-ci-v2
           cache-on-failure: true
 
       - run: rustup component add clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets --config 'profile.dev.package."*".opt-level=1' -- -D warnings
+      - run: cargo test --workspace --config 'profile.dev.package."*".opt-level=1'
 
       - name: Check rustdoc links
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --config 'profile.dev.package."*".opt-level=1'
 
       # CEF locates its framework and helper processes through the bundle layout,
       # so a bundle that fails to assemble means the app cannot start at all.
+      - name: Build workspace binaries
+        run: cargo build --workspace --bins --config 'profile.dev.package."*".opt-level=1'
+
       - name: Build the .app bundle
-        run: cargo run -p xtask
+        run: ./target/debug/xtask bundle --no-build
 
       # The first place the app actually runs. On failure the step log ends
       # with a table of what failed and the app's log, and the same goes into
@@ -236,75 +282,4 @@ jobs:
           path: .cef
           key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
 
-  macos-release:
-    name: macOS Release Smoke
-    needs: [changes, macos]
-    if: success() && github.event_name == 'push'
-    runs-on: macos-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
-      CEF_PATH: ${{ github.workspace }}/.cef
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install ninja
-        run: brew install ninja
-
-      - name: Cache vendored Zed
-        id: cache-zed
-        uses: actions/cache@v4
-        with:
-          path: vendor/zed
-          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
-
-      # gpui comes from a patched copy of Zed that is not in git.
-      - name: Vendor gpui
-        if: steps.cache-zed.outputs.cache-hit != 'true'
-        run: bash scripts/vendor-gpui.sh
-
-      - name: Extract CEF version from Cargo.lock
-        id: cef-ver
-        run: |
-          version=$(awk '/^name = "cef"$/{getline; gsub(/.*= "|"$/, ""); print; exit}' Cargo.lock)
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Restore CEF distribution cache
-        id: cache-cef
-        uses: actions/cache/restore@v4
-        with:
-          path: .cef
-          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: macos-release
-          cache-on-failure: true
-
-      # Slow, thin LTO over all of gpui, so only once a change has landed. It
-      # is run as well as built because its layout differs from the dev bundle:
-      # a sealed signature and the versioned framework.
-      - name: Build the release bundle
-        run: cargo run -p xtask -- release
-
-      - name: Smoke test the release bundle
-        run: python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app" --out smoke/release
-
-      - name: Upload the smoke test output
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-test-release
-          path: smoke
-          if-no-files-found: warn
-
-      - name: Save CEF distribution cache
-        if: always() && steps.cache-cef.outputs.cache-hit != 'true' && hashFiles('.cef/**') != ''
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: .cef
-          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+  # Release Thin-LTO + Smoke runs in nightly.yml to avoid doubling macOS runner contention on every main push.

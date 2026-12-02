@@ -20,6 +20,8 @@ jobs:
     env:
       # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
       CEF_PATH: ${{ github.workspace }}/.cef
+      CARGO_PROFILE_DEV_OPT_LEVEL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
 
@@ -53,11 +55,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: macos-e2e
+          shared-key: macos-ci-v2
           cache-on-failure: true
 
+      - name: Build workspace binaries
+        run: cargo build --workspace --bins --config 'profile.dev.package."*".opt-level=1'
+
       - name: Build the .app bundle
-        run: cargo run -p xtask
+        run: ./target/debug/xtask bundle --no-build
 
       - name: Agent full verification
         run: python3 scripts/agent_harness.py --mode verify --profile full --bundle target/bundle/orbit-browser.app --out nightly/verify-full.json
