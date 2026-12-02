@@ -984,6 +984,7 @@ fn parse_take_over_params(params: &Value) -> Result<TakeOverParams, Error> {
 fn find_human_window(
     space_filter: Option<&str>,
     window_number_filter: Option<isize>,
+    caller_connection: Option<u64>,
     cx: &mut App,
 ) -> Option<(WindowHandle<BrowserWindow>, u64, String, Option<String>)> {
     cx.window_stack()
@@ -999,7 +1000,8 @@ fn find_human_window(
                             return None;
                         }
                     }
-                    let (space_id, space_name) = this.can_claim_space(space_filter)?;
+                    let (space_id, space_name) =
+                        this.can_claim_space(space_filter, caller_connection)?;
                     let win_id = win_num.map(|n| format!("w{n}"));
                     Some((window, space_id, space_name, win_id))
                 })
@@ -1070,6 +1072,88 @@ fn detach_current_workspace(connection: u64, cx: &mut App) {
     }
 }
 
+fn take_over_not_found_error(
+    space_filter: Option<&str>,
+    window_number_filter: Option<isize>,
+) -> Error {
+    let message = match (space_filter, window_number_filter) {
+        (Some(wanted), Some(win_num)) => format!(
+            "No eligible open browser space was found matching {wanted:?} in window w{win_num}. Spaces already used by an agent cannot be taken over."
+        ),
+        (Some(wanted), None) => format!(
+            "No eligible open browser space was found matching {wanted:?}. Spaces already used by an agent cannot be taken over."
+        ),
+        (None, Some(win_num)) => format!(
+            "No eligible open browser space was found in window w{win_num}. Spaces already used by an agent cannot be taken over."
+        ),
+        (None, None) => "No eligible open browser space was found. Spaces already used by an agent cannot be taken over."
+            .to_string(),
+    };
+    Error::new(code::FAILED, message)
+}
+
+fn format_take_over_response(
+    space_name: &str,
+    space_id: u64,
+    window_id: Option<String>,
+    tabs: &[(u64, String, String, bool, bool)],
+    windowed: bool,
+) -> Value {
+    let mut lines = vec![format!(
+        "Attached to the person's window in {space_name} ({} tab{}). Tabs you act on here are \
+         signed in as the person is. Call `release` when done to detach without closing their \
+         window.",
+        tabs.len(),
+        if tabs.len() == 1 { "" } else { "s" }
+    )];
+    for (id, title, url, loading, showing) in tabs {
+        let mut marks = Vec::new();
+        if *showing {
+            marks.push("showing");
+        }
+        if *loading {
+            marks.push("loading");
+        }
+        let marks = if marks.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", marks.join(", "))
+        };
+        let display_title = if title.is_empty() {
+            "(no title)"
+        } else {
+            title.as_str()
+        };
+        lines.push(format!(
+            "- {}{marks}: {display_title} — {url}",
+            tab_name(*id),
+        ));
+    }
+    let tab_list: Vec<Value> = tabs
+        .iter()
+        .map(|(id, title, url, loading, showing)| {
+            json!({
+                "id": tab_name(*id),
+                "title": title,
+                "url": url,
+                "loading": loading,
+                "showing": showing,
+            })
+        })
+        .collect();
+    let mut response = json!({
+        "text": lines.join("\n"),
+        "space": space_name,
+        "space_id": space_id.to_string(),
+        "tabs": tab_list,
+        "windowed": windowed,
+    });
+    if let Some(wid) = window_id {
+        response["window_id"] = Value::String(wid);
+    }
+    response
+}
+
 async fn take_over(
     connection: u64,
     params: &Value,
@@ -1083,46 +1167,32 @@ async fn take_over(
     let space_filter = parsed.space_filter;
     let window_number_filter = parsed.window_number;
     let target_tab_id = parsed.tab_id;
-    let agent_name = cx.update(|cx| {
-        let (needs_detach, agent_name) = {
-            let agent = cx
-                .global::<Agents>()
-                .agents
-                .get(&connection)
-                .ok_or_else(gone)?;
-            (
-                agent.claimed_user_space || agent.window.is_some(),
-                agent.name.clone().unwrap_or_else(|| "An agent".to_string()),
-            )
-        };
-        if needs_detach {
-            detach_current_workspace(connection, cx);
-        }
-        Ok::<_, Error>(agent_name)
+    let (prev_window, prev_space_id, prev_claimed, agent_name) = cx.update(|cx| {
+        let agent = cx
+            .global::<Agents>()
+            .agents
+            .get(&connection)
+            .ok_or_else(gone)?;
+        Ok::<_, Error>((
+            agent.window,
+            agent.space_id,
+            agent.claimed_user_space,
+            agent.name.clone().unwrap_or_else(|| "An agent".to_string()),
+        ))
     })?;
     let (window, space_id, space_name, window_id) = cx
-        .update(|cx| find_human_window(space_filter.as_deref(), window_number_filter, cx))
-        .ok_or_else(|| {
-            let message = match (&space_filter, window_number_filter) {
-                (Some(wanted), Some(win_num)) => format!(
-                    "No eligible open browser space was found matching {wanted:?} in window w{win_num}. Spaces already used by an agent cannot be taken over."
-                ),
-                (Some(wanted), None) => format!(
-                    "No eligible open browser space was found matching {wanted:?}. Spaces already used by an agent cannot be taken over."
-                ),
-                (None, Some(win_num)) => format!(
-                    "No eligible open browser space was found in window w{win_num}. Spaces already used by an agent cannot be taken over."
-                ),
-                (None, None) => "No eligible open browser space was found. Spaces already used by an agent cannot be taken over."
-                    .to_string(),
-            };
-            Error::new(code::FAILED, message)
-        })?;
+        .update(|cx| {
+            find_human_window(
+                space_filter.as_deref(),
+                window_number_filter,
+                Some(connection),
+                cx,
+            )
+        })
+        .ok_or_else(|| take_over_not_found_error(space_filter.as_deref(), window_number_filter))?;
     if let Some(tab_id) = target_tab_id {
         let has_tab = window
-            .update(cx, |this, _, _| {
-                this.agent_tab_ids(Some(space_id)).contains(&tab_id)
-            })
+            .update(cx, |this, _, _| this.space_has_tab(space_id, tab_id))
             .map_err(|_| Error::new(code::FAILED, "The browser window was closed."))?;
         if !has_tab {
             return Err(Error::new(
@@ -1134,94 +1204,55 @@ async fn take_over(
             ));
         }
     }
-    let entry = Entry::Allowed;
     acting(connection, cancel.as_ref(), cx)?;
-    let claimed = window
-        .update(cx, |this, _, cx| {
-            this.claim_space(space_id, connection, agent_name, cx)
-        })
-        .map_err(|_| Error::new(code::FAILED, "The browser window was closed."))?;
-    if !claimed {
-        return Err(Error::new(
-            code::FAILED,
-            format!("Could not claim space {space_name}; it may already be in use or closed."),
-        ));
-    }
-    cx.update(|cx| {
-        if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
-            agent.window = Some(window);
-            agent.space_id = Some(space_id);
-            agent.claimed_user_space = true;
-            agent.in_space = Some((space_id, entry));
-            agent.refs.clear();
+    let already_same_claimed =
+        prev_claimed && prev_window == Some(window) && prev_space_id == Some(space_id);
+    if !already_same_claimed {
+        if prev_claimed || prev_window.is_some() {
+            cx.update(|cx| detach_current_workspace(connection, cx));
         }
-    });
+        let claimed = window
+            .update(cx, |this, _, cx| {
+                this.claim_space(space_id, connection, agent_name, cx)
+            })
+            .map_err(|_| Error::new(code::FAILED, "The browser window was closed."))?;
+        if !claimed {
+            return Err(Error::new(
+                code::FAILED,
+                format!("Could not claim space {space_name}; it may already be in use or closed."),
+            ));
+        }
+        cx.update(|cx| {
+            if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+                agent.window = Some(window);
+                agent.space_id = Some(space_id);
+                agent.claimed_user_space = true;
+                agent.in_space = Some((space_id, Entry::Allowed));
+                agent.refs.clear();
+            }
+        });
+    }
     let (tabs, windowed) = window
         .update(cx, |this, win, cx| {
             if let Some(tab_id) = target_tab_id {
                 this.agent_page(Some(space_id), tab_id, win, cx);
             }
             this.sync_takeover_overlay(Some(space_id), win, cx);
-            (
-                this.agent_tabs(Some(space_id), cx),
-                this.agent_window_is_windowed(cx),
-            )
+            let tabs: Vec<(u64, String, String, bool, bool)> = this
+                .agent_tabs(Some(space_id), cx)
+                .into_iter()
+                .map(|t| (t.id, t.title, t.url, t.loading, t.showing))
+                .collect();
+            (tabs, this.agent_window_is_windowed(cx))
         })
         .map_err(|_| Error::new(code::FAILED, "The browser window was closed."))?;
-    let mut lines = vec![format!(
-        "Attached to the person's window in {space_name} ({} tab{}). Tabs you act on here are \
-         signed in as the person is. Call `release` when done to detach without closing their \
-         window.",
-        tabs.len(),
-        if tabs.len() == 1 { "" } else { "s" }
-    )];
-    for tab in &tabs {
-        let mut marks = Vec::new();
-        if tab.showing {
-            marks.push("showing");
-        }
-        if tab.loading {
-            marks.push("loading");
-        }
-        let marks = match marks.is_empty() {
-            true => String::new(),
-            false => format!(" ({})", marks.join(", ")),
-        };
-        let title = if tab.title.is_empty() {
-            "(no title)"
-        } else {
-            &tab.title
-        };
-        lines.push(format!(
-            "- {}{marks}: {title} — {}",
-            tab_name(tab.id),
-            tab.url
-        ));
-    }
-    let tab_list: Vec<Value> = tabs
-        .iter()
-        .map(|tab| {
-            json!({
-                "id": tab_name(tab.id),
-                "title": tab.title,
-                "url": tab.url,
-                "loading": tab.loading,
-                "showing": tab.showing,
-            })
-        })
-        .collect();
-    let summary = lines.join("\n");
-    let mut response = json!({
-        "text": summary,
-        "space": space_name,
-        "space_id": space_id.to_string(),
-        "tabs": tab_list,
-        "windowed": windowed,
-    });
-    if let Some(wid) = window_id {
-        response["window_id"] = Value::String(wid);
-    }
-    Ok(response)
+    Ok(format_take_over_response(
+        &space_name,
+        space_id,
+        window_id,
+        &tabs,
+        windowed,
+    ))
 }
 
 // Spaces
