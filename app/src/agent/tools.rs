@@ -66,7 +66,15 @@ struct RefEntry {
 /// Cache key identifying a snapshot's view parameters.
 type SnapshotCacheKey = (bool, Scope, Option<String>, Option<String>);
 
-/// The refs of an agent's latest snapshot of a tab.
+/// Bound on remembered per-view snapshot texts for `diff: true`.
+const MAX_SNAPSHOT_VIEWS: usize = 16;
+
+/// The refs an agent has seen in its snapshots of a tab's current document.
+///
+/// Snapshots of the same document accumulate: a scoped (selector, subtree or
+/// viewport) snapshot refreshes the refs it saw and keeps the others, so a ref
+/// stays usable until its element leaves the page (the action then answers
+/// `stale_ref`) or the tab moves to a new document (the table resets).
 pub struct TabRefs {
     /// The document they are into (`Page::document`).
     document: String,
@@ -78,14 +86,45 @@ pub struct TabRefs {
     renderer_refs: HashMap<(String, u32), String>,
     /// Next ref number to assign on this document.
     next_ref: usize,
-    /// Full snapshot text from the last snapshot (used for `diff: true`).
-    last_text: String,
+    /// Latest snapshot text per view (`SnapshotCacheKey`), so `diff: true`
+    /// compares a view against the same view rather than a differently scoped one.
+    last_texts: HashMap<SnapshotCacheKey, String>,
     /// Dirty epoch from `RendererBridge` at the time of the last renderer snapshot.
     cached_epoch: u64,
     /// Cache key `(interactive, scope, selector, root_ref)` for the last renderer snapshot.
     cached_key: Option<SnapshotCacheKey>,
     /// Cached `"<title>\n<url>"` heading for zero-cost cache hits.
     cached_heading: String,
+    /// Ref count of the last snapshot, reported again on a cache hit.
+    cached_ref_count: usize,
+}
+
+/// Folds a fresh snapshot's table into the tab's previous one.
+///
+/// On the same document the previous refs and per-view texts are kept and the
+/// fresh snapshot's entries win; on a different document (navigation, reload)
+/// the fresh table replaces everything.
+fn merge_tab_refs(prev: Option<TabRefs>, mut fresh: TabRefs) -> TabRefs {
+    let Some(prev) = prev.filter(|prev| prev.document == fresh.document) else {
+        return fresh;
+    };
+    let mut nodes = prev.nodes;
+    nodes.extend(fresh.nodes);
+    fresh.nodes = nodes;
+    let mut node_to_ref = prev.node_to_ref;
+    node_to_ref.extend(fresh.node_to_ref);
+    fresh.node_to_ref = node_to_ref;
+    let mut renderer_refs = prev.renderer_refs;
+    renderer_refs.extend(fresh.renderer_refs);
+    fresh.renderer_refs = renderer_refs;
+    fresh.next_ref = fresh.next_ref.max(prev.next_ref);
+    let mut last_texts = prev.last_texts;
+    if last_texts.len() >= MAX_SNAPSHOT_VIEWS {
+        last_texts.clear();
+    }
+    last_texts.extend(fresh.last_texts);
+    fresh.last_texts = last_texts;
+    fresh
 }
 
 /// Per-tab async action mutexes so concurrent mutating input tools on the SAME
@@ -2167,8 +2206,8 @@ fn try_snapshot_cache_hit(
         if refs.cached_epoch == epoch && refs.cached_key.as_ref() == Some(cache_key) {
             Some((
                 refs.cached_heading.clone(),
-                refs.last_text.clone(),
-                refs.nodes.len(),
+                refs.last_texts.get(cache_key)?.clone(),
+                refs.cached_ref_count,
             ))
         } else {
             None
@@ -2234,7 +2273,8 @@ struct PrevSnapshotState {
     cdp_map: HashMap<i64, String>,
     renderer_map: HashMap<(String, u32), String>,
     next_ref: usize,
-    last_text: String,
+    /// Text of the previous snapshot of the same view, if any.
+    last_text: Option<String>,
 }
 
 struct SnapshotCaptureJob {
@@ -2283,7 +2323,7 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
             Some(prev.cdp_map),
             Some(prev.renderer_map),
             prev.next_ref,
-            Some(prev.last_text),
+            prev.last_text,
         ),
         _ => (None, None, 1, None),
     };
@@ -2375,7 +2415,7 @@ async fn snapshot(
             cdp_map: refs.node_to_ref.clone(),
             renderer_map: refs.renderer_refs.clone(),
             next_ref: refs.next_ref,
-            last_text: refs.last_text.clone(),
+            last_text: refs.last_texts.get(&args.cache_key).cloned(),
         })
     });
 
@@ -2416,26 +2456,27 @@ async fn snapshot(
     let cache_key = args.cache_key;
     let used_renderer = captured.used_renderer;
     let cached_epoch = captured.cached_epoch;
+    let ref_count = captured.result.snapshot.refs.len();
     cx.update(|cx| {
         if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
-            agent.refs.insert(
-                tab,
-                TabRefs {
-                    document: captured.result.document,
-                    nodes,
-                    node_to_ref,
-                    renderer_refs,
-                    next_ref: captured.result.next_ref,
-                    last_text: full_text,
-                    cached_epoch: if used_renderer { cached_epoch } else { 0 },
-                    cached_key: if used_renderer && cached_epoch > 0 {
-                        Some(cache_key)
-                    } else {
-                        None
-                    },
-                    cached_heading: heading.clone(),
+            let fresh = TabRefs {
+                document: captured.result.document,
+                nodes,
+                node_to_ref,
+                renderer_refs,
+                next_ref: captured.result.next_ref,
+                last_texts: HashMap::from([(cache_key.clone(), full_text)]),
+                cached_epoch: if used_renderer { cached_epoch } else { 0 },
+                cached_key: if used_renderer && cached_epoch > 0 {
+                    Some(cache_key)
+                } else {
+                    None
                 },
-            );
+                cached_heading: heading.clone(),
+                cached_ref_count: ref_count,
+            };
+            let prev = agent.refs.remove(&tab);
+            agent.refs.insert(tab, merge_tab_refs(prev, fresh));
         }
     });
     let mut text = format!("{heading}\n\n{body}");
@@ -2449,7 +2490,7 @@ async fn snapshot(
     let mut out = json!({
         "text": text,
         "tab": tab_name(tab),
-        "refs": captured.result.snapshot.refs.len(),
+        "refs": ref_count,
     });
     if let Some(dialog) = captured.result.dialog {
         out["dialog"] = dialog;
@@ -6497,5 +6538,139 @@ mod tests {
                 .code,
             code::REFUSED
         );
+    }
+
+    fn tab_refs(
+        document: &str,
+        view: SnapshotCacheKey,
+        text: &str,
+        refs: &[(&str, u32, &str)],
+    ) -> TabRefs {
+        let mut nodes = HashMap::new();
+        let mut renderer_refs = HashMap::new();
+        for &(id, node_id, called) in refs {
+            nodes.insert(
+                id.to_string(),
+                RefEntry {
+                    called: called.to_string(),
+                    target: RefTarget::Renderer {
+                        frame_id: "main".to_string(),
+                        node_id,
+                        frame_offset: (0.0, 0.0),
+                    },
+                },
+            );
+            renderer_refs.insert(("main".to_string(), node_id), id.to_string());
+        }
+        TabRefs {
+            document: document.to_string(),
+            nodes,
+            node_to_ref: HashMap::new(),
+            renderer_refs,
+            next_ref: refs.len() + 1,
+            last_texts: HashMap::from([(view, text.to_string())]),
+            cached_epoch: 0,
+            cached_key: None,
+            cached_heading: String::new(),
+            cached_ref_count: refs.len(),
+        }
+    }
+
+    fn full_view() -> SnapshotCacheKey {
+        (true, Scope::Full, None, None)
+    }
+
+    fn header_view() -> SnapshotCacheKey {
+        (
+            true,
+            Scope::Viewport,
+            Some(".vector-header-end".to_string()),
+            None,
+        )
+    }
+
+    #[test]
+    fn scoped_snapshot_keeps_refs_from_earlier_snapshot_of_same_document() {
+        let full = tab_refs(
+            "doc1",
+            full_view(),
+            "full text",
+            &[
+                ("e1", 1, "the link \"Home\""),
+                ("e40", 40, "the link \"C\""),
+            ],
+        );
+        let mut scoped = tab_refs(
+            "doc1",
+            header_view(),
+            "header text",
+            &[
+                ("e1", 1, "the link \"Main page\""),
+                ("e3", 3, "the button \"Search\""),
+            ],
+        );
+        scoped.next_ref = 4;
+        let merged = merge_tab_refs(Some(full), scoped);
+
+        let mut ids: Vec<&str> = merged.nodes.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["e1", "e3", "e40"]);
+        assert_eq!(merged.nodes["e1"].called, "the link \"Main page\"");
+        assert_eq!(
+            merged
+                .renderer_refs
+                .get(&("main".to_string(), 40))
+                .map(String::as_str),
+            Some("e40")
+        );
+        assert_eq!(merged.next_ref, 4);
+        // The response counts only what this snapshot saw.
+        assert_eq!(merged.cached_ref_count, 2);
+        // `diff: true` on each view compares with that same view.
+        assert_eq!(merged.last_texts[&full_view()], "full text");
+        assert_eq!(merged.last_texts[&header_view()], "header text");
+    }
+
+    #[test]
+    fn next_ref_keeps_the_highest_number_seen() {
+        let mut full = tab_refs("doc1", full_view(), "a", &[("e1", 1, "x")]);
+        full.next_ref = 41;
+        let scoped = tab_refs("doc1", header_view(), "b", &[("e3", 3, "y")]);
+        assert_eq!(merge_tab_refs(Some(full), scoped).next_ref, 41);
+    }
+
+    #[test]
+    fn snapshot_of_new_document_resets_the_ref_table() {
+        let old = tab_refs("doc1", full_view(), "old", &[("e40", 40, "the link")]);
+        let fresh = tab_refs("doc2", full_view(), "new", &[("e1", 1, "the button")]);
+        let merged = merge_tab_refs(Some(old), fresh);
+        assert!(!merged.nodes.contains_key("e40"));
+        assert!(merged.nodes.contains_key("e1"));
+        assert!(!merged.renderer_refs.contains_key(&("main".to_string(), 40)));
+        assert_eq!(merged.next_ref, 2);
+        assert_eq!(merged.last_texts.len(), 1);
+        assert_eq!(merged.last_texts[&full_view()], "new");
+    }
+
+    #[test]
+    fn first_snapshot_is_taken_as_is() {
+        let fresh = tab_refs("doc1", full_view(), "t", &[("e1", 1, "x")]);
+        let merged = merge_tab_refs(None, fresh);
+        assert_eq!(merged.nodes.len(), 1);
+    }
+
+    #[test]
+    fn remembered_view_texts_stay_bounded() {
+        let mut prev = tab_refs("doc1", full_view(), "t", &[]);
+        for i in 0..MAX_SNAPSHOT_VIEWS {
+            prev.last_texts.insert(
+                (true, Scope::Subtree, Some(format!("#s{i}")), None),
+                String::new(),
+            );
+        }
+        let fresh = tab_refs("doc1", header_view(), "h", &[]);
+        let merged = merge_tab_refs(Some(prev), fresh);
+        assert!(merged.last_texts.len() <= MAX_SNAPSHOT_VIEWS);
+        assert_eq!(merged.last_texts[&header_view()], "h");
     }
 }

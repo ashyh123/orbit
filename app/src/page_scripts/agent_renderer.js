@@ -122,6 +122,7 @@
   const elMatches = ElProto.matches;
   const elScrollIntoView = ElProto.scrollIntoView;
   const elClosest = ElProto.closest;
+  const elQuerySelector = ElProto.querySelector;
   const nodeContains = NodeProto.contains;
   const nodeGetRootNode = NodeProto.getRootNode;
 
@@ -145,6 +146,8 @@
   const getParentNode = findGetter(NodeProto, 'parentNode');
   const getParentElement = findGetter(NodeProto, 'parentElement');
   const getTextContent = findGetter(NodeProto, 'textContent');
+  const getFirstChild = findGetter(NodeProto, 'firstChild');
+  const getNextSibling = findGetter(NodeProto, 'nextSibling');
   const setTextContent = findSetter(NodeProto, 'textContent');
   const getIsConnected = findGetter(NodeProto, 'isConnected');
   const getOwnerDocument = findGetter(NodeProto, 'ownerDocument');
@@ -220,7 +223,6 @@
   // Keep references to unused captured natives that might be useful / required
   void docQuerySelectorAll;
   void elMatches;
-  void getNodeType;
   void getParentElement;
   void getDocReadyState;
   void getWinInnerWidth;
@@ -859,15 +861,86 @@
       } catch (_) {}
     }
 
-    // 7. Trimmed textContent (skip for form inputs / selects whose textContent is all options)
+    // 7. Name from content (skip for form inputs / selects whose textContent is all options)
     if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && getTextContent) {
       try {
-        const text = collapseWS(call(getTextContent, el) || '');
+        const text = nameFromContent(el);
         if (text) return truncate(text, MAX_NAME_LEN);
       } catch (_) {}
     }
 
     return '';
+  }
+
+  // Descendants whose contribution to an accessible name differs from their
+  // textContent: replaced or labelled content (img alt, svg <title>,
+  // aria-label) and content left out of the accessibility tree.
+  const NAME_CONTENT_SPECIAL =
+    'img,svg,[aria-label],[aria-hidden="true"],[hidden],script,style,noscript,template';
+  const NAME_CONTENT_SKIP_TAGS = new _Set(['script', 'style', 'noscript', 'template']);
+  const NAME_CONTENT_MAX_NODES = 2000;
+
+  // Accessible name from an element's content (accname "name from content"):
+  // text, plus the alt of descendant images, the <title> of descendant SVGs and
+  // the aria-label of labelled descendants, skipping aria-hidden / hidden
+  // subtrees. Falls back to the native textContent when nothing special is
+  // inside, which keeps the common case as fast as before.
+  function nameFromContent(el) {
+    let special = null;
+    if (elQuerySelector && getFirstChild && getNextSibling) {
+      try {
+        special = call(elQuerySelector, el, NAME_CONTENT_SPECIAL);
+      } catch (_) {}
+    }
+    if (!special) return collapseWS(call(getTextContent, el) || '');
+    const state = { out: '', budget: NAME_CONTENT_MAX_NODES };
+    appendNameFromContent(el, state);
+    return collapseWS(state.out);
+  }
+
+  function appendNameFromContent(node, state) {
+    let child = call(getFirstChild, node);
+    while (child) {
+      if (state.budget-- <= 0 || state.out.length > MAX_NAME_LEN * 2) return;
+      const type = call(getNodeType, child);
+      if (type === 3) {
+        state.out += call(getTextContent, child) || '';
+      } else if (type === 1) {
+        appendElementName(child, state);
+      }
+      child = call(getNextSibling, child);
+    }
+  }
+
+  function appendElementName(el, state) {
+    const tag = lower(getTag(el));
+    if (call(setHas, NAME_CONTENT_SKIP_TAGS, tag)) return;
+    if (getAttr(el, 'aria-hidden') === 'true' || hasAttr(el, 'hidden')) return;
+    const label = collapseWS(getAttr(el, 'aria-label') || '');
+    if (label) {
+      state.out += ' ' + label + ' ';
+      return;
+    }
+    if (tag === 'img') {
+      // alt="" marks a decorative image; a missing alt falls back to title.
+      const alt = getAttr(el, 'alt');
+      const text = alt !== null ? alt : getAttr(el, 'title') || '';
+      if (text) state.out += ' ' + text + ' ';
+      return;
+    }
+    if (tag === 'svg') {
+      const kids = getElChildren ? call(getElChildren, el) : null;
+      const len = collLength(kids);
+      for (let i = 0; i < len; i++) {
+        if (lower(getTag(kids[i])) !== 'title') continue;
+        const title = collapseWS(call(getTextContent, kids[i]) || '');
+        if (title) {
+          state.out += ' ' + title + ' ';
+          return;
+        }
+      }
+    }
+    appendNameFromContent(el, state);
   }
 
   function computeValue(el, tag, role, secret) {
