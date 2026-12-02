@@ -1,7 +1,7 @@
 # Orbit Browser — Agent & Contributor Map
 
 Orbit is a **macOS-only** desktop browser built on **Rust + GPUI (vendored Zed) + CEF 158**.
-Core product rule: **Orbit has no AI in it.** No model, no chat UI, no API key, and no external AI service calls. It exposes a local BYO-Agent interface (`orbit mcp` / `orbit run` / `agent.sock`), enabled by default (`agents: true`) under Settings › Agents › Let agents use Orbit.
+Core product rule: **Orbit has no AI in it.** No model, no chat UI, no API key, and no external AI service calls. It exposes a local BYO-Agent interface (`orbit mcp` / `orbit run` / `agent.sock`), enabled by default (`agents: true`) under Settings › Experimental › Let agents use Orbit.
 
 ## Repository Map
 

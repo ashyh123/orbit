@@ -57,7 +57,7 @@ Peek. Pinned tabs show the unread count a web app puts in its title, the command
 bar answers sums, and copied links leave their tracking parameters behind.
 
 A built-in **Agent MCP & QuickJS Script Runtime** (enabled by default under
-Settings › Agents › Let agents use Orbit) lets external agents drive Orbit
+Settings › Experimental › Let agents use Orbit) lets external agents drive Orbit
 through a 38-tool MCP server (`orbit mcp`) and an embedded QuickJS-NG
 (`rquickjs`) script engine (`orbit run`, `orbit session`, and the MCP `script`
 tool) — including direct semantic locators, unrestricted `cdp`, `cookies` /

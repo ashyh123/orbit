@@ -1,7 +1,7 @@
 //! Agents outside Orbit, such as Claude Code, using the browser.
 //!
-//! Orbit has no AI in it. With Settings › Agents › Let agents use Orbit on,
-//! it listens on a socket in its profile folder, and an agent reaches it
+//! Orbit has no AI in it. With Settings › Experimental › Let agents use
+//! Orbit on, it listens on a socket in its profile folder, and an agent reaches it
 //! through `orbit mcp` (the `orbit-agent` crate). Each connection is one
 //! agent. See `docs/agents.md` for the whole design.
 //!

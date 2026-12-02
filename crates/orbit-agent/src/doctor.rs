@@ -461,7 +461,7 @@ fn evaluate_agents_setting_check(status: &OrbitLiveStatus) -> CheckItem {
             label: "Experimental Agents",
             state: CheckState::Warn,
             detail: "disabled (orbit import works; orbit mcp/run require enabling it)".to_string(),
-            hint: Some("Enable Settings › Agents › Let agents use Orbit.".to_string()),
+            hint: Some("Enable Settings › Experimental › Let agents use Orbit.".to_string()),
         }
     }
 }
@@ -514,7 +514,8 @@ fn evaluate_agent_socket_check(
                         path.display()
                     ),
                     hint: Some(
-                        "Toggle Settings › Agents › Let agents use Orbit off and on.".to_string(),
+                        "Toggle Settings › Experimental › Let agents use Orbit off and on."
+                            .to_string(),
                     ),
                 }
             } else {
@@ -523,7 +524,9 @@ fn evaluate_agent_socket_check(
                     label: "Agent socket (agent.sock)",
                     state: CheckState::Warn,
                     detail: format!("not listening at {}", path.display()),
-                    hint: Some("Turn on Settings › Agents › Let agents use Orbit.".to_string()),
+                    hint: Some(
+                        "Turn on Settings › Experimental › Let agents use Orbit.".to_string(),
+                    ),
                 }
             }
         }
