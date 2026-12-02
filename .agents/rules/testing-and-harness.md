@@ -34,10 +34,10 @@ description: "在 Orbit 仓库中编写、修改、重构或运行单元测试�
 
 ## 5. 本地快速门禁 vs. CI 确定性门禁 / 随机评测与性能基准分层
 - **本地开发与 Coding Agent 默认门禁**：默认只跑快速无头检查（`just fmt-check`、`just clippy`、`just test`，涉及官网时加跑 `website` 的 `npm run check && npm run build`）。将耗时的 `.app` 打包（`just bundle`）与实时 GUI E2E（`smoke_test`、`verify`）交由 GitHub Actions CI 自动执行，除非当前正在专门排查 macOS GUI/CEF/Agent 行为问题。
-- **PR 确定性门禁（要求 ~100% 通过）**：只放零 LLM、零公网的确定性检查（`fmt`、`clippy`、`cargo test`、`cargo doc`、Python 单测、`website` check/build、本地 Fixture 的 `smoke_test` 与轻量化 `verify --profile quick`）。
-- **随机 LLM 评测与性能基准（不阻塞 PR）**：真实模型参与的 Agent 评测（按 `pass@k` + `pass^k` 统计并保存 transcript）以及 wall-clock 性能基准（`bench.py`）放到 Nightly、手动触发或专用 Apple Silicon 机器上运行，避免共享云 Runner 噪声拖垮 PR 吞吐。
+- **PR 确定性门禁（要求 ~100% 通过）**：只放零 LLM、零公网的确定性检查。Draft PR 仅运行快速 Linux 检查（`fmt`、`python-tests`、`orbit-agent-linux`、`website`），待 Ready for Review 后再触发 macOS 检查、统一 `--workspace --bins` + `xtask bundle --no-build` 打包及本地 Fixture 的 `smoke_test` / `verify --profile quick`。
+- **Release Smoke 与随机/性能基准（不阻塞 PR 或 `main` push）**：Release Thin-LTO + Smoke 在 `nightly.yml` 中运行，避免每次 `main` push 触发双倍 macOS runner 竞争；真实模型参与的 Agent 评测（按 `pass@k` + `pass^k` 统计并保存 transcript）以及 wall-clock 性能基准（`bench.py`）放到 Nightly、手动触发或专用 Apple Silicon 机器上运行。
 
 ## 6. GitHub Actions CI 规范
 - 所有 Workflow / Job 必须显式声明最小 `permissions:` 与 `timeout-minutes:`。
-- 缓存 key 必须绑定真实输入：`vendor/zed` 绑定 `scripts/vendor-gpui.sh` + `patches/*.patch` 哈希；`.cef` 绑定 `Cargo.lock` 中 `cef` 版本，禁止硬编码版本号。
+- 缓存 key 必须绑定真实输入：`vendor/zed` 绑定 `scripts/vendor-gpui.sh` + `patches/*.patch` 哈希；`.cef` 绑定 `Cargo.lock` 中 `cef` 版本，禁止硬编码版本号；macOS Rust 缓存统一共享 `macos-ci-v2`（配合 `CARGO_PROFILE_DEV_OPT_LEVEL=0`、`CARGO_PROFILE_DEV_DEBUG=0` 与依赖 `opt-level=1`）。
 - 文档检查（`cargo doc --workspace --no-deps`）与多语言子目录（如 `website/` 按 path filter）均需纳入 CI 覆盖。

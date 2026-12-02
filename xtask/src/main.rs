@@ -44,7 +44,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "\
 usage: cargo run -p xtask -- [task]
 
-  bundle               build the dev profile into target/bundle (the default)
+  bundle [--no-build]  build the dev profile into target/bundle (the default);
+                       --no-build assembles from already-built binaries
   release [--signed] [--allow-stock-cef]
                        build the release profile into target/release-bundle;
                        a signed one refuses stock CEF unless allowed
@@ -64,7 +65,7 @@ APP defaults to the release bundle. See docs/release.md.";
 
 #[derive(Debug, PartialEq)]
 enum Task {
-    Bundle,
+    Bundle { no_build: bool },
     Release { signed: bool, allow_stock_cef: bool },
     Sign { ad_hoc: bool, app: Option<PathBuf> },
     Notarize { app: Option<PathBuf> },
@@ -96,9 +97,11 @@ fn parse(args: &[String]) -> anyhow::Result<Task> {
     };
     match task {
         "bundle" => {
-            allow_flags(&[])?;
+            allow_flags(&["--no-build"])?;
             no_path()?;
-            Ok(Task::Bundle)
+            Ok(Task::Bundle {
+                no_build: flags.contains(&"--no-build"),
+            })
         }
         "release" => {
             allow_flags(&["--signed", cef_kind::ALLOW_STOCK_FLAG])?;
@@ -207,7 +210,7 @@ fn release(
     // Fails before the long build rather than after it.
     let signer = sign::signer(!signed, env(sign::IDENTITY_VAR))?;
     let profile = provisioning_for(&signer, env)?;
-    let app = bundle::assemble(Profile::Release, signed, allow_stock_cef, target)?;
+    let app = bundle::assemble(Profile::Release, signed, allow_stock_cef, false, target)?;
     sign_bundle(&app, &signer, profile.as_ref())?;
     Ok(app)
 }
@@ -221,8 +224,8 @@ fn main() -> anyhow::Result<()> {
     let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     let target = target_dir();
     match parse(&args)? {
-        Task::Bundle => {
-            let app = bundle::assemble(Profile::Dev, false, false, &target)?;
+        Task::Bundle { no_build } => {
+            let app = bundle::assemble(Profile::Dev, false, false, no_build, &target)?;
             println!("{}", app.display());
         }
         Task::Release {
@@ -287,7 +290,20 @@ mod tests {
 
     #[test]
     fn no_arguments_bundles_as_it_always_did() {
-        assert_eq!(parse(&[]).unwrap(), Task::Bundle);
+        assert_eq!(parse(&[]).unwrap(), Task::Bundle { no_build: false });
+        assert_eq!(
+            parse(&args(&["bundle"])).unwrap(),
+            Task::Bundle { no_build: false }
+        );
+    }
+
+    #[test]
+    fn bundle_no_build_skips_cargo_build_and_rejects_paths() {
+        assert_eq!(
+            parse(&args(&["bundle", "--no-build"])).unwrap(),
+            Task::Bundle { no_build: true }
+        );
+        assert!(parse(&args(&["bundle", "--no-build", "Some.app"])).is_err());
     }
 
     #[test]
@@ -363,7 +379,9 @@ mod tests {
         for bad in [
             &["ship"][..],
             &["release", "--ad-hoc"],
+            &["release", "--no-build"],
             &["bundle", "Some.app"],
+            &["bundle", "--no-build", "Some.app"],
             &["install", "one.app", "two.app"],
         ] {
             let message = parse(&args(bad)).unwrap_err().to_string();
