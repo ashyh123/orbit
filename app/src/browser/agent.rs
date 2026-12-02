@@ -288,6 +288,19 @@ pub enum Go<'a> {
     Reload,
 }
 
+/// Whether a space with `owner_connection` can be claimed by `caller_connection`.
+pub(super) fn space_is_claimable_by(
+    owner_connection: Option<u64>,
+    caller_connection: Option<u64>,
+) -> bool {
+    owner_connection.is_none() || owner_connection == caller_connection
+}
+
+/// Whether `tab_id` is present in `tabs`.
+pub(super) fn space_contains_tab(tabs: impl IntoIterator<Item = u64>, tab_id: u64) -> bool {
+    tabs.into_iter().any(|id| id == tab_id)
+}
+
 impl BrowserWindow {
     /// Whether this is a dedicated agent window (not a borrowed human window).
     pub(crate) fn is_agent(&self) -> bool {
@@ -313,23 +326,33 @@ impl BrowserWindow {
     /// Whether this window has a claimable space matching `space_filter` (by
     /// space ID or case-insensitive name), or an uncontrolled default space
     /// when `space_filter` is `None`.
-    pub(crate) fn can_claim_space(&self, space_filter: Option<&str>) -> Option<(u64, String)> {
+    pub(crate) fn can_claim_space(
+        &self,
+        space_filter: Option<&str>,
+        caller_connection: Option<u64>,
+    ) -> Option<(u64, String)> {
         if self.is_opening() || self.is_agent() || self.is_borrowed_by_agent() {
             return None;
         }
+        let is_claimable = |space: &Space| {
+            space_is_claimable_by(
+                space.control.as_ref().map(|c| c.connection),
+                caller_connection,
+            )
+        };
         if let Some(filter) = space_filter.map(str::trim).filter(|s| !s.is_empty()) {
             let parsed_id = filter.parse::<u64>().ok();
             return self
                 .spaces
                 .iter()
                 .find(|space| {
-                    space.control.is_none()
+                    is_claimable(space)
                         && (parsed_id == Some(space.id) || space.name.eq_ignore_ascii_case(filter))
                 })
                 .map(|space| (space.id, space.name.clone()));
         }
         if let Some(current) = self.spaces.get(self.current) {
-            if current.control.is_none() {
+            if is_claimable(current) {
                 return Some((current.id, current.name.clone()));
             }
         }
@@ -337,15 +360,29 @@ impl BrowserWindow {
             if let Some(space) = self
                 .spaces
                 .iter()
-                .find(|space| space.id == last_id && space.control.is_none())
+                .find(|space| space.id == last_id && is_claimable(space))
             {
                 return Some((space.id, space.name.clone()));
             }
         }
         self.spaces
             .iter()
-            .find(|space| space.control.is_none())
+            .find(|space| is_claimable(space))
             .map(|space| (space.id, space.name.clone()))
+    }
+
+    /// Whether `space_id` contains `tab_id` (in favorites or regular tabs),
+    /// regardless of whether the space is currently agent-controlled.
+    pub(crate) fn space_has_tab(&self, space_id: u64, tab_id: u64) -> bool {
+        self.spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .is_some_and(|space| {
+                space_contains_tab(
+                    space.favorites.iter().chain(&space.tabs).map(|t| t.id),
+                    tab_id,
+                )
+            })
     }
 
     /// The active `AgentMark` for the currently viewed space (either this
@@ -692,7 +729,15 @@ impl BrowserWindow {
         match space_id {
             Some(sid) => self
                 .space_index_of(sid)
-                .map(|idx| self.spaces[idx].tabs.iter().map(|t| t.id).collect())
+                .map(|idx| {
+                    let space = &self.spaces[idx];
+                    space
+                        .favorites
+                        .iter()
+                        .chain(&space.tabs)
+                        .map(|t| t.id)
+                        .collect()
+                })
                 .unwrap_or_default(),
             None => self.tabs().iter().map(|t| t.id).collect(),
         }
@@ -1131,28 +1176,36 @@ impl BrowserWindow {
 
     /// The agent's tabs, in sidebar order.
     pub(crate) fn agent_tabs(&self, space_id: Option<u64>, cx: &Context<Self>) -> Vec<AgentTab> {
-        let (tabs, showing_id) = match space_id {
+        let to_agent_tab = |tab: &Tab, showing_id: Option<u64>| AgentTab {
+            id: tab.id,
+            title: tab.title(cx),
+            url: tab.url(cx),
+            loading: tab
+                .webview
+                .as_ref()
+                .is_some_and(|page| page.read(cx).is_loading()),
+            showing: showing_id == Some(tab.id),
+        };
+        match space_id {
             Some(sid) => {
                 let Some(idx) = self.space_index_of(sid) else {
                     return Vec::new();
                 };
-                let showing_id = self.spaces[idx].control.as_ref().and_then(|c| c.active_tab);
-                (self.spaces[idx].tabs.as_slice(), showing_id)
+                let space = &self.spaces[idx];
+                let showing_id = space.control.as_ref().and_then(|c| c.active_tab);
+                space
+                    .favorites
+                    .iter()
+                    .chain(&space.tabs)
+                    .map(|tab| to_agent_tab(tab, showing_id))
+                    .collect()
             }
-            None => (self.tabs(), self.active),
-        };
-        tabs.iter()
-            .map(|tab| AgentTab {
-                id: tab.id,
-                title: tab.title(cx),
-                url: tab.url(cx),
-                loading: tab
-                    .webview
-                    .as_ref()
-                    .is_some_and(|page| page.read(cx).is_loading()),
-                showing: showing_id == Some(tab.id),
-            })
-            .collect()
+            None => self
+                .tabs()
+                .iter()
+                .map(|tab| to_agent_tab(tab, self.active))
+                .collect(),
+        }
     }
 
     /// CDP target IDs of all loaded tabs belonging to this agent.
@@ -1195,8 +1248,15 @@ impl BrowserWindow {
                 let space = &self.spaces[idx];
                 let id = tab
                     .or_else(|| space.control.as_ref().and_then(|c| c.active_tab))
-                    .or_else(|| space.tabs.first().map(|t| t.id))?;
-                space.tabs.iter().any(|t| t.id == id).then_some(id)
+                    .or_else(|| {
+                        space
+                            .tabs
+                            .first()
+                            .or_else(|| space.favorites.first())
+                            .map(|t| t.id)
+                    })?;
+                space_contains_tab(space.favorites.iter().chain(&space.tabs).map(|t| t.id), id)
+                    .then_some(id)
             }
             None => {
                 let id = tab.or(self.active)?;
@@ -1215,9 +1275,11 @@ impl BrowserWindow {
         match space_id {
             Some(sid) => {
                 let idx = self.space_index_of(sid)?;
-                self.spaces[idx]
-                    .tabs
+                let space = &self.spaces[idx];
+                space
+                    .favorites
                     .iter()
+                    .chain(&space.tabs)
                     .find(|t| t.id == tab)
                     .map(|t| t.url(cx))
             }
@@ -1245,7 +1307,14 @@ impl BrowserWindow {
             return self.page_of(tab);
         };
         let idx = self.space_index_of(sid)?;
-        if !self.spaces[idx].tabs.iter().any(|t| t.id == tab) {
+        if !space_contains_tab(
+            self.spaces[idx]
+                .favorites
+                .iter()
+                .chain(&self.spaces[idx].tabs)
+                .map(|t| t.id),
+            tab,
+        ) {
             return None;
         }
         if let Some(control) = self.spaces[idx].control.as_mut() {
@@ -1289,7 +1358,14 @@ impl BrowserWindow {
             return self.page_of(tab);
         };
         let idx = self.space_index_of(sid)?;
-        if !self.spaces[idx].tabs.iter().any(|t| t.id == tab) {
+        if !space_contains_tab(
+            self.spaces[idx]
+                .favorites
+                .iter()
+                .chain(&self.spaces[idx].tabs)
+                .map(|t| t.id),
+            tab,
+        ) {
             return None;
         }
         if let Some(page) = self.page_of(tab) {
@@ -3085,5 +3161,26 @@ mod tests {
         }
 
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn space_is_claimable_by_allows_unclaimed_and_same_connection_only() {
+        assert!(space_is_claimable_by(None, None));
+        assert!(space_is_claimable_by(None, Some(7)));
+        assert!(space_is_claimable_by(Some(7), Some(7)));
+        assert!(!space_is_claimable_by(Some(7), None));
+        assert!(!space_is_claimable_by(Some(7), Some(8)));
+    }
+
+    #[test]
+    fn space_contains_tab_matches_regular_and_favorite_tabs() {
+        let favorites = [10_u64, 20];
+        let tabs = [30_u64, 40];
+        let all = || favorites.into_iter().chain(tabs);
+
+        assert!(space_contains_tab(all(), 10));
+        assert!(space_contains_tab(all(), 30));
+        assert!(!space_contains_tab(all(), 99));
+        assert!(!space_contains_tab(std::iter::empty(), 10));
     }
 }
