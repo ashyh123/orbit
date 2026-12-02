@@ -86,10 +86,8 @@ impl Drop for Agent {
 /// How an agent's window came into one of the person's spaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Entry {
-    /// The space was Allowed, or the person pressed Always allow.
+    /// The space is Allowed.
     Allowed,
-    /// The space asks first, and the person pressed Allow once.
-    Once,
 }
 
 /// Whether an agent that came into a space on `entry` may stay there.
@@ -972,9 +970,7 @@ mod tests {
     #[test]
     fn a_lowered_level_counts_at_once() {
         for level in [Level::NoAccess, Level::Ask, Level::Allowed] {
-            for entry in [Entry::Allowed, Entry::Once] {
-                assert!(may_stay(level, entry));
-            }
+            assert!(may_stay(level, Entry::Allowed));
         }
     }
 

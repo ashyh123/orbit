@@ -1754,23 +1754,7 @@ impl BrowserWindow {
         Some(heard)
     }
 
-    /// The space a question is about was closed to agents while it was up:
-    /// the answer is no, whatever might have been pressed.
-    pub(crate) fn agent_withdraws_question(
-        &mut self,
-        owner_space_id: Option<u64>,
-        space: u64,
-        cx: &mut Context<Self>,
-    ) {
-        let asks_it = self
-            .agent_mark_for(owner_space_id)
-            .and_then(|agent| agent.asking.as_ref())
-            .is_some_and(|asking| asking.space_id == space);
-        if asks_it {
-            self.agent_is_told_for(owner_space_id, Grant::No, cx);
-        }
-    }
-
+    /// Tells the agent whether it may go into a space.
     fn agent_is_told_for(
         &mut self,
         owner_space_id: Option<u64>,
