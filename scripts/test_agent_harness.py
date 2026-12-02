@@ -767,6 +767,150 @@ class UnrestrictedVerifyContractTests(unittest.TestCase):
         self.assertIn("Private", switched)
         self.assertIn("Agents", switched)
 
+    def test_takeover_bogus_tab_id_fails_and_raises_on_success(self) -> None:
+        calls: list[tuple[str, dict[str, object] | None]] = []
+
+        class _FakeMcp:
+            def __init__(self, is_error: bool) -> None:
+                self._is_error = is_error
+
+            def call_tool(self, name: str, arguments=None, timeout=None):
+                calls.append((name, arguments))
+                if self._is_error:
+                    return {"isError": True, "content": [{"type": "text", "text": "Tab not found"}]}, 1.0, 10
+                return {"content": [{"type": "text", "text": "Attached"}]}, 1.0, 10
+
+        harness_verify._verify_takeover_bogus_tab_id_fails(_FakeMcp(is_error=True), "1", "w1")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "take_over")
+        self.assertEqual(calls[0][1]["tab_id"], "t999999")
+        self.assertEqual(calls[0][1]["space_id"], "1")
+        self.assertEqual(calls[0][1]["window_id"], "w1")
+
+        with self.assertRaises(harness_verify.CheckFailed):
+            harness_verify._verify_takeover_bogus_tab_id_fails(_FakeMcp(is_error=False), "1", "w1")
+
+    def test_takeover_explicit_tab_id_on_unclaimed_space_and_showing_check(self) -> None:
+        calls: list[tuple[str, dict[str, object] | None]] = []
+
+        class _FakeMcp:
+            def __init__(self, mark_showing: bool = True) -> None:
+                self._mark_showing = mark_showing
+
+            def call_tool(self, name: str, arguments=None, timeout=None):
+                calls.append((name, arguments))
+                if name == "take_over" and "tab_id" not in (arguments or {}):
+                    return {"content": [{"type": "text", "text": "Attached\n- t1 (showing): A"}]}, 1.0, 10
+                if name == "tabs":
+                    return {"content": [{"type": "text", "text": "- t2: Example — http://127.0.0.1/"}]}, 1.0, 10
+                if name == "release":
+                    return {"content": [{"type": "text", "text": "Released"}]}, 1.0, 10
+                if name == "take_over" and (arguments or {}).get("tab_id") == "t2":
+                    marker = " (showing)" if self._mark_showing else ""
+                    return {
+                        "content": [{"type": "text", "text": f"Attached\n- t2{marker}: Example — http://127.0.0.1/"}],
+                        "structuredContent": {
+                            "tabs": [{"id": "t2", "showing": self._mark_showing}],
+                        },
+                    }, 1.0, 10
+                raise AssertionError(f"unexpected call: {name} {arguments}")
+
+        selected = harness_verify._verify_takeover_explicit_tab_id(_FakeMcp(mark_showing=True), "1", "w1")
+        self.assertEqual(selected, "t2")
+        self.assertEqual([name for name, _ in calls], ["take_over", "tabs", "release", "take_over"])
+        self.assertEqual(calls[-1][1]["tab_id"], "t2")
+        self.assertEqual(calls[-1][1]["space_id"], "1")
+        self.assertEqual(calls[-1][1]["window_id"], "w1")
+
+        with self.assertRaises(harness_verify.CheckFailed):
+            harness_verify._verify_takeover_explicit_tab_id(_FakeMcp(mark_showing=False), "1", "w1")
+
+    def test_takeover_nonexistent_space_preserves_session(self) -> None:
+        calls: list[tuple[str, dict[str, object] | None]] = []
+
+        class _FakeMcp:
+            def __init__(self, bad_space_error: bool = True, tabs_error: bool = False) -> None:
+                self._bad_space_error = bad_space_error
+                self._tabs_error = tabs_error
+
+            def call_tool(self, name: str, arguments=None, timeout=None):
+                calls.append((name, arguments))
+                if name == "take_over":
+                    if self._bad_space_error:
+                        return {"isError": True, "content": [{"type": "text", "text": "No eligible space"}]}, 1.0, 10
+                    return {"content": [{"type": "text", "text": "Attached"}]}, 1.0, 10
+                if name == "tabs":
+                    if self._tabs_error:
+                        return {"isError": True, "content": [{"type": "text", "text": "Not taken over"}]}, 1.0, 10
+                    return {"content": [{"type": "text", "text": "- t2 (showing): Example"}]}, 1.0, 10
+                raise AssertionError(f"unexpected call: {name} {arguments}")
+
+        harness_verify._verify_takeover_nonexistent_space_preserves_session(_FakeMcp())
+        self.assertEqual([name for name, _ in calls], ["take_over", "tabs"])
+        self.assertEqual(calls[0][1]["space_id"], "999999")
+
+        with self.assertRaises(harness_verify.CheckFailed):
+            harness_verify._verify_takeover_nonexistent_space_preserves_session(_FakeMcp(bad_space_error=False))
+
+        with self.assertRaises(harness_verify.CheckFailed):
+            harness_verify._verify_takeover_nonexistent_space_preserves_session(_FakeMcp(tabs_error=True))
+
+    def test_check_agent_takeover_lifecycle_runs_tab_id_and_nonexistent_space_checks(self) -> None:
+        events: list[tuple[str, dict[str, object] | None]] = []
+
+        class _FakeMcp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return None
+
+            def initialize(self, client_name: str = "") -> dict[str, object]:
+                events.append(("initialize", {"client_name": client_name}))
+                return {}
+
+            def call_tool(self, name: str, arguments=None, timeout=None):
+                events.append((name, arguments))
+                if name == "spaces":
+                    return {
+                        "content": [{"type": "text", "text": "- Personal (id 1; window w1)"}],
+                        "structuredContent": {"windows": [{"id": "w1"}], "spaces": [{"id": 1, "window_id": "w1"}]},
+                    }, 1.0, 10
+                if name == "take_over":
+                    args = arguments or {}
+                    if args.get("tab_id") == "t999999" or args.get("space_id") == "999999":
+                        return {"isError": True, "content": [{"type": "text", "text": "rejected"}]}, 1.0, 10
+                    if args.get("tab_id") == "t1":
+                        return {
+                            "content": [{"type": "text", "text": "Attached\n- t1 (showing): Home — http://127.0.0.1/"}],
+                            "structuredContent": {"tabs": [{"id": "t1", "showing": True}]},
+                        }, 1.0, 10
+                    return {"content": [{"type": "text", "text": "Attached\n- t1 (showing): Home"}], "structuredContent": {"tabs": [{"id": "t1", "showing": True}]}}, 1.0, 10
+                if name == "tabs":
+                    return {"content": [{"type": "text", "text": "- t1 (showing): Home — http://127.0.0.1/"}]}, 1.0, 10
+                if name == "release":
+                    return {"content": [{"type": "text", "text": "Released"}]}, 1.0, 10
+                raise AssertionError(f"unexpected tool call: {name} {arguments}")
+
+        fake_app = mock.Mock()
+        fake_app.mcp_client.return_value = _FakeMcp()
+        ctx = mock.Mock(live=False, app=fake_app, cli=mock.Mock())
+
+        with (
+            mock.patch.object(harness_verify, "_verify_takeover_allows_legacy_no_access"),
+            mock.patch.object(harness_verify, "_verify_taken_over_session") as mock_session,
+        ):
+            harness_verify.check_agent_takeover_lifecycle(ctx)
+
+        mock_session.assert_called_once()
+        take_over_calls = [args for name, args in events if name == "take_over"]
+        self.assertTrue(any((a or {}).get("tab_id") == "t999999" for a in take_over_calls))
+        self.assertTrue(any((a or {}).get("tab_id") == "t1" for a in take_over_calls))
+        self.assertTrue(any((a or {}).get("space_id") == "999999" for a in take_over_calls))
+        # Ensure `tabs` was called after the failed nonexistent space_id `take_over` before `_verify_taken_over_session`.
+        bad_space_idx = next(i for i, (n, a) in enumerate(events) if n == "take_over" and (a or {}).get("space_id") == "999999")
+        self.assertEqual(events[bad_space_idx + 1][0], "tabs")
+
 
 if __name__ == "__main__":
     unittest.main()

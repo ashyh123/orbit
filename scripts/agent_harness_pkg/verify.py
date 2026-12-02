@@ -58,6 +58,9 @@ COOKIE_NONE_MARKER = "COOKIE_VAL=NONE"
 LOCATOR_OUT_EXPR = "document.getElementById('locator-out').textContent"
 API_ECHO_PATH = "/api/echo"
 SUBMIT_FORM_LABEL = "Submit Form"
+TAKE_OVER_TOOL = "take_over"
+BOGUS_TAKEOVER_TAB_ID = "t999999"
+NONEXISTENT_TAKEOVER_SPACE_ID = "999999"
 
 ALL_SUITES = ("agent", "space", "defect")
 
@@ -845,6 +848,104 @@ def _verify_taken_over_session(
     )
 
 
+def _verify_takeover_bogus_tab_id_fails(
+    mcp_take: McpClient,
+    space_id: str,
+    window_id: str,
+) -> None:
+    """Verify `take_over` with a bogus `tab_id` on an unclaimed space fails with `isError=True`."""
+    res, _, _ = mcp_take.call_tool(
+        TAKE_OVER_TOOL,
+        {
+            "reason": "Verify bogus tab_id rejected",
+            "window_id": window_id,
+            "space_id": space_id,
+            "tab_id": BOGUS_TAKEOVER_TAB_ID,
+        },
+    )
+    if not res.get("isError"):
+        raise CheckFailed(
+            f"Expected {TAKE_OVER_TOOL} with bogus tab_id={BOGUS_TAKEOVER_TAB_ID!r} to fail, got: {res!r}"
+        )
+
+
+def _assert_takeover_tab_showing(take_res: dict[str, Any], take_txt: str, tab_id: str) -> None:
+    """Assert `take_over` output reports `tab_id` as showing in text and structuredContent."""
+    if not re.search(rf"^\s*-\s+{re.escape(tab_id)}\b[^:\n]*\bshowing\b", take_txt, re.MULTILINE):
+        raise CheckFailed(
+            f"Expected {TAKE_OVER_TOOL} text to report {tab_id!r} as showing:\n{take_txt}"
+        )
+    structured = take_res.get("structuredContent")
+    if not isinstance(structured, dict):
+        return
+    tabs = structured.get("tabs")
+    if not isinstance(tabs, list):
+        return
+    if not any(
+        isinstance(t, dict) and t.get("id") == tab_id and t.get("showing") is True for t in tabs
+    ):
+        raise CheckFailed(
+            f"Expected {TAKE_OVER_TOOL} structuredContent to report {tab_id!r} showing: {structured!r}"
+        )
+
+
+def _verify_takeover_explicit_tab_id(
+    mcp_take: McpClient,
+    space_id: str,
+    window_id: str,
+) -> str:
+    """Verify `take_over` with a valid explicit `tab_id` on an unclaimed space succeeds."""
+    require_ok(
+        mcp_take.call_tool(
+            TAKE_OVER_TOOL,
+            {
+                "reason": "Discover existing tab_id before release",
+                "window_id": window_id,
+                "space_id": space_id,
+            },
+        )[0],
+        "take_over initial probe for tab_id",
+    )
+    tabs_txt = require_ok(mcp_take.call_tool("tabs")[0], "tabs during takeover probe")
+    existing_tab_id = parse_tab_id(tabs_txt)
+    require_ok(
+        mcp_take.call_tool("release", {"summary": "release before explicit tab_id takeover"})[0],
+        "release after tab_id probe",
+    )
+
+    take_res, _, _ = mcp_take.call_tool(
+        TAKE_OVER_TOOL,
+        {
+            "reason": "Verify explicit tab_id takeover",
+            "window_id": window_id,
+            "space_id": space_id,
+            "tab_id": existing_tab_id,
+        },
+    )
+    take_txt = require_ok(take_res, "take_over explicit tab_id on unclaimed space")
+    _assert_takeover_tab_showing(take_res, take_txt, existing_tab_id)
+    return existing_tab_id
+
+
+def _verify_takeover_nonexistent_space_preserves_session(mcp_take: McpClient) -> None:
+    """Verify invalid `take_over` space_id fails without detaching an active taken-over session."""
+    res, _, _ = mcp_take.call_tool(
+        TAKE_OVER_TOOL,
+        {
+            "reason": "Verify nonexistent space_id fails without detaching",
+            "space_id": NONEXISTENT_TAKEOVER_SPACE_ID,
+        },
+    )
+    if not res.get("isError"):
+        raise CheckFailed(
+            f"Expected {TAKE_OVER_TOOL} with space_id={NONEXISTENT_TAKEOVER_SPACE_ID!r} to fail, got: {res!r}"
+        )
+    require_ok(
+        mcp_take.call_tool("tabs")[0],
+        "tabs still succeeds after failed nonexistent space_id take_over",
+    )
+
+
 def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
     if ctx.live or ctx.app is None or ctx.cli is None:
         raise SkipCheck("requires isolated mode with dev_verify")
@@ -852,25 +953,17 @@ def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
     # Step 1: Legacy `"none"` access level no longer blocks `take_over`.
     _verify_takeover_allows_legacy_no_access(ctx.app, ctx.cli)
 
-    # Step 2: Human Space accepts `take_over` (including window_id / space_id targeting),
+    # Step 2: Human Space validates `tab_id` targeting, preserves active takeover on bad `space_id`,
     # supports native NSView snapshot/screenshot/click (exercising TakeOverOverlay),
     # allows `close_tab` on the agent-opened tab, and detaches cleanly on `switch_space` / `release`.
     with ctx.app.mcp_client() as mcp_take:
         mcp_take.initialize(client_name="orbit-verify-takeover")
         target_space_id, target_window_id = _resolve_takeover_target(mcp_take)
 
-        require_ok(
-            mcp_take.call_tool(
-                "take_over",
-                {
-                    "reason": "Verify native NSView takeover",
-                    "window_id": target_window_id,
-                    "space_id": target_space_id,
-                },
-            )[0],
-            "take_over allowed space with window_id/space_id",
-        )
+        _verify_takeover_bogus_tab_id_fails(mcp_take, target_space_id, target_window_id)
         try:
+            _verify_takeover_explicit_tab_id(mcp_take, target_space_id, target_window_id)
+            _verify_takeover_nonexistent_space_preserves_session(mcp_take)
             _verify_taken_over_session(ctx, mcp_take)
         finally:
             try:
