@@ -30,12 +30,11 @@ const MAX_NAME: usize = 64;
 const MAX_TEMPLATE: usize = 2048;
 /// The engine id that means the user's own.
 const CUSTOM_ENGINE: &str = "custom";
-/// The settings that switch on an experimental feature, as Settings ›
-/// Experimental lists them. Each is off by default, and each is this Mac's
-/// alone: an imported file never turns one on ([`Settings::keep_experimental`]).
+/// Settings that stay local to this Mac: an imported file never overwrites them
+/// ([`Settings::keep_experimental`]).
 /// Only the tests read it, to hold `keep_experimental` to the list.
 #[cfg_attr(not(test), allow(dead_code))]
-pub const EXPERIMENTAL: &[&str] = &["agents"];
+pub const EXPERIMENTAL: &[&str] = &[];
 /// The schema version of `settings.json` this build writes. See
 /// [`crate::prefs::write_versioned`] for a file from a newer one.
 const VERSION: u64 = 1;
@@ -64,8 +63,8 @@ pub struct Settings {
     /// Whether a video being watched floats when its tab is left.
     pub float_videos: bool,
     /// Whether agents outside Orbit may use it: Orbit then listens on its
-    /// agent socket (see `crate::agent`). Off until the person turns it on,
-    /// under Settings › Experimental (see [`EXPERIMENTAL`]).
+    /// agent socket (see `crate::agent`). On by default; kept local to this
+    /// Mac across sync via [`Settings::keep_experimental`].
     pub agents: bool,
     /// Whether agents run silently in the background without stealing focus,
     /// switching spaces/tabs, or raising windows.
@@ -100,7 +99,7 @@ impl Default for Settings {
             today_archive_hours: Some(DEFAULT_TODAY_ARCHIVE),
             tab_sleep_minutes: Some(DEFAULT_TAB_SLEEP),
             float_videos: true,
-            agents: false,
+            agents: true,
             agents_quiet: true,
             link_routes: Vec::new(),
             onboarded: false,
@@ -578,13 +577,13 @@ mod tests {
 
     #[test]
     fn agents_stay_out_until_let_in() {
-        assert!(!Settings::default().agents);
-        assert!(!Settings::from_json(&json!({})).agents);
-        let on = Settings::default()
-            .with_change("agents", &json!(true))
+        assert!(Settings::default().agents);
+        assert!(Settings::from_json(&json!({})).agents);
+        let off = Settings::default()
+            .with_change("agents", &json!(false))
             .unwrap();
-        assert!(on.agents);
-        assert!(Settings::from_json(&on.to_json()).agents);
+        assert!(!off.agents);
+        assert!(!Settings::from_json(&off.to_json()).agents);
     }
 
     #[test]
@@ -618,6 +617,23 @@ mod tests {
         for key in EXPERIMENTAL {
             assert_eq!(from_file.to_json()[key], json!(true), "{key}");
         }
+    }
+
+    #[test]
+    fn agents_setting_stays_local_on_sync() {
+        let agents_on = Settings::default();
+        assert!(agents_on.agents);
+        let agents_off = Settings::default()
+            .with_change("agents", &json!(false))
+            .unwrap();
+
+        let mut from_file = agents_on.clone();
+        from_file.keep_experimental(&agents_off);
+        assert!(!from_file.agents);
+
+        let mut from_file = agents_off;
+        from_file.keep_experimental(&agents_on);
+        assert!(from_file.agents);
     }
 
     #[test]

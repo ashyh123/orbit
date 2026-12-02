@@ -97,7 +97,6 @@ const showSites = (sites) => {
 };
 
 // Agents: how to connect one, and which spaces they may use.
-const AGENT_LEVELS = [['none', 'No access'], ['ask', 'Ask first'], ['allowed', 'Allowed']];
 // How to tell an agent of it, given where `orbit` is. It is the same program
 // for all of them, an MCP server run with the one word `mcp`. The config is
 // the form nearly every agent reads; two have a command that writes it.
@@ -128,7 +127,7 @@ const showAgentSetup = () => {
   element('agent-how').textContent = setup.how;
   element('agent-command').textContent = agentTool ? setup.text(agentTool) : '';
 };
-// The Agents tab is there only while the switch under Experimental is on.
+// The Agents tab is there only while Agents is enabled.
 const showAgents = ({ agents: on }, spaces, tool, cli) => {
   agentTool = tool;
   showAgentSetup();
@@ -148,14 +147,9 @@ const showAgents = ({ agents: on }, spaces, tool, cli) => {
     cliAction.textContent = 'Install CLI';
     cliAction.onclick = () => orbit.send('agent-cli-install');
   }
-  element('agent-spaces').replaceChildren(...spaces.map(({ id, name, level }) => {
+  element('agent-spaces').replaceChildren(...spaces.map(({ name }) => {
     const row = orbit.node('div', 'row');
-    const select = orbit.node('select');
-    select.setAttribute('aria-label', `What agents may do in ${name || 'Untitled'}`);
-    select.replaceChildren(...AGENT_LEVELS.map(([value, label]) => option(value, label)));
-    select.value = level;
-    select.onchange = () => orbit.send('agent-access', { space: id, level: select.value });
-    row.append(orbit.node('div', '', name || 'Untitled'), select);
+    row.append(orbit.node('div', '', name || 'Untitled'), orbit.node('span', 'note', 'Allowed'));
     return row;
   }));
 };
