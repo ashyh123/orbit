@@ -431,7 +431,7 @@ impl LittleWindow {
     /// that window takes the front back as the drag ends: the new one would
     /// be left behind it, with only an edge showing.
     fn come_forward(window: &mut Window, cx: &mut Context<Self>) {
-        if crate::dev::var("ORBIT_DEV_BACKGROUND").is_ok() {
+        if crate::launch_in_background() {
             return;
         }
         cx.spawn_in(window, async move |_, cx| {

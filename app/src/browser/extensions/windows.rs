@@ -265,8 +265,8 @@ impl Hub {
                 title: Some(SharedString::from(window_title(&url, ""))),
                 ..Default::default()
             }),
-            // As for popups: nothing may take the keyboard during test runs.
-            focus: focus && crate::dev::var("ORBIT_DEV_BACKGROUND").is_err(),
+            // As for popups: background launches must not take the keyboard.
+            focus: focus && !crate::launch_in_background(),
             ..Default::default()
         };
         let page_options = self.page_options(url.clone());

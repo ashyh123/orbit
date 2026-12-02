@@ -766,7 +766,9 @@ impl BrowserWindow {
         if self.spaces[idx].control.is_some() {
             return None;
         }
-        crate::window_chrome::show_in_front_quietly(window, cx);
+        if !crate::settings::current().agents_quiet {
+            crate::window_chrome::show_in_front_quietly(window, cx);
+        }
         let (tx, rx) = futures::channel::oneshot::channel();
         let active_tab = if self.space().id == space_id {
             self.active
@@ -1117,11 +1119,11 @@ impl BrowserWindow {
             control.mark.cursor = None;
         }
         self.spaces[idx].last_active = Some(id);
-        if self.current == idx {
-            self.load_osr_tab_when_ready(id, window, cx);
+        self.load_osr_tab_when_ready(id, window, cx);
+        if self.should_follow_agent_tab(idx, window) {
             self.activate(id, window, cx);
         } else {
-            self.load_osr_tab_when_ready(id, window, cx);
+            cx.notify();
         }
         Some(id)
     }
@@ -1252,7 +1254,7 @@ impl BrowserWindow {
             }
         }
         self.spaces[idx].last_active = Some(tab);
-        if self.current == idx {
+        if self.should_follow_agent_tab(idx, window) {
             if self.page_of(tab).is_none() {
                 self.load_osr_tab_when_ready(tab, window, cx);
             }
@@ -1707,7 +1709,9 @@ impl BrowserWindow {
         // comes forward for: behind theirs, it would wait unseen. But it
         // does not take the keyboard or bring Orbit forward, so what the
         // person was typing elsewhere goes on going there.
-        crate::window_chrome::show_in_front_quietly(window, cx);
+        if !crate::settings::current().agents_quiet {
+            crate::window_chrome::show_in_front_quietly(window, cx);
+        }
         let agent = self.agent_mark_for_mut(owner_space_id)?;
         let (answer, heard) = futures::channel::oneshot::channel();
         agent.asking = Some(Asking {
@@ -2043,6 +2047,23 @@ impl BrowserWindow {
         }
     }
 
+    pub(super) fn should_follow_agent_tab(&self, space_idx: usize, window: &Window) -> bool {
+        if self.current != space_idx {
+            return false;
+        }
+        let active_is_user_tab = self.active.is_some_and(|active_id| {
+            self.spaces[space_idx]
+                .tabs
+                .iter()
+                .any(|tab| tab.id == active_id && tab.origin == super::TabOrigin::User)
+        });
+        should_follow_agent_tab_decision(
+            crate::settings::current().agents_quiet,
+            window.is_window_active(),
+            active_is_user_tab,
+        )
+    }
+
     /// Hands control to the person with a reason shown in the bottom dock until
     /// they press `交给 Agent`. For an ephemeral Agent Space, switches into it
     /// so the user immediately sees the page needing intervention.
@@ -2061,13 +2082,15 @@ impl BrowserWindow {
                 agent.doing = reason.trim().to_string().into();
             }
         }
-        if let Some(sid) = space_id {
-            if let Some(idx) = self.space_index_of(sid) {
-                if self.current != idx {
-                    self.enter_space(idx, None, window, cx);
+        if !crate::settings::current().agents_quiet {
+            if let Some(sid) = space_id {
+                if let Some(idx) = self.space_index_of(sid) {
+                    if self.current != idx {
+                        self.enter_space(idx, None, window, cx);
+                    }
                 }
+                crate::window_chrome::show_in_front_quietly(window, cx);
             }
-            crate::window_chrome::show_in_front_quietly(window, cx);
         }
         cx.notify();
     }
@@ -2734,6 +2757,17 @@ impl BrowserWindow {
     }
 }
 
+fn should_follow_agent_tab_decision(
+    agents_quiet: bool,
+    window_active: bool,
+    active_is_user_tab: bool,
+) -> bool {
+    if !agents_quiet {
+        return true;
+    }
+    window_active && !active_is_user_tab
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2786,6 +2820,18 @@ mod tests {
         let finished = sample_mark(false, AgentState::Finished, false);
         let (_, text) = BrowserWindow::agent_status(&finished);
         assert_eq!(text.as_ref(), "Agent 已完成");
+    }
+
+    #[test]
+    fn should_follow_agent_tab_decision_respects_quiet_mode() {
+        // Non-quiet mode always follows.
+        assert!(should_follow_agent_tab_decision(false, false, true));
+        assert!(should_follow_agent_tab_decision(false, true, true));
+        // Quiet mode never steals focus when window is inactive or user is on a User tab.
+        assert!(!should_follow_agent_tab_decision(true, false, false));
+        assert!(!should_follow_agent_tab_decision(true, true, true));
+        // Quiet mode follows only when user is actively watching an agent tab in the space.
+        assert!(should_follow_agent_tab_decision(true, true, false));
     }
 
     #[test]

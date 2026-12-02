@@ -179,7 +179,7 @@ fn window_options(start: &WindowStart, cx: &App) -> WindowOptions {
         // An agent's window does not come to the front or take the keyboard:
         // whoever opens it puts it behind the window in front
         // (`window_chrome::show_behind`).
-        focus: !start.is_agent(),
+        focus: !start.is_agent() && !launch_in_background(),
         show: !start.is_agent(),
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
@@ -392,6 +392,15 @@ fn startup_mark(step: &str) {
 /// The first thing a start does: opens the windows, empty, and leaves the
 /// rest for [`finish_launch`] at their first frame.
 ///
+fn args_request_background(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--background")
+}
+
+pub(crate) fn launch_in_background() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    args_request_background(&args) || crate::dev::var("ORBIT_DEV_BACKGROUND").is_ok()
+}
+
 /// macOS takes some tens of milliseconds to put a new window on the screen,
 /// and the engine takes about as long again to start. With the engine first,
 /// those came one after the other, and the window was made, drawn and then
@@ -405,9 +414,9 @@ fn launch(cef: &Runtime, arrivals: &Arrivals, cx: &mut App) {
     // about to hand over and go, and a window that opens to close again is
     // worse than none. Nor behind other windows, where a window is not drawn
     // and its first frame may never come.
-    // Dev tool: ORBIT_DEV_BACKGROUND=1 opens behind whatever is in
-    // front, for test runs while someone is using the Mac.
-    let in_front = crate::dev::var("ORBIT_DEV_BACKGROUND").is_err();
+    // Formal `--background` or dev tool `ORBIT_DEV_BACKGROUND=1` opens behind
+    // whatever is in front, for background/test runs while someone is using the Mac.
+    let in_front = !launch_in_background();
     if !in_front || another_copy_is_running() {
         finish_launch(cef, None, arrivals, in_front, cx);
         return;
@@ -701,4 +710,26 @@ fn main() {
 
     // 3. run() returned, so the message loop is done: shut CEF down.
     runtime.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::args_request_background;
+
+    #[test]
+    fn background_flag_is_detected() {
+        assert!(!args_request_background(&[]));
+        assert!(!args_request_background(&[
+            "orbit-browser".into(),
+            "--new-window".into(),
+        ]));
+        assert!(args_request_background(&[
+            "orbit-browser".into(),
+            "--background".into(),
+        ]));
+        assert!(!args_request_background(&[
+            "orbit-browser".into(),
+            "--background=1".into(),
+        ]));
+    }
 }

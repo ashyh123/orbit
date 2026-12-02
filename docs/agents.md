@@ -104,8 +104,15 @@ an agent is active in.
   - the MCP setup snippet (e.g.
     `claude mcp add orbit -- "/Applications/Orbit Browser.app/Contents/MacOS/orbit" mcp`)
     with a copy button;
+  - **Run agents silently in the background** (`agents_quiet`, on by default):
+    never switches your active Space or tab, raises windows, or steals focus
+    while an agent works; instead, Orbit highlights the toolbar indicator when
+    an agent needs you (e.g., on `hand_off` or an `Ask` prompt) and keeps
+    fallback standalone agent windows offscreen.
   - per-space access levels: **No access** (default for all spaces), **Ask**, or
     **Allowed**.
+- **Background launch (`--background`).** Launching Orbit with `--background`
+  starts the app behind the current frontmost window without stealing focus.
 - **Unified Spaces (`SpaceOwnership` & `TabOrigin`).** Orbit has one Space
   model shared by you and agents — there is no separate "Agent Space" type:
   - When an agent calls `open`, Orbit creates a normal Space in your existing

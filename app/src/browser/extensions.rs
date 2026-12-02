@@ -2019,9 +2019,8 @@ impl Hub {
                 size: size(px(320.), px(120.)),
             })),
             titlebar: None,
-            // ORBIT_DEV_BACKGROUND=1 is for test runs while someone uses the
-            // Mac: nothing may take the keyboard from them.
-            focus: crate::dev::var("ORBIT_DEV_BACKGROUND").is_err(),
+            // Background launches and test runs must not steal the keyboard.
+            focus: !crate::launch_in_background(),
             show: true,
             kind: WindowKind::PopUp,
             is_movable: false,
