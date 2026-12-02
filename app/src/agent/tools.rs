@@ -1008,26 +1008,7 @@ fn detach_current_workspace(connection: u64, cx: &mut App) {
     let (window, space_id, claimed_user_space, task_id) = snapshot;
     if claimed_user_space {
         if let (Some(win), Some(sid)) = (window, space_id) {
-            let tab_ids = win
-                .read(cx)
-                .ok()
-                .map(|this| this.agent_tab_ids(Some(sid)))
-                .unwrap_or_default();
-            let targets = win
-                .read(cx)
-                .ok()
-                .map(|this| this.agent_tab_targets(Some(sid), cx))
-                .unwrap_or_default();
-            for tab_id in tab_ids {
-                evict_tab_lock(tab_id);
-            }
-            for target in targets {
-                Page::detach_and_evict(&target);
-            }
-            win.update(cx, |this, win, cx| {
-                this.finish_agent_space(sid, Keep::All, false, win, cx)
-            })
-            .ok();
+            super::teardown_agent_space(win, sid, Keep::All, false, cx);
         }
         return;
     }
@@ -1054,26 +1035,7 @@ fn detach_current_workspace(connection: u64, cx: &mut App) {
 
     if let Some(win) = window {
         if let Some(sid) = space_id {
-            let tab_ids = win
-                .read(cx)
-                .ok()
-                .map(|this| this.agent_tab_ids(Some(sid)))
-                .unwrap_or_default();
-            let targets = win
-                .read(cx)
-                .ok()
-                .map(|this| this.agent_tab_targets(Some(sid), cx))
-                .unwrap_or_default();
-            for tab_id in tab_ids {
-                evict_tab_lock(tab_id);
-            }
-            for target in targets {
-                Page::detach_and_evict(&target);
-            }
-            win.update(cx, |this, win, cx| {
-                this.finish_agent_space(sid, Keep::None, false, win, cx)
-            })
-            .ok();
+            super::teardown_agent_space(win, sid, Keep::None, false, cx);
         } else {
             win.update(cx, |this, win, cx| this.agent_close_window(win, cx))
                 .ok();
