@@ -17,10 +17,76 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      website: ${{ steps.filter.outputs.website }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        run: |
+          set -euo pipefail
+
+          rust=false
+          website=false
+
+          if [ "${{ github.event_name }}" = "push" ]; then
+            # Always run full Rust/macOS CI on push to main.
+            rust=true
+            base="${{ github.event.before }}"
+            if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              changed=$(git diff --name-only "$base" HEAD)
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              changed=$(git diff --name-only HEAD~1 HEAD)
+            else
+              website=true
+              changed=""
+            fi
+          else
+            base="${{ github.event.pull_request.base.sha }}"
+            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              changed=$(git diff --name-only "$base" HEAD)
+            else
+              # Fallback to running everything if base SHA is unavailable.
+              rust=true
+              website=true
+              changed=""
+            fi
+          fi
+
+          if [ -n "$changed" ]; then
+            while IFS= read -r file; do
+              [ -z "$file" ] && continue
+              case "$file" in
+                website/*|docs/*|*.md|.gitignore|LICENSE*) ;;
+                *) rust=true ;;
+              esac
+              case "$file" in
+                website/*|.github/workflows/ci.yml) website=true ;;
+              esac
+            done <<< "$changed"
+          fi
+
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "website=$website" >> "$GITHUB_OUTPUT"
+
   fmt:
     name: rustfmt
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -43,8 +109,12 @@ jobs:
 
   python-tests:
     name: Python tests
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -53,8 +123,12 @@ jobs:
 
   website:
     name: Website
+    needs: [changes]
+    if: needs.changes.outputs.website == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -76,10 +150,14 @@ jobs:
         working-directory: website
         run: npm run build
 
-  macos-check:
-    name: macOS Check & Unit Tests
+  macos:
+    name: macOS Check, Build & E2E
+    needs: [changes, fmt, python-tests]
+    if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' && needs.fmt.result != 'failure' && needs.python-tests.result != 'failure' }}
     runs-on: macos-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
+    permissions:
+      contents: read
     env:
       # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
       CEF_PATH: ${{ github.workspace }}/.cef
@@ -117,7 +195,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: macos-check
+          shared-key: macos-ci
           cache-on-failure: true
 
       - run: rustup component add clippy
@@ -126,59 +204,6 @@ jobs:
 
       - name: Check rustdoc links
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-
-      - name: Save CEF distribution cache
-        if: always() && steps.cache-cef.outputs.cache-hit != 'true' && hashFiles('.cef/**') != ''
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: .cef
-          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
-
-  macos-e2e:
-    name: macOS Bundle & E2E
-    needs: macos-check
-    runs-on: macos-latest
-    timeout-minutes: 35
-    env:
-      # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
-      CEF_PATH: ${{ github.workspace }}/.cef
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install ninja
-        run: brew install ninja
-
-      - name: Cache vendored Zed
-        id: cache-zed
-        uses: actions/cache@v4
-        with:
-          path: vendor/zed
-          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
-
-      # gpui comes from a patched copy of Zed that is not in git.
-      - name: Vendor gpui
-        if: steps.cache-zed.outputs.cache-hit != 'true'
-        run: bash scripts/vendor-gpui.sh
-
-      - name: Extract CEF version from Cargo.lock
-        id: cef-ver
-        run: |
-          version=$(awk '/^name = "cef"$/{getline; gsub(/.*= "|"$/, ""); print; exit}' Cargo.lock)
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Restore CEF distribution cache
-        id: cache-cef
-        uses: actions/cache/restore@v4
-        with:
-          path: .cef
-          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: macos-e2e
-          cache-on-failure: true
 
       # CEF locates its framework and helper processes through the bundle layout,
       # so a bundle that fails to assemble means the app cannot start at all.
@@ -213,10 +238,12 @@ jobs:
 
   macos-release:
     name: macOS Release Smoke
-    needs: macos-e2e
+    needs: [changes, macos]
     if: success() && github.event_name == 'push'
     runs-on: macos-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     env:
       # Where cef-dll-sys downloads the CEF binaries (~500MB), cached below.
       CEF_PATH: ${{ github.workspace }}/.cef
