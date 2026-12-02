@@ -656,11 +656,13 @@ fn workspace_or_new(
     });
     let window = crate::open_window(WindowStart::agent(name), cx)
         .ok_or_else(|| Error::new(code::FAILED, "Orbit could not open a window for you."))?;
-    window
-        .update(cx, |_, window, cx| {
-            crate::window_chrome::show_behind(window, front, cx)
-        })
-        .ok();
+    if !crate::settings::current().agents_quiet {
+        window
+            .update(cx, |_, window, cx| {
+                crate::window_chrome::show_behind(window, front, cx)
+            })
+            .ok();
+    }
     if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
         agent.window = Some(window);
         agent.space_id = None;

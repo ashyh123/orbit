@@ -731,7 +731,7 @@ impl BrowserWindow {
                             control.active_tab = Some(id);
                         }
                         self.spaces[idx].last_active = Some(id);
-                        if self.current != idx {
+                        if !self.should_follow_agent_tab(idx, window) {
                             self.load_osr_tab_when_ready(id, window, cx);
                             cx.notify();
                             return;
@@ -844,7 +844,7 @@ impl BrowserWindow {
                             }
                             self.spaces[idx].last_active = Some(id);
                         }
-                        if self.current != idx {
+                        if !self.should_follow_agent_tab(idx, window) {
                             cx.notify();
                             return;
                         }

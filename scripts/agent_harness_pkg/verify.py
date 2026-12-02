@@ -2098,6 +2098,45 @@ def check_defect_agent_space_lifecycle(ctx: VerifyContext) -> None:
     )
 
 
+def check_defect_quiet_background_handoff(ctx: VerifyContext) -> None:
+    if ctx.live or ctx.cli is None:
+        raise SkipCheck("requires isolated dev-verify mode")
+    cli = ctx.cli
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+
+    base_state = cli.call("dev_verify_state", {})
+    normals = base_state.get("normal_windows") or []
+    if not normals:
+        raise CheckFailed(f"Expected at least 1 normal window, got: {base_state!r}")
+    initial_active_space_id = normals[0].get("active_space_id")
+
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_q:
+        mcp_q.initialize(client_name="orbit-quiet-handoff")
+        require_ok(
+            mcp_q.call_tool("open", {"url": ctx.srv.url("/basic"), "name": "Quiet Handoff"})[0],
+            "quiet-handoff open",
+        )
+        require_ok(
+            mcp_q.call_tool("eval", {"expression": "document.title"})[0],
+            "quiet-handoff eval",
+        )
+        require_ok(
+            mcp_q.call_tool("hand_off", {"reason": "Need user sign-in in quiet mode"})[0],
+            "quiet-handoff hand_off",
+        )
+        after_state = cli.call("dev_verify_state", {})
+        after_normals = after_state.get("normal_windows") or []
+        if not after_normals:
+            raise CheckFailed(f"Expected at least 1 normal window after hand_off, got: {after_state!r}")
+        after_active_space_id = after_normals[0].get("active_space_id")
+        if after_active_space_id != initial_active_space_id:
+            raise CheckFailed(
+                f"Quiet hand_off switched user active_space_id from {initial_active_space_id!r} "
+                f"to {after_active_space_id!r}"
+            )
+        _release_quietly(mcp_q, "cleanup quiet-handoff")
+
+
 def _wait_for_paint(mcp: McpClient) -> None:
     require_ok(
         mcp.call_tool(
@@ -2296,6 +2335,7 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
     "defect": [
         ("defect-ephemeral-cleanup", check_defect_ephemeral_cleanup),
         ("defect-agent-space-lifecycle", check_defect_agent_space_lifecycle),
+        ("defect-quiet-background-handoff", check_defect_quiet_background_handoff),
         ("defect-osr-frame-integrity", check_defect_osr_frame_integrity),
         ("defect-cache-coherence", check_defect_cache_coherence),
         ("defect-stealth-and-tamper", check_defect_stealth_and_tamper),

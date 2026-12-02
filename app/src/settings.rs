@@ -67,6 +67,9 @@ pub struct Settings {
     /// agent socket (see `crate::agent`). Off until the person turns it on,
     /// under Settings › Experimental (see [`EXPERIMENTAL`]).
     pub agents: bool,
+    /// Whether agents run silently in the background without stealing focus,
+    /// switching spaces/tabs, or raising windows.
+    pub agents_quiet: bool,
     /// Sites whose links from other apps open in a space of their own.
     pub link_routes: Vec<LinkRoute>,
     /// The welcome page has been shown.
@@ -98,6 +101,7 @@ impl Default for Settings {
             tab_sleep_minutes: Some(DEFAULT_TAB_SLEEP),
             float_videos: true,
             agents: false,
+            agents_quiet: true,
             link_routes: Vec::new(),
             onboarded: false,
             app_icon: crate::app_icon::DEFAULT.into(),
@@ -213,6 +217,7 @@ impl Settings {
         }
         settings.float_videos = boolean("float_videos", settings.float_videos);
         settings.agents = boolean("agents", settings.agents);
+        settings.agents_quiet = boolean("agents_quiet", settings.agents_quiet);
         if let Some(routes) = routes_from(&value["link_routes"]) {
             settings.link_routes = routes;
         }
@@ -250,6 +255,7 @@ impl Settings {
             "tab_sleep_minutes": self.tab_sleep_minutes,
             "float_videos": self.float_videos,
             "agents": self.agents,
+            "agents_quiet": self.agents_quiet,
             "link_routes": routes_json(&self.link_routes),
             "onboarded": self.onboarded,
             "app_icon": self.app_icon,
@@ -311,6 +317,7 @@ impl Settings {
             }
             "float_videos" => next.float_videos = flag()?,
             "agents" => next.agents = flag()?,
+            "agents_quiet" => next.agents_quiet = flag()?,
             "usage_counts" => next.usage_counts = Some(flag()?),
             "app_icon" => {
                 let icon = value.as_str().and_then(crate::app_icon::find);
@@ -469,6 +476,7 @@ mod tests {
             tab_sleep_minutes: Some(60),
             float_videos: false,
             agents: true,
+            agents_quiet: false,
             link_routes: vec![LinkRoute {
                 site: "github.com/acme".into(),
                 space: 1_730_000_000_000,
@@ -580,6 +588,17 @@ mod tests {
     }
 
     #[test]
+    fn agents_quiet_defaults_true_and_round_trips() {
+        assert!(Settings::default().agents_quiet);
+        assert!(Settings::from_json(&json!({})).agents_quiet);
+        let off = Settings::default()
+            .with_change("agents_quiet", &json!(false))
+            .unwrap();
+        assert!(!off.agents_quiet);
+        assert!(!Settings::from_json(&off.to_json()).agents_quiet);
+    }
+
+    #[test]
     fn experimental_switches_are_off_and_stay_as_this_mac_has_them() {
         let defaults = Settings::default().to_json();
         let mut all_on = Settings::default();
@@ -611,6 +630,8 @@ mod tests {
         assert!(refused("suggestions", json!("yes")));
         assert!(refused("float_videos", json!(1)));
         assert!(refused("agents", json!("on")));
+        assert!(refused("agents_quiet", json!("no")));
+        assert!(refused("agents_quiet", json!(1)));
         assert!(refused("app_icon", json!("rainbow")));
         assert!(refused("app_icon", json!(3)));
         assert!(refused("search_engine", json!("altavista")));
