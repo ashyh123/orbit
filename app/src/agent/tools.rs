@@ -2311,6 +2311,117 @@ fn build_snapshot_ref_tables(
     }
 }
 
+struct PrevSnapshotState {
+    document: String,
+    cdp_map: HashMap<i64, String>,
+    renderer_map: HashMap<(String, u32), String>,
+    next_ref: usize,
+    last_text: String,
+}
+
+struct SnapshotCaptureJob {
+    target: String,
+    ffi: Option<Arc<DevToolsFfi>>,
+    bridge: Arc<RendererBridge>,
+    live: Live,
+    interactive: bool,
+    scope: Scope,
+    selector: Option<String>,
+    root_lookup: Option<(String, RefTarget, String)>,
+    prev_state: Option<PrevSnapshotState>,
+}
+
+struct SnapshotCaptureOutcome {
+    result: super::page::SnapshotResult,
+    prev_cdp_map: Option<HashMap<i64, String>>,
+    prev_renderer_map: Option<HashMap<(String, u32), String>>,
+    prev_text: Option<String>,
+    used_renderer: bool,
+    cached_epoch: u64,
+}
+
+fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureOutcome, Error> {
+    let root_renderer = job.root_lookup.as_ref().and_then(|(_, t, _)| match t {
+        RefTarget::Renderer {
+            frame_id, node_id, ..
+        } => Some((frame_id.clone(), *node_id)),
+        RefTarget::Cdp { .. } => None,
+    });
+    let root_cdp_node = job.root_lookup.as_ref().and_then(|(_, t, _)| match t {
+        RefTarget::Cdp { node, .. } => Some(*node),
+        RefTarget::Renderer { .. } => None,
+    });
+    let page = attach_to_act(&job.target, job.ffi, &job.live)?;
+    if let Some((ref doc, _, ref rname)) = job.root_lookup {
+        check_document(&page, doc, rname)?;
+    }
+    // Only wait for load if the event pump sees the document is still loading.
+    if page.is_loading() {
+        page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
+    }
+    let current_doc = page.cached_loader_id().or_else(|| page.document().ok());
+    let (prev_cdp_map, prev_renderer_map, next_ref_start, prev_text) = match job.prev_state {
+        Some(prev) if current_doc.as_deref() == Some(prev.document.as_str()) => (
+            Some(prev.cdp_map),
+            Some(prev.renderer_map),
+            prev.next_ref,
+            Some(prev.last_text),
+        ),
+        _ => (None, None, 1, None),
+    };
+
+    if root_cdp_node.is_none() {
+        let mut epoch_before = job.bridge.dirty_epoch();
+        if epoch_before == 0 {
+            epoch_before = job.bridge.bump_dirty();
+        }
+        if let Ok(result) = page.snapshot_fast(
+            &job.bridge,
+            job.interactive,
+            job.scope,
+            job.selector.as_deref(),
+            root_renderer,
+            prev_renderer_map.as_ref(),
+            next_ref_start,
+        ) {
+            let valid_epoch = if job.bridge.dirty_epoch() == epoch_before {
+                epoch_before
+            } else {
+                0
+            };
+            return Ok(SnapshotCaptureOutcome {
+                result,
+                prev_cdp_map,
+                prev_renderer_map,
+                prev_text,
+                used_renderer: true,
+                cached_epoch: valid_epoch,
+            });
+        }
+    }
+
+    // Seamless CDP fallback when renderer context is not ready or root ref is CDP.
+    page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
+    let result = page
+        .snapshot_scoped_with_refs(
+            job.interactive,
+            job.scope,
+            job.selector.as_deref(),
+            root_cdp_node,
+            prev_cdp_map.as_ref(),
+            next_ref_start,
+        )
+        .map_err(failed)?;
+    Ok(SnapshotCaptureOutcome {
+        result,
+        prev_cdp_map,
+        prev_renderer_map,
+        prev_text,
+        used_renderer: false,
+        cached_epoch: 0,
+    })
+}
+
 async fn snapshot(
     connection: u64,
     params: &Value,
@@ -2341,129 +2452,62 @@ async fn snapshot(
     let prev_state = cx.update(|cx| {
         let agent = cx.global::<Agents>().agents.get(&connection)?;
         let refs = agent.refs.get(&tab)?;
-        Some((
-            refs.document.clone(),
-            refs.node_to_ref.clone(),
-            refs.renderer_refs.clone(),
-            refs.next_ref,
-            refs.last_text.clone(),
-        ))
+        Some(PrevSnapshotState {
+            document: refs.document.clone(),
+            cdp_map: refs.node_to_ref.clone(),
+            renderer_map: refs.renderer_refs.clone(),
+            next_ref: refs.next_ref,
+            last_text: refs.last_text.clone(),
+        })
     });
 
-    let root_renderer = args.root_lookup.as_ref().and_then(|(_, t, _)| match t {
-        RefTarget::Renderer {
-            frame_id, node_id, ..
-        } => Some((frame_id.clone(), *node_id)),
-        RefTarget::Cdp { .. } => None,
-    });
-    let root_cdp_node = args.root_lookup.as_ref().and_then(|(_, t, _)| match t {
-        RefTarget::Cdp { node, .. } => Some(*node),
-        RefTarget::Renderer { .. } => None,
-    });
-    let allow_renderer_fast = root_cdp_node.is_none();
-
-    let bridge_bg = Arc::clone(&bridge);
-    let interactive = args.interactive;
-    let scope = args.scope;
-    let selector = args.selector;
-    let root_lookup = args.root_lookup;
-    let outcome = off_main(cx, move || {
-        let page = attach_to_act(&target, ffi, &live)?;
-        if let Some((ref doc, _, ref rname)) = root_lookup {
-            check_document(&page, doc, rname)?;
-        }
-        // Only wait for load if the event pump sees the document is still loading.
-        if page.is_loading() {
-            page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
-        }
-        let current_doc = page.cached_loader_id().or_else(|| page.document().ok());
-        let (prev_cdp_map, prev_renderer_map, next_ref_start, prev_text) = match prev_state {
-            Some((prev_doc, cdp_map, renderer_map, next_ref, text))
-                if current_doc.as_deref() == Some(prev_doc.as_str()) =>
-            {
-                (Some(cdp_map), Some(renderer_map), next_ref, Some(text))
-            }
-            _ => (None, None, 1, None),
-        };
-
-        if allow_renderer_fast {
-            let mut epoch_before = bridge_bg.dirty_epoch();
-            if epoch_before == 0 {
-                epoch_before = bridge_bg.bump_dirty();
-            }
-            if let Ok(result) = page.snapshot_fast(
-                &bridge_bg,
-                interactive,
-                scope,
-                selector.as_deref(),
-                root_renderer,
-                prev_renderer_map.as_ref(),
-                next_ref_start,
-            ) {
-                let valid_epoch = if bridge_bg.dirty_epoch() == epoch_before {
-                    epoch_before
-                } else {
-                    0
-                };
-                return Ok((
-                    result,
-                    prev_cdp_map,
-                    prev_renderer_map,
-                    prev_text,
-                    true,
-                    valid_epoch,
-                ));
-            }
-        }
-
-        // Seamless CDP fallback when renderer context is not ready or root ref is CDP.
-        page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
-        let result = page
-            .snapshot_scoped_with_refs(
-                interactive,
-                scope,
-                selector.as_deref(),
-                root_cdp_node,
-                prev_cdp_map.as_ref(),
-                next_ref_start,
-            )
-            .map_err(failed)?;
-        Ok((result, prev_cdp_map, prev_renderer_map, prev_text, false, 0))
-    })
-    .await;
-    let (result, prev_cdp_map, prev_renderer_map, prev_text, used_renderer, cached_epoch) =
-        forget_if_stale(connection, tab, outcome, cx)?;
+    let job = SnapshotCaptureJob {
+        target,
+        ffi,
+        bridge,
+        live,
+        interactive: args.interactive,
+        scope: args.scope,
+        selector: args.selector,
+        root_lookup: args.root_lookup,
+        prev_state,
+    };
+    let outcome = off_main(cx, move || capture_snapshot_off_main(job)).await;
+    let captured = forget_if_stale(connection, tab, outcome, cx)?;
 
     let SnapshotRefTables {
         nodes,
         node_to_ref,
         renderer_refs,
     } = build_snapshot_ref_tables(
-        &result.snapshot.refs,
-        prev_cdp_map.unwrap_or_default(),
-        prev_renderer_map.unwrap_or_default(),
+        &captured.result.snapshot.refs,
+        captured.prev_cdp_map.unwrap_or_default(),
+        captured.prev_renderer_map.unwrap_or_default(),
     );
-    let full_text = result.snapshot.text;
+    let full_text = captured.result.snapshot.text;
     let body = if args.diff {
-        prev_text
+        captured
+            .prev_text
             .as_deref()
             .map(|prev| snapshot::diff_snapshots(prev, &full_text))
             .unwrap_or_else(|| full_text.clone())
     } else {
         full_text.clone()
     };
-    let heading = format!("{}\n{}", result.title, result.url);
+    let heading = format!("{}\n{}", captured.result.title, captured.result.url);
     let cache_key = args.cache_key;
+    let used_renderer = captured.used_renderer;
+    let cached_epoch = captured.cached_epoch;
     cx.update(|cx| {
         if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
             agent.refs.insert(
                 tab,
                 TabRefs {
-                    document: result.document,
+                    document: captured.result.document,
                     nodes,
                     node_to_ref,
                     renderer_refs,
-                    next_ref: result.next_ref,
+                    next_ref: captured.result.next_ref,
                     last_text: full_text,
                     cached_epoch: if used_renderer { cached_epoch } else { 0 },
                     cached_key: if used_renderer && cached_epoch > 0 {
@@ -2477,7 +2521,7 @@ async fn snapshot(
         }
     });
     let mut text = format!("{heading}\n\n{body}");
-    if let Some(ref dlg) = result.dialog {
+    if let Some(ref dlg) = captured.result.dialog {
         let kind = dlg["type"].as_str().unwrap_or("dialog");
         let msg = dlg["message"].as_str().unwrap_or_default();
         text.push_str(&format!(
@@ -2487,9 +2531,9 @@ async fn snapshot(
     let mut out = json!({
         "text": text,
         "tab": tab_name(tab),
-        "refs": result.snapshot.refs.len(),
+        "refs": captured.result.snapshot.refs.len(),
     });
-    if let Some(dialog) = result.dialog {
+    if let Some(dialog) = captured.result.dialog {
         out["dialog"] = dialog;
     }
     Ok(out)

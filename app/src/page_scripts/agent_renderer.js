@@ -527,7 +527,7 @@
     if (!el) return doc;
     try {
       return (getOwnerDocument ? call(getOwnerDocument, el) : el.ownerDocument) || doc;
-    } catch (_) {
+    } catch {
       // Fall back to main document if node is detached or cross-origin.
       return doc;
     }
@@ -537,7 +537,7 @@
     try {
       const d = getOwnerDoc(el);
       return (d && getDocDefaultView ? call(getDocDefaultView, d) : d?.defaultView) || win;
-    } catch (_) {
+    } catch {
       // Fall back to main window when defaultView cannot be read.
       return win;
     }
@@ -547,19 +547,19 @@
     const targetWin = elWin || getOwnerWin(el);
     try {
       return call(winGetComputedStyle, targetWin, el);
-    } catch (_) {
+    } catch {
       // Cross-realm getComputedStyle failed; try realm method next.
     }
     try {
       if (targetWin && typeof targetWin.getComputedStyle === 'function') {
         return targetWin.getComputedStyle(el);
       }
-    } catch (_) {
+    } catch {
       // Realm getComputedStyle unavailable; fall back to main window.
     }
     try {
       return call(winGetComputedStyle, win, el);
-    } catch (_) {
+    } catch {
       // Style cannot be computed for detached or inaccessible elements.
       return null;
     }
@@ -574,7 +574,7 @@
       // Probe access to ensure same-origin accessibility
       const root = getDocElement ? call(getDocElement, childDoc) : childDoc.documentElement;
       return root ? childDoc : null;
-    } catch (_) {
+    } catch {
       // Cross-origin iframe throws SecurityError when accessing contentDocument.
       return null;
     }
@@ -590,7 +590,7 @@
       let frameEl = null;
       try {
         frameEl = curWin.frameElement;
-      } catch (_) {
+      } catch {
         // Cross-origin frame boundary; stop accumulating parent offsets.
         break;
       }
@@ -599,7 +599,7 @@
         const fr = getRect(frameEl);
         ox += fr.left;
         oy += fr.top;
-      } catch (_) {
+      } catch {
         // Frame bounding rect unavailable; stop accumulating parent offsets.
         break;
       }
@@ -1511,7 +1511,7 @@
             }
           }
           call(etDispatchEvent, el, new _Event('input', { bubbles: true }));
-        } catch (_) {
+        } catch {
           // Range selection/delete failed on this contenteditable; fall back to clearing textContent.
           try {
             if (setTextContent) {
@@ -1520,7 +1520,7 @@
               el.textContent = '';
             }
             call(etDispatchEvent, el, new _Event('input', { bubbles: true }));
-          } catch (_2) {
+          } catch {
             // Ignore secondary fallback errors if the element became detached.
           }
         }
@@ -1786,7 +1786,7 @@
     if (!getter) return '';
     try {
       return call(getter, el) || '';
-    } catch (_) {
+    } catch {
       // Native property getter failed on detached or non-matching element.
       return '';
     }
@@ -1805,7 +1805,7 @@
         );
       }
       return safeStringGetter(getSelectValue, el);
-    } catch (_) {
+    } catch {
       // Return empty text if select option lookup throws on detached element.
       return '';
     }
@@ -1893,7 +1893,7 @@
     try {
       const r = getRect(el);
       return r.width > 0 && r.height > 0;
-    } catch (_) {
+    } catch {
       // Treat elements whose bounding rect cannot be read as not visible.
       return false;
     }
@@ -1914,19 +1914,19 @@
           : rootObj.querySelectorAll(selector);
       }
       return call(docQuerySelectorAll, rootObj, selector);
-    } catch (_) {
+    } catch {
       // Selector query failed on this root (e.g. detached shadow root); skip matches for this root.
       return null;
     }
   }
 
-  function collectCssMatches(found, seen, ownerWin, offsetX, offsetY, ctx) {
+  function collectCssMatches(found, ownerWin, offsetX, offsetY, ctx) {
     if (!found) return;
     const fLen = collLength(found);
     for (let i = 0; i < fLen; i++) {
       const el = found[i];
-      if (!el || call(setHas, seen, el)) continue;
-      call(setAdd, seen, el);
+      if (!el || call(setHas, ctx.seen, el)) continue;
+      call(setAdd, ctx.seen, el);
       const tag = getTag(el);
       if (!tag || call(setHas, SKIP_TAGS, tag)) continue;
       if (!checkLocateSelfVisible(el, ownerWin, ctx.includeHidden)) continue;
@@ -1956,7 +1956,7 @@
     return walkStack;
   }
 
-  function visitCssIframe(iframeEl, offsetX, offsetY, depth, seen, ctx) {
+  function visitCssIframe(iframeEl, offsetX, offsetY, depth, ctx) {
     const childDoc = getAccessibleIframeDoc(iframeEl);
     if (!childDoc) return;
     try {
@@ -1964,16 +1964,16 @@
       if (!ctx.includeHidden && (ir.width <= 0 || ir.height <= 0)) return;
       const childDocEl = getDocElement ? call(getDocElement, childDoc) : childDoc.documentElement;
       const childWin = getOwnerWin(childDocEl || childDoc);
-      visitCssRoot(childDoc, false, childWin, offsetX + ir.left, offsetY + ir.top, depth + 1, seen, ctx);
-    } catch (_) {
+      visitCssRoot(childDoc, false, childWin, offsetX + ir.left, offsetY + ir.top, depth + 1, ctx);
+    } catch {
       // Ignore layout or cross-origin errors when descending into iframe for CSS locate.
     }
   }
 
-  function visitCssRoot(rootObj, isShadow, ownerWin, offsetX, offsetY, depth, seen, ctx) {
+  function visitCssRoot(rootObj, isShadow, ownerWin, offsetX, offsetY, depth, ctx) {
     if (!rootObj || depth >= 16) return;
     const found = queryRootSelector(rootObj, isShadow, ctx.parsed.selector);
-    collectCssMatches(found, seen, ownerWin, offsetX, offsetY, ctx);
+    collectCssMatches(found, ownerWin, offsetX, offsetY, ctx);
 
     // Walk light DOM inside rootObj to discover open Shadow DOMs and accessible same-origin iframes
     const walkStack = initCssWalkStack(rootObj, isShadow);
@@ -1983,11 +1983,11 @@
       if (!cTag || call(setHas, SKIP_TAGS, cTag)) continue;
       if (isLocateSubtreeHidden(cur, ownerWin, ctx.includeHidden)) continue;
       if (cTag === 'IFRAME') {
-        visitCssIframe(cur, offsetX, offsetY, depth, seen, ctx);
+        visitCssIframe(cur, offsetX, offsetY, depth, ctx);
       }
       const sr = getShadowRootSafe(cur);
       if (sr) {
-        visitCssRoot(sr, true, ownerWin, offsetX, offsetY, depth, seen, ctx);
+        visitCssRoot(sr, true, ownerWin, offsetX, offsetY, depth, ctx);
       }
       pushCollectionReverse(walkStack, getElChildrenSafe(cur));
     }
@@ -2126,10 +2126,39 @@
     }
   }
 
-  function resolveRoleMatches(ctx) {
-    if (ctx.roleExactMatches.length > 0) return ctx.roleExactMatches;
-    if (ctx.roleCiExactMatches.length > 0) return ctx.roleCiExactMatches;
-    return ctx.roleCiSubstrMatches;
+  function collectLocateMatches(ctx) {
+    if (ctx.parsed.kind === 'css') {
+      // Validate selector syntax up front on main doc
+      try {
+        call(docQuerySelectorAll, doc, ctx.parsed.selector);
+      } catch {
+        // Invalid CSS selector syntax reported explicitly to the caller.
+        return {
+          ok: false,
+          code: 'invalid_selector',
+          message: 'Invalid CSS selector: ' + ctx.parsed.selector,
+        };
+      }
+      ctx.seen = new _Set();
+      visitCssRoot(doc, false, win, 0, 0, 0, ctx);
+      return null;
+    }
+    const rootEl = getDocRootElement(doc);
+    if (rootEl) {
+      visitTree(rootEl, win, 0, 0, 0, ctx);
+    }
+    if (ctx.parsed.kind === 'role') {
+      if (ctx.roleExactMatches.length > 0) {
+        ctx.matches = ctx.roleExactMatches;
+      } else if (ctx.roleCiExactMatches.length > 0) {
+        ctx.matches = ctx.roleCiExactMatches;
+      } else {
+        ctx.matches = ctx.roleCiSubstrMatches;
+      }
+    } else if (ctx.parsed.kind === 'text_exact' || ctx.parsed.kind === 'text_substr') {
+      ctx.matches = filterDeepestTextMatches(ctx.matches);
+    }
+    return null;
   }
 
   function selectLocateMatch(matches, locator, hasNth, nth, strict) {
@@ -2212,32 +2241,11 @@
       roleExactMatches: [],
       roleCiExactMatches: [],
       roleCiSubstrMatches: [],
+      seen: null,
     };
 
-    if (parsed.kind === 'css') {
-      // Validate selector syntax up front on main doc
-      try {
-        call(docQuerySelectorAll, doc, parsed.selector);
-      } catch (_) {
-        // Invalid CSS selector syntax reported explicitly to the caller.
-        return {
-          ok: false,
-          code: 'invalid_selector',
-          message: 'Invalid CSS selector: ' + parsed.selector,
-        };
-      }
-      visitCssRoot(doc, false, win, 0, 0, 0, new _Set(), ctx);
-    } else {
-      const rootEl = getDocRootElement(doc);
-      if (rootEl) {
-        visitTree(rootEl, win, 0, 0, 0, ctx);
-      }
-      if (parsed.kind === 'role') {
-        ctx.matches = resolveRoleMatches(ctx);
-      } else if (parsed.kind === 'text_exact' || parsed.kind === 'text_substr') {
-        ctx.matches = filterDeepestTextMatches(ctx.matches);
-      }
-    }
+    const collectError = collectLocateMatches(ctx);
+    if (collectError) return collectError;
 
     const selection = selectLocateMatch(ctx.matches, locator, hasNth, nth, strict);
     if (!selection.ok) return selection;
