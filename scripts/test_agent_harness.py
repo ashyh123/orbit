@@ -718,5 +718,55 @@ class HarnessTempdirAndReportTests(unittest.TestCase):
                 shutil.rmtree(d, ignore_errors=True)
 
 
+class UnrestrictedVerifyContractTests(unittest.TestCase):
+    def test_phase7c_cdp_checks_browser_get_version_and_malformed_method(self) -> None:
+        calls: list[tuple[str, dict[str, object] | None]] = []
+
+        class _FakeMcp:
+            def call_tool(self, name: str, arguments=None, timeout=None):
+                calls.append((name, arguments))
+                method = (arguments or {}).get("method")
+                if method == "Browser.getVersion":
+                    return {"content": [{"type": "text", "text": '{"product":"Orbit","protocolVersion":"1.3"}'}]}, 1.0, 10
+                if method == "Page.getNavigationHistory":
+                    return {"content": [{"type": "text", "text": '{"currentIndex":0,"entries":[]}'}]}, 1.0, 10
+                if method == "InvalidNoDot":
+                    return {"isError": True, "content": [{"type": "text", "text": "invalid method"}]}, 1.0, 10
+                raise AssertionError(f"unexpected cdp call: {arguments}")
+
+        ctx = mock.Mock(mcp=_FakeMcp())
+        harness_verify._verify_phase7c_cdp(ctx, "w1-t1")
+        methods = [args.get("method") for _, args in calls if args]
+        self.assertNotIn("Browser.close", methods)
+        self.assertEqual(methods, ["Browser.getVersion", "Page.getNavigationHistory", "InvalidNoDot"])
+
+    def test_space_visibility_checks_all_four_spaces_including_private(self) -> None:
+        switched: list[str] = []
+
+        class _FakeMcp:
+            def call_tool(self, name: str, arguments=None, timeout=None):
+                if name == "spaces":
+                    return {
+                        "content": [{"type": "text", "text": "Agents\nPersonal\nWork\nPrivate\nGuarded"}]
+                    }, 1.0, 10
+                if name == "switch_space":
+                    space = (arguments or {}).get("space")
+                    switched.append(space)
+                    if space == "nonexistent-verify-space":
+                        return {"isError": True, "content": [{"type": "text", "text": "not found"}]}, 1.0, 10
+                    return {"content": [{"type": "text", "text": f"switched to {space}"}]}, 1.0, 10
+                return {"content": [{"type": "text", "text": "ok"}]}, 1.0, 10
+
+        class _FakeSrv:
+            def url(self, path: str) -> str:
+                return f"http://127.0.0.1:1234{path}"
+
+        ctx = mock.Mock(mcp=_FakeMcp(), srv=_FakeSrv(), live=False)
+        with mock.patch.object(harness_verify, "ensure_tab", return_value="w1-t1"):
+            harness_verify.check_space_visibility_and_acl(ctx)
+        self.assertIn("Private", switched)
+        self.assertIn("Agents", switched)
+
+
 if __name__ == "__main__":
     unittest.main()

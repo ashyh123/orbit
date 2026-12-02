@@ -56,14 +56,16 @@ Settings. A shift-clicked link opens in a little window over the page, as Arc's
 Peek. Pinned tabs show the unread count a web app puts in its title, the command
 bar answers sums, and copied links leave their tracking parameters behind.
 
-An experimental **Agent MCP & QuickJS Script Runtime** (Settings › Experimental ›
-Let agents use Orbit) lets external agents drive Orbit through a 38-tool MCP
-server (`orbit mcp`) and an embedded QuickJS-NG (`rquickjs`) script engine
-(`orbit run`, `orbit session`, and the MCP `script` tool) — including direct
-semantic locators, `cdp`, `cookies` / `storageState`, `pdf`, `set_audio_muted`,
-persistent `task` spaces, network mocking/HAR, `wait` visibility states and
-`waitForFunction`, cancellation propagation, and per-session profile isolation;
-see [docs/agents.md](docs/agents.md).
+A built-in **Agent MCP & QuickJS Script Runtime** (enabled by default under
+Settings › Agents › Let agents use Orbit) lets external agents drive Orbit
+through a 38-tool MCP server (`orbit mcp`) and an embedded QuickJS-NG
+(`rquickjs`) script engine (`orbit run`, `orbit session`, and the MCP `script`
+tool) — including direct semantic locators, unrestricted `cdp`, `cookies` /
+`storageState`, `pdf`, `set_audio_muted`, persistent `task` spaces, network
+mocking/HAR, `wait` visibility states and `waitForFunction`, cancellation
+propagation, Main profile default for `open` with optional `ephemeral` /
+`isolated` profile isolation, and unrestricted Space access; see
+[docs/agents.md](docs/agents.md).
 
 ### The `orbit` CLI
 

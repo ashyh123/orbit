@@ -1,7 +1,7 @@
 # Orbit Browser — Agent & Contributor Map
 
 Orbit is a **macOS-only** desktop browser built on **Rust + GPUI (vendored Zed) + CEF 158**.
-Core product rule: **Orbit has no AI in it.** No model, no chat UI, no API key, and no external AI service calls. It exposes a local BYO-Agent interface (`orbit mcp` / `orbit run` / `agent.sock`), off by default under Settings › Experimental.
+Core product rule: **Orbit has no AI in it.** No model, no chat UI, no API key, and no external AI service calls. It exposes a local BYO-Agent interface (`orbit mcp` / `orbit run` / `agent.sock`), enabled by default (`agents: true`) under Settings › Agents › Let agents use Orbit.
 
 ## Repository Map
 
@@ -27,7 +27,7 @@ Core product rule: **Orbit has no AI in it.** No model, no chat UI, no API key, 
 ### Security & Agent Boundaries
 - **Socket separation**: `agent.sock` serves MCP/script sessions (only exists when `agents` setting is on); `cli.sock` serves `orbit import` and gated dev verification. Both enforce private dir ownership, `0600` perms, `flock`, and `getpeereid` same-UID verification (`crates/orbit-agent/src/socket.rs`).
 - **Signed release lockdown**: Dev overrides (`ORBIT_DEV_*`, `ORBIT_DEBUG_PORT`, etc. in `app/src/dev.rs`) must remain disabled in signed releases.
-- **User Space & Tab protection**: Spaces default to `No access`. `take_over` must respect per-space access levels and protect pre-existing user tabs via `TabOrigin`.
+- **Unrestricted Agent & Space model**: All Spaces (including private windows) are open to agents by default without `No access` or `Ask` gates. `open` uses the user's Main profile by default (or `profile: "ephemeral"` / `"isolated"` for a clean session), `take_over` and `switch_space` auto-detach any prior workspace without closing user tabs, `close_tab` can close any tab in the active Space, and `open`/`navigate` URL schemes, write paths, `press` key combos, and `cdp` `Domain.method` calls are unrestricted.
 - **Single source of truth for MCP tools**: `crates/orbit-agent/src/tools.rs` is authoritative (currently 38 tools). Whenever tools change, update `docs/agents.md`, `README.md`, and harness expectations together.
 
 ## Standard Commands & Verification Gates
