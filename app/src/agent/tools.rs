@@ -2981,14 +2981,15 @@ async fn scroll(
                         .middle_of_in(child_session.as_deref(), node)
                         .map_err(trouble)?,
                 };
-                page.scroll_at(at, dx, dy).map_err(trouble)?;
-                Ok(at)
+                let report = page.scroll_at(at, dx, dy).map_err(trouble)?;
+                Ok((at, report))
             })
             .await;
-            let at = forget_if_stale(connection, tab, outcome, cx)?;
+            let (at, report) = forget_if_stale(connection, tab, outcome, cx)?;
             points(connection, at, false, cx);
             bridge.bump_dirty();
-            let msg = format!("Scrolled {name} {direction} by {amount} pixels.");
+            let msg =
+                super::scroll_settle::describe(Some(name.as_str()), direction, amount, report);
             return with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await;
         }
         let outcome = off_main(cx, move || {
@@ -3033,14 +3034,14 @@ async fn scroll(
     let _tab_guard = tab_mutex.lock().await;
     let bridge = ph.bridge;
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-    off_main(cx, move || {
+    let report = off_main(cx, move || {
         attach_to_act(&ph.target, ph.ffi, &live)?
             .scroll_by(dx, dy)
             .map_err(trouble)
     })
     .await?;
     bridge.bump_dirty();
-    let msg = format!("Scrolled {direction} by {amount} pixels.");
+    let msg = super::scroll_settle::describe(None, direction, amount, report);
     with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await
 }
 

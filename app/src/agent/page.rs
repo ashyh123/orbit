@@ -20,10 +20,48 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use gpui_cef::devtools::{DevToolsFfi, Event, Session};
 use serde_json::{json, Value};
 
+use super::scroll_settle::{self, ScrollReport, ScrollWatch};
 use super::snapshot::{self, Options, Scope, Snapshot, ViewportInfo};
 
 /// How long one DevTools command gets by default.
 const ANSWER: Duration = Duration::from_secs(10);
+/// The DevTools object group holding a watched scroll chain.
+const SCROLL_WATCH_GROUP: &str = "orbit-scroll-watch";
+/// How long one sample of a watched scroll may take.
+const SCROLL_SAMPLE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Collects the elements under `(x, y)` (through open shadow roots and slots)
+/// up to the document, then the window. Marks the chain `blind` when the
+/// point is over a frame whose scrolling it cannot see.
+const SCROLL_CHAIN_JS: &str = r#"(x, y) => {
+    let el = document.elementFromPoint(x, y);
+    for (let i = 0; el && el.shadowRoot && i < 32; i++) {
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+        el = inner;
+    }
+    if (el && /^(IFRAME|FRAME|EMBED|OBJECT)$/.test(el.nodeName)) {
+        throw new Error('blind: the wheel is over a frame');
+    }
+    const chain = [];
+    for (let n = el, i = 0; n && i < 512; i++) {
+        if (n.nodeType === 1) chain.push(n);
+        const parent = n.assignedSlot || n.parentNode;
+        n = parent && parent.nodeType === 11 ? parent.host : parent;
+    }
+    chain.push(window);
+    return chain;
+}"#;
+/// Reads the offsets of a chain from `SCROLL_CHAIN_JS` as
+/// `[x0, y0, x1, y1, ...]`.
+const SCROLL_SAMPLE_JS: &str = r#"function () {
+    const out = [];
+    for (let i = 0; i < this.length; i++) {
+        const n = this[i];
+        if (n === window) out.push(window.scrollX || 0, window.scrollY || 0);
+        else out.push(n.scrollLeft || 0, n.scrollTop || 0);
+    }
+    return out;
+}"#;
 /// The most text `read` gives back, in characters.
 const MAX_READ: usize = 60_000;
 /// Maximum number of console or network log entries retained per tab.
@@ -1918,8 +1956,8 @@ impl Page {
     }
 
     /// Scrolls the page by `(dx, dy)` pixels, as a wheel over its middle
-    /// would.
-    pub fn scroll_by(&self, dx: f64, dy: f64) -> Result<(), Trouble> {
+    /// would, and waits for the scroll to land (see [`Self::scroll_at`]).
+    pub fn scroll_by(&self, dx: f64, dy: f64) -> Result<Option<ScrollReport>, Trouble> {
         let metrics = self.call("Page.getLayoutMetrics", json!({}))?;
         let view = &metrics["cssVisualViewport"];
         let middle = (
@@ -1929,14 +1967,92 @@ impl Page {
         self.scroll_at(middle, dx, dy)
     }
 
-    /// Dispatches a `mouseWheel` event at viewport coordinates `at`.
-    pub fn scroll_at(&self, at: (f64, f64), dx: f64, dy: f64) -> Result<(), Trouble> {
-        Ok(self.mouse_in(
+    /// Dispatches a `mouseWheel` event at viewport coordinates `at`, then
+    /// waits (at most about a second) until the scrollers under `at` have
+    /// moved and held still, or have plainly not moved. Chromium answers the
+    /// wheel before the compositor applies it, so without this a snapshot
+    /// taken next would show the page as it was. `None` when the scrollers
+    /// could not be watched (e.g. the wheel is over a cross-origin frame).
+    pub fn scroll_at(
+        &self,
+        at: (f64, f64),
+        dx: f64,
+        dy: f64,
+    ) -> Result<Option<ScrollReport>, Trouble> {
+        let watched = self.scroll_chain_at(at);
+        let dispatched = self.mouse_in(
             None,
             "mouseWheel",
             at,
             json!({ "deltaX": dx, "deltaY": dy }),
-        )?)
+        );
+        let report = match (&dispatched, watched) {
+            (Ok(()), Some((chain, baseline))) => self.await_scroll(&chain, baseline),
+            _ => None,
+        };
+        let _ = self.call_timeout(
+            "Runtime.releaseObjectGroup",
+            json!({ "objectGroup": SCROLL_WATCH_GROUP }),
+            SCROLL_SAMPLE_TIMEOUT,
+        );
+        dispatched?;
+        Ok(report)
+    }
+
+    /// The scrollers a wheel at `at` could move, innermost first and the
+    /// window last, held as a remote array, with their offsets now.
+    fn scroll_chain_at(&self, (x, y): (f64, f64)) -> Option<(String, Vec<f64>)> {
+        let answer = self
+            .call_timeout(
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("({SCROLL_CHAIN_JS})({x}, {y})"),
+                    "objectGroup": SCROLL_WATCH_GROUP,
+                    "returnByValue": false,
+                }),
+                SCROLL_SAMPLE_TIMEOUT,
+            )
+            .ok()?;
+        if answer.get("exceptionDetails").is_some() {
+            return None;
+        }
+        let chain = answer["result"]["objectId"].as_str()?.to_string();
+        let baseline = self.scroll_sample(&chain)?;
+        Some((chain, baseline))
+    }
+
+    /// The current offsets of a chain from [`Self::scroll_chain_at`].
+    fn scroll_sample(&self, chain: &str) -> Option<Vec<f64>> {
+        let answer = self
+            .call_timeout(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": chain,
+                    "functionDeclaration": SCROLL_SAMPLE_JS,
+                    "returnByValue": true,
+                }),
+                SCROLL_SAMPLE_TIMEOUT,
+            )
+            .ok()?;
+        extract_eval_result(answer)
+            .ok()?
+            .as_array()?
+            .iter()
+            .map(Value::as_f64)
+            .collect()
+    }
+
+    /// Polls `chain` until [`ScrollWatch`] says the scroll is over.
+    fn await_scroll(&self, chain: &str, baseline: Vec<f64>) -> Option<ScrollReport> {
+        let started = Instant::now();
+        let mut watch = ScrollWatch::new(baseline);
+        loop {
+            thread::sleep(scroll_settle::POLL);
+            let sample = self.scroll_sample(chain)?;
+            if let Some(report) = watch.observe(sample, started.elapsed()) {
+                return Some(report);
+            }
+        }
     }
 
     /// Dispatches a low-level mouse action (`click`, `move`, `down`, `up`, or
