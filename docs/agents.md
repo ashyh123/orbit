@@ -239,6 +239,13 @@ CLI Import (`orbit import`)                                               ├─
   Exposes top-level `await`, `orbit.*` tool bindings, `Page` handles, `findRef`,
   `sleep`, and `fs`, with optional persistent named sessions (`SessionManager`
   in `runtime.rs` and background `session_host.rs` for CLI sessions).
+  The `script` tool's description is built from `script/sdk.d.ts`, a compact
+  TypeScript declaration of that API; a unit test in `tools.rs` fails when it
+  and `sdk.js` drift apart. Each run is evaluated under its own file name and
+  records every Orbit call with the script line that made it, so a failure
+  answers with its message, the line (`transform.rs` keeps line numbers), and
+  the calls that completed, all bounded in size. A returned value longer than
+  `MAX_RETURN_BYTES` (32 KB of JSON) comes back cut, as a string, with a note.
 
 ### Runtime boundaries & capabilities (enforced in Orbit)
 
@@ -314,7 +321,7 @@ default; pass `strict: false` to act on the first match).
 | `take_over` | `reason` (required), `space` | Claims any existing user Space (including private windows, native `NSView`) so the agent can inspect and act on its open tabs, auto-detaching any prior workspace without closing user tabs. |
 | `hand_off` | `reason` (required), `non_blocking` (default `false`) | Prompts the user to take over the Space (e.g. for login, 2FA, or CAPTCHA). Set `non_blocking: true` to return immediately without blocking for control. |
 | `wait_for_control` | `timeout_ms` (`1000`–`600000`, default `300000`) | Waits without MCP client timeout until the user hands control back to the agent. |
-| `script` | `code` (required), `session`, `reset` (default `false`), `timeout_ms` (`100`–`600000`, default `60000`) | Runs programmable JavaScript (`await`, loops, `Promise.all`, `orbit.*`, `Page`, `findRef`, `sleep`, `fs`) in the embedded QuickJS-NG runtime, optionally persisting state across calls in a named `session`. |
+| `script` | `code` (required), `session`, `reset` (default `false`), `timeout_ms` (`100`–`600000`, default `60000`) | Runs programmable JavaScript (`await`, loops, `Promise.all`, `orbit.*`, `Page`, `findRef`, `sleep`, `fs`) in the embedded QuickJS-NG runtime, optionally persisting state across calls in a named `session`. The default for multi-step work: its description carries the whole SDK as TypeScript declarations (`script/sdk.d.ts`), a thrown error or timeout names the failing script line and the Orbit calls that completed first, and a returned value over 32 KB of JSON is cut off with a note to filter inside the script. |
 | `cdp` | `tab`, `method` (required), `params` | Raw Chrome DevTools Protocol escape hatch; accepts any well-formed `Domain.method` command. |
 | `cookies` | `tab`, `action` (`get` \| `set` \| `delete` \| `clear` \| `export_state` \| `import_state`, required), `urls`, `cookies`, `name`, `url`, `domain`, `path`, `state` | Reads/writes/deletes/clears cookies (including `HttpOnly`) and exports/imports `storageState` (`cookies` + origin `localStorage`). |
 | `pdf` | `tab`, `path` (required), `landscape` (default `false`), `print_background` (default `false`), `scale` (`0.1`–`2.0`, default `1.0`) | Renders the tab to a PDF file at `path`. |

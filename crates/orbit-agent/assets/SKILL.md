@@ -22,8 +22,8 @@ Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents c
 ## Fast Decision Trees
 
 ### 1. Execution Surface
-- **`orbit run --session <id>` (QuickJS-NG, preferred for multi-step flows)**: Execute open, act, wait, and snapshot in **one call** without LLM round-trips. Persistent sessions keep top-level bindings and `Page` handles across invocations; clean up with `orbit session close <id>`.
-- **`orbit mcp` (38 interactive tools)**: Use when each step depends on visual or DOM inspection before deciding the next branch.
+- **Default for any multi-step work: one `script` call (MCP) or `orbit run --session <id>` (CLI)**: Execute open, act, wait, and snapshot in **one call** without LLM round-trips; branch with `if`/loops on what the page shows instead of returning to you between steps. The `script` tool description lists the full SDK as TypeScript declarations. Persistent sessions keep top-level bindings and `Page` handles across invocations; clean up with `orbit session close <id>`. A failure names the script line and the Orbit calls that completed first, so fix that line and rerun. Return only what you need: results over 32 KB of JSON are cut off.
+- **Single `orbit mcp` tools (38)**: For exploring — a first look at an unknown page, or when the next step truly depends on seeing a screenshot or snapshot first. Once you know the page, switch back to `script`.
 - **`orbit call <tool> '{...}'`**: One-off CLI invocation for a single tool without MCP or a script file.
 
 ### 2. Profile & Space Model
@@ -48,21 +48,21 @@ await p.fill("css:input[name='email']", "ada@example.com");
 await p.type("css:input[name='code']", "4242", { submit: true });
 await p.select("e7", ["pro"]);
 await p.hover("text=Details");
-await p.waitForSelector(".dashboard", { state: "visible", timeoutMs: 10000 });
-await p.waitForFunction(() => document.readyState === "complete", null, { timeoutMs: 5000 });
+await p.waitForSelector(".dashboard", { state: "visible", timeout_ms: 10000 });
+await p.waitForFunction(() => document.readyState === "complete", null, { timeout_ms: 5000 });
 const delta = await p.diff();
 
 // Files, storage state, network interception, PDF, and raw CDP
 await p.upload("e9", ["/path/to/report.pdf"]);
-const dl = await p.waitForDownload({ saveAs: "report.pdf" });
+const dl = await p.waitForDownload({ save_as: "report.pdf" });
 const cookies = await p.cookies();
 const state = await p.exportStorageState();
 await p.importStorageState(state);
 await p.blockUrls(["*://*.doubleclick.net/*"]);
 await p.mockRoute([{ url_pattern: "**/api/flags", status: 200, body: '{"beta":true}' }]);
 const reqs = await p.network({ limit: 20 });
-await p.exportHar({ saveAs: "trace.har" });
-await p.pdf({ path: "page.pdf", printBackground: true });
+await p.exportHar({ save_as: "trace.har" });
+await p.pdf({ path: "page.pdf", print_background: true });
 await p.cdp("Emulation.setTimezoneOverride", { timezoneId: "UTC" });
 
 // Tasks, handoff, and release (keep specific tab IDs or "all")
