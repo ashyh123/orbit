@@ -22,7 +22,7 @@ pub enum SkillClient {
 
 impl SkillClient {
     /// All built-in skill targets.
-    pub const ALL: &'static [Self] = &[Self::Agents, Self::Claude, Self::Codex];
+    pub const ALL: &[Self] = &[Self::Agents, Self::Claude, Self::Codex];
 
     /// Canonical CLI identifier for `--client`.
     pub fn id(self) -> &'static str {
@@ -171,23 +171,7 @@ fn write_skill_file(target: &str, path: &Path, content: &str) -> Result<SkillOut
         }
     }
 
-    let backup_path = if existed {
-        let mut bak_os = path.as_os_str().to_os_string();
-        bak_os.push(".bak");
-        let bak = PathBuf::from(bak_os);
-        fs::copy(path, &bak)
-            .map_err(|err| format!("Failed to create backup {}: {err}", bak.display()))?;
-        Some(bak)
-    } else {
-        None
-    };
-
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("Failed to create directory {}: {err}", parent.display()))?;
-    }
-
-    fs::write(path, content).map_err(|err| format!("Failed to write {}: {err}", path.display()))?;
+    let backup_path = crate::setup::write_with_backup(path, content, existed)?;
 
     Ok(SkillOutcome {
         target: target.to_string(),

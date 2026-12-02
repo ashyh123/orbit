@@ -26,7 +26,7 @@ pub enum McpClient {
 
 impl McpClient {
     /// All supported clients in display order.
-    pub const ALL: &'static [Self] = &[
+    pub const ALL: &[Self] = &[
         Self::ClaudeCode,
         Self::Cursor,
         Self::Antigravity,
@@ -394,7 +394,11 @@ fn backup_path_for(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn write_with_backup(path: &Path, content: &str, existed: bool) -> Result<Option<PathBuf>, String> {
+pub(crate) fn write_with_backup(
+    path: &Path,
+    content: &str,
+    existed: bool,
+) -> Result<Option<PathBuf>, String> {
     let backup = if existed {
         let bak = backup_path_for(path);
         fs::copy(path, &bak)
