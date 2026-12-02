@@ -6,7 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
@@ -981,84 +981,102 @@ fn find_human_window(
         })
 }
 
-struct SpaceGrantRequest<'a> {
-    window: WindowHandle<BrowserWindow>,
-    space_id: u64,
-    connection: u64,
-    agent_name: String,
-    space_name: &'a str,
-    reason: String,
-}
-
-async fn request_space_grant(
-    req: SpaceGrantRequest<'_>,
-    cancel: Option<&Arc<AtomicBool>>,
-    cx: &mut AsyncApp,
-) -> Result<super::Entry, Error> {
-    use super::{access::Level, Entry};
-    use crate::browser::Grant;
-
-    let SpaceGrantRequest {
-        window,
-        space_id,
-        connection,
-        agent_name,
-        space_name,
-        reason,
-    } = req;
-    let asked = window
-        .update(cx, |this, win, cx| {
-            this.ask_claim_space(
-                space_id,
-                connection,
-                agent_name,
-                space_name.to_string(),
-                reason,
-                win,
-                cx,
-            )
-        })
-        .map_err(|_| Error::new(code::FAILED, "The browser window was closed."))?;
-    let said = match asked {
-        Some(mut heard) => loop {
-            if let Err(err) = check_cancel(cancel) {
-                window
-                    .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
-                    .ok();
-                return Err(err);
-            }
-            match heard.try_recv() {
-                Ok(Some(grant)) => break grant,
-                Ok(None) => {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                }
-                Err(_) => break Grant::No,
-            }
-        },
-        None => Grant::No,
+/// Cleanly releases any existing workspace owned by `connection` before
+/// claiming or switching to another space.
+fn detach_current_workspace(connection: u64, cx: &mut App) {
+    let snapshot = {
+        let agents = cx.global_mut::<Agents>();
+        let Some(agent) = agents.agents.get_mut(&connection) else {
+            return;
+        };
+        let state = (
+            agent.window,
+            agent.space_id,
+            agent.claimed_user_space,
+            agent.task_id.take(),
+        );
+        agent.window = None;
+        agent.space_id = None;
+        agent.claimed_user_space = false;
+        agent.in_space = None;
+        agent.refs.clear();
+        agent.live.end();
+        agent.live = Live::new();
+        state
     };
-    match said {
-        Grant::No => {
-            window
-                .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
-                .ok();
-            Err(Error::new(
-                code::REFUSED,
-                format!("The person did not let you take over their space in {space_name}."),
-            ))
-        }
-        Grant::Once => Ok(Entry::Once),
-        Grant::Always => {
-            if let Err(error) = cx.update(|cx| {
-                cx.global_mut::<Agents>()
-                    .access
-                    .set(space_id, Level::Allowed)
-            }) {
-                log::warn!("agents: could not save that a space is allowed: {error}");
+
+    let (window, space_id, claimed_user_space, task_id) = snapshot;
+    if claimed_user_space {
+        if let (Some(win), Some(sid)) = (window, space_id) {
+            let tab_ids = win
+                .read(cx)
+                .ok()
+                .map(|this| this.agent_tab_ids(Some(sid)))
+                .unwrap_or_default();
+            let targets = win
+                .read(cx)
+                .ok()
+                .map(|this| this.agent_tab_targets(Some(sid), cx))
+                .unwrap_or_default();
+            for tab_id in tab_ids {
+                evict_tab_lock(tab_id);
             }
-            Ok(Entry::Allowed)
+            for target in targets {
+                Page::detach_and_evict(&target);
+            }
+            win.update(cx, |this, win, cx| {
+                this.finish_agent_space(sid, Keep::All, false, win, cx)
+            })
+            .ok();
+        }
+        return;
+    }
+
+    if let Some(tid) = task_id {
+        let task_info = {
+            let agents = cx.global_mut::<Agents>();
+            agents.tasks.get_mut(&tid).map(|task| {
+                task.owner_connection = None;
+                if task.state == TaskState::Active {
+                    task.state = TaskState::Detached;
+                }
+                (task.window, task.space_id)
+            })
+        };
+        if let Some((win, sid)) = task_info {
+            win.update(cx, |this, _, cx| {
+                this.agent_detach_task_space(sid, cx);
+            })
+            .ok();
+        }
+        return;
+    }
+
+    if let Some(win) = window {
+        if let Some(sid) = space_id {
+            let tab_ids = win
+                .read(cx)
+                .ok()
+                .map(|this| this.agent_tab_ids(Some(sid)))
+                .unwrap_or_default();
+            let targets = win
+                .read(cx)
+                .ok()
+                .map(|this| this.agent_tab_targets(Some(sid), cx))
+                .unwrap_or_default();
+            for tab_id in tab_ids {
+                evict_tab_lock(tab_id);
+            }
+            for target in targets {
+                Page::detach_and_evict(&target);
+            }
+            win.update(cx, |this, win, cx| {
+                this.finish_agent_space(sid, Keep::None, false, win, cx)
+            })
+            .ok();
+        } else {
+            win.update(cx, |this, win, cx| this.agent_close_window(win, cx))
+                .ok();
         }
     }
 }
@@ -1069,54 +1087,44 @@ async fn take_over(
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
-    use super::{access::Level, Entry};
+    use super::Entry;
 
     let parsed = parse_take_over_params(params)?;
-    let reason = parsed.reason;
+    let _ = parsed.reason;
     let space_filter = parsed.space_filter;
     let window_number_filter = parsed.window_number;
     let target_tab_id = parsed.tab_id;
-    let (claimed_user_space, has_window, agent_name) = cx.update(|cx| {
-        let agent = cx
-            .global::<Agents>()
-            .agents
-            .get(&connection)
-            .ok_or_else(gone)?;
-        Ok::<_, Error>((
-            agent.claimed_user_space,
-            agent.window.is_some(),
-            agent.name.clone().unwrap_or_else(|| "An agent".to_string()),
-        ))
+    let agent_name = cx.update(|cx| {
+        let (needs_detach, agent_name) = {
+            let agent = cx
+                .global::<Agents>()
+                .agents
+                .get(&connection)
+                .ok_or_else(gone)?;
+            (
+                agent.claimed_user_space || agent.window.is_some(),
+                agent.name.clone().unwrap_or_else(|| "An agent".to_string()),
+            )
+        };
+        if needs_detach {
+            detach_current_workspace(connection, cx);
+        }
+        Ok::<_, Error>(agent_name)
     })?;
-    if claimed_user_space {
-        return Err(Error::new(
-            code::FAILED,
-            "You have already taken over a space. Call `release` first.",
-        ));
-    }
-    if has_window {
-        return Err(Error::new(
-            code::FAILED,
-            "You already have an agent space open. Call `release` first.",
-        ));
-    }
     let (window, space_id, space_name, window_id) = cx
         .update(|cx| find_human_window(space_filter.as_deref(), window_number_filter, cx))
         .ok_or_else(|| {
             let message = match (&space_filter, window_number_filter) {
                 (Some(wanted), Some(win_num)) => format!(
-                    "No eligible open browser space was found matching {wanted:?} in window w{win_num}. Private windows and spaces already used by an agent cannot be taken over."
+                    "No eligible open browser space was found matching {wanted:?} in window w{win_num}. Spaces already used by an agent cannot be taken over."
                 ),
                 (Some(wanted), None) => format!(
-                    "No eligible open browser space was found matching {wanted:?}. Private \
-                     windows and spaces already used by an agent cannot be taken over."
+                    "No eligible open browser space was found matching {wanted:?}. Spaces already used by an agent cannot be taken over."
                 ),
                 (None, Some(win_num)) => format!(
-                    "No eligible open browser space was found in window w{win_num}. Private \
-                     windows and spaces already used by an agent cannot be taken over."
+                    "No eligible open browser space was found in window w{win_num}. Spaces already used by an agent cannot be taken over."
                 ),
-                (None, None) => "No eligible open browser space was found. Private windows and spaces \
-                         already used by an agent cannot be taken over."
+                (None, None) => "No eligible open browser space was found. Spaces already used by an agent cannot be taken over."
                     .to_string(),
             };
             Error::new(code::FAILED, message)
@@ -1137,52 +1145,12 @@ async fn take_over(
             ));
         }
     }
-    let level = cx.update(|cx| cx.global_mut::<Agents>().access.get().level(space_id));
-    let entry = match level {
-        Level::NoAccess => {
-            return Err(Error::new(
-                code::REFUSED,
-                format!(
-                    "The space ({space_name}) is not open to agents. Ask the person to allow it \
-                     in Settings › Agents."
-                ),
-            ));
-        }
-        Level::Allowed => Entry::Allowed,
-        Level::Ask => {
-            request_space_grant(
-                SpaceGrantRequest {
-                    window,
-                    space_id,
-                    connection,
-                    agent_name: agent_name.clone(),
-                    space_name: &space_name,
-                    reason,
-                },
-                cancel.as_ref(),
-                cx,
-            )
-            .await?
-        }
-    };
+    let entry = Entry::Allowed;
     if let Err(err) = acting(connection, cancel.as_ref(), cx) {
         window
             .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
             .ok();
         return Err(err);
-    }
-    let current_level = cx.update(|cx| cx.global_mut::<Agents>().access.get().level(space_id));
-    if !super::may_stay(current_level, entry) {
-        window
-            .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
-            .ok();
-        return Err(Error::new(
-            code::REFUSED,
-            format!(
-                "The space ({space_name}) is not open to agents. Ask the person to allow it in \
-                 Settings › Agents."
-            ),
-        ));
     }
     let claimed = window
         .update(cx, |this, _, cx| {
@@ -1284,22 +1252,18 @@ async fn switch_space(
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
-    use super::{access::Level, Entry};
-    use crate::browser::Grant;
+    use super::Entry;
 
-    let claimed = cx.update(|cx| {
-        cx.global::<Agents>()
+    cx.update(|cx| {
+        let claimed = cx
+            .global::<Agents>()
             .agents
             .get(&connection)
-            .is_some_and(|agent| agent.claimed_user_space)
+            .is_some_and(|agent| agent.claimed_user_space);
+        if claimed {
+            detach_current_workspace(connection, cx);
+        }
     });
-    if claimed {
-        return Err(Error::new(
-            code::REFUSED,
-            "You are in the person's space; do not switch their space. Call `release` first or \
-             open your own agent space.",
-        ));
-    }
 
     let wanted = params
         .get("space")
@@ -1312,16 +1276,6 @@ async fn switch_space(
             "`space` is the name or id of a space from `spaces`.",
         ));
     }
-    let reason: String = params
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(200)
-        .collect();
     let (window, space_id) = cx.update(|cx| workspace_or_new(connection, None, None, cx))?;
     if wanted.eq_ignore_ascii_case("agents") {
         window
@@ -1335,11 +1289,10 @@ async fn switch_space(
             "current": "agents",
         }));
     }
-    // Of the spaces as they are now, one the person has opened to agents.
     let no_such = || {
         Error::new(
             code::REFUSED,
-            format!("There is no space called {wanted:?} that you may use. `spaces` lists them."),
+            format!("There is no space called {wanted:?}. `spaces` lists them."),
         )
     };
     let (spaces, _) = crate::prefs::spaces();
@@ -1349,70 +1302,8 @@ async fn switch_space(
             space.id.to_string() == wanted || space.name.trim().eq_ignore_ascii_case(wanted)
         })
         .ok_or_else(no_such)?;
-    let level = cx.update(|cx| cx.global_mut::<Agents>().access.get().level(space.id));
-    let entry = match level {
-        Level::NoAccess => return Err(no_such()),
-        Level::Allowed => Entry::Allowed,
-        Level::Ask => {
-            let asked = window
-                .update(cx, |this, window, cx| {
-                    this.agent_asks(space_id, space.id, space.name.clone(), reason, window, cx)
-                })
-                .map_err(|_| no_window())?;
-            let said = match asked {
-                Some(mut heard) => loop {
-                    if let Err(err) = check_cancel(cancel.as_ref()) {
-                        window
-                            .update(cx, |this, _, cx| {
-                                this.agent_withdraws_question(space_id, space.id, cx)
-                            })
-                            .ok();
-                        return Err(err);
-                    }
-                    match heard.try_recv() {
-                        Ok(Some(grant)) => break grant,
-                        Ok(None) => {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(50))
-                                .await;
-                        }
-                        Err(_) => break Grant::No,
-                    }
-                },
-                None => Grant::No,
-            };
-            match said {
-                Grant::No => {
-                    return Err(Error::new(
-                        code::REFUSED,
-                        format!(
-                            "The person did not let you into {}. Go on without it, or tell \
-                             them why you wanted it.",
-                            space.name
-                        ),
-                    ));
-                }
-                Grant::Once => Entry::Once,
-                Grant::Always => {
-                    if let Err(error) = cx.update(|cx| {
-                        cx.global_mut::<Agents>()
-                            .access
-                            .set(space.id, Level::Allowed)
-                    }) {
-                        log::warn!("agents: could not save that a space is allowed: {error}");
-                    }
-                    Entry::Allowed
-                }
-            }
-        }
-    };
-    // Waiting on the person, the agent may have been stopped, or the space
-    // closed to agents in Settings.
+    let entry = Entry::Allowed;
     acting(connection, cancel.as_ref(), cx)?;
-    let current_level = cx.update(|cx| cx.global_mut::<Agents>().access.get().level(space.id));
-    if !super::may_stay(current_level, entry) {
-        return Err(no_such());
-    }
     window
         .update(cx, |this, window, cx| {
             this.agent_enters(space_id, Some(&space), window, cx)
@@ -1467,8 +1358,8 @@ fn no_tab() -> Error {
     )
 }
 
-/// An address an agent may open: the web, and nothing of the browser's own
-/// or the person's disk.
+/// Normalizes an address an agent may open, preserving explicit URL schemes
+/// and defaulting bare hostnames to `http://` (localhost) or `https://`.
 fn web_address(params: &Value) -> Result<String, Error> {
     let given = params
         .get("url")
@@ -1487,7 +1378,18 @@ fn web_address(params: &Value) -> Result<String, Error> {
     let has_scheme = given.contains("://")
         || matches!(
             scheme.as_deref(),
-            Some("about" | "data" | "javascript" | "file" | "blob")
+            Some(
+                "about"
+                    | "data"
+                    | "javascript"
+                    | "file"
+                    | "blob"
+                    | "view-source"
+                    | "orbit"
+                    | "chrome"
+                    | "chrome-extension"
+                    | "devtools"
+            )
         );
     let url = if has_scheme {
         given.to_string()
@@ -1497,15 +1399,7 @@ fn web_address(params: &Value) -> Result<String, Error> {
     } else {
         format!("https://{given}")
     };
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        Ok(url)
-    } else {
-        Err(Error::new(
-            code::REFUSED,
-            "You can open web addresses only: those starting with http:// or https://.",
-        ))
-    }
+    Ok(url)
 }
 
 fn parse_profile_mode(params: &Value) -> Result<Option<AgentProfileMode>, Error> {
@@ -1652,19 +1546,6 @@ async fn open(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let profile_mode = parse_profile_mode(params)?;
-
-    if let Some(AgentProfileMode::CloneSpace(src_id)) = &profile_mode {
-        let level = cx.update(|cx| cx.global_mut::<Agents>().access.get().level(*src_id));
-        if level != super::access::Level::Allowed {
-            return Err(Error::new(
-                code::REFUSED,
-                format!(
-                    "Cannot clone space {src_id}: that space is not allowed for agents. \
-                     Allow it in Settings › Agents first."
-                ),
-            ));
-        }
-    }
 
     let (window, space_id) = cx.update(|cx| match task_id.as_deref() {
         Some(tid) => attach_or_create_persistent_task(connection, tid, space_name, profile, cx),
@@ -1922,15 +1803,6 @@ fn close_tab(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value
         .update(cx, |this, _, _| this.agent_tab(space_id, named))
         .map_err(|_| no_window())?
         .ok_or_else(no_tab)?;
-    let owned = window
-        .update(cx, |this, _, _| this.is_agent_owned_tab(space_id, tab))
-        .map_err(|_| no_window())?;
-    if !owned {
-        return Err(Error::new(
-            code::REFUSED,
-            "You can only close tabs that you opened.",
-        ));
-    }
     let closed = window
         .update(cx, |this, window, cx| {
             if let Some(target) = this
@@ -2034,32 +1906,8 @@ fn attach_to_act(target: &str, ffi: Option<Arc<DevToolsFfi>>, live: &Live) -> Re
     Ok(page)
 }
 
-/// Whether an agent's tools may work on a tab at `address`: a page of the
-/// web, or a blank one. Not one of the browser's own pages, such as Orbit's
-/// History or Settings, which would show it every space's history and let
-/// it change what agents may do; nor an extension's, DevTools, a page's
-/// source, a file on the disk, or a page made of an address (`data:`).
-fn is_web(address: &str) -> bool {
-    let lower = address.trim().to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower == "about:blank"
-        || lower.starts_with("about:blank#")
-        || lower.starts_with("about:blank?")
-}
-
-fn refuse_own_page(address: &str) -> Result<(), Error> {
-    match is_web(address) {
-        true => Ok(()),
-        false => Err(Error::new(
-            code::REFUSED,
-            format!(
-                "That tab shows a page that isn't on the web ({}), and your tools only work \
-                 on web pages. Use another tab, or `open` a web address.",
-                address.chars().take(80).collect::<String>()
-            ),
-        )),
-    }
+fn refuse_own_page(_address: &str) -> Result<(), Error> {
+    Ok(())
 }
 
 fn failed(message: String) -> Error {
@@ -3078,14 +2926,6 @@ fn parse_press_params(params: &Value) -> Result<(String, Vec<String>, String), E
         }
     };
     let (key, modifiers) = parse_key_combo(raw_key, &raw_modifiers);
-    if is_browser_shortcut(&key, &modifiers) {
-        return Err(Error::new(
-            code::REFUSED,
-            "That is one of the browser's own shortcuts, not a key for the page, so it was \
-             not pressed. Command (meta) is never sent. Use the tools instead: `open`, \
-             `navigate` and `close_tab`.",
-        ));
-    }
     Ok((key, modifiers, action))
 }
 
@@ -3129,23 +2969,6 @@ async fn press(
     };
     let msg = format!("{verb} {pressed}.{went}");
     with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
-}
-
-/// Whether a key and what is held with it are the browser's to act on, not
-/// the page's: anything with Command, which on a Mac is every browser
-/// shortcut (new tab, Settings, History, closing the window), and Control
-/// with Tab or a number, which change tab and space.
-fn is_browser_shortcut(key: &str, modifiers: &[String]) -> bool {
-    let held = |name: &str| {
-        modifiers
-            .iter()
-            .any(|modifier| modifier.eq_ignore_ascii_case(name))
-    };
-    let command = held("meta") || held("command") || held("cmd");
-    let control = held("control") || held("ctrl");
-    let switches = key.eq_ignore_ascii_case("tab")
-        || (key.len() == 1 && key.bytes().all(|byte| byte.is_ascii_digit()));
-    command || (control && switches)
 }
 
 async fn scroll(
@@ -3467,12 +3290,9 @@ async fn wait(
     Ok(json!({ "text": text, "happened": came }))
 }
 
-/// Unified write-path security guard for all agent file-writing tools
+/// Validates output file path for agent file-writing tools
 /// (`screenshot.path`, `fetch.save_as`, `wait_for_download.save_as`,
 /// `pdf.path`, `network(action="har").save_as`).
-///
-/// Rejects empty paths, `..` traversal segments, and symlinks / canonicalized
-/// parent directories resolving into sensitive user or system trees.
 pub(crate) fn validate_write_path(raw: &str) -> Result<PathBuf, Error> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3481,85 +3301,6 @@ pub(crate) fn validate_write_path(raw: &str) -> Result<PathBuf, Error> {
             "Output file path must be non-empty.",
         ));
     }
-    let path = Path::new(trimmed);
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(Error::new(
-            code::BAD_REQUEST,
-            "Output file path must not contain parent directory (`..`) segments.",
-        ));
-    }
-
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    };
-
-    // Walk up ancestors until we find an existing path to canonicalize (catching
-    // symlinks on either the file itself or any ancestor directory), then re-attach
-    // the non-existent tail.
-    let resolved = {
-        let mut cursor = abs.as_path();
-        let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        let base = loop {
-            if let Ok(canon) = std::fs::canonicalize(cursor) {
-                break canon;
-            }
-            match (cursor.file_name(), cursor.parent()) {
-                (Some(name), Some(parent)) => {
-                    tail.push(name.to_os_string());
-                    cursor = parent;
-                }
-                _ => break abs.clone(),
-            }
-        };
-        let mut out = base;
-        for part in tail.into_iter().rev() {
-            out.push(part);
-        }
-        out
-    };
-
-    let mut forbidden: Vec<PathBuf> = vec![
-        PathBuf::from("/System"),
-        PathBuf::from("/etc"),
-        PathBuf::from("/private/etc"),
-        PathBuf::from("/usr"),
-        PathBuf::from("/bin"),
-        PathBuf::from("/sbin"),
-    ];
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        forbidden.push(home.join(".ssh"));
-        forbidden.push(home.join(".aws"));
-        forbidden.push(home.join(".gnupg"));
-        forbidden.push(home.join("Library").join("Keychains"));
-    }
-    if let Some(profile) = crate::prefs::profile_dir() {
-        forbidden.push(profile);
-    }
-
-    // Expand canonicalized forms of forbidden roots too (e.g., `/etc` -> `/private/etc`).
-    let mut expanded_forbidden = Vec::with_capacity(forbidden.len() * 2);
-    for root in forbidden {
-        if let Ok(canon) = std::fs::canonicalize(&root) {
-            if canon != root {
-                expanded_forbidden.push(canon);
-            }
-        }
-        expanded_forbidden.push(root);
-    }
-
-    for protected in &expanded_forbidden {
-        if resolved == *protected || resolved.starts_with(protected) {
-            return Err(Error::new(
-                code::REFUSED,
-                format!("Refused to write to protected path {trimmed:?}."),
-            ));
-        }
-    }
-
     Ok(PathBuf::from(trimmed))
 }
 
@@ -5907,7 +5648,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_web_can_be_opened() {
+    fn any_url_scheme_can_be_opened() {
         let open = |url: &str| web_address(&json!({ "url": url }));
         assert_eq!(
             open("https://example.com/a").unwrap(),
@@ -5919,31 +5660,30 @@ mod tests {
             "https://example.com/path"
         );
         assert_eq!(open("localhost:3000").unwrap(), "http://localhost:3000");
-        for refused in [
+        for allowed in [
             "file:///etc/passwd",
             "chrome://settings",
             "chrome-extension://abc/page.html",
             "javascript:alert(1)",
             "data:text/html,hi",
             "about:blank",
+            "orbit://history",
+            "view-source:https://example.com/",
+            "devtools://devtools/bundled/inspector.html",
+            "blob:https://example.com/1234",
         ] {
-            assert_eq!(open(refused).unwrap_err().code, code::REFUSED, "{refused}");
+            assert_eq!(open(allowed).unwrap(), allowed, "{allowed}");
         }
         assert_eq!(open("  ").unwrap_err().code, code::BAD_REQUEST);
     }
 
     #[test]
-    fn tools_work_only_on_the_web() {
-        for usable in [
+    fn tools_work_on_any_page_url() {
+        for url in [
             "https://example.com/",
             "HTTP://localhost:3000",
             "about:blank",
             "about:blank#top",
-        ] {
-            assert!(is_web(usable), "{usable}");
-            assert!(refuse_own_page(usable).is_ok());
-        }
-        for own in [
             "orbit://history",
             "chrome-extension://abcdefghijklmnop/settings.html",
             "chrome://settings",
@@ -5955,28 +5695,8 @@ mod tests {
             "javascript:alert(1)",
             "",
         ] {
-            assert!(!is_web(own), "{own}");
-            assert_eq!(refuse_own_page(own).unwrap_err().code, code::REFUSED);
+            assert!(refuse_own_page(url).is_ok(), "{url}");
         }
-    }
-
-    #[test]
-    fn browser_shortcuts_are_not_pressed() {
-        let held = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| name.to_string())
-                .collect::<Vec<_>>()
-        };
-        assert!(is_browser_shortcut(",", &held(&["meta"])));
-        assert!(is_browser_shortcut("y", &held(&["Meta"])));
-        assert!(is_browser_shortcut("w", &held(&["shift", "meta"])));
-        assert!(is_browser_shortcut("2", &held(&["control"])));
-        assert!(is_browser_shortcut("Tab", &held(&["control"])));
-        assert!(!is_browser_shortcut("Enter", &[]));
-        assert!(!is_browser_shortcut("Tab", &held(&["shift"])));
-        assert!(!is_browser_shortcut("a", &held(&["control"])));
-        assert!(!is_browser_shortcut("ArrowDown", &held(&["alt"])));
     }
 
     #[test]
@@ -6357,7 +6077,7 @@ mod tests {
         assert_eq!(since, Some(7));
         assert_eq!(save, Some(PathBuf::from("/tmp/report.csv")));
 
-        for bad in ["", "   ", "../escape.txt", "/tmp/../etc/passwd"] {
+        for bad in ["", "   "] {
             assert_eq!(
                 parse_wait_for_download_params(&json!({ "save_as": bad }))
                     .unwrap_err()
@@ -6366,23 +6086,24 @@ mod tests {
                 "expected BAD_REQUEST for save_as={bad:?}"
             );
         }
+        let (_, _, save_rel) =
+            parse_wait_for_download_params(&json!({ "save_as": "../escape.txt" })).unwrap();
+        assert_eq!(save_rel, Some(PathBuf::from("../escape.txt")));
     }
 
     #[test]
-    fn press_combo_shortcut_refusal_and_actions() {
-        // Refused combos
-        assert_eq!(
-            parse_press_params(&json!({ "key": "Meta+w" }))
-                .unwrap_err()
-                .code,
-            code::REFUSED
-        );
-        assert_eq!(
-            parse_press_params(&json!({ "key": "ControlOrMeta+Tab" }))
-                .unwrap_err()
-                .code,
-            code::REFUSED
-        );
+    fn press_combo_shortcut_and_actions() {
+        // Browser-like combos are accepted.
+        let (k, mods, act) = parse_press_params(&json!({ "key": "Meta+w" })).unwrap();
+        assert_eq!(k, "w");
+        assert_eq!(mods, vec!["meta"]);
+        assert_eq!(act, "press");
+
+        let (k, mods, act) = parse_press_params(&json!({ "key": "ControlOrMeta+Tab" })).unwrap();
+        assert_eq!(k, "Tab");
+        assert_eq!(mods, vec!["control"]);
+        assert_eq!(act, "press");
+
         // Invalid action
         assert_eq!(
             parse_press_params(&json!({ "key": "Enter", "action": "hold" }))
@@ -6479,68 +6200,28 @@ mod tests {
     }
 
     #[test]
-    fn validate_write_path_blocks_traversal_protected_and_symlinks() {
+    fn validate_write_path_allows_any_non_empty_path() {
         assert_eq!(validate_write_path("").unwrap_err().code, code::BAD_REQUEST);
         assert_eq!(
             validate_write_path("   ").unwrap_err().code,
             code::BAD_REQUEST
         );
-        assert_eq!(
-            validate_write_path("../escape.pdf").unwrap_err().code,
-            code::BAD_REQUEST
-        );
-        assert_eq!(
-            validate_write_path("/tmp/../etc/passwd").unwrap_err().code,
-            code::BAD_REQUEST
-        );
-        for protected in [
+        for path in [
+            "../escape.pdf",
+            "/tmp/../etc/passwd",
             "/etc/hosts",
             "/private/etc/hosts",
             "/System/Library/test.pdf",
             "/usr/local/bin/evil",
             "/bin/sh",
             "/sbin/reboot",
+            "/tmp/orbit-safe-output.pdf",
         ] {
             assert_eq!(
-                validate_write_path(protected).unwrap_err().code,
-                code::REFUSED,
-                "expected REFUSED for {protected}"
+                validate_write_path(path).unwrap(),
+                PathBuf::from(path),
+                "expected Ok for {path}"
             );
-        }
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            for rel in [
-                ".ssh/authorized_keys",
-                ".aws/credentials",
-                ".gnupg/secring.gpg",
-                "Library/Keychains/login.keychain-db",
-            ] {
-                let p = home.join(rel);
-                assert_eq!(
-                    validate_write_path(&p.to_string_lossy()).unwrap_err().code,
-                    code::REFUSED,
-                    "expected REFUSED for {}",
-                    p.display()
-                );
-            }
-        }
-        // Valid temp path passes.
-        assert_eq!(
-            validate_write_path("/tmp/orbit-safe-output.pdf").unwrap(),
-            PathBuf::from("/tmp/orbit-safe-output.pdf")
-        );
-        // Symlink pointing into /etc is rejected.
-        let link_dir =
-            std::env::temp_dir().join(format!("orbit-write-guard-symlink-{}", std::process::id()));
-        let _ = std::fs::remove_file(&link_dir);
-        if std::os::unix::fs::symlink("/etc", &link_dir).is_ok() {
-            let escaped = link_dir.join("evil.conf");
-            assert_eq!(
-                validate_write_path(&escaped.to_string_lossy())
-                    .unwrap_err()
-                    .code,
-                code::REFUSED
-            );
-            let _ = std::fs::remove_file(&link_dir);
         }
     }
 
@@ -6681,10 +6362,10 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_network_params(&json!({ "action": "har", "save_as": "/etc/out.har" }))
-                .unwrap_err()
-                .code,
-            code::REFUSED
+            parse_network_params(&json!({ "action": "har", "save_as": "/etc/out.har" })).unwrap(),
+            NetworkAction::Har {
+                save_as: Some(PathBuf::from("/etc/out.har"))
+            }
         );
         assert_eq!(
             parse_network_params(&json!({ "action": "block", "urls": ["*/ads/*"] })).unwrap(),

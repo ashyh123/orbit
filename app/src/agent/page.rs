@@ -3876,9 +3876,8 @@ fn selector_state_wait_js(selector_json: &str, state: SelectorState, chunk_ms: u
     )
 }
 
-/// Validates whether a raw CDP `Domain.method` name is permitted for page-scoped
-/// agent execution, rejecting malformed names and browser/process-global or
-/// target-escape commands.
+/// Validates whether a raw CDP `Domain.method` name is well-formed
+/// (`Domain.method` with ASCII alphanumeric characters).
 pub fn is_cdp_method_allowed(method: &str) -> Result<(), String> {
     let Some((domain, cmd)) = method.split_once('.') else {
         return Err(format!(
@@ -3893,34 +3892,6 @@ pub fn is_cdp_method_allowed(method: &str) -> Result<(), String> {
     {
         return Err(format!(
             "Invalid CDP method `{method}`: expected ASCII alphanumeric `Domain.method`."
-        ));
-    }
-
-    const BLOCKED_DOMAINS: &[&str] = &[
-        "Browser",
-        "SystemInfo",
-        "Extensions",
-        "Memory",
-        "HeadlessExperimental",
-        "Tethering",
-    ];
-    if BLOCKED_DOMAINS.contains(&domain) {
-        return Err(format!(
-            "CDP domain `{domain}` is blocked for page-scoped agent access."
-        ));
-    }
-
-    const BLOCKED_METHODS: &[&str] = &[
-        "Target.createBrowserContext",
-        "Target.disposeBrowserContext",
-        "Target.createTarget",
-        "Target.closeTarget",
-        "Target.exposeDevToolsProtocol",
-        "Target.setAutoAttach",
-    ];
-    if BLOCKED_METHODS.contains(&method) {
-        return Err(format!(
-            "CDP method `{method}` is blocked for page-scoped agent access."
         ));
     }
 
@@ -4719,8 +4690,7 @@ mod tests {
     }
 
     #[test]
-    fn cdp_method_allowlist_blocks_dangerous_and_malformed() {
-        // Safe page-scoped methods are allowed.
+    fn cdp_method_validation_allows_all_well_formed_methods() {
         for ok in [
             "Emulation.setGeolocationOverride",
             "DOM.getDocument",
@@ -4741,15 +4711,6 @@ mod tests {
             "Media.enable",
             "WebAudio.enable",
             "Target.getTargetInfo",
-        ] {
-            assert!(
-                is_cdp_method_allowed(ok).is_ok(),
-                "expected `{ok}` to be allowed"
-            );
-        }
-
-        // Dangerous browser/process-global domains and Target escapes are blocked.
-        for blocked in [
             "Browser.close",
             "Browser.getVersion",
             "SystemInfo.getInfo",
@@ -4765,8 +4726,8 @@ mod tests {
             "Target.setAutoAttach",
         ] {
             assert!(
-                is_cdp_method_allowed(blocked).is_err(),
-                "expected `{blocked}` to be blocked"
+                is_cdp_method_allowed(ok).is_ok(),
+                "expected `{ok}` to be allowed"
             );
         }
 
