@@ -80,6 +80,8 @@ jobs:
 
   macos-nightly-release:
     name: macOS Nightly Release Smoke
+    needs: macos-nightly-verify
+    if: ${{ !cancelled() }}
     runs-on: macos-latest
     timeout-minutes: 45
     env:
