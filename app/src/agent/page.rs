@@ -636,9 +636,24 @@ fn evict_if_same(target: &str, session_id: u64) {
     }
 }
 
-/// Outcome of typing into an optional target node: optional target center and
-/// optional URL navigated to when submitted.
-pub type TypeOutcome = (Option<(f64, f64)>, Option<String>);
+/// Outcome of typing into an optional target node: where `type` aimed, the
+/// URL the page went to when submitted, and the field's value read back after
+/// typing (when there was a text field to read and no Enter press).
+pub type TypeOutcome = (
+    Option<(f64, f64)>,
+    Option<String>,
+    Option<super::replies::FieldReadback>,
+);
+
+/// Reads a `{kind, type, value}` field readback, from the renderer or from a
+/// DevTools call.
+fn field_readback(answer: &Value) -> Option<super::replies::FieldReadback> {
+    super::replies::FieldReadback::from_parts(
+        answer["kind"].as_str()?,
+        answer["type"].as_str().unwrap_or_default(),
+        answer["value"].as_str().unwrap_or_default(),
+    )
+}
 
 /// A handle to a pooled DevTools session for one page target.
 pub struct Page {
@@ -1813,30 +1828,45 @@ impl Page {
 
         self.call_on(child_session, "Input.insertText", json!({ "text": text }))?;
 
+        let mut readback = None;
         if let (Some(n), false) = (node, submit) {
             if let Ok(object) = self.object_of_in(child_session, n) {
-                let _ = self.run_on_in(
+                // Falls back to the native setter once, then reads the value
+                // back so the reply can say when the field didn't take it.
+                let answer = self.run_on_in(
                     child_session,
                     &object,
                     "function(expected, wasClear) {
-                        if (!(this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement)) return true;
+                        const isInput = this instanceof HTMLInputElement;
+                        if (!(isInput || this instanceof HTMLTextAreaElement)) {
+                            if (this.isContentEditable) {
+                                return { kind: 'editable', type: '', value: this.innerText || '' };
+                            }
+                            return {};
+                        }
+                        const readback = () => ({
+                            kind: isInput ? 'input' : 'textarea',
+                            type: isInput ? String(this.type || '').toLowerCase() : '',
+                            value: this.value || '',
+                        });
                         const current = this.value || '';
                         const mismatch = wasClear
                             ? (current !== expected)
                             : (expected.length > 0 && current.length === 0);
-                        if (!mismatch) return true;
-                        const proto = this instanceof HTMLTextAreaElement
-                            ? HTMLTextAreaElement.prototype
-                            : HTMLInputElement.prototype;
+                        if (!mismatch) return readback();
+                        const proto = isInput
+                            ? HTMLInputElement.prototype
+                            : HTMLTextAreaElement.prototype;
                         const desc = Object.getOwnPropertyDescriptor(proto, 'value');
                         if (desc && desc.set) desc.set.call(this, expected);
                         else this.value = expected;
                         this.dispatchEvent(new Event('input', { bubbles: true }));
                         this.dispatchEvent(new Event('change', { bubbles: true }));
-                        return true;
+                        return readback();
                     }",
                     &[json!({ "value": text }), json!({ "value": clear })],
                 );
+                readback = answer.ok().as_ref().and_then(field_readback);
             }
         }
 
@@ -1847,7 +1877,7 @@ impl Page {
             None
         };
 
-        Ok((at, went))
+        Ok((at, went, readback))
     }
 
     /// Pastes `text` (and optional `html`) into the currently focused element
@@ -2434,6 +2464,7 @@ impl Page {
             json!({ "text": text }),
         )?;
 
+        let mut readback = None;
         if !submit {
             let verify_params = json!({
                 "node_id": node_id,
@@ -2441,12 +2472,19 @@ impl Page {
                 "was_clear": clear,
             })
             .to_string();
-            let _ = bridge.request_frame(
-                frame_id,
-                "verify_value",
-                &verify_params,
-                Duration::from_secs(2),
-            );
+            // The renderer falls back to the native setter once, then answers
+            // with the value read back.
+            readback = bridge
+                .request_frame(
+                    frame_id,
+                    "verify_value",
+                    &verify_params,
+                    Duration::from_secs(2),
+                )
+                .ok()
+                .and_then(|payload| parse_renderer_json(&payload.bytes).ok())
+                .as_ref()
+                .and_then(field_readback);
         }
 
         let went = if submit {
@@ -2456,7 +2494,7 @@ impl Page {
             None
         };
 
-        Ok((at, went))
+        Ok((at, went, readback))
     }
 
     /// Renderer-backed fast `<select>` option selection.

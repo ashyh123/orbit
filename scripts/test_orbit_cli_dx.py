@@ -25,7 +25,7 @@ class OrbitCliDxContractTests(unittest.TestCase):
             "[orbit-browser:skill] end of guide",
             "ephemeral",
             "Main profile",
-            "Settings › Agents › Let agents use Orbit",
+            "Settings › Experimental › Let agents use Orbit",
             "Domain.method",
             "window_id",
             "space_id",

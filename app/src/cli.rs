@@ -2,7 +2,7 @@
 //!
 //! Kept completely separate from `agent.sock` (MCP):
 //! - Runs unconditionally while Orbit is open (does not require turning on
-//!   Experimental › Agents).
+//!   Settings › Experimental › Let agents use Orbit).
 //! - Same-UID peer credential checked by `orbit_agent::socket::Listener`.
 //! - Serves only `hello`, `import_list`, and `import_run` — never exposed to
 //!   MCP clients.

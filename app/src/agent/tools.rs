@@ -25,6 +25,7 @@ use super::{
         describe_key_combo, parse_key_combo, MockRule, Page, ScreenshotOptions, SelectorState,
         Trouble, Wait,
     },
+    replies,
     snapshot::{self, Scope},
     Agents, Live, PersistentTask, TaskState,
 };
@@ -553,6 +554,7 @@ async fn run(
         "snapshot" => snapshot(connection, params, cancel, cx).await,
         "read" => {
             let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+            refuse_while_dialog_open(&ph.target)?;
             let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
             let text = off_main(cx, move || {
                 attach_to_act(&ph.target, ph.ffi, &live)?
@@ -1829,6 +1831,22 @@ async fn page_of(
     ))
 }
 
+/// Refuses a call that needs the page while a JavaScript dialog is open on
+/// it: the page is frozen until `dialog` answers, so the call would only
+/// time out.
+fn refuse_while_dialog_open(target: &str) -> Result<(), Error> {
+    match Page::cached_pending_dialog(target) {
+        Some(dialog) => Err(Error::new(
+            code::FAILED,
+            replies::dialog_blocks_message(
+                dialog["type"].as_str().unwrap_or_default(),
+                dialog["message"].as_str().unwrap_or_default(),
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Runs the blocking part of a tool off the main thread.
 async fn off_main<T: Send + 'static>(
     cx: &mut AsyncApp,
@@ -2026,10 +2044,16 @@ async fn with_optional_snapshot(
     } else {
         None
     };
+    // An open dialog freezes the page; the receipt's note already says to
+    // call `dialog`, so the snapshot waits for that.
+    let dialog_open = receipt_val
+        .as_ref()
+        .is_some_and(|receipt| !receipt["dialog"].is_null());
     let wants_snapshot = params
         .get("then_snapshot")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && !dialog_open;
     let mut out = if !wants_snapshot {
         json!({ "text": text })
     } else {
@@ -2327,6 +2351,7 @@ async fn snapshot(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    refuse_while_dialog_open(&ph.target)?;
     let tab = ph.tab;
     let target = ph.target;
     let ffi = ph.ffi;
@@ -2469,6 +2494,7 @@ async fn element(
         .trim_start_matches('@')
         .to_string();
     let ph = page_of(connection, params, cancel, cx).await?;
+    refuse_while_dialog_open(&ph.target)?;
     let tab = ph.tab;
     let known = cx.update(|cx| {
         let agent = cx.global::<Agents>().agents.get(&connection)?;
@@ -2655,6 +2681,7 @@ async fn resolve_element(
         .unwrap_or(true);
 
     let ph = page_of(connection, params, cancel, cx).await?;
+    refuse_while_dialog_open(&ph.target)?;
     let tab = ph.tab;
     let target = ph.target.clone();
     let ffi = ph.ffi.clone();
@@ -2819,6 +2846,7 @@ async fn type_text(
     let _tab_guard = tab_mutex.lock().await;
     let bridge_after = Arc::clone(&bridge);
     let target_for_receipt = target.clone();
+    let text_typed = text.clone();
     let before_tabs = snapshot_space_tabs(connection, cx);
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let outcome = off_main(cx, move || {
@@ -2854,7 +2882,7 @@ async fn type_text(
         }
     })
     .await;
-    let (at, went) = forget_if_stale(connection, tab, outcome, cx)?;
+    let (at, went, readback) = forget_if_stale(connection, tab, outcome, cx)?;
     bridge_after.bump_dirty();
     if let Some(at) = at {
         points(connection, at, false, cx);
@@ -2863,7 +2891,13 @@ async fn type_text(
         collect_action_receipt(connection, &target_for_receipt, &before_tabs, submit, cx).await;
     let then = if submit { ", and pressed Enter" } else { "" };
     let went = went.map_or(String::new(), |to| format!(" The page went to {to}."));
-    let msg = format!("Typed into {name}{then}.{went}");
+    let warning = readback
+        .as_ref()
+        .and_then(|field| replies::type_readback_warning(&name, &text_typed, clear, field));
+    let msg = match warning {
+        Some(warning) => format!("{warning}{went}"),
+        None => format!("Typed into {name}{then}.{went}"),
+    };
     with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
 }
 
@@ -3387,6 +3421,8 @@ async fn screenshot(
         }
     }
 
+    // The picture of the view above needs no page; anything past it does.
+    refuse_while_dialog_open(&target)?;
     let renderer_bridge = matches!(ref_target, Some(RefTarget::Renderer { .. }))
         .then(|| cx.update(|cx| webview.read(cx).renderer_bridge()));
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;

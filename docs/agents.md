@@ -5,7 +5,7 @@ Browser over MCP or the `orbit` CLI, and how the implementation is structured.
 
 The rule it follows: **Orbit has no AI in it.** No model, no chat, no API key,
 nothing that calls an AI service. It offers a local interface, and shows plainly
-when an agent is connected. Its switch is under **Settings › Agents › Let agents
+when an agent is connected. Its switch is under **Settings › Experimental › Let agents
 use Orbit** (`agents: true` by default, so `agent.sock` listens out of the box,
 and can be toggled off in Settings).
 
@@ -94,7 +94,7 @@ an agent is active in.
 
 ### Trying it in a dev build
 
-1. Ensure **Settings › Agents › Let agents use Orbit** is on (`"agents": true`
+1. Ensure **Settings › Experimental › Let agents use Orbit** is on (`"agents": true`
    by default in `~/Library/Application Support/Orbit Browser/settings.json`).
 2. Start Orbit (`just run`).
 3. Run `target/bundle/orbit-browser.app/Contents/MacOS/orbit call spaces` — it
@@ -108,7 +108,8 @@ an agent is active in.
 
 ## What the person sees
 
-- **Settings › Agents** (enabled by default; toggleable via **Let agents use Orbit**) provides:
+- **Settings › Agents** (shown while **Settings › Experimental › Let agents use Orbit**
+  is on, which it is by default) provides:
   - the MCP setup snippet (e.g.
     `claude mcp add orbit -- "/Applications/Orbit Browser.app/Contents/MacOS/orbit" mcp`)
     with a copy button;
@@ -182,7 +183,7 @@ CLI Import (`orbit import`)                                               ├─
   Created under `<profile>/agent.sock` (or the user's cache folder as
   `orbit-agent-<hash>.sock` when the profile path would exceed macOS's 103-byte
   `sockaddr_un` limit, via `protocol::socket_for_profile`). Active while
-  **Settings › Agents › Let agents use Orbit** is enabled (`true` by default).
+  **Settings › Experimental › Let agents use Orbit** is enabled (`true` by default).
   Enforces owner-only directory checks, `0600` socket permissions, `flock`
   single-instance lock, and `getpeereid` same-UID peer verification. One
   connection corresponds to one agent session and one Space (`SpaceOwnership`).
