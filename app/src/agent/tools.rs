@@ -21,7 +21,10 @@ use orbit_agent::protocol::{code, Error, Request};
 use serde_json::{json, Value};
 
 use super::{
-    page::{parse_key_combo, MockRule, Page, ScreenshotOptions, SelectorState, Trouble, Wait},
+    page::{
+        describe_key_combo, parse_key_combo, MockRule, Page, ScreenshotOptions, SelectorState,
+        Trouble, Wait,
+    },
     snapshot::{self, Scope},
     Agents, Live, PersistentTask, TaskState,
 };
@@ -2909,7 +2912,7 @@ async fn press(
     let target_for_receipt = ph.target.clone();
     let before_tabs = snapshot_space_tabs(connection, cx);
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-    let pressed = key.clone();
+    let pressed = describe_key_combo(&key, &modifiers);
     let action_label = action.clone();
     let went = off_main(cx, move || {
         let page = attach_to_act(&ph.target, ph.ffi, &live)?;
@@ -6066,7 +6069,7 @@ mod tests {
 
         let (k, mods, act) = parse_press_params(&json!({ "key": "ControlOrMeta+Tab" })).unwrap();
         assert_eq!(k, "Tab");
-        assert_eq!(mods, vec!["control"]);
+        assert_eq!(mods, vec!["meta"]);
         assert_eq!(act, "press");
 
         // Invalid action
@@ -6085,8 +6088,9 @@ mod tests {
 
         let (k, mods, act) = parse_press_params(&json!({ "key": "ControlOrMeta+a" })).unwrap();
         assert_eq!(k, "a");
-        assert_eq!(mods, vec!["control"]);
+        assert_eq!(mods, vec!["meta"]);
         assert_eq!(act, "press");
+        assert_eq!(describe_key_combo(&k, &mods), "Meta+A");
     }
 
     #[test]
