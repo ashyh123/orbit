@@ -274,6 +274,25 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/snapshot-refs":
+            body = _html_page(
+                "Orbit Snapshot Refs Fixture",
+                """
+                <header id="site-header">
+                  <a href="/basic" class="logo"><img alt="" aria-hidden="true" src="data:,"><span><img alt="Orbit Wordmark" src="data:,"> <img alt="Fixture Tagline" src="data:,"></span></a>
+                  <button id="header-btn" type="button">Header Search</button>
+                </header>
+                <a href="/page2" class="figure"><img alt="Figure Caption Image" src="data:,"></a>
+                <div style="height:2400px"></div>
+                <button id="deep-btn" type="button" onclick="document.getElementById('refs-status').textContent='Deep Clicked'">Deep Action</button>
+                <button id="remove-btn" type="button" onclick="document.getElementById('doomed-btn').remove()">Remove Doomed</button>
+                <button id="doomed-btn" type="button">Doomed Action</button>
+                <div id="refs-status">Not Clicked</div>
+                """,
+            )
+            self._send(body)
+            return
+
         if path == "/large":
             self._send(LARGE_PAGE_BYTES)
             return
@@ -715,6 +734,11 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             body = _html_page(
                 "Orbit Locators Fixture",
                 """
+                <!-- Inline SVG (like example.com's icon): text/css/href locators must not
+                     throw "Illegal invocation" on non-HTML elements. -->
+                <svg viewBox="0 0 20 20" width="44" height="44" aria-hidden="true">
+                  <path id="loc-q" d="M2 2h16v16H2z"/><use href="#loc-q" x="2"/>
+                </svg>
                 <h1>Semantic Locators Fixture</h1>
                 <div id="shadow-host"></div>
                 <div>

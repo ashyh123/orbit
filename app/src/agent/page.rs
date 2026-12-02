@@ -20,10 +20,48 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use gpui_cef::devtools::{DevToolsFfi, Event, Session};
 use serde_json::{json, Value};
 
+use super::scroll_settle::{self, ScrollReport, ScrollWatch};
 use super::snapshot::{self, Options, Scope, Snapshot, ViewportInfo};
 
 /// How long one DevTools command gets by default.
 const ANSWER: Duration = Duration::from_secs(10);
+/// The DevTools object group holding a watched scroll chain.
+const SCROLL_WATCH_GROUP: &str = "orbit-scroll-watch";
+/// How long one sample of a watched scroll may take.
+const SCROLL_SAMPLE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Collects the elements under `(x, y)` (through open shadow roots and slots)
+/// up to the document, then the window. Marks the chain `blind` when the
+/// point is over a frame whose scrolling it cannot see.
+const SCROLL_CHAIN_JS: &str = r#"(x, y) => {
+    let el = document.elementFromPoint(x, y);
+    for (let i = 0; el && el.shadowRoot && i < 32; i++) {
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+        el = inner;
+    }
+    if (el && /^(IFRAME|FRAME|EMBED|OBJECT)$/.test(el.nodeName)) {
+        throw new Error('blind: the wheel is over a frame');
+    }
+    const chain = [];
+    for (let n = el, i = 0; n && i < 512; i++) {
+        if (n.nodeType === 1) chain.push(n);
+        const parent = n.assignedSlot || n.parentNode;
+        n = parent && parent.nodeType === 11 ? parent.host : parent;
+    }
+    chain.push(window);
+    return chain;
+}"#;
+/// Reads the offsets of a chain from `SCROLL_CHAIN_JS` as
+/// `[x0, y0, x1, y1, ...]`.
+const SCROLL_SAMPLE_JS: &str = r#"function () {
+    const out = [];
+    for (let i = 0; i < this.length; i++) {
+        const n = this[i];
+        if (n === window) out.push(window.scrollX || 0, window.scrollY || 0);
+        else out.push(n.scrollLeft || 0, n.scrollTop || 0);
+    }
+    return out;
+}"#;
 /// The most text `read` gives back, in characters.
 const MAX_READ: usize = 60_000;
 /// Maximum number of console or network log entries retained per tab.
@@ -32,6 +70,9 @@ const MAX_LOGS: usize = 200;
 const MAX_INFLIGHT_META: usize = 500;
 /// How long `settle_after_action` waits to see if an action triggered navigation.
 const SETTLE_DETECT: Duration = Duration::from_millis(15);
+/// How long `settle_after_action` waits for a requested main-frame navigation
+/// (form submit, script) to start loading before giving up on it.
+const PENDING_NAV_GRACE: Duration = Duration::from_secs(1);
 /// How long `Wait::NetworkIdle` requires zero inflight requests.
 const NETWORK_IDLE_QUIET: Duration = Duration::from_millis(300);
 
@@ -137,6 +178,14 @@ struct TabState {
     nav_seq: u64,
     load_seq: u64,
     loader_id: Option<String>,
+    /// Id of the main frame, learned from `Page.getFrameTree` or a
+    /// main-frame `Page.frameNavigated`.
+    main_frame_id: Option<String>,
+    /// URL of the main frame's latest committed navigation.
+    main_url: Option<String>,
+    /// Set when the main frame asked to navigate (form submit, script,
+    /// link) and that navigation has not committed or stopped yet.
+    pending_nav: Option<String>,
     inflight: HashSet<String>,
     inflight_meta: HashMap<String, InflightMeta>,
     last_inflight_empty: Instant,
@@ -157,6 +206,9 @@ impl TabState {
             nav_seq: 0,
             load_seq: 0,
             loader_id: None,
+            main_frame_id: None,
+            main_url: None,
+            pending_nav: None,
             inflight: HashSet::new(),
             inflight_meta: HashMap::new(),
             last_inflight_empty: Instant::now(),
@@ -170,6 +222,21 @@ impl TabState {
         }
     }
 
+    /// Whether `frame_id` names the main frame. Unknown main frame ids count
+    /// as not main, so subframe activity never reads as the page moving.
+    fn is_main_frame(&self, frame_id: Option<&str>) -> bool {
+        matches!((frame_id, self.main_frame_id.as_deref()), (Some(f), Some(m)) if f == m)
+    }
+
+    /// Records that the main frame started a navigation that has not
+    /// committed yet. Bumps `nav_seq` so `settle_after_action` notices it even
+    /// before `Page.frameStartedLoading` arrives (form submissions and script
+    /// navigations start a task later than the click that caused them).
+    fn note_requested_navigation(&mut self, url: &str) {
+        self.nav_seq = self.nav_seq.wrapping_add(1);
+        self.pending_nav = Some(url.to_string());
+    }
+
     /// Updates tab state from one DevTools event. Returns `true` if waiters on
     /// the condition variable should be notified.
     fn apply_event(&mut self, event: &Event) -> bool {
@@ -181,7 +248,25 @@ impl TabState {
             "Page.frameStoppedLoading" | "Page.loadEventFired" => {
                 self.loading = false;
                 self.load_seq = self.load_seq.wrapping_add(1);
+                // A requested navigation that never commits (204, download,
+                // cancelled) ends with the main frame stopping.
+                let frame_id = event.params.get("frameId").and_then(Value::as_str);
+                if event.method == "Page.loadEventFired" || self.is_main_frame(frame_id) {
+                    self.pending_nav = None;
+                }
                 true
+            }
+            "Page.frameRequestedNavigation" => {
+                let frame_id = event.params.get("frameId").and_then(Value::as_str);
+                let disposition = event.params.get("disposition").and_then(Value::as_str);
+                let here = disposition.is_none_or(|d| d == "currentTab");
+                if here && self.is_main_frame(frame_id) {
+                    let url = event.params["url"].as_str().unwrap_or_default();
+                    self.note_requested_navigation(url);
+                    true
+                } else {
+                    false
+                }
             }
             "Page.frameNavigated" => {
                 let frame = &event.params["frame"];
@@ -189,8 +274,19 @@ impl TabState {
                 if is_main {
                     self.nav_seq = self.nav_seq.wrapping_add(1);
                     self.last_file_chooser = None;
+                    self.pending_nav = None;
                     if let Some(loader) = frame.get("loaderId").and_then(Value::as_str) {
                         self.loader_id = Some(loader.to_string());
+                    }
+                    if let Some(id) = frame.get("id").and_then(Value::as_str) {
+                        self.main_frame_id = Some(id.to_string());
+                    }
+                    if let Some(url) = frame.get("url").and_then(Value::as_str) {
+                        let fragment = frame
+                            .get("urlFragment")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        self.main_url = Some(format!("{url}{fragment}"));
                     }
                     true
                 } else {
@@ -199,9 +295,30 @@ impl TabState {
             }
             "Page.navigatedWithinDocument" => {
                 self.nav_seq = self.nav_seq.wrapping_add(1);
+                let frame_id = event.params.get("frameId").and_then(Value::as_str);
+                if self.is_main_frame(frame_id) {
+                    self.pending_nav = None;
+                    if let Some(url) = event.params.get("url").and_then(Value::as_str) {
+                        self.main_url = Some(url.to_string());
+                    }
+                }
                 true
             }
             "Network.requestWillBeSent" => {
+                // A main-frame document request with a new loader is a
+                // navigation starting (covers POST form submissions).
+                let params = &event.params;
+                if params.get("type").and_then(Value::as_str) == Some("Document")
+                    && self.is_main_frame(params.get("frameId").and_then(Value::as_str))
+                    && params
+                        .get("loaderId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|l| self.loader_id.as_deref() != Some(l))
+                {
+                    let url = params["request"]["url"].as_str().unwrap_or_default();
+                    let url = url.to_string();
+                    self.note_requested_navigation(&url);
+                }
                 if let Some(req_id) = event.params["requestId"].as_str() {
                     let req = &event.params["request"];
                     let url = req["url"].as_str().unwrap_or_default();
@@ -598,9 +715,24 @@ fn evict_if_same(target: &str, session_id: u64) {
     }
 }
 
-/// Outcome of typing into an optional target node: optional target center and
-/// optional URL navigated to when submitted.
-pub type TypeOutcome = (Option<(f64, f64)>, Option<String>);
+/// Outcome of typing into an optional target node: where `type` aimed, the
+/// URL the page went to when submitted, and the field's value read back after
+/// typing (when there was a text field to read and no Enter press).
+pub type TypeOutcome = (
+    Option<(f64, f64)>,
+    Option<String>,
+    Option<super::replies::FieldReadback>,
+);
+
+/// Reads a `{kind, type, value}` field readback, from the renderer or from a
+/// DevTools call.
+fn field_readback(answer: &Value) -> Option<super::replies::FieldReadback> {
+    super::replies::FieldReadback::from_parts(
+        answer["kind"].as_str()?,
+        answer["type"].as_str().unwrap_or_default(),
+        answer["value"].as_str().unwrap_or_default(),
+    )
+}
 
 /// A handle to a pooled DevTools session for one page target.
 pub struct Page {
@@ -916,6 +1048,18 @@ impl Page {
             .loading
     }
 
+    /// Whether the page has not finished loading: the event pump sees the
+    /// main frame loading, or `document.readyState` is not yet "complete".
+    /// Asks the page only when the event pump thinks it is done.
+    pub fn still_loading(&self) -> bool {
+        self.is_loading()
+            || self
+                .ask("document.readyState")
+                .ok()
+                .and_then(|state| state.as_str().map(|s| s != "complete"))
+                .unwrap_or(false)
+    }
+
     /// Non-blocking check for any open JavaScript dialog on a pooled session
     /// without issuing a CDP call or spawning a background task.
     pub fn cached_pending_dialog(target: &str) -> Option<Value> {
@@ -949,6 +1093,11 @@ impl Page {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if st.loader_id.is_none() {
             st.loader_id = Some(loader.clone());
+        }
+        if st.main_frame_id.is_none() {
+            if let Some(id) = tree["frameTree"]["frame"]["id"].as_str() {
+                st.main_frame_id = Some(id.to_string());
+            }
         }
         Ok(loader)
     }
@@ -1669,24 +1818,44 @@ impl Page {
             return None;
         }
 
-        let follow_deadline = Instant::now() + follow_timeout;
-        while !st.dead && st.loading {
-            let Some(rem) = follow_deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if rem.is_zero() {
+        let now = Instant::now();
+        let follow_deadline = now + follow_timeout;
+        // A requested navigation that never starts loading (cancelled, or
+        // turned into a download) only holds the action this long.
+        let pending_deadline = now + PENDING_NAV_GRACE;
+        loop {
+            if st.dead || st.pending_dialog.is_some() {
                 break;
             }
-            let (guard, result) = cvar
+            let deadline = if st.loading {
+                follow_deadline
+            } else if st.pending_nav.is_some() {
+                pending_deadline.min(follow_deadline)
+            } else {
+                break;
+            };
+            let Some(rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|rem| !rem.is_zero())
+            else {
+                break;
+            };
+            let (guard, _) = cvar
                 .wait_timeout(st, rem)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             st = guard;
-            if result.timed_out() {
-                break;
+        }
+        // Still loading a requested navigation: say where it is going.
+        if st.loading {
+            if let Some(url) = st.pending_nav.clone().filter(|u| !u.is_empty()) {
+                return Some(url);
             }
         }
+        let committed = st.main_url.clone();
         drop(st);
-        self.address().ok()
+        // `location.href` can fail while a document is being swapped; the
+        // last committed main-frame URL is the same answer.
+        self.address().ok().filter(|u| !u.is_empty()).or(committed)
     }
 
     /// TOCTOU-free single-call click: scrolls into view, waits one short
@@ -1775,30 +1944,45 @@ impl Page {
 
         self.call_on(child_session, "Input.insertText", json!({ "text": text }))?;
 
+        let mut readback = None;
         if let (Some(n), false) = (node, submit) {
             if let Ok(object) = self.object_of_in(child_session, n) {
-                let _ = self.run_on_in(
+                // Falls back to the native setter once, then reads the value
+                // back so the reply can say when the field didn't take it.
+                let answer = self.run_on_in(
                     child_session,
                     &object,
                     "function(expected, wasClear) {
-                        if (!(this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement)) return true;
+                        const isInput = this instanceof HTMLInputElement;
+                        if (!(isInput || this instanceof HTMLTextAreaElement)) {
+                            if (this.isContentEditable) {
+                                return { kind: 'editable', type: '', value: this.innerText || '' };
+                            }
+                            return {};
+                        }
+                        const readback = () => ({
+                            kind: isInput ? 'input' : 'textarea',
+                            type: isInput ? String(this.type || '').toLowerCase() : '',
+                            value: this.value || '',
+                        });
                         const current = this.value || '';
                         const mismatch = wasClear
                             ? (current !== expected)
                             : (expected.length > 0 && current.length === 0);
-                        if (!mismatch) return true;
-                        const proto = this instanceof HTMLTextAreaElement
-                            ? HTMLTextAreaElement.prototype
-                            : HTMLInputElement.prototype;
+                        if (!mismatch) return readback();
+                        const proto = isInput
+                            ? HTMLInputElement.prototype
+                            : HTMLTextAreaElement.prototype;
                         const desc = Object.getOwnPropertyDescriptor(proto, 'value');
                         if (desc && desc.set) desc.set.call(this, expected);
                         else this.value = expected;
                         this.dispatchEvent(new Event('input', { bubbles: true }));
                         this.dispatchEvent(new Event('change', { bubbles: true }));
-                        return true;
+                        return readback();
                     }",
                     &[json!({ "value": text }), json!({ "value": clear })],
                 );
+                readback = answer.ok().as_ref().and_then(field_readback);
             }
         }
 
@@ -1809,7 +1993,7 @@ impl Page {
             None
         };
 
-        Ok((at, went))
+        Ok((at, went, readback))
     }
 
     /// Pastes `text` (and optional `html`) into the currently focused element
@@ -1918,8 +2102,8 @@ impl Page {
     }
 
     /// Scrolls the page by `(dx, dy)` pixels, as a wheel over its middle
-    /// would.
-    pub fn scroll_by(&self, dx: f64, dy: f64) -> Result<(), Trouble> {
+    /// would, and waits for the scroll to land (see [`Self::scroll_at`]).
+    pub fn scroll_by(&self, dx: f64, dy: f64) -> Result<Option<ScrollReport>, Trouble> {
         let metrics = self.call("Page.getLayoutMetrics", json!({}))?;
         let view = &metrics["cssVisualViewport"];
         let middle = (
@@ -1929,14 +2113,92 @@ impl Page {
         self.scroll_at(middle, dx, dy)
     }
 
-    /// Dispatches a `mouseWheel` event at viewport coordinates `at`.
-    pub fn scroll_at(&self, at: (f64, f64), dx: f64, dy: f64) -> Result<(), Trouble> {
-        Ok(self.mouse_in(
+    /// Dispatches a `mouseWheel` event at viewport coordinates `at`, then
+    /// waits (at most about a second) until the scrollers under `at` have
+    /// moved and held still, or have plainly not moved. Chromium answers the
+    /// wheel before the compositor applies it, so without this a snapshot
+    /// taken next would show the page as it was. `None` when the scrollers
+    /// could not be watched (e.g. the wheel is over a cross-origin frame).
+    pub fn scroll_at(
+        &self,
+        at: (f64, f64),
+        dx: f64,
+        dy: f64,
+    ) -> Result<Option<ScrollReport>, Trouble> {
+        let watched = self.scroll_chain_at(at);
+        let dispatched = self.mouse_in(
             None,
             "mouseWheel",
             at,
             json!({ "deltaX": dx, "deltaY": dy }),
-        )?)
+        );
+        let report = match (&dispatched, watched) {
+            (Ok(()), Some((chain, baseline))) => self.await_scroll(&chain, baseline),
+            _ => None,
+        };
+        let _ = self.call_timeout(
+            "Runtime.releaseObjectGroup",
+            json!({ "objectGroup": SCROLL_WATCH_GROUP }),
+            SCROLL_SAMPLE_TIMEOUT,
+        );
+        dispatched?;
+        Ok(report)
+    }
+
+    /// The scrollers a wheel at `at` could move, innermost first and the
+    /// window last, held as a remote array, with their offsets now.
+    fn scroll_chain_at(&self, (x, y): (f64, f64)) -> Option<(String, Vec<f64>)> {
+        let answer = self
+            .call_timeout(
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("({SCROLL_CHAIN_JS})({x}, {y})"),
+                    "objectGroup": SCROLL_WATCH_GROUP,
+                    "returnByValue": false,
+                }),
+                SCROLL_SAMPLE_TIMEOUT,
+            )
+            .ok()?;
+        if answer.get("exceptionDetails").is_some() {
+            return None;
+        }
+        let chain = answer["result"]["objectId"].as_str()?.to_string();
+        let baseline = self.scroll_sample(&chain)?;
+        Some((chain, baseline))
+    }
+
+    /// The current offsets of a chain from [`Self::scroll_chain_at`].
+    fn scroll_sample(&self, chain: &str) -> Option<Vec<f64>> {
+        let answer = self
+            .call_timeout(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": chain,
+                    "functionDeclaration": SCROLL_SAMPLE_JS,
+                    "returnByValue": true,
+                }),
+                SCROLL_SAMPLE_TIMEOUT,
+            )
+            .ok()?;
+        extract_eval_result(answer)
+            .ok()?
+            .as_array()?
+            .iter()
+            .map(Value::as_f64)
+            .collect()
+    }
+
+    /// Polls `chain` until [`ScrollWatch`] says the scroll is over.
+    fn await_scroll(&self, chain: &str, baseline: Vec<f64>) -> Option<ScrollReport> {
+        let started = Instant::now();
+        let mut watch = ScrollWatch::new(baseline);
+        loop {
+            thread::sleep(scroll_settle::POLL);
+            let sample = self.scroll_sample(chain)?;
+            if let Some(report) = watch.observe(sample, started.elapsed()) {
+                return Some(report);
+            }
+        }
     }
 
     /// Dispatches a low-level mouse action (`click`, `move`, `down`, `up`, or
@@ -2147,11 +2409,19 @@ impl Page {
                     None => "rawKeyDown",
                 };
                 event["type"] = json!(down);
+                // Off-screen macOS Chromium has no NSResponder key bindings, so
+                // shortcuts such as Meta+A or Option+ArrowLeft only edit when the
+                // editing commands ride along on the key down.
+                let commands = mac_editing_commands(&key.code, held);
+                if !commands.is_empty() {
+                    event["commands"] = json!(commands);
+                }
                 self.call_on(child_session, "Input.dispatchKeyEvent", event.clone())?;
                 if action == "press" {
                     event["type"] = json!("keyUp");
                     if let Some(obj) = event.as_object_mut() {
                         obj.remove("text");
+                        obj.remove("commands");
                     }
                     self.call_on(child_session, "Input.dispatchKeyEvent", event)?;
                 }
@@ -2310,6 +2580,7 @@ impl Page {
             json!({ "text": text }),
         )?;
 
+        let mut readback = None;
         if !submit {
             let verify_params = json!({
                 "node_id": node_id,
@@ -2317,12 +2588,19 @@ impl Page {
                 "was_clear": clear,
             })
             .to_string();
-            let _ = bridge.request_frame(
-                frame_id,
-                "verify_value",
-                &verify_params,
-                Duration::from_secs(2),
-            );
+            // The renderer falls back to the native setter once, then answers
+            // with the value read back.
+            readback = bridge
+                .request_frame(
+                    frame_id,
+                    "verify_value",
+                    &verify_params,
+                    Duration::from_secs(2),
+                )
+                .ok()
+                .and_then(|payload| parse_renderer_json(&payload.bytes).ok())
+                .as_ref()
+                .and_then(field_readback);
         }
 
         let went = if submit {
@@ -2332,7 +2610,7 @@ impl Page {
             None
         };
 
-        Ok((at, went))
+        Ok((at, went, readback))
     }
 
     /// Renderer-backed fast `<select>` option selection.
@@ -2642,15 +2920,11 @@ impl Page {
             if rem.is_zero() {
                 return Ok((false, Value::Null));
             }
-            let cdp_timeout = rem.min(Duration::from_secs(5)) + Duration::from_secs(1);
+            let attempt = rem.min(Duration::from_secs(5));
             match self.call_timeout(
                 "Runtime.evaluate",
-                json!({
-                    "expression": js,
-                    "awaitPromise": true,
-                    "returnByValue": true,
-                }),
-                cdp_timeout,
+                user_eval_params(&js, attempt),
+                attempt + Duration::from_secs(1),
             ) {
                 Ok(answer) => {
                     if answer.get("exceptionDetails").is_none() {
@@ -2661,6 +2935,9 @@ impl Page {
                     }
                 }
                 Err(err) if is_session_dead_error(&err) => return Err(err),
+                Err(err) if is_timeout_error(&err) => {
+                    self.stop_runaway_script();
+                }
                 Err(_) => {}
             }
             if is_cancelled(cancel) {
@@ -2836,18 +3113,58 @@ impl Page {
     }
 
     /// Evaluates a JavaScript expression in the page, awaiting any returned
-    /// Promise and returning its JSON value.
+    /// Promise and returning its JSON value. Script still running past
+    /// `timeout` is stopped so the tab stays usable.
     pub fn eval(&self, expression: &str, timeout: Duration) -> Result<Value, Trouble> {
-        let answer = self.call_timeout(
+        match self.call_timeout(
             "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "awaitPromise": true,
-                "returnByValue": true,
-            }),
-            timeout,
-        )?;
-        extract_eval_result(answer)
+            user_eval_params(expression, timeout),
+            timeout + USER_EVAL_GRACE,
+        ) {
+            Ok(answer) => extract_eval_result(answer),
+            Err(err) if is_terminated_error(&err) => {
+                Err(Trouble::Failed(eval_overrun_message(timeout, true)))
+            }
+            Err(err) if is_timeout_error(&err) => {
+                let stopped = self.stop_runaway_script();
+                Err(Trouble::Failed(eval_overrun_message(timeout, stopped)))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Called after user JS outlived its client-side deadline. Chromium's
+    /// evaluate `timeout` only covers the synchronous part, so a busy loop
+    /// after an `await` can still hold the renderer. Terminates execution
+    /// only when the main thread is actually busy: on an idle isolate the
+    /// termination would instead kill the page's next unrelated script.
+    /// A script parked in a JS dialog is waiting on the person, not
+    /// spinning, so it is left for the `dialog` tool. Says whether it
+    /// terminated anything.
+    fn stop_runaway_script(&self) -> bool {
+        if self
+            .session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending_dialog
+            .is_some()
+        {
+            return false;
+        }
+        let idle = self
+            .call_timeout(
+                "Runtime.evaluate",
+                json!({ "expression": "0", "returnByValue": true }),
+                USER_EVAL_PROBE,
+            )
+            .is_ok();
+        if idle {
+            return false;
+        }
+        let _ = self.call_timeout("Runtime.terminateExecution", json!({}), ANSWER);
+        true
     }
 
     /// Performs an in-page `window.fetch` with `credentials: 'include'`.
@@ -3526,7 +3843,10 @@ fn interpolate_drag_points(start: (f64, f64), end: (f64, f64), steps: usize) -> 
 
 fn normalize_modifier(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "control" | "ctrl" | "controlormeta" | "ctrlormeta" => "control".to_string(),
+        "control" | "ctrl" => "control".to_string(),
+        // Orbit only runs on macOS, where ControlOrMeta means Command
+        // (Playwright semantics).
+        "controlormeta" | "ctrlormeta" => "meta".to_string(),
         "shift" => "shift".to_string(),
         "alt" | "option" | "opt" => "alt".to_string(),
         "meta" | "command" | "cmd" => "meta".to_string(),
@@ -3536,8 +3856,8 @@ fn normalize_modifier(raw: &str) -> String {
 
 /// Expands a key combo string such as `"Shift+ArrowDown"`, `"Control+a"`, or
 /// `"ControlOrMeta+a"` into `(key, modifiers)`, merging any `extra_modifiers`.
-/// Bare `"+"` stays `"+"`; `"meta"` / `"command"` / `"cmd"` are preserved so
-/// `is_browser_shortcut` continues to refuse browser shortcuts.
+/// Bare `"+"` stays `"+"`; `"ControlOrMeta"` becomes `"meta"` because Orbit
+/// only runs on macOS.
 pub fn parse_key_combo(raw_key: &str, extra_modifiers: &[String]) -> (String, Vec<String>) {
     let mut modifiers: Vec<String> = Vec::new();
     let mut push_mod = |m: &str| {
@@ -3568,6 +3888,174 @@ pub fn parse_key_combo(raw_key: &str, extra_modifiers: &[String]) -> (String, Ve
         push_mod(m);
     }
     (key, modifiers)
+}
+
+/// Names a pressed combo for replies, such as `"Meta+A"` or `"Shift+ArrowDown"`.
+pub fn describe_key_combo(key: &str, modifiers: &[String]) -> String {
+    let mut parts: Vec<String> = modifiers
+        .iter()
+        .map(|m| match m.as_str() {
+            "control" => "Control".to_string(),
+            "alt" => "Alt".to_string(),
+            "meta" => "Meta".to_string(),
+            "shift" => "Shift".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    let mut chars = key.chars();
+    let key = match (chars.next(), chars.next()) {
+        (Some(c), None) if !modifiers.is_empty() && c.is_ascii_alphabetic() => {
+            c.to_ascii_uppercase().to_string()
+        }
+        _ => key.to_string(),
+    };
+    parts.push(key);
+    parts.join("+")
+}
+
+/// macOS key bindings from Playwright's `macEditingCommands` table, one per
+/// line: `Shift+Control+Alt+Meta+<code>` (in that modifier order), then its
+/// commands, separated by spaces.
+const MAC_EDITING_COMMANDS: &str = "
+Backspace deleteBackward:
+Enter insertNewline:
+NumpadEnter insertNewline:
+Escape cancelOperation:
+ArrowUp moveUp:
+ArrowDown moveDown:
+ArrowLeft moveLeft:
+ArrowRight moveRight:
+F5 complete:
+Delete deleteForward:
+Home scrollToBeginningOfDocument:
+End scrollToEndOfDocument:
+PageUp scrollPageUp:
+PageDown scrollPageDown:
+Shift+Backspace deleteBackward:
+Shift+Enter insertNewline:
+Shift+NumpadEnter insertNewline:
+Shift+Escape cancelOperation:
+Shift+ArrowUp moveUpAndModifySelection:
+Shift+ArrowDown moveDownAndModifySelection:
+Shift+ArrowLeft moveLeftAndModifySelection:
+Shift+ArrowRight moveRightAndModifySelection:
+Shift+F5 complete:
+Shift+Delete deleteForward:
+Shift+Home moveToBeginningOfDocumentAndModifySelection:
+Shift+End moveToEndOfDocumentAndModifySelection:
+Shift+PageUp pageUpAndModifySelection:
+Shift+PageDown pageDownAndModifySelection:
+Shift+Numpad5 delete:
+Control+Tab selectNextKeyView:
+Control+Enter insertLineBreak:
+Control+NumpadEnter insertLineBreak:
+Control+Quote insertSingleQuoteIgnoringSubstitution:
+Control+KeyA moveToBeginningOfParagraph:
+Control+KeyB moveBackward:
+Control+KeyD deleteForward:
+Control+KeyE moveToEndOfParagraph:
+Control+KeyF moveForward:
+Control+KeyH deleteBackward:
+Control+KeyK deleteToEndOfParagraph:
+Control+KeyL centerSelectionInVisibleArea:
+Control+KeyN moveDown:
+Control+KeyO insertNewlineIgnoringFieldEditor: moveBackward:
+Control+KeyP moveUp:
+Control+KeyT transpose:
+Control+KeyV pageDown:
+Control+KeyY yank:
+Control+Backspace deleteBackwardByDecomposingPreviousCharacter:
+Control+ArrowUp scrollPageUp:
+Control+ArrowDown scrollPageDown:
+Control+ArrowLeft moveToLeftEndOfLine:
+Control+ArrowRight moveToRightEndOfLine:
+Shift+Control+Enter insertLineBreak:
+Shift+Control+NumpadEnter insertLineBreak:
+Shift+Control+Tab selectPreviousKeyView:
+Shift+Control+Quote insertDoubleQuoteIgnoringSubstitution:
+Shift+Control+KeyA moveToBeginningOfParagraphAndModifySelection:
+Shift+Control+KeyB moveBackwardAndModifySelection:
+Shift+Control+KeyE moveToEndOfParagraphAndModifySelection:
+Shift+Control+KeyF moveForwardAndModifySelection:
+Shift+Control+KeyN moveDownAndModifySelection:
+Shift+Control+KeyP moveUpAndModifySelection:
+Shift+Control+KeyV pageDownAndModifySelection:
+Shift+Control+Backspace deleteBackwardByDecomposingPreviousCharacter:
+Shift+Control+ArrowUp scrollPageUp:
+Shift+Control+ArrowDown scrollPageDown:
+Shift+Control+ArrowLeft moveToLeftEndOfLineAndModifySelection:
+Shift+Control+ArrowRight moveToRightEndOfLineAndModifySelection:
+Alt+Backspace deleteWordBackward:
+Alt+Enter insertNewlineIgnoringFieldEditor:
+Alt+NumpadEnter insertNewlineIgnoringFieldEditor:
+Alt+Escape complete:
+Alt+ArrowUp moveBackward: moveToBeginningOfParagraph:
+Alt+ArrowDown moveForward: moveToEndOfParagraph:
+Alt+ArrowLeft moveWordLeft:
+Alt+ArrowRight moveWordRight:
+Alt+Delete deleteWordForward:
+Alt+PageUp pageUp:
+Alt+PageDown pageDown:
+Shift+Alt+Backspace deleteWordBackward:
+Shift+Alt+Enter insertNewlineIgnoringFieldEditor:
+Shift+Alt+NumpadEnter insertNewlineIgnoringFieldEditor:
+Shift+Alt+Escape complete:
+Shift+Alt+ArrowUp moveParagraphBackwardAndModifySelection:
+Shift+Alt+ArrowDown moveParagraphForwardAndModifySelection:
+Shift+Alt+ArrowLeft moveWordLeftAndModifySelection:
+Shift+Alt+ArrowRight moveWordRightAndModifySelection:
+Shift+Alt+Delete deleteWordForward:
+Shift+Alt+PageUp pageUp:
+Shift+Alt+PageDown pageDown:
+Control+Alt+KeyB moveWordBackward:
+Control+Alt+KeyF moveWordForward:
+Control+Alt+Backspace deleteWordBackward:
+Shift+Control+Alt+KeyB moveWordBackwardAndModifySelection:
+Shift+Control+Alt+KeyF moveWordForwardAndModifySelection:
+Shift+Control+Alt+Backspace deleteWordBackward:
+Meta+NumpadSubtract cancel:
+Meta+Backspace deleteToBeginningOfLine:
+Meta+ArrowUp moveToBeginningOfDocument:
+Meta+ArrowDown moveToEndOfDocument:
+Meta+ArrowLeft moveToLeftEndOfLine:
+Meta+ArrowRight moveToRightEndOfLine:
+Shift+Meta+NumpadSubtract cancel:
+Shift+Meta+Backspace deleteToBeginningOfLine:
+Shift+Meta+ArrowUp moveToBeginningOfDocumentAndModifySelection:
+Shift+Meta+ArrowDown moveToEndOfDocumentAndModifySelection:
+Shift+Meta+ArrowLeft moveToLeftEndOfLineAndModifySelection:
+Shift+Meta+ArrowRight moveToRightEndOfLineAndModifySelection:
+Meta+KeyA selectAll:
+Meta+KeyC copy:
+Meta+KeyX cut:
+Meta+KeyV paste:
+Meta+KeyZ undo:
+Shift+Meta+KeyZ redo:
+";
+
+/// The editing commands for `Input.dispatchKeyEvent`'s `commands` field when
+/// `code` is pressed with the `held` modifier bitmask, as Playwright sends them:
+/// `insert*` commands are dropped (the key's text already inserts) and the
+/// trailing `:` is trimmed.
+fn mac_editing_commands(code: &str, held: i64) -> Vec<&'static str> {
+    let mut shortcut = String::new();
+    for (bit, name) in [(8, "Shift+"), (2, "Control+"), (1, "Alt+"), (4, "Meta+")] {
+        if held & bit != 0 {
+            shortcut.push_str(name);
+        }
+    }
+    shortcut.push_str(code);
+    MAC_EDITING_COMMANDS
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next() == Some(shortcut.as_str())).then_some(fields)
+        })
+        .into_iter()
+        .flatten()
+        .filter(|command| !command.starts_with("insert"))
+        .map(|command| command.trim_end_matches(':'))
+        .collect()
 }
 
 fn parse_renderer_rect(resp: &Value) -> Result<(f64, f64, f64, f64), Trouble> {
@@ -3603,6 +4091,49 @@ fn build_rect_clip(
         "height": height.max(1.0),
         "scale": 1,
     })
+}
+
+/// Extra client-side wait past a user eval's `timeout_ms`, so Chromium's own
+/// termination of a synchronous overrun answers first.
+const USER_EVAL_GRACE: Duration = Duration::from_millis(500);
+/// How long `stop_runaway_script` waits to see whether the page is idle.
+const USER_EVAL_PROBE: Duration = Duration::from_millis(300);
+
+/// `Runtime.evaluate` params for user-supplied JS. `timeout` makes V8
+/// terminate synchronous execution that runs past it.
+fn user_eval_params(expression: &str, timeout: Duration) -> Value {
+    json!({
+        "expression": expression,
+        "awaitPromise": true,
+        "returnByValue": true,
+        "timeout": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX).max(1),
+    })
+}
+
+/// V8 answers this when evaluate's `timeout` (or `terminateExecution`)
+/// stopped the script.
+fn is_terminated_error(message: &str) -> bool {
+    message.contains("Execution was terminated")
+}
+
+/// The DevTools transport's client-side deadline error (`"{method} timed out"`).
+fn is_timeout_error(message: &str) -> bool {
+    message.ends_with("timed out")
+}
+
+fn eval_overrun_message(timeout: Duration, stopped: bool) -> String {
+    let ms = timeout.as_millis();
+    if stopped {
+        format!(
+            "The script was stopped because it ran past timeout_ms ({ms} ms). \
+             The tab is usable again."
+        )
+    } else {
+        format!(
+            "The script did not finish within timeout_ms ({ms} ms). It was left alone \
+             because it is waiting (on a Promise or an open dialog), not running."
+        )
+    }
 }
 
 fn extract_eval_result(answer: Value) -> Result<Value, Trouble> {
@@ -3795,6 +4326,8 @@ impl Key {
             "ControlRight" => plain("Control", "ControlRight", 17, None),
             "Alt" | "AltLeft" | "Option" => plain("Alt", "AltLeft", 18, None),
             "AltRight" => plain("Alt", "AltRight", 18, None),
+            "Meta" | "MetaLeft" | "Command" => plain("Meta", "MetaLeft", 91, None),
+            "MetaRight" => plain("Meta", "MetaRight", 92, None),
             _ => {
                 let mut characters = name.chars();
                 let (Some(character), None) = (characters.next(), characters.next()) else {
@@ -4355,6 +4888,70 @@ mod tests {
     }
 
     #[test]
+    fn tab_state_sees_requested_main_frame_navigations() {
+        let mut st = TabState::new();
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+        // Unknown main frame: nothing counts as the page moving.
+        assert!(!st.apply_event(&ev(
+            "Page.frameRequestedNavigation",
+            json!({ "frameId": "main", "url": "https://a.test/x", "disposition": "currentTab" })
+        )));
+        assert_eq!(st.nav_seq, 0);
+
+        st.apply_event(&ev(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "main", "loaderId": "L1", "url": "https://a.test/form" } }),
+        ));
+        assert_eq!(st.main_url.as_deref(), Some("https://a.test/form"));
+        let before = st.nav_seq;
+
+        // Subframes and new-tab dispositions are not this page navigating.
+        assert!(!st.apply_event(&ev(
+            "Page.frameRequestedNavigation",
+            json!({ "frameId": "sub", "url": "https://b.test/", "disposition": "currentTab" })
+        )));
+        assert!(!st.apply_event(&ev(
+            "Page.frameRequestedNavigation",
+            json!({ "frameId": "main", "url": "https://b.test/", "disposition": "newTab" })
+        )));
+        assert_eq!(st.nav_seq, before);
+        assert!(st.pending_nav.is_none());
+
+        // A form POST shows up as a main-frame document request with a new loader.
+        st.apply_event(&ev(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": "L2", "loaderId": "L2", "frameId": "main", "type": "Document",
+                "request": { "url": "https://a.test/post", "method": "POST" }
+            }),
+        ));
+        assert!(st.nav_seq > before);
+        assert_eq!(st.pending_nav.as_deref(), Some("https://a.test/post"));
+
+        st.apply_event(&ev(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "main", "loaderId": "L2", "url": "https://a.test/post" } }),
+        ));
+        assert!(st.pending_nav.is_none());
+        assert_eq!(st.loader_id.as_deref(), Some("L2"));
+
+        // A script navigation that never commits ends when the main frame stops.
+        assert!(st.apply_event(&ev(
+            "Page.frameRequestedNavigation",
+            json!({ "frameId": "main", "url": "https://a.test/dl", "reason": "scriptInitiated" })
+        )));
+        assert!(st.pending_nav.is_some());
+        st.apply_event(&ev(
+            "Page.frameStoppedLoading",
+            json!({ "frameId": "main" }),
+        ));
+        assert!(st.pending_nav.is_none());
+    }
+
+    #[test]
     fn tab_state_tracks_events_and_caps_logs() {
         let mut st = TabState::new();
         let ev = |method: &str, params: Value| Event {
@@ -4559,6 +5156,35 @@ mod tests {
     }
 
     #[test]
+    fn user_eval_params_ask_v8_to_terminate_at_the_timeout() {
+        let params = user_eval_params("while(true){}", Duration::from_millis(1500));
+        assert_eq!(params["expression"], "while(true){}");
+        assert_eq!(params["timeout"].as_u64(), Some(1500));
+        assert_eq!(params["awaitPromise"], true);
+        assert_eq!(params["returnByValue"], true);
+        let tiny = user_eval_params("1", Duration::from_micros(10));
+        assert_eq!(tiny["timeout"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn eval_errors_are_classified_as_terminated_or_timed_out() {
+        assert!(is_terminated_error("Execution was terminated"));
+        assert!(!is_terminated_error("Runtime.evaluate timed out"));
+        assert!(is_timeout_error("Runtime.evaluate timed out"));
+        assert!(!is_timeout_error("Execution was terminated"));
+        assert!(!is_timeout_error("Target closed"));
+    }
+
+    #[test]
+    fn eval_overrun_message_names_timeout_and_whether_script_was_stopped() {
+        let stopped = eval_overrun_message(Duration::from_millis(1500), true);
+        assert!(stopped.contains("stopped because it ran past timeout_ms (1500 ms)"));
+        let pending = eval_overrun_message(Duration::from_millis(1500), false);
+        assert!(pending.contains("timeout_ms (1500 ms)"));
+        assert!(!pending.contains("stopped"));
+    }
+
+    #[test]
     fn build_rect_clip_translates_frame_offset_and_scroll_and_clamps_size() {
         let clip = build_rect_clip(10.0, 20.0, 120.5, 45.0, (30.0, 40.0), 5.0, 200.0);
         assert_eq!(clip["x"].as_f64(), Some(45.0));
@@ -4601,13 +5227,13 @@ mod tests {
         );
         assert_eq!(
             parse_key_combo("ControlOrMeta+a", &[]),
-            ("a".into(), vec!["control".into()])
+            ("a".into(), vec!["meta".into()])
         );
         assert_eq!(
             parse_key_combo("CtrlOrMeta+Shift+z", &["alt".into()]),
             (
                 "z".into(),
-                vec!["control".into(), "shift".into(), "alt".into()]
+                vec!["meta".into(), "shift".into(), "alt".into()]
             )
         );
         assert_eq!(
@@ -4633,6 +5259,58 @@ mod tests {
             parse_key_combo("Ctrl+a", &["control".into(), "shift".into()]),
             ("a".into(), vec!["control".into(), "shift".into()])
         );
+    }
+
+    #[test]
+    fn mac_editing_commands_cover_shortcuts_without_text_inserts() {
+        let held = |mods: &[&str]| {
+            modifiers_bitmask(&mods.iter().map(|m| m.to_string()).collect::<Vec<_>>())
+        };
+        let commands = |combo: &str| {
+            let (key, mods) = parse_key_combo(combo, &[]);
+            mac_editing_commands(&Key::named(&key).unwrap().code, modifiers_bitmask(&mods))
+        };
+        assert_eq!(commands("Meta+a"), vec!["selectAll"]);
+        assert_eq!(commands("ControlOrMeta+a"), vec!["selectAll"]);
+        assert_eq!(commands("Meta+z"), vec!["undo"]);
+        assert_eq!(commands("Meta+Shift+z"), vec!["redo"]);
+        assert_eq!(commands("Meta+x"), vec!["cut"]);
+        assert_eq!(commands("Meta+c"), vec!["copy"]);
+        assert_eq!(commands("Meta+v"), vec!["paste"]);
+        assert_eq!(commands("Meta+ArrowLeft"), vec!["moveToLeftEndOfLine"]);
+        assert_eq!(
+            commands("Shift+Meta+ArrowRight"),
+            vec!["moveToRightEndOfLineAndModifySelection"]
+        );
+        assert_eq!(commands("Alt+ArrowLeft"), vec!["moveWordLeft"]);
+        assert_eq!(commands("Control+a"), vec!["moveToBeginningOfParagraph"]);
+        assert_eq!(commands("Control+e"), vec!["moveToEndOfParagraph"]);
+        assert_eq!(commands("Backspace"), vec!["deleteBackward"]);
+        // insert* commands are dropped; the rest of a list survives.
+        assert!(commands("Enter").is_empty());
+        assert_eq!(commands("Control+o"), vec!["moveBackward"]);
+        // Unbound combos and plain letters send no commands.
+        assert!(commands("a").is_empty());
+        assert!(commands("Meta+w").is_empty());
+        assert!(mac_editing_commands("KeyA", held(&["alt", "meta"])).is_empty());
+    }
+
+    #[test]
+    fn describe_key_combo_names_modifiers_and_key() {
+        let mods = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(describe_key_combo("a", &mods(&["meta"])), "Meta+A");
+        assert_eq!(
+            describe_key_combo("z", &mods(&["meta", "shift"])),
+            "Meta+Shift+Z"
+        );
+        assert_eq!(
+            describe_key_combo("ArrowDown", &mods(&["shift"])),
+            "Shift+ArrowDown"
+        );
+        assert_eq!(describe_key_combo("a", &mods(&["control"])), "Control+A");
+        assert_eq!(describe_key_combo("Enter", &[]), "Enter");
+        assert_eq!(describe_key_combo("a", &[]), "a");
+        assert_eq!(describe_key_combo("+", &mods(&["shift"])), "Shift++");
     }
 
     #[test]

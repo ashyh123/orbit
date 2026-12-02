@@ -71,6 +71,7 @@ class FixtureServerTests(unittest.TestCase):
                 "/visual-red": "VISUAL_RED",
                 "/visual-blue": "VISUAL_BLUE",
                 "/cache-mutate": "Mutate DOM",
+                "/snapshot-refs": "Deep Action",
             }
             for route, marker in routes.items():
                 with opener.open(srv.url(route), timeout=5) as resp:

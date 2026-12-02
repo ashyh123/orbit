@@ -300,11 +300,13 @@ pub(crate) mod tests {
 
     impl Folder {
         pub(crate) fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "orbit-agent-{name}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
+            // macOS caps a socket path at 104 bytes and its temp dir is long,
+            // so keep this short: a per-process counter instead of the
+            // thread's id, and the label cut to 8 characters.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let label: String = name.chars().take(8).collect();
+            let path = std::env::temp_dir().join(format!("oa-{label}-{}-{n}", std::process::id()));
             fs::remove_dir_all(&path).ok();
             fs::create_dir_all(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();

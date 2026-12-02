@@ -15,7 +15,7 @@ metadata:
 
 # Orbit Browser (`orbit` v{{VERSION}})
 
-Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts, enabled by default via `agents: true` in **Settings › Agents › Let agents use Orbit**; `cli.sock` for `orbit import`, `orbit status`, and `orbit doctor`).
+Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts, enabled by default via `agents: true` in **Settings › Experimental › Let agents use Orbit**; `cli.sock` for `orbit import`, `orbit status`, and `orbit doctor`).
 
 > **Version Freshness & Truncation Guard**: `orbit skill` prints the version-matched guide ending with `[orbit-browser:skill] end of guide`. If `orbit --version` differs from `{{VERSION}}` or that sentinel line is missing, run `orbit skill` (or `orbit skill > "$TMPDIR/orbit-browser-skill.md"` and read in slices) before continuing.
 

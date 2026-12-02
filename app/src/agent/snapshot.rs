@@ -88,7 +88,7 @@ const SILENT: &[&str] = &[
 const MAX_NAME: usize = 200;
 
 /// Which part of the page a snapshot covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Scope {
     #[default]
     Viewport,
@@ -306,6 +306,34 @@ pub struct RendererFrameInput {
     pub data: RendererExtract,
 }
 
+/// What an interactive snapshot says when nothing can be acted on and the
+/// page may not have finished loading. Builders emit this; callers that know
+/// the page is loaded swap it via [`note_load_state`].
+const NOTHING_YET_NOTE: &str = "(Nothing on this page can be clicked or typed in yet. \
+     It may still be loading; `wait` for it, or take a snapshot with interactive set to false.)\n";
+
+/// What an interactive snapshot says when a fully loaded page has nothing to
+/// act on (a JSON or plain-text response, an article with no links).
+const NOTHING_INTERACTIVE_NOTE: &str = "(Nothing on this page can be clicked or typed in. \
+     Take a snapshot with interactive set to false, or use `read`, to see its content.)\n";
+
+/// The text of a snapshot that found nothing to show.
+fn empty_page_note(interactive: bool) -> &'static str {
+    if interactive {
+        NOTHING_YET_NOTE
+    } else {
+        "(The page is empty.)\n"
+    }
+}
+
+/// Words an empty interactive snapshot by whether the page is still loading:
+/// only a loading page is told it may fill in later.
+pub fn note_load_state(snap: &mut Snapshot, still_loading: bool) {
+    if !still_loading && snap.text == NOTHING_YET_NOTE {
+        snap.text = NOTHING_INTERACTIVE_NOTE.to_string();
+    }
+}
+
 /// Matches a child frame's URL against the main frame's `iframes` geometry list
 /// to compute the `(x, y)` viewport offset for pointer actions.
 fn match_iframe_offset(iframes: &[RendererIframe], child_url: &str) -> (f64, f64) {
@@ -511,13 +539,7 @@ pub fn build_from_renderer(
     }
 
     if text.is_empty() {
-        text = if interactive {
-            "(Nothing on this page can be clicked or typed in yet. It may still be loading; \
-             `wait` for it, or take a snapshot with interactive set to false.)\n"
-        } else {
-            "(The page is empty.)\n"
-        }
-        .to_string();
+        text = empty_page_note(interactive).to_string();
     }
 
     (
@@ -640,13 +662,7 @@ pub fn build_with_refs(
         }
     }
     if text.is_empty() {
-        text = if options.interactive {
-            "(Nothing on this page can be clicked or typed in yet. It may still be loading; \
-             `wait` for it, or take a snapshot with interactive set to false.)\n"
-        } else {
-            "(The page is empty.)\n"
-        }
-        .to_string();
+        text = empty_page_note(options.interactive).to_string();
     }
     let next_id = builder.next_id;
     (
@@ -1767,5 +1783,38 @@ mod tests {
         assert_eq!(snap.refs[0].frame_offset, (0.0, 0.0));
         assert_eq!(snap.refs[1].renderer_ref, Some(("oopif-1".to_string(), 7)));
         assert_eq!(snap.refs[1].frame_offset, (20.0, 220.0));
+    }
+
+    #[test]
+    fn empty_interactive_snapshot_mentions_loading_only_while_loading() {
+        let (snap, _) = build_with_refs(&[], &HashSet::new(), Options::default(), None, None, 1);
+        assert!(snap.text.contains("may still be loading"));
+
+        let mut loading = snap.clone();
+        note_load_state(&mut loading, true);
+        assert!(loading.text.contains("may still be loading"));
+
+        let mut loaded = snap.clone();
+        note_load_state(&mut loaded, false);
+        assert!(!loaded.text.contains("loading"), "{}", loaded.text);
+        assert!(loaded.text.contains("interactive set to false"));
+        assert!(loaded.text.contains("`read`"));
+        assert!(is_empty_or_placeholder(&loaded));
+
+        // Non-empty snapshots and non-interactive placeholders are left alone.
+        let mut empty = build_with_refs(
+            &[],
+            &HashSet::new(),
+            Options {
+                interactive: false,
+                ..Options::default()
+            },
+            None,
+            None,
+            1,
+        )
+        .0;
+        note_load_state(&mut empty, false);
+        assert_eq!(empty.text, "(The page is empty.)\n");
     }
 }

@@ -21,7 +21,11 @@ use orbit_agent::protocol::{code, Error, Request};
 use serde_json::{json, Value};
 
 use super::{
-    page::{parse_key_combo, MockRule, Page, ScreenshotOptions, SelectorState, Trouble, Wait},
+    page::{
+        describe_key_combo, parse_key_combo, MockRule, Page, ScreenshotOptions, SelectorState,
+        Trouble, Wait,
+    },
+    replies,
     snapshot::{self, Scope},
     Agents, Live, PersistentTask, TaskState,
 };
@@ -66,7 +70,15 @@ struct RefEntry {
 /// Cache key identifying a snapshot's view parameters.
 type SnapshotCacheKey = (bool, Scope, Option<String>, Option<String>);
 
-/// The refs of an agent's latest snapshot of a tab.
+/// Bound on remembered per-view snapshot texts for `diff: true`.
+const MAX_SNAPSHOT_VIEWS: usize = 16;
+
+/// The refs an agent has seen in its snapshots of a tab's current document.
+///
+/// Snapshots of the same document accumulate: a scoped (selector, subtree or
+/// viewport) snapshot refreshes the refs it saw and keeps the others, so a ref
+/// stays usable until its element leaves the page (the action then answers
+/// `stale_ref`) or the tab moves to a new document (the table resets).
 pub struct TabRefs {
     /// The document they are into (`Page::document`).
     document: String,
@@ -78,14 +90,45 @@ pub struct TabRefs {
     renderer_refs: HashMap<(String, u32), String>,
     /// Next ref number to assign on this document.
     next_ref: usize,
-    /// Full snapshot text from the last snapshot (used for `diff: true`).
-    last_text: String,
+    /// Latest snapshot text per view (`SnapshotCacheKey`), so `diff: true`
+    /// compares a view against the same view rather than a differently scoped one.
+    last_texts: HashMap<SnapshotCacheKey, String>,
     /// Dirty epoch from `RendererBridge` at the time of the last renderer snapshot.
     cached_epoch: u64,
     /// Cache key `(interactive, scope, selector, root_ref)` for the last renderer snapshot.
     cached_key: Option<SnapshotCacheKey>,
     /// Cached `"<title>\n<url>"` heading for zero-cost cache hits.
     cached_heading: String,
+    /// Ref count of the last snapshot, reported again on a cache hit.
+    cached_ref_count: usize,
+}
+
+/// Folds a fresh snapshot's table into the tab's previous one.
+///
+/// On the same document the previous refs and per-view texts are kept and the
+/// fresh snapshot's entries win; on a different document (navigation, reload)
+/// the fresh table replaces everything.
+fn merge_tab_refs(prev: Option<TabRefs>, mut fresh: TabRefs) -> TabRefs {
+    let Some(prev) = prev.filter(|prev| prev.document == fresh.document) else {
+        return fresh;
+    };
+    let mut nodes = prev.nodes;
+    nodes.extend(fresh.nodes);
+    fresh.nodes = nodes;
+    let mut node_to_ref = prev.node_to_ref;
+    node_to_ref.extend(fresh.node_to_ref);
+    fresh.node_to_ref = node_to_ref;
+    let mut renderer_refs = prev.renderer_refs;
+    renderer_refs.extend(fresh.renderer_refs);
+    fresh.renderer_refs = renderer_refs;
+    fresh.next_ref = fresh.next_ref.max(prev.next_ref);
+    let mut last_texts = prev.last_texts;
+    if last_texts.len() >= MAX_SNAPSHOT_VIEWS {
+        last_texts.clear();
+    }
+    last_texts.extend(fresh.last_texts);
+    fresh.last_texts = last_texts;
+    fresh
 }
 
 /// Per-tab async action mutexes so concurrent mutating input tools on the SAME
@@ -550,6 +593,7 @@ async fn run(
         "snapshot" => snapshot(connection, params, cancel, cx).await,
         "read" => {
             let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+            refuse_while_dialog_open(&ph.target)?;
             let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
             let text = off_main(cx, move || {
                 attach_to_act(&ph.target, ph.ffi, &live)?
@@ -1826,6 +1870,22 @@ async fn page_of(
     ))
 }
 
+/// Refuses a call that needs the page while a JavaScript dialog is open on
+/// it: the page is frozen until `dialog` answers, so the call would only
+/// time out.
+fn refuse_while_dialog_open(target: &str) -> Result<(), Error> {
+    match Page::cached_pending_dialog(target) {
+        Some(dialog) => Err(Error::new(
+            code::FAILED,
+            replies::dialog_blocks_message(
+                dialog["type"].as_str().unwrap_or_default(),
+                dialog["message"].as_str().unwrap_or_default(),
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Runs the blocking part of a tool off the main thread.
 async fn off_main<T: Send + 'static>(
     cx: &mut AsyncApp,
@@ -2008,6 +2068,31 @@ async fn collect_action_receipt(
     Some((receipt, note))
 }
 
+/// Whether the caller asked for a snapshot appended to an action's reply.
+fn wants_snapshot(params: &Value) -> bool {
+    params
+        .get("then_snapshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// What `click` says it did. The nudge to take a snapshot is left out when
+/// one is already attached (`then_snapshot`).
+fn click_reply(name: &str, went: Option<&str>, snapshot_attached: bool) -> String {
+    let mut text = format!("Clicked {name}.");
+    if let Some(to) = went {
+        text.push_str(&format!(" The page went to {to}."));
+    }
+    if !snapshot_attached {
+        text.push_str(if went.is_some() {
+            " Take a new snapshot."
+        } else {
+            " Take a new snapshot to see what changed."
+        });
+    }
+    text
+}
+
 async fn with_optional_snapshot(
     connection: u64,
     tab: u64,
@@ -2023,11 +2108,12 @@ async fn with_optional_snapshot(
     } else {
         None
     };
-    let wants_snapshot = params
-        .get("then_snapshot")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut out = if !wants_snapshot {
+    // An open dialog freezes the page; the receipt's note already says to
+    // call `dialog`, so the snapshot waits for that.
+    let dialog_open = receipt_val
+        .as_ref()
+        .is_some_and(|receipt| !receipt["dialog"].is_null());
+    let mut out = if !wants_snapshot(params) || dialog_open {
         json!({ "text": text })
     } else {
         let snap = snapshot(connection, &json!({ "tab": tab_name(tab) }), cancel, cx).await?;
@@ -2144,8 +2230,8 @@ fn try_snapshot_cache_hit(
         if refs.cached_epoch == epoch && refs.cached_key.as_ref() == Some(cache_key) {
             Some((
                 refs.cached_heading.clone(),
-                refs.last_text.clone(),
-                refs.nodes.len(),
+                refs.last_texts.get(cache_key)?.clone(),
+                refs.cached_ref_count,
             ))
         } else {
             None
@@ -2211,7 +2297,8 @@ struct PrevSnapshotState {
     cdp_map: HashMap<i64, String>,
     renderer_map: HashMap<(String, u32), String>,
     next_ref: usize,
-    last_text: String,
+    /// Text of the previous snapshot of the same view, if any.
+    last_text: Option<String>,
 }
 
 struct SnapshotCaptureJob {
@@ -2233,6 +2320,15 @@ struct SnapshotCaptureOutcome {
     prev_text: Option<String>,
     used_renderer: bool,
     cached_epoch: u64,
+}
+
+/// Rewords an empty interactive snapshot once the page is known to be
+/// loaded, so a finished page is not described as still loading. Asks the page
+/// only when the snapshot came back empty.
+fn word_empty_snapshot(page: &Page, result: &mut super::page::SnapshotResult) {
+    if result.snapshot.refs.is_empty() {
+        snapshot::note_load_state(&mut result.snapshot, page.still_loading());
+    }
 }
 
 fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureOutcome, Error> {
@@ -2260,7 +2356,7 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
             Some(prev.cdp_map),
             Some(prev.renderer_map),
             prev.next_ref,
-            Some(prev.last_text),
+            prev.last_text,
         ),
         _ => (None, None, 1, None),
     };
@@ -2270,7 +2366,7 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
         if epoch_before == 0 {
             epoch_before = job.bridge.bump_dirty();
         }
-        if let Ok(result) = page.snapshot_fast(
+        if let Ok(mut result) = page.snapshot_fast(
             &job.bridge,
             job.interactive,
             job.scope,
@@ -2279,6 +2375,7 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
             prev_renderer_map.as_ref(),
             next_ref_start,
         ) {
+            word_empty_snapshot(&page, &mut result);
             let valid_epoch = if job.bridge.dirty_epoch() == epoch_before {
                 epoch_before
             } else {
@@ -2297,7 +2394,7 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
 
     // Seamless CDP fallback when renderer context is not ready or root ref is CDP.
     page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
-    let result = page
+    let mut result = page
         .snapshot_scoped_with_refs(
             job.interactive,
             job.scope,
@@ -2307,6 +2404,7 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
             next_ref_start,
         )
         .map_err(failed)?;
+    word_empty_snapshot(&page, &mut result);
     Ok(SnapshotCaptureOutcome {
         result,
         prev_cdp_map,
@@ -2324,6 +2422,7 @@ async fn snapshot(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    refuse_while_dialog_open(&ph.target)?;
     let tab = ph.tab;
     let target = ph.target;
     let ffi = ph.ffi;
@@ -2352,7 +2451,7 @@ async fn snapshot(
             cdp_map: refs.node_to_ref.clone(),
             renderer_map: refs.renderer_refs.clone(),
             next_ref: refs.next_ref,
-            last_text: refs.last_text.clone(),
+            last_text: refs.last_texts.get(&args.cache_key).cloned(),
         })
     });
 
@@ -2393,26 +2492,27 @@ async fn snapshot(
     let cache_key = args.cache_key;
     let used_renderer = captured.used_renderer;
     let cached_epoch = captured.cached_epoch;
+    let ref_count = captured.result.snapshot.refs.len();
     cx.update(|cx| {
         if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
-            agent.refs.insert(
-                tab,
-                TabRefs {
-                    document: captured.result.document,
-                    nodes,
-                    node_to_ref,
-                    renderer_refs,
-                    next_ref: captured.result.next_ref,
-                    last_text: full_text,
-                    cached_epoch: if used_renderer { cached_epoch } else { 0 },
-                    cached_key: if used_renderer && cached_epoch > 0 {
-                        Some(cache_key)
-                    } else {
-                        None
-                    },
-                    cached_heading: heading.clone(),
+            let fresh = TabRefs {
+                document: captured.result.document,
+                nodes,
+                node_to_ref,
+                renderer_refs,
+                next_ref: captured.result.next_ref,
+                last_texts: HashMap::from([(cache_key.clone(), full_text)]),
+                cached_epoch: if used_renderer { cached_epoch } else { 0 },
+                cached_key: if used_renderer && cached_epoch > 0 {
+                    Some(cache_key)
+                } else {
+                    None
                 },
-            );
+                cached_heading: heading.clone(),
+                cached_ref_count: ref_count,
+            };
+            let prev = agent.refs.remove(&tab);
+            agent.refs.insert(tab, merge_tab_refs(prev, fresh));
         }
     });
     let mut text = format!("{heading}\n\n{body}");
@@ -2426,7 +2526,7 @@ async fn snapshot(
     let mut out = json!({
         "text": text,
         "tab": tab_name(tab),
-        "refs": captured.result.snapshot.refs.len(),
+        "refs": ref_count,
     });
     if let Some(dialog) = captured.result.dialog {
         out["dialog"] = dialog;
@@ -2466,6 +2566,7 @@ async fn element(
         .trim_start_matches('@')
         .to_string();
     let ph = page_of(connection, params, cancel, cx).await?;
+    refuse_while_dialog_open(&ph.target)?;
     let tab = ph.tab;
     let known = cx.update(|cx| {
         let agent = cx.global::<Agents>().agents.get(&connection)?;
@@ -2557,9 +2658,8 @@ fn interpret_renderer_locate_response(
             called,
         ));
     }
-    match resp["code"].as_str() {
-        Some("ambiguous") => Err(format_ambiguous_locator_error(locator, resp)),
-        Some("not_found") => {
+    match classify_locate_failure(locator, resp) {
+        LocateFailure::NotFound(err) => {
             if let Ok(Some(node)) = page.locate_via_cdp_pierce(locator) {
                 return Ok((
                     RefTarget::Cdp {
@@ -2569,18 +2669,45 @@ fn interpret_renderer_locate_response(
                     format!("the element matching {locator:?}"),
                 ));
             }
-            let msg = resp["message"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("No element matched locator {locator:?}."));
-            Err(Error::new(code::FAILED, msg))
+            Err(err)
         }
+        LocateFailure::Fatal(err) => Err(err),
+    }
+}
+
+/// A renderer `locate` response that did not resolve to an element.
+#[derive(Debug)]
+enum LocateFailure {
+    /// Nothing matched; the caller may still try the CDP pierce fallback.
+    NotFound(Error),
+    /// Ambiguous match, malformed locator, or a renderer exception.
+    Fatal(Error),
+}
+
+/// Maps a non-`ok` renderer `locate` response to an agent error. Only the
+/// renderer's explicit `invalid_locator` / `invalid_selector` codes are the
+/// caller's fault; a renderer exception (`{ok:false, error}`) is reported as
+/// a failure with its real message instead of being blamed on the locator.
+fn classify_locate_failure(locator: &str, resp: &Value) -> LocateFailure {
+    let message = resp["message"].as_str().map(str::to_string);
+    match resp["code"].as_str() {
+        Some("ambiguous") => LocateFailure::Fatal(format_ambiguous_locator_error(locator, resp)),
+        Some("not_found") => LocateFailure::NotFound(failed(
+            message.unwrap_or_else(|| format!("No element matched locator {locator:?}.")),
+        )),
+        Some("invalid_locator" | "invalid_selector") => LocateFailure::Fatal(Error::new(
+            code::BAD_REQUEST,
+            message.unwrap_or_else(|| format!("Invalid locator {locator:?}.")),
+        )),
         _ => {
-            let msg = resp["message"]
+            let detail = resp["error"]
                 .as_str()
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("Invalid locator {locator:?}."));
-            Err(Error::new(code::BAD_REQUEST, msg))
+                .or(message)
+                .unwrap_or_else(|| "unexpected renderer response".to_string());
+            LocateFailure::Fatal(failed(format!(
+                "Could not resolve locator {locator:?}: {detail}"
+            )))
         }
     }
 }
@@ -2626,6 +2753,7 @@ async fn resolve_element(
         .unwrap_or(true);
 
     let ph = page_of(connection, params, cancel, cx).await?;
+    refuse_while_dialog_open(&ph.target)?;
     let tab = ph.tab;
     let target = ph.target.clone();
     let ffi = ph.ffi.clone();
@@ -2729,10 +2857,7 @@ async fn click(
     points(connection, (x, y), true, cx);
     let receipt =
         collect_action_receipt(connection, &target_for_receipt, &before_tabs, true, cx).await;
-    let text = match went {
-        Some(to) => format!("Clicked {name}. The page went to {to}. Take a new snapshot."),
-        None => format!("Clicked {name}. Take a new snapshot to see what changed."),
-    };
+    let text = click_reply(&name, went.as_deref(), wants_snapshot(params));
     with_optional_snapshot(connection, tab, params, text, receipt, cancel, cx).await
 }
 
@@ -2790,6 +2915,7 @@ async fn type_text(
     let _tab_guard = tab_mutex.lock().await;
     let bridge_after = Arc::clone(&bridge);
     let target_for_receipt = target.clone();
+    let text_typed = text.clone();
     let before_tabs = snapshot_space_tabs(connection, cx);
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let outcome = off_main(cx, move || {
@@ -2825,7 +2951,7 @@ async fn type_text(
         }
     })
     .await;
-    let (at, went) = forget_if_stale(connection, tab, outcome, cx)?;
+    let (at, went, readback) = forget_if_stale(connection, tab, outcome, cx)?;
     bridge_after.bump_dirty();
     if let Some(at) = at {
         points(connection, at, false, cx);
@@ -2834,7 +2960,13 @@ async fn type_text(
         collect_action_receipt(connection, &target_for_receipt, &before_tabs, submit, cx).await;
     let then = if submit { ", and pressed Enter" } else { "" };
     let went = went.map_or(String::new(), |to| format!(" The page went to {to}."));
-    let msg = format!("Typed into {name}{then}.{went}");
+    let warning = readback
+        .as_ref()
+        .and_then(|field| replies::type_readback_warning(&name, &text_typed, clear, field));
+    let msg = match warning {
+        Some(warning) => format!("{warning}{went}"),
+        None => format!("Typed into {name}{then}.{went}"),
+    };
     with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
 }
 
@@ -2886,7 +3018,7 @@ async fn press(
     let target_for_receipt = ph.target.clone();
     let before_tabs = snapshot_space_tabs(connection, cx);
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-    let pressed = key.clone();
+    let pressed = describe_key_combo(&key, &modifiers);
     let action_label = action.clone();
     let went = off_main(cx, move || {
         let page = attach_to_act(&ph.target, ph.ffi, &live)?;
@@ -2958,14 +3090,15 @@ async fn scroll(
                         .middle_of_in(child_session.as_deref(), node)
                         .map_err(trouble)?,
                 };
-                page.scroll_at(at, dx, dy).map_err(trouble)?;
-                Ok(at)
+                let report = page.scroll_at(at, dx, dy).map_err(trouble)?;
+                Ok((at, report))
             })
             .await;
-            let at = forget_if_stale(connection, tab, outcome, cx)?;
+            let (at, report) = forget_if_stale(connection, tab, outcome, cx)?;
             points(connection, at, false, cx);
             bridge.bump_dirty();
-            let msg = format!("Scrolled {name} {direction} by {amount} pixels.");
+            let msg =
+                super::scroll_settle::describe(Some(name.as_str()), direction, amount, report);
             return with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await;
         }
         let outcome = off_main(cx, move || {
@@ -3010,14 +3143,14 @@ async fn scroll(
     let _tab_guard = tab_mutex.lock().await;
     let bridge = ph.bridge;
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-    off_main(cx, move || {
+    let report = off_main(cx, move || {
         attach_to_act(&ph.target, ph.ffi, &live)?
             .scroll_by(dx, dy)
             .map_err(trouble)
     })
     .await?;
     bridge.bump_dirty();
-    let msg = format!("Scrolled {direction} by {amount} pixels.");
+    let msg = super::scroll_settle::describe(None, direction, amount, report);
     with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await
 }
 
@@ -3357,6 +3490,8 @@ async fn screenshot(
         }
     }
 
+    // The picture of the view above needs no page; anything past it does.
+    refuse_while_dialog_open(&target)?;
     let renderer_bridge = matches!(ref_target, Some(RefTarget::Renderer { .. }))
         .then(|| cx.update(|cx| webview.read(cx).renderer_bridge()));
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
@@ -5568,6 +5703,58 @@ async fn batch(
 mod tests {
     use super::*;
 
+    fn locate_error(resp: Value) -> (bool, Error) {
+        match classify_locate_failure("text=Learn more", &resp) {
+            LocateFailure::NotFound(e) => (true, e),
+            LocateFailure::Fatal(e) => (false, e),
+        }
+    }
+
+    #[test]
+    fn renderer_exception_during_locate_is_a_failure_not_a_bad_locator() {
+        let (not_found, err) = locate_error(json!({ "ok": false, "error": "Illegal invocation" }));
+        assert!(!not_found);
+        assert_eq!(err.code, code::FAILED);
+        assert!(
+            err.message.contains("Illegal invocation"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("Invalid locator"), "{}", err.message);
+
+        let (_, err) = locate_error(json!({ "ok": false }));
+        assert_eq!(err.code, code::FAILED);
+    }
+
+    #[test]
+    fn renderer_locate_codes_map_to_agent_errors() {
+        let (not_found, err) = locate_error(json!({
+            "ok": false, "code": "invalid_locator", "message": "Invalid or unsupported locator: x"
+        }));
+        assert!(!not_found);
+        assert_eq!(err.code, code::BAD_REQUEST);
+        assert_eq!(err.message, "Invalid or unsupported locator: x");
+
+        let (_, err) = locate_error(json!({ "ok": false, "code": "invalid_selector" }));
+        assert_eq!(err.code, code::BAD_REQUEST);
+
+        let (not_found, err) = locate_error(json!({ "ok": false, "code": "not_found" }));
+        assert!(not_found);
+        assert_eq!(err.code, code::FAILED);
+
+        let (not_found, err) = locate_error(json!({
+            "ok": false, "code": "ambiguous", "count": 2,
+            "candidates": [{ "role": "link", "name": "A" }, { "role": "link", "name": "B" }]
+        }));
+        assert!(!not_found);
+        assert_eq!(err.code, code::FAILED);
+        assert!(
+            err.message.contains("matched 2 elements"),
+            "{}",
+            err.message
+        );
+    }
+
     #[test]
     fn any_url_scheme_can_be_opened() {
         let open = |url: &str| web_address(&json!({ "url": url }));
@@ -6022,7 +6209,7 @@ mod tests {
 
         let (k, mods, act) = parse_press_params(&json!({ "key": "ControlOrMeta+Tab" })).unwrap();
         assert_eq!(k, "Tab");
-        assert_eq!(mods, vec!["control"]);
+        assert_eq!(mods, vec!["meta"]);
         assert_eq!(act, "press");
 
         // Invalid action
@@ -6041,8 +6228,9 @@ mod tests {
 
         let (k, mods, act) = parse_press_params(&json!({ "key": "ControlOrMeta+a" })).unwrap();
         assert_eq!(k, "a");
-        assert_eq!(mods, vec!["control"]);
+        assert_eq!(mods, vec!["meta"]);
         assert_eq!(act, "press");
+        assert_eq!(describe_key_combo(&k, &mods), "Meta+A");
     }
 
     #[test]
@@ -6453,5 +6641,162 @@ mod tests {
                 .code,
             code::REFUSED
         );
+    }
+
+    fn tab_refs(
+        document: &str,
+        view: SnapshotCacheKey,
+        text: &str,
+        refs: &[(&str, u32, &str)],
+    ) -> TabRefs {
+        let mut nodes = HashMap::new();
+        let mut renderer_refs = HashMap::new();
+        for &(id, node_id, called) in refs {
+            nodes.insert(
+                id.to_string(),
+                RefEntry {
+                    called: called.to_string(),
+                    target: RefTarget::Renderer {
+                        frame_id: "main".to_string(),
+                        node_id,
+                        frame_offset: (0.0, 0.0),
+                    },
+                },
+            );
+            renderer_refs.insert(("main".to_string(), node_id), id.to_string());
+        }
+        TabRefs {
+            document: document.to_string(),
+            nodes,
+            node_to_ref: HashMap::new(),
+            renderer_refs,
+            next_ref: refs.len() + 1,
+            last_texts: HashMap::from([(view, text.to_string())]),
+            cached_epoch: 0,
+            cached_key: None,
+            cached_heading: String::new(),
+            cached_ref_count: refs.len(),
+        }
+    }
+
+    fn full_view() -> SnapshotCacheKey {
+        (true, Scope::Full, None, None)
+    }
+
+    fn header_view() -> SnapshotCacheKey {
+        (
+            true,
+            Scope::Viewport,
+            Some(".vector-header-end".to_string()),
+            None,
+        )
+    }
+
+    #[test]
+    fn scoped_snapshot_keeps_refs_from_earlier_snapshot_of_same_document() {
+        let full = tab_refs(
+            "doc1",
+            full_view(),
+            "full text",
+            &[
+                ("e1", 1, "the link \"Home\""),
+                ("e40", 40, "the link \"C\""),
+            ],
+        );
+        let mut scoped = tab_refs(
+            "doc1",
+            header_view(),
+            "header text",
+            &[
+                ("e1", 1, "the link \"Main page\""),
+                ("e3", 3, "the button \"Search\""),
+            ],
+        );
+        scoped.next_ref = 4;
+        let merged = merge_tab_refs(Some(full), scoped);
+
+        let mut ids: Vec<&str> = merged.nodes.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["e1", "e3", "e40"]);
+        assert_eq!(merged.nodes["e1"].called, "the link \"Main page\"");
+        assert_eq!(
+            merged
+                .renderer_refs
+                .get(&("main".to_string(), 40))
+                .map(String::as_str),
+            Some("e40")
+        );
+        assert_eq!(merged.next_ref, 4);
+        // The response counts only what this snapshot saw.
+        assert_eq!(merged.cached_ref_count, 2);
+        // `diff: true` on each view compares with that same view.
+        assert_eq!(merged.last_texts[&full_view()], "full text");
+        assert_eq!(merged.last_texts[&header_view()], "header text");
+    }
+
+    #[test]
+    fn next_ref_keeps_the_highest_number_seen() {
+        let mut full = tab_refs("doc1", full_view(), "a", &[("e1", 1, "x")]);
+        full.next_ref = 41;
+        let scoped = tab_refs("doc1", header_view(), "b", &[("e3", 3, "y")]);
+        assert_eq!(merge_tab_refs(Some(full), scoped).next_ref, 41);
+    }
+
+    #[test]
+    fn snapshot_of_new_document_resets_the_ref_table() {
+        let old = tab_refs("doc1", full_view(), "old", &[("e40", 40, "the link")]);
+        let fresh = tab_refs("doc2", full_view(), "new", &[("e1", 1, "the button")]);
+        let merged = merge_tab_refs(Some(old), fresh);
+        assert!(!merged.nodes.contains_key("e40"));
+        assert!(merged.nodes.contains_key("e1"));
+        assert!(!merged.renderer_refs.contains_key(&("main".to_string(), 40)));
+        assert_eq!(merged.next_ref, 2);
+        assert_eq!(merged.last_texts.len(), 1);
+        assert_eq!(merged.last_texts[&full_view()], "new");
+    }
+
+    #[test]
+    fn first_snapshot_is_taken_as_is() {
+        let fresh = tab_refs("doc1", full_view(), "t", &[("e1", 1, "x")]);
+        let merged = merge_tab_refs(None, fresh);
+        assert_eq!(merged.nodes.len(), 1);
+    }
+
+    #[test]
+    fn remembered_view_texts_stay_bounded() {
+        let mut prev = tab_refs("doc1", full_view(), "t", &[]);
+        for i in 0..MAX_SNAPSHOT_VIEWS {
+            prev.last_texts.insert(
+                (true, Scope::Subtree, Some(format!("#s{i}")), None),
+                String::new(),
+            );
+        }
+        let fresh = tab_refs("doc1", header_view(), "h", &[]);
+        let merged = merge_tab_refs(Some(prev), fresh);
+        assert!(merged.last_texts.len() <= MAX_SNAPSHOT_VIEWS);
+        assert_eq!(merged.last_texts[&header_view()], "h");
+    }
+
+    #[test]
+    fn click_reply_reports_navigation_and_skips_nudge_with_snapshot() {
+        assert_eq!(
+            click_reply("the button \"Go\"", None, false),
+            "Clicked the button \"Go\". Take a new snapshot to see what changed."
+        );
+        assert_eq!(
+            click_reply("the button \"Go\"", Some("https://a.test/post"), false),
+            "Clicked the button \"Go\". The page went to https://a.test/post. Take a new snapshot."
+        );
+        assert_eq!(
+            click_reply("the button \"Go\"", Some("https://a.test/post"), true),
+            "Clicked the button \"Go\". The page went to https://a.test/post."
+        );
+        assert_eq!(
+            click_reply("the button \"Go\"", None, true),
+            "Clicked the button \"Go\"."
+        );
+        assert!(wants_snapshot(&json!({ "then_snapshot": true })));
+        assert!(!wants_snapshot(&json!({ "then_snapshot": "yes" })));
+        assert!(!wants_snapshot(&json!({})));
     }
 }

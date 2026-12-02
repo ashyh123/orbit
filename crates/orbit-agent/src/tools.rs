@@ -68,7 +68,7 @@ fn object(properties: Value, required: &[&str]) -> Value {
 fn tab() -> Value {
     json!({
         "type": "string",
-        "description": "A tab id from `tabs` or `open`, such as \"w2-t14\". Leave it out for the tab showing in your window.",
+        "description": "A tab id from `tabs` or `open`, such as \"t14\". Leave it out for the tab showing in your window.",
     })
 }
 
@@ -97,8 +97,8 @@ fn nth() -> Value {
 fn strict() -> Value {
     json!({
         "type": "boolean",
-        "default": false,
-        "description": "Fail if `locator` matches more than one element (when `nth` is omitted).",
+        "default": true,
+        "description": "Fail if `locator` matches more than one element (when `nth` is omitted). Defaults to true; pass false to act on the first match.",
     })
 }
 
@@ -262,7 +262,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "press",
         title: "Press a key",
-        description: "Presses, holds (action \"down\"), or releases (action \"up\") a key or shortcut combo in the page, such as Enter, Escape, Tab, ArrowDown, a letter, or a combo string like Shift+ArrowDown, Control+a, or ControlOrMeta+a, forwarding all key combos with modifiers if given.",
+        description: "Presses, holds (action \"down\"), or releases (action \"up\") a key or shortcut combo in the page, such as Enter, Escape, Tab, ArrowDown, a letter, or a combo string like Shift+ArrowDown, Control+a, Meta+z, or ControlOrMeta+a (ControlOrMeta is Command on macOS), forwarding all key combos with modifiers if given. Editing shortcuts such as Meta+a, Meta+z, Meta+c and Alt+ArrowLeft act on the focused field.",
         input: || {
             object(
                 json!({
@@ -270,7 +270,7 @@ pub static TOOLS: &[Tool] = &[
                     "key": { "type": "string" },
                     "modifiers": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["shift", "control", "alt"] },
+                        "items": { "type": "string", "enum": ["shift", "control", "alt", "meta"] },
                     },
                     "action": { "type": "string", "enum": ["press", "down", "up"], "default": "press" },
                     "then_snapshot": then_snapshot(),
@@ -1262,6 +1262,7 @@ mod tests {
             assert_eq!(schema["properties"]["locator"]["type"], "string", "{name}");
             assert_eq!(schema["properties"]["nth"]["type"], "integer", "{name}");
             assert_eq!(schema["properties"]["strict"]["type"], "boolean", "{name}");
+            assert_eq!(schema["properties"]["strict"]["default"], true, "{name}");
             let required = schema["required"].as_array().unwrap();
             assert!(
                 !required.iter().any(|v| v == "ref"),

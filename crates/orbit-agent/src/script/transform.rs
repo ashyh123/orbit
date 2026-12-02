@@ -1024,14 +1024,22 @@ fn rewrite_var_decl(src: &str, core_tokens: &[Token], out: &mut String) {
         let eq_pos = d[1..]
             .iter()
             .position(|t| t.depth == 0 && t.kind == TokenKind::Punct && t.text(src) == "=");
+        // Keep every line break the declarator spanned, so the rewritten
+        // script reports errors on the same lines as the user's.
+        let decl_start = decl[0].start;
+        let decl_end = decl[decl.len() - 1].end;
         if let Some(eq_rel) = eq_pos {
             let eq_idx = eq_rel + 1;
             let rhs_start = d.get(eq_idx + 1).map(|t| t.start).unwrap_or(d[eq_idx].end);
             let rhs_end = d[d.len() - 1].end;
             let rhs = src[rhs_start..rhs_end].trim();
-            simple_rewrites.push(format!("globalThis.{name} = {rhs}"));
+            let rhs_at = rhs_end - src[rhs_start..rhs_end].trim_start().len();
+            let before = newlines(&src[decl_start..rhs_at]);
+            let after = newlines(&src[rhs_end..decl_end]);
+            simple_rewrites.push(format!("globalThis.{name} = {before}{rhs}{after}"));
         } else if d.len() == 1 {
-            simple_rewrites.push(format!("globalThis.{name} = undefined"));
+            let breaks = newlines(&src[decl_start..decl_end]);
+            simple_rewrites.push(format!("globalThis.{name} = undefined{breaks}"));
         } else {
             all_simple = false;
             break;
@@ -1072,6 +1080,11 @@ fn rewrite_var_decl(src: &str, core_tokens: &[Token], out: &mut String) {
         out.push_str(&name);
         out.push(';');
     }
+}
+
+/// As many line breaks as `text` has.
+fn newlines(text: &str) -> String {
+    "\n".repeat(text.matches('\n').count())
 }
 
 /// Extracts all bound variable identifiers from a JS binding pattern
@@ -1326,5 +1339,22 @@ return (msg.match(re));"#;
             transform_script("   \n// just a comment\n"),
             "   \n// just a comment\n"
         );
+    }
+
+    #[test]
+    fn keeps_every_line_where_it_was() {
+        let src = "const a =\n  1,\n  b = 2;\nlet c\nfoo(a)\n  .bar(b);\nconst { d } =\n  obj;\nundefinedThing.foo()";
+        let out = transform_script(src);
+        assert_eq!(out.lines().count(), src.lines().count(), "{out}");
+        for (got, want) in out.lines().zip(src.lines()) {
+            for name in ["undefinedThing", ".bar", "obj"] {
+                assert_eq!(
+                    got.contains(name),
+                    want.contains(name),
+                    "{got:?} vs {want:?}"
+                );
+            }
+        }
+        assert!(out.contains("globalThis.a = \n1"), "{out}");
     }
 }

@@ -656,6 +656,41 @@ def check_agent_core_interaction(ctx: VerifyContext) -> None:
         raise CheckFailed(f"Expected 'Ready Now' in batch then_snapshot:\n{batch_txt[:600]}")
 
 
+def check_agent_snapshot_refs_and_names(ctx: VerifyContext) -> None:
+    """Scoped snapshots keep earlier refs; image-only links are named from img alt."""
+    ensure_tab(ctx.mcp, ctx.srv.url("/snapshot-refs"))
+    full = require_ok(ctx.mcp.call_tool("snapshot", {"scope": "full"})[0], "full snapshot /snapshot-refs")
+    # Name from content: decorative (alt="", aria-hidden) images are skipped.
+    find_ref(full, '"Orbit Wordmark Fixture Tagline"', role="link")
+    find_ref(full, '"Figure Caption Image"', role="link")
+    deep_ref = find_ref(full, "Deep Action")
+    remove_ref = find_ref(full, "Remove Doomed")
+    doomed_ref = find_ref(full, "Doomed Action")
+
+    # Neither a viewport nor a selector snapshot may invalidate refs it did not see.
+    require_ok(ctx.mcp.call_tool("snapshot")[0], "viewport snapshot /snapshot-refs")
+    header = require_ok(
+        ctx.mcp.call_tool("snapshot", {"selector": "#site-header"})[0],
+        "selector snapshot /snapshot-refs",
+    )
+    if "Deep Action" in header:
+        raise CheckFailed(f"Selector snapshot leaked content outside #site-header:\n{header}")
+    require_ok(ctx.mcp.call_tool("click", {"ref": deep_ref})[0], "click ref from earlier full snapshot")
+    _poll_until(
+        lambda: result_text(ctx.mcp.call_tool("read")[0]),
+        lambda txt: "Deep Clicked" in txt,
+        timeout=5.0,
+        label="Deep Clicked after click",
+    )
+
+    # A ref whose element left the page still answers stale_ref.
+    require_ok(ctx.mcp.call_tool("click", {"ref": remove_ref})[0], "click Remove Doomed")
+    require_ok(ctx.mcp.call_tool("snapshot", {"selector": "#site-header"})[0], "snapshot after removal")
+    gone_res = ctx.mcp.call_tool("click", {"ref": doomed_ref})[0]
+    if not gone_res.get("isError") or "stale_ref" not in result_text(gone_res):
+        raise CheckFailed(f"Expected stale_ref clicking a removed element, got: {gone_res!r}")
+
+
 def check_agent_script_and_parallel(ctx: VerifyContext) -> None:
     urls = [
         ctx.srv.url("/basic"),
@@ -1342,16 +1377,18 @@ def _verify_phase7c_locators(ctx: VerifyContext) -> str:
     if "SHADOW_CLICKED" not in shadow_out:
         raise CheckFailed(f"Expected SHADOW_CLICKED after shadow locator click, got: {shadow_out!r}")
 
-    ambig_res, _, _ = ctx.mcp.call_tool(
-        "click", {"tab": loc_tab, "locator": "text=Duplicate", "strict": True}
-    )
-    ambig_txt = result_text(ambig_res)
-    if not ambig_res.get("isError") or (
-        "ambiguous" not in ambig_txt.lower() and "multiple" not in ambig_txt.lower()
-    ):
-        raise CheckFailed(
-            f"Expected ambiguity error for strict text=Duplicate, got isError={ambig_res.get('isError')!r} text={ambig_txt!r}"
+    # `strict` defaults to true, so omitting it must also report ambiguity.
+    for strict_args in ({"strict": True}, {}):
+        ambig_res, _, _ = ctx.mcp.call_tool(
+            "click", {"tab": loc_tab, "locator": "text=Duplicate", **strict_args}
         )
+        ambig_txt = result_text(ambig_res)
+        if not ambig_res.get("isError") or (
+            "ambiguous" not in ambig_txt.lower() and "multiple" not in ambig_txt.lower()
+        ):
+            raise CheckFailed(
+                f"Expected ambiguity error for text=Duplicate {strict_args!r}, got isError={ambig_res.get('isError')!r} text={ambig_txt!r}"
+            )
 
     require_ok(
         ctx.mcp.call_tool("click", {"tab": loc_tab, "locator": "text=Duplicate", "nth": 1})[0],
@@ -2328,6 +2365,7 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
     "agent": [
         ("agent-handshake-and-tools", check_agent_handshake_and_tools),
         ("agent-core-interaction", check_agent_core_interaction),
+        ("agent-snapshot-refs-and-names", check_agent_snapshot_refs_and_names),
         ("agent-script-and-parallel", check_agent_script_and_parallel),
         ("agent-safety-and-edge-flows", check_agent_safety_and_edge_flows),
         ("agent-takeover-lifecycle", check_agent_takeover_lifecycle),

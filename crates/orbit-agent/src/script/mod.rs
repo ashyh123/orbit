@@ -1,6 +1,7 @@
 //! Embedded QuickJS-NG script runtime for Orbit Agent programmable control flow.
 
 pub mod host;
+mod located;
 pub mod runtime;
 pub mod session_host;
 pub mod transform;
