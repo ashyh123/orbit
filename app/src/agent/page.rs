@@ -2147,11 +2147,19 @@ impl Page {
                     None => "rawKeyDown",
                 };
                 event["type"] = json!(down);
+                // Off-screen macOS Chromium has no NSResponder key bindings, so
+                // shortcuts such as Meta+A or Option+ArrowLeft only edit when the
+                // editing commands ride along on the key down.
+                let commands = mac_editing_commands(&key.code, held);
+                if !commands.is_empty() {
+                    event["commands"] = json!(commands);
+                }
                 self.call_on(child_session, "Input.dispatchKeyEvent", event.clone())?;
                 if action == "press" {
                     event["type"] = json!("keyUp");
                     if let Some(obj) = event.as_object_mut() {
                         obj.remove("text");
+                        obj.remove("commands");
                     }
                     self.call_on(child_session, "Input.dispatchKeyEvent", event)?;
                 }
@@ -3565,7 +3573,10 @@ fn interpolate_drag_points(start: (f64, f64), end: (f64, f64), steps: usize) -> 
 
 fn normalize_modifier(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "control" | "ctrl" | "controlormeta" | "ctrlormeta" => "control".to_string(),
+        "control" | "ctrl" => "control".to_string(),
+        // Orbit only runs on macOS, where ControlOrMeta means Command
+        // (Playwright semantics).
+        "controlormeta" | "ctrlormeta" => "meta".to_string(),
         "shift" => "shift".to_string(),
         "alt" | "option" | "opt" => "alt".to_string(),
         "meta" | "command" | "cmd" => "meta".to_string(),
@@ -3575,8 +3586,8 @@ fn normalize_modifier(raw: &str) -> String {
 
 /// Expands a key combo string such as `"Shift+ArrowDown"`, `"Control+a"`, or
 /// `"ControlOrMeta+a"` into `(key, modifiers)`, merging any `extra_modifiers`.
-/// Bare `"+"` stays `"+"`; `"meta"` / `"command"` / `"cmd"` are preserved so
-/// `is_browser_shortcut` continues to refuse browser shortcuts.
+/// Bare `"+"` stays `"+"`; `"ControlOrMeta"` becomes `"meta"` because Orbit
+/// only runs on macOS.
 pub fn parse_key_combo(raw_key: &str, extra_modifiers: &[String]) -> (String, Vec<String>) {
     let mut modifiers: Vec<String> = Vec::new();
     let mut push_mod = |m: &str| {
@@ -3607,6 +3618,231 @@ pub fn parse_key_combo(raw_key: &str, extra_modifiers: &[String]) -> (String, Ve
         push_mod(m);
     }
     (key, modifiers)
+}
+
+/// Names a pressed combo for replies, such as `"Meta+A"` or `"Shift+ArrowDown"`.
+pub fn describe_key_combo(key: &str, modifiers: &[String]) -> String {
+    let mut parts: Vec<String> = modifiers
+        .iter()
+        .map(|m| match m.as_str() {
+            "control" => "Control".to_string(),
+            "alt" => "Alt".to_string(),
+            "meta" => "Meta".to_string(),
+            "shift" => "Shift".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    let mut chars = key.chars();
+    let key = match (chars.next(), chars.next()) {
+        (Some(c), None) if !modifiers.is_empty() && c.is_ascii_alphabetic() => {
+            c.to_ascii_uppercase().to_string()
+        }
+        _ => key.to_string(),
+    };
+    parts.push(key);
+    parts.join("+")
+}
+
+/// macOS key bindings from Playwright's `macEditingCommands` table, keyed by
+/// `Shift+Control+Alt+Meta+<code>` in that modifier order.
+const MAC_EDITING_COMMANDS: &[(&str, &[&str])] = &[
+    ("Backspace", &["deleteBackward:"]),
+    ("Enter", &["insertNewline:"]),
+    ("NumpadEnter", &["insertNewline:"]),
+    ("Escape", &["cancelOperation:"]),
+    ("ArrowUp", &["moveUp:"]),
+    ("ArrowDown", &["moveDown:"]),
+    ("ArrowLeft", &["moveLeft:"]),
+    ("ArrowRight", &["moveRight:"]),
+    ("F5", &["complete:"]),
+    ("Delete", &["deleteForward:"]),
+    ("Home", &["scrollToBeginningOfDocument:"]),
+    ("End", &["scrollToEndOfDocument:"]),
+    ("PageUp", &["scrollPageUp:"]),
+    ("PageDown", &["scrollPageDown:"]),
+    ("Shift+Backspace", &["deleteBackward:"]),
+    ("Shift+Enter", &["insertNewline:"]),
+    ("Shift+NumpadEnter", &["insertNewline:"]),
+    ("Shift+Escape", &["cancelOperation:"]),
+    ("Shift+ArrowUp", &["moveUpAndModifySelection:"]),
+    ("Shift+ArrowDown", &["moveDownAndModifySelection:"]),
+    ("Shift+ArrowLeft", &["moveLeftAndModifySelection:"]),
+    ("Shift+ArrowRight", &["moveRightAndModifySelection:"]),
+    ("Shift+F5", &["complete:"]),
+    ("Shift+Delete", &["deleteForward:"]),
+    (
+        "Shift+Home",
+        &["moveToBeginningOfDocumentAndModifySelection:"],
+    ),
+    ("Shift+End", &["moveToEndOfDocumentAndModifySelection:"]),
+    ("Shift+PageUp", &["pageUpAndModifySelection:"]),
+    ("Shift+PageDown", &["pageDownAndModifySelection:"]),
+    ("Shift+Numpad5", &["delete:"]),
+    ("Control+Tab", &["selectNextKeyView:"]),
+    ("Control+Enter", &["insertLineBreak:"]),
+    ("Control+NumpadEnter", &["insertLineBreak:"]),
+    ("Control+Quote", &["insertSingleQuoteIgnoringSubstitution:"]),
+    ("Control+KeyA", &["moveToBeginningOfParagraph:"]),
+    ("Control+KeyB", &["moveBackward:"]),
+    ("Control+KeyD", &["deleteForward:"]),
+    ("Control+KeyE", &["moveToEndOfParagraph:"]),
+    ("Control+KeyF", &["moveForward:"]),
+    ("Control+KeyH", &["deleteBackward:"]),
+    ("Control+KeyK", &["deleteToEndOfParagraph:"]),
+    ("Control+KeyL", &["centerSelectionInVisibleArea:"]),
+    ("Control+KeyN", &["moveDown:"]),
+    (
+        "Control+KeyO",
+        &["insertNewlineIgnoringFieldEditor:", "moveBackward:"],
+    ),
+    ("Control+KeyP", &["moveUp:"]),
+    ("Control+KeyT", &["transpose:"]),
+    ("Control+KeyV", &["pageDown:"]),
+    ("Control+KeyY", &["yank:"]),
+    (
+        "Control+Backspace",
+        &["deleteBackwardByDecomposingPreviousCharacter:"],
+    ),
+    ("Control+ArrowUp", &["scrollPageUp:"]),
+    ("Control+ArrowDown", &["scrollPageDown:"]),
+    ("Control+ArrowLeft", &["moveToLeftEndOfLine:"]),
+    ("Control+ArrowRight", &["moveToRightEndOfLine:"]),
+    ("Shift+Control+Enter", &["insertLineBreak:"]),
+    ("Shift+Control+NumpadEnter", &["insertLineBreak:"]),
+    ("Shift+Control+Tab", &["selectPreviousKeyView:"]),
+    (
+        "Shift+Control+Quote",
+        &["insertDoubleQuoteIgnoringSubstitution:"],
+    ),
+    (
+        "Shift+Control+KeyA",
+        &["moveToBeginningOfParagraphAndModifySelection:"],
+    ),
+    ("Shift+Control+KeyB", &["moveBackwardAndModifySelection:"]),
+    (
+        "Shift+Control+KeyE",
+        &["moveToEndOfParagraphAndModifySelection:"],
+    ),
+    ("Shift+Control+KeyF", &["moveForwardAndModifySelection:"]),
+    ("Shift+Control+KeyN", &["moveDownAndModifySelection:"]),
+    ("Shift+Control+KeyP", &["moveUpAndModifySelection:"]),
+    ("Shift+Control+KeyV", &["pageDownAndModifySelection:"]),
+    (
+        "Shift+Control+Backspace",
+        &["deleteBackwardByDecomposingPreviousCharacter:"],
+    ),
+    ("Shift+Control+ArrowUp", &["scrollPageUp:"]),
+    ("Shift+Control+ArrowDown", &["scrollPageDown:"]),
+    (
+        "Shift+Control+ArrowLeft",
+        &["moveToLeftEndOfLineAndModifySelection:"],
+    ),
+    (
+        "Shift+Control+ArrowRight",
+        &["moveToRightEndOfLineAndModifySelection:"],
+    ),
+    ("Alt+Backspace", &["deleteWordBackward:"]),
+    ("Alt+Enter", &["insertNewlineIgnoringFieldEditor:"]),
+    ("Alt+NumpadEnter", &["insertNewlineIgnoringFieldEditor:"]),
+    ("Alt+Escape", &["complete:"]),
+    (
+        "Alt+ArrowUp",
+        &["moveBackward:", "moveToBeginningOfParagraph:"],
+    ),
+    ("Alt+ArrowDown", &["moveForward:", "moveToEndOfParagraph:"]),
+    ("Alt+ArrowLeft", &["moveWordLeft:"]),
+    ("Alt+ArrowRight", &["moveWordRight:"]),
+    ("Alt+Delete", &["deleteWordForward:"]),
+    ("Alt+PageUp", &["pageUp:"]),
+    ("Alt+PageDown", &["pageDown:"]),
+    ("Shift+Alt+Backspace", &["deleteWordBackward:"]),
+    ("Shift+Alt+Enter", &["insertNewlineIgnoringFieldEditor:"]),
+    (
+        "Shift+Alt+NumpadEnter",
+        &["insertNewlineIgnoringFieldEditor:"],
+    ),
+    ("Shift+Alt+Escape", &["complete:"]),
+    (
+        "Shift+Alt+ArrowUp",
+        &["moveParagraphBackwardAndModifySelection:"],
+    ),
+    (
+        "Shift+Alt+ArrowDown",
+        &["moveParagraphForwardAndModifySelection:"],
+    ),
+    ("Shift+Alt+ArrowLeft", &["moveWordLeftAndModifySelection:"]),
+    (
+        "Shift+Alt+ArrowRight",
+        &["moveWordRightAndModifySelection:"],
+    ),
+    ("Shift+Alt+Delete", &["deleteWordForward:"]),
+    ("Shift+Alt+PageUp", &["pageUp:"]),
+    ("Shift+Alt+PageDown", &["pageDown:"]),
+    ("Control+Alt+KeyB", &["moveWordBackward:"]),
+    ("Control+Alt+KeyF", &["moveWordForward:"]),
+    ("Control+Alt+Backspace", &["deleteWordBackward:"]),
+    (
+        "Shift+Control+Alt+KeyB",
+        &["moveWordBackwardAndModifySelection:"],
+    ),
+    (
+        "Shift+Control+Alt+KeyF",
+        &["moveWordForwardAndModifySelection:"],
+    ),
+    ("Shift+Control+Alt+Backspace", &["deleteWordBackward:"]),
+    ("Meta+NumpadSubtract", &["cancel:"]),
+    ("Meta+Backspace", &["deleteToBeginningOfLine:"]),
+    ("Meta+ArrowUp", &["moveToBeginningOfDocument:"]),
+    ("Meta+ArrowDown", &["moveToEndOfDocument:"]),
+    ("Meta+ArrowLeft", &["moveToLeftEndOfLine:"]),
+    ("Meta+ArrowRight", &["moveToRightEndOfLine:"]),
+    ("Shift+Meta+NumpadSubtract", &["cancel:"]),
+    ("Shift+Meta+Backspace", &["deleteToBeginningOfLine:"]),
+    (
+        "Shift+Meta+ArrowUp",
+        &["moveToBeginningOfDocumentAndModifySelection:"],
+    ),
+    (
+        "Shift+Meta+ArrowDown",
+        &["moveToEndOfDocumentAndModifySelection:"],
+    ),
+    (
+        "Shift+Meta+ArrowLeft",
+        &["moveToLeftEndOfLineAndModifySelection:"],
+    ),
+    (
+        "Shift+Meta+ArrowRight",
+        &["moveToRightEndOfLineAndModifySelection:"],
+    ),
+    ("Meta+KeyA", &["selectAll:"]),
+    ("Meta+KeyC", &["copy:"]),
+    ("Meta+KeyX", &["cut:"]),
+    ("Meta+KeyV", &["paste:"]),
+    ("Meta+KeyZ", &["undo:"]),
+    ("Shift+Meta+KeyZ", &["redo:"]),
+];
+
+/// The editing commands for `Input.dispatchKeyEvent`'s `commands` field when
+/// `code` is pressed with the `held` modifier bitmask, as Playwright sends them:
+/// `insert*` commands are dropped (the key's text already inserts) and the
+/// trailing `:` is trimmed.
+fn mac_editing_commands(code: &str, held: i64) -> Vec<&'static str> {
+    let mut shortcut = String::new();
+    for (bit, name) in [(8, "Shift+"), (2, "Control+"), (1, "Alt+"), (4, "Meta+")] {
+        if held & bit != 0 {
+            shortcut.push_str(name);
+        }
+    }
+    shortcut.push_str(code);
+    MAC_EDITING_COMMANDS
+        .iter()
+        .find(|(combo, _)| *combo == shortcut)
+        .map_or(&[][..], |(_, commands)| *commands)
+        .iter()
+        .copied()
+        .filter(|command| !command.starts_with("insert"))
+        .map(|command| command.trim_end_matches(':'))
+        .collect()
 }
 
 fn parse_renderer_rect(resp: &Value) -> Result<(f64, f64, f64, f64), Trouble> {
@@ -3877,6 +4113,8 @@ impl Key {
             "ControlRight" => plain("Control", "ControlRight", 17, None),
             "Alt" | "AltLeft" | "Option" => plain("Alt", "AltLeft", 18, None),
             "AltRight" => plain("Alt", "AltRight", 18, None),
+            "Meta" | "MetaLeft" | "Command" => plain("Meta", "MetaLeft", 91, None),
+            "MetaRight" => plain("Meta", "MetaRight", 92, None),
             _ => {
                 let mut characters = name.chars();
                 let (Some(character), None) = (characters.next(), characters.next()) else {
@@ -4712,13 +4950,13 @@ mod tests {
         );
         assert_eq!(
             parse_key_combo("ControlOrMeta+a", &[]),
-            ("a".into(), vec!["control".into()])
+            ("a".into(), vec!["meta".into()])
         );
         assert_eq!(
             parse_key_combo("CtrlOrMeta+Shift+z", &["alt".into()]),
             (
                 "z".into(),
-                vec!["control".into(), "shift".into(), "alt".into()]
+                vec!["meta".into(), "shift".into(), "alt".into()]
             )
         );
         assert_eq!(
@@ -4744,6 +4982,58 @@ mod tests {
             parse_key_combo("Ctrl+a", &["control".into(), "shift".into()]),
             ("a".into(), vec!["control".into(), "shift".into()])
         );
+    }
+
+    #[test]
+    fn mac_editing_commands_cover_shortcuts_without_text_inserts() {
+        let held = |mods: &[&str]| {
+            modifiers_bitmask(&mods.iter().map(|m| m.to_string()).collect::<Vec<_>>())
+        };
+        let commands = |combo: &str| {
+            let (key, mods) = parse_key_combo(combo, &[]);
+            mac_editing_commands(&Key::named(&key).unwrap().code, modifiers_bitmask(&mods))
+        };
+        assert_eq!(commands("Meta+a"), vec!["selectAll"]);
+        assert_eq!(commands("ControlOrMeta+a"), vec!["selectAll"]);
+        assert_eq!(commands("Meta+z"), vec!["undo"]);
+        assert_eq!(commands("Meta+Shift+z"), vec!["redo"]);
+        assert_eq!(commands("Meta+x"), vec!["cut"]);
+        assert_eq!(commands("Meta+c"), vec!["copy"]);
+        assert_eq!(commands("Meta+v"), vec!["paste"]);
+        assert_eq!(commands("Meta+ArrowLeft"), vec!["moveToLeftEndOfLine"]);
+        assert_eq!(
+            commands("Shift+Meta+ArrowRight"),
+            vec!["moveToRightEndOfLineAndModifySelection"]
+        );
+        assert_eq!(commands("Alt+ArrowLeft"), vec!["moveWordLeft"]);
+        assert_eq!(commands("Control+a"), vec!["moveToBeginningOfParagraph"]);
+        assert_eq!(commands("Control+e"), vec!["moveToEndOfParagraph"]);
+        assert_eq!(commands("Backspace"), vec!["deleteBackward"]);
+        // insert* commands are dropped; the rest of a list survives.
+        assert!(commands("Enter").is_empty());
+        assert_eq!(commands("Control+o"), vec!["moveBackward"]);
+        // Unbound combos and plain letters send no commands.
+        assert!(commands("a").is_empty());
+        assert!(commands("Meta+w").is_empty());
+        assert!(mac_editing_commands("KeyA", held(&["alt", "meta"])).is_empty());
+    }
+
+    #[test]
+    fn describe_key_combo_names_modifiers_and_key() {
+        let mods = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(describe_key_combo("a", &mods(&["meta"])), "Meta+A");
+        assert_eq!(
+            describe_key_combo("z", &mods(&["meta", "shift"])),
+            "Meta+Shift+Z"
+        );
+        assert_eq!(
+            describe_key_combo("ArrowDown", &mods(&["shift"])),
+            "Shift+ArrowDown"
+        );
+        assert_eq!(describe_key_combo("a", &mods(&["control"])), "Control+A");
+        assert_eq!(describe_key_combo("Enter", &[]), "Enter");
+        assert_eq!(describe_key_combo("a", &[]), "a");
+        assert_eq!(describe_key_combo("+", &mods(&["shift"])), "Shift++");
     }
 
     #[test]
