@@ -92,7 +92,12 @@ impl ScrollWatch {
     }
 
     fn report(&self, settle: Settle) -> ScrollReport {
-        let pairs = self.baseline.chunks_exact(2).zip(self.last.chunks_exact(2));
+        let pairs = self
+            .baseline
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(self.last.as_chunks::<2>().0.iter());
         let mut window = (0., 0.);
         for (before, after) in pairs {
             window = (after[0], after[1]);
