@@ -68,7 +68,7 @@ fn object(properties: Value, required: &[&str]) -> Value {
 fn tab() -> Value {
     json!({
         "type": "string",
-        "description": "A tab id from `tabs` or `open`, such as \"w2-t14\". Leave it out for the tab showing in your window.",
+        "description": "A tab id from `tabs` or `open`, such as \"t14\". Leave it out for the tab showing in your window.",
     })
 }
 

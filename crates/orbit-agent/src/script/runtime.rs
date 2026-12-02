@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rquickjs::{Context, Ctx, Function, Runtime, Value as JsValue};
+use rquickjs::{context::EvalOptions, Context, Ctx, Function, Runtime, Value as JsValue};
 use serde_json::Value;
 
 use crate::{
@@ -24,7 +24,8 @@ use crate::{
 };
 
 use super::{
-    host, transform, ScriptOutput, ScriptRequest, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, SDK_JS,
+    host, located, transform, ScriptOutput, ScriptRequest, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS,
+    SDK_JS,
 };
 
 const MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
@@ -75,6 +76,16 @@ enum RunFailure {
     Timeout,
     Cancelled,
     JsError(Error),
+    /// The user's script threw; mapped onto its source in `execute`.
+    Thrown(Thrown),
+}
+
+/// What a script threw, before it is placed in the user's source.
+#[derive(Debug, Clone, PartialEq)]
+struct Thrown {
+    code: String,
+    message: String,
+    stack: String,
 }
 
 impl Default for SessionManager {
@@ -413,6 +424,16 @@ impl JsEngine {
                 Err(Error::new(code::REFUSED, "Cancelled."))
             }
             Err(RunFailure::JsError(err)) => Err(err),
+            Err(RunFailure::Thrown(thrown)) => Err(Error::new(
+                &thrown.code,
+                located::describe(
+                    &thrown.message,
+                    &thrown.stack,
+                    &body,
+                    &req.code,
+                    wrap_header_lines(),
+                ),
+            )),
         }
     }
 
@@ -427,16 +448,18 @@ impl JsEngine {
 
         // Initial evaluation of the async IIFE wrapper.
         let eval_res = self.ctx.with(|ctx| -> Result<(), RunFailure> {
-            match ctx.eval::<(), _>(wrapped) {
+            let mut options = EvalOptions::default();
+            options.filename = Some(located::SCRIPT_FILE.to_string());
+            match ctx.eval_with_options::<(), _>(wrapped, options) {
                 Ok(()) => Ok(()),
                 Err(_) => {
-                    let msg = extract_caught_error(&ctx);
+                    let thrown = thrown_from(ctx.catch());
                     if is_ext_cancelled() {
                         Err(RunFailure::Cancelled)
-                    } else if self.is_timed_out_or_interrupted(deadline, &msg) {
+                    } else if self.is_timed_out_or_interrupted(deadline, &thrown.message) {
                         Err(RunFailure::Timeout)
                     } else {
-                        Err(RunFailure::JsError(Error::new(code::FAILED, msg)))
+                        Err(RunFailure::Thrown(thrown))
                     }
                 }
             }
@@ -449,13 +472,20 @@ impl JsEngine {
                 match ctx.drain_jobs() {
                     Ok(()) => Ok(()),
                     Err(job_err) => {
-                        let msg = extract_job_error(&ctx, job_err);
+                        let thrown = match job_err.into_value(&ctx) {
+                            Ok(val) => thrown_from(val),
+                            Err(e) => Thrown {
+                                code: code::FAILED.to_string(),
+                                message: format!("Script job error: {e}"),
+                                stack: String::new(),
+                            },
+                        };
                         if is_ext_cancelled() {
                             Err(RunFailure::Cancelled)
-                        } else if self.is_timed_out_or_interrupted(deadline, &msg) {
+                        } else if self.is_timed_out_or_interrupted(deadline, &thrown.message) {
                             Err(RunFailure::Timeout)
                         } else {
-                            Err(RunFailure::JsError(Error::new(code::FAILED, msg)))
+                            Err(RunFailure::Thrown(thrown))
                         }
                     }
                 }
@@ -466,7 +496,7 @@ impl JsEngine {
             if let Some(settled) = check_run_done(&self.ctx)? {
                 return match settled {
                     Ok(val) => Ok(val),
-                    Err(err) => Err(RunFailure::JsError(err)),
+                    Err(thrown) => Err(RunFailure::Thrown(thrown)),
                 };
             }
 
@@ -702,13 +732,20 @@ fn eval_sdk(ctx: &Context) -> Result<(), Error> {
     })
 }
 
+/// What the wrapper puts before the user's (transformed) script.
+const WRAP_HEAD: &str = "globalThis.__orbit_run_done = false;\n\
+     globalThis.__orbit_run_value = undefined;\n\
+     globalThis.__orbit_run_error = undefined;\n\
+     (async () => {\n";
+
+/// How many lines come before the user's first line in a wrapped script.
+fn wrap_header_lines() -> usize {
+    WRAP_HEAD.matches('\n').count()
+}
+
 fn wrap_script(body: &str) -> String {
     format!(
-        "globalThis.__orbit_run_done = false;\n\
-         globalThis.__orbit_run_value = undefined;\n\
-         globalThis.__orbit_run_error = undefined;\n\
-         (async () => {{\n\
-         {body}\n\
+        "{WRAP_HEAD}{body}\n\
          }})().then(\n\
            (v) => {{\n\
              if (v === undefined) {{\n\
@@ -731,7 +768,7 @@ fn wrap_script(body: &str) -> String {
     )
 }
 
-fn check_run_done(ctx: &Context) -> Result<Option<Result<Value, Error>>, RunFailure> {
+fn check_run_done(ctx: &Context) -> Result<Option<Result<Value, Thrown>>, RunFailure> {
     ctx.with(|ctx| {
         let globals = ctx.globals();
         let done: bool = globals.get("__orbit_run_done").unwrap_or(false);
@@ -751,21 +788,24 @@ fn check_run_done(ctx: &Context) -> Result<Option<Result<Value, Error>>, RunFail
     })
 }
 
-fn parse_serialized_js_error(raw: &str) -> Error {
-    if let Ok(obj) = serde_json::from_str::<Value>(raw) {
-        let err_code = obj
-            .get("code")
+fn parse_serialized_js_error(raw: &str) -> Thrown {
+    let Ok(obj) = serde_json::from_str::<Value>(raw) else {
+        return Thrown {
+            code: code::FAILED.to_string(),
+            message: raw.to_string(),
+            stack: String::new(),
+        };
+    };
+    let field = |name: &str| {
+        obj.get(name)
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or(code::FAILED);
-        let message = obj
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(raw);
-        Error::new(err_code, message)
-    } else {
-        Error::new(code::FAILED, raw)
+            .map(str::to_string)
+    };
+    Thrown {
+        code: field("code").unwrap_or_else(|| code::FAILED.to_string()),
+        message: field("message").unwrap_or_else(|| raw.to_string()),
+        stack: field("stack").unwrap_or_default(),
     }
 }
 
@@ -830,34 +870,32 @@ fn next_timer_instant(state: &Arc<Mutex<RunState>>) -> Option<Instant> {
 }
 
 fn extract_caught_error(ctx: &Ctx<'_>) -> String {
-    let val = ctx.catch();
-    format_js_exception(val)
+    thrown_from(ctx.catch()).message
 }
 
-fn extract_job_error(ctx: &Ctx<'_>, job_err: rquickjs::JobError) -> String {
-    match job_err.into_value(ctx) {
-        Ok(val) => format_js_exception(val),
-        Err(e) => format!("Script job error: {e}"),
-    }
-}
-
-fn format_js_exception(val: JsValue<'_>) -> String {
+/// Reads a thrown JS value: an exception's message and stack, or the value
+/// itself as text.
+fn thrown_from(val: JsValue<'_>) -> Thrown {
+    let mut thrown = Thrown {
+        code: code::FAILED.to_string(),
+        message: String::new(),
+        stack: String::new(),
+    };
     if let Some(exc) = val.as_exception() {
-        let msg = exc.message().unwrap_or_default();
-        let stack = exc.stack().unwrap_or_default();
-        if !msg.is_empty() {
-            return msg;
+        thrown.message = exc.message().unwrap_or_default();
+        thrown.stack = exc.stack().unwrap_or_default();
+        if thrown.message.is_empty() {
+            thrown.message = thrown.stack.clone();
         }
-        if !stack.is_empty() {
-            return stack;
-        }
-    }
-    if let Some(s) = val.as_string() {
-        if let Ok(rust_s) = s.to_string() {
-            return rust_s;
+        if !thrown.message.is_empty() {
+            return thrown;
         }
     }
-    format!("{val:?}")
+    thrown.message = match val.as_string().map(|s| s.to_string()) {
+        Some(Ok(text)) => text,
+        _ => format!("{val:?}"),
+    };
+    thrown
 }
 
 #[cfg(test)]
@@ -1125,6 +1163,60 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err_stopped.code, code::STOPPED);
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn script_errors_say_where_they_happened() {
+        let (_folder, client, server) = connect_mock("err-where");
+        let mgr = SessionManager::new();
+        let run = |code: &str| {
+            mgr.run(
+                client.clone(),
+                ScriptRequest {
+                    code: code.into(),
+                    session: Some("err-where".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap_err()
+        };
+
+        let err = run("undefinedThing.foo()");
+        assert_eq!(err.code, code::FAILED);
+        assert_eq!(
+            err.message,
+            "undefinedThing is not defined (script line 1:1: undefinedThing.foo())"
+        );
+
+        let err = run("const n = 1;\nawait orbit.eval(n)");
+        assert_eq!(
+            err.message,
+            "orbit.eval is not a function (script line 2:7: await orbit.eval(n))"
+        );
+
+        let err = run("const x =\n  2;\nfunction f() {\n  return missing.y;\n}\nf()");
+        assert!(
+            err.message
+                .starts_with("missing is not defined (script line 4:"),
+            "{}",
+            err.message
+        );
+
+        let err = run("let ok = 1;\nfoo(;");
+        assert!(err.message.contains("(script line 2:"), "{}", err.message);
+
+        let err = run("throw new Error('boom')");
+        assert!(
+            err.message.starts_with("boom (script line 1:"),
+            "{}",
+            err.message
+        );
 
         mgr.close_all();
         drop(client);

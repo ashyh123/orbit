@@ -2068,6 +2068,31 @@ async fn collect_action_receipt(
     Some((receipt, note))
 }
 
+/// Whether the caller asked for a snapshot appended to an action's reply.
+fn wants_snapshot(params: &Value) -> bool {
+    params
+        .get("then_snapshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// What `click` says it did. The nudge to take a snapshot is left out when
+/// one is already attached (`then_snapshot`).
+fn click_reply(name: &str, went: Option<&str>, snapshot_attached: bool) -> String {
+    let mut text = format!("Clicked {name}.");
+    if let Some(to) = went {
+        text.push_str(&format!(" The page went to {to}."));
+    }
+    if !snapshot_attached {
+        text.push_str(if went.is_some() {
+            " Take a new snapshot."
+        } else {
+            " Take a new snapshot to see what changed."
+        });
+    }
+    text
+}
+
 async fn with_optional_snapshot(
     connection: u64,
     tab: u64,
@@ -2088,12 +2113,7 @@ async fn with_optional_snapshot(
     let dialog_open = receipt_val
         .as_ref()
         .is_some_and(|receipt| !receipt["dialog"].is_null());
-    let wants_snapshot = params
-        .get("then_snapshot")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        && !dialog_open;
-    let mut out = if !wants_snapshot {
+    let mut out = if !wants_snapshot(params) || dialog_open {
         json!({ "text": text })
     } else {
         let snap = snapshot(connection, &json!({ "tab": tab_name(tab) }), cancel, cx).await?;
@@ -2302,6 +2322,15 @@ struct SnapshotCaptureOutcome {
     cached_epoch: u64,
 }
 
+/// Rewords an empty interactive snapshot once the page is known to be
+/// loaded, so a finished page is not described as still loading. Asks the page
+/// only when the snapshot came back empty.
+fn word_empty_snapshot(page: &Page, result: &mut super::page::SnapshotResult) {
+    if result.snapshot.refs.is_empty() {
+        snapshot::note_load_state(&mut result.snapshot, page.still_loading());
+    }
+}
+
 fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureOutcome, Error> {
     let root_renderer = job.root_lookup.as_ref().and_then(|(_, t, _)| match t {
         RefTarget::Renderer {
@@ -2337,7 +2366,7 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
         if epoch_before == 0 {
             epoch_before = job.bridge.bump_dirty();
         }
-        if let Ok(result) = page.snapshot_fast(
+        if let Ok(mut result) = page.snapshot_fast(
             &job.bridge,
             job.interactive,
             job.scope,
@@ -2346,6 +2375,7 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
             prev_renderer_map.as_ref(),
             next_ref_start,
         ) {
+            word_empty_snapshot(&page, &mut result);
             let valid_epoch = if job.bridge.dirty_epoch() == epoch_before {
                 epoch_before
             } else {
@@ -2364,7 +2394,7 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
 
     // Seamless CDP fallback when renderer context is not ready or root ref is CDP.
     page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
-    let result = page
+    let mut result = page
         .snapshot_scoped_with_refs(
             job.interactive,
             job.scope,
@@ -2374,6 +2404,7 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
             next_ref_start,
         )
         .map_err(failed)?;
+    word_empty_snapshot(&page, &mut result);
     Ok(SnapshotCaptureOutcome {
         result,
         prev_cdp_map,
@@ -2826,10 +2857,7 @@ async fn click(
     points(connection, (x, y), true, cx);
     let receipt =
         collect_action_receipt(connection, &target_for_receipt, &before_tabs, true, cx).await;
-    let text = match went {
-        Some(to) => format!("Clicked {name}. The page went to {to}. Take a new snapshot."),
-        None => format!("Clicked {name}. Take a new snapshot to see what changed."),
-    };
+    let text = click_reply(&name, went.as_deref(), wants_snapshot(params));
     with_optional_snapshot(connection, tab, params, text, receipt, cancel, cx).await
 }
 
@@ -6747,5 +6775,28 @@ mod tests {
         let merged = merge_tab_refs(Some(prev), fresh);
         assert!(merged.last_texts.len() <= MAX_SNAPSHOT_VIEWS);
         assert_eq!(merged.last_texts[&header_view()], "h");
+    }
+
+    #[test]
+    fn click_reply_reports_navigation_and_skips_nudge_with_snapshot() {
+        assert_eq!(
+            click_reply("the button \"Go\"", None, false),
+            "Clicked the button \"Go\". Take a new snapshot to see what changed."
+        );
+        assert_eq!(
+            click_reply("the button \"Go\"", Some("https://a.test/post"), false),
+            "Clicked the button \"Go\". The page went to https://a.test/post. Take a new snapshot."
+        );
+        assert_eq!(
+            click_reply("the button \"Go\"", Some("https://a.test/post"), true),
+            "Clicked the button \"Go\". The page went to https://a.test/post."
+        );
+        assert_eq!(
+            click_reply("the button \"Go\"", None, true),
+            "Clicked the button \"Go\"."
+        );
+        assert!(wants_snapshot(&json!({ "then_snapshot": true })));
+        assert!(!wants_snapshot(&json!({ "then_snapshot": "yes" })));
+        assert!(!wants_snapshot(&json!({})));
     }
 }
