@@ -277,7 +277,8 @@ tools and defaults to the active tab in the agent window (tab ids look like
 to return a fresh snapshot in the same round trip. `click`, `type`, `select`,
 and `hover` accept either a snapshot `ref` or a direct semantic `locator`
 (`text=...`, `role:button[name='...']`, `css:...`, `href:...`) with open Shadow
-DOM piercing, optional `nth` index, and `strict` single-match checking.
+DOM piercing, optional `nth` index, and `strict` single-match checking (on by
+default; pass `strict: false` to act on the first match).
 
 | Tool | Arguments & Defaults | Behavior |
 |---|---|---|
@@ -287,12 +288,12 @@ DOM piercing, optional `nth` index, and `strict` single-match checking.
 | `close_tab` | `tab` (required) | Closes any tab in the active Space and evicts its page state. |
 | `snapshot` | `tab`, `interactive` (default `true`), `selector`, `scope` (`viewport` \| `full` \| `subtree`, default `"viewport"`), `root` (ref for `"subtree"`), `diff` (default `false`) | Returns the page's element tree with action refs (`- button "Sign in" [ref=e34]`). `diff=true` returns only added/removed lines vs the previous snapshot of that tab. |
 | `read` | `tab` | Returns the page's visible text for reading. |
-| `click` | `tab`, `ref` or `locator`, `nth`, `strict` (default `false`), `double` (default `false`), `button` (`left` \| `right` \| `middle`, default `"left"`), `force` (default `false`), `then_snapshot` (default `false`) | Clicks an element identified by `ref` or semantic `locator` (piercing open Shadow DOM). Checks occlusion unless `force=true`, and returns inline `receipt.popups` / `receipt.dialog` when triggered. |
-| `type` | `tab`, `ref` or `locator`, `nth`, `strict` (default `false`), `text` (required), `clear` (default `false`), `submit` (default `false`), `then_snapshot` (default `false`) | Types text into an element identified by `ref` or `locator` (including `contenteditable` editors), or into the focused element if neither is given. |
+| `click` | `tab`, `ref` or `locator`, `nth`, `strict` (default `true`), `double` (default `false`), `button` (`left` \| `right` \| `middle`, default `"left"`), `force` (default `false`), `then_snapshot` (default `false`) | Clicks an element identified by `ref` or semantic `locator` (piercing open Shadow DOM). Checks occlusion unless `force=true`, and returns inline `receipt.popups` / `receipt.dialog` when triggered. |
+| `type` | `tab`, `ref` or `locator`, `nth`, `strict` (default `true`), `text` (required), `clear` (default `false`), `submit` (default `false`), `then_snapshot` (default `false`) | Types text into an element identified by `ref` or `locator` (including `contenteditable` editors), or into the focused element if neither is given. |
 | `press` | `tab`, `key` (required), `action` (`press` \| `down` \| `up`, default `"press"`), `modifiers` (`shift`, `control`, `alt`, `meta`), `then_snapshot` (default `false`) | Dispatches a key press, key hold (`down`/`up`), or combo string (e.g. `Shift+ArrowDown`, `Control+a`, `Meta+z`, `ControlOrMeta+a`) to the page, forwarding all key combos. `ControlOrMeta` means Command on macOS; editing shortcuts (`Meta+a`, `Meta+z`, `Meta+c`, `Alt+ArrowLeft`, ...) carry macOS editing commands so they act on the focused field. |
 | `scroll` | `tab`, `ref`, `direction` (`up` \| `down` \| `left` \| `right`), `amount` (default `600` px), `then_snapshot` (default `false`) | Scrolls an element into view (`ref` alone), scrolls the viewport (`direction` alone), or scrolls inside a scrollable container when both `ref` and `direction` are passed. |
-| `select` | `tab`, `ref` or `locator`, `nth`, `strict` (default `false`), `values` (required array), `then_snapshot` (default `false`) | Selects options in a `<select>` element identified by `ref` or `locator`, by value or label. |
-| `hover` | `tab`, `ref` or `locator`, `nth`, `strict` (default `false`) | Moves the pointer over an element identified by `ref` or `locator` (e.g. for hover menus). |
+| `select` | `tab`, `ref` or `locator`, `nth`, `strict` (default `true`), `values` (required array), `then_snapshot` (default `false`) | Selects options in a `<select>` element identified by `ref` or `locator`, by value or label. |
+| `hover` | `tab`, `ref` or `locator`, `nth`, `strict` (default `true`) | Moves the pointer over an element identified by `ref` or `locator` (e.g. for hover menus). |
 | `upload` | `tab`, `ref` (optional), `files` (required array of absolute paths, or `[]` to clear), `then_snapshot` (default `false`) | Attaches local files to a `<input type="file">` element (`ref`) or supplies files to the last intercepted file chooser dialog when `ref` is omitted. |
 | `downloads` | `limit` (`1`–`200`, default `20`), `active_only` (default `false`) | Lists recent or active downloads tracked by Orbit (key, filename, state, path, bytes). |
 | `wait_for_download` | `tab`, `save_as`, `timeout_ms` (`100`–`110000`, default `30000`), `since_key` | Waits for the next download triggered from `tab` to finish, optionally overriding its destination file or directory via `save_as` (works for `Content-Disposition`, `blob:`, and POST downloads). |

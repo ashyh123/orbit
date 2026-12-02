@@ -833,7 +833,8 @@
       } catch (_) {}
     }
 
-    const titleAttr = getAttr(el, 'title') || (getHtmlTitle ? call(getHtmlTitle, el) : '');
+    // HTMLElement.prototype.title throws "Illegal invocation" on SVG/MathML elements.
+    const titleAttr = getAttr(el, 'title') || safeStringGetter(getHtmlTitle, el);
     if (titleAttr) {
       const t = collapseWS(titleAttr);
       if (t) return truncate(t, MAX_NAME_LEN);

@@ -97,8 +97,8 @@ fn nth() -> Value {
 fn strict() -> Value {
     json!({
         "type": "boolean",
-        "default": false,
-        "description": "Fail if `locator` matches more than one element (when `nth` is omitted).",
+        "default": true,
+        "description": "Fail if `locator` matches more than one element (when `nth` is omitted). Defaults to true; pass false to act on the first match.",
     })
 }
 
@@ -1262,6 +1262,7 @@ mod tests {
             assert_eq!(schema["properties"]["locator"]["type"], "string", "{name}");
             assert_eq!(schema["properties"]["nth"]["type"], "integer", "{name}");
             assert_eq!(schema["properties"]["strict"]["type"], "boolean", "{name}");
+            assert_eq!(schema["properties"]["strict"]["default"], true, "{name}");
             let required = schema["required"].as_array().unwrap();
             assert!(
                 !required.iter().any(|v| v == "ref"),
