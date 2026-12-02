@@ -37,28 +37,28 @@
 
 - [x] **File Upload（文件上传）**：新增 `upload` / `set_files` 工具与 SDK 方法（基于 `DOM.setFileInputFiles` 与已有的 `Page.setInterceptFileChooserDialog` 联动），支持直传文件与拦截 file chooser 对话框。
 - [x] **Download Tracking（下载生命周期管理）**：新增 `downloads` / `wait_for_download` 工具并暴露下载目标路径覆盖（复用 `gpui-cef` 既有的 `save_next_download` 与 `app/src/downloads.rs` 状态），覆盖点击触发的 `blob:`、`Content-Disposition` 与 POST 导出下载。
-- [ ] **OSR Popup `window.opener` 保真 + Inline Action Receipts**：
-  - [ ] 修复 OSR 窗口 `on_before_popup` 降级为 `OpenUrl` 导致 `window.opener` 丢失的问题（保障 OAuth / SSO / 支付回调 `window.opener.postMessage`）。
-  - [ ] 为 `click` / `type` / `press` 等高频动作返回内联执行回执（`receipt.popups`、`receipt.dialog`），无需额外 `snapshot` 即可感知新弹窗与待处理对话框。
+- [x] **OSR Popup `window.opener` 保真 + Inline Action Receipts**：
+  - [x] 修复 OSR 窗口 `on_before_popup` 降级为 `OpenUrl` 导致 `window.opener` 丢失的问题（保障 OAuth / SSO / 支付回调 `window.opener.postMessage`）。
+  - [x] 为 `click` / `type` / `press` 等高频动作返回内联执行回执（`receipt.popups`、`receipt.dialog`），无需额外 `snapshot` 即可感知新弹窗与待处理对话框。
 - [x] **Coordinate Mouse、`drag_and_drop`、容器滚动与按键保持**：
   - [x] 新增坐标级鼠标操作（`mouse_click` / `mouse_move` / `mouse_down` / `mouse_up` / `mouse_wheel`）与 `drag_and_drop(src, dst)`，解锁 Canvas / WebGL / SVG / 地图 / 看板拖拽场景。
   - [x] `scroll` 支持指定可滚动容器 `ref`（不再局限于视口中心滚轮）。
   - [x] 增强键盘原语：支持 `key_down` / `key_up` 长按、组合键字符串与跨平台 `ControlOrMeta`。
-- [ ] **Direct Semantic Locator Actions（免快照直达操作）**：允许 `click` / `type` / `select` / `hover` 直接接受语义定位器（如 `text=...`、`role:button[name='...']`、`css:...`、`href:...`），支持开放 Shadow DOM 穿透与严格单匹配校验，减少不必要的 `snapshot()` 往返。
-- [ ] **Controlled Raw CDP Escape Hatch + 原生 Storage / PDF / Network 增强**：
-  - [ ] 提供受控的底层逃生舱（`page.cdp(method, params)` / `task.cdp`）以覆盖长尾能力（如设备仿真、Origin 存储清理）。
-  - [ ] 原生暴露 Cookies 管理（含 `HttpOnly` 读写删）与 `storageState` 导入/导出。
-  - [ ] 基于 `Webview::print_to_pdf` 暴露 `pdf` 导出工具；支持音频静音控制（`set_audio_muted`）。
-  - [ ] 增强 `network`：支持请求/响应头、POST body、响应体获取（`Network.getResponseBody`）、HAR 导出以及请求拦截/Mock/屏蔽（`Fetch.*` / `Network.setBlockedURLs`）。
-- [ ] **Cross-Turn Persistent TaskSpace + Selective `release({ keep })`**：
-  - [ ] 将 Agent 工作区与单次 Socket 生命周期解耦，支持跨无状态进程/多轮对话的持久化 `TaskSpace` 查询、认领与恢复（含非阻塞 `hand_off`）。
-  - [ ] `release` 支持选择性保留标签页（`release({ keep: [tabIds] })`），自动清理中间临时标签页。
-- [ ] **`wait` 可见性状态与 `waitForFunction`**：`wait` 支持元素状态判定（`attached` / `visible` / `hidden` / `detached`），并新增 `waitForFunction(fn, arg, { timeout })`。
-- [ ] **并发安全、取消传播与隔离加固**：
-  - [ ] 在 `crates/orbit-agent/src/mcp.rs` 实现 MCP `notifications/cancelled` 取消传播，及时中止长时间运行的 `wait` / `script` / `take_over`。
-  - [ ] 引入 Per-Tab Action Lock，消除 `Promise.all` 并发下的焦点、鼠标与剪贴板竞态；改进 `paste` 避免覆盖用户非纯文本剪贴板。
-  - [ ] 修复 `agents-profile` 跨会话污染，提供按会话/任务隔离的干净 profile（及从已登录 Space 克隆临时 profile 的能力），并对 `screenshot.path` / `fetch.save_as` 增加写路径约束。
-  - [ ] 补强复杂 DOM 边界：改善 `contenteditable` 富文本编辑、嵌套 OOPIF 坐标/输入路由以及 Closed Shadow DOM 兜底。
+- [x] **Direct Semantic Locator Actions（免快照直达操作）**：允许 `click` / `type` / `select` / `hover` 直接接受语义定位器（如 `text=...`、`role:button[name='...']`、`css:...`、`href:...`），支持开放 Shadow DOM 穿透与严格单匹配校验，减少不必要的 `snapshot()` 往返。
+- [x] **Controlled Raw CDP Escape Hatch + 原生 Storage / PDF / Network 增强**：
+  - [x] 提供受控的底层逃生舱（`page.cdp(method, params)` / `task.cdp`）以覆盖长尾能力（如设备仿真、Origin 存储清理）。
+  - [x] 原生暴露 Cookies 管理（含 `HttpOnly` 读写删）与 `storageState` 导入/导出。
+  - [x] 基于 `Webview::print_to_pdf` 暴露 `pdf` 导出工具；支持音频静音控制（`set_audio_muted`）。
+  - [x] 增强 `network`：支持请求/响应头、POST body、响应体获取（`Network.getResponseBody`）、HAR 导出以及请求拦截/Mock/屏蔽（`Fetch.*` / `Network.setBlockedURLs`）。
+- [x] **Cross-Turn Persistent TaskSpace + Selective `release({ keep })`**：
+  - [x] 将 Agent 工作区与单次 Socket 生命周期解耦，支持跨无状态进程/多轮对话的持久化 `TaskSpace` 查询、认领与恢复（含非阻塞 `hand_off`）。
+  - [x] `release` 支持选择性保留标签页（`release({ keep: [tabIds] })`），自动清理中间临时标签页。
+- [x] **`wait` 可见性状态与 `waitForFunction`**：`wait` 支持元素状态判定（`attached` / `visible` / `hidden` / `detached`），并新增 `waitForFunction(fn, arg, { timeout })`。
+- [x] **并发安全、取消传播与隔离加固**：
+  - [x] 在 `crates/orbit-agent/src/mcp.rs` 实现 MCP `notifications/cancelled` 取消传播，及时中止长时间运行的 `wait` / `script` / `take_over`。
+  - [x] 引入 Per-Tab Action Lock，消除 `Promise.all` 并发下的焦点、鼠标与剪贴板竞态；改进 `paste` 避免覆盖用户非纯文本剪贴板。
+  - [x] 修复 `agents-profile` 跨会话污染，提供按会话/任务隔离的干净 profile（及从已登录 Space 克隆临时 profile 的能力），并对 `screenshot.path` / `fetch.save_as` 增加写路径约束。
+  - [x] 补强复杂 DOM 边界：改善 `contenteditable` 富文本编辑、嵌套 OOPIF 坐标/输入路由以及 Closed Shadow DOM 兜底。
 
 ---
 

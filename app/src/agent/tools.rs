@@ -7,7 +7,10 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::Duration,
 };
 
@@ -18,11 +21,13 @@ use orbit_agent::protocol::{code, Error, Request};
 use serde_json::{json, Value};
 
 use super::{
-    page::{parse_key_combo, Page, ScreenshotOptions, Trouble, Wait},
+    page::{parse_key_combo, MockRule, Page, ScreenshotOptions, SelectorState, Trouble, Wait},
     snapshot::{self, Scope},
-    Agents, Live,
+    Agents, Live, PersistentTask, TaskState,
 };
-use crate::browser::{BrowserWindow, FinishOutcome, Go, Keep, WindowStart};
+use crate::browser::{
+    profiles::AgentProfileMode, BrowserWindow, FinishOutcome, Go, Keep, WindowStart,
+};
 
 /// How long a page that was just opened gets to give its DevTools target.
 const TARGET_TRIES: u32 = 80;
@@ -83,6 +88,39 @@ pub struct TabRefs {
     cached_heading: String,
 }
 
+/// Per-tab async action mutexes so concurrent mutating input tools on the SAME
+/// tab serialize cleanly while calls on DIFFERENT tabs run concurrently.
+static TAB_LOCKS: OnceLock<std::sync::Mutex<HashMap<u64, Arc<futures::lock::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn tab_lock(tab: u64) -> Arc<futures::lock::Mutex<()>> {
+    let map = TAB_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        guard
+            .entry(tab)
+            .or_insert_with(|| Arc::new(futures::lock::Mutex::new(()))),
+    )
+}
+
+pub(super) fn evict_tab_lock(tab: u64) {
+    if let Some(map) = TAB_LOCKS.get() {
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&tab);
+    }
+}
+
+static NEXT_TASK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_task_id() -> String {
+    let seq = NEXT_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("task-{seq}")
+}
+
 /// Runs `request`, one of the tools that takes a window, and answers it.
 pub fn start(connection: u64, request: Request, cx: &mut App) {
     let allowed = if request.method == "wait_for_control" {
@@ -94,13 +132,27 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
         super::reply(connection, request.id, Err(stopped), cx);
         return;
     }
+    let cancel = Arc::new(AtomicBool::new(false));
+    cx.global_mut::<Agents>()
+        .in_flight
+        .insert((connection, request.id), Arc::clone(&cancel));
     says(connection, doing(&request.method), cx);
     let asked = asked(&request.method, &request.params);
     let listed = lists(connection, &asked, cx);
     let began = std::time::Instant::now();
     cx.spawn(async move |cx| {
-        let outcome = run(connection, &request.method, &request.params, cx).await;
+        let outcome = run(
+            connection,
+            &request.method,
+            &request.params,
+            Some(cancel),
+            cx,
+        )
+        .await;
         cx.update(|cx| {
+            cx.global_mut::<Agents>()
+                .in_flight
+                .remove(&(connection, request.id));
             says(connection, "Idle", cx);
             // The first call is what opens the window, so it is listed
             // only now.
@@ -136,6 +188,7 @@ fn asked(method: &str, params: &Value) -> String {
         "space",
         "tab",
         "ref",
+        "locator",
         "source_ref",
         "target_ref",
         "root",
@@ -147,6 +200,9 @@ fn asked(method: &str, params: &Value) -> String {
         "method",
         "reason",
         "save_as",
+        "path",
+        "task_id",
+        "request_id",
     ] {
         if let Some(value) = given(key) {
             parts.push(short(value));
@@ -252,16 +308,44 @@ fn may_act(connection: u64, cx: &mut App) -> Result<Live, Error> {
     agent.map(|agent| agent.live.clone()).ok_or_else(gone)
 }
 
-/// [`may_act`], from a call's task.
-fn acting(connection: u64, cx: &mut AsyncApp) -> Result<Live, Error> {
-    cx.update(|cx| may_act(connection, cx))
+fn cancelled_error() -> Error {
+    Error::new(code::REFUSED, "Cancelled.")
+}
+
+fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), Error> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        Err(cancelled_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// [`may_act`], from a call's task, attaching any per-request cancel flag.
+fn acting(
+    connection: u64,
+    cancel: Option<&Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Live, Error> {
+    check_cancel(cancel)?;
+    let live = cx.update(|cx| may_act(connection, cx))?;
+    let live = match cancel {
+        Some(flag) => live.with_cancel(Arc::clone(flag)),
+        None => live,
+    };
+    live.check()?;
+    Ok(live)
 }
 
 /// [`acting`], right before something is done to `tab`: which must also
 /// still be in the agent's window, and still on the web, whatever it was
 /// when the call began.
-fn acting_on(connection: u64, tab: u64, cx: &mut AsyncApp) -> Result<Live, Error> {
-    let live = acting(connection, cx)?;
+fn acting_on(
+    connection: u64,
+    tab: u64,
+    cancel: Option<&Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Live, Error> {
+    let live = acting(connection, cancel, cx)?;
     let (window, space_id) = cx
         .update(|cx| workspace_of(connection, cx))
         .ok_or_else(no_window)?;
@@ -370,6 +454,11 @@ fn doing(method: &str) -> &'static str {
         "drag_and_drop" => "Dragging and dropping",
         "hand_off" => "Handing off to you",
         "wait_for_control" => "Waiting for you",
+        "cdp" => "Running CDP command",
+        "cookies" => "Managing cookies",
+        "pdf" => "Saving PDF",
+        "set_audio_muted" => "Toggling tab audio",
+        "task" => "Managing tasks",
         _ => "Working",
     }
 }
@@ -432,6 +521,11 @@ pub fn does(method: &str) -> bool {
             | "drag_and_drop"
             | "hand_off"
             | "wait_for_control"
+            | "cdp"
+            | "cookies"
+            | "pdf"
+            | "set_audio_muted"
+            | "task"
             | "release"
     )
 }
@@ -440,17 +534,18 @@ async fn run(
     connection: u64,
     method: &str,
     params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     match method {
-        "open" => open(connection, params, cx).await,
+        "open" => open(connection, params, cancel, cx).await,
         "tabs" => tabs(connection, cx),
-        "navigate" => navigate(connection, params, cx).await,
+        "navigate" => navigate(connection, params, cancel, cx).await,
         "close_tab" => close_tab(connection, params, cx),
-        "snapshot" => snapshot(connection, params, cx).await,
+        "snapshot" => snapshot(connection, params, cancel, cx).await,
         "read" => {
-            let ph = page_of(connection, params, cx).await?;
-            let live = acting_on(connection, ph.tab, cx)?;
+            let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+            let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
             let text = off_main(cx, move || {
                 attach_to_act(&ph.target, ph.ffi, &live)?
                     .read()
@@ -459,30 +554,35 @@ async fn run(
             .await?;
             Ok(json!({ "text": text, "tab": tab_name(ph.tab) }))
         }
-        "click" => click(connection, params, cx).await,
-        "type" => type_text(connection, params, cx).await,
-        "press" => press(connection, params, cx).await,
-        "scroll" => scroll(connection, params, cx).await,
-        "select" => select(connection, params, cx).await,
-        "hover" => hover(connection, params, cx).await,
-        "wait" => wait(connection, params, cx).await,
-        "screenshot" => screenshot(connection, params, cx).await,
-        "batch" => batch(connection, params, cx).await,
-        "eval" => eval_js(connection, params, cx).await,
-        "fetch" => fetch_url(connection, params, cx).await,
-        "console" => console_tool(connection, params, cx).await,
-        "network" => network_tool(connection, params, cx).await,
-        "dialog" => dialog_tool(connection, params, cx).await,
-        "switch_space" => switch_space(connection, params, cx).await,
-        "take_over" => take_over(connection, params, cx).await,
-        "paste" => paste(connection, params, cx).await,
-        "upload" => upload(connection, params, cx).await,
-        "downloads" => downloads_tool(connection, params, cx),
-        "wait_for_download" => wait_for_download(connection, params, cx).await,
-        "mouse" => mouse_tool(connection, params, cx).await,
-        "drag_and_drop" => drag_and_drop_tool(connection, params, cx).await,
+        "click" => click(connection, params, cancel, cx).await,
+        "type" => type_text(connection, params, cancel, cx).await,
+        "press" => press(connection, params, cancel, cx).await,
+        "scroll" => scroll(connection, params, cancel, cx).await,
+        "select" => select(connection, params, cancel, cx).await,
+        "hover" => hover(connection, params, cancel, cx).await,
+        "wait" => wait(connection, params, cancel, cx).await,
+        "screenshot" => screenshot(connection, params, cancel, cx).await,
+        "batch" => batch(connection, params, cancel, cx).await,
+        "eval" => eval_js(connection, params, cancel, cx).await,
+        "fetch" => fetch_url(connection, params, cancel, cx).await,
+        "console" => console_tool(connection, params, cancel, cx).await,
+        "network" => network_tool(connection, params, cancel, cx).await,
+        "dialog" => dialog_tool(connection, params, cancel, cx).await,
+        "switch_space" => switch_space(connection, params, cancel, cx).await,
+        "take_over" => take_over(connection, params, cancel, cx).await,
+        "paste" => paste(connection, params, cancel, cx).await,
+        "upload" => upload(connection, params, cancel, cx).await,
+        "downloads" => downloads_tool(connection, params, cancel.as_ref(), cx),
+        "wait_for_download" => wait_for_download(connection, params, cancel, cx).await,
+        "mouse" => mouse_tool(connection, params, cancel, cx).await,
+        "drag_and_drop" => drag_and_drop_tool(connection, params, cancel, cx).await,
         "hand_off" => hand_off(connection, params, cx).await,
-        "wait_for_control" => wait_for_control(connection, params, cx).await,
+        "wait_for_control" => wait_for_control(connection, params, cancel, cx).await,
+        "cdp" => cdp_tool(connection, params, cancel, cx).await,
+        "cookies" => cookies_tool(connection, params, cancel, cx).await,
+        "pdf" => pdf_tool(connection, params, cancel, cx).await,
+        "set_audio_muted" => set_audio_muted_tool(connection, params, cancel, cx).await,
+        "task" => task_tool(connection, params, cx).await,
         "release" => release(connection, params, cx),
         _ => Err(Error::new(code::UNKNOWN_METHOD, "There is no such tool.")),
     }
@@ -649,13 +749,19 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
                 ));
             }
         }
-        let targets = cx.update(|cx| {
+        let (targets, tab_ids) = cx.update(|cx| {
+            let tab_ids = window
+                .read(cx)
+                .ok()
+                .map(|this| this.agent_tab_ids(Some(sid)))
+                .unwrap_or_default();
             let targets = window
                 .read(cx)
                 .ok()
                 .map(|this| this.agent_tab_targets(Some(sid), cx))
                 .unwrap_or_default();
-            if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+            let agents = cx.global_mut::<Agents>();
+            let removed_tid = if let Some(agent) = agents.agents.get_mut(&connection) {
                 agent.window = None;
                 agent.space_id = None;
                 agent.claimed_user_space = false;
@@ -663,9 +769,18 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
                 agent.refs.clear();
                 agent.live.end();
                 agent.live = Live::new();
+                agent.task_id.take()
+            } else {
+                None
+            };
+            if let Some(tid) = removed_tid {
+                agents.tasks.remove(&tid);
             }
-            targets
+            (targets, tab_ids)
         });
+        for tab_id in tab_ids {
+            evict_tab_lock(tab_id);
+        }
         for target in targets {
             Page::detach_and_evict(&target);
         }
@@ -679,9 +794,17 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
                 kept_tabs: Vec::new(),
             });
         let text = if outcome.destroyed {
-            "Done. Space closed."
+            "Done. Space closed.".to_string()
+        } else if !outcome.kept_tabs.is_empty() {
+            let kept_str = outcome
+                .kept_tabs
+                .iter()
+                .map(|id| tab_name(*id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Done. Space handed to the person (kept {kept_str}).")
         } else {
-            "Done. Space handed to the person."
+            "Done. Space handed to the person.".to_string()
         };
         return Ok(json!({
             "text": text,
@@ -788,9 +911,95 @@ fn find_human_window(
         })
 }
 
-async fn take_over(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+struct SpaceGrantRequest<'a> {
+    window: WindowHandle<BrowserWindow>,
+    space_id: u64,
+    connection: u64,
+    agent_name: String,
+    space_name: &'a str,
+    reason: String,
+}
+
+async fn request_space_grant(
+    req: SpaceGrantRequest<'_>,
+    cancel: Option<&Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<super::Entry, Error> {
     use super::{access::Level, Entry};
     use crate::browser::Grant;
+
+    let SpaceGrantRequest {
+        window,
+        space_id,
+        connection,
+        agent_name,
+        space_name,
+        reason,
+    } = req;
+    let asked = window
+        .update(cx, |this, win, cx| {
+            this.ask_claim_space(
+                space_id,
+                connection,
+                agent_name,
+                space_name.to_string(),
+                reason,
+                win,
+                cx,
+            )
+        })
+        .map_err(|_| Error::new(code::FAILED, "The browser window was closed."))?;
+    let said = match asked {
+        Some(mut heard) => loop {
+            if let Err(err) = check_cancel(cancel) {
+                window
+                    .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
+                    .ok();
+                return Err(err);
+            }
+            match heard.try_recv() {
+                Ok(Some(grant)) => break grant,
+                Ok(None) => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                Err(_) => break Grant::No,
+            }
+        },
+        None => Grant::No,
+    };
+    match said {
+        Grant::No => {
+            window
+                .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
+                .ok();
+            Err(Error::new(
+                code::REFUSED,
+                format!("The person did not let you take over their space in {space_name}."),
+            ))
+        }
+        Grant::Once => Ok(Entry::Once),
+        Grant::Always => {
+            if let Err(error) = cx.update(|cx| {
+                cx.global_mut::<Agents>()
+                    .access
+                    .set(space_id, Level::Allowed)
+            }) {
+                log::warn!("agents: could not save that a space is allowed: {error}");
+            }
+            Ok(Entry::Allowed)
+        }
+    }
+}
+
+async fn take_over(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    use super::{access::Level, Entry};
 
     let (reason, space_filter) = parse_take_over_params(params)?;
     let (claimed_user_space, has_window, agent_name) = cx.update(|cx| {
@@ -844,50 +1053,22 @@ async fn take_over(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result
         }
         Level::Allowed => Entry::Allowed,
         Level::Ask => {
-            let asked = window
-                .update(cx, |this, win, cx| {
-                    this.ask_claim_space(
-                        space_id,
-                        connection,
-                        agent_name.clone(),
-                        space_name.clone(),
-                        reason.clone(),
-                        win,
-                        cx,
-                    )
-                })
-                .map_err(|_| Error::new(code::FAILED, "The browser window was closed."))?;
-            let said = match asked {
-                Some(heard) => heard.await.unwrap_or(Grant::No),
-                None => Grant::No,
-            };
-            match said {
-                Grant::No => {
-                    window
-                        .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
-                        .ok();
-                    return Err(Error::new(
-                        code::REFUSED,
-                        format!(
-                            "The person did not let you take over their space in {space_name}."
-                        ),
-                    ));
-                }
-                Grant::Once => Entry::Once,
-                Grant::Always => {
-                    if let Err(error) = cx.update(|cx| {
-                        cx.global_mut::<Agents>()
-                            .access
-                            .set(space_id, Level::Allowed)
-                    }) {
-                        log::warn!("agents: could not save that a space is allowed: {error}");
-                    }
-                    Entry::Allowed
-                }
-            }
+            request_space_grant(
+                SpaceGrantRequest {
+                    window,
+                    space_id,
+                    connection,
+                    agent_name: agent_name.clone(),
+                    space_name: &space_name,
+                    reason,
+                },
+                cancel.as_ref(),
+                cx,
+            )
+            .await?
         }
     };
-    if let Err(err) = acting(connection, cx) {
+    if let Err(err) = acting(connection, cancel.as_ref(), cx) {
         window
             .update(cx, |this, _, cx| this.detach_pending_claim(space_id, cx))
             .ok();
@@ -992,7 +1173,12 @@ async fn take_over(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result
 /// Agents space. A space the person has not opened to agents is not there
 /// to go into; one that asks first puts the question in the agent's window
 /// and waits for what they press.
-async fn switch_space(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn switch_space(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     use super::{access::Level, Entry};
     use crate::browser::Grant;
 
@@ -1069,7 +1255,25 @@ async fn switch_space(connection: u64, params: &Value, cx: &mut AsyncApp) -> Res
                 })
                 .map_err(|_| no_window())?;
             let said = match asked {
-                Some(heard) => heard.await.unwrap_or(Grant::No),
+                Some(mut heard) => loop {
+                    if let Err(err) = check_cancel(cancel.as_ref()) {
+                        window
+                            .update(cx, |this, _, cx| {
+                                this.agent_withdraws_question(space_id, space.id, cx)
+                            })
+                            .ok();
+                        return Err(err);
+                    }
+                    match heard.try_recv() {
+                        Ok(Some(grant)) => break grant,
+                        Ok(None) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(50))
+                                .await;
+                        }
+                        Err(_) => break Grant::No,
+                    }
+                },
                 None => Grant::No,
             };
             match said {
@@ -1081,7 +1285,7 @@ async fn switch_space(connection: u64, params: &Value, cx: &mut AsyncApp) -> Res
                              them why you wanted it.",
                             space.name
                         ),
-                    ))
+                    ));
                 }
                 Grant::Once => Entry::Once,
                 Grant::Always => {
@@ -1099,7 +1303,7 @@ async fn switch_space(connection: u64, params: &Value, cx: &mut AsyncApp) -> Res
     };
     // Waiting on the person, the agent may have been stopped, or the space
     // closed to agents in Settings.
-    acting(connection, cx)?;
+    acting(connection, cancel.as_ref(), cx)?;
     let current_level = cx.update(|cx| cx.global_mut::<Agents>().access.get().level(space.id));
     if !super::may_stay(current_level, entry) {
         return Err(no_such());
@@ -1199,7 +1403,126 @@ fn web_address(params: &Value) -> Result<String, Error> {
     }
 }
 
-async fn open(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+fn parse_profile_mode(params: &Value) -> Result<Option<AgentProfileMode>, Error> {
+    let Some(mode_str) = params
+        .get("profile_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    match mode_str {
+        "ephemeral" => Ok(Some(AgentProfileMode::Ephemeral)),
+        "persistent" => Ok(Some(AgentProfileMode::Persistent)),
+        "clone_space" => {
+            let src_id = match params.get("source_space_id") {
+                Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+                Some(v) => v.as_u64(),
+                None => None,
+            }
+            .ok_or_else(|| {
+                Error::new(
+                    code::BAD_REQUEST,
+                    "`source_space_id` is required when `profile_mode` is \"clone_space\".",
+                )
+            })?;
+            Ok(Some(AgentProfileMode::CloneSpace(src_id)))
+        }
+        other => Err(Error::new(
+            code::BAD_REQUEST,
+            format!(
+                "{other:?} is not valid for `profile_mode`. Use \"ephemeral\", \"persistent\", \
+                 or \"clone_space\"."
+            ),
+        )),
+    }
+}
+
+fn attach_or_create_persistent_task(
+    connection: u64,
+    task_id: &str,
+    label: Option<String>,
+    profile: Option<String>,
+    cx: &mut App,
+) -> Result<(WindowHandle<BrowserWindow>, Option<u64>), Error> {
+    let already_mine = cx
+        .global::<Agents>()
+        .agents
+        .get(&connection)
+        .is_some_and(|a| a.task_id.as_deref() == Some(task_id));
+    if already_mine {
+        if let Some(ws) = workspace_of(connection, cx) {
+            return Ok(ws);
+        }
+    }
+    let existing = cx.global::<Agents>().tasks.get(task_id).cloned();
+    if let Some(task) = existing {
+        if let Some(other) = task.owner_connection {
+            if other != connection && cx.global::<Agents>().agents.contains_key(&other) {
+                return Err(Error::new(
+                    code::FAILED,
+                    format!("Task {task_id:?} is currently owned by another active connection."),
+                ));
+            }
+        }
+        let agent_name = cx
+            .global::<Agents>()
+            .agents
+            .get(&connection)
+            .and_then(|a| a.name.clone())
+            .unwrap_or_else(|| "An agent".to_string());
+        let reclaimed = task
+            .window
+            .update(cx, |this, _, cx| {
+                this.agent_reclaim_task_space(task.space_id, connection, agent_name, cx)
+            })
+            .unwrap_or(false);
+        if reclaimed {
+            let agents = cx.global_mut::<Agents>();
+            if let Some(t) = agents.tasks.get_mut(task_id) {
+                t.owner_connection = Some(connection);
+                t.state = TaskState::Active;
+                t.hand_off_reason = None;
+            }
+            if let Some(agent) = agents.agents.get_mut(&connection) {
+                agent.window = Some(task.window);
+                agent.space_id = Some(task.space_id);
+                agent.claimed_user_space = false;
+                agent.task_id = Some(task_id.to_string());
+                agent.refs.clear();
+            }
+            return Ok((task.window, Some(task.space_id)));
+        }
+        cx.global_mut::<Agents>().tasks.remove(task_id);
+    }
+
+    let task_label = label.unwrap_or_else(|| task_id.to_string());
+    let (window, space_id) = workspace_or_new(connection, Some(task_label.clone()), profile, cx)?;
+    if let Some(sid) = space_id {
+        let agents = cx.global_mut::<Agents>();
+        agents.tasks.insert(PersistentTask {
+            task_id: task_id.to_string(),
+            label: task_label,
+            window,
+            space_id: sid,
+            state: TaskState::Active,
+            owner_connection: Some(connection),
+            hand_off_reason: None,
+        });
+        if let Some(agent) = agents.agents.get_mut(&connection) {
+            agent.task_id = Some(task_id.to_string());
+        }
+    }
+    Ok((window, space_id))
+}
+
+async fn open(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let url = web_address(params)?;
     let new_tab = params
         .get("new_tab")
@@ -1217,14 +1540,47 @@ async fn open(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let (window, space_id) =
-        cx.update(|cx| workspace_or_new(connection, space_name, profile, cx))?;
+    let task_id = params
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let profile_mode = parse_profile_mode(params)?;
+
+    if let Some(AgentProfileMode::CloneSpace(src_id)) = &profile_mode {
+        let level = cx.update(|cx| cx.global_mut::<Agents>().access.get().level(*src_id));
+        if level != super::access::Level::Allowed {
+            return Err(Error::new(
+                code::REFUSED,
+                format!(
+                    "Cannot clone space {src_id}: that space is not allowed for agents. \
+                     Allow it in Settings › Agents first."
+                ),
+            ));
+        }
+    }
+
+    let (window, space_id) = cx.update(|cx| match task_id.as_deref() {
+        Some(tid) => attach_or_create_persistent_task(connection, tid, space_name, profile, cx),
+        None => workspace_or_new(connection, space_name, profile, cx),
+    })?;
+
+    if let (Some(mode), Some(sid)) = (profile_mode, space_id) {
+        window
+            .update(cx, |this, _, cx| {
+                this.agent_set_space_profile_mode(sid, mode, cx)
+            })
+            .map_err(|_| no_window())?
+            .map_err(failed)?;
+    }
+
     // In the tab showing, what was there before is another document.
     let before = match new_tab {
         true => None,
-        false => current_document(connection, cx).await,
+        false => current_document(connection, cancel.as_ref(), cx).await,
     };
-    acting(connection, cx)?;
+    acting(connection, cancel.as_ref(), cx)?;
     let tab = window
         .update(cx, |this, window, cx| {
             this.agent_open(space_id, &url, new_tab, window, cx)
@@ -1232,7 +1588,7 @@ async fn open(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
         .map_err(|_| no_window())?
         .ok_or_else(no_window)?;
     forget_refs(connection, tab, cx);
-    let loaded = match arrive(connection, tab, before, cx).await {
+    let loaded = match arrive(connection, tab, before, cancel.as_ref(), cx).await {
         Ok(loaded) => loaded,
         Err(error) => {
             // A tab made for a page that could not be had is no use to keep.
@@ -1249,7 +1605,12 @@ async fn open(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
     describe_tab(window, space_id, tab, "Opened", loaded, cx)
 }
 
-async fn navigate(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn navigate(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let (window, space_id) = cx
         .update(|cx| workspace_of(connection, cx))
         .ok_or_else(no_window)?;
@@ -1258,7 +1619,7 @@ async fn navigate(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
         None => Some(web_address(params)?),
         Some(_) => None,
     };
-    let ph = page_of(connection, params, cx).await?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let tab = ph.tab;
     let bridge = ph.bridge;
     let before = off_main(cx, move || {
@@ -1266,7 +1627,7 @@ async fn navigate(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
     })
     .await
     .ok();
-    acting(connection, cx)?;
+    acting(connection, cancel.as_ref(), cx)?;
     let went = window
         .update(cx, |this, window, cx| {
             let go = match (action, url.as_deref()) {
@@ -1284,26 +1645,40 @@ async fn navigate(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
             return Err(Error::new(
                 code::BAD_REQUEST,
                 "`action` is back, forward or reload.",
-            ))
+            ));
         }
         Some(false) => return Err(no_tab()),
         Some(true) => {}
     }
     bridge.bump_dirty();
     forget_refs(connection, tab, cx);
-    let loaded = arrive(connection, tab, before, cx).await?;
+    let loaded = arrive(connection, tab, before, cancel.as_ref(), cx).await?;
     bridge.bump_dirty();
     describe_tab(window, space_id, tab, "Now at", loaded, cx)
 }
 
 /// The document showing in the agent's tab, if it has a page to ask.
-async fn current_document(connection: u64, cx: &mut AsyncApp) -> Option<String> {
-    let ph = page_of(connection, &Value::Null, cx).await.ok()?;
+async fn current_document(
+    connection: u64,
+    cancel: Option<&Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Option<String> {
+    let ph = page_of(connection, &Value::Null, cancel, cx).await.ok()?;
     off_main(cx, move || {
         attach(&ph.target, ph.ffi)?.document().map_err(failed)
     })
     .await
     .ok()
+}
+
+/// Maps an error string from `Page::wait_cancellable` / `Page::wait_for_function`
+/// into an `Error`, preserving `code::REFUSED` on cancellation.
+fn wait_error(message: String) -> Error {
+    if message.eq_ignore_ascii_case("cancelled.") || message == "Cancelled" {
+        cancelled_error()
+    } else {
+        failed(message)
+    }
 }
 
 /// Waits for a tab to have gone where it was sent and loaded: a document
@@ -1313,17 +1688,21 @@ async fn arrive(
     connection: u64,
     tab: u64,
     before: Option<String>,
+    cancel: Option<&Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<bool, Error> {
     let params = json!({ "tab": tab_name(tab) });
-    let ph = page_of(connection, &params, cx).await?;
+    let ph = page_of(connection, &params, cancel, cx).await?;
+    let cancel_bg = cancel.cloned();
     off_main(cx, move || {
+        check_cancel(cancel_bg.as_ref())?;
         let page = attach(&ph.target, ph.ffi)?;
         let until = std::time::Instant::now() + LOAD;
         // Going back within a page changes no document, so this only waits
         // a little for one.
         let change_by = std::time::Instant::now() + Duration::from_secs(3);
         while let Some(before) = &before {
+            check_cancel(cancel_bg.as_ref())?;
             let moved = page.document().is_ok_and(|now| &now != before);
             if moved || std::time::Instant::now() >= change_by {
                 break;
@@ -1331,7 +1710,9 @@ async fn arrive(
             std::thread::sleep(Duration::from_millis(50));
         }
         let left = until.saturating_duration_since(std::time::Instant::now());
-        let loaded = page.wait(Wait::Arrival, "", left).map_err(failed)?;
+        let loaded = page
+            .wait_cancellable(Wait::Arrival, "", left, cancel_bg.as_ref())
+            .map_err(wait_error)?;
         // Chromium shows a page of its own where one could not be had. That
         // is no page to act on: say why instead.
         if page
@@ -1458,6 +1839,7 @@ fn close_tab(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value
         .map_err(|_| no_window())?
         .ok_or_else(no_tab)?;
     forget_refs(connection, closed, cx);
+    evict_tab_lock(closed);
     Ok(json!({ "text": format!("Closed {}.", tab_name(closed)) }))
 }
 
@@ -1473,13 +1855,18 @@ struct PageHandle {
 
 /// The tab a call is about and its page's DevTools target, once the page
 /// has one: a tab that was just opened, or was asleep, takes a moment.
-async fn page_of(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<PageHandle, Error> {
+async fn page_of(
+    connection: u64,
+    params: &Value,
+    cancel: Option<&Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<PageHandle, Error> {
     let (window, space_id) = cx
         .update(|cx| workspace_of(connection, cx))
         .ok_or_else(no_window)?;
     let named = named_tab(params)?;
     for _ in 0..TARGET_TRIES {
-        acting(connection, cx)?;
+        acting(connection, cancel, cx)?;
         let found = window
             .update(cx, |this, window, cx| {
                 let tab = this.agent_tab(space_id, named)?;
@@ -1631,35 +2018,151 @@ fn forget_if_stale<T>(
     outcome
 }
 
+fn snapshot_space_tabs(connection: u64, cx: &mut AsyncApp) -> Vec<u64> {
+    cx.update(|cx| {
+        let Some((window, space_id)) = workspace_of(connection, cx) else {
+            return Vec::new();
+        };
+        window
+            .read(cx)
+            .ok()
+            .map(|this| this.agent_tab_ids(space_id))
+            .unwrap_or_default()
+    })
+}
+
+async fn collect_action_receipt(
+    connection: u64,
+    target: &str,
+    before_tabs: &[u64],
+    may_spawn_popup: bool,
+    cx: &mut AsyncApp,
+) -> Option<(Value, String)> {
+    let mut new_ids: Vec<u64> = snapshot_space_tabs(connection, cx)
+        .into_iter()
+        .filter(|id| !before_tabs.contains(id))
+        .collect();
+    let mut dialog = Page::cached_pending_dialog(target);
+
+    if may_spawn_popup && new_ids.is_empty() && dialog.is_none() {
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+        new_ids = snapshot_space_tabs(connection, cx)
+            .into_iter()
+            .filter(|id| !before_tabs.contains(id))
+            .collect();
+        dialog = Page::cached_pending_dialog(target);
+    }
+
+    if new_ids.is_empty() && dialog.is_none() {
+        return None;
+    }
+
+    let popups: Vec<Value> = if new_ids.is_empty() {
+        Vec::new()
+    } else {
+        cx.update(|cx| {
+            let Some((window, space_id)) = workspace_of(connection, cx) else {
+                return Vec::new();
+            };
+            let listed = window
+                .update(cx, |this, _, cx| this.agent_tabs(space_id, cx))
+                .unwrap_or_default();
+            new_ids
+                .iter()
+                .map(|id| {
+                    if let Some(tab) = listed.iter().find(|t| t.id == *id) {
+                        json!({
+                            "id": tab_name(*id),
+                            "url": tab.url,
+                            "title": tab.title,
+                        })
+                    } else {
+                        json!({
+                            "id": tab_name(*id),
+                            "url": "",
+                            "title": "",
+                        })
+                    }
+                })
+                .collect()
+        })
+    };
+
+    let mut note = String::new();
+    if !popups.is_empty() {
+        let ids: Vec<&str> = popups
+            .iter()
+            .filter_map(|p| p.get("id").and_then(Value::as_str))
+            .collect();
+        note.push_str(&format!(" Opened popup: {}.", ids.join(", ")));
+    }
+    if let Some(ref dlg) = dialog {
+        let kind = dlg["type"].as_str().unwrap_or("dialog");
+        let msg = dlg["message"].as_str().unwrap_or_default();
+        note.push_str(&format!(
+            " [Open {kind} dialog: {msg:?} — call `dialog` to accept or dismiss it.]"
+        ));
+    }
+
+    let receipt = json!({
+        "popups": popups,
+        "dialog": dialog,
+    });
+    Some((receipt, note))
+}
+
 async fn with_optional_snapshot(
     connection: u64,
     tab: u64,
     params: &Value,
-    text: String,
+    mut text: String,
+    receipt: Option<(Value, String)>,
+    cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
+    let receipt_val = if let Some((val, note)) = receipt {
+        text.push_str(&note);
+        Some(val)
+    } else {
+        None
+    };
     let wants_snapshot = params
         .get("then_snapshot")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if !wants_snapshot {
-        return Ok(json!({ "text": text }));
+    let mut out = if !wants_snapshot {
+        json!({ "text": text })
+    } else {
+        let snap = snapshot(connection, &json!({ "tab": tab_name(tab) }), cancel, cx).await?;
+        let snap_text = snap["text"].as_str().unwrap_or_default();
+        json!({
+            "text": format!("{text}\n\n{snap_text}"),
+            "snapshot": snap_text,
+        })
+    };
+    if let Some(val) = receipt_val {
+        out["receipt"] = val;
     }
-    let snap = snapshot(connection, &json!({ "tab": tab_name(tab) }), cx).await?;
-    let snap_text = snap["text"].as_str().unwrap_or_default();
-    Ok(json!({
-        "text": format!("{text}\n\n{snap_text}"),
-        "snapshot": snap_text,
-    }))
+    Ok(out)
 }
 
-async fn snapshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
-    let ph = page_of(connection, params, cx).await?;
-    let tab = ph.tab;
-    let target = ph.target;
-    let ffi = ph.ffi;
-    let bridge = ph.bridge;
-    let live = acting_on(connection, tab, cx)?;
+struct ParsedSnapshotArgs {
+    interactive: bool,
+    diff: bool,
+    selector: Option<String>,
+    scope: Scope,
+    root_lookup: Option<(String, RefTarget, String)>,
+    cache_key: SnapshotCacheKey,
+}
+
+fn parse_snapshot_args(
+    connection: u64,
+    tab: u64,
+    params: &Value,
+    cx: &mut AsyncApp,
+) -> Result<ParsedSnapshotArgs, Error> {
     let interactive = params
         .get("interactive")
         .and_then(Value::as_bool)
@@ -1688,7 +2191,7 @@ async fn snapshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
             return Err(Error::new(
                 code::BAD_REQUEST,
                 "`scope` is viewport, full or subtree.",
-            ))
+            ));
         }
     };
     let root_lookup = match root_ref {
@@ -1717,144 +2220,72 @@ async fn snapshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
             "`root` or `selector` is required when `scope` is \"subtree\".",
         ));
     }
+    let cache_key: SnapshotCacheKey = (interactive, scope, selector.clone(), root_ref);
+    Ok(ParsedSnapshotArgs {
+        interactive,
+        diff,
+        selector,
+        scope,
+        root_lookup,
+        cache_key,
+    })
+}
 
-    let cache_key: SnapshotCacheKey = (interactive, scope, selector.clone(), root_ref.clone());
-    let epoch = bridge.dirty_epoch();
-
-    // CACHE HIT (< 1-2ms, zero CDP, zero IPC): unchanged dirty epoch & same view params.
-    if epoch > 0 {
-        let hit = cx.update(|cx| {
-            let agent = cx.global::<Agents>().agents.get(&connection)?;
-            let refs = agent.refs.get(&tab)?;
-            if refs.cached_epoch == epoch && refs.cached_key.as_ref() == Some(&cache_key) {
-                Some((
-                    refs.cached_heading.clone(),
-                    refs.last_text.clone(),
-                    refs.nodes.len(),
-                ))
-            } else {
-                None
-            }
-        });
-        if let Some((heading, last_text, ref_count)) = hit {
-            if Page::cached_pending_dialog(&target).is_none() {
-                let body = if diff {
-                    "(no changes since last snapshot)\n".to_string()
-                } else {
-                    last_text
-                };
-                let text = format!("{heading}\n\n{body}");
-                return Ok(json!({
-                    "text": text,
-                    "tab": tab_name(tab),
-                    "refs": ref_count,
-                }));
-            }
-        }
+fn try_snapshot_cache_hit(
+    connection: u64,
+    tab: u64,
+    target: &str,
+    epoch: u64,
+    cache_key: &SnapshotCacheKey,
+    diff: bool,
+    cx: &mut AsyncApp,
+) -> Option<Value> {
+    if epoch == 0 || Page::cached_pending_dialog(target).is_some() {
+        return None;
     }
-
-    let prev_state = cx.update(|cx| {
+    let (heading, last_text, ref_count) = cx.update(|cx| {
         let agent = cx.global::<Agents>().agents.get(&connection)?;
         let refs = agent.refs.get(&tab)?;
-        Some((
-            refs.document.clone(),
-            refs.node_to_ref.clone(),
-            refs.renderer_refs.clone(),
-            refs.next_ref,
-            refs.last_text.clone(),
-        ))
-    });
-
-    let root_renderer = root_lookup.as_ref().and_then(|(_, t, _)| match t {
-        RefTarget::Renderer {
-            frame_id, node_id, ..
-        } => Some((frame_id.clone(), *node_id)),
-        RefTarget::Cdp { .. } => None,
-    });
-    let root_cdp_node = root_lookup.as_ref().and_then(|(_, t, _)| match t {
-        RefTarget::Cdp { node, .. } => Some(*node),
-        RefTarget::Renderer { .. } => None,
-    });
-    let allow_renderer_fast = root_cdp_node.is_none();
-
-    let bridge_bg = Arc::clone(&bridge);
-    let outcome = off_main(cx, move || {
-        let page = attach_to_act(&target, ffi, &live)?;
-        if let Some((ref doc, _, ref rname)) = root_lookup {
-            check_document(&page, doc, rname)?;
+        if refs.cached_epoch == epoch && refs.cached_key.as_ref() == Some(cache_key) {
+            Some((
+                refs.cached_heading.clone(),
+                refs.last_text.clone(),
+                refs.nodes.len(),
+            ))
+        } else {
+            None
         }
-        // Only wait for load if the event pump sees the document is still loading.
-        if page.is_loading() {
-            page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
-        }
-        let current_doc = page.cached_loader_id().or_else(|| page.document().ok());
-        let (prev_cdp_map, prev_renderer_map, next_ref_start, prev_text) = match prev_state {
-            Some((prev_doc, cdp_map, renderer_map, next_ref, text))
-                if current_doc.as_deref() == Some(prev_doc.as_str()) =>
-            {
-                (Some(cdp_map), Some(renderer_map), next_ref, Some(text))
-            }
-            _ => (None, None, 1, None),
-        };
+    })?;
+    let body = if diff {
+        "(no changes since last snapshot)\n".to_string()
+    } else {
+        last_text
+    };
+    Some(json!({
+        "text": format!("{heading}\n\n{body}"),
+        "tab": tab_name(tab),
+        "refs": ref_count,
+    }))
+}
 
-        if allow_renderer_fast {
-            let mut epoch_before = bridge_bg.dirty_epoch();
-            if epoch_before == 0 {
-                epoch_before = bridge_bg.bump_dirty();
-            }
-            if let Ok(result) = page.snapshot_fast(
-                &bridge_bg,
-                interactive,
-                scope,
-                selector.as_deref(),
-                root_renderer,
-                prev_renderer_map.as_ref(),
-                next_ref_start,
-            ) {
-                let valid_epoch = if bridge_bg.dirty_epoch() == epoch_before {
-                    epoch_before
-                } else {
-                    0
-                };
-                return Ok((
-                    result,
-                    prev_cdp_map,
-                    prev_renderer_map,
-                    prev_text,
-                    true,
-                    valid_epoch,
-                ));
-            }
-        }
+struct SnapshotRefTables {
+    nodes: HashMap<String, RefEntry>,
+    node_to_ref: HashMap<i64, String>,
+    renderer_refs: HashMap<(String, u32), String>,
+}
 
-        // Seamless CDP fallback when renderer context is not ready or root ref is CDP.
-        page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
-        let result = page
-            .snapshot_scoped_with_refs(
-                interactive,
-                scope,
-                selector.as_deref(),
-                root_cdp_node,
-                prev_cdp_map.as_ref(),
-                next_ref_start,
-            )
-            .map_err(failed)?;
-        Ok((result, prev_cdp_map, prev_renderer_map, prev_text, false, 0))
-    })
-    .await;
-    let (result, prev_cdp_map, prev_renderer_map, prev_text, used_renderer, cached_epoch) =
-        forget_if_stale(connection, tab, outcome, cx)?;
-
-    let mut node_to_ref = prev_cdp_map.unwrap_or_default();
-    let mut renderer_refs = prev_renderer_map.unwrap_or_default();
-    let nodes: HashMap<String, RefEntry> = result
-        .snapshot
-        .refs
+fn build_snapshot_ref_tables(
+    refs: &[snapshot::Ref],
+    mut node_to_ref: HashMap<i64, String>,
+    mut renderer_refs: HashMap<(String, u32), String>,
+) -> SnapshotRefTables {
+    let nodes: HashMap<String, RefEntry> = refs
         .iter()
         .map(|found| {
-            let called = match found.name.is_empty() {
-                true => format!("the {} {}", found.role, found.id),
-                false => format!("the {} \"{}\"", found.role, found.name),
+            let called = if found.name.is_empty() {
+                format!("the {} {}", found.role, found.id)
+            } else {
+                format!("the {} \"{}\"", found.role, found.name)
             };
             let target = if let Some((ref frame_id, node_id)) = found.renderer_ref {
                 renderer_refs.insert((frame_id.clone(), node_id), found.id.clone());
@@ -1873,27 +2304,210 @@ async fn snapshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
             (found.id.clone(), RefEntry { called, target })
         })
         .collect();
-    let full_text = result.snapshot.text;
-    let body = if diff {
-        if let Some(ref prev) = prev_text {
-            snapshot::diff_snapshots(prev, &full_text)
-        } else {
-            full_text.clone()
+    SnapshotRefTables {
+        nodes,
+        node_to_ref,
+        renderer_refs,
+    }
+}
+
+struct PrevSnapshotState {
+    document: String,
+    cdp_map: HashMap<i64, String>,
+    renderer_map: HashMap<(String, u32), String>,
+    next_ref: usize,
+    last_text: String,
+}
+
+struct SnapshotCaptureJob {
+    target: String,
+    ffi: Option<Arc<DevToolsFfi>>,
+    bridge: Arc<RendererBridge>,
+    live: Live,
+    interactive: bool,
+    scope: Scope,
+    selector: Option<String>,
+    root_lookup: Option<(String, RefTarget, String)>,
+    prev_state: Option<PrevSnapshotState>,
+}
+
+struct SnapshotCaptureOutcome {
+    result: super::page::SnapshotResult,
+    prev_cdp_map: Option<HashMap<i64, String>>,
+    prev_renderer_map: Option<HashMap<(String, u32), String>>,
+    prev_text: Option<String>,
+    used_renderer: bool,
+    cached_epoch: u64,
+}
+
+fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureOutcome, Error> {
+    let root_renderer = job.root_lookup.as_ref().and_then(|(_, t, _)| match t {
+        RefTarget::Renderer {
+            frame_id, node_id, ..
+        } => Some((frame_id.clone(), *node_id)),
+        RefTarget::Cdp { .. } => None,
+    });
+    let root_cdp_node = job.root_lookup.as_ref().and_then(|(_, t, _)| match t {
+        RefTarget::Cdp { node, .. } => Some(*node),
+        RefTarget::Renderer { .. } => None,
+    });
+    let page = attach_to_act(&job.target, job.ffi, &job.live)?;
+    if let Some((ref doc, _, ref rname)) = job.root_lookup {
+        check_document(&page, doc, rname)?;
+    }
+    // Only wait for load if the event pump sees the document is still loading.
+    if page.is_loading() {
+        page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
+    }
+    let current_doc = page.cached_loader_id().or_else(|| page.document().ok());
+    let (prev_cdp_map, prev_renderer_map, next_ref_start, prev_text) = match job.prev_state {
+        Some(prev) if current_doc.as_deref() == Some(prev.document.as_str()) => (
+            Some(prev.cdp_map),
+            Some(prev.renderer_map),
+            prev.next_ref,
+            Some(prev.last_text),
+        ),
+        _ => (None, None, 1, None),
+    };
+
+    if root_cdp_node.is_none() {
+        let mut epoch_before = job.bridge.dirty_epoch();
+        if epoch_before == 0 {
+            epoch_before = job.bridge.bump_dirty();
         }
+        if let Ok(result) = page.snapshot_fast(
+            &job.bridge,
+            job.interactive,
+            job.scope,
+            job.selector.as_deref(),
+            root_renderer,
+            prev_renderer_map.as_ref(),
+            next_ref_start,
+        ) {
+            let valid_epoch = if job.bridge.dirty_epoch() == epoch_before {
+                epoch_before
+            } else {
+                0
+            };
+            return Ok(SnapshotCaptureOutcome {
+                result,
+                prev_cdp_map,
+                prev_renderer_map,
+                prev_text,
+                used_renderer: true,
+                cached_epoch: valid_epoch,
+            });
+        }
+    }
+
+    // Seamless CDP fallback when renderer context is not ready or root ref is CDP.
+    page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
+    let result = page
+        .snapshot_scoped_with_refs(
+            job.interactive,
+            job.scope,
+            job.selector.as_deref(),
+            root_cdp_node,
+            prev_cdp_map.as_ref(),
+            next_ref_start,
+        )
+        .map_err(failed)?;
+    Ok(SnapshotCaptureOutcome {
+        result,
+        prev_cdp_map,
+        prev_renderer_map,
+        prev_text,
+        used_renderer: false,
+        cached_epoch: 0,
+    })
+}
+
+async fn snapshot(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let tab = ph.tab;
+    let target = ph.target;
+    let ffi = ph.ffi;
+    let bridge = ph.bridge;
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
+    let args = parse_snapshot_args(connection, tab, params, cx)?;
+
+    let epoch = bridge.dirty_epoch();
+    if let Some(cached) = try_snapshot_cache_hit(
+        connection,
+        tab,
+        &target,
+        epoch,
+        &args.cache_key,
+        args.diff,
+        cx,
+    ) {
+        return Ok(cached);
+    }
+
+    let prev_state = cx.update(|cx| {
+        let agent = cx.global::<Agents>().agents.get(&connection)?;
+        let refs = agent.refs.get(&tab)?;
+        Some(PrevSnapshotState {
+            document: refs.document.clone(),
+            cdp_map: refs.node_to_ref.clone(),
+            renderer_map: refs.renderer_refs.clone(),
+            next_ref: refs.next_ref,
+            last_text: refs.last_text.clone(),
+        })
+    });
+
+    let job = SnapshotCaptureJob {
+        target,
+        ffi,
+        bridge,
+        live,
+        interactive: args.interactive,
+        scope: args.scope,
+        selector: args.selector,
+        root_lookup: args.root_lookup,
+        prev_state,
+    };
+    let outcome = off_main(cx, move || capture_snapshot_off_main(job)).await;
+    let captured = forget_if_stale(connection, tab, outcome, cx)?;
+
+    let SnapshotRefTables {
+        nodes,
+        node_to_ref,
+        renderer_refs,
+    } = build_snapshot_ref_tables(
+        &captured.result.snapshot.refs,
+        captured.prev_cdp_map.unwrap_or_default(),
+        captured.prev_renderer_map.unwrap_or_default(),
+    );
+    let full_text = captured.result.snapshot.text;
+    let body = if args.diff {
+        captured
+            .prev_text
+            .as_deref()
+            .map(|prev| snapshot::diff_snapshots(prev, &full_text))
+            .unwrap_or_else(|| full_text.clone())
     } else {
         full_text.clone()
     };
-    let heading = format!("{}\n{}", result.title, result.url);
+    let heading = format!("{}\n{}", captured.result.title, captured.result.url);
+    let cache_key = args.cache_key;
+    let used_renderer = captured.used_renderer;
+    let cached_epoch = captured.cached_epoch;
     cx.update(|cx| {
         if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
             agent.refs.insert(
                 tab,
                 TabRefs {
-                    document: result.document,
+                    document: captured.result.document,
                     nodes,
                     node_to_ref,
                     renderer_refs,
-                    next_ref: result.next_ref,
+                    next_ref: captured.result.next_ref,
                     last_text: full_text,
                     cached_epoch: if used_renderer { cached_epoch } else { 0 },
                     cached_key: if used_renderer && cached_epoch > 0 {
@@ -1907,7 +2521,7 @@ async fn snapshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
         }
     });
     let mut text = format!("{heading}\n\n{body}");
-    if let Some(ref dlg) = result.dialog {
+    if let Some(ref dlg) = captured.result.dialog {
         let kind = dlg["type"].as_str().unwrap_or("dialog");
         let msg = dlg["message"].as_str().unwrap_or_default();
         text.push_str(&format!(
@@ -1917,9 +2531,9 @@ async fn snapshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
     let mut out = json!({
         "text": text,
         "tab": tab_name(tab),
-        "refs": result.snapshot.refs.len(),
+        "refs": captured.result.snapshot.refs.len(),
     });
-    if let Some(dialog) = result.dialog {
+    if let Some(dialog) = captured.result.dialog {
         out["dialog"] = dialog;
     }
     Ok(out)
@@ -1931,7 +2545,7 @@ struct ElementTarget {
     ffi: Option<Arc<DevToolsFfi>>,
     bridge: Arc<RendererBridge>,
     webview: Entity<Webview>,
-    document: String,
+    document: Option<String>,
     ref_target: RefTarget,
     called: String,
     ref_name: String,
@@ -1942,6 +2556,7 @@ struct ElementTarget {
 async fn element(
     connection: u64,
     params: &Value,
+    cancel: Option<&Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<ElementTarget, Error> {
     let name = params
@@ -1955,7 +2570,7 @@ async fn element(
         })?
         .trim_start_matches('@')
         .to_string();
-    let ph = page_of(connection, params, cx).await?;
+    let ph = page_of(connection, params, cancel, cx).await?;
     let tab = ph.tab;
     let known = cx.update(|cx| {
         let agent = cx.global::<Agents>().agents.get(&connection)?;
@@ -1970,7 +2585,9 @@ async fn element(
     let Some((document, ref_target, called)) = known else {
         return Err(Error::new(
             code::STALE_REF,
-            format!("There is no ref {name} from your latest snapshot of this tab. Take a snapshot first."),
+            format!(
+                "There is no ref {name} from your latest snapshot of this tab. Take a snapshot first."
+            ),
         ));
     };
     Ok(ElementTarget {
@@ -1979,18 +2596,194 @@ async fn element(
         ffi: ph.ffi,
         bridge: ph.bridge,
         webview: ph.webview,
-        document,
+        document: Some(document),
         ref_target,
         called,
         ref_name: name,
     })
 }
 
-async fn click(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
-    let el = element(connection, params, cx).await?;
+fn format_ambiguous_locator_error(locator: &str, resp: &Value) -> Error {
+    let count = resp["count"].as_u64().unwrap_or(0);
+    let names: Vec<String> = resp["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let role = c["role"].as_str().unwrap_or("element");
+            let name = c["name"].as_str().unwrap_or_default();
+            if name.is_empty() {
+                role.to_string()
+            } else {
+                format!("{role} \"{name}\"")
+            }
+        })
+        .collect();
+    let detail = if names.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", names.join(", "))
+    };
+    Error::new(
+        code::FAILED,
+        format!(
+            "Ambiguous locator {locator:?}: matched {count} elements{detail}. \
+             Pass `nth` or narrow the locator."
+        ),
+    )
+}
+
+fn interpret_renderer_locate_response(
+    page: &Page,
+    locator: &str,
+    resp: &Value,
+) -> Result<(RefTarget, String), Error> {
+    if resp["ok"].as_bool() == Some(true) {
+        let frame_id = resp["frame_id"].as_str().unwrap_or("main").to_string();
+        let node_id = resp["node_id"]
+            .as_u64()
+            .ok_or_else(|| failed("Renderer locate returned no node_id.".into()))?
+            as u32;
+        let ox = resp["frame_offset"]["x"].as_f64().unwrap_or(0.0);
+        let oy = resp["frame_offset"]["y"].as_f64().unwrap_or(0.0);
+        let role = resp["role"].as_str().unwrap_or("element");
+        let name = resp["name"].as_str().unwrap_or_default();
+        let called = if name.is_empty() {
+            format!("the {role} matching {locator:?}")
+        } else {
+            format!("the {role} \"{name}\"")
+        };
+        return Ok((
+            RefTarget::Renderer {
+                frame_id,
+                node_id,
+                frame_offset: (ox, oy),
+            },
+            called,
+        ));
+    }
+    match resp["code"].as_str() {
+        Some("ambiguous") => Err(format_ambiguous_locator_error(locator, resp)),
+        Some("not_found") => {
+            if let Ok(Some(node)) = page.locate_via_cdp_pierce(locator) {
+                return Ok((
+                    RefTarget::Cdp {
+                        node,
+                        child_session: None,
+                    },
+                    format!("the element matching {locator:?}"),
+                ));
+            }
+            let msg = resp["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("No element matched locator {locator:?}."));
+            Err(Error::new(code::FAILED, msg))
+        }
+        _ => {
+            let msg = resp["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Invalid locator {locator:?}."));
+            Err(Error::new(code::BAD_REQUEST, msg))
+        }
+    }
+}
+
+/// Resolves an element by either `ref` (from `snapshot`) or direct semantic
+/// `locator` (`text=...`, `role:...`, `css:...`, `href:...`) with renderer-first
+/// lookup and Closed Shadow DOM CDP pierce fallback.
+async fn resolve_element(
+    connection: u64,
+    params: &Value,
+    cancel: Option<&Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<ElementTarget, Error> {
+    if params
+        .get("ref")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return element(connection, params, cancel, cx).await;
+    }
+    let locator = params
+        .get("locator")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "Provide either `ref` (from `snapshot`, such as e12) or `locator`.",
+            )
+        })?
+        .to_string();
+    let nth =
+        match params.get("nth") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                Error::new(code::BAD_REQUEST, "`nth` must be a non-negative integer.")
+            })? as usize),
+        };
+    let strict = params
+        .get("strict")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let ph = page_of(connection, params, cancel, cx).await?;
+    let tab = ph.tab;
+    let target = ph.target.clone();
+    let ffi = ph.ffi.clone();
+    let bridge = Arc::clone(&ph.bridge);
+    let live = acting_on(connection, tab, cancel, cx)?;
+    let loc_bg = locator.clone();
+
+    let (ref_target, called) = off_main(cx, move || {
+        let page = attach_to_act(&target, ffi, &live)?;
+        match page.locate_in_renderer(&bridge, &loc_bg, nth, strict) {
+            Ok(resp) => interpret_renderer_locate_response(&page, &loc_bg, &resp),
+            Err(err) => {
+                if let Ok(Some(node)) = page.locate_via_cdp_pierce(&loc_bg) {
+                    return Ok((
+                        RefTarget::Cdp {
+                            node,
+                            child_session: None,
+                        },
+                        format!("the element matching {loc_bg:?}"),
+                    ));
+                }
+                Err(trouble(err))
+            }
+        }
+    })
+    .await?;
+
+    Ok(ElementTarget {
+        tab,
+        target: ph.target,
+        ffi: ph.ffi,
+        bridge: ph.bridge,
+        webview: ph.webview,
+        document: None,
+        ref_target,
+        called,
+        ref_name: locator,
+    })
+}
+
+async fn click(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let el = resolve_element(connection, params, cancel.as_ref(), cx).await?;
     let tab = el.tab;
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
     let name = el.called;
     let bridge = Arc::clone(&el.bridge);
+    let target_for_receipt = el.target.clone();
     let button = match params.get("button").and_then(Value::as_str) {
         Some("right") => "right",
         Some("middle") => "middle",
@@ -2004,10 +2797,13 @@ async fn click(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
         .get("force")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let live = acting_on(connection, tab, cx)?;
+    let before_tabs = snapshot_space_tabs(connection, cx);
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let outcome = off_main(cx, move || {
         let page = attach_to_act(&el.target, el.ffi, &live)?;
-        check_document(&page, &el.document, &el.ref_name)?;
+        if let Some(ref doc) = el.document {
+            check_document(&page, doc, &el.ref_name)?;
+        }
         match el.ref_target {
             RefTarget::Renderer {
                 frame_id,
@@ -2036,14 +2832,21 @@ async fn click(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
     let (x, y, went) = forget_if_stale(connection, tab, outcome, cx)?;
     bridge.bump_dirty();
     points(connection, (x, y), true, cx);
+    let receipt =
+        collect_action_receipt(connection, &target_for_receipt, &before_tabs, true, cx).await;
     let text = match went {
         Some(to) => format!("Clicked {name}. The page went to {to}. Take a new snapshot."),
         None => format!("Clicked {name}. Take a new snapshot to see what changed."),
     };
-    with_optional_snapshot(connection, tab, params, text, cx).await
+    with_optional_snapshot(connection, tab, params, text, receipt, cancel, cx).await
 }
 
-async fn type_text(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn type_text(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let text = params
         .get("text")
         .and_then(Value::as_str)
@@ -2057,34 +2860,43 @@ async fn type_text(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result
         .get("submit")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let (tab, target, ffi, bridge, doc_check, ref_target, name) = match params.get("ref") {
-        Some(_) => {
-            let el = element(connection, params, cx).await?;
-            (
-                el.tab,
-                el.target,
-                el.ffi,
-                el.bridge,
-                Some((el.document, el.ref_name)),
-                Some(el.ref_target),
-                el.called,
-            )
-        }
-        None => {
-            let ph = page_of(connection, params, cx).await?;
-            (
-                ph.tab,
-                ph.target,
-                ph.ffi,
-                ph.bridge,
-                None,
-                None,
-                "what has the keyboard".to_string(),
-            )
-        }
+    let has_target = params
+        .get("ref")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || params
+            .get("locator")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    let (tab, target, ffi, bridge, doc_check, ref_target, name) = if has_target {
+        let el = resolve_element(connection, params, cancel.as_ref(), cx).await?;
+        (
+            el.tab,
+            el.target,
+            el.ffi,
+            el.bridge,
+            el.document.map(|doc| (doc, el.ref_name)),
+            Some(el.ref_target),
+            el.called,
+        )
+    } else {
+        let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+        (
+            ph.tab,
+            ph.target,
+            ph.ffi,
+            ph.bridge,
+            None,
+            None,
+            "what has the keyboard".to_string(),
+        )
     };
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
     let bridge_after = Arc::clone(&bridge);
-    let live = acting_on(connection, tab, cx)?;
+    let target_for_receipt = target.clone();
+    let before_tabs = snapshot_space_tabs(connection, cx);
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let outcome = off_main(cx, move || {
         let page = attach_to_act(&target, ffi, &live)?;
         if let Some((ref doc, ref rname)) = doc_check {
@@ -2123,10 +2935,12 @@ async fn type_text(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result
     if let Some(at) = at {
         points(connection, at, false, cx);
     }
+    let receipt =
+        collect_action_receipt(connection, &target_for_receipt, &before_tabs, submit, cx).await;
     let then = if submit { ", and pressed Enter" } else { "" };
     let went = went.map_or(String::new(), |to| format!(" The page went to {to}."));
     let msg = format!("Typed into {name}{then}.{went}");
-    with_optional_snapshot(connection, tab, params, msg, cx).await
+    with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
 }
 
 fn parse_press_params(params: &Value) -> Result<(String, Vec<String>, String), Error> {
@@ -2155,7 +2969,7 @@ fn parse_press_params(params: &Value) -> Result<(String, Vec<String>, String), E
             return Err(Error::new(
                 code::BAD_REQUEST,
                 format!("{other} is not valid for `action`. Use \"press\", \"down\", or \"up\"."),
-            ))
+            ));
         }
     };
     let (key, modifiers) = parse_key_combo(raw_key, &raw_modifiers);
@@ -2170,12 +2984,21 @@ fn parse_press_params(params: &Value) -> Result<(String, Vec<String>, String), E
     Ok((key, modifiers, action))
 }
 
-async fn press(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn press(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let (key, modifiers, action) = parse_press_params(params)?;
-    let ph = page_of(connection, params, cx).await?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let tab = ph.tab;
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
     let bridge = ph.bridge;
-    let live = acting_on(connection, tab, cx)?;
+    let target_for_receipt = ph.target.clone();
+    let before_tabs = snapshot_space_tabs(connection, cx);
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let pressed = key.clone();
     let action_label = action.clone();
     let went = off_main(cx, move || {
@@ -2191,6 +3014,8 @@ async fn press(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
     })
     .await?;
     bridge.bump_dirty();
+    let receipt =
+        collect_action_receipt(connection, &target_for_receipt, &before_tabs, true, cx).await;
     let went = went.map_or(String::new(), |to| format!(" The page went to {to}."));
     let verb = match action_label.as_str() {
         "down" => "Held down",
@@ -2198,7 +3023,7 @@ async fn press(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
         _ => "Pressed",
     };
     let msg = format!("{verb} {pressed}.{went}");
-    with_optional_snapshot(connection, tab, params, msg, cx).await
+    with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
 }
 
 /// Whether a key and what is held with it are the browser's to act on, not
@@ -2218,13 +3043,20 @@ fn is_browser_shortcut(key: &str, modifiers: &[String]) -> bool {
     command || (control && switches)
 }
 
-async fn scroll(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn scroll(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     if params.get("ref").is_some() {
-        let el = element(connection, params, cx).await?;
+        let el = element(connection, params, cancel.as_ref(), cx).await?;
         let tab = el.tab;
+        let tab_mutex = tab_lock(tab);
+        let _tab_guard = tab_mutex.lock().await;
         let name = el.called;
         let bridge = Arc::clone(&el.bridge);
-        let live = acting_on(connection, tab, cx)?;
+        let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
         if let Some(direction) = params.get("direction").and_then(Value::as_str) {
             let amount = params.get("amount").and_then(Value::as_f64).unwrap_or(600.);
             let (dx, dy) = match direction {
@@ -2235,7 +3067,9 @@ async fn scroll(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Va
             };
             let outcome = off_main(cx, move || {
                 let page = attach_to_act(&el.target, el.ffi, &live)?;
-                check_document(&page, &el.document, &el.ref_name)?;
+                if let Some(ref doc) = el.document {
+                    check_document(&page, doc, &el.ref_name)?;
+                }
                 let at = match el.ref_target {
                     RefTarget::Renderer {
                         frame_id,
@@ -2262,11 +3096,13 @@ async fn scroll(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Va
             points(connection, at, false, cx);
             bridge.bump_dirty();
             let msg = format!("Scrolled {name} {direction} by {amount} pixels.");
-            return with_optional_snapshot(connection, tab, params, msg, cx).await;
+            return with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await;
         }
         let outcome = off_main(cx, move || {
             let page = attach_to_act(&el.target, el.ffi, &live)?;
-            check_document(&page, &el.document, &el.ref_name)?;
+            if let Some(ref doc) = el.document {
+                check_document(&page, doc, &el.ref_name)?;
+            }
             match el.ref_target {
                 RefTarget::Renderer {
                     frame_id, node_id, ..
@@ -2285,7 +3121,7 @@ async fn scroll(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Va
         forget_if_stale(connection, tab, outcome, cx)?;
         bridge.bump_dirty();
         let msg = format!("Scrolled to {name}.");
-        return with_optional_snapshot(connection, tab, params, msg, cx).await;
+        return with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await;
     }
     let amount = params.get("amount").and_then(Value::as_f64).unwrap_or(600.);
     let direction = params
@@ -2298,10 +3134,12 @@ async fn scroll(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Va
         "right" => (amount, 0.),
         _ => (0., amount),
     };
-    let ph = page_of(connection, params, cx).await?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let tab = ph.tab;
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
     let bridge = ph.bridge;
-    let live = acting_on(connection, tab, cx)?;
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     off_main(cx, move || {
         attach_to_act(&ph.target, ph.ffi, &live)?
             .scroll_by(dx, dy)
@@ -2310,10 +3148,15 @@ async fn scroll(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Va
     .await?;
     bridge.bump_dirty();
     let msg = format!("Scrolled {direction} by {amount} pixels.");
-    with_optional_snapshot(connection, tab, params, msg, cx).await
+    with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await
 }
 
-async fn select(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn select(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let wanted: Vec<String> = params
         .get("values")
         .and_then(Value::as_array)
@@ -2328,14 +3171,20 @@ async fn select(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Va
             "`values` lists the options to choose, by value or label.",
         ));
     }
-    let el = element(connection, params, cx).await?;
+    let el = resolve_element(connection, params, cancel.as_ref(), cx).await?;
     let tab = el.tab;
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
     let name = el.called;
     let bridge = Arc::clone(&el.bridge);
-    let live = acting_on(connection, tab, cx)?;
+    let target_for_receipt = el.target.clone();
+    let before_tabs = snapshot_space_tabs(connection, cx);
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let outcome = off_main(cx, move || {
         let page = attach_to_act(&el.target, el.ffi, &live)?;
-        check_document(&page, &el.document, &el.ref_name)?;
+        if let Some(ref doc) = el.document {
+            check_document(&page, doc, &el.ref_name)?;
+        }
         match el.ref_target {
             RefTarget::Renderer {
                 frame_id, node_id, ..
@@ -2353,18 +3202,29 @@ async fn select(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Va
     .await;
     let chosen = forget_if_stale(connection, tab, outcome, cx)?;
     bridge.bump_dirty();
+    let receipt =
+        collect_action_receipt(connection, &target_for_receipt, &before_tabs, false, cx).await;
     let msg = format!("Chose {} in {name}.", chosen.join(", "));
-    with_optional_snapshot(connection, tab, params, msg, cx).await
+    with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
 }
 
-async fn hover(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
-    let el = element(connection, params, cx).await?;
+async fn hover(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let el = resolve_element(connection, params, cancel.as_ref(), cx).await?;
     let tab = el.tab;
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
     let name = el.called;
-    let live = acting_on(connection, tab, cx)?;
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let outcome = off_main(cx, move || {
         let page = attach_to_act(&el.target, el.ffi, &live)?;
-        check_document(&page, &el.document, &el.ref_name)?;
+        if let Some(ref doc) = el.document {
+            check_document(&page, doc, &el.ref_name)?;
+        }
         match el.ref_target {
             RefTarget::Renderer {
                 frame_id,
@@ -2387,18 +3247,51 @@ async fn hover(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
     Ok(json!({ "text": format!("The pointer is over {name}.") }))
 }
 
-async fn wait(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+#[derive(Debug, PartialEq)]
+struct WaitParams {
+    what: Wait,
+    value: String,
+    arg: Value,
+    timeout: Duration,
+}
+
+fn parse_wait_params(params: &Value) -> Result<WaitParams, Error> {
+    let state = match params.get("state") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(match s.as_str() {
+            "attached" => SelectorState::Attached,
+            "visible" => SelectorState::Visible,
+            "hidden" => SelectorState::Hidden,
+            "detached" => SelectorState::Detached,
+            _ => {
+                return Err(Error::new(
+                    code::BAD_REQUEST,
+                    "`state` must be attached, visible, hidden, or detached.",
+                ));
+            }
+        }),
+        Some(_) => {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                "`state` must be attached, visible, hidden, or detached.",
+            ));
+        }
+    };
     let what = match params.get("for").and_then(Value::as_str) {
         Some("load") => Wait::Load,
         Some("text") => Wait::Text,
         Some("url") => Wait::Url,
-        Some("selector") => Wait::Selector,
+        Some("selector") => match state {
+            Some(st) => Wait::SelectorState(st),
+            None => Wait::Selector,
+        },
         Some("networkidle") => Wait::NetworkIdle,
+        Some("function") => Wait::Function,
         _ => {
             return Err(Error::new(
                 code::BAD_REQUEST,
-                "`for` is load, text, url, selector or networkidle.",
-            ))
+                "`for` is load, text, url, selector, networkidle or function.",
+            ));
         }
     };
     let value = params
@@ -2409,20 +3302,57 @@ async fn wait(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
     if value.is_empty() && !matches!(what, Wait::Load | Wait::NetworkIdle) {
         return Err(Error::new(
             code::BAD_REQUEST,
-            "`value` is the text, url fragment or CSS selector to wait for.",
+            "`value` is the text, url fragment, CSS selector or JS predicate function to wait for.",
         ));
     }
+    let arg = params.get("arg").cloned().unwrap_or(Value::Null);
     let timeout = params
         .get("timeout_ms")
         .and_then(Value::as_u64)
         .unwrap_or(10_000);
     let timeout = Duration::from_millis(timeout.min(60_000));
-    let ph = page_of(connection, params, cx).await?;
-    let live = acting_on(connection, ph.tab, cx)?;
+    Ok(WaitParams {
+        what,
+        value,
+        arg,
+        timeout,
+    })
+}
+
+async fn wait(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let WaitParams {
+        what,
+        value,
+        arg,
+        timeout,
+    } = parse_wait_params(params)?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+    if what == Wait::Function {
+        let (came, result_val) = off_main(cx, move || {
+            let cancel_flag = live.cancel_flag();
+            attach_to_act(&ph.target, ph.ffi, &live)?
+                .wait_for_function(&value, &arg, timeout, cancel_flag.as_ref())
+                .map_err(wait_error)
+        })
+        .await?;
+        let text = if came {
+            format!("It happened. Value: {result_val}")
+        } else {
+            "It did not happen in time.".to_string()
+        };
+        return Ok(json!({ "text": text, "happened": came, "value": result_val }));
+    }
     let came = off_main(cx, move || {
+        let cancel_flag = live.cancel_flag();
         attach_to_act(&ph.target, ph.ffi, &live)?
-            .wait(what, &value, timeout)
-            .map_err(failed)
+            .wait_cancellable(what, &value, timeout, cancel_flag.as_ref())
+            .map_err(wait_error)
     })
     .await?;
     let text = match came {
@@ -2432,7 +3362,108 @@ async fn wait(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
     Ok(json!({ "text": text, "happened": came }))
 }
 
-async fn screenshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+/// Unified write-path security guard for all agent file-writing tools
+/// (`screenshot.path`, `fetch.save_as`, `wait_for_download.save_as`,
+/// `pdf.path`, `network(action="har").save_as`).
+///
+/// Rejects empty paths, `..` traversal segments, and symlinks / canonicalized
+/// parent directories resolving into sensitive user or system trees.
+pub(crate) fn validate_write_path(raw: &str) -> Result<PathBuf, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "Output file path must be non-empty.",
+        ));
+    }
+    let path = Path::new(trimmed);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "Output file path must not contain parent directory (`..`) segments.",
+        ));
+    }
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    // Walk up ancestors until we find an existing path to canonicalize (catching
+    // symlinks on either the file itself or any ancestor directory), then re-attach
+    // the non-existent tail.
+    let resolved = {
+        let mut cursor = abs.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let base = loop {
+            if let Ok(canon) = std::fs::canonicalize(cursor) {
+                break canon;
+            }
+            match (cursor.file_name(), cursor.parent()) {
+                (Some(name), Some(parent)) => {
+                    tail.push(name.to_os_string());
+                    cursor = parent;
+                }
+                _ => break abs.clone(),
+            }
+        };
+        let mut out = base;
+        for part in tail.into_iter().rev() {
+            out.push(part);
+        }
+        out
+    };
+
+    let mut forbidden: Vec<PathBuf> = vec![
+        PathBuf::from("/System"),
+        PathBuf::from("/etc"),
+        PathBuf::from("/private/etc"),
+        PathBuf::from("/usr"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/sbin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        forbidden.push(home.join(".ssh"));
+        forbidden.push(home.join(".aws"));
+        forbidden.push(home.join(".gnupg"));
+        forbidden.push(home.join("Library").join("Keychains"));
+    }
+    if let Some(profile) = crate::prefs::profile_dir() {
+        forbidden.push(profile);
+    }
+
+    // Expand canonicalized forms of forbidden roots too (e.g., `/etc` -> `/private/etc`).
+    let mut expanded_forbidden = Vec::with_capacity(forbidden.len() * 2);
+    for root in forbidden {
+        if let Ok(canon) = std::fs::canonicalize(&root) {
+            if canon != root {
+                expanded_forbidden.push(canon);
+            }
+        }
+        expanded_forbidden.push(root);
+    }
+
+    for protected in &expanded_forbidden {
+        if resolved == *protected || resolved.starts_with(protected) {
+            return Err(Error::new(
+                code::REFUSED,
+                format!("Refused to write to protected path {trimmed:?}."),
+            ));
+        }
+    }
+
+    Ok(PathBuf::from(trimmed))
+}
+
+async fn screenshot(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let full_page = params
         .get("full_page")
         .and_then(Value::as_bool)
@@ -2452,11 +3483,17 @@ async fn screenshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Resul
         Some("device") => false,
         Some(_) => return Err(Error::new(code::BAD_REQUEST, "`scale` is css or device.")),
     };
-    let path = params
-        .get("path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let path = match params.get("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(validate_write_path(s)?.to_string_lossy().into_owned()),
+        Some(_) => {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                "`path` must be a file path string.",
+            ));
+        }
+    };
     let opts = ScreenshotOptions {
         format,
         quality,
@@ -2466,18 +3503,18 @@ async fn screenshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Resul
     };
     let (tab, target, ffi, webview, doc_check, ref_target) = match params.get("ref") {
         Some(_) => {
-            let el = element(connection, params, cx).await?;
+            let el = element(connection, params, cancel.as_ref(), cx).await?;
             (
                 el.tab,
                 el.target,
                 el.ffi,
                 el.webview,
-                Some((el.document, el.ref_name)),
+                el.document.map(|doc| (doc, el.ref_name)),
                 Some(el.ref_target),
             )
         }
         None => {
-            let ph = page_of(connection, params, cx).await?;
+            let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
             (ph.tab, ph.target, ph.ffi, ph.webview, None, None)
         }
     };
@@ -2497,7 +3534,7 @@ async fn screenshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Resul
             let quality = opts.quality;
             let scale_css = opts.scale_css;
             let save_path = opts.path.clone();
-            let live = acting_on(connection, tab, cx)?;
+            let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
             let (data, saved_path, mime, byte_len) = off_main(cx, move || {
                 live.check()?;
                 let captured = handle
@@ -2534,7 +3571,7 @@ async fn screenshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Resul
 
     let renderer_bridge = matches!(ref_target, Some(RefTarget::Renderer { .. }))
         .then(|| cx.update(|cx| webview.read(cx).renderer_bridge()));
-    let live = acting_on(connection, tab, cx)?;
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let outcome = off_main(cx, move || {
         let page = attach_to_act(&target, ffi, &live)?;
         if let Some((ref doc, ref rname)) = doc_check {
@@ -2598,11 +3635,16 @@ fn parse_eval_params(params: &Value) -> Result<(String, Duration), Error> {
     Ok((expression, Duration::from_millis(timeout_ms)))
 }
 
-async fn eval_js(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn eval_js(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let (expression, timeout) = parse_eval_params(params)?;
-    let ph = page_of(connection, params, cx).await?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let bridge = ph.bridge;
-    let live = acting_on(connection, ph.tab, cx)?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
     let val = off_main(cx, move || {
         attach_to_act(&ph.target, ph.ffi, &live)?
             .eval(&expression, timeout)
@@ -2645,11 +3687,17 @@ fn parse_fetch_params(params: &Value) -> Result<FetchParams, Error> {
         .get("body")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let save_as = params
-        .get("save_as")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let save_as = match params.get("save_as") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(validate_write_path(s)?.to_string_lossy().into_owned()),
+        Some(_) => {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                "`save_as` must be a file path string.",
+            ));
+        }
+    };
     Ok(FetchParams {
         url,
         method,
@@ -2659,7 +3707,12 @@ fn parse_fetch_params(params: &Value) -> Result<FetchParams, Error> {
     })
 }
 
-async fn fetch_url(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn fetch_url(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let FetchParams {
         url,
         method,
@@ -2668,8 +3721,8 @@ async fn fetch_url(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result
         save_as,
     } = parse_fetch_params(params)?;
 
-    let ph = page_of(connection, params, cx).await?;
-    let live = acting_on(connection, ph.tab, cx)?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
     let mut result = off_main(cx, move || {
         attach_to_act(&ph.target, ph.ffi, &live)?
             .fetch(&url, &method, &headers, body.as_deref(), save_as.as_deref())
@@ -2706,10 +3759,15 @@ fn parse_log_params(params: &Value) -> (bool, usize) {
     (clear, limit)
 }
 
-async fn console_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn console_tool(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let (clear, limit) = parse_log_params(params);
-    let ph = page_of(connection, params, cx).await?;
-    let _live = acting_on(connection, ph.tab, cx)?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let _live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
     let raw = cx.update(|cx| ph.webview.read(cx).console_logs(clear, limit));
     let entries: Vec<Value> = raw
         .into_iter()
@@ -2739,34 +3797,271 @@ async fn console_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Res
     Ok(json!({ "text": text, "entries": entries }))
 }
 
-async fn network_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
-    let (clear, limit) = parse_log_params(params);
-    let ph = page_of(connection, params, cx).await?;
-    let live = acting_on(connection, ph.tab, cx)?;
-    let entries = off_main(cx, move || {
-        Ok(attach_to_act(&ph.target, ph.ffi, &live)?.network_logs(clear, limit))
-    })
-    .await?;
-    let text = if entries.is_empty() {
-        "No network requests.".to_string()
-    } else {
-        entries
-            .iter()
-            .map(|e| {
-                let method = e["method"].as_str().unwrap_or("GET");
-                let url = e["url"].as_str().unwrap_or_default();
-                if let Some(status) = e["status"].as_u64() {
-                    format!("{method} {status} {url}")
-                } else if let Some(err) = e["error"].as_str() {
-                    format!("{method} ERR({err}) {url}")
-                } else {
-                    format!("{method} - {url}")
+#[derive(Debug, PartialEq)]
+enum NetworkAction {
+    List { clear: bool, limit: usize },
+    Body { request_id: String },
+    Har { save_as: Option<PathBuf> },
+    Block { urls: Vec<String> },
+    Mock { rules: Vec<MockRule> },
+    ClearRules,
+}
+
+fn parse_network_params(params: &Value) -> Result<NetworkAction, Error> {
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list");
+    match action {
+        "list" => {
+            let (clear, limit) = parse_log_params(params);
+            Ok(NetworkAction::List { clear, limit })
+        }
+        "body" => {
+            let request_id = params
+                .get("request_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Error::new(
+                        code::BAD_REQUEST,
+                        "`request_id` is required when `action` is \"body\".",
+                    )
+                })?
+                .to_string();
+            Ok(NetworkAction::Body { request_id })
+        }
+        "har" => {
+            let save_as = match params.get("save_as") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.trim().is_empty() => None,
+                Some(Value::String(s)) => Some(validate_write_path(s)?),
+                Some(_) => {
+                    return Err(Error::new(
+                        code::BAD_REQUEST,
+                        "`save_as` must be a file path string.",
+                    ));
                 }
+            };
+            Ok(NetworkAction::Har { save_as })
+        }
+        "block" => {
+            let arr = params
+                .get("urls")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::new(
+                        code::BAD_REQUEST,
+                        "`urls` array is required when `action` is \"block\".",
+                    )
+                })?;
+            let mut urls = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::new(
+                            code::BAD_REQUEST,
+                            "`urls` entries must be non-empty URL pattern strings.",
+                        )
+                    })?;
+                urls.push(s.to_string());
+            }
+            Ok(NetworkAction::Block { urls })
+        }
+        "mock" => {
+            let arr = params
+                .get("rules")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::new(
+                        code::BAD_REQUEST,
+                        "`rules` array is required when `action` is \"mock\".",
+                    )
+                })?;
+            let mut rules = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let url_pattern = item
+                    .get("url_pattern")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::new(
+                            code::BAD_REQUEST,
+                            format!("Rule {} is missing a non-empty `url_pattern`.", idx + 1),
+                        )
+                    })?
+                    .to_string();
+                let status_u64 = item
+                    .get("status")
+                    .and_then(Value::as_u64)
+                    .filter(|&s| (100..=599).contains(&s))
+                    .ok_or_else(|| {
+                        Error::new(
+                            code::BAD_REQUEST,
+                            format!(
+                                "Rule {} `status` must be an HTTP status (100-599).",
+                                idx + 1
+                            ),
+                        )
+                    })?;
+                let mut headers = Vec::new();
+                if let Some(hdrs) = item.get("headers") {
+                    if !hdrs.is_null() {
+                        let map = hdrs.as_object().ok_or_else(|| {
+                            Error::new(
+                                code::BAD_REQUEST,
+                                format!("Rule {} `headers` must be an object.", idx + 1),
+                            )
+                        })?;
+                        for (k, v) in map {
+                            let val = v
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string());
+                            headers.push((k.clone(), val));
+                        }
+                    }
+                }
+                let body = item
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                rules.push(MockRule {
+                    url_pattern,
+                    status: status_u64 as u16,
+                    headers,
+                    body,
+                });
+            }
+            Ok(NetworkAction::Mock { rules })
+        }
+        "clear_rules" => Ok(NetworkAction::ClearRules),
+        other => Err(Error::new(
+            code::BAD_REQUEST,
+            format!(
+                "{other:?} is not valid for `action`. Use \"list\", \"body\", \"har\", \
+                 \"block\", \"mock\", or \"clear_rules\"."
+            ),
+        )),
+    }
+}
+
+async fn network_tool(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let action = parse_network_params(params)?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+    match action {
+        NetworkAction::List { clear, limit } => {
+            let entries = off_main(cx, move || {
+                Ok(attach_to_act(&ph.target, ph.ffi, &live)?.network_logs(clear, limit))
             })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    Ok(json!({ "text": text, "entries": entries }))
+            .await?;
+            let text = if entries.is_empty() {
+                "No network requests.".to_string()
+            } else {
+                entries
+                    .iter()
+                    .map(|e| {
+                        let method = e["method"].as_str().unwrap_or("GET");
+                        let url = e["url"].as_str().unwrap_or_default();
+                        let id_prefix = e["request_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|id| format!("id={id} "))
+                            .unwrap_or_default();
+                        if let Some(status) = e["status"].as_u64() {
+                            format!("{id_prefix}{method} {status} {url}")
+                        } else if let Some(err) = e["error"].as_str() {
+                            format!("{id_prefix}{method} ERR({err}) {url}")
+                        } else {
+                            format!("{id_prefix}{method} - {url}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(json!({ "text": text, "entries": entries, "requests": entries }))
+        }
+        NetworkAction::Body { request_id } => {
+            let res = off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .network_response_body(&request_id)
+                    .map_err(trouble)
+            })
+            .await?;
+            let body_str = res["body"].as_str().unwrap_or_default();
+            let preview: String = body_str.chars().take(60_000).collect();
+            Ok(json!({
+                "text": preview,
+                "request_id": res["request_id"],
+                "body": res["body"],
+                "base64_encoded": res["base64_encoded"],
+            }))
+        }
+        NetworkAction::Har { save_as } => {
+            let har = off_main(cx, move || {
+                Ok(attach_to_act(&ph.target, ph.ffi, &live)?.export_har())
+            })
+            .await?;
+            if let Some(dest) = save_as {
+                let bytes = off_main(cx, move || write_har_file(dest, &har)).await?;
+                Ok(json!({
+                    "text": format!("Saved HAR to {} ({} bytes).", bytes.0.display(), bytes.1),
+                    "path": bytes.0.to_string_lossy(),
+                    "bytes": bytes.1,
+                }))
+            } else {
+                let text = serde_json::to_string(&har).unwrap_or_else(|_| har.to_string());
+                Ok(json!({ "text": text, "har": har }))
+            }
+        }
+        NetworkAction::Block { urls } => {
+            let urls_bg = urls.clone();
+            off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .set_blocked_urls(&urls_bg)
+                    .map_err(trouble)
+            })
+            .await?;
+            Ok(json!({
+                "text": format!("Blocking {} URL pattern(s).", urls.len()),
+                "urls": urls,
+            }))
+        }
+        NetworkAction::Mock { rules } => {
+            let count = rules.len();
+            off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .set_mock_rules(rules)
+                    .map_err(trouble)
+            })
+            .await?;
+            Ok(json!({
+                "text": format!("Installed {} mock rule(s).", count),
+                "count": count,
+            }))
+        }
+        NetworkAction::ClearRules => {
+            off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .clear_network_rules()
+                    .map_err(trouble)
+            })
+            .await?;
+            Ok(json!({ "text": "Cleared all network block and mock rules." }))
+        }
+    }
 }
 
 fn parse_dialog_params(params: &Value) -> (bool, Option<String>) {
@@ -2781,11 +4076,16 @@ fn parse_dialog_params(params: &Value) -> (bool, Option<String>) {
     (accept, prompt_text)
 }
 
-async fn dialog_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn dialog_tool(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let (accept, prompt_text) = parse_dialog_params(params);
-    let ph = page_of(connection, params, cx).await?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let bridge = ph.bridge;
-    let live = acting_on(connection, ph.tab, cx)?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
     let info = off_main(cx, move || {
         attach_to_act(&ph.target, ph.ffi, &live)?
             .handle_dialog(accept, prompt_text.as_deref())
@@ -2814,11 +4114,18 @@ fn parse_paste_params(params: &Value) -> Result<(String, Option<String>), Error>
     Ok((text, html))
 }
 
-async fn paste(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn paste(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let (text, html) = parse_paste_params(params)?;
-    let ph = page_of(connection, params, cx).await?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let tab_mutex = tab_lock(ph.tab);
+    let _tab_guard = tab_mutex.lock().await;
     let bridge = ph.bridge;
-    let live = acting_on(connection, ph.tab, cx)?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
     off_main(cx, move || {
         attach_to_act(&ph.target, ph.ffi, &live)?
             .paste(&text, html.as_deref())
@@ -2868,18 +4175,27 @@ fn parse_upload_files(params: &Value) -> Result<Vec<String>, Error> {
     Ok(resolved)
 }
 
-async fn upload(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn upload(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let files = parse_upload_files(params)?;
     let count = files.len();
     if params.get("ref").is_some() {
-        let el = element(connection, params, cx).await?;
+        let el = element(connection, params, cancel.as_ref(), cx).await?;
         let tab = el.tab;
+        let tab_mutex = tab_lock(tab);
+        let _tab_guard = tab_mutex.lock().await;
         let name = el.called;
         let bridge = Arc::clone(&el.bridge);
-        let live = acting_on(connection, tab, cx)?;
+        let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
         let outcome = off_main(cx, move || {
             let page = attach_to_act(&el.target, el.ffi, &live)?;
-            check_document(&page, &el.document, &el.ref_name)?;
+            if let Some(ref doc) = el.document {
+                check_document(&page, doc, &el.ref_name)?;
+            }
             match el.ref_target {
                 RefTarget::Renderer {
                     frame_id, node_id, ..
@@ -2905,12 +4221,14 @@ async fn upload(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Va
                 if count == 1 { "" } else { "s" }
             )
         };
-        with_optional_snapshot(connection, tab, params, msg, cx).await
+        with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await
     } else {
-        let ph = page_of(connection, params, cx).await?;
+        let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
         let tab = ph.tab;
+        let tab_mutex = tab_lock(tab);
+        let _tab_guard = tab_mutex.lock().await;
         let bridge = ph.bridge;
-        let live = acting_on(connection, tab, cx)?;
+        let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
         off_main(cx, move || {
             attach_to_act(&ph.target, ph.ffi, &live)?
                 .upload_files_to_last_chooser(&files)
@@ -2926,12 +4244,17 @@ async fn upload(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Va
                 if count == 1 { "" } else { "s" }
             )
         };
-        with_optional_snapshot(connection, tab, params, msg, cx).await
+        with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await
     }
 }
 
-fn downloads_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
-    acting(connection, cx)?;
+fn downloads_tool(
+    connection: u64,
+    params: &Value,
+    cancel: Option<&Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    acting(connection, cancel, cx)?;
     let limit = params
         .get("limit")
         .and_then(Value::as_u64)
@@ -2945,17 +4268,13 @@ fn downloads_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
     let (items, active_count, lines) = cx.update(|cx| {
         let downloads = crate::downloads::Downloads::global(cx);
         let list = downloads.read(cx).list();
-        let active_count = list
-            .items()
-            .iter()
-            .filter(|item| !item.private && item.is_active())
-            .count();
+        let active_count = list.items().iter().filter(|item| item.is_active()).count();
         let mut items = Vec::new();
         let mut lines = Vec::new();
         for item in list
             .items()
             .iter()
-            .filter(|item| !item.private && (!active_only || item.is_active()))
+            .filter(|item| !active_only || item.is_active())
             .take(limit)
         {
             let name = item.name();
@@ -2989,24 +4308,6 @@ fn downloads_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
     }))
 }
 
-fn validate_save_as_path(raw: &str) -> Result<PathBuf, Error> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(Error::new(
-            code::BAD_REQUEST,
-            "`save_as` must be a non-empty file or directory path.",
-        ));
-    }
-    let path = Path::new(trimmed);
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(Error::new(
-            code::BAD_REQUEST,
-            "`save_as` must not contain parent directory (`..`) segments.",
-        ));
-    }
-    Ok(path.to_path_buf())
-}
-
 fn parse_wait_for_download_params(
     params: &Value,
 ) -> Result<(Duration, Option<u64>, Option<PathBuf>), Error> {
@@ -3026,12 +4327,12 @@ fn parse_wait_for_download_params(
     };
     let save_as = match params.get("save_as") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(validate_save_as_path(s)?),
+        Some(Value::String(s)) => Some(validate_write_path(s)?),
         Some(_) => {
             return Err(Error::new(
                 code::BAD_REQUEST,
                 "`save_as` must be a file or directory path string.",
-            ))
+            ));
         }
     };
     Ok((Duration::from_millis(timeout_ms), since_key, save_as))
@@ -3040,12 +4341,13 @@ fn parse_wait_for_download_params(
 async fn wait_for_download(
     connection: u64,
     params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let (timeout, since_key, save_as) = parse_wait_for_download_params(params)?;
     if let Some(ref dest) = save_as {
-        let ph = page_of(connection, params, cx).await?;
-        let _live = acting_on(connection, ph.tab, cx)?;
+        let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+        let _live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
         cx.update(|cx| ph.webview.read(cx).set_next_download_path(dest));
     }
 
@@ -3056,7 +4358,7 @@ async fn wait_for_download(
         let active: HashSet<u64> = list
             .items()
             .iter()
-            .filter(|item| !item.private && item.is_active())
+            .filter(|item| item.is_active())
             .map(|item| item.key)
             .collect();
         (max_key, active)
@@ -3064,14 +4366,11 @@ async fn wait_for_download(
 
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        acting(connection, cx)?;
+        acting(connection, cancel.as_ref(), cx)?;
         let found = cx.update(|cx| {
             let downloads = crate::downloads::Downloads::global(cx);
             let list = downloads.read(cx).list();
             for item in list.items() {
-                if item.private {
-                    continue;
-                }
                 let matches = match since_key {
                     Some(since) => item.key > since,
                     None => {
@@ -3162,7 +4461,7 @@ fn parse_mouse_params(params: &Value) -> Result<MouseParams, Error> {
             return Err(Error::new(
                 code::BAD_REQUEST,
                 "`button` must be left, right, or middle.",
-            ))
+            ));
         }
     };
     let double = params
@@ -3203,12 +4502,21 @@ fn parse_mouse_params(params: &Value) -> Result<MouseParams, Error> {
     })
 }
 
-async fn mouse_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn mouse_tool(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let mp = parse_mouse_params(params)?;
-    let ph = page_of(connection, params, cx).await?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let tab = ph.tab;
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
     let bridge = ph.bridge;
-    let live = acting_on(connection, tab, cx)?;
+    let target_for_receipt = ph.target.clone();
+    let before_tabs = snapshot_space_tabs(connection, cx);
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let action_label = mp.action.clone();
     let at = (mp.x, mp.y);
     points(
@@ -3217,6 +4525,7 @@ async fn mouse_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Resul
         mp.action == "click" || mp.action == "down",
         cx,
     );
+    let may_popup = mp.action == "click" || mp.action == "up";
     off_main(cx, move || {
         attach_to_act(&ph.target, ph.ffi, &live)?
             .mouse_action(
@@ -3231,8 +4540,10 @@ async fn mouse_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Resul
     })
     .await?;
     bridge.bump_dirty();
+    let receipt =
+        collect_action_receipt(connection, &target_for_receipt, &before_tabs, may_popup, cx).await;
     let msg = format!("Mouse {action_label} at ({:.0}, {:.0}).", at.0, at.1);
-    with_optional_snapshot(connection, tab, params, msg, cx).await
+    with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
 }
 
 #[derive(Debug, PartialEq)]
@@ -3361,12 +4672,17 @@ fn resolve_drag_point(
 async fn drag_and_drop_tool(
     connection: u64,
     params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let dp = parse_drag_and_drop_params(params)?;
-    let ph = page_of(connection, params, cx).await?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let tab = ph.tab;
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
     let bridge = Arc::clone(&ph.bridge);
+    let target_for_receipt = ph.target.clone();
+    let before_tabs = snapshot_space_tabs(connection, cx);
 
     let source = match dp.source {
         DragEndpoint::Ref(ref_name) => {
@@ -3391,7 +4707,7 @@ async fn drag_and_drop_tool(
         DragEndpoint::Coords(x, y) => ResolvedDragEndpoint::Coords(x, y),
     };
 
-    let live = acting_on(connection, tab, cx)?;
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let (start, end) = match (&source, &target) {
         (ResolvedDragEndpoint::Coords(sx, sy), ResolvedDragEndpoint::Coords(tx, ty)) => {
             ((*sx, *sy), (*tx, *ty))
@@ -3422,11 +4738,13 @@ async fn drag_and_drop_tool(
     .await?;
     points(connection, end, false, cx);
     bridge.bump_dirty();
+    let receipt =
+        collect_action_receipt(connection, &target_for_receipt, &before_tabs, false, cx).await;
     let msg = format!(
         "Dragged from ({:.0}, {:.0}) to ({:.0}, {:.0}).",
         start.0, start.1, end.0, end.1
     );
-    with_optional_snapshot(connection, tab, params, msg, cx).await
+    with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
 }
 
 fn parse_hand_off_reason(params: &Value) -> Result<String, Error> {
@@ -3446,14 +4764,48 @@ fn parse_hand_off_reason(params: &Value) -> Result<String, Error> {
 
 async fn hand_off(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
     let reason = parse_hand_off_reason(params)?;
+    let non_blocking = params
+        .get("non_blocking")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let (window, space_id) = cx
         .update(|cx| workspace_of(connection, cx))
         .ok_or_else(no_window)?;
     window
         .update(cx, |this, win, cx| {
-            this.agent_handoff(space_id, reason, win, cx)
+            this.agent_handoff(space_id, reason.clone(), win, cx)
         })
         .map_err(|_| no_window())?;
+    if non_blocking {
+        let task_id = cx.update(|cx| {
+            let agents = cx.global_mut::<Agents>();
+            let tid = agents
+                .agents
+                .get(&connection)
+                .and_then(|a| a.task_id.clone());
+            if let Some(ref tid) = tid {
+                if let Some(task) = agents.tasks.get_mut(tid) {
+                    task.state = TaskState::HandedOff;
+                    task.hand_off_reason = Some(reason.clone());
+                }
+            }
+            tid
+        });
+        if let Some(tid) = task_id {
+            return Ok(json!({
+                "text": format!(
+                    "Handed off task {tid} to the person (non-blocking). They can take over and \
+                     you can later claim it again."
+                ),
+                "task_id": tid,
+                "state": TaskState::HandedOff.as_str(),
+            }));
+        }
+        return Ok(json!({
+            "text": "Handed off to the person (non-blocking).",
+            "state": TaskState::HandedOff.as_str(),
+        }));
+    }
     Ok(json!({
         "text": "Handed off to the person. Call `wait_for_control` or wait until they press Hand back.",
     }))
@@ -3471,10 +4823,12 @@ fn parse_wait_for_control_timeout(params: &Value) -> Duration {
 async fn wait_for_control(
     connection: u64,
     params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let deadline = std::time::Instant::now() + parse_wait_for_control_timeout(params);
     loop {
+        check_cancel(cancel.as_ref())?;
         cx.update(|cx| refuse_if_stopped_or_closed(connection, true, cx))?;
         let (window, space_id) = cx
             .update(|cx| workspace_of(connection, cx))
@@ -3497,6 +4851,800 @@ async fn wait_for_control(
         cx.background_executor()
             .timer(Duration::from_millis(100))
             .await;
+    }
+}
+
+async fn cdp_tool(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let method = params
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "`method` must be a non-empty CDP method name such as \"Page.getLayoutMetrics\".",
+            )
+        })?
+        .to_string();
+    let cdp_params = match params.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(obj @ Value::Object(_)) => obj.clone(),
+        Some(_) => {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                "`params` must be a JSON object.",
+            ));
+        }
+    };
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+    let res = off_main(cx, move || {
+        attach_to_act(&ph.target, ph.ffi, &live)?
+            .cdp_raw(&method, cdp_params, Duration::from_secs(30))
+            .map_err(trouble)
+    })
+    .await?;
+    let text = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
+    Ok(json!({ "text": text, "result": res }))
+}
+
+#[derive(Debug, PartialEq)]
+enum CookiesAction {
+    Get {
+        urls: Option<Vec<String>>,
+    },
+    Set {
+        cookies: Vec<Value>,
+    },
+    Delete {
+        name: String,
+        url: Option<String>,
+        domain: Option<String>,
+        path: Option<String>,
+    },
+    Clear,
+    ExportState,
+    ImportState {
+        state: Value,
+    },
+}
+
+fn parse_cookies_params(params: &Value) -> Result<CookiesAction, Error> {
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "`action` must be get, set, delete, clear, export_state, or import_state.",
+            )
+        })?;
+    match action {
+        "get" => {
+            let urls = match params.get("urls") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                Error::new(
+                                    code::BAD_REQUEST,
+                                    "`urls` entries must be non-empty strings.",
+                                )
+                            })?;
+                        out.push(s.to_string());
+                    }
+                    Some(out)
+                }
+                Some(_) => {
+                    return Err(Error::new(
+                        code::BAD_REQUEST,
+                        "`urls` must be an array of URL strings.",
+                    ));
+                }
+            };
+            Ok(CookiesAction::Get { urls })
+        }
+        "set" => {
+            let arr = params
+                .get("cookies")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::new(
+                        code::BAD_REQUEST,
+                        "`cookies` array is required when `action` is \"set\".",
+                    )
+                })?;
+            if arr.iter().any(|item| !item.is_object()) {
+                return Err(Error::new(
+                    code::BAD_REQUEST,
+                    "Every entry in `cookies` must be a JSON object.",
+                ));
+            }
+            Ok(CookiesAction::Set {
+                cookies: arr.clone(),
+            })
+        }
+        "delete" => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Error::new(
+                        code::BAD_REQUEST,
+                        "`name` is required when `action` is \"delete\".",
+                    )
+                })?
+                .to_string();
+            let opt_str = |key: &str| {
+                params
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            Ok(CookiesAction::Delete {
+                name,
+                url: opt_str("url"),
+                domain: opt_str("domain"),
+                path: opt_str("path"),
+            })
+        }
+        "clear" => Ok(CookiesAction::Clear),
+        "export_state" => Ok(CookiesAction::ExportState),
+        "import_state" => {
+            let state = params
+                .get("state")
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| {
+                    Error::new(
+                        code::BAD_REQUEST,
+                        "`state` object is required when `action` is \"import_state\".",
+                    )
+                })?;
+            Ok(CookiesAction::ImportState { state })
+        }
+        other => Err(Error::new(
+            code::BAD_REQUEST,
+            format!(
+                "{other:?} is not valid for `action`. Use get, set, delete, clear, \
+                 export_state, or import_state."
+            ),
+        )),
+    }
+}
+
+async fn cookies_tool(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let action = parse_cookies_params(params)?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+    match action {
+        CookiesAction::Get { urls } => {
+            let cookies = off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .get_cookies(urls.as_deref())
+                    .map_err(trouble)
+            })
+            .await?;
+            let payload = json!({ "cookies": cookies });
+            let text =
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            Ok(json!({ "text": text, "cookies": cookies }))
+        }
+        CookiesAction::Set { cookies } => {
+            let count = cookies.len();
+            off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .set_cookies(&cookies)
+                    .map_err(trouble)
+            })
+            .await?;
+            Ok(json!({ "text": format!("Set {count} cookie(s)."), "count": count }))
+        }
+        CookiesAction::Delete {
+            name,
+            url,
+            domain,
+            path,
+        } => {
+            let name_label = name.clone();
+            off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .delete_cookies(&name, url.as_deref(), domain.as_deref(), path.as_deref())
+                    .map_err(trouble)
+            })
+            .await?;
+            Ok(json!({ "text": format!("Deleted cookie {name_label:?}.") }))
+        }
+        CookiesAction::Clear => {
+            off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .clear_cookies()
+                    .map_err(trouble)
+            })
+            .await?;
+            Ok(json!({ "text": "Cleared all cookies." }))
+        }
+        CookiesAction::ExportState => {
+            let state = off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .export_storage_state()
+                    .map_err(trouble)
+            })
+            .await?;
+            let text = serde_json::to_string_pretty(&state).unwrap_or_else(|_| state.to_string());
+            Ok(json!({ "text": text, "state": state }))
+        }
+        CookiesAction::ImportState { state } => {
+            let summary = off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .import_storage_state(&state)
+                    .map_err(trouble)
+            })
+            .await?;
+            let cookies_set = summary["cookies_set"].as_u64().unwrap_or(0);
+            let ls_set = summary["local_storage_set"].as_u64().unwrap_or(0);
+            Ok(json!({
+                "text": format!("Imported {cookies_set} cookie(s) and {ls_set} localStorage item(s)."),
+                "cookies_set": cookies_set,
+                "local_storage_set": ls_set,
+            }))
+        }
+    }
+}
+
+fn write_har_file(dest: PathBuf, har: &Value) -> Result<(PathBuf, usize), Error> {
+    let serialized = serde_json::to_string_pretty(har)
+        .map_err(|e| failed(format!("Could not serialize HAR: {e}")))?;
+    let len = serialized.len();
+    std::fs::write(&dest, serialized)
+        .map_err(|e| failed(format!("Could not write HAR to {}: {e}", dest.display())))?;
+    Ok((dest, len))
+}
+
+fn is_valid_pdf_file(path: &Path) -> bool {
+    std::fs::read(path)
+        .map(|bytes| bytes.starts_with(b"%PDF"))
+        .unwrap_or(false)
+}
+
+fn write_pdf_file(dest: &Path, bytes: &[u8]) -> Result<(), Error> {
+    std::fs::write(dest, bytes)
+        .map_err(|e| failed(format!("Could not write PDF to {}: {e}", dest.display())))
+}
+
+fn pdf_file_len(path: &Path) -> Result<u64, Error> {
+    std::fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| failed(format!("PDF file not found at {}: {e}", path.display())))
+}
+
+async fn pdf_tool(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let raw_path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new(code::BAD_REQUEST, "`path` is required to save the PDF."))?;
+    let path = validate_write_path(raw_path)?;
+    let has_custom_opts = params.get("landscape").is_some_and(|v| !v.is_null())
+        || params.get("print_background").is_some_and(|v| !v.is_null())
+        || params.get("scale").is_some_and(|v| !v.is_null());
+    let landscape = params
+        .get("landscape")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let print_background = params
+        .get("print_background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let scale = params
+        .get("scale")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0)
+        .clamp(0.1, 2.0);
+
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+
+    let mut native_ok = false;
+    if !has_custom_opts {
+        let mut rx = BrowserWindow::register_pdf_waiter(path.clone());
+        let p_clone = path.clone();
+        cx.update(|cx| ph.webview.read(cx).print_to_pdf(&p_clone));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Err(err) = check_cancel(cancel.as_ref()) {
+                BrowserWindow::cancel_pdf_waiter(&path);
+                return Err(err);
+            }
+            match rx.try_recv() {
+                Ok(Some(ok)) => {
+                    native_ok = ok;
+                    break;
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        BrowserWindow::cancel_pdf_waiter(&path);
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                Err(_) => break,
+            }
+        }
+        if native_ok {
+            let check_path = path.clone();
+            let valid = off_main(cx, move || Ok(is_valid_pdf_file(&check_path))).await?;
+            if !valid {
+                native_ok = false;
+            }
+        }
+    }
+
+    if !native_ok {
+        let dest = path.clone();
+        off_main(cx, move || {
+            let bytes = attach_to_act(&ph.target, ph.ffi, &live)?
+                .print_to_pdf_cdp(landscape, print_background, scale)
+                .map_err(trouble)?;
+            if !bytes.starts_with(b"%PDF") {
+                return Err(failed("PDF renderer returned invalid PDF data.".into()));
+            }
+            write_pdf_file(&dest, &bytes)?;
+            Ok(())
+        })
+        .await?;
+    }
+
+    let meta_path = path.clone();
+    let meta_bytes = off_main(cx, move || pdf_file_len(&meta_path)).await?;
+    Ok(json!({
+        "text": format!("Saved PDF to {} ({meta_bytes} bytes).", path.display()),
+        "path": path.to_string_lossy(),
+        "bytes": meta_bytes,
+    }))
+}
+
+async fn set_audio_muted_tool(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let muted = params
+        .get("muted")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| Error::new(code::BAD_REQUEST, "`muted` must be a boolean."))?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let _live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+    let actual = cx.update(|cx| {
+        let wv = ph.webview.read(cx);
+        wv.set_audio_muted(muted);
+        wv.is_audio_muted()
+    });
+    Ok(json!({
+        "text": format!("Audio muted: {actual}."),
+        "muted": actual,
+        "tab": tab_name(ph.tab),
+    }))
+}
+
+fn task_tabs_json(window: WindowHandle<BrowserWindow>, space_id: u64, cx: &mut App) -> Vec<Value> {
+    window
+        .update(cx, |this, _, cx| this.agent_tabs(Some(space_id), cx))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|tab| {
+            json!({
+                "id": tab_name(tab.id),
+                "title": tab.title,
+                "url": tab.url,
+                "loading": tab.loading,
+                "showing": tab.showing,
+            })
+        })
+        .collect()
+}
+
+fn resolve_task_id_param(
+    connection: u64,
+    params: &Value,
+    missing_code: &'static str,
+    missing_msg: &str,
+    cx: &mut AsyncApp,
+) -> Result<String, Error> {
+    if let Some(tid) = params
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(tid.to_string());
+    }
+    cx.update(|cx| {
+        cx.global::<Agents>()
+            .agents
+            .get(&connection)
+            .and_then(|a| a.task_id.clone())
+    })
+    .ok_or_else(|| Error::new(missing_code, missing_msg))
+}
+
+fn task_create(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let task_id = params
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(next_task_id);
+    let label = params
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| task_id.clone());
+    let (space_id, task_id_out) = cx.update(|cx| {
+        if cx.global::<Agents>().tasks.contains(&task_id) {
+            return Err(Error::new(
+                code::FAILED,
+                format!(
+                    "Task {task_id:?} already exists. Use `task(action=\"claim\")` to attach to it."
+                ),
+            ));
+        }
+        let (window, space_id) = workspace_or_new(connection, Some(label.clone()), None, cx)?;
+        let sid = space_id.ok_or_else(|| {
+            Error::new(
+                code::FAILED,
+                "Persistent tasks require an Orbit host window with Spaces.",
+            )
+        })?;
+        let agents = cx.global_mut::<Agents>();
+        agents.tasks.insert(PersistentTask {
+            task_id: task_id.clone(),
+            label: label.clone(),
+            window,
+            space_id: sid,
+            state: TaskState::Active,
+            owner_connection: Some(connection),
+            hand_off_reason: None,
+        });
+        if let Some(agent) = agents.agents.get_mut(&connection) {
+            agent.task_id = Some(task_id.clone());
+        }
+        Ok((sid, task_id))
+    })?;
+    Ok(json!({
+        "text": format!("Created persistent task {task_id_out} (space {space_id})."),
+        "task_id": task_id_out,
+        "space_id": space_id.to_string(),
+        "state": TaskState::Active.as_str(),
+    }))
+}
+
+fn task_list(cx: &mut AsyncApp) -> Result<Value, Error> {
+    let tasks_json: Vec<Value> = cx.update(|cx| {
+        let live_set: HashSet<String> = cx
+            .global::<Agents>()
+            .tasks
+            .values()
+            .filter(|t| {
+                t.window
+                    .read(cx)
+                    .ok()
+                    .is_some_and(|w| w.has_controlled_space(t.space_id))
+            })
+            .map(|t| t.task_id.clone())
+            .collect();
+        cx.global_mut::<Agents>()
+            .tasks
+            .retain(|id, _| live_set.contains(id));
+
+        let mut snapshot_tasks: Vec<PersistentTask> =
+            cx.global::<Agents>().tasks.values().cloned().collect();
+        snapshot_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        snapshot_tasks
+            .into_iter()
+            .map(|t| {
+                let tabs = task_tabs_json(t.window, t.space_id, cx);
+                json!({
+                    "task_id": t.task_id,
+                    "label": t.label,
+                    "space_id": t.space_id.to_string(),
+                    "state": t.state.as_str(),
+                    "tabs": tabs,
+                    "hand_off_reason": t.hand_off_reason,
+                })
+            })
+            .collect()
+    });
+    let text = if tasks_json.is_empty() {
+        "No persistent tasks.".to_string()
+    } else {
+        tasks_json
+            .iter()
+            .map(|t| {
+                let id = t["task_id"].as_str().unwrap_or_default();
+                let label = t["label"].as_str().unwrap_or_default();
+                let state = t["state"].as_str().unwrap_or_default();
+                let tab_count = t["tabs"].as_array().map_or(0, Vec::len);
+                format!("- {id} ({label}; {state}; {tab_count} tab(s))")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Ok(json!({ "text": text, "tasks": tasks_json }))
+}
+
+fn task_claim(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let task_id = params
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "`task_id` is required when `action` is \"claim\".",
+            )
+        })?
+        .to_string();
+    let (space_id, tab_list) = cx.update(|cx| {
+        let task = cx
+            .global::<Agents>()
+            .tasks
+            .get(&task_id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    code::FAILED,
+                    format!("No persistent task {task_id:?} found."),
+                )
+            })?;
+        if task.owner_connection.is_some_and(|other| {
+            other != connection && cx.global::<Agents>().agents.contains_key(&other)
+        }) {
+            return Err(Error::new(
+                code::FAILED,
+                format!("Task {task_id:?} is currently owned by another active connection."),
+            ));
+        }
+        let agent_name = cx
+            .global::<Agents>()
+            .agents
+            .get(&connection)
+            .and_then(|a| a.name.clone())
+            .unwrap_or_else(|| "An agent".to_string());
+        let reclaimed = task
+            .window
+            .update(cx, |this, _, cx| {
+                this.agent_reclaim_task_space(task.space_id, connection, agent_name, cx)
+            })
+            .unwrap_or(false);
+        if !reclaimed {
+            cx.global_mut::<Agents>().tasks.remove(&task_id);
+            return Err(Error::new(
+                code::FAILED,
+                format!("Task {task_id:?} is no longer open."),
+            ));
+        }
+        let agents = cx.global_mut::<Agents>();
+        if let Some(t) = agents.tasks.get_mut(&task_id) {
+            t.owner_connection = Some(connection);
+            t.state = TaskState::Active;
+            t.hand_off_reason = None;
+        }
+        if let Some(agent) = agents.agents.get_mut(&connection) {
+            agent.window = Some(task.window);
+            agent.space_id = Some(task.space_id);
+            agent.claimed_user_space = false;
+            agent.task_id = Some(task_id.clone());
+            agent.refs.clear();
+        }
+        let tabs = task_tabs_json(task.window, task.space_id, cx);
+        Ok((task.space_id, tabs))
+    })?;
+    Ok(json!({
+        "text": format!(
+            "Claimed task {task_id} (space {space_id}, {} tab(s)).",
+            tab_list.len()
+        ),
+        "task_id": task_id,
+        "space_id": space_id.to_string(),
+        "state": TaskState::Active.as_str(),
+        "tabs": tab_list,
+    }))
+}
+
+fn task_detach(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let task_id = resolve_task_id_param(
+        connection,
+        params,
+        code::FAILED,
+        "You are not attached to a persistent task.",
+        cx,
+    )?;
+    let new_state = cx.update(|cx| {
+        let (window, space_id, new_state) = {
+            let agents = cx.global_mut::<Agents>();
+            let task = agents.tasks.get_mut(&task_id).ok_or_else(|| {
+                Error::new(
+                    code::FAILED,
+                    format!("No persistent task {task_id:?} found."),
+                )
+            })?;
+            if task.owner_connection.is_some_and(|c| c != connection) {
+                return Err(Error::new(
+                    code::REFUSED,
+                    format!("Task {task_id:?} is owned by another connection."),
+                ));
+            }
+            task.owner_connection = None;
+            if task.state == TaskState::Active {
+                task.state = TaskState::Detached;
+            }
+            let info = (task.window, task.space_id, task.state);
+            if let Some(agent) = agents
+                .agents
+                .get_mut(&connection)
+                .filter(|a| a.task_id.as_deref() == Some(task_id.as_str()))
+            {
+                agent.window = None;
+                agent.space_id = None;
+                agent.task_id = None;
+                agent.refs.clear();
+            }
+            info
+        };
+        window
+            .update(cx, |this, _, cx| {
+                this.agent_detach_task_space(space_id, cx);
+            })
+            .ok();
+        Ok(new_state)
+    })?;
+    Ok(json!({
+        "text": format!("Detached from task {task_id}. Its space and tabs remain alive."),
+        "task_id": task_id,
+        "state": new_state.as_str(),
+    }))
+}
+
+fn task_close(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let keep = parse_release_keep(params)?;
+    let task_id = resolve_task_id_param(
+        connection,
+        params,
+        code::BAD_REQUEST,
+        "`task_id` is required when not currently attached to a task.",
+        cx,
+    )?;
+    let removed = cx.update(|cx| {
+        let agents = cx.global_mut::<Agents>();
+        let task = agents.tasks.remove(&task_id);
+        if let Some(owner) = task.as_ref().and_then(|t| t.owner_connection) {
+            if let Some(agent) = agents
+                .agents
+                .get_mut(&owner)
+                .filter(|a| a.task_id.as_deref() == Some(task_id.as_str()))
+            {
+                agent.window = None;
+                agent.space_id = None;
+                agent.claimed_user_space = false;
+                agent.in_space = None;
+                agent.task_id = None;
+                agent.refs.clear();
+                agent.live.end();
+                agent.live = Live::new();
+            }
+        }
+        task
+    });
+    let Some(task) = removed else {
+        return Ok(json!({
+            "text": format!("Task {task_id} is already closed."),
+            "task_id": task_id,
+            "closed": false,
+            "destroyed": false,
+            "kept_tabs": [],
+            "closed_tabs": [],
+        }));
+    };
+    let (targets, tab_ids) = cx.update(|cx| {
+        let tab_ids = task
+            .window
+            .read(cx)
+            .ok()
+            .map(|this| this.agent_tab_ids(Some(task.space_id)))
+            .unwrap_or_default();
+        let targets = task
+            .window
+            .read(cx)
+            .ok()
+            .map(|this| this.agent_tab_targets(Some(task.space_id), cx))
+            .unwrap_or_default();
+        (targets, tab_ids)
+    });
+    for tab_id in tab_ids {
+        evict_tab_lock(tab_id);
+    }
+    for target in targets {
+        Page::detach_and_evict(&target);
+    }
+    let outcome = task
+        .window
+        .update(cx, |this, win, cx| {
+            this.finish_agent_space(task.space_id, keep, false, win, cx)
+        })
+        .unwrap_or(FinishOutcome {
+            destroyed: false,
+            closed_tabs: Vec::new(),
+            kept_tabs: Vec::new(),
+        });
+    let text = if outcome.destroyed {
+        format!("Closed task {task_id} and its space.")
+    } else {
+        format!("Closed task {task_id}; space handed to the person.")
+    };
+    Ok(json!({
+        "text": text,
+        "task_id": task_id,
+        "closed": outcome.destroyed,
+        "destroyed": outcome.destroyed,
+        "kept_tabs": outcome.kept_tabs.iter().map(|id| tab_name(*id)).collect::<Vec<_>>(),
+        "closed_tabs": outcome.closed_tabs.iter().map(|id| tab_name(*id)).collect::<Vec<_>>(),
+    }))
+}
+
+async fn task_tool(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "`action` must be list, create, claim, detach, or close.",
+            )
+        })?;
+    match action {
+        "create" => task_create(connection, params, cx),
+        "list" => task_list(cx),
+        "claim" => task_claim(connection, params, cx),
+        "detach" => task_detach(connection, params, cx),
+        "close" => task_close(connection, params, cx),
+        other => Err(Error::new(
+            code::BAD_REQUEST,
+            format!(
+                "{other:?} is not valid for `action`. Use list, create, claim, detach, or close."
+            ),
+        )),
     }
 }
 
@@ -3553,7 +5701,7 @@ fn parse_batch_params(params: &Value) -> Result<BatchParams, Error> {
                 return Err(Error::new(
                     code::BAD_REQUEST,
                     format!("Step {} `args` must be an object.", idx + 1),
-                ))
+                ));
             }
         };
         parsed_steps.push((tool.to_string(), args));
@@ -3566,7 +5714,12 @@ fn parse_batch_params(params: &Value) -> Result<BatchParams, Error> {
     })
 }
 
-async fn batch(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
+async fn batch(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
     let BatchParams {
         steps: parsed_steps,
         stop_on_error,
@@ -3578,8 +5731,8 @@ async fn batch(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
     let mut stopped_early = false;
 
     for (idx, (step_tool, step_args)) in parsed_steps.into_iter().enumerate() {
-        acting(connection, cx)?;
-        match Box::pin(run(connection, &step_tool, &step_args, cx)).await {
+        acting(connection, cancel.as_ref(), cx)?;
+        match Box::pin(run(connection, &step_tool, &step_args, cancel.clone(), cx)).await {
             Ok(val) => {
                 let step_text = val
                     .get("text")
@@ -3596,7 +5749,10 @@ async fn batch(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
                 }));
             }
             Err(err) => {
-                if err.code == code::STOPPED || err.code == code::PAUSED {
+                if err.code == code::STOPPED
+                    || err.code == code::PAUSED
+                    || (err.code == code::REFUSED && err.message == "Cancelled.")
+                {
                     return Err(err);
                 }
                 lines.push(format!(
@@ -3629,7 +5785,7 @@ async fn batch(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
     });
 
     if then_snapshot && !stopped_early {
-        let snap = snapshot(connection, &json!({}), cx).await?;
+        let snap = snapshot(connection, &json!({}), cancel, cx).await?;
         if let Some(snap_text) = snap["text"].as_str() {
             summary.push_str("\n\n");
             summary.push_str(snap_text);
@@ -4180,5 +6336,339 @@ mod tests {
         assert_eq!(d.source, DragEndpoint::Ref("e1".into()));
         assert_eq!(d.target, DragEndpoint::Coords(300.0, 400.0));
         assert_eq!(d.steps, 50);
+    }
+
+    #[test]
+    fn phase7b_7c_tools_are_registered_and_described() {
+        for tool in ["cdp", "cookies", "pdf", "set_audio_muted", "task"] {
+            assert!(does(tool), "missing tool {tool}");
+            assert_ne!(doing(tool), "Working", "missing doing() label for {tool}");
+        }
+        assert!(
+            asked("cdp", &json!({ "method": "Page.getNavigationHistory" }))
+                .contains("Page.getNavigationHistory")
+        );
+        assert!(asked("pdf", &json!({ "path": "/tmp/out.pdf" })).contains("/tmp/out.pdf"));
+        assert!(asked("task", &json!({ "action": "claim", "task_id": "t-1" })).contains("t-1"));
+        assert!(asked("click", &json!({ "locator": "text=Submit" })).contains("text=Submit"));
+    }
+
+    #[test]
+    fn validate_write_path_blocks_traversal_protected_and_symlinks() {
+        assert_eq!(validate_write_path("").unwrap_err().code, code::BAD_REQUEST);
+        assert_eq!(
+            validate_write_path("   ").unwrap_err().code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            validate_write_path("../escape.pdf").unwrap_err().code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            validate_write_path("/tmp/../etc/passwd").unwrap_err().code,
+            code::BAD_REQUEST
+        );
+        for protected in [
+            "/etc/hosts",
+            "/private/etc/hosts",
+            "/System/Library/test.pdf",
+            "/usr/local/bin/evil",
+            "/bin/sh",
+            "/sbin/reboot",
+        ] {
+            assert_eq!(
+                validate_write_path(protected).unwrap_err().code,
+                code::REFUSED,
+                "expected REFUSED for {protected}"
+            );
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for rel in [
+                ".ssh/authorized_keys",
+                ".aws/credentials",
+                ".gnupg/secring.gpg",
+                "Library/Keychains/login.keychain-db",
+            ] {
+                let p = home.join(rel);
+                assert_eq!(
+                    validate_write_path(&p.to_string_lossy()).unwrap_err().code,
+                    code::REFUSED,
+                    "expected REFUSED for {}",
+                    p.display()
+                );
+            }
+        }
+        // Valid temp path passes.
+        assert_eq!(
+            validate_write_path("/tmp/orbit-safe-output.pdf").unwrap(),
+            PathBuf::from("/tmp/orbit-safe-output.pdf")
+        );
+        // Symlink pointing into /etc is rejected.
+        let link_dir =
+            std::env::temp_dir().join(format!("orbit-write-guard-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link_dir);
+        if std::os::unix::fs::symlink("/etc", &link_dir).is_ok() {
+            let escaped = link_dir.join("evil.conf");
+            assert_eq!(
+                validate_write_path(&escaped.to_string_lossy())
+                    .unwrap_err()
+                    .code,
+                code::REFUSED
+            );
+            let _ = std::fs::remove_file(&link_dir);
+        }
+    }
+
+    #[test]
+    fn parse_wait_params_supports_selector_states_and_function() {
+        let w = parse_wait_params(&json!({
+            "for": "selector",
+            "value": "#ready",
+            "state": "visible",
+            "timeout_ms": 5000,
+        }))
+        .unwrap();
+        assert_eq!(w.what, Wait::SelectorState(SelectorState::Visible));
+        assert_eq!(w.value, "#ready");
+        assert_eq!(w.timeout, Duration::from_millis(5000));
+
+        let w_det = parse_wait_params(&json!({
+            "for": "selector",
+            "value": "#gone",
+            "state": "detached",
+        }))
+        .unwrap();
+        assert_eq!(w_det.what, Wait::SelectorState(SelectorState::Detached));
+
+        let w_fn = parse_wait_params(&json!({
+            "for": "function",
+            "value": "(x) => x === 42",
+            "arg": 42,
+        }))
+        .unwrap();
+        assert_eq!(w_fn.what, Wait::Function);
+        assert_eq!(w_fn.arg, json!(42));
+
+        assert_eq!(
+            parse_wait_params(&json!({
+                "for": "selector",
+                "value": "#a",
+                "state": "bogus",
+            }))
+            .unwrap_err()
+            .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_wait_params(&json!({ "for": "function" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn parse_cookies_params_validates_all_actions() {
+        assert_eq!(
+            parse_cookies_params(&json!({ "action": "get", "urls": ["https://example.com"] }))
+                .unwrap(),
+            CookiesAction::Get {
+                urls: Some(vec!["https://example.com".into()])
+            }
+        );
+        assert_eq!(
+            parse_cookies_params(&json!({
+                "action": "set",
+                "cookies": [{ "name": "sid", "value": "abc", "url": "https://example.com" }]
+            }))
+            .unwrap(),
+            CookiesAction::Set {
+                cookies: vec![
+                    json!({ "name": "sid", "value": "abc", "url": "https://example.com" })
+                ]
+            }
+        );
+        assert_eq!(
+            parse_cookies_params(&json!({
+                "action": "delete",
+                "name": "sid",
+                "domain": "example.com"
+            }))
+            .unwrap(),
+            CookiesAction::Delete {
+                name: "sid".into(),
+                url: None,
+                domain: Some("example.com".into()),
+                path: None,
+            }
+        );
+        assert_eq!(
+            parse_cookies_params(&json!({ "action": "clear" })).unwrap(),
+            CookiesAction::Clear
+        );
+        assert_eq!(
+            parse_cookies_params(&json!({ "action": "export_state" })).unwrap(),
+            CookiesAction::ExportState
+        );
+        assert_eq!(
+            parse_cookies_params(&json!({
+                "action": "import_state",
+                "state": { "cookies": [], "origins": [] }
+            }))
+            .unwrap(),
+            CookiesAction::ImportState {
+                state: json!({ "cookies": [], "origins": [] })
+            }
+        );
+        assert_eq!(
+            parse_cookies_params(&json!({ "action": "delete" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_cookies_params(&json!({ "action": "unknown" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn parse_network_params_handles_all_actions_and_guards_har_path() {
+        assert_eq!(
+            parse_network_params(&json!({})).unwrap(),
+            NetworkAction::List {
+                clear: false,
+                limit: 50
+            }
+        );
+        assert_eq!(
+            parse_network_params(&json!({ "action": "body", "request_id": "req-42" })).unwrap(),
+            NetworkAction::Body {
+                request_id: "req-42".into()
+            }
+        );
+        assert_eq!(
+            parse_network_params(&json!({ "action": "har", "save_as": "/tmp/out.har" })).unwrap(),
+            NetworkAction::Har {
+                save_as: Some(PathBuf::from("/tmp/out.har"))
+            }
+        );
+        assert_eq!(
+            parse_network_params(&json!({ "action": "har", "save_as": "/etc/out.har" }))
+                .unwrap_err()
+                .code,
+            code::REFUSED
+        );
+        assert_eq!(
+            parse_network_params(&json!({ "action": "block", "urls": ["*/ads/*"] })).unwrap(),
+            NetworkAction::Block {
+                urls: vec!["*/ads/*".into()]
+            }
+        );
+        let mocked = parse_network_params(&json!({
+            "action": "mock",
+            "rules": [{
+                "url_pattern": "*/api/*",
+                "status": 200,
+                "headers": { "Content-Type": "application/json" },
+                "body": "{\"ok\":true}"
+            }]
+        }))
+        .unwrap();
+        match mocked {
+            NetworkAction::Mock { rules } => {
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].url_pattern, "*/api/*");
+                assert_eq!(rules[0].status, 200);
+                assert_eq!(rules[0].body, "{\"ok\":true}");
+                assert_eq!(
+                    rules[0].headers,
+                    vec![("Content-Type".into(), "application/json".into())]
+                );
+            }
+            other => panic!("expected Mock, got {other:?}"),
+        }
+        assert_eq!(
+            parse_network_params(&json!({ "action": "clear_rules" })).unwrap(),
+            NetworkAction::ClearRules
+        );
+    }
+
+    #[test]
+    fn task_registry_lifecycle_transitions() {
+        let mut reg: super::super::TaskRegistry<u64> = super::super::TaskRegistry::default();
+        reg.insert(PersistentTask {
+            task_id: "t-persist".into(),
+            label: "Persist".into(),
+            window: 1,
+            space_id: 99,
+            state: TaskState::Active,
+            owner_connection: Some(10),
+            hand_off_reason: None,
+        });
+        assert_eq!(reg.len(), 1);
+        assert!(reg.contains("t-persist"));
+        {
+            let t = reg.get_mut("t-persist").unwrap();
+            t.owner_connection = None;
+            t.state = TaskState::Detached;
+        }
+        assert_eq!(reg.get("t-persist").unwrap().state, TaskState::Detached);
+        {
+            let t = reg.get_mut("t-persist").unwrap();
+            t.state = TaskState::HandedOff;
+            t.hand_off_reason = Some("Complete 2FA".into());
+        }
+        assert_eq!(reg.get("t-persist").unwrap().state, TaskState::HandedOff);
+        assert_eq!(
+            reg.get("t-persist").unwrap().hand_off_reason.as_deref(),
+            Some("Complete 2FA")
+        );
+        let removed = reg.remove("t-persist").unwrap();
+        assert_eq!(removed.space_id, 99);
+        assert_eq!(reg.len(), 0);
+    }
+
+    #[test]
+    fn per_tab_lock_serializes_same_tab_and_allows_different_tabs() {
+        let lock_a1 = tab_lock(900_001);
+        let lock_a2 = tab_lock(900_001);
+        let lock_b = tab_lock(900_002);
+
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+
+        let guard_a = lock_a1.try_lock().expect("first lock on tab A succeeds");
+        assert!(
+            lock_a2.try_lock().is_none(),
+            "second lock on same tab A must block/fail try_lock"
+        );
+        let guard_b = lock_b
+            .try_lock()
+            .expect("concurrent lock on different tab B succeeds");
+
+        drop(guard_a);
+        drop(guard_b);
+        assert!(lock_a2.try_lock().is_some());
+
+        evict_tab_lock(900_001);
+        evict_tab_lock(900_002);
+        let lock_a3 = tab_lock(900_001);
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_a3));
+        evict_tab_lock(900_001);
+    }
+
+    #[test]
+    fn live_cancel_flag_causes_check_to_return_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let live = Live::new().with_cancel(Arc::clone(&cancel));
+        assert!(live.check().is_ok());
+        assert!(live.cancel_flag().is_some());
+        cancel.store(true, Ordering::SeqCst);
+        let err = live.check().unwrap_err();
+        assert_eq!(err.code, code::REFUSED);
+        assert_eq!(err.message, "Cancelled.");
     }
 }

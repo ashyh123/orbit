@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex, OnceLock, Weak,
     },
     thread,
@@ -101,6 +101,27 @@ pub struct PendingFileChooser {
     pub mode: String,
 }
 
+/// Rule for intercepting and fulfilling matching HTTP requests via CDP `Fetch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockRule {
+    pub url_pattern: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// Metadata captured when `Network.requestWillBeSent` fires, merged into the
+/// completed/failed entry when `Network.responseReceived` or `loadingFailed` arrives.
+#[derive(Clone, Debug)]
+struct InflightMeta {
+    method: String,
+    url: String,
+    request_headers: Value,
+    post_data: Option<String>,
+    resource_type: Option<String>,
+    timestamp: f64,
+}
+
 /// Metadata for an attached out-of-process iframe (OOPIF) child target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChildFrame {
@@ -117,7 +138,7 @@ struct TabState {
     load_seq: u64,
     loader_id: Option<String>,
     inflight: HashSet<String>,
-    inflight_meta: HashMap<String, (String, String)>,
+    inflight_meta: HashMap<String, InflightMeta>,
     last_inflight_empty: Instant,
     console_logs: VecDeque<Value>,
     network_logs: VecDeque<Value>,
@@ -125,6 +146,7 @@ struct TabState {
     file_chooser_count: u64,
     last_file_chooser: Option<PendingFileChooser>,
     child_frames: HashMap<String, ChildFrame>,
+    mock_rules: Vec<MockRule>,
 }
 
 impl TabState {
@@ -144,6 +166,7 @@ impl TabState {
             file_chooser_count: 0,
             last_file_chooser: None,
             child_frames: HashMap::new(),
+            mock_rules: Vec::new(),
         }
     }
 
@@ -180,16 +203,46 @@ impl TabState {
             }
             "Network.requestWillBeSent" => {
                 if let Some(req_id) = event.params["requestId"].as_str() {
-                    let url = event.params["request"]["url"].as_str().unwrap_or_default();
-                    let method = event.params["request"]["method"].as_str().unwrap_or("GET");
+                    let req = &event.params["request"];
+                    let url = req["url"].as_str().unwrap_or_default();
+                    let method = req["method"].as_str().unwrap_or("GET");
+                    let request_headers = req
+                        .get("headers")
+                        .filter(|v| v.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let post_data = req
+                        .get("postData")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let resource_type = event
+                        .params
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let timestamp = event
+                        .params
+                        .get("wallTime")
+                        .and_then(Value::as_f64)
+                        .or_else(|| event.params.get("timestamp").and_then(Value::as_f64))
+                        .unwrap_or(0.0);
                     if !url.ends_with("/favicon.ico") {
                         self.inflight.insert(req_id.to_string());
                     }
                     if self.inflight_meta.len() >= MAX_INFLIGHT_META {
                         self.inflight_meta.clear();
                     }
-                    self.inflight_meta
-                        .insert(req_id.to_string(), (method.to_string(), url.to_string()));
+                    self.inflight_meta.insert(
+                        req_id.to_string(),
+                        InflightMeta {
+                            method: method.to_string(),
+                            url: url.to_string(),
+                            request_headers,
+                            post_data,
+                            resource_type,
+                            timestamp,
+                        },
+                    );
                     return true;
                 }
                 false
@@ -197,11 +250,12 @@ impl TabState {
             "Network.responseReceived" => {
                 if let Some(req_id) = event.params["requestId"].as_str() {
                     let resp = &event.params["response"];
-                    let (method, meta_url) = self
-                        .inflight_meta
-                        .get(req_id)
-                        .cloned()
-                        .unwrap_or_else(|| ("GET".to_string(), String::new()));
+                    let meta = self.inflight_meta.get(req_id).cloned();
+                    let method = meta
+                        .as_ref()
+                        .map(|m| m.method.clone())
+                        .unwrap_or_else(|| "GET".to_string());
+                    let meta_url = meta.as_ref().map(|m| m.url.clone()).unwrap_or_default();
                     let url = resp["url"]
                         .as_str()
                         .filter(|s| !s.is_empty())
@@ -209,6 +263,34 @@ impl TabState {
                         .unwrap_or(meta_url);
                     let status = resp.get("status").cloned().unwrap_or(Value::Null);
                     let mime = resp.get("mimeType").cloned().unwrap_or(Value::Null);
+                    let request_headers = meta
+                        .as_ref()
+                        .map(|m| m.request_headers.clone())
+                        .unwrap_or_else(|| json!({}));
+                    let post_data = meta
+                        .as_ref()
+                        .and_then(|m| m.post_data.clone())
+                        .map(Value::String)
+                        .unwrap_or(Value::Null);
+                    let response_headers = resp
+                        .get("headers")
+                        .filter(|v| v.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let resource_type = event
+                        .params
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| meta.as_ref().and_then(|m| m.resource_type.clone()))
+                        .map(Value::String)
+                        .unwrap_or(Value::Null);
+                    let timestamp = meta
+                        .as_ref()
+                        .map(|m| m.timestamp)
+                        .filter(|t| *t > 0.0)
+                        .or_else(|| event.params.get("timestamp").and_then(Value::as_f64))
+                        .unwrap_or(0.0);
                     push_capped(
                         &mut self.network_logs,
                         json!({
@@ -218,6 +300,11 @@ impl TabState {
                             "status": status,
                             "mime": mime,
                             "error": Value::Null,
+                            "request_headers": request_headers,
+                            "post_data": post_data,
+                            "response_headers": response_headers,
+                            "resource_type": resource_type,
+                            "timestamp": timestamp,
                         }),
                     );
                 }
@@ -237,10 +324,35 @@ impl TabState {
             "Network.loadingFailed" => {
                 if let Some(req_id) = event.params["requestId"].as_str() {
                     self.inflight.remove(req_id);
-                    let (method, url) = self
-                        .inflight_meta
-                        .remove(req_id)
-                        .unwrap_or_else(|| ("GET".to_string(), String::new()));
+                    let meta = self.inflight_meta.remove(req_id);
+                    let method = meta
+                        .as_ref()
+                        .map(|m| m.method.clone())
+                        .unwrap_or_else(|| "GET".to_string());
+                    let url = meta.as_ref().map(|m| m.url.clone()).unwrap_or_default();
+                    let request_headers = meta
+                        .as_ref()
+                        .map(|m| m.request_headers.clone())
+                        .unwrap_or_else(|| json!({}));
+                    let post_data = meta
+                        .as_ref()
+                        .and_then(|m| m.post_data.clone())
+                        .map(Value::String)
+                        .unwrap_or(Value::Null);
+                    let resource_type = event
+                        .params
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| meta.as_ref().and_then(|m| m.resource_type.clone()))
+                        .map(Value::String)
+                        .unwrap_or(Value::Null);
+                    let timestamp = meta
+                        .as_ref()
+                        .map(|m| m.timestamp)
+                        .filter(|t| *t > 0.0)
+                        .or_else(|| event.params.get("timestamp").and_then(Value::as_f64))
+                        .unwrap_or(0.0);
                     if self.inflight.is_empty() {
                         self.last_inflight_empty = Instant::now();
                     }
@@ -256,6 +368,11 @@ impl TabState {
                             "status": Value::Null,
                             "mime": Value::Null,
                             "error": error,
+                            "request_headers": request_headers,
+                            "post_data": post_data,
+                            "response_headers": json!({}),
+                            "resource_type": resource_type,
+                            "timestamp": timestamp,
                         }),
                     );
                     return true;
@@ -491,6 +608,90 @@ pub struct Page {
     session: Arc<TabSession>,
 }
 
+fn handle_fetch_request_paused(
+    event: &Event,
+    pump_tab: &Weak<TabSession>,
+    pump_state: &Arc<(Mutex<TabState>, Condvar)>,
+) {
+    let (Some(req_id), Some(tab)) = (event.params["requestId"].as_str(), pump_tab.upgrade()) else {
+        return;
+    };
+    let req_id = req_id.to_string();
+    let url = event.params["request"]["url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let matched_rule = {
+        let st = pump_state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.mock_rules
+            .iter()
+            .find(|rule| mock_rule_matches(&rule.url_pattern, &url))
+            .cloned()
+    };
+    let _ = thread::spawn(move || {
+        if let Some(rule) = matched_rule {
+            let response_headers: Vec<Value> = rule
+                .headers
+                .iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            let body_b64 = BASE64.encode(rule.body.as_bytes());
+            let _ = tab.call_on(
+                None,
+                "Fetch.fulfillRequest",
+                json!({
+                    "requestId": req_id,
+                    "responseCode": rule.status,
+                    "responseHeaders": response_headers,
+                    "body": body_b64,
+                }),
+                Duration::from_secs(5),
+            );
+        } else {
+            let _ = tab.call_on(
+                None,
+                "Fetch.continueRequest",
+                json!({ "requestId": req_id }),
+                Duration::from_secs(5),
+            );
+        }
+    });
+}
+
+fn dispatch_devtools_event(
+    event: &Event,
+    pump_tab: &Weak<TabSession>,
+    pump_state: &Arc<(Mutex<TabState>, Condvar)>,
+) {
+    if event.method == "Target.attachedToTarget"
+        && event.params["waitingForDebugger"].as_bool() == Some(true)
+    {
+        if let (Some(cid), Some(tab)) = (event.params["sessionId"].as_str(), pump_tab.upgrade()) {
+            let _ = tab.call_on(
+                Some(cid),
+                "Runtime.runIfWaitingForDebugger",
+                json!({}),
+                Duration::from_secs(2),
+            );
+        }
+    } else if event.method == "Fetch.requestPaused" {
+        handle_fetch_request_paused(event, pump_tab, pump_state);
+    }
+    let should_notify = {
+        let mut st = pump_state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.apply_event(event)
+    };
+    if should_notify {
+        pump_state.1.notify_all();
+    }
+}
+
 impl Page {
     /// Returns a pooled, live DevTools session for `target`, preferring an
     /// in-process CEF FFI transport when `ffi` is provided and alive, and
@@ -502,7 +703,7 @@ impl Page {
         {
             let pool = sessions_pool()
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = pool.get(target) {
                 let should_upgrade = live_ffi.is_some() && existing.is_pipe();
                 if !existing.is_dead() && !should_upgrade {
@@ -542,36 +743,13 @@ impl Page {
             ))
             .spawn(move || {
                 while let Ok(event) = rx.recv() {
-                    if event.method == "Target.attachedToTarget"
-                        && event.params["waitingForDebugger"].as_bool() == Some(true)
-                    {
-                        if let (Some(cid), Some(tab)) =
-                            (event.params["sessionId"].as_str(), pump_tab.upgrade())
-                        {
-                            let _ = tab.call_on(
-                                Some(cid),
-                                "Runtime.runIfWaitingForDebugger",
-                                json!({}),
-                                Duration::from_secs(2),
-                            );
-                        }
-                    }
-                    let should_notify = {
-                        let mut st = pump_state
-                            .0
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        st.apply_event(&event)
-                    };
-                    if should_notify {
-                        pump_state.1.notify_all();
-                    }
+                    dispatch_devtools_event(&event, &pump_tab, &pump_state);
                 }
                 {
                     let mut st = pump_state
                         .0
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     st.dead = true;
                     st.loading = false;
                 }
@@ -1364,6 +1542,64 @@ impl Page {
         extract_eval_result(answer)
     }
 
+    /// Dispatches a CDP input command that may synchronously trigger a JS
+    /// modal dialog (`alert` / `confirm` / `prompt`). Chromium blocks the CDP
+    /// reply until the dialog is dismissed, while immediately emitting
+    /// `Page.javascriptDialogOpening` on the event pump. This helper returns
+    /// `Ok(())` as soon as `TabState::pending_dialog` becomes `Some`, so the
+    /// caller can surface `receipt.dialog` without timing out.
+    fn call_input_dialog_aware(
+        &self,
+        child_session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<(), String> {
+        let session = self.session.clone();
+        let child = child_session.map(str::to_string);
+        let method_owned = method.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state_notify = self.session.state.clone();
+        let timeout = Duration::from_secs(10);
+        std::thread::Builder::new()
+            .name("orbit-cdp-input".into())
+            .spawn(move || {
+                let res = session.call_on(child.as_deref(), &method_owned, params, timeout);
+                let _ = tx.send(res);
+                state_notify.1.notify_all();
+            })
+            .map_err(|e| format!("Failed to spawn CDP input thread: {e}"))?;
+
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.session.state;
+        let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            match rx.try_recv() {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(e)) => return Err(e),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(format!("{method} aborted"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if st.pending_dialog.is_some() {
+                return Ok(());
+            }
+            if st.dead {
+                return Err("The tab closed.".into());
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(format!("{method} timed out"));
+            };
+            if rem.is_zero() {
+                return Err(format!("{method} timed out"));
+            }
+            let (guard, _) = cvar
+                .wait_timeout(st, rem.min(Duration::from_millis(50)))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st = guard;
+        }
+    }
+
     fn mouse_in(
         &self,
         child_session: Option<&str>,
@@ -1375,8 +1611,12 @@ impl Page {
         if let (Some(event), Some(more)) = (event.as_object_mut(), more.as_object()) {
             event.extend(more.clone());
         }
-        self.call_on(child_session, "Input.dispatchMouseEvent", event)
-            .map(|_| ())
+        if kind == "mouseReleased" {
+            self.call_input_dialog_aware(child_session, "Input.dispatchMouseEvent", event)
+        } else {
+            self.call_on(child_session, "Input.dispatchMouseEvent", event)
+                .map(|_| ())
+        }
     }
 
     /// Event-driven settle after an action: waits up to 15ms on `TabState`
@@ -1392,7 +1632,11 @@ impl Page {
         let (lock, cvar) = &*self.session.state;
         let detect_deadline = Instant::now() + SETTLE_DETECT;
         let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if st.pending_dialog.is_some() {
+            return None;
+        }
         while !st.dead
+            && st.pending_dialog.is_none()
             && !st.loading
             && st.nav_seq == before_nav_seq
             && st.loader_id.as_deref().is_none_or(|id| id == before_loader)
@@ -1410,6 +1654,9 @@ impl Page {
             if result.timed_out() {
                 break;
             }
+        }
+        if st.pending_dialog.is_some() {
+            return None;
         }
 
         let navigated = st.loading
@@ -1565,17 +1812,14 @@ impl Page {
         Ok((at, went))
     }
 
-    /// Pastes `text` (and optional `html`) into the currently focused element.
+    /// Pastes `text` (and optional `html`) into the currently focused element
+    /// without touching the macOS system clipboard (`NSPasteboard`).
     ///
-    /// On macOS, temporarily writes the payload to `NSPasteboard.generalPasteboard`
-    /// and restores the user's previous plain-text clipboard afterward. Dispatches
-    /// a synthetic `ClipboardEvent('paste', { clipboardData })` so rich editors
-    /// and unfocused background OSR windows handle paste reliably, falling back
-    /// to `execCommand('insertHTML')` / `Input.insertText` when not intercepted.
+    /// Dispatches a synthetic `ClipboardEvent('paste', { clipboardData })` so
+    /// rich editors and unfocused background OSR windows handle paste reliably,
+    /// falling back to `execCommand('insertHTML')` / `Input.insertText` when
+    /// not intercepted.
     pub fn paste(&self, text: &str, html: Option<&str>) -> Result<(), Trouble> {
-        #[cfg(target_os = "macos")]
-        let _clipboard_guard = MacPasteboardGuard::set(text, html);
-
         let text_js = Value::from(text).to_string();
         let html_js = match html {
             Some(h) => Value::from(h).to_string(),
@@ -2200,200 +2444,235 @@ impl Page {
         Ok(address.as_str().unwrap_or_default().to_string())
     }
 
-    /// Event-driven wait for page load, arrival, text, selector, URL, or
-    /// network idle. Says whether the condition was met in time.
+    /// Event-driven wait for page load, arrival, text, selector, selector state,
+    /// URL, function, or network idle. Says whether the condition was met in time.
     pub fn wait(&self, what: Wait, value: &str, timeout: Duration) -> Result<bool, String> {
+        self.wait_cancellable(what, value, timeout, None)
+    }
+
+    /// Event-driven wait that checks `cancel` at least every ~50ms and returns
+    /// `Err("Cancelled.".into())` promptly when cancelled.
+    pub fn wait_cancellable(
+        &self,
+        what: Wait,
+        value: &str,
+        timeout: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<bool, String> {
         let until = Instant::now() + timeout;
+        if is_cancelled(cancel) {
+            return Err("Cancelled.".into());
+        }
         match what {
-            Wait::Load | Wait::Arrival => {
-                let question = match what {
-                    Wait::Load => "document.readyState === 'complete'",
-                    Wait::Arrival => {
-                        "location.href !== 'about:blank' && document.readyState === 'complete'"
-                    }
-                    _ => unreachable!(),
-                };
-                let (lock, cvar) = &*self.session.state;
-                loop {
-                    if self.ask(question).ok().and_then(|v| v.as_bool()) == Some(true) {
-                        return Ok(true);
-                    }
-                    let Some(rem) = until.checked_duration_since(Instant::now()) else {
-                        return Ok(false);
-                    };
-                    if rem.is_zero() {
-                        return Ok(false);
-                    }
-                    let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if st.dead {
-                        return Ok(false);
-                    }
-                    let seq = st.load_seq;
-                    let step = rem.min(Duration::from_millis(50));
-                    let (guard, _) = cvar
-                        .wait_timeout(st, step)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    st = guard;
-                    if st.dead {
-                        return Ok(false);
-                    }
-                    let _ = seq;
-                }
-            }
-            Wait::NetworkIdle => {
-                let (lock, cvar) = &*self.session.state;
-                let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                loop {
-                    if st.dead {
-                        return Ok(false);
-                    }
-                    if st.inflight.is_empty() {
-                        let elapsed = st.last_inflight_empty.elapsed();
-                        if elapsed >= NETWORK_IDLE_QUIET {
-                            return Ok(true);
-                        }
-                        let need = NETWORK_IDLE_QUIET - elapsed;
-                        let Some(rem) = until.checked_duration_since(Instant::now()) else {
-                            return Ok(false);
-                        };
-                        if rem.is_zero() {
-                            return Ok(false);
-                        }
-                        let (guard, _) = cvar
-                            .wait_timeout(st, need.min(rem))
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        st = guard;
-                    } else {
-                        let Some(rem) = until.checked_duration_since(Instant::now()) else {
-                            return Ok(false);
-                        };
-                        if rem.is_zero() {
-                            return Ok(false);
-                        }
-                        let (guard, _) = cvar
-                            .wait_timeout(st, rem)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        st = guard;
-                    }
-                }
-            }
-            Wait::Text | Wait::Selector => {
-                let needle = Value::from(value).to_string();
-                let is_text = matches!(what, Wait::Text);
-                loop {
-                    let Some(rem) = until.checked_duration_since(Instant::now()) else {
-                        return Ok(false);
-                    };
-                    if rem.is_zero() {
-                        return Ok(false);
-                    }
-                    let rem_ms = rem.as_millis().min(60_000) as u64;
-                    let expr = if is_text {
-                        format!(
-                            "new Promise((resolve) => {{
-                                const needle = {needle};
-                                const check = () => !!(document.body && document.body.innerText.includes(needle));
-                                if (check()) {{ resolve(true); return; }}
-                                let done = false;
-                                const finish = (ok) => {{
-                                    if (done) return;
-                                    done = true;
-                                    observer.disconnect();
-                                    clearTimeout(timer);
-                                    clearInterval(poll);
-                                    resolve(ok);
-                                }};
-                                const observer = new MutationObserver(() => {{ if (check()) finish(true); }});
-                                observer.observe(document.documentElement || document, {{
-                                    childList: true,
-                                    subtree: true,
-                                    characterData: true
-                                }});
-                                const poll = setInterval(() => {{ if (check()) finish(true); }}, 200);
-                                const timer = setTimeout(() => finish(false), {rem_ms});
-                            }})"
-                        )
-                    } else {
-                        format!(
-                            "new Promise((resolve) => {{
-                                const sel = {needle};
-                                const check = () => {{ try {{ return !!document.querySelector(sel); }} catch (_) {{ return false; }} }};
-                                if (check()) {{ resolve(true); return; }}
-                                let done = false;
-                                const finish = (ok) => {{
-                                    if (done) return;
-                                    done = true;
-                                    observer.disconnect();
-                                    clearTimeout(timer);
-                                    resolve(ok);
-                                }};
-                                const observer = new MutationObserver(() => {{ if (check()) finish(true); }});
-                                observer.observe(document.documentElement || document, {{
-                                    childList: true,
-                                    subtree: true,
-                                    attributes: true
-                                }});
-                                const timer = setTimeout(() => finish(false), {rem_ms});
-                            }})"
-                        )
-                    };
-                    let cdp_timeout = rem + Duration::from_secs(2);
-                    match self.call_timeout(
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": expr,
-                            "awaitPromise": true,
-                            "returnByValue": true,
-                        }),
-                        cdp_timeout,
-                    ) {
-                        Ok(answer) => {
-                            if answer.get("exceptionDetails").is_some() {
-                                // Likely navigated mid-wait; retry if time remains.
-                                thread::sleep(Duration::from_millis(25));
-                                continue;
-                            }
-                            return Ok(answer["result"]["value"].as_bool() == Some(true));
-                        }
-                        Err(err) if is_session_dead_error(&err) => return Err(err),
-                        Err(_) => {
-                            // Execution context destroyed by navigation; retry if time left.
-                            if Instant::now() >= until {
-                                return Ok(false);
-                            }
-                            thread::sleep(Duration::from_millis(25));
-                        }
-                    }
-                }
-            }
+            Wait::Load => self.wait_js_predicate(
+                "document.readyState === 'complete'",
+                until,
+                Duration::from_millis(50),
+                cancel,
+            ),
+            Wait::Arrival => self.wait_js_predicate(
+                "location.href !== 'about:blank' && document.readyState === 'complete'",
+                until,
+                Duration::from_millis(50),
+                cancel,
+            ),
             Wait::Url => {
                 let needle = Value::from(value).to_string();
                 let question = format!("location.href.includes({needle})");
-                let (lock, cvar) = &*self.session.state;
-                loop {
-                    if self.ask(&question).ok().and_then(|v| v.as_bool()) == Some(true) {
+                self.wait_js_predicate(&question, until, Duration::from_millis(40), cancel)
+            }
+            Wait::NetworkIdle => self.wait_network_idle(until, cancel),
+            Wait::Text | Wait::Selector | Wait::SelectorState(_) => {
+                self.wait_dom_mutation(what, value, until, cancel)
+            }
+            Wait::Function => self
+                .wait_for_function(value, &Value::Null, timeout, cancel)
+                .map(|(ok, _)| ok),
+        }
+    }
+
+    fn wait_js_predicate(
+        &self,
+        question: &str,
+        until: Instant,
+        poll_cap: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<bool, String> {
+        let (lock, cvar) = &*self.session.state;
+        loop {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            if self.ask(question).ok().and_then(|v| v.as_bool()) == Some(true) {
+                return Ok(true);
+            }
+            let Some(rem) = remaining_before(until) else {
+                return Ok(false);
+            };
+            let st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.dead {
+                return Ok(false);
+            }
+            let (guard, _) = cvar
+                .wait_timeout(st, rem.min(poll_cap))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.dead {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn wait_network_idle(
+        &self,
+        until: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<bool, String> {
+        let (lock, cvar) = &*self.session.state;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            if st.dead {
+                return Ok(false);
+            }
+            let wait_cap = if st.inflight.is_empty() {
+                let elapsed = st.last_inflight_empty.elapsed();
+                if elapsed >= NETWORK_IDLE_QUIET {
+                    return Ok(true);
+                }
+                (NETWORK_IDLE_QUIET - elapsed).min(Duration::from_millis(50))
+            } else {
+                Duration::from_millis(50)
+            };
+            let Some(rem) = remaining_before(until) else {
+                return Ok(false);
+            };
+            let (guard, _) = cvar
+                .wait_timeout(st, rem.min(wait_cap))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
+        }
+    }
+
+    fn wait_dom_mutation(
+        &self,
+        what: Wait,
+        value: &str,
+        until: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<bool, String> {
+        let needle = Value::from(value).to_string();
+        let max_chunk_ms: u64 = if cancel.is_some() { 50 } else { 200 };
+        loop {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            let Some(rem) = remaining_before(until) else {
+                return Ok(false);
+            };
+            let chunk_ms = rem.as_millis().min(max_chunk_ms as u128).max(1) as u64;
+            let expr = dom_wait_expression(what, &needle, chunk_ms);
+            let cdp_timeout = Duration::from_millis(chunk_ms) + Duration::from_secs(2);
+            match self.call_timeout(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                }),
+                cdp_timeout,
+            ) {
+                Ok(answer) if answer.get("exceptionDetails").is_none() => {
+                    if answer["result"]["value"].as_bool() == Some(true) {
                         return Ok(true);
                     }
-                    let Some(rem) = until.checked_duration_since(Instant::now()) else {
-                        return Ok(false);
-                    };
-                    if rem.is_zero() {
-                        return Ok(false);
-                    }
-                    let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if st.dead {
-                        return Ok(false);
-                    }
-                    let step = rem.min(Duration::from_millis(40));
-                    let (guard, _) = cvar
-                        .wait_timeout(st, step)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    st = guard;
-                    if st.dead {
+                    if Instant::now() >= until {
                         return Ok(false);
                     }
                 }
+                Err(err) if is_session_dead_error(&err) => return Err(err),
+                _ => {
+                    if is_cancelled(cancel) {
+                        return Err("Cancelled.".into());
+                    }
+                    if Instant::now() >= until {
+                        return Ok(false);
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
             }
+        }
+    }
+
+    /// Repeatedly evaluates `expr` (a JS expression or function, optionally async)
+    /// with `arg` until it produces a JS-truthy value, returning `(true, value)`
+    /// or `(false, Value::Null)` on timeout. Checks `cancel` every ~50ms.
+    pub fn wait_for_function(
+        &self,
+        expr: &str,
+        arg: &Value,
+        timeout: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(bool, Value), String> {
+        let until = Instant::now() + timeout;
+        let arg_json = arg.to_string();
+        let js = format!(
+            "(async (fnOrExpr, arg) => {{
+                const v = typeof fnOrExpr === 'function' ? await fnOrExpr(arg) : await fnOrExpr;
+                if (!v) return {{ truthy: false, value: null }};
+                try {{
+                    return {{ truthy: true, value: JSON.parse(JSON.stringify(v)) }};
+                }} catch (_) {{
+                    return {{ truthy: true, value: String(v) }};
+                }}
+            }})(({expr}), {arg_json})"
+        );
+        loop {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            let Some(rem) = until.checked_duration_since(Instant::now()) else {
+                return Ok((false, Value::Null));
+            };
+            if rem.is_zero() {
+                return Ok((false, Value::Null));
+            }
+            let cdp_timeout = rem.min(Duration::from_secs(5)) + Duration::from_secs(1);
+            match self.call_timeout(
+                "Runtime.evaluate",
+                json!({
+                    "expression": js,
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                }),
+                cdp_timeout,
+            ) {
+                Ok(answer) => {
+                    if answer.get("exceptionDetails").is_none() {
+                        let val = &answer["result"]["value"];
+                        if val["truthy"].as_bool() == Some(true) {
+                            return Ok((true, val["value"].clone()));
+                        }
+                    }
+                }
+                Err(err) if is_session_dead_error(&err) => return Err(err),
+                Err(_) => {}
+            }
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            let Some(rem) = until.checked_duration_since(Instant::now()) else {
+                return Ok((false, Value::Null));
+            };
+            if rem.is_zero() {
+                return Ok((false, Value::Null));
+            }
+            thread::sleep(rem.min(Duration::from_millis(50)));
         }
     }
 
@@ -2663,7 +2942,7 @@ impl Page {
             .state
             .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let len = st.network_logs.len();
         let skip = len.saturating_sub(limit);
         let out: Vec<Value> = st.network_logs.iter().skip(skip).cloned().collect();
@@ -2687,7 +2966,7 @@ impl Page {
                 .state
                 .0
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.pending_dialog = None;
             self.session.state.1.notify_all();
         }
@@ -2700,7 +2979,7 @@ impl Page {
             .state
             .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending_dialog
             .clone()
     }
@@ -2880,6 +3159,303 @@ impl Page {
         };
         self.upload_files_to_node(None, backend_node_id, files)
     }
+
+    /// Executes a controlled raw CDP command against this page target after
+    /// validating `method` with [`is_cdp_method_allowed`].
+    pub fn cdp_raw(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Trouble> {
+        is_cdp_method_allowed(method).map_err(Trouble::Failed)?;
+        self.call_timeout(method, params, timeout)
+            .map_err(Trouble::Failed)
+    }
+
+    /// Returns cookies visible to this page (optionally filtered to `urls`).
+    pub fn get_cookies(&self, urls: Option<&[String]>) -> Result<Vec<Value>, Trouble> {
+        let params = match urls {
+            Some(list) if !list.is_empty() => json!({ "urls": list }),
+            _ => json!({}),
+        };
+        let res = self.call("Network.getCookies", params)?;
+        Ok(res["cookies"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Sets one or more cookies via `Network.setCookies`.
+    pub fn set_cookies(&self, cookies: &[Value]) -> Result<(), Trouble> {
+        self.call("Network.setCookies", json!({ "cookies": cookies }))?;
+        Ok(())
+    }
+
+    /// Deletes cookies matching `name` and optional `url`, `domain`, `path`.
+    pub fn delete_cookies(
+        &self,
+        name: &str,
+        url: Option<&str>,
+        domain: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<(), Trouble> {
+        let mut params = json!({ "name": name });
+        if let Some(u) = url.filter(|s| !s.is_empty()) {
+            params["url"] = json!(u);
+        }
+        if let Some(d) = domain.filter(|s| !s.is_empty()) {
+            params["domain"] = json!(d);
+        }
+        if let Some(p) = path.filter(|s| !s.is_empty()) {
+            params["path"] = json!(p);
+        }
+        self.call("Network.deleteCookies", params)?;
+        Ok(())
+    }
+
+    /// Clears all browser cookies in the current profile/context.
+    pub fn clear_cookies(&self) -> Result<(), Trouble> {
+        self.call("Network.clearBrowserCookies", json!({}))?;
+        Ok(())
+    }
+
+    /// Exports cookies and current-origin `localStorage` in Playwright-compatible
+    /// `storageState` JSON format.
+    pub fn export_storage_state(&self) -> Result<Value, Trouble> {
+        let cookies = self.get_cookies(None)?;
+        let ls = self
+            .ask(
+                "(() => {
+                    const origin = location.origin || '';
+                    const items = [];
+                    try {
+                        for (let i = 0; i < localStorage.length; i++) {
+                            const name = localStorage.key(i);
+                            if (name !== null) {
+                                items.push({ name, value: localStorage.getItem(name) ?? '' });
+                            }
+                        }
+                    } catch (_) {}
+                    return { origin, localStorage: items };
+                })()",
+            )
+            .unwrap_or_else(|_| json!({ "origin": "", "localStorage": [] }));
+        let origin = ls["origin"].as_str().unwrap_or_default();
+        let origins = if !origin.is_empty() && origin != "null" {
+            vec![json!({
+                "origin": origin,
+                "localStorage": ls["localStorage"].as_array().cloned().unwrap_or_default(),
+            })]
+        } else {
+            Vec::new()
+        };
+        Ok(json!({
+            "cookies": cookies,
+            "origins": origins,
+        }))
+    }
+
+    /// Imports cookies and matching current-origin `localStorage` entries from a
+    /// `storageState` JSON payload.
+    pub fn import_storage_state(&self, state: &Value) -> Result<Value, Trouble> {
+        let cookies_set = match state["cookies"].as_array() {
+            Some(cookies) if !cookies.is_empty() => {
+                self.set_cookies(cookies)?;
+                cookies.len()
+            }
+            _ => 0,
+        };
+        let local_storage_set = match state["origins"].as_array() {
+            Some(origins) if !origins.is_empty() => self.import_origin_local_storage(origins),
+            _ => 0,
+        };
+        Ok(json!({
+            "cookies_set": cookies_set,
+            "local_storage_set": local_storage_set,
+        }))
+    }
+
+    fn import_origin_local_storage(&self, origins: &[Value]) -> usize {
+        let current_origin = self
+            .ask("location.origin || ''")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        if current_origin.is_empty() || current_origin == "null" {
+            return 0;
+        }
+        let pairs = collect_origin_storage_pairs(origins, &current_origin);
+        if pairs.is_empty() {
+            return 0;
+        }
+        let pairs_json = Value::Array(pairs).to_string();
+        let expr = format!(
+            "(() => {{
+                const items = {pairs_json};
+                let count = 0;
+                for (const item of items) {{
+                    try {{
+                        localStorage.setItem(item.name, item.value);
+                        count++;
+                    }} catch (_) {{}}
+                }}
+                return count;
+            }})()"
+        );
+        self.ask(&expr).ok().and_then(|v| v.as_u64()).unwrap_or(0) as usize
+    }
+
+    /// Renders the current page to PDF bytes via CDP `Page.printToPDF`.
+    pub fn print_to_pdf_cdp(
+        &self,
+        landscape: bool,
+        print_background: bool,
+        scale: f64,
+    ) -> Result<Vec<u8>, Trouble> {
+        let clamped_scale = if scale.is_finite() {
+            scale.clamp(0.1, 2.0)
+        } else {
+            1.0
+        };
+        let res = self.call_timeout(
+            "Page.printToPDF",
+            json!({
+                "landscape": landscape,
+                "printBackground": print_background,
+                "scale": clamped_scale,
+            }),
+            Duration::from_secs(30),
+        )?;
+        let b64 = res["data"]
+            .as_str()
+            .ok_or_else(|| Trouble::Failed("Page.printToPDF returned no data".into()))?;
+        BASE64
+            .decode(b64)
+            .map_err(|e| Trouble::Failed(format!("could not decode PDF data: {e}")))
+    }
+
+    /// Fetches the response body for a captured `request_id` via
+    /// `Network.getResponseBody`.
+    pub fn network_response_body(&self, request_id: &str) -> Result<Value, Trouble> {
+        let res = self.call(
+            "Network.getResponseBody",
+            json!({ "requestId": request_id }),
+        )?;
+        Ok(json!({
+            "request_id": request_id,
+            "body": res["body"],
+            "base64_encoded": res["base64Encoded"].as_bool().unwrap_or(false),
+        }))
+    }
+
+    /// Exports captured `network_logs` as a standard HAR 1.2 JSON object.
+    pub fn export_har(&self) -> Value {
+        let logs: Vec<Value> = {
+            let st = self
+                .session
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.network_logs.iter().cloned().collect()
+        };
+        build_har_from_logs(&logs)
+    }
+
+    /// Blocks network requests matching any URL pattern in `urls` via
+    /// `Network.setBlockedURLs`.
+    pub fn set_blocked_urls(&self, urls: &[String]) -> Result<(), Trouble> {
+        self.call("Network.setBlockedURLs", json!({ "urls": urls }))?;
+        Ok(())
+    }
+
+    /// Installs request interception mock rules via CDP `Fetch.enable` and
+    /// stores them in `TabState` for the background event pump to fulfill.
+    pub fn set_mock_rules(&self, rules: Vec<MockRule>) -> Result<(), Trouble> {
+        let empty = rules.is_empty();
+        {
+            let mut st = self
+                .session
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.mock_rules = rules;
+        }
+        if empty {
+            let _ = self.call("Fetch.disable", json!({}));
+        } else {
+            self.call(
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*" }] }),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Clears all URL block patterns and mock interception rules, disabling
+    /// CDP `Fetch` interception.
+    pub fn clear_network_rules(&self) -> Result<(), Trouble> {
+        {
+            let mut st = self
+                .session
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.mock_rules.clear();
+        }
+        let _ = self.call("Fetch.disable", json!({}));
+        self.call("Network.setBlockedURLs", json!({ "urls": [] }))?;
+        Ok(())
+    }
+
+    /// Resolves a semantic locator (`text=...`, `role:...`, `css:...`,
+    /// `href:...`) directly in the renderer via `opLocate` (`"locate"`).
+    pub fn locate_in_renderer(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        locator: &str,
+        nth: Option<usize>,
+        strict: bool,
+    ) -> Result<Value, Trouble> {
+        let mut params = json!({
+            "locator": locator,
+            "strict": strict,
+        });
+        if let Some(index) = nth {
+            params["nth"] = json!(index);
+        }
+        let params_json = params.to_string();
+        let payload = bridge
+            .request_frame("", "locate", &params_json, Duration::from_secs(3))
+            .map_err(Trouble::Failed)?;
+        let mut resp = parse_renderer_json(&payload.bytes)?;
+        if resp["ok"].as_bool() == Some(true)
+            && !payload.frame_id.is_empty()
+            && resp["frame_id"].as_str() == Some("main")
+        {
+            resp["frame_id"] = json!(payload.frame_id);
+        }
+        Ok(resp)
+    }
+
+    /// Fallback locator for Closed Shadow DOMs using CDP
+    /// `DOM.getDocument({ depth: -1, pierce: true })`. Walks `shadowRoots` and
+    /// `children` to find a matching `css:` (tag/id/class) or `text=` element
+    /// and returns its `backendNodeId`.
+    pub fn locate_via_cdp_pierce(&self, locator: &str) -> Result<Option<i64>, Trouble> {
+        let _ = self.call("DOM.enable", json!({}));
+        let doc = self.call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))?;
+        Ok(find_pierced_node(&doc["root"], locator))
+    }
+}
+
+/// Element visibility/attachment state for [`Wait::SelectorState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectorState {
+    Attached,
+    Visible,
+    Hidden,
+    Detached,
 }
 
 /// What `wait` waits for.
@@ -2891,6 +3467,8 @@ pub enum Wait {
     Text,
     Url,
     Selector,
+    SelectorState(SelectorState),
+    Function,
     NetworkIdle,
 }
 
@@ -3242,163 +3820,475 @@ impl Key {
     }
 }
 
-#[cfg(target_os = "macos")]
-static PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
-
-#[cfg(target_os = "macos")]
-struct MacPasteboardGuard {
-    _guard: std::sync::MutexGuard<'static, ()>,
-    previous_items: Vec<Vec<(String, Vec<u8>)>>,
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::SeqCst))
 }
 
-#[cfg(target_os = "macos")]
-impl MacPasteboardGuard {
-    fn set(text: &str, html: Option<&str>) -> Option<Self> {
-        use std::ffi::CStr;
+fn selector_state_wait_js(selector_json: &str, state: SelectorState, chunk_ms: u64) -> String {
+    let predicate = match state {
+        SelectorState::Attached => "Boolean(el)",
+        SelectorState::Detached => "!el",
+        SelectorState::Visible => "isVisible(el)",
+        SelectorState::Hidden => "!isVisible(el)",
+    };
+    format!(
+        "new Promise((resolve) => {{
+            const sel = {selector_json};
+            const isVisible = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const rect = el.getBoundingClientRect();
+                if (!(rect.width > 0 && rect.height > 0)) return false;
+                const style = window.getComputedStyle(el);
+                if (!style) return false;
+                if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+                const opacity = parseFloat(style.opacity);
+                if (!Number.isNaN(opacity) && opacity <= 0) return false;
+                return true;
+            }};
+            const check = () => {{
+                try {{
+                    const el = document.querySelector(sel);
+                    return {predicate};
+                }} catch (_) {{
+                    return false;
+                }}
+            }};
+            if (check()) {{ resolve(true); return; }}
+            let done = false;
+            const finish = (ok) => {{
+                if (done) return;
+                done = true;
+                observer.disconnect();
+                clearTimeout(timer);
+                clearInterval(poll);
+                resolve(ok);
+            }};
+            const observer = new MutationObserver(() => {{ if (check()) finish(true); }});
+            observer.observe(document.documentElement || document, {{
+                childList: true,
+                subtree: true,
+                attributes: true,
+                characterData: true
+            }});
+            const poll = setInterval(() => {{ if (check()) finish(true); }}, 50);
+            const timer = setTimeout(() => finish(false), {chunk_ms});
+        }})"
+    )
+}
 
-        use objc2::{
-            msg_send,
-            runtime::{AnyClass, AnyObject, Bool},
-        };
-        use objc2_foundation::NSString;
+/// Validates whether a raw CDP `Domain.method` name is permitted for page-scoped
+/// agent execution, rejecting malformed names and browser/process-global or
+/// target-escape commands.
+pub fn is_cdp_method_allowed(method: &str) -> Result<(), String> {
+    let Some((domain, cmd)) = method.split_once('.') else {
+        return Err(format!(
+            "Invalid CDP method `{method}`: expected `Domain.method` format."
+        ));
+    };
+    if domain.is_empty()
+        || cmd.is_empty()
+        || cmd.contains('.')
+        || !domain.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !cmd.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(format!(
+            "Invalid CDP method `{method}`: expected ASCII alphanumeric `Domain.method`."
+        ));
+    }
 
-        let guard = PASTEBOARD_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    const BLOCKED_DOMAINS: &[&str] = &[
+        "Browser",
+        "SystemInfo",
+        "Extensions",
+        "Memory",
+        "HeadlessExperimental",
+        "Tethering",
+    ];
+    if BLOCKED_DOMAINS.contains(&domain) {
+        return Err(format!(
+            "CDP domain `{domain}` is blocked for page-scoped agent access."
+        ));
+    }
 
-        objc2::rc::autoreleasepool(|_| unsafe {
-            let pb_class = AnyClass::get(c"NSPasteboard")?;
-            let pb: *mut AnyObject = msg_send![pb_class, generalPasteboard];
-            if pb.is_null() {
-                return None;
-            }
+    const BLOCKED_METHODS: &[&str] = &[
+        "Target.createBrowserContext",
+        "Target.disposeBrowserContext",
+        "Target.createTarget",
+        "Target.closeTarget",
+        "Target.exposeDevToolsProtocol",
+        "Target.setAutoAttach",
+    ];
+    if BLOCKED_METHODS.contains(&method) {
+        return Err(format!(
+            "CDP method `{method}` is blocked for page-scoped agent access."
+        ));
+    }
 
-            let mut previous_items: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
-            let items: *mut AnyObject = msg_send![pb, pasteboardItems];
-            if !items.is_null() {
-                let item_count: usize = msg_send![items, count];
-                for i in 0..item_count {
-                    let item: *mut AnyObject = msg_send![items, objectAtIndex: i];
-                    if item.is_null() {
-                        continue;
-                    }
-                    let types: *mut AnyObject = msg_send![item, types];
-                    if types.is_null() {
-                        continue;
-                    }
-                    let type_count: usize = msg_send![types, count];
-                    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(type_count);
-                    for j in 0..type_count {
-                        let uti: *mut AnyObject = msg_send![types, objectAtIndex: j];
-                        if uti.is_null() {
-                            continue;
-                        }
-                        let cstr: *const std::ffi::c_char = msg_send![uti, UTF8String];
-                        if cstr.is_null() {
-                            continue;
-                        }
-                        let uti_str = CStr::from_ptr(cstr).to_string_lossy().into_owned();
-                        let data: *mut AnyObject = msg_send![item, dataForType: uti];
-                        if data.is_null() {
-                            continue;
-                        }
-                        let len: usize = msg_send![data, length];
-                        let bytes = if len == 0 {
-                            Vec::new()
-                        } else {
-                            let ptr: *const std::ffi::c_void = msg_send![data, bytes];
-                            if ptr.is_null() {
-                                continue;
-                            }
-                            std::slice::from_raw_parts(ptr as *const u8, len).to_vec()
-                        };
-                        entries.push((uti_str, bytes));
-                    }
-                    if !entries.is_empty() {
-                        previous_items.push(entries);
-                    }
-                }
-            }
+    Ok(())
+}
 
-            let utf8_type = NSString::from_str("public.utf8-plain-text");
-            let _: isize = msg_send![pb, clearContents];
-            let ns_text = NSString::from_str(text);
-            let _: Bool = msg_send![pb, setString: &*ns_text, forType: &*utf8_type];
-            if let Some(html_str) = html {
-                let html_type = NSString::from_str("public.html");
-                let ns_html = NSString::from_str(html_str);
-                let _: Bool = msg_send![pb, setString: &*ns_html, forType: &*html_type];
-            }
+/// Matches a request `url` against a [`MockRule`] `pattern` using `*` wildcard
+/// globbing when `pattern` contains `*`, or substring matching otherwise.
+pub fn mock_rule_matches(pattern: &str, url: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == "*" {
+        return true;
+    }
+    if !pattern.contains('*') {
+        return url.contains(pattern);
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let u: Vec<char> = url.chars().collect();
+    let (mut pi, mut ui) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None::<usize>, 0usize);
+    while ui < u.len() {
+        if pi < p.len() && p[pi] == u[ui] {
+            pi += 1;
+            ui += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ui;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ui = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
 
-            Some(Self {
-                _guard: guard,
-                previous_items,
-            })
+fn headers_value_to_har(headers: &Value) -> Vec<Value> {
+    let Some(map) = headers.as_object() else {
+        return Vec::new();
+    };
+    let mut pairs: Vec<(&String, &Value)> = map.iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    pairs
+        .into_iter()
+        .map(|(k, v)| {
+            let val = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            json!({ "name": k, "value": val })
         })
+        .collect()
+}
+
+fn format_iso8601_utc(epoch_secs: f64) -> String {
+    if !epoch_secs.is_finite() || epoch_secs <= 0.0 {
+        return "1970-01-01T00:00:00.000Z".to_string();
+    }
+    let total_ms = (epoch_secs * 1000.0).round() as i64;
+    let secs = total_ms.div_euclid(1000);
+    let millis = total_ms.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3600;
+    let minute = (sod % 3600) / 60;
+    let second = sod % 60;
+
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Builds a standard HAR 1.2 JSON object from captured `TabState::network_logs`.
+pub fn build_har_from_logs(logs: &[Value]) -> Value {
+    let entries: Vec<Value> = logs
+        .iter()
+        .map(|entry| {
+            let method = entry["method"].as_str().unwrap_or("GET");
+            let url = entry["url"].as_str().unwrap_or_default();
+            let status = entry["status"].as_i64().unwrap_or(0);
+            let mime = entry["mime"].as_str().unwrap_or_default();
+            let timestamp = entry["timestamp"].as_f64().unwrap_or(0.0);
+            let req_headers = headers_value_to_har(&entry["request_headers"]);
+            let resp_headers = headers_value_to_har(&entry["response_headers"]);
+            let post_data = entry["post_data"].as_str();
+            let body_size = post_data.map_or(0, str::len) as i64;
+
+            let mut request = json!({
+                "method": method,
+                "url": url,
+                "httpVersion": "HTTP/1.1",
+                "headers": req_headers,
+                "queryString": [],
+                "headersSize": -1,
+                "bodySize": body_size,
+            });
+            if let Some(text) = post_data {
+                request["postData"] = json!({
+                    "mimeType": "",
+                    "text": text,
+                });
+            }
+
+            let mut har_entry = json!({
+                "startedDateTime": format_iso8601_utc(timestamp),
+                "time": 0,
+                "request": request,
+                "response": {
+                    "status": status,
+                    "statusText": "",
+                    "httpVersion": "HTTP/1.1",
+                    "headers": resp_headers,
+                    "content": {
+                        "size": 0,
+                        "mimeType": mime,
+                    },
+                    "redirectURL": "",
+                    "headersSize": -1,
+                    "bodySize": -1,
+                },
+                "cache": {},
+                "timings": { "send": 0, "wait": 0, "receive": 0 },
+            });
+            if let Some(rt) = entry["resource_type"].as_str() {
+                har_entry["_resourceType"] = json!(rt);
+            }
+            har_entry
+        })
+        .collect();
+
+    json!({
+        "log": {
+            "version": "1.2",
+            "creator": {
+                "name": "Orbit",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "entries": entries,
+        }
+    })
+}
+
+fn node_attr<'a>(node: &'a Value, attr_name: &str) -> Option<&'a str> {
+    let attrs = node["attributes"].as_array()?;
+    let mut i = 0;
+    while i + 1 < attrs.len() {
+        if attrs[i]
+            .as_str()
+            .is_some_and(|k| k.eq_ignore_ascii_case(attr_name))
+        {
+            return attrs[i + 1].as_str();
+        }
+        i += 2;
+    }
+    None
+}
+
+fn node_matches_simple_css(node: &Value, selector: &str) -> bool {
+    if node["nodeType"].as_i64() != Some(1) {
+        return false;
+    }
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return false;
+    }
+    // Support simple selectors: `tag`, `#id`, `.class`, `tag#id`, `tag.class1.class2`.
+    let mut tag_part = sel;
+    let mut id_part: Option<&str> = None;
+    let mut classes: Vec<&str> = Vec::new();
+
+    if let Some((before_id, after_id)) = tag_part.split_once('#') {
+        tag_part = before_id;
+        let mut split_cls = after_id.split('.');
+        id_part = split_cls.next().filter(|s| !s.is_empty());
+        classes.extend(split_cls.filter(|s| !s.is_empty()));
+    } else if let Some((before_cls, after_cls)) = tag_part.split_once('.') {
+        tag_part = before_cls;
+        classes.extend(after_cls.split('.').filter(|s| !s.is_empty()));
+    }
+
+    if !tag_part.is_empty() && tag_part != "*" {
+        let node_name = node["localName"]
+            .as_str()
+            .or_else(|| node["nodeName"].as_str())
+            .unwrap_or_default();
+        if !node_name.eq_ignore_ascii_case(tag_part) {
+            return false;
+        }
+    }
+    if let Some(expected_id) = id_part {
+        if node_attr(node, "id") != Some(expected_id) {
+            return false;
+        }
+    }
+    if !classes.is_empty() {
+        let Some(class_attr) = node_attr(node, "class") else {
+            return false;
+        };
+        let node_classes: Vec<&str> = class_attr.split_whitespace().collect();
+        for cls in classes {
+            if !node_classes.contains(&cls) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn collect_node_text(node: &Value, out: &mut String) {
+    if node["nodeType"].as_i64() == Some(3) {
+        if let Some(val) = node["nodeValue"].as_str() {
+            out.push_str(val);
+        }
+        return;
+    }
+    if let Some(children) = node["children"].as_array() {
+        for child in children {
+            collect_node_text(child, out);
+        }
     }
 }
 
-#[cfg(target_os = "macos")]
-impl Drop for MacPasteboardGuard {
-    fn drop(&mut self) {
-        use objc2::{
-            msg_send,
-            runtime::{AnyClass, AnyObject, Bool},
-        };
-        use objc2_foundation::NSString;
-
-        objc2::rc::autoreleasepool(|_| unsafe {
-            let Some(pb_class) = AnyClass::get(c"NSPasteboard") else {
-                return;
-            };
-            let pb: *mut AnyObject = msg_send![pb_class, generalPasteboard];
-            if pb.is_null() {
-                return;
-            }
-            let _: isize = msg_send![pb, clearContents];
-            if self.previous_items.is_empty() {
-                return;
-            }
-            let Some(item_class) = AnyClass::get(c"NSPasteboardItem") else {
-                return;
-            };
-            let Some(data_class) = AnyClass::get(c"NSData") else {
-                return;
-            };
-            let Some(arr_class) = AnyClass::get(c"NSMutableArray") else {
-                return;
-            };
-            let restored: *mut AnyObject =
-                msg_send![arr_class, arrayWithCapacity: self.previous_items.len()];
-            if restored.is_null() {
-                return;
-            }
-            for entries in &self.previous_items {
-                let raw_item: *mut AnyObject = msg_send![item_class, alloc];
-                let item: *mut AnyObject = msg_send![raw_item, init];
-                if item.is_null() {
-                    continue;
-                }
-                let item: *mut AnyObject = msg_send![item, autorelease];
-                for (uti, bytes) in entries {
-                    let ns_type = NSString::from_str(uti);
-                    let ns_data: *mut AnyObject = msg_send![
-                        data_class,
-                        dataWithBytes: bytes.as_ptr() as *const std::ffi::c_void,
-                        length: bytes.len()
-                    ];
-                    if !ns_data.is_null() {
-                        let _: Bool = msg_send![item, setData: ns_data, forType: &*ns_type];
-                    }
-                }
-                let _: () = msg_send![restored, addObject: item];
-            }
-            let restored_count: usize = msg_send![restored, count];
-            if restored_count > 0 {
-                let _: Bool = msg_send![pb, writeObjects: restored];
-            }
-        });
+fn remaining_before(until: Instant) -> Option<Duration> {
+    let rem = until.checked_duration_since(Instant::now())?;
+    if rem.is_zero() {
+        None
+    } else {
+        Some(rem)
     }
+}
+
+fn dom_wait_expression(what: Wait, needle: &str, chunk_ms: u64) -> String {
+    match what {
+        Wait::Text => format!(
+            "new Promise((resolve) => {{
+                const needle = {needle};
+                const check = () => !!(document.body && document.body.innerText.includes(needle));
+                if (check()) {{ resolve(true); return; }}
+                let done = false;
+                const finish = (ok) => {{
+                    if (done) return;
+                    done = true;
+                    observer.disconnect();
+                    clearTimeout(timer);
+                    clearInterval(poll);
+                    resolve(ok);
+                }};
+                const observer = new MutationObserver(() => {{ if (check()) finish(true); }});
+                observer.observe(document.documentElement || document, {{
+                    childList: true,
+                    subtree: true,
+                    characterData: true
+                }});
+                const poll = setInterval(() => {{ if (check()) finish(true); }}, 50);
+                const timer = setTimeout(() => finish(false), {chunk_ms});
+            }})"
+        ),
+        Wait::Selector => selector_state_wait_js(needle, SelectorState::Attached, chunk_ms),
+        Wait::SelectorState(state) => selector_state_wait_js(needle, state, chunk_ms),
+        _ => unreachable!(),
+    }
+}
+
+fn collect_origin_storage_pairs(origins: &[Value], current_origin: &str) -> Vec<Value> {
+    origins
+        .iter()
+        .filter(|entry| entry["origin"].as_str() == Some(current_origin))
+        .filter_map(|entry| entry["localStorage"].as_array())
+        .flatten()
+        .filter_map(|item| {
+            let name = item["name"].as_str()?;
+            let value = item["value"].as_str()?;
+            Some(json!({ "name": name, "value": value }))
+        })
+        .collect()
+}
+
+enum PiercedQuery<'a> {
+    Css(&'a str),
+    TextExact(&'a str),
+    TextSubstr(String),
+}
+
+impl<'a> PiercedQuery<'a> {
+    fn parse(locator: &'a str) -> Option<Self> {
+        let trimmed = locator.trim();
+        if let Some(sel) = trimmed.strip_prefix("css:") {
+            return Some(Self::Css(sel.trim()));
+        }
+        let rest = trimmed.strip_prefix("text=")?.trim();
+        let is_quoted = rest.len() >= 2
+            && ((rest.starts_with('"') && rest.ends_with('"'))
+                || (rest.starts_with('\'') && rest.ends_with('\'')));
+        if is_quoted {
+            Some(Self::TextExact(&rest[1..rest.len() - 1]))
+        } else {
+            Some(Self::TextSubstr(rest.to_ascii_lowercase()))
+        }
+    }
+
+    fn matches_element(&self, node: &Value) -> bool {
+        match self {
+            Self::Css(sel) => node_matches_simple_css(node, sel),
+            Self::TextExact(expected) => {
+                let mut text = String::new();
+                collect_node_text(node, &mut text);
+                text.trim() == *expected
+            }
+            Self::TextSubstr(needle_lower) => {
+                if needle_lower.is_empty() {
+                    return false;
+                }
+                let mut text = String::new();
+                collect_node_text(node, &mut text);
+                text.to_ascii_lowercase().contains(needle_lower)
+            }
+        }
+    }
+}
+
+fn push_pierced_children<'a>(node: &'a Value, stack: &mut Vec<&'a Value>) {
+    if let Some(content_doc) = node.get("contentDocument").filter(|v| v.is_object()) {
+        stack.push(content_doc);
+    }
+    if let Some(shadows) = node["shadowRoots"].as_array() {
+        stack.extend(shadows.iter().rev());
+    }
+    if let Some(children) = node["children"].as_array() {
+        stack.extend(children.iter().rev());
+    }
+}
+
+fn find_pierced_node(root: &Value, locator: &str) -> Option<i64> {
+    let query = PiercedQuery::parse(locator)?;
+    let mut stack: Vec<&Value> = vec![root];
+    let mut best_text_match: Option<i64> = None;
+
+    while let Some(node) = stack.pop() {
+        if node["nodeType"].as_i64() == Some(1) && query.matches_element(node) {
+            if let Some(bid) = node["backendNodeId"].as_i64() {
+                if matches!(query, PiercedQuery::Css(_)) {
+                    return Some(bid);
+                }
+                best_text_match = Some(bid);
+            }
+        }
+        push_pierced_children(node, &mut stack);
+    }
+
+    best_text_match
 }
 
 #[cfg(test)]
@@ -3826,5 +4716,225 @@ mod tests {
         let fifty = interpolate_drag_points((0.0, 0.0), (50.0, 100.0), 100);
         assert_eq!(fifty.len(), 50);
         assert_eq!(*fifty.last().unwrap(), (50.0, 100.0));
+    }
+
+    #[test]
+    fn cdp_method_allowlist_blocks_dangerous_and_malformed() {
+        // Safe page-scoped methods are allowed.
+        for ok in [
+            "Emulation.setGeolocationOverride",
+            "DOM.getDocument",
+            "CSS.getMatchedStylesForNode",
+            "Page.printToPDF",
+            "Network.getCookies",
+            "Storage.clearCookies",
+            "Performance.getMetrics",
+            "Accessibility.getFullAXTree",
+            "Overlay.highlightNode",
+            "Input.dispatchKeyEvent",
+            "Runtime.evaluate",
+            "Fetch.enable",
+            "Security.enable",
+            "Log.enable",
+            "Audits.enable",
+            "Animation.setPlaybackRate",
+            "Media.enable",
+            "WebAudio.enable",
+            "Target.getTargetInfo",
+        ] {
+            assert!(
+                is_cdp_method_allowed(ok).is_ok(),
+                "expected `{ok}` to be allowed"
+            );
+        }
+
+        // Dangerous browser/process-global domains and Target escapes are blocked.
+        for blocked in [
+            "Browser.close",
+            "Browser.getVersion",
+            "SystemInfo.getInfo",
+            "Extensions.loadUnpacked",
+            "Memory.simulatePressureNotification",
+            "HeadlessExperimental.beginFrame",
+            "Tethering.bind",
+            "Target.createBrowserContext",
+            "Target.disposeBrowserContext",
+            "Target.createTarget",
+            "Target.closeTarget",
+            "Target.exposeDevToolsProtocol",
+            "Target.setAutoAttach",
+        ] {
+            assert!(
+                is_cdp_method_allowed(blocked).is_err(),
+                "expected `{blocked}` to be blocked"
+            );
+        }
+
+        // Malformed method strings are rejected.
+        for bad in [
+            "",
+            "Page",
+            ".enable",
+            "Page.",
+            "Page.enable.extra",
+            "Page.enable ",
+            "Page/enable",
+            "Page.enable_now",
+        ] {
+            assert!(
+                is_cdp_method_allowed(bad).is_err(),
+                "expected malformed `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn mock_rule_matches_supports_substring_and_glob() {
+        assert!(!mock_rule_matches("", "https://example.com/api"));
+        assert!(mock_rule_matches("*", "https://example.com/api"));
+        assert!(mock_rule_matches(
+            "/api/v1",
+            "https://example.com/api/v1/users"
+        ));
+        assert!(!mock_rule_matches(
+            "/api/v2",
+            "https://example.com/api/v1/users"
+        ));
+        assert!(mock_rule_matches(
+            "https://example.com/api/*",
+            "https://example.com/api/v1/users"
+        ));
+        assert!(mock_rule_matches("*.png", "https://cdn.test/img/logo.png"));
+        assert!(!mock_rule_matches("*.png", "https://cdn.test/img/logo.jpg"));
+        assert!(mock_rule_matches(
+            "*/users/*/profile",
+            "https://api.test/v1/users/42/profile"
+        ));
+        assert!(!mock_rule_matches(
+            "*/users/*/profile",
+            "https://api.test/v1/users/42/settings"
+        ));
+    }
+
+    #[test]
+    fn export_har_builds_valid_har_1_2_from_captured_network_logs() {
+        let mut st = TabState::new();
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+
+        st.apply_event(&ev(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": "req-1",
+                "type": "Fetch",
+                "wallTime": 1700000000.5,
+                "request": {
+                    "url": "https://api.example.test/items",
+                    "method": "POST",
+                    "headers": { "Content-Type": "application/json", "X-Token": "abc" },
+                    "postData": "{\"name\":\"orbit\"}"
+                }
+            }),
+        ));
+        st.apply_event(&ev(
+            "Network.responseReceived",
+            json!({
+                "requestId": "req-1",
+                "type": "Fetch",
+                "response": {
+                    "url": "https://api.example.test/items",
+                    "status": 201,
+                    "mimeType": "application/json",
+                    "headers": { "X-Created": "1" }
+                }
+            }),
+        ));
+
+        let logs: Vec<Value> = st.network_logs.iter().cloned().collect();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0]["resource_type"], "Fetch");
+        assert_eq!(logs[0]["post_data"], "{\"name\":\"orbit\"}");
+        assert_eq!(logs[0]["request_headers"]["X-Token"], "abc");
+        assert_eq!(logs[0]["response_headers"]["X-Created"], "1");
+
+        let har = build_har_from_logs(&logs);
+        assert_eq!(har["log"]["version"], "1.2");
+        assert_eq!(har["log"]["creator"]["name"], "Orbit");
+        let entries = har["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e["startedDateTime"], "2023-11-14T22:13:20.500Z");
+        assert_eq!(e["request"]["method"], "POST");
+        assert_eq!(e["request"]["url"], "https://api.example.test/items");
+        assert_eq!(e["request"]["postData"]["text"], "{\"name\":\"orbit\"}");
+        assert_eq!(e["request"]["bodySize"], 16);
+        assert_eq!(e["response"]["status"], 201);
+        assert_eq!(e["response"]["content"]["mimeType"], "application/json");
+        assert_eq!(e["_resourceType"], "Fetch");
+    }
+
+    #[test]
+    fn selector_state_wait_js_handles_all_four_states() {
+        let sel = Value::from("#submit").to_string();
+        for (state, expected_pred) in [
+            (SelectorState::Attached, "Boolean(el)"),
+            (SelectorState::Detached, "!el"),
+            (SelectorState::Visible, "isVisible(el)"),
+            (SelectorState::Hidden, "!isVisible(el)"),
+        ] {
+            let js = selector_state_wait_js(&sel, state, 50);
+            assert!(js.contains("MutationObserver"));
+            assert!(js.contains("setInterval"));
+            assert!(js.contains("getBoundingClientRect"));
+            assert!(js.contains("getComputedStyle"));
+            assert!(
+                js.contains(expected_pred),
+                "state {state:?} missing predicate `{expected_pred}`"
+            );
+        }
+
+        let flag = Arc::new(AtomicBool::new(false));
+        assert!(!is_cancelled(None));
+        assert!(!is_cancelled(Some(&flag)));
+        flag.store(true, Ordering::SeqCst);
+        assert!(is_cancelled(Some(&flag)));
+    }
+
+    #[test]
+    fn find_pierced_node_walks_closed_shadow_roots() {
+        let doc_root = json!({
+            "nodeType": 9,
+            "children": [{
+                "nodeType": 1,
+                "localName": "div",
+                "backendNodeId": 10,
+                "attributes": ["id", "host"],
+                "shadowRoots": [{
+                    "nodeType": 11,
+                    "shadowRootType": "closed",
+                    "children": [{
+                        "nodeType": 1,
+                        "localName": "button",
+                        "backendNodeId": 42,
+                        "attributes": ["id", "secret-btn", "class", "primary action"],
+                        "children": [{
+                            "nodeType": 3,
+                            "nodeValue": "Secret Submit"
+                        }]
+                    }]
+                }]
+            }]
+        });
+
+        assert_eq!(find_pierced_node(&doc_root, "css:#secret-btn"), Some(42));
+        assert_eq!(find_pierced_node(&doc_root, "css:button.primary"), Some(42));
+        assert_eq!(
+            find_pierced_node(&doc_root, "text=\"Secret Submit\""),
+            Some(42)
+        );
+        assert_eq!(find_pierced_node(&doc_root, "text=secret"), Some(42));
+        assert_eq!(find_pierced_node(&doc_root, "css:#missing"), None);
     }
 }

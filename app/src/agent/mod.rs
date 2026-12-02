@@ -58,6 +58,8 @@ struct Agent {
     /// Whether `space_id` is an existing user space attached via `take_over`,
     /// rather than a task-created space or fallback standalone window.
     claimed_user_space: bool,
+    /// Persistent task ID if this agent is attached to a registered task space.
+    task_id: Option<String>,
     /// The refs of its latest snapshot of each tab.
     refs: HashMap<u64, tools::TabRefs>,
     /// The person closed its space or window, which stops it for good.
@@ -105,21 +107,46 @@ fn may_stay(level: Level, entry: Entry) -> bool {
 /// Whether what an agent's call set going may still be done. A call holds
 /// the one its agent had when it started, and looks at it right before it
 /// does anything to a page, after any wait: it ends when the agent goes,
-/// when agents are turned off, and when its window is sent out of a space.
+/// when agents are turned off, when its window is sent out of a space, or
+/// when the specific request is cancelled via `cancel`.
 #[derive(Clone)]
-pub(crate) struct Live(Arc<AtomicBool>);
+pub(crate) struct Live {
+    alive: Arc<AtomicBool>,
+    cancel: Option<Arc<AtomicBool>>,
+}
 
 impl Live {
-    fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
+    pub(crate) fn new() -> Self {
+        Self {
+            alive: Arc::new(AtomicBool::new(true)),
+            cancel: None,
+        }
     }
 
     fn end(&self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.alive.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn with_cancel(&self, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            alive: Arc::clone(&self.alive),
+            cancel: Some(cancel),
+        }
+    }
+
+    pub(crate) fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.cancel.clone()
     }
 
     pub(crate) fn check(&self) -> Result<(), Error> {
-        match self.0.load(Ordering::SeqCst) {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Err(Error::new(code::REFUSED, "Cancelled."));
+        }
+        match self.alive.load(Ordering::SeqCst) {
             true => Ok(()),
             false => Err(Error::new(
                 code::REFUSED,
@@ -130,11 +157,95 @@ impl Live {
     }
 }
 
+/// Lifecycle state of a persistent agent task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskState {
+    Active,
+    Detached,
+    HandedOff,
+}
+
+impl TaskState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Detached => "detached",
+            Self::HandedOff => "handed_off",
+        }
+    }
+}
+
+/// Metadata for a persistent agent task space that survives client disconnects.
+#[derive(Clone)]
+pub(crate) struct PersistentTask<W = WindowHandle<crate::browser::BrowserWindow>> {
+    pub(crate) task_id: String,
+    pub(crate) label: String,
+    pub(crate) window: W,
+    pub(crate) space_id: u64,
+    pub(crate) state: TaskState,
+    pub(crate) owner_connection: Option<u64>,
+    pub(crate) hand_off_reason: Option<String>,
+}
+
+/// Registry of persistent agent tasks keyed by `task_id`.
+pub(crate) struct TaskRegistry<W = WindowHandle<crate::browser::BrowserWindow>> {
+    tasks: HashMap<String, PersistentTask<W>>,
+}
+
+impl<W> Default for TaskRegistry<W> {
+    fn default() -> Self {
+        Self {
+            tasks: HashMap::new(),
+        }
+    }
+}
+
+impl<W> TaskRegistry<W> {
+    pub(crate) fn insert(&mut self, task: PersistentTask<W>) -> Option<PersistentTask<W>> {
+        self.tasks.insert(task.task_id.clone(), task)
+    }
+
+    pub(crate) fn contains(&self, task_id: &str) -> bool {
+        self.tasks.contains_key(task_id)
+    }
+
+    pub(crate) fn get(&self, task_id: &str) -> Option<&PersistentTask<W>> {
+        self.tasks.get(task_id)
+    }
+
+    pub(crate) fn get_mut(&mut self, task_id: &str) -> Option<&mut PersistentTask<W>> {
+        self.tasks.get_mut(task_id)
+    }
+
+    pub(crate) fn remove(&mut self, task_id: &str) -> Option<PersistentTask<W>> {
+        self.tasks.remove(task_id)
+    }
+
+    pub(crate) fn retain(&mut self, f: impl FnMut(&String, &mut PersistentTask<W>) -> bool) {
+        self.tasks.retain(f);
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &PersistentTask<W>> {
+        self.tasks.values()
+    }
+
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = (String, PersistentTask<W>)> + '_ {
+        self.tasks.drain()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.tasks.len()
+    }
+}
+
 struct Agents {
     serving: Option<Serving>,
     agents: HashMap<u64, Agent>,
     inbound: mpsc::UnboundedSender<Inbound>,
     access: AccessCache,
+    in_flight: HashMap<(u64, u64), Arc<AtomicBool>>,
+    tasks: TaskRegistry,
 }
 
 impl Global for Agents {}
@@ -147,6 +258,8 @@ pub fn init(cx: &mut App) {
         agents: HashMap::new(),
         inbound,
         access: AccessCache::default(),
+        in_flight: HashMap::new(),
+        tasks: TaskRegistry::default(),
     });
     cx.spawn(async move |cx| {
         while let Some(message) = received.next().await {
@@ -155,6 +268,78 @@ pub fn init(cx: &mut App) {
     })
     .detach();
     apply_setting(cx);
+}
+
+fn teardown_agent_space(
+    window: WindowHandle<crate::browser::BrowserWindow>,
+    space_id: u64,
+    keep: Keep,
+    save_session: bool,
+    cx: &mut App,
+) {
+    let tab_ids = window
+        .read(cx)
+        .ok()
+        .map(|this| this.agent_tab_ids(Some(space_id)))
+        .unwrap_or_default();
+    for tab_id in tab_ids {
+        tools::evict_tab_lock(tab_id);
+    }
+    let targets = window
+        .read(cx)
+        .ok()
+        .map(|this| this.agent_tab_targets(Some(space_id), cx))
+        .unwrap_or_default();
+    for target in targets {
+        page::Page::detach_and_evict(&target);
+    }
+    window
+        .update(cx, |this, win, cx| {
+            this.finish_agent_space(space_id, keep, save_session, win, cx);
+        })
+        .ok();
+}
+
+fn teardown_agent_window(agent: &Agent, cx: &mut App) {
+    let Some(window) = agent.window else {
+        return;
+    };
+    if let Some(space_id) = agent.space_id {
+        teardown_agent_space(window, space_id, Keep::None, false, cx);
+    } else {
+        window
+            .update(cx, |this, win, cx| this.agent_close_window(win, cx))
+            .ok();
+    }
+}
+
+fn stop_serving(cx: &mut App) {
+    let (detached_tasks, gone) = {
+        let agents = cx.global_mut::<Agents>();
+        if let Some(serving) = agents.serving.take() {
+            serving.stop();
+        }
+        for (_, flag) in agents.in_flight.drain() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let detached_tasks: Vec<PersistentTask> = agents
+            .tasks
+            .drain()
+            .map(|(_, task)| task)
+            .filter(|task| task.owner_connection.is_none())
+            .collect();
+        // Dropping them ends what any of their calls had on the way.
+        let gone: Vec<Agent> = agents.agents.drain().map(|(_, agent)| agent).collect();
+        (detached_tasks, gone)
+    };
+    for agent in &gone {
+        teardown_agent_window(agent, cx);
+    }
+    for task in detached_tasks {
+        teardown_agent_space(task.window, task.space_id, Keep::None, false, cx);
+    }
+    drop(gone);
+    log::info!("agents: stopped listening");
 }
 
 /// Listens, or stops listening, as the setting now says. Turning agents off
@@ -179,39 +364,7 @@ pub fn apply_setting(cx: &mut App) {
                 Err(error) => log::warn!("agents: could not listen at {}: {error}", path.display()),
             }
         }
-        (false, true) => {
-            let agents = cx.global_mut::<Agents>();
-            if let Some(serving) = agents.serving.take() {
-                serving.stop();
-            }
-            // Dropping them ends what any of their calls had on the way.
-            let gone: Vec<Agent> = agents.agents.drain().map(|(_, agent)| agent).collect();
-            for agent in &gone {
-                if let Some(window) = agent.window {
-                    if let Some(space_id) = agent.space_id {
-                        let targets = window
-                            .read(cx)
-                            .ok()
-                            .map(|this| this.agent_tab_targets(Some(space_id), cx))
-                            .unwrap_or_default();
-                        for target in targets {
-                            page::Page::detach_and_evict(&target);
-                        }
-                        window
-                            .update(cx, |this, win, cx| {
-                                this.finish_agent_space(space_id, Keep::None, false, win, cx);
-                            })
-                            .ok();
-                    } else {
-                        window
-                            .update(cx, |this, win, cx| this.agent_close_window(win, cx))
-                            .ok();
-                    }
-                }
-            }
-            drop(gone);
-            log::info!("agents: stopped listening");
-        }
+        (false, true) => stop_serving(cx),
         _ => {}
     }
 }
@@ -223,6 +376,48 @@ fn socket_path() -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
     Some(protocol::socket_for_profile(&crate::prefs::profile_dir()?))
+}
+
+fn handle_connection_closed(connection: u64, cx: &mut App) {
+    let (removed, detached_persistent) = {
+        let agents = cx.global_mut::<Agents>();
+        agents.in_flight.retain(|&(conn, _), flag| {
+            if conn == connection {
+                flag.store(true, Ordering::SeqCst);
+                false
+            } else {
+                true
+            }
+        });
+        let removed = agents.agents.remove(&connection);
+        let detached_persistent = removed.as_ref().and_then(|agent| {
+            let tid = agent.task_id.as_ref()?;
+            let task = agents.tasks.get_mut(tid)?;
+            task.owner_connection = None;
+            if task.state == TaskState::Active {
+                task.state = TaskState::Detached;
+            }
+            Some((task.window, task.space_id))
+        });
+        (removed, detached_persistent)
+    };
+    let Some(agent) = removed else {
+        return;
+    };
+    let name = agent.name.as_deref().unwrap_or("An agent");
+    log::info!("agents: {name} left");
+    if let Some((window, space_id)) = detached_persistent {
+        window
+            .update(cx, |this, _, cx| {
+                this.agent_detach_task_space(space_id, cx);
+            })
+            .ok();
+    } else {
+        // Finish any controlled space (auto-destroys empty task spaces
+        // or cleanly detaches from claimed user spaces); close fallback
+        // standalone agent windows.
+        teardown_agent_window(&agent, cx);
+    }
 }
 
 fn receive(message: Inbound, cx: &mut App) {
@@ -239,6 +434,7 @@ fn receive(message: Inbound, cx: &mut App) {
                     window: None,
                     space_id: None,
                     claimed_user_space: false,
+                    task_id: None,
                     refs: HashMap::new(),
                     stopped: false,
                     in_space: None,
@@ -247,36 +443,7 @@ fn receive(message: Inbound, cx: &mut App) {
                 },
             );
         }
-        Inbound::Closed { connection } => {
-            if let Some(agent) = cx.global_mut::<Agents>().agents.remove(&connection) {
-                let name = agent.name.as_deref().unwrap_or("An agent");
-                log::info!("agents: {name} left");
-                // Finish any controlled space (auto-destroys empty task spaces
-                // or cleanly detaches from claimed user spaces); close fallback
-                // standalone agent windows.
-                if let Some(window) = agent.window {
-                    if let Some(space_id) = agent.space_id {
-                        let targets = window
-                            .read(cx)
-                            .ok()
-                            .map(|this| this.agent_tab_targets(Some(space_id), cx))
-                            .unwrap_or_default();
-                        for target in targets {
-                            page::Page::detach_and_evict(&target);
-                        }
-                        window
-                            .update(cx, |this, win, cx| {
-                                this.finish_agent_space(space_id, Keep::None, false, win, cx);
-                            })
-                            .ok();
-                    } else {
-                        window
-                            .update(cx, |this, win, cx| this.agent_close_window(win, cx))
-                            .ok();
-                    }
-                }
-            }
-        }
+        Inbound::Closed { connection } => handle_connection_closed(connection, cx),
         Inbound::Request {
             connection,
             request,
@@ -321,6 +488,18 @@ fn answer(connection: u64, request: &Request, cx: &mut App) -> Result<Value, Err
     match request.method.as_str() {
         "hello" => hello(connection, &request.params, cx),
         _ if !said_hello => Err(Error::new(code::REFUSED, "Say hello first.")),
+        "cancel" => {
+            let found = request
+                .params
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|req_id| cx.global::<Agents>().in_flight.get(&(connection, req_id)))
+                .is_some_and(|flag| {
+                    flag.store(true, Ordering::SeqCst);
+                    true
+                });
+            Ok(json!({ "cancelled": found }))
+        }
         "spaces" => Ok(spaces(connection, cx)),
         method if orbit_agent::tools::find(method).is_some() => Err(Error::new(
             code::NOT_YET,
@@ -481,7 +660,8 @@ pub(crate) fn on_agent_space_closed(connection: u64, cx: &mut App) {
     if !cx.has_global::<Agents>() {
         return;
     }
-    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+    let agents = cx.global_mut::<Agents>();
+    let removed_tid = if let Some(agent) = agents.agents.get_mut(&connection) {
         agent.stopped = true;
         agent.window = None;
         agent.space_id = None;
@@ -489,6 +669,12 @@ pub(crate) fn on_agent_space_closed(connection: u64, cx: &mut App) {
         agent.in_space = None;
         agent.refs.clear();
         agent.live.end();
+        agent.task_id.take()
+    } else {
+        None
+    };
+    if let Some(tid) = removed_tid {
+        agents.tasks.remove(&tid);
     }
 }
 

@@ -10,9 +10,13 @@
 //! so each runs on a thread of its own and answers when it is done.
 
 use std::{
+    collections::HashMap,
     io::{BufRead, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread::JoinHandle,
 };
 
@@ -47,6 +51,7 @@ struct Server<W> {
     output: Mutex<W>,
     agent: Mutex<Agent>,
     orbit: Mutex<Orbit>,
+    in_flight: Mutex<HashMap<String, Arc<AtomicBool>>>,
     #[cfg(feature = "script")]
     sessions: SessionManager,
 }
@@ -71,6 +76,7 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(socket: PathBuf, input: R, o
             version: String::new(),
         }),
         orbit: Mutex::default(),
+        in_flight: Mutex::default(),
         #[cfg(feature = "script")]
         sessions: SessionManager::new(),
     });
@@ -114,9 +120,19 @@ impl<W: Write + Send + 'static> Server<W> {
             }
             return None;
         };
-        // A notification (`notifications/initialized`, `…/cancelled`) needs
-        // no answer, and none of them needs anything done.
-        let id = message.get("id")?.clone();
+        // Notifications carry no `id` and expect no response. Handle
+        // `notifications/cancelled` by signalling the matching in-flight tool call.
+        let Some(id) = message.get("id").cloned() else {
+            if method == "notifications/cancelled" {
+                if let Some(request_id) = message.get("params").and_then(|p| p.get("requestId")) {
+                    let key = request_id.to_string();
+                    if let Some(flag) = self.in_flight.lock().unwrap().get(&key) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            return None;
+        };
         let params = message.get("params").cloned().unwrap_or(json!({}));
         match method {
             "initialize" => self.answer(id, self.initialize(&params)),
@@ -187,12 +203,23 @@ impl<W: Write + Send + 'static> Server<W> {
                 return;
             }
         };
+        let key = id.to_string();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.in_flight
+            .lock()
+            .unwrap()
+            .insert(key.clone(), cancel.clone());
         let outcome = if tool.name == "script" {
-            self.call_script(&arguments)
+            self.call_script(&arguments, cancel.clone())
         } else {
-            self.orbit()
-                .and_then(|orbit| orbit.call(tool.name, arguments, tool.timeout()))
+            self.orbit().and_then(|orbit| {
+                orbit.call_cancellable(tool.name, arguments, tool.timeout(), &cancel)
+            })
         };
+        self.in_flight.lock().unwrap().remove(&key);
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let result = match outcome {
             Ok(value) => json!({ "content": content(&value), "isError": false }),
             Err(error) => json!({
@@ -204,7 +231,7 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     #[cfg(feature = "script")]
-    fn call_script(&self, arguments: &Value) -> Result<Value, Error> {
+    fn call_script(&self, arguments: &Value, cancel: Arc<AtomicBool>) -> Result<Value, Error> {
         let code = arguments
             .get("code")
             .and_then(Value::as_str)
@@ -250,13 +277,14 @@ impl<W: Write + Send + 'static> Server<W> {
                 session,
                 reset,
                 timeout_ms,
+                cancel: Some(cancel),
             },
         )?;
         Ok(out.to_tool_value())
     }
 
     #[cfg(not(feature = "script"))]
-    fn call_script(&self, _arguments: &Value) -> Result<Value, Error> {
+    fn call_script(&self, _arguments: &Value, _cancel: Arc<AtomicBool>) -> Result<Value, Error> {
         Err(Error::new(
             code::NOT_YET,
             "script support is not enabled in this build",
@@ -579,6 +607,7 @@ mod tests {
                 version: String::new(),
             }),
             orbit: Mutex::default(),
+            in_flight: Mutex::default(),
             #[cfg(feature = "script")]
             sessions: SessionManager::new(),
         };
@@ -618,6 +647,7 @@ mod tests {
                 version: "1.0".into(),
             }),
             orbit: Mutex::default(),
+            in_flight: Mutex::default(),
             sessions: SessionManager::new(),
         };
 
@@ -691,5 +721,168 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("undefined"));
+    }
+
+    #[test]
+    fn notifications_cancelled_aborts_blocked_socket_call_without_reply() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let folder = Folder::new("mc-sk");
+        let path = folder.0.join("agent.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let (wait_tx, wait_rx) = mpsc::channel::<u64>();
+        let (cancel_tx, cancel_rx) = mpsc::channel::<u64>();
+
+        let orbit = std::thread::spawn(move || {
+            let Ok(stream) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let req = Request::from_line(&line).unwrap();
+                let reply = match req.method.as_str() {
+                    "hello" => Some(Reply::ok(req.id, json!({ "protocol": 1 }))),
+                    "wait" => {
+                        let _ = wait_tx.send(req.id);
+                        None
+                    }
+                    "cancel" => {
+                        if let Some(target_id) = req.params.get("id").and_then(Value::as_u64) {
+                            let _ = cancel_tx.send(target_id);
+                        }
+                        None
+                    }
+                    _ => Some(Reply::ok(req.id, json!({ "text": "ok" }))),
+                };
+                if let Some(reply) = reply {
+                    let _ = writer.write_all((reply.to_line() + "\n").as_bytes());
+                }
+            }
+        });
+
+        let output = Output::default();
+        let server = Arc::new(Server {
+            socket: path,
+            output: Mutex::new(output.clone()),
+            agent: Mutex::new(Agent {
+                name: "cancel-tester".into(),
+                version: "1.0".into(),
+            }),
+            orbit: Mutex::default(),
+            in_flight: Mutex::default(),
+            #[cfg(feature = "script")]
+            sessions: SessionManager::new(),
+        });
+
+        let call_handle = server
+            .receive(
+                &request(
+                    42,
+                    "tools/call",
+                    json!({ "name": "wait", "arguments": { "for": "load" } }),
+                )
+                .to_string(),
+            )
+            .expect("tools/call spawns worker thread");
+
+        let waited_id = wait_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Send MCP notifications/cancelled for requestId 42.
+        server.receive(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 42, "reason": "user aborted" }
+            })
+            .to_string(),
+        );
+
+        call_handle.join().unwrap();
+        let cancelled_id = cancel_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(cancelled_id, waited_id);
+
+        // Cancelled request must not emit a redundant JSON-RPC response.
+        assert!(
+            output.by_id().is_empty(),
+            "unexpected reply for cancelled request: {:?}",
+            output.by_id()
+        );
+
+        server.hang_up();
+        orbit.join().unwrap();
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn notifications_cancelled_aborts_running_script_without_reply() {
+        use std::time::{Duration, Instant};
+
+        let folder = Folder::new("mc-js");
+        let path = folder.0.join("agent.sock");
+        let hello = Arc::new(Mutex::new(None));
+        let orbit = fake_orbit(Listener::bind(&path).unwrap(), hello);
+
+        let output = Output::default();
+        let server = Arc::new(Server {
+            socket: path,
+            output: Mutex::new(output.clone()),
+            agent: Mutex::new(Agent {
+                name: "cancel-script-tester".into(),
+                version: "1.0".into(),
+            }),
+            orbit: Mutex::default(),
+            in_flight: Mutex::default(),
+            sessions: SessionManager::new(),
+        });
+
+        let start = Instant::now();
+        let call_handle = server
+            .receive(
+                &request(
+                    99,
+                    "tools/call",
+                    json!({
+                        "name": "script",
+                        "arguments": {
+                            "code": "while (true) {}",
+                            "timeout_ms": 30000
+                        }
+                    }),
+                )
+                .to_string(),
+            )
+            .expect("script tool call spawns worker thread");
+
+        // Wait until request 99 is registered in-flight, then cancel it.
+        while !server.in_flight.lock().unwrap().contains_key("99") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+
+        server.receive(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 99 }
+            })
+            .to_string(),
+        );
+
+        call_handle.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "script cancellation took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            output.by_id().is_empty(),
+            "unexpected reply for cancelled script: {:?}",
+            output.by_id()
+        );
+
+        server.hang_up();
+        orbit.join().unwrap();
     }
 }

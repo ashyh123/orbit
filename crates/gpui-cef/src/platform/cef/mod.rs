@@ -579,6 +579,8 @@ pub(crate) struct PopupTemplate {
     corner_radius: f32,
     private: bool,
     answers_requests: bool,
+    pub(crate) osr: bool,
+    pub(crate) accelerated: bool,
 }
 
 /// A popup CEF is about to create.
@@ -670,10 +672,12 @@ struct ReadyPopup {
     browser: Browser,
     corner_radius: f32,
     size: Option<(i32, i32)>,
+    osr: bool,
+    accelerated: bool,
 }
 
 /// CEF has created the browser for `shared`. If it is a popup, wraps its view
-/// and tells the page that opened it.
+/// (for windowed popups) and tells the page that opened it.
 pub(crate) fn popup_created(shared: &Rc<Shared>, browser: &mut Browser) {
     let Some(seed) = shared.take_popup_seed() else {
         return;
@@ -683,16 +687,23 @@ pub(crate) fn popup_created(shared: &Rc<Shared>, browser: &mut Browser) {
         .template
         .as_ref()
         .map_or(0., |template| template.corner_radius);
-    match browser
-        .host()
-        .and_then(|host| native::NativeView::wrap(host.window_handle(), corner_radius))
-    {
-        Some(view) => {
-            view.set_hidden(true);
-            shared.set_native_view(view);
-            swipe::register(shared);
+    let osr = seed.template.as_ref().is_some_and(|t| t.osr);
+    let accelerated = seed
+        .template
+        .as_ref()
+        .is_some_and(|t| t.osr && t.accelerated);
+    if !osr {
+        match browser
+            .host()
+            .and_then(|host| native::NativeView::wrap(host.window_handle(), corner_radius))
+        {
+            Some(view) => {
+                view.set_hidden(true);
+                shared.set_native_view(view);
+                swipe::register(shared);
+            }
+            None => log::error!("CEF created no native view for a popup"),
         }
-        None => log::error!("CEF created no native view for a popup"),
     }
     POPUPS.with(|popups| {
         popups.borrow_mut().insert(
@@ -704,6 +715,8 @@ pub(crate) fn popup_created(shared: &Rc<Shared>, browser: &mut Browser) {
                 browser: browser.clone(),
                 corner_radius,
                 size: seed.size,
+                osr,
+                accelerated,
             },
         );
     });
@@ -838,6 +851,8 @@ impl Webview {
             corner_radius: options.corner_radius,
             private: options.ephemeral,
             answers_requests: options.answers_requests,
+            osr: parent_view.is_none(),
+            accelerated,
         });
         let mut client =
             handlers::GpuiCefClient::build(shared.clone(), media.clone(), page.clone());
@@ -959,22 +974,25 @@ impl Webview {
             browser,
             corner_radius,
             size: _,
+            osr,
+            accelerated,
         } = popup;
-        shared.set_layout(
-            Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window.viewport_size(),
-            },
-            window.scale_factor(),
-            native::parent_view(window),
-        );
-        shared.request_native_hidden(false);
+        let bounds = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: window.viewport_size(),
+        };
+        if osr {
+            shared.set_layout(bounds, window.scale_factor(), None);
+        } else {
+            shared.set_layout(bounds, window.scale_factor(), native::parent_view(window));
+            shared.request_native_hidden(false);
+        }
         Some(Self::finish(
             shared,
             media,
             page,
             Some(browser),
-            false,
+            accelerated,
             corner_radius,
             window,
             cx,
@@ -2126,7 +2144,7 @@ fn framework_binary(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::framework_binary;
+    use super::{framework_binary, PopupSeed, PopupTemplate, Shared};
 
     #[test]
     fn the_framework_is_found_only_where_the_bundle_keeps_it() {
@@ -2149,5 +2167,47 @@ mod tests {
             Some(binary.canonicalize().unwrap())
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn popup_seed_propagates_osr_and_accelerated_template_to_child() {
+        let opener = Shared::new("https://example.com".to_string());
+        opener.set_popup_template(PopupTemplate {
+            context_menu: None,
+            reserved_shortcuts: Vec::new(),
+            corner_radius: 12.,
+            private: true,
+            answers_requests: true,
+            osr: true,
+            accelerated: true,
+        });
+
+        let handoff = PopupSeed::prepare(
+            &opener,
+            42,
+            "https://auth.example.com".to_string(),
+            crate::Disposition::Popup,
+            Some((500, 600)),
+        );
+
+        let inherited = handoff
+            .shared
+            .popup_template()
+            .expect("child popup inherits opener PopupTemplate");
+        assert!(inherited.osr);
+        assert!(inherited.accelerated);
+        assert_eq!(inherited.corner_radius, 12.);
+        assert!(inherited.private);
+        assert!(inherited.answers_requests);
+
+        let seed = handoff
+            .shared
+            .take_popup_seed()
+            .expect("popup seed stored on child Shared");
+        assert!(seed
+            .template
+            .as_ref()
+            .is_some_and(|t| t.osr && t.accelerated));
+        assert_eq!(seed.size, Some((500, 600)));
     }
 }

@@ -686,6 +686,16 @@
     return String(ref).replace(/^@/, "");
   }
 
+  function _isLocator(value) {
+    if (typeof value !== "string") return false;
+    return (
+      value.startsWith("text=") ||
+      value.startsWith("role:") ||
+      value.startsWith("css:") ||
+      value.startsWith("href:")
+    );
+  }
+
   function _tryJson(text) {
     try {
       return JSON.parse(text);
@@ -702,6 +712,7 @@
         if (meta.url !== undefined) this.url = meta.url;
         if (meta.loading !== undefined) this.loading = meta.loading;
         if (meta.active !== undefined) this.active = meta.active;
+        if (meta.receipt !== undefined) this.receipt = meta.receipt;
       }
     }
 
@@ -739,28 +750,73 @@
       return (res && res.text !== undefined) ? res.text : String(res);
     }
 
-    click(ref, opts = {}) {
-      return _call("click", { ...opts, ref: _normRef(ref) });
-    }
-
-    type(ref, text, opts = {}) {
-      if (text === undefined) {
-        return _call("type", { text: String(ref) });
+    click(target, opts = {}) {
+      if (_isLocator(target)) {
+        return _call("click", { tab: this.id, ...opts, locator: target });
       }
-      return _call("type", { ...opts, ref: _normRef(ref), text: String(text) });
+      return _call("click", { ...opts, ref: _normRef(target) });
     }
 
-    fill(ref, text, opts = {}) {
-      return this.type(ref, text, { clear: true, ...opts });
+    type(target, text, opts = {}) {
+      if (text === undefined) {
+        return _call("type", { text: String(target) });
+      }
+      if (_isLocator(target)) {
+        return _call("type", { tab: this.id, ...opts, locator: target, text: String(text) });
+      }
+      return _call("type", { ...opts, ref: _normRef(target), text: String(text) });
     }
 
-    select(ref, values, opts = {}) {
+    fill(target, text, opts = {}) {
+      return this.type(target, text, { clear: true, ...opts });
+    }
+
+    select(target, values, opts = {}) {
       const list = Array.isArray(values) ? values.map(String) : [String(values)];
-      return _call("select", { ...opts, ref: _normRef(ref), values: list });
+      if (_isLocator(target)) {
+        return _call("select", { tab: this.id, ...opts, locator: target, values: list });
+      }
+      return _call("select", { ...opts, ref: _normRef(target), values: list });
     }
 
-    hover(ref) {
-      return _call("hover", { ref: _normRef(ref) });
+    hover(target, opts = {}) {
+      if (_isLocator(target)) {
+        return _call("hover", { tab: this.id, ...opts, locator: target });
+      }
+      return _call("hover", { ...opts, ref: _normRef(target) });
+    }
+
+    locator(expr, opts = {}) {
+      const locatorExpr = String(expr);
+      const baseOpts = opts && typeof opts === "object" ? { ...opts } : {};
+      return {
+        click: (callOpts = {}) =>
+          _call("click", { tab: this.id, ...baseOpts, ...callOpts, locator: locatorExpr }),
+        type: (text, callOpts = {}) =>
+          _call("type", {
+            tab: this.id,
+            ...baseOpts,
+            ...callOpts,
+            locator: locatorExpr,
+            text: String(text),
+          }),
+        select: (values, callOpts = {}) => {
+          const list = Array.isArray(values) ? values.map(String) : [String(values)];
+          return _call("select", {
+            tab: this.id,
+            ...baseOpts,
+            ...callOpts,
+            locator: locatorExpr,
+            values: list,
+          });
+        },
+        hover: (callOpts = {}) =>
+          _call("hover", { tab: this.id, ...baseOpts, ...callOpts, locator: locatorExpr }),
+        waitFor: (callOpts = {}) => {
+          const waitValue = locatorExpr.startsWith("css:") ? locatorExpr.slice(4) : locatorExpr;
+          return this.waitForSelector(waitValue, { ...baseOpts, ...callOpts });
+        },
+      };
     }
 
     press(key, modifiers, opts = {}) {
@@ -876,9 +932,26 @@
       return this.wait(params);
     }
 
-    waitForSelector(value, timeoutMs) {
-      const params = { for: "selector", value: String(value) };
-      if (timeoutMs !== undefined) params.timeout_ms = timeoutMs;
+    waitForSelector(selector, opts) {
+      const params = { for: "selector", value: String(selector) };
+      if (typeof opts === "number") {
+        params.timeout_ms = opts;
+      } else if (opts && typeof opts === "object") {
+        if (opts.state !== undefined) params.state = String(opts.state);
+        if (opts.timeout_ms !== undefined) params.timeout_ms = opts.timeout_ms;
+      }
+      return this.wait(params);
+    }
+
+    waitForFunction(fn, arg, opts) {
+      const value = typeof fn === "function" ? fn.toString() : String(fn);
+      const params = { for: "function", value };
+      if (arg !== undefined) params.arg = arg;
+      if (typeof opts === "number") {
+        params.timeout_ms = opts;
+      } else if (opts && typeof opts === "object") {
+        Object.assign(params, opts);
+      }
       return this.wait(params);
     }
 
@@ -936,6 +1009,86 @@
 
     network(opts = {}) {
       return _call("network", { tab: this.id, ...opts });
+    }
+
+    networkBody(requestId) {
+      return _call("network", { tab: this.id, action: "body", request_id: String(requestId) });
+    }
+
+    exportHar(opts = {}) {
+      if (typeof opts === "string") {
+        return _call("network", { tab: this.id, action: "har", save_as: opts });
+      }
+      return _call("network", { tab: this.id, action: "har", ...opts });
+    }
+
+    blockUrls(urls) {
+      const list = Array.isArray(urls) ? urls.map(String) : [String(urls)];
+      return _call("network", { tab: this.id, action: "block", urls: list });
+    }
+
+    mockRoute(rules) {
+      const list = Array.isArray(rules) ? rules : [rules];
+      return _call("network", { tab: this.id, action: "mock", rules: list });
+    }
+
+    clearNetworkRules() {
+      return _call("network", { tab: this.id, action: "clear_rules" });
+    }
+
+    cdp(method, params) {
+      const payload = { tab: this.id, method: String(method) };
+      if (params !== undefined) payload.params = params;
+      return _call("cdp", payload);
+    }
+
+    cookies(urls) {
+      const payload = { tab: this.id, action: "get" };
+      if (urls !== undefined) {
+        payload.urls = Array.isArray(urls) ? urls.map(String) : [String(urls)];
+      }
+      return _call("cookies", payload);
+    }
+
+    setCookies(cookies) {
+      return _call("cookies", {
+        tab: this.id,
+        action: "set",
+        cookies: Array.isArray(cookies) ? cookies : [cookies],
+      });
+    }
+
+    deleteCookies(opts = {}) {
+      const payload = { tab: this.id, action: "delete" };
+      if (typeof opts === "string") {
+        payload.name = opts;
+      } else if (opts && typeof opts === "object") {
+        Object.assign(payload, opts);
+      }
+      return _call("cookies", payload);
+    }
+
+    clearCookies() {
+      return _call("cookies", { tab: this.id, action: "clear" });
+    }
+
+    exportStorageState() {
+      return _call("cookies", { tab: this.id, action: "export_state" });
+    }
+
+    importStorageState(state) {
+      return _call("cookies", { tab: this.id, action: "import_state", state });
+    }
+
+    pdf(opts = {}) {
+      if (typeof opts === "string") {
+        return _call("pdf", { tab: this.id, path: opts });
+      }
+      return _call("pdf", { tab: this.id, ...opts });
+    }
+
+    setAudioMuted(muted) {
+      return _call("set_audio_muted", { tab: this.id, muted: Boolean(muted) });
     }
 
     dialog(accept = true, promptText) {
@@ -1005,8 +1158,29 @@
       );
     },
 
-    handOff(reason) {
-      return _call("hand_off", { reason: String(reason) });
+    handOff(reason, opts = {}) {
+      const params = { reason: String(reason) };
+      if (opts && typeof opts === "object") {
+        if (opts.non_blocking !== undefined) {
+          params.non_blocking = Boolean(opts.non_blocking);
+        }
+      }
+      return _call("hand_off", params);
+    },
+
+    task(opts = {}) {
+      const params = {};
+      if (typeof opts === "string") {
+        params.action = opts;
+      } else if (opts && typeof opts === "object") {
+        Object.assign(params, opts);
+        if (Array.isArray(params.keep)) {
+          params.keep = params.keep.map((item) =>
+            item instanceof Page ? item.id : String(item)
+          );
+        }
+      }
+      return _call("task", params);
     },
 
     waitForControl(timeoutMs) {

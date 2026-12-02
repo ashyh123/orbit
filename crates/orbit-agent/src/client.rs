@@ -15,10 +15,10 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{
     protocol::{self, code, Error, Reply, Request, MAX_LINE},
@@ -124,6 +124,99 @@ impl Client {
             self.lock_waiting().remove(&id);
         }
         received?
+    }
+
+    /// Sends a fire-and-forget `cancel` request for an in-flight request id.
+    pub fn send_cancel(&self, target_id: u64) {
+        if !self.is_open() {
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = Request {
+            id,
+            method: "cancel".to_string(),
+            params: json!({ "id": target_id }),
+        };
+        let mut line = request.to_line();
+        line.push('\n');
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.write_all(line.as_bytes());
+        }
+    }
+
+    /// Sends `method` and waits for Orbit's answer, polling `cancel` at short
+    /// intervals so an external cancellation aborts the wait and forwards a
+    /// `cancel` request to Orbit.
+    pub fn call_cancellable(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Value, Error> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::new(code::REFUSED, "Cancelled."));
+        }
+        if !self.is_open() {
+            return Err(Error::new(code::FAILED, ORBIT_LEFT));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, answer) = mpsc::channel();
+        self.lock_waiting().insert(id, sender);
+        let request = Request {
+            id,
+            method: method.to_string(),
+            params,
+        };
+        let mut line = request.to_line();
+        line.push('\n');
+        let sent = self
+            .writer
+            .lock()
+            .map_err(|_| io::Error::other("the connection broke"))
+            .and_then(|mut writer| writer.write_all(line.as_bytes()));
+        if let Err(error) = sent {
+            self.lock_waiting().remove(&id);
+            return Err(Error::new(
+                code::FAILED,
+                format!("Couldn't reach Orbit: {error}"),
+            ));
+        }
+
+        const POLL_STEP: Duration = Duration::from_millis(25);
+        let deadline = timeout.map(|t| Instant::now() + t);
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                self.send_cancel(id);
+                self.lock_waiting().remove(&id);
+                return Err(Error::new(code::REFUSED, "Cancelled."));
+            }
+            let wait_for = match deadline {
+                Some(dl) => {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        self.lock_waiting().remove(&id);
+                        return Err(Error::new(
+                            code::FAILED,
+                            format!(
+                                "Orbit didn't answer {method} within {} s.",
+                                timeout.unwrap_or_default().as_secs()
+                            ),
+                        ));
+                    }
+                    remaining.min(POLL_STEP)
+                }
+                None => POLL_STEP,
+            };
+            match answer.recv_timeout(wait_for) {
+                Ok(outcome) => return outcome,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.lock_waiting().remove(&id);
+                    return Err(Error::new(code::FAILED, ORBIT_LEFT));
+                }
+            }
+        }
     }
 
     /// Hangs up. Calls still waiting fail at once, and Orbit learns that this
@@ -327,5 +420,67 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    fn call_cancellable_aborts_blocked_call_and_sends_cancel() {
+        let folder = Folder::new("cancel");
+        let path = folder.0.join("agent.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let (cancel_tx, cancel_rx) = mpsc::channel::<u64>();
+        let (wait_tx, wait_rx) = mpsc::channel::<u64>();
+        let orbit = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let request = Request::from_line(&line).unwrap();
+                let reply = match request.method.as_str() {
+                    "hello" => Some(Reply::ok(
+                        request.id,
+                        json!({ "protocol": 1, "orbit": "test" }),
+                    )),
+                    "wait" => {
+                        let _ = wait_tx.send(request.id);
+                        None
+                    }
+                    "cancel" => {
+                        if let Some(target_id) = request.params.get("id").and_then(Value::as_u64) {
+                            let _ = cancel_tx.send(target_id);
+                        }
+                        None
+                    }
+                    _ => Some(Reply::ok(request.id, json!({}))),
+                };
+                if let Some(reply) = reply {
+                    writer
+                        .write_all((reply.to_line() + "\n").as_bytes())
+                        .unwrap();
+                }
+            }
+        });
+
+        let client = Arc::new(Client::connect(&path, "test", "1").unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let client = client.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                client.call_cancellable("wait", json!({}), Some(Duration::from_secs(10)), &cancel)
+            })
+        };
+
+        let waited_id = wait_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel.store(true, Ordering::SeqCst);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.code, code::REFUSED);
+        assert_eq!(err.message, "Cancelled.");
+
+        let cancelled_id = cancel_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(cancelled_id, waited_id);
+
+        drop(client);
+        orbit.join().unwrap();
     }
 }

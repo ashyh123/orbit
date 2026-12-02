@@ -697,6 +697,7 @@ fn run_script_cli(args: &[&str]) -> ExitCode {
         session: session.clone(),
         reset,
         timeout_ms: timeout_ms.clamp(100, MAX_TIMEOUT_MS),
+        cancel: None,
     };
     let outcome = match session {
         Some(id) => session_host::run_in_session(&socket, &id, req),
@@ -931,6 +932,7 @@ fn call_script_local(
         session: session.clone(),
         reset,
         timeout_ms,
+        cancel: None,
     };
     let out = match session {
         Some(id) => session_host::run_in_session(socket, &id, req)?,

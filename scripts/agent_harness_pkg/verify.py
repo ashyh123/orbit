@@ -53,6 +53,11 @@ OK = "ok"
 FAILED = "FAIL"
 SKIPPED = "skip"
 
+COOKIE_PATH = "/cookie"
+COOKIE_NONE_MARKER = "COOKIE_VAL=NONE"
+LOCATOR_OUT_EXPR = "document.getElementById('locator-out').textContent"
+API_ECHO_PATH = "/api/echo"
+
 ALL_SUITES = ("agent", "space", "defect")
 
 EXPECTED_TOOLS = {
@@ -89,6 +94,11 @@ EXPECTED_TOOLS = {
     "wait_for_download",
     "mouse",
     "drag_and_drop",
+    "cdp",
+    "cookies",
+    "pdf",
+    "set_audio_muted",
+    "task",
 }
 
 PERF_METRIC_KEYS = (
@@ -1010,6 +1020,626 @@ try {{
                 raise CheckFailed(f"Expected {expected_tok!r} in #key-log, got: {key_log!r}")
 
 
+def _try_parse_json(text: str) -> Any | None:
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def _popup_tab_id(item: Any) -> str | None:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        tid = item.get("tab") or item.get("id") or item.get("tab_id")
+        if isinstance(tid, str):
+            return tid
+    return None
+
+
+def _extract_popup_tabs(click_txt: str) -> list[str]:
+    parsed = _try_parse_json(click_txt)
+    receipt = parsed.get("receipt") if isinstance(parsed, dict) else None
+    popups = receipt.get("popups") if isinstance(receipt, dict) else None
+    if isinstance(popups, list):
+        return [tid for item in popups if (tid := _popup_tab_id(item)) is not None]
+    if "popup" in click_txt.lower():
+        return list(dict.fromkeys(re.findall(r"\b((?:w\d+-)?t\d+)\b", click_txt)))
+    return []
+
+
+def _has_dialog_receipt(alert_click_txt: str) -> bool:
+    alert_parsed = _try_parse_json(alert_click_txt)
+    if isinstance(alert_parsed, dict) and isinstance(alert_parsed.get("receipt"), dict):
+        dlg = alert_parsed["receipt"].get("dialog")
+        return dlg is not None and "inline-dialog-check" in json.dumps(dlg)
+    return "inline-dialog-check" in alert_click_txt or "dialog" in alert_click_txt.lower()
+
+
+def _verify_phase7b_popups_and_dialog(ctx: VerifyContext) -> None:
+    opener_tab = ensure_tab(ctx.mcp, ctx.srv.url("/popup-opener"))
+    opener_snap = require_ok(
+        ctx.mcp.call_tool("snapshot", {"tab": opener_tab})[0],
+        "snapshot /popup-opener",
+    )
+    open_popup_ref = find_ref(opener_snap, "Open OAuth Popup")
+    alert_btn_ref = find_ref(opener_snap, "Trigger Inline Alert")
+
+    popup_tabs: list[str] = []
+    try:
+        popup_click_res, _, _ = ctx.mcp.call_tool(
+            "click", {"tab": opener_tab, "ref": open_popup_ref}
+        )
+        popup_click_txt = require_ok(popup_click_res, "click #open-popup")
+        popup_tabs = _extract_popup_tabs(popup_click_txt)
+        if not popup_tabs:
+            raise CheckFailed(
+                f"Expected receipt.popups to contain opened popup tab, got: {popup_click_txt!r}"
+            )
+
+        _poll_until(
+            lambda: require_ok(
+                ctx.mcp.call_tool(
+                    "eval",
+                    {
+                        "tab": opener_tab,
+                        "expression": "document.getElementById('msg').textContent",
+                    },
+                )[0],
+                "eval #msg on /popup-opener",
+            ),
+            lambda txt: "hello-from-popup" in txt,
+            timeout=10.0,
+            interval=0.1,
+            label="hello-from-popup via window.opener.postMessage",
+        )
+    finally:
+        for ptab in popup_tabs:
+            if ptab != opener_tab:
+                _close_tab_quietly(ctx.mcp, ptab)
+
+    alert_click_res, _, _ = ctx.mcp.call_tool("click", {"tab": opener_tab, "ref": alert_btn_ref})
+    alert_click_txt = require_ok(alert_click_res, "click #alert-btn")
+    if not _has_dialog_receipt(alert_click_txt):
+        raise CheckFailed(
+            f"Expected receipt.dialog with 'inline-dialog-check', got: {alert_click_txt!r}"
+        )
+    require_ok(
+        ctx.mcp.call_tool("dialog", {"tab": opener_tab, "accept": True})[0],
+        "dismiss inline alert dialog",
+    )
+
+
+def _verify_phase7b_wait_states(ctx: VerifyContext) -> None:
+    wait_tab = ensure_tab(ctx.mcp, ctx.srv.url("/wait-states"))
+    require_ok(
+        ctx.mcp.call_tool(
+            "wait",
+            {
+                "tab": wait_tab,
+                "for": "selector",
+                "value": "#delayed",
+                "state": "visible",
+                "timeout_ms": 5000,
+            },
+        )[0],
+        "wait #delayed visible",
+    )
+    wait_snap = require_ok(
+        ctx.mcp.call_tool("snapshot", {"tab": wait_tab})[0],
+        "snapshot /wait-states",
+    )
+    hide_ref = find_ref(wait_snap, "Hide Target")
+    require_ok(
+        ctx.mcp.call_tool("click", {"tab": wait_tab, "ref": hide_ref})[0],
+        "click #hide-me",
+    )
+    require_ok(
+        ctx.mcp.call_tool(
+            "wait",
+            {
+                "tab": wait_tab,
+                "for": "selector",
+                "value": "#vanish",
+                "state": "detached",
+                "timeout_ms": 5000,
+            },
+        )[0],
+        "wait #vanish detached",
+    )
+    fn_wait_txt = require_ok(
+        ctx.mcp.call_tool(
+            "wait",
+            {
+                "tab": wait_tab,
+                "for": "function",
+                "value": "() => window.__readyVal === 42 ? window.__readyVal : false",
+                "timeout_ms": 5000,
+            },
+        )[0],
+        "wait function __readyVal",
+    )
+    fn_parsed = _try_parse_json(fn_wait_txt)
+    if isinstance(fn_parsed, dict):
+        if fn_parsed.get("happened") is not True or fn_parsed.get("value") != 42:
+            raise CheckFailed(
+                f"Expected wait(for=function) happened=true & value=42, got: {fn_parsed!r}"
+            )
+    elif "42" not in fn_wait_txt:
+        raise CheckFailed(f"Expected value 42 in wait(for=function) output: {fn_wait_txt!r}")
+
+
+def _verify_phase7b_contenteditable(ctx: VerifyContext) -> None:
+    ce_tab = ensure_tab(ctx.mcp, ctx.srv.url("/contenteditable"))
+    ce_snap = require_ok(
+        ctx.mcp.call_tool("snapshot", {"tab": ce_tab})[0],
+        "snapshot /contenteditable",
+    )
+    editor_ref = find_ref(ce_snap, "Rich Editor")
+    require_ok(
+        ctx.mcp.call_tool(
+            "type",
+            {
+                "tab": ce_tab,
+                "ref": editor_ref,
+                "text": "orbit rich text",
+                "clear": True,
+            },
+        )[0],
+        "type into contenteditable Rich Editor",
+    )
+    _poll_until(
+        lambda: require_ok(
+            ctx.mcp.call_tool(
+                "eval",
+                {
+                    "tab": ce_tab,
+                    "expression": "document.getElementById('mirror').textContent",
+                },
+            )[0],
+            "eval #mirror on /contenteditable",
+        ),
+        lambda txt: "orbit rich text" in txt and "initial text" not in txt,
+        timeout=5.0,
+        interval=0.1,
+        label="#mirror updated with replacement text",
+    )
+
+
+def _release_quietly(mcp: McpClient, summary: str) -> None:
+    try:
+        mcp.call_tool("release", {"summary": summary})
+    except Exception:
+        pass
+
+
+def _verify_phase7b_session_isolation(ctx: VerifyContext) -> None:
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_s1:
+        mcp_s1.initialize(client_name="orbit-verify-iso-1")
+        try:
+            open_s1 = require_ok(
+                mcp_s1.call_tool(
+                    "open",
+                    {
+                        "url": ctx.srv.url("/cookie?set=iso_session_1"),
+                        "profile": "isolated",
+                        "profile_mode": "ephemeral",
+                    },
+                )[0],
+                "iso-1 open /cookie?set",
+            )
+            tab_s1 = parse_tab_id(open_s1)
+            require_ok(
+                mcp_s1.call_tool(
+                    "eval",
+                    {
+                        "tab": tab_s1,
+                        "expression": "localStorage.setItem('iso_k', 'iso_v1'); localStorage.getItem('iso_k')",
+                    },
+                )[0],
+                "iso-1 set localStorage",
+            )
+            _verify_isolated_second_session(ctx, cli_env)
+        finally:
+            _release_quietly(mcp_s1, "cleanup iso-1")
+
+
+def _verify_isolated_second_session(ctx: VerifyContext, cli_env: dict[str, str]) -> None:
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_s2:
+        mcp_s2.initialize(client_name="orbit-verify-iso-2")
+        try:
+            open_s2 = require_ok(
+                mcp_s2.call_tool(
+                    "open",
+                    {
+                        "url": ctx.srv.url(COOKIE_PATH),
+                        "profile": "isolated",
+                        "profile_mode": "ephemeral",
+                    },
+                )[0],
+                "iso-2 open /cookie",
+            )
+            tab_s2 = parse_tab_id(open_s2)
+            read_s2 = require_ok(
+                mcp_s2.call_tool("read", {"tab": tab_s2})[0],
+                "iso-2 read /cookie",
+            )
+            if COOKIE_NONE_MARKER not in read_s2:
+                raise CheckFailed(f"Cookie leaked across isolated sessions: {read_s2!r}")
+            ls_s2 = require_ok(
+                mcp_s2.call_tool(
+                    "eval",
+                    {"tab": tab_s2, "expression": "localStorage.getItem('iso_k')"},
+                )[0],
+                "iso-2 read localStorage",
+            )
+            if "iso_v1" in ls_s2:
+                raise CheckFailed(f"localStorage leaked across isolated sessions: {ls_s2!r}")
+        finally:
+            _release_quietly(mcp_s2, "cleanup iso-2")
+
+
+def check_agent_phase7b_reliability(ctx: VerifyContext) -> None:
+    _verify_phase7b_popups_and_dialog(ctx)
+    _verify_phase7b_wait_states(ctx)
+    _verify_phase7b_contenteditable(ctx)
+    _verify_phase7b_session_isolation(ctx)
+
+
+def _eval_text(mcp: McpClient, tab: str, expression: str, label: str) -> str:
+    return require_ok(mcp.call_tool("eval", {"tab": tab, "expression": expression})[0], label)
+
+
+def _verify_phase7c_locators(ctx: VerifyContext) -> str:
+    loc_tab = ensure_tab(ctx.mcp, ctx.srv.url("/locators"))
+    require_ok(
+        ctx.mcp.call_tool("click", {"tab": loc_tab, "locator": "text=Shadow Action"})[0],
+        "click locator text=Shadow Action without snapshot",
+    )
+    shadow_out = _eval_text(ctx.mcp, loc_tab, LOCATOR_OUT_EXPR, "eval #locator-out after Shadow Action")
+    if "SHADOW_CLICKED" not in shadow_out:
+        raise CheckFailed(f"Expected SHADOW_CLICKED after shadow locator click, got: {shadow_out!r}")
+
+    ambig_res, _, _ = ctx.mcp.call_tool(
+        "click", {"tab": loc_tab, "locator": "text=Duplicate", "strict": True}
+    )
+    ambig_txt = result_text(ambig_res)
+    if not ambig_res.get("isError") or (
+        "ambiguous" not in ambig_txt.lower() and "multiple" not in ambig_txt.lower()
+    ):
+        raise CheckFailed(
+            f"Expected ambiguity error for strict text=Duplicate, got isError={ambig_res.get('isError')!r} text={ambig_txt!r}"
+        )
+
+    require_ok(
+        ctx.mcp.call_tool("click", {"tab": loc_tab, "locator": "text=Duplicate", "nth": 1})[0],
+        "click locator text=Duplicate nth=1",
+    )
+    dup_out = _eval_text(ctx.mcp, loc_tab, LOCATOR_OUT_EXPR, "eval #locator-out after Duplicate nth=1")
+    if "DUP_1" not in dup_out:
+        raise CheckFailed(f"Expected DUP_1 after nth=1 click, got: {dup_out!r}")
+
+    require_ok(
+        ctx.mcp.call_tool(
+            "click", {"tab": loc_tab, "locator": "role:button[name='Save Draft']"}
+        )[0],
+        "click locator role:button[name='Save Draft']",
+    )
+    save_out = _eval_text(ctx.mcp, loc_tab, LOCATOR_OUT_EXPR, "eval #locator-out after Save Draft")
+    if "SAVE_DRAFT" not in save_out:
+        raise CheckFailed(f"Expected SAVE_DRAFT after role locator click, got: {save_out!r}")
+
+    require_ok(
+        ctx.mcp.call_tool("click", {"tab": loc_tab, "locator": "href:/target-link"})[0],
+        "click locator href:/target-link",
+    )
+    require_ok(
+        ctx.mcp.call_tool(
+            "wait", {"tab": loc_tab, "for": "url", "value": "/target-link", "timeout_ms": 5000}
+        )[0],
+        "wait navigation to /target-link",
+    )
+    return loc_tab
+
+
+def _verify_phase7c_cdp(ctx: VerifyContext, loc_tab: str) -> None:
+    bad_cdp, _, _ = ctx.mcp.call_tool("cdp", {"tab": loc_tab, "method": "Browser.close"})
+    if not bad_cdp.get("isError"):
+        raise CheckFailed(
+            f"Expected cdp(Browser.close) to be rejected, got: {result_text(bad_cdp)!r}"
+        )
+    nav_cdp_txt = require_ok(
+        ctx.mcp.call_tool("cdp", {"tab": loc_tab, "method": "Page.getNavigationHistory"})[0],
+        "cdp Page.getNavigationHistory",
+    )
+    if "entries" not in nav_cdp_txt and "currentIndex" not in nav_cdp_txt:
+        raise CheckFailed(f"Unexpected Page.getNavigationHistory response: {nav_cdp_txt!r}")
+
+
+def _verify_secret_cookie_present(ck_get_txt: str) -> None:
+    ck_parsed = _try_parse_json(ck_get_txt)
+    if isinstance(ck_parsed, dict) and isinstance(ck_parsed.get("cookies"), list):
+        secret_ck = next(
+            (c for c in ck_parsed["cookies"] if isinstance(c, dict) and c.get("name") == "orbit_secret"),
+            None,
+        )
+        if not secret_ck or secret_ck.get("value") != "httponly_val" or secret_ck.get("httpOnly") is not True:
+            raise CheckFailed(f"Expected orbit_secret httpOnly=true cookie, got: {ck_parsed!r}")
+    elif "orbit_secret" not in ck_get_txt or "httponly_val" not in ck_get_txt:
+        raise CheckFailed(f"Missing orbit_secret in cookies get output: {ck_get_txt!r}")
+
+
+def _verify_phase7c_cookies_and_state(ctx: VerifyContext) -> str:
+    ck_tab = ensure_tab(ctx.mcp, ctx.srv.url("/cookies-state"))
+    ck_get_txt = require_ok(
+        ctx.mcp.call_tool("cookies", {"tab": ck_tab, "action": "get"})[0],
+        "cookies get /cookies-state",
+    )
+    _verify_secret_cookie_present(ck_get_txt)
+
+    _eval_text(
+        ctx.mcp,
+        ck_tab,
+        "localStorage.setItem('orbit_state_k', 'state_v1'); true",
+        "set localStorage before export_state",
+    )
+    exported_txt = require_ok(
+        ctx.mcp.call_tool("cookies", {"tab": ck_tab, "action": "export_state"})[0],
+        "cookies export_state",
+    )
+    exported_state = _try_parse_json(exported_txt)
+    if not isinstance(exported_state, dict) or "cookies" not in exported_state:
+        raise CheckFailed(f"export_state did not return JSON storage state: {exported_txt!r}")
+
+    require_ok(ctx.mcp.call_tool("cookies", {"tab": ck_tab, "action": "clear"})[0], "cookies clear")
+    _eval_text(ctx.mcp, ck_tab, "localStorage.clear(); true", "clear localStorage")
+    require_ok(
+        ctx.mcp.call_tool(
+            "cookies", {"tab": ck_tab, "action": "import_state", "state": exported_state}
+        )[0],
+        "cookies import_state",
+    )
+    restored_ck_txt = require_ok(
+        ctx.mcp.call_tool("cookies", {"tab": ck_tab, "action": "get"})[0],
+        "cookies get after import_state",
+    )
+    if "orbit_secret" not in restored_ck_txt:
+        raise CheckFailed(f"orbit_secret not restored by import_state: {restored_ck_txt!r}")
+    restored_ls = _eval_text(
+        ctx.mcp, ck_tab, "localStorage.getItem('orbit_state_k')", "verify localStorage restored by import_state"
+    )
+    if "state_v1" not in restored_ls:
+        raise CheckFailed(f"localStorage not restored by import_state: {restored_ls!r}")
+    return ck_tab
+
+
+def _verify_phase7c_pdf(ctx: VerifyContext, tab: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="orbit-p7c-") as tmp_dir:
+        pdf_path = pathlib.Path(os.path.realpath(tmp_dir)) / "export.pdf"
+        require_ok(
+            ctx.mcp.call_tool("pdf", {"tab": tab, "path": str(pdf_path)})[0],
+            "pdf export",
+        )
+        if not pdf_path.exists():
+            raise CheckFailed(f"PDF file was not created at {pdf_path}")
+        pdf_bytes = pdf_path.read_bytes()
+        if not pdf_bytes.startswith(b"%PDF"):
+            raise CheckFailed(f"Exported PDF missing %PDF magic header: {pdf_bytes[:16]!r}")
+
+
+def _assert_audio_muted_state(ctx: VerifyContext, tab: str, muted: bool) -> None:
+    expected_str = "true" if muted else "false"
+    txt = require_ok(
+        ctx.mcp.call_tool("set_audio_muted", {"tab": tab, "muted": muted})[0],
+        f"set_audio_muted {expected_str}",
+    )
+    parsed = _try_parse_json(txt)
+    if isinstance(parsed, dict):
+        if parsed.get("muted") is not muted:
+            raise CheckFailed(f"Expected muted={expected_str}, got: {parsed!r}")
+    elif expected_str not in txt.lower():
+        raise CheckFailed(f"Expected muted={expected_str} in output: {txt!r}")
+
+
+def _find_request_id_in_entries(entries: list[Any], url_needle: str) -> str | None:
+    for entry in reversed(entries):
+        if isinstance(entry, dict) and url_needle in str(entry.get("url", "")):
+            req_id = str(entry.get("request_id") or entry.get("id") or "")
+            if req_id:
+                return req_id
+    return None
+
+
+def _find_network_request_id(net_list_txt: str, url_needle: str) -> str | None:
+    parsed = _try_parse_json(net_list_txt)
+    entries: list[Any] | None = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("requests"), list):
+        entries = parsed["requests"]
+    elif isinstance(parsed, list):
+        entries = parsed
+    if entries is not None:
+        found = _find_request_id_in_entries(entries, url_needle)
+        if found:
+            return found
+    for line in reversed(net_list_txt.splitlines()):
+        if url_needle in line:
+            match = re.search(r"(?:id=|request_id=)?([A-Za-z0-9._-]+)", line)
+            if match:
+                return match.group(1)
+    return None
+
+
+def _poll_element_contains(
+    ctx: VerifyContext, tab: str, elem_id: str, needle: str, label: str
+) -> str:
+    expr = f"document.getElementById('{elem_id}').textContent"
+    out = _poll_until(
+        lambda: _eval_text(ctx.mcp, tab, expr, f"eval #{elem_id}"),
+        lambda txt: needle in txt,
+        timeout=5.0,
+        interval=0.1,
+        label=label,
+    )
+    if needle not in out:
+        raise CheckFailed(f"Expected {needle!r} in #{elem_id}, got: {out!r}")
+    return out
+
+
+def _verify_phase7c_network(ctx: VerifyContext) -> None:
+    net_tab = ensure_tab(ctx.mcp, ctx.srv.url("/network-mock"))
+    try:
+        require_ok(
+            ctx.mcp.call_tool(
+                "network",
+                {
+                    "tab": net_tab,
+                    "action": "mock",
+                    "rules": [
+                        {
+                            "url_pattern": "*/api/mocked*",
+                            "status": 200,
+                            "headers": {"Content-Type": "application/json"},
+                            "body": json.dumps({"mocked": True, "via": "orbit-mock"}),
+                        }
+                    ],
+                },
+            )[0],
+            "network mock /api/mocked",
+        )
+        require_ok(
+            ctx.mcp.call_tool(
+                "network",
+                {"tab": net_tab, "action": "block", "urls": ["*/api/blocked*"]},
+            )[0],
+            "network block /api/blocked",
+        )
+        _eval_text(
+            ctx.mcp,
+            net_tab,
+            "Promise.all([window.runEcho(), window.runMocked(), window.runBlocked()]).then(() => true)",
+            "trigger echo, mocked, and blocked fetches",
+        )
+
+        _poll_element_contains(ctx, net_tab, "mock-out", "orbit-mock", "#mock-out fulfilled by mock rule")
+        _poll_element_contains(ctx, net_tab, "block-out", "BLOCKED:", "#block-out blocked by block rule")
+        _poll_element_contains(ctx, net_tab, "echo-out", "orbit", "#echo-out populated by POST /api/echo")
+
+        net_list_txt = require_ok(
+            ctx.mcp.call_tool("network", {"tab": net_tab, "action": "list", "limit": 50})[0],
+            "network list /network-mock",
+        )
+        echo_req_id = _find_network_request_id(net_list_txt, API_ECHO_PATH)
+        if not echo_req_id:
+            raise CheckFailed(f"Could not find request_id for {API_ECHO_PATH} in network list:\n{net_list_txt}")
+
+        body_txt = require_ok(
+            ctx.mcp.call_tool(
+                "network", {"tab": net_tab, "action": "body", "request_id": echo_req_id}
+            )[0],
+            "network body /api/echo",
+        )
+        if "orbit" not in body_txt or "echoed" not in body_txt:
+            raise CheckFailed(f"Expected echoed POST body in network(body), got: {body_txt!r}")
+
+        har_txt = require_ok(
+            ctx.mcp.call_tool("network", {"tab": net_tab, "action": "har"})[0],
+            "network har",
+        )
+        har_data = _try_parse_json(har_txt)
+        har_log = har_data.get("log") if isinstance(har_data, dict) else None
+        if (
+            not isinstance(har_log, dict)
+            or har_log.get("version") != "1.2"
+            or not isinstance(har_log.get("entries"), list)
+        ):
+            raise CheckFailed(f"Expected valid HAR 1.2 JSON from network(har), got: {har_txt[:400]!r}")
+    finally:
+        require_ok(
+            ctx.mcp.call_tool("network", {"tab": net_tab, "action": "clear_rules"})[0],
+            "network clear_rules",
+        )
+
+
+def _assert_selective_release(rel_txt: str, tab1: str, tab2: str) -> None:
+    rel_parsed = _try_parse_json(rel_txt)
+    if isinstance(rel_parsed, dict):
+        kept = rel_parsed.get("kept_tabs")
+        closed = rel_parsed.get("closed_tabs")
+        if kept is not None and tab1 not in kept:
+            raise CheckFailed(f"Expected {tab1!r} in kept_tabs, got: {rel_parsed!r}")
+        if closed is not None and tab2 not in closed:
+            raise CheckFailed(f"Expected {tab2!r} in closed_tabs, got: {rel_parsed!r}")
+    elif tab1 not in rel_txt and "kept" not in rel_txt.lower():
+        raise CheckFailed(f"Unexpected release(keep=[tab1]) output: {rel_txt!r}")
+
+
+def _verify_phase7c_persistent_task(ctx: VerifyContext) -> None:
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+    task_id = "t-persist"
+    try:
+        with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_t1:
+            mcp_t1.initialize(client_name="orbit-verify-task-1")
+            require_ok(
+                mcp_t1.call_tool(
+                    "task", {"action": "create", "task_id": task_id, "label": "Persist Task"}
+                )[0],
+                "task create t-persist",
+            )
+            open1_txt = require_ok(
+                mcp_t1.call_tool(
+                    "open", {"url": ctx.srv.url("/basic"), "task_id": task_id}
+                )[0],
+                "task-1 open /basic",
+            )
+            tab1 = parse_tab_id(open1_txt)
+
+        with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_t2:
+            mcp_t2.initialize(client_name="orbit-verify-task-2")
+            list_txt = require_ok(mcp_t2.call_tool("task", {"action": "list"})[0], "task list")
+            if task_id not in list_txt:
+                raise CheckFailed(f"Expected {task_id!r} in task list, got: {list_txt!r}")
+
+            require_ok(
+                mcp_t2.call_tool("task", {"action": "claim", "task_id": task_id})[0],
+                "task claim t-persist",
+            )
+            tabs_after = require_ok(mcp_t2.call_tool("tabs")[0], "tabs after claim")
+            if tab1 not in tabs_after and "/basic" not in tabs_after:
+                raise CheckFailed(
+                    f"Expected tab {tab1!r} (/basic) to survive across reconnect, got:\n{tabs_after}"
+                )
+
+            open2_txt = require_ok(
+                mcp_t2.call_tool("open", {"url": ctx.srv.url("/page2")})[0],
+                "task-2 open /page2",
+            )
+            tab2 = parse_tab_id(open2_txt)
+            rel_txt = require_ok(
+                mcp_t2.call_tool("release", {"summary": "keep tab1 only", "keep": [tab1]})[0],
+                "release keep=[tab1]",
+            )
+            _assert_selective_release(rel_txt, tab1, tab2)
+    finally:
+        try:
+            with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_clean:
+                mcp_clean.initialize(client_name="orbit-verify-task-cleanup")
+                mcp_clean.call_tool("task", {"action": "close", "task_id": task_id})
+        except Exception:
+            pass
+
+
+def check_agent_phase7c_capabilities(ctx: VerifyContext) -> None:
+    loc_tab = _verify_phase7c_locators(ctx)
+    _verify_phase7c_cdp(ctx, loc_tab)
+    ck_tab = _verify_phase7c_cookies_and_state(ctx)
+    _verify_phase7c_pdf(ctx, ck_tab)
+    _assert_audio_muted_state(ctx, ck_tab, True)
+    _assert_audio_muted_state(ctx, ck_tab, False)
+    _verify_phase7c_network(ctx)
+    _verify_phase7c_persistent_task(ctx)
+
+
 # ---------------------------------------------------------------------------
 # Suite: space
 # ---------------------------------------------------------------------------
@@ -1065,9 +1695,9 @@ def check_space_profile_cookie_isolation(ctx: VerifyContext) -> None:
         require_ok(sw2, "switch_space Work")
         ctx.record_metric("space_switch", sw2_ms)
 
-        ensure_tab(ctx.mcp, ctx.srv.url("/cookie"))
+        ensure_tab(ctx.mcp, ctx.srv.url(COOKIE_PATH))
         txt_w0 = require_ok(ctx.mcp.call_tool("read")[0], "read Work /cookie")
-        if "COOKIE_VAL=NONE" not in txt_w0:
+        if COOKIE_NONE_MARKER not in txt_w0:
             raise CheckFailed(f"Cookie leaked from Personal into Work profile:\n{txt_w0}")
 
         # Set a distinct cookie in Work
@@ -1083,7 +1713,7 @@ def check_space_profile_cookie_isolation(ctx: VerifyContext) -> None:
         require_ok(sw3, "switch_space Personal again")
         ctx.record_metric("space_switch", sw3_ms)
 
-        ensure_tab(ctx.mcp, ctx.srv.url("/cookie"))
+        ensure_tab(ctx.mcp, ctx.srv.url(COOKIE_PATH))
         txt_p2 = require_ok(ctx.mcp.call_tool("read")[0], "read Personal /cookie after Work")
         if "COOKIE_VAL=personal_tok" not in txt_p2:
             raise CheckFailed(f"Personal cookie did not persist cleanly:\n{txt_p2}")
@@ -1095,7 +1725,7 @@ def check_space_profile_cookie_isolation(ctx: VerifyContext) -> None:
         )
         require_ok(sw4, "switch_space Agents")
         open_a_txt = require_ok(
-            ctx.mcp.call_tool("open", {"url": ctx.srv.url("/cookie"), "new_tab": True})[0],
+            ctx.mcp.call_tool("open", {"url": ctx.srv.url(COOKIE_PATH), "new_tab": True})[0],
             "open Agents /cookie",
         )
         agents_tab = parse_tab_id(open_a_txt)
@@ -1103,7 +1733,7 @@ def check_space_profile_cookie_isolation(ctx: VerifyContext) -> None:
             txt_a = require_ok(
                 ctx.mcp.call_tool("read", {"tab": agents_tab})[0], "read Agents /cookie"
             )
-            if "COOKIE_VAL=NONE" not in txt_a:
+            if COOKIE_NONE_MARKER not in txt_a:
                 raise CheckFailed(f"Cookie leaked into Agents space:\n{txt_a}")
         finally:
             _close_tab_quietly(ctx.mcp, agents_tab)
@@ -1653,6 +2283,8 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
         ("agent-safety-and-edge-flows", check_agent_safety_and_edge_flows),
         ("agent-takeover-lifecycle", check_agent_takeover_lifecycle),
         ("agent-phase7a-primitives", check_agent_phase7a_primitives),
+        ("agent-phase7b-reliability", check_agent_phase7b_reliability),
+        ("agent-phase7c-capabilities", check_agent_phase7c_capabilities),
     ],
     "space": [
         ("space-visibility-and-acl", check_space_visibility_and_acl),

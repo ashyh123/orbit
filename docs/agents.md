@@ -13,8 +13,9 @@ not exist.
 
 - **The `orbit` CLI & MCP server** (`crates/orbit-agent/`):
   - `orbit mcp`: MCP server over stdio (`initialize`, `tools/list`,
-    `tools/call`, `ping`, `notifications/cancelled`) exposing 33 tools plus
-    server instructions;
+    `tools/call`, `ping`, `notifications/cancelled` with end-to-end
+    cancellation propagation into `agent.sock` and QuickJS-NG scripts) exposing
+    38 tools plus server instructions;
   - `orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
     runs programmable JavaScript workflows in the embedded QuickJS-NG
     (`rquickjs`) runtime;
@@ -34,18 +35,26 @@ not exist.
     overwritten by imported settings files) that starts and stops `agent.sock`;
   - per-space access levels (`No access`, `Ask`, `Allowed`) stored in
     `agent-access.json` and cached via `AccessCache`;
-  - unified **Space model** (`SpaceOwnership`, `TabOrigin`): one Space type
-    shared by the user and agents. On the first `open` or `switch_space`, Orbit
-    creates a normal Space inside the existing `BrowserWindow` (using the user's
-    Main profile by default, or `profile: "isolated"` for a clean logged-out
-    profile, with an optional human-readable `name` that defaults to the first
-    page's host) using off-screen `windowed: false` OSR tabs without stealing
-    focus from the user's current Space. Calling `release` with default
-    `keep: []` closes agent-opened tabs and auto-destroys the Space when no user
-    tabs remain; passing `keep: ["t4"]` or `keep: "all"` retains those tabs and
-    smoothly hands the Space to the user as a permanent Space (disconnecting or
-    disabling Agents also cleans up ephemeral agent-owned Spaces; Orbit falls
-    back to a standalone window only when no normal Orbit window is open);
+  - unified **Space model** (`SpaceOwnership`, `TabOrigin`) and persistent
+    **TaskSpaces** (`task`): one Space type shared by the user and agents. On
+    the first `open` or `switch_space`, Orbit creates a normal Space inside the
+    existing `BrowserWindow` (using the user's Main profile by default, or
+    per-session isolated profiles via `profile: "isolated"` /
+    `profile_mode: "ephemeral" | "persistent" | "clone_space"`, with an optional
+    human-readable `name` that defaults to the first page's host) using
+    off-screen `windowed: false` OSR tabs without stealing focus from the user's
+    current Space. OSR popups preserve live `window.opener` (for OAuth/SSO
+    `postMessage` callbacks), and interactive actions (`click`, `type`, `press`)
+    return inline execution receipts (`receipt.popups`, `receipt.dialog`).
+    Persistent tasks (`task` tool) decouple a TaskSpace from a single socket
+    connection so stateless or multi-turn agents can `create`, `list`, `claim`,
+    `detach`, and `close` workspaces across reconnects. Calling `release` with
+    default `keep: []` closes agent-opened tabs and auto-destroys the Space when
+    no user tabs remain; passing `keep: ["t4"]` or `keep: "all"` retains those
+    tabs and smoothly hands the Space to the user as a permanent Space
+    (disconnecting or disabling Agents also cleans up ephemeral agent-owned
+    Spaces; Orbit falls back to a standalone window only when no normal Orbit
+    window is open);
   - live agent UI: a subtle indicator on the **Spaces Overview** toolbar button
     when agents are active, Spaces Overview cards showing Space ownership and
     active agent status, ambient aurora border, animated per-agent cursor, and
@@ -60,7 +69,8 @@ not exist.
     automatically protected via `TabOrigin` (`close_tab` refuses pre-existing
     user tabs), `switch_space` locked out on taken-over Spaces, and non-closing
     `release` detach;
-  - `hand_off` and `wait_for_control` for login, 2FA, and CAPTCHA flows.
+  - `hand_off` (blocking or `non_blocking: true`) and `wait_for_control` for
+    login, 2FA, and CAPTCHA flows.
 - **In `crates/gpui-cef/`**:
   - per-tab in-process `DevToolsFfi` transport (`devtools_ffi.rs`) and
     `devtools_router.rs`;
@@ -242,51 +252,66 @@ never trusting the client:
 - **Secret redaction in snapshots:** password fields and credit-card/OTP
   autocomplete fields have their values omitted from `snapshot` output (note:
   `screenshot` captures pixels as rendered).
+- **Per-session profile isolation & controlled CDP allowlist:** isolated agent
+  sessions (`profile: "isolated"` / `profile_mode: "ephemeral"`) get clean,
+  non-overlapping storage so cookies and `localStorage` never bleed between
+  independent clients; `profile_mode: "clone_space"` can clone a permitted
+  `source_space_id` into a throwaway profile. The raw `cdp` tool enforces a
+  strict domain/method allowlist that blocks destructive browser-wide commands
+  such as `Browser.close` and `Target.createBrowserContext`.
 - **Import isolation:** browser and settings imports never target an agent or
   private window.
 
-## The 33 MCP tools
+## The 38 MCP tools
 
 MCP clients expose these as `mcp__orbit__<name>`. `tab` is optional on most
 tools and defaults to the active tab in the agent window (tab ids look like
 `w2-t14`). `then_snapshot` (default `false`) is supported on `click`, `type`,
 `press`, `scroll`, `select`, `upload`, `mouse`, `drag_and_drop`, and `batch`
-to return a fresh snapshot in the same round trip.
+to return a fresh snapshot in the same round trip. `click`, `type`, `select`,
+and `hover` accept either a snapshot `ref` or a direct semantic `locator`
+(`text=...`, `role:button[name='...']`, `css:...`, `href:...`) with open Shadow
+DOM piercing, optional `nth` index, and `strict` single-match checking.
 
 | Tool | Arguments & Defaults | Behavior |
 |---|---|---|
-| `open` | `url` (required), `new_tab` (default `true`), `name`, `profile` (`"isolated"` or omit for Main) | Opens a URL in the agent's Space (creating a unified Space in the existing Orbit window on first call, using the user's Main profile by default or `"isolated"` for a clean logged-out profile, named from `name` or the first page's host). Returns the tab id. |
+| `open` | `url` (required), `new_tab` (default `true`), `name`, `profile` (`"isolated"` or omit for Main), `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id` | Opens a URL in the agent's Space (creating a unified Space in the existing Orbit window on first call, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). Returns the tab id. |
 | `tabs` | *(none)* | Lists the agent window's tabs: id, title, URL, loading state, and active flag. |
 | `navigate` | `tab`, `url` or `action` (`back` \| `forward` \| `reload`) | Navigates a tab or runs history/reload navigation. Returns the final URL. |
 | `close_tab` | `tab` (required) | Closes a tab in the agent window and evicts its page state. |
 | `snapshot` | `tab`, `interactive` (default `true`), `selector`, `scope` (`viewport` \| `full` \| `subtree`, default `"viewport"`), `root` (ref for `"subtree"`), `diff` (default `false`) | Returns the page's element tree with action refs (`- button "Sign in" [ref=e34]`). `diff=true` returns only added/removed lines vs the previous snapshot of that tab. |
 | `read` | `tab` | Returns the page's visible text for reading. |
-| `click` | `ref` (required), `double` (default `false`), `button` (`left` \| `right` \| `middle`, default `"left"`), `force` (default `false`), `then_snapshot` (default `false`) | Clicks an element. Checks occlusion unless `force=true`; if covered, reports the covering element instead of clicking. |
-| `type` | `ref`, `text` (required), `clear` (default `false`), `submit` (default `false`), `then_snapshot` (default `false`) | Types text into `ref` (or the focused element if `ref` is omitted). |
+| `click` | `tab`, `ref` or `locator`, `nth`, `strict` (default `false`), `double` (default `false`), `button` (`left` \| `right` \| `middle`, default `"left"`), `force` (default `false`), `then_snapshot` (default `false`) | Clicks an element identified by `ref` or semantic `locator` (piercing open Shadow DOM). Checks occlusion unless `force=true`, and returns inline `receipt.popups` / `receipt.dialog` when triggered. |
+| `type` | `tab`, `ref` or `locator`, `nth`, `strict` (default `false`), `text` (required), `clear` (default `false`), `submit` (default `false`), `then_snapshot` (default `false`) | Types text into an element identified by `ref` or `locator` (including `contenteditable` editors), or into the focused element if neither is given. |
 | `press` | `tab`, `key` (required), `action` (`press` \| `down` \| `up`, default `"press"`), `modifiers` (`shift`, `control`, `alt`), `then_snapshot` (default `false`) | Dispatches a key press, key hold (`down`/`up`), or combo string (e.g. `Shift+ArrowDown`, `Control+a`, `ControlOrMeta+a`) to the page (Command/Meta browser shortcuts remain blocked). |
 | `scroll` | `tab`, `ref`, `direction` (`up` \| `down` \| `left` \| `right`), `amount` (default `600` px), `then_snapshot` (default `false`) | Scrolls an element into view (`ref` alone), scrolls the viewport (`direction` alone), or scrolls inside a scrollable container when both `ref` and `direction` are passed. |
-| `select` | `ref` (required), `values` (required array), `then_snapshot` (default `false`) | Selects options in a `<select>` element by value or label. |
-| `hover` | `ref` (required) | Moves the pointer over an element (e.g. for hover menus). |
+| `select` | `tab`, `ref` or `locator`, `nth`, `strict` (default `false`), `values` (required array), `then_snapshot` (default `false`) | Selects options in a `<select>` element identified by `ref` or `locator`, by value or label. |
+| `hover` | `tab`, `ref` or `locator`, `nth`, `strict` (default `false`) | Moves the pointer over an element identified by `ref` or `locator` (e.g. for hover menus). |
 | `upload` | `tab`, `ref` (optional), `files` (required array of absolute paths, or `[]` to clear), `then_snapshot` (default `false`) | Attaches local files to a `<input type="file">` element (`ref`) or supplies files to the last intercepted file chooser dialog when `ref` is omitted. |
 | `downloads` | `limit` (`1`–`200`, default `20`), `active_only` (default `false`) | Lists recent or active downloads tracked by Orbit (key, filename, state, path, bytes). |
 | `wait_for_download` | `tab`, `save_as`, `timeout_ms` (`100`–`110000`, default `30000`), `since_key` | Waits for the next download triggered from `tab` to finish, optionally overriding its destination file or directory via `save_as` (works for `Content-Disposition`, `blob:`, and POST downloads). |
 | `mouse` | `tab`, `action` (`click` \| `move` \| `down` \| `up` \| `wheel`, required), `x` (required), `y` (required), `button` (`left` \| `right` \| `middle`, default `"left"`), `double` (default `false`), `delta_x` (default `0`), `delta_y` (default `0`), `modifiers` (`shift`, `control`, `alt`), `then_snapshot` (default `false`) | Dispatches coordinate-level mouse events for Canvas, WebGL, SVG, maps, and custom pointer widgets. |
 | `drag_and_drop` | `tab`, `source_ref` or `source_x`/`source_y`, `target_ref` or `target_x`/`target_y`, `steps` (`1`–`50`, default `10`), `then_snapshot` (default `false`) | Performs a smooth multi-step pointer drag from a source element or coordinate to a target element or coordinate. |
-| `wait` | `tab`, `for` (`load` \| `text` \| `url` \| `selector` \| `networkidle`, required), `value`, `timeout_ms` (`0`–`60000`, default `10000`) | Waits for the condition and returns whether it was met before timeout. |
+| `wait` | `tab`, `for` (`load` \| `text` \| `url` \| `selector` \| `networkidle` \| `function`, required), `value`, `state` (`attached` \| `visible` \| `hidden` \| `detached`, for `selector`), `arg` (for `function`), `timeout_ms` (`0`–`60000`, default `10000`) | Waits for page load, text, URL, CSS selector visibility/attachment state, network idle, or a JS predicate (`waitForFunction`) returning truthy, and answers `{ happened, value }`. |
 | `screenshot` | `tab`, `ref`, `full_page` (default `false`), `format` (`jpeg` \| `png`, default `"jpeg"`), `quality` (`1`–`100`, default `80`), `scale` (`css` \| `device`, default `"css"`), `path` | Captures the viewport, an element, or the full page as MCP image content (and optionally saves to `path`). |
 | `batch` | `steps` (required array of `{tool, args}`), `stop_on_error` (default `true`), `then_snapshot` (default `false`) | Executes multiple tool calls in a single round trip. |
 | `eval` | `tab`, `expression` (required), `timeout_ms` (`100`–`60000`, default `10000`) | Evaluates a JavaScript expression in the page and returns its JSON result. |
 | `fetch` | `tab`, `url` (required), `method` (default `"GET"`), `headers`, `body`, `save_as` | Performs a `fetch` from the page's context using its cookies/session, optionally saving the body to `save_as`. |
 | `console` | `tab`, `clear` (default `false`), `limit` (`1`–`200`, default `50`) | Returns recent console messages from the page. |
-| `network` | `tab`, `clear` (default `false`), `limit` (`1`–`200`, default `50`) | Returns recent network requests made by the page. |
+| `network` | `tab`, `action` (`list` \| `body` \| `har` \| `block` \| `mock` \| `clear_rules`, default `"list"`), `clear` (default `false`), `limit` (`1`–`200`, default `50`), `request_id`, `save_as`, `urls`, `rules` | Inspects network requests (with headers & POST data), fetches response bodies (`body`), exports HAR 1.2 (`har`), blocks URL patterns (`block`), mocks HTTP responses (`mock`), or clears interception rules (`clear_rules`). |
 | `dialog` | `tab`, `accept` (default `true`), `prompt_text` | Accepts or dismisses a JavaScript `alert`, `confirm`, or `prompt` dialog. |
 | `paste` | `tab`, `text` (required), `html` | Pastes plain text (and optional HTML) into the focused element via the clipboard. |
 | `spaces` | *(none)* | Lists the user's spaces accessible to agents (`allowed` or `ask`) and the space the agent window is currently in. |
 | `switch_space` | `space` (required), `reason` (required) | Moves the agent window into a space. For `ask` spaces, waits without timeout for the user's prompt response. Refused on borrowed (`take_over`) windows. |
 | `take_over` | `reason` (required), `space` | Claims an existing non-private user Space (native `NSView`) respecting Settings › Agents access levels so the agent can inspect and act on its open tabs, with user tabs protected via `TabOrigin`. For `ask` spaces, waits without timeout for the user's prompt response. |
-| `hand_off` | `reason` (required) | Prompts the user to take over the Space (e.g. for login, 2FA, or CAPTCHA). |
+| `hand_off` | `reason` (required), `non_blocking` (default `false`) | Prompts the user to take over the Space (e.g. for login, 2FA, or CAPTCHA). Set `non_blocking: true` to return immediately without blocking for control. |
 | `wait_for_control` | `timeout_ms` (`1000`–`600000`, default `300000`) | Waits without MCP client timeout until the user hands control back to the agent. |
 | `script` | `code` (required), `session`, `reset` (default `false`), `timeout_ms` (`100`–`600000`, default `60000`) | Runs programmable JavaScript (`await`, loops, `Promise.all`, `orbit.*`, `Page`, `findRef`, `sleep`, `fs`) in the embedded QuickJS-NG runtime, optionally persisting state across calls in a named `session`. |
+| `cdp` | `tab`, `method` (required), `params` | Controlled raw Chrome DevTools Protocol escape hatch for page-scoped domains (blocks destructive browser/target commands such as `Browser.close`). |
+| `cookies` | `tab`, `action` (`get` \| `set` \| `delete` \| `clear` \| `export_state` \| `import_state`, required), `urls`, `cookies`, `name`, `url`, `domain`, `path`, `state` | Reads/writes/deletes/clears cookies (including `HttpOnly`) and exports/imports `storageState` (`cookies` + origin `localStorage`). |
+| `pdf` | `tab`, `path` (required), `landscape` (default `false`), `print_background` (default `false`), `scale` (`0.1`–`2.0`, default `1.0`) | Renders the tab to a PDF file at `path`. |
+| `set_audio_muted` | `tab`, `muted` (required boolean) | Mutes or unmutes audio playback for a tab. |
+| `task` | `action` (`list` \| `create` \| `claim` \| `detach` \| `close`, required), `task_id`, `label`, `keep` (`"all"` or array of tab ids) | Manages persistent cross-turn `TaskSpace` lifecycles across stateless or reconnecting agent sessions. |
 | `release` | `summary`, `keep` (`"all"` or array of tab ids, default `[]`), `close` (default `true`, legacy) | Marks the agent's task finished with an optional user-facing summary. Default (`keep` omitted or `[]`) closes agent-opened tabs and auto-destroys the Space when no user tabs remain; `keep: ["t4"]` or `keep: "all"` retains those tabs and smoothly hands the Space to the user as a permanent Space. On a taken-over Space, always detaches without closing user tabs. |
 
 **Server instructions.** `orbit mcp` sends `tools::INSTRUCTIONS` on `initialize`

@@ -20,12 +20,28 @@
 //! The space editor still asks the running browser whether extensions reached
 //! a profile: it opens a page only Orbit's own extension can serve there.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use gpui::{prelude::*, Context, Window};
 use gpui_cef::{Webview, WebviewOptions};
 
-use super::{BrowserWindow, Tab};
+use super::{page_ui, BrowserWindow, Tab};
+
+/// Isolation mode for an agent-controlled space's browser profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentProfileMode {
+    /// Fresh in-memory `EphemeralStore` per agent space (default).
+    Ephemeral,
+    /// Legacy shared `agents-profile` on disk.
+    Persistent,
+    /// Temporary copy of an existing space's session files, deleted on finish/drop.
+    CloneSpace(u64),
+}
 
 /// How often to look again at a profile that is still loading.
 const PROFILE_POLL: Duration = Duration::from_millis(25);
@@ -39,12 +55,36 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// space of the person's can share it, whatever they call their profiles.
 pub(super) const AGENTS: &str = "\u{0}agents";
 const AGENTS_FOLDER: &str = "agents-profile";
+/// Internal prefix for temporary cloned profiles created by `AgentProfileMode::CloneSpace`.
+pub(super) const AGENT_CLONE_PREFIX: &str = "\u{0}agent-clone-";
+
+/// Whether `name` is an internal temporary profile created for `CloneSpace`.
+pub(super) fn is_agent_clone(name: &str) -> bool {
+    name.starts_with(AGENT_CLONE_PREFIX)
+}
+
+/// Allocates a unique internal profile name for a cloned agent space.
+pub(super) fn new_clone_profile_name(space_id: u64) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    format!("{AGENT_CLONE_PREFIX}{space_id}-{pid}-{seq}")
+}
 
 /// A profile's folder name, from its name. It goes in a path, and the name may
 /// come from another browser's files, so anything but letters and digits goes.
 pub(super) fn folder_name(name: &str) -> String {
     if name == AGENTS {
         return AGENTS_FOLDER.to_string();
+    }
+    if let Some(suffix) = name.strip_prefix(AGENT_CLONE_PREFIX) {
+        let slug: String = suffix
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !slug.is_empty() {
+            return format!("agent-clone-{slug}");
+        }
     }
     let slug: String = name
         .trim()
@@ -59,6 +99,102 @@ pub(super) fn folder_name(name: &str) -> String {
         .collect();
     let slug = slug.trim_matches('-');
     format!("profile-{}", if slug.is_empty() { "unnamed" } else { slug })
+}
+
+/// Essential session files copied by `AgentProfileMode::CloneSpace`.
+const CLONE_FILES: &[&str] = &[
+    "Cookies",
+    "Cookies-journal",
+    "Preferences",
+    "Network/Cookies",
+    "Network/Cookies-journal",
+];
+
+/// Essential storage directories copied recursively by `AgentProfileMode::CloneSpace`.
+const CLONE_DIRS: &[&str] = &["Local Storage", "Session Storage"];
+
+fn should_skip_clone_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "lock"
+            | "singletonlock"
+            | "singletonsocket"
+            | "singletoncookie"
+            | "cache"
+            | "code cache"
+            | "gpucache"
+            | "grshadercache"
+            | "shadercache"
+            | "service worker"
+    ) || lower.ends_with(".lock")
+        || lower.ends_with(".tmp")
+}
+
+fn copy_dir_filtered(src: &Path, dst: &Path) -> io::Result<usize> {
+    fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    let entries = match fs::read_dir(src) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if should_skip_clone_entry(&name_str) {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&file_name);
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            copied += copy_dir_filtered(&src_path, &dst_path).unwrap_or(0);
+        } else if meta.is_file() && fs::copy(&src_path, &dst_path).is_ok() {
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// Copies essential session files (`Cookies`, `Cookies-journal`, `Local Storage`,
+/// `Session Storage`, `Preferences`) from `source_dir` into `dest_dir`, skipping
+/// lock files and caches. Handles Chromium's `Default/` subdirectory when cloning
+/// the main profile root.
+pub(crate) fn copy_profile_session_files(source_dir: &Path, dest_dir: &Path) -> io::Result<usize> {
+    fs::create_dir_all(dest_dir)?;
+    let effective_src = if source_dir.join("Default").is_dir()
+        && !source_dir.join("Cookies").exists()
+        && !source_dir.join("Network").join("Cookies").exists()
+    {
+        source_dir.join("Default")
+    } else {
+        source_dir.to_path_buf()
+    };
+
+    let mut copied = 0usize;
+    for rel in CLONE_FILES {
+        let src = effective_src.join(rel);
+        if src.is_file() {
+            let dst = dest_dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if fs::copy(&src, &dst).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    for rel in CLONE_DIRS {
+        let src = effective_src.join(rel);
+        if src.is_dir() {
+            let dst = dest_dir.join(rel);
+            copied += copy_dir_filtered(&src, &dst).unwrap_or(0);
+        }
+    }
+    Ok(copied)
 }
 
 /// Where a profile keeps its data. It has to sit directly in the profile root:
@@ -115,6 +251,9 @@ impl BrowserWindow {
         let Some(tab) = tab.filter(|tab| tab.webview.is_none()) else {
             return true;
         };
+        if self.agent_ephemeral_store_for_tab(id).is_some() {
+            return true;
+        }
         // Its extensions start with it.
         self.start_extensions_for(tab.profile.as_deref(), cx);
         let Some(path) = tab.profile.as_deref().and_then(folder) else {
@@ -226,6 +365,30 @@ impl BrowserWindow {
         if let Some(webview) = &tab.webview {
             return Some(webview.clone());
         }
+        if let Some(store) = self.agent_ephemeral_store_for_tab(id) {
+            let url = {
+                let tab = self.tab_mut(id)?;
+                tab.resume_url.take().unwrap_or_else(|| tab.url.clone())
+            };
+            let options = WebviewOptions {
+                hidden: false,
+                windowed: false,
+                engine: gpui_cef::Engine::Chromium,
+                ephemeral: true,
+                ephemeral_store: Some(store),
+                profile: None,
+                context_menu: Some(page_ui::context_menu),
+                initial_bounds: Some(self.agent_osr_bounds(window)),
+                ..Self::page_options(&url)
+            };
+            let webview = cx.new(|cx| Webview::new(window, cx, options));
+            Self::watch_webview(id, &webview, window, cx);
+            if let Some(tab) = self.tab_mut(id) {
+                tab.webview = Some(webview.clone());
+            }
+            cx.notify();
+            return Some(webview);
+        }
         self.start_extensions_for(tab.profile.as_deref(), cx);
         let path = tab.profile.as_deref().and_then(folder);
         let Some(path) = path.filter(|path| !gpui_cef::profile_ready(path)) else {
@@ -311,6 +474,9 @@ impl BrowserWindow {
         let favorites = favorites.filter_map(|tab| tab.profile.clone());
         let mut known: Vec<String> = Vec::new();
         for name in spaces.chain(favorites) {
+            if name.starts_with('\u{0}') {
+                continue;
+            }
             if !known.iter().any(|other| same(Some(other), Some(&name))) {
                 known.push(name);
             }
@@ -471,5 +637,65 @@ mod tests {
     fn the_editor_never_promises_extensions_it_has_not_seen() {
         assert!(note(None).is_none() && note(Some(true)).is_none());
         assert!(note(Some(false)).is_some_and(|text| text.contains("don't reach")));
+    }
+
+    #[test]
+    fn clone_profile_folder_sits_directly_in_root_and_is_unique() {
+        let a = new_clone_profile_name(42);
+        let b = new_clone_profile_name(42);
+        assert_ne!(a, b);
+        assert!(is_agent_clone(&a));
+        assert!(!is_agent_clone("Work"));
+        let folder_a = folder_name(&a);
+        assert!(folder_a.starts_with("agent-clone-42-"), "{folder_a}");
+        assert_eq!(Path::new(&folder_a).components().count(), 1);
+    }
+
+    #[test]
+    fn copy_profile_session_files_copies_essentials_and_skips_locks_and_caches() {
+        let base = std::env::temp_dir().join(format!(
+            "orbit-clone-test-{}-{}",
+            std::process::id(),
+            new_clone_profile_name(1).replace('\u{0}', "")
+        ));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(src.join("Default/Network")).unwrap();
+        fs::create_dir_all(src.join("Default/Local Storage/leveldb")).unwrap();
+        fs::create_dir_all(src.join("Default/Session Storage")).unwrap();
+        fs::create_dir_all(src.join("Default/Cache")).unwrap();
+
+        fs::write(src.join("Default/Cookies"), b"cookie-db").unwrap();
+        fs::write(src.join("Default/Cookies-journal"), b"journal").unwrap();
+        fs::write(src.join("Default/Network/Cookies"), b"net-cookies").unwrap();
+        fs::write(src.join("Default/Preferences"), b"{}").unwrap();
+        fs::write(src.join("Default/Local Storage/leveldb/000001.ldb"), b"ls").unwrap();
+        fs::write(src.join("Default/Local Storage/leveldb/LOCK"), b"lock").unwrap();
+        fs::write(src.join("Default/Session Storage/000001.log"), b"ss").unwrap();
+        fs::write(src.join("Default/Cache/big.bin"), b"cache").unwrap();
+        fs::write(src.join("Default/SingletonLock"), b"lock").unwrap();
+
+        let count = copy_profile_session_files(&src, &dst).unwrap();
+        assert!(count >= 6, "expected >= 6 copied files, got {count}");
+        assert_eq!(fs::read(dst.join("Cookies")).unwrap(), b"cookie-db");
+        assert_eq!(fs::read(dst.join("Cookies-journal")).unwrap(), b"journal");
+        assert_eq!(
+            fs::read(dst.join("Network/Cookies")).unwrap(),
+            b"net-cookies"
+        );
+        assert_eq!(fs::read(dst.join("Preferences")).unwrap(), b"{}");
+        assert_eq!(
+            fs::read(dst.join("Local Storage/leveldb/000001.ldb")).unwrap(),
+            b"ls"
+        );
+        assert_eq!(
+            fs::read(dst.join("Session Storage/000001.log")).unwrap(),
+            b"ss"
+        );
+        assert!(!dst.join("Local Storage/leveldb/LOCK").exists());
+        assert!(!dst.join("Cache").exists());
+        assert!(!dst.join("SingletonLock").exists());
+
+        fs::remove_dir_all(&base).ok();
     }
 }

@@ -79,6 +79,29 @@ fn element() -> Value {
     })
 }
 
+fn locator() -> Value {
+    json!({
+        "type": "string",
+        "description": "Semantic locator expression (alternative to `ref`): supports `text=...`, `role:button[name='...']`, `css:...`, or `href:...`.",
+    })
+}
+
+fn nth() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Zero-based match index when using `locator`.",
+    })
+}
+
+fn strict() -> Value {
+    json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Fail if `locator` matches more than one element (when `nth` is omitted).",
+    })
+}
+
 fn then_snapshot() -> Value {
     json!({
         "type": "boolean",
@@ -115,6 +138,13 @@ pub static TOOLS: &[Tool] = &[
                     "new_tab": { "type": "boolean", "default": true, "description": "Open in a new tab, or in the tab showing." },
                     "name": { "type": "string", "description": "Optional human-readable name for the space when starting a new task (defaults to the first page's host)." },
                     "profile": { "type": "string", "description": "Optional profile for a new space: omit for the user's Main profile, or pass \"isolated\" for a clean logged-out profile." },
+                    "task_id": { "type": "string", "description": "Optional persistent task id to attach to or resume." },
+                    "profile_mode": {
+                        "type": "string",
+                        "enum": ["ephemeral", "persistent", "clone_space"],
+                        "description": "Profile isolation mode for the space."
+                    },
+                    "source_space_id": { "type": "string", "description": "Source space id to clone when `profile_mode` is \"clone_space\"." },
                 }),
                 &["url"],
             )
@@ -186,17 +216,21 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "click",
         title: "Click",
-        description: "Clicks an element. If something covers it, such as a cookie banner, nothing is clicked and the answer names the cover; deal with that first.",
+        description: "Clicks an element identified by either `ref` or `locator` (one of `ref` or `locator` is required). If something covers it, such as a cookie banner, nothing is clicked and the answer names the cover; deal with that first.",
         input: || {
             object(
                 json!({
+                    "tab": tab(),
                     "ref": element(),
+                    "locator": locator(),
+                    "nth": nth(),
+                    "strict": strict(),
                     "double": { "type": "boolean", "default": false },
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
                     "force": { "type": "boolean", "default": false, "description": "Click even if another element covers it." },
                     "then_snapshot": then_snapshot(),
                 }),
-                &["ref"],
+                &[],
             )
         },
         read_only: false,
@@ -205,11 +239,15 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "type",
         title: "Type text",
-        description: "Types text into a field, or into whatever has focus if no ref is given.",
+        description: "Types text into a field identified by `ref` or `locator`, or into whatever has focus if neither is given.",
         input: || {
             object(
                 json!({
+                    "tab": tab(),
                     "ref": element(),
+                    "locator": locator(),
+                    "nth": nth(),
+                    "strict": strict(),
                     "text": { "type": "string" },
                     "clear": { "type": "boolean", "default": false, "description": "Empty the field first." },
                     "submit": { "type": "boolean", "default": false, "description": "Press Enter afterwards." },
@@ -265,15 +303,19 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "select",
         title: "Choose in a list",
-        description: "Chooses options in a select element, by their values or labels.",
+        description: "Chooses options in a select element identified by either `ref` or `locator` (one of `ref` or `locator` is required), by their values or labels.",
         input: || {
             object(
                 json!({
+                    "tab": tab(),
                     "ref": element(),
+                    "locator": locator(),
+                    "nth": nth(),
+                    "strict": strict(),
                     "values": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "then_snapshot": then_snapshot(),
                 }),
-                &["ref", "values"],
+                &["values"],
             )
         },
         read_only: false,
@@ -282,21 +324,34 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "hover",
         title: "Hover",
-        description: "Moves the pointer over an element, for menus that open on hover.",
-        input: || object(json!({ "ref": element() }), &["ref"]),
+        description: "Moves the pointer over an element identified by either `ref` or `locator` (one of `ref` or `locator` is required), for menus that open on hover.",
+        input: || {
+            object(
+                json!({
+                    "tab": tab(),
+                    "ref": element(),
+                    "locator": locator(),
+                    "nth": nth(),
+                    "strict": strict(),
+                }),
+                &[],
+            )
+        },
         read_only: false,
         asks_the_person: false,
     },
     Tool {
         name: "wait",
         title: "Wait",
-        description: "Waits until a tab has loaded, some text shows on the page, the address contains something, a CSS selector matches, or network requests settle. Answers whether it happened in time.",
+        description: "Waits until a tab has loaded, some text shows on the page, the address contains something, a CSS selector matches a target state, network requests settle, or a JS predicate function returns truthy. Answers whether it happened in time.",
         input: || {
             object(
                 json!({
                     "tab": tab(),
-                    "for": { "type": "string", "enum": ["load", "text", "url", "selector", "networkidle"] },
-                    "value": { "type": "string", "description": "The text, part of the address, or CSS selector to wait for." },
+                    "for": { "type": "string", "enum": ["load", "text", "url", "selector", "networkidle", "function"] },
+                    "value": { "type": "string", "description": "The text, part of the address, CSS selector, or JS predicate function to wait for." },
+                    "state": { "type": "string", "enum": ["attached", "visible", "hidden", "detached"], "description": "Optional element state to wait for when `for` is \"selector\"." },
+                    "arg": { "description": "Optional JSON argument passed to the predicate when `for` is \"function\"." },
                     "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 10000 },
                 }),
                 &["for"],
@@ -411,14 +466,42 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "network",
-        title: "Read network requests",
-        description: "Returns recent network requests made by the page.",
+        title: "Inspect or intercept network requests",
+        description: "Inspects recent network requests (default action \"list\"), fetches a response body (\"body\"), exports HAR (\"har\"), blocks URL patterns (\"block\"), mocks responses (\"mock\"), or clears interception rules (\"clear_rules\").",
         input: || {
             object(
                 json!({
                     "tab": tab(),
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "body", "har", "block", "mock", "clear_rules"],
+                        "default": "list",
+                        "description": "Network operation to perform (defaults to \"list\")."
+                    },
                     "clear": { "type": "boolean", "default": false },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+                    "request_id": { "type": "string", "description": "Request id when action is \"body\"." },
+                    "save_as": { "type": "string", "description": "Optional file path to save HAR output when action is \"har\"." },
+                    "urls": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "URL patterns to block when action is \"block\"."
+                    },
+                    "rules": {
+                        "type": "array",
+                        "description": "Mock response rules when action is \"mock\".",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "url_pattern": { "type": "string" },
+                                "status": { "type": "integer" },
+                                "headers": { "type": "object" },
+                                "body": { "type": "string" }
+                            },
+                            "required": ["url_pattern", "status"],
+                            "additionalProperties": false
+                        }
+                    },
                 }),
                 &[],
             )
@@ -610,6 +693,7 @@ pub static TOOLS: &[Tool] = &[
             object(
                 json!({
                     "reason": { "type": "string", "description": "Why the person should take over (for example login, 2FA, or CAPTCHA)." },
+                    "non_blocking": { "type": "boolean", "default": false, "description": "If true, return immediately after requesting hand-off without waiting for control." },
                 }),
                 &["reason"],
             )
@@ -645,6 +729,121 @@ pub static TOOLS: &[Tool] = &[
                     "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "default": 60000, "description": "Execution timeout in milliseconds." },
                 }),
                 &["code"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "cdp",
+        title: "Send raw CDP command",
+        description: "Controlled raw Chrome DevTools Protocol (CDP) escape hatch for a tab.",
+        input: || {
+            object(
+                json!({
+                    "method": { "type": "string", "description": "CDP method name, such as \"Page.getLayoutMetrics\" or \"DOM.getDocument\"." },
+                    "params": { "type": "object", "description": "Optional CDP command parameters object." },
+                    "tab": tab(),
+                }),
+                &["method"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "cookies",
+        title: "Manage cookies and storage state",
+        description: "Gets, sets, deletes, or clears cookies, or exports/imports storage state for a tab.",
+        input: || {
+            object(
+                json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "set", "delete", "clear", "export_state", "import_state"],
+                        "description": "Cookie or storage state action to perform."
+                    },
+                    "urls": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional URLs to filter cookies when action is \"get\"."
+                    },
+                    "cookies": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Cookies to set when action is \"set\"."
+                    },
+                    "name": { "type": "string", "description": "Cookie name when action is \"delete\"." },
+                    "url": { "type": "string", "description": "URL scope when action is \"delete\"." },
+                    "domain": { "type": "string", "description": "Domain scope when action is \"delete\"." },
+                    "path": { "type": "string", "description": "Path scope when action is \"delete\"." },
+                    "state": { "type": "object", "description": "Storage state object to restore when action is \"import_state\"." },
+                    "tab": tab(),
+                }),
+                &["action"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "pdf",
+        title: "Save page as PDF",
+        description: "Renders a tab to a PDF file at the given path.",
+        input: || {
+            object(
+                json!({
+                    "path": { "type": "string", "description": "File path to save the PDF." },
+                    "landscape": { "type": "boolean", "default": false, "description": "Use landscape page orientation." },
+                    "print_background": { "type": "boolean", "default": false, "description": "Print background graphics." },
+                    "scale": { "type": "number", "minimum": 0.1, "maximum": 2.0, "default": 1.0, "description": "Scale of the webpage rendering." },
+                    "tab": tab(),
+                }),
+                &["path"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "set_audio_muted",
+        title: "Mute or unmute tab audio",
+        description: "Mutes or unmutes audio playback for a tab.",
+        input: || {
+            object(
+                json!({
+                    "muted": { "type": "boolean", "description": "Whether the tab's audio should be muted." },
+                    "tab": tab(),
+                }),
+                &["muted"],
+            )
+        },
+        read_only: false,
+        asks_the_person: false,
+    },
+    Tool {
+        name: "task",
+        title: "Manage agent tasks",
+        description: "Lists, creates, claims, detaches, or closes persistent agent tasks.",
+        input: || {
+            object(
+                json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "create", "claim", "detach", "close"],
+                        "description": "Task lifecycle action."
+                    },
+                    "task_id": { "type": "string", "description": "Task id to claim, detach, or close." },
+                    "label": { "type": "string", "description": "Optional human-readable label when creating a task." },
+                    "keep": {
+                        "description": "Which tabs to keep when closing a task: \"all\" or an array of tab ids.",
+                        "oneOf": [
+                            { "type": "string", "enum": ["all"] },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
+                }),
+                &["action"],
             )
         },
         read_only: false,
@@ -809,7 +1008,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             wait_for,
-            vec!["load", "text", "url", "selector", "networkidle"]
+            vec!["load", "text", "url", "selector", "networkidle", "function"]
         );
 
         assert!(find("console").unwrap().read_only);
@@ -870,7 +1069,7 @@ mod tests {
 
     #[test]
     fn phase_7a_new_and_updated_schemas_match_contract() {
-        assert_eq!(TOOLS.len(), 33);
+        assert_eq!(TOOLS.len(), 38);
 
         let upload = find("upload").expect("upload tool registered");
         assert!(!upload.read_only);
@@ -976,5 +1175,123 @@ mod tests {
 
         let scroll = find("scroll").expect("scroll tool registered");
         assert!(scroll.description.contains("container"));
+    }
+
+    #[test]
+    fn phase_7b_7c_new_and_updated_schemas_match_contract() {
+        assert_eq!(TOOLS.len(), 38);
+
+        let cdp = find("cdp").expect("cdp tool registered");
+        assert!(!cdp.read_only);
+        let cdp_schema = (cdp.input)();
+        assert_eq!(cdp_schema["required"], json!(["method"]));
+        assert_eq!(cdp_schema["properties"]["method"]["type"], "string");
+        assert_eq!(cdp_schema["properties"]["params"]["type"], "object");
+        assert_eq!(cdp_schema["properties"]["tab"]["type"], "string");
+
+        let cookies = find("cookies").expect("cookies tool registered");
+        assert!(!cookies.read_only);
+        let cookies_schema = (cookies.input)();
+        assert_eq!(cookies_schema["required"], json!(["action"]));
+        assert_eq!(
+            cookies_schema["properties"]["action"]["enum"],
+            json!([
+                "get",
+                "set",
+                "delete",
+                "clear",
+                "export_state",
+                "import_state"
+            ])
+        );
+        for field in [
+            "urls", "cookies", "name", "url", "domain", "path", "state", "tab",
+        ] {
+            assert!(
+                cookies_schema["properties"].get(field).is_some(),
+                "cookies missing {field}"
+            );
+        }
+
+        let pdf = find("pdf").expect("pdf tool registered");
+        assert!(!pdf.read_only);
+        let pdf_schema = (pdf.input)();
+        assert_eq!(pdf_schema["required"], json!(["path"]));
+        assert_eq!(pdf_schema["properties"]["landscape"]["type"], "boolean");
+        assert_eq!(
+            pdf_schema["properties"]["print_background"]["type"],
+            "boolean"
+        );
+        assert_eq!(pdf_schema["properties"]["scale"]["type"], "number");
+        assert_eq!(pdf_schema["properties"]["tab"]["type"], "string");
+
+        let mute = find("set_audio_muted").expect("set_audio_muted tool registered");
+        assert!(!mute.read_only);
+        let mute_schema = (mute.input)();
+        assert_eq!(mute_schema["required"], json!(["muted"]));
+        assert_eq!(mute_schema["properties"]["muted"]["type"], "boolean");
+        assert_eq!(mute_schema["properties"]["tab"]["type"], "string");
+
+        let task = find("task").expect("task tool registered");
+        assert!(!task.read_only);
+        let task_schema = (task.input)();
+        assert_eq!(task_schema["required"], json!(["action"]));
+        assert_eq!(
+            task_schema["properties"]["action"]["enum"],
+            json!(["list", "create", "claim", "detach", "close"])
+        );
+        assert_eq!(task_schema["properties"]["task_id"]["type"], "string");
+        assert_eq!(task_schema["properties"]["label"]["type"], "string");
+        assert!(task_schema["properties"]["keep"]["oneOf"].is_array());
+
+        let wait_schema = (find("wait").unwrap().input)();
+        assert_eq!(
+            wait_schema["properties"]["state"]["enum"],
+            json!(["attached", "visible", "hidden", "detached"])
+        );
+        assert!(wait_schema["properties"].get("arg").is_some());
+
+        for name in ["click", "type", "select", "hover"] {
+            let schema = (find(name).unwrap().input)();
+            assert_eq!(schema["properties"]["locator"]["type"], "string", "{name}");
+            assert_eq!(schema["properties"]["nth"]["type"], "integer", "{name}");
+            assert_eq!(schema["properties"]["strict"]["type"], "boolean", "{name}");
+            let required = schema["required"].as_array().unwrap();
+            assert!(
+                !required.iter().any(|v| v == "ref"),
+                "{name} must not strictly require ref when locator is supported"
+            );
+        }
+
+        let net_schema = (find("network").unwrap().input)();
+        assert_eq!(
+            net_schema["properties"]["action"]["enum"],
+            json!(["list", "body", "har", "block", "mock", "clear_rules"])
+        );
+        assert_eq!(net_schema["properties"]["request_id"]["type"], "string");
+        assert_eq!(net_schema["properties"]["save_as"]["type"], "string");
+        assert_eq!(net_schema["properties"]["urls"]["type"], "array");
+        assert_eq!(net_schema["properties"]["rules"]["type"], "array");
+
+        let open_schema = (find("open").unwrap().input)();
+        assert_eq!(open_schema["properties"]["task_id"]["type"], "string");
+        assert_eq!(
+            open_schema["properties"]["profile_mode"]["enum"],
+            json!(["ephemeral", "persistent", "clone_space"])
+        );
+        assert_eq!(
+            open_schema["properties"]["source_space_id"]["type"],
+            "string"
+        );
+
+        let hand_off_schema = (find("hand_off").unwrap().input)();
+        assert_eq!(
+            hand_off_schema["properties"]["non_blocking"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            hand_off_schema["properties"]["non_blocking"]["default"],
+            false
+        );
     }
 }
