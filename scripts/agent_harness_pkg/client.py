@@ -20,6 +20,16 @@ SUPPORT_DIR = pathlib.Path("Library/Application Support/Orbit Browser")
 DEFAULT_BUNDLE = ROOT / "target/bundle/orbit-browser.app"
 
 _TAB_ID_RE = re.compile(r"\b((?:w\d+-)?t\d+)\b")
+_PROXY_ENV_VARS = (
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+)
 
 
 class CheckFailed(Exception):
@@ -370,8 +380,9 @@ class OrbitAppRunner:
         self.downloads = self.scratch / "Downloads"
         self.downloads.mkdir()
 
+        base_env = {k: v for k, v in os.environ.items() if k not in _PROXY_ENV_VARS}
         self.env = dict(
-            os.environ,
+            base_env,
             HOME=str(self.home),
             ORBIT_DEV_BACKGROUND="1",
             ORBIT_DEV_AGENT_SOCKET=str(self.sock_path),
@@ -391,7 +402,7 @@ class OrbitAppRunner:
         try:
             self.log_file = open(self.out_dir / "app.log", "wb")
             self.proc = subprocess.Popen(
-                [str(self.executable)],
+                [str(self.executable), "--no-proxy-server"],
                 env=self.env,
                 stdout=self.log_file,
                 stderr=subprocess.STDOUT,

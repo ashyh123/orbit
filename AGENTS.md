@@ -10,7 +10,7 @@ Core product rule: **Orbit has no AI in it.** No model, no chat UI, no API key, 
 - `crates/orbit-agent/` — `orbit` CLI binary & MCP stdio server (38 tools in `src/tools.rs`, QuickJS-NG script runtime in `src/script/`, Unix socket security in `src/socket.rs`).
 - `crates/ztracing-stub/` — No-op replacement for Zed's `ztracing` crate.
 - `xtask/` — macOS `.app` bundling, code signing, notarization, DMG, Sparkle release pipeline.
-- `scripts/` — E2E smoke harness (`smoke_test.py`), Agent E2E/verify harness (`agent_harness.py`, `agent_harness_pkg/`, `agent_fixtures.py`), launch/memory bench (`bench.py`), CEF watcher (`cef_watch.py`), GPUI vendoring (`vendor-gpui.sh`).
+- `scripts/` — E2E smoke harness (`smoke_test.py`), media codec verifier (`codec_check.py`), Agent E2E/verify harness (`agent_harness.py`, `agent_harness_pkg/`, `agent_fixtures.py`), local BYO-Agent eval pack (`agent_eval.py`), launch/memory bench (`bench.py`), CEF watcher (`cef_watch.py`), GPUI vendoring (`vendor-gpui.sh`).
 - `vendor/zed/` — Excluded from Cargo workspace, recreated by `bash scripts/vendor-gpui.sh` from a pinned Zed commit + `patches/gpui-*.patch`. Never edit `vendor/zed/` directly without updating `patches/`.
 - `website/` — Astro + TypeScript website (`npm run check`, `npm run build`).
 - Deeper docs: [README.md](README.md), [docs/agents.md](docs/agents.md), [docs/agent-roadmap.md](docs/agent-roadmap.md), [docs/release.md](docs/release.md), [docs/codecs.md](docs/codecs.md), [docs/benchmarks/README.md](docs/benchmarks/README.md).
@@ -39,9 +39,9 @@ Run `just doctor` once on a fresh macOS setup.
 - **Fast unit tests (Rust + Python)**: `just test` (`cargo test --workspace` + Python `unittest` discovery under `scripts/`).
 - **Website changes**: `cd website && npm run check && npm run build`.
 
-### GitHub Actions CI gates (run automatically on PR/push/nightly; optional locally when debugging GUI/CEF/Agent issues)
+### Local macOS Bundle & E2E gates (run locally when verifying GUI/CEF/Agent changes; CI runs check, unit tests, doc, and bundle build only)
 - **Build macOS bundle**: `just bundle` (required before any live browser/agent harness).
 - **Browser CDP smoke E2E**: `just smoke`
-- **Agent E2E & Space verify**: `just verify` (`--profile quick` on PR, `--profile full` nightly, `--live` for local debugging; `just test-agent` is an alias for `just verify --profile quick`).
+- **Agent E2E & Space verify**: `just verify` (`--profile quick`, `--profile full`, or `--live` for local debugging; `just test-agent` is an alias for `just verify --profile quick`).
 
 - **Testing & harness authoring rules**: Follow `.agents/rules/testing-and-harness.md` whenever adding or modifying tests, harnesses, fixtures, benchmarks, or CI workflows.

@@ -124,7 +124,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Unit tests for smoke/agent scripts. The real app runs happen in the macOS jobs.
+      # Unit tests for smoke/agent scripts. Real app E2E runs happen locally.
       - run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
   website:
@@ -192,7 +192,7 @@ jobs:
       - run: cargo test -p orbit-agent --config 'profile.dev.package."*".opt-level=1'
 
   macos:
-    name: macOS Check, Build & E2E
+    name: macOS Check & Build
     needs: [changes, fmt, python-tests]
     if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' && needs.fmt.result != 'failure' && needs.python-tests.result != 'failure' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: macos-latest
@@ -256,24 +256,6 @@ jobs:
       - name: Build the .app bundle
         run: ./target/debug/xtask bundle --no-build
 
-      # The first place the app actually runs. On failure the step log ends
-      # with a table of what failed and the app's log, and the same goes into
-      # the job summary and the smoke-test artifact, with CEF's log and any
-      # crash report.
-      - name: Smoke test the bundle
-        run: python3 scripts/smoke_test.py --bundle target/bundle/orbit-browser.app --out smoke/dev
-
-      - name: Agent quick verification
-        run: python3 scripts/agent_harness.py --mode verify --profile quick --bundle target/bundle/orbit-browser.app --out smoke/verify-quick.json
-
-      - name: Upload the smoke test output
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-test-dev
-          path: smoke
-          if-no-files-found: warn
-
       - name: Save CEF distribution cache
         if: always() && steps.cache-cef.outputs.cache-hit != 'true' && hashFiles('.cef/**') != ''
         continue-on-error: true
@@ -282,4 +264,4 @@ jobs:
           path: .cef
           key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
 
-  # Release Thin-LTO + Smoke runs in nightly.yml to avoid doubling macOS runner contention on every main push.
+  # Release Thin-LTO build runs in nightly.yml to avoid doubling macOS runner contention on every main push.

@@ -32,10 +32,10 @@ description: "在 Orbit 仓库中编写、修改、重构或运行单元测试�
 - **结构化产物**：E2E Harness 应输出机器可读结果（JSON，并逐步补齐 JUnit XML 以接入 CI 趋势/抖动追踪）。
 - **清理过期 xfail**：`EXPECTED_FAILURES` 命中 `FIXED` 时应显式告警或支持严格模式失败，避免过时豁免长期堆积。
 
-## 5. 本地快速门禁 vs. CI 确定性门禁 / 随机评测与性能基准分层
-- **本地开发与 Coding Agent 默认门禁**：默认只跑快速无头检查（`just fmt-check`、`just clippy`、`just test`，涉及官网时加跑 `website` 的 `npm run check && npm run build`）。将耗时的 `.app` 打包（`just bundle`）与实时 GUI E2E（`smoke_test`、`verify`）交由 GitHub Actions CI 自动执行，除非当前正在专门排查 macOS GUI/CEF/Agent 行为问题。
-- **PR 确定性门禁（要求 ~100% 通过）**：只放零 LLM、零公网的确定性检查。Draft PR 仅运行快速 Linux 检查（`fmt`、`python-tests`、`orbit-agent-linux`、`website`），待 Ready for Review 后再触发 macOS 检查、统一 `--workspace --bins` + `xtask bundle --no-build` 打包及本地 Fixture 的 `smoke_test` / `verify --profile quick`。
-- **Release Smoke 与随机/性能基准（不阻塞 PR 或 `main` push）**：Release Thin-LTO + Smoke 在 `nightly.yml` 中运行，避免每次 `main` push 触发双倍 macOS runner 竞争；真实模型参与的 Agent 评测（按 `pass@k` + `pass^k` 统计并保存 transcript）以及 wall-clock 性能基准（`bench.py`）放到 Nightly、手动触发或专用 Apple Silicon 机器上运行。
+## 5. 本地快速门禁 vs. CI 确定性门禁 / 本地 E2E 与性能基准分层
+- **本地开发与 Coding Agent 默认门禁**：默认只跑快速无头检查（`just fmt-check`、`just clippy`、`just test`，涉及官网时加跑 `website` 的 `npm run check && npm run build`）。
+- **CI 确定性门禁（仅编译、单测、文档与打包，不跑 E2E）**：Draft PR 仅运行快速 Linux 检查（`fmt`、`python-tests`、`orbit-agent-linux`、`website`），待 Ready for Review 后再触发 macOS 检查（`clippy`、`cargo test --workspace`、`cargo doc --workspace --no-deps`、统一 `--workspace --bins` + `xtask bundle --no-build` 打包）。
+- **本地 E2E、Release 构建与随机/性能基准**：实时 GUI E2E（`just smoke`、`just verify`）、真实模型参与的 Agent 评测（按 `pass@k` + `pass^k` 统计并保存 transcript）以及 wall-clock 性能基准（`bench.py`）均在本地 macOS 机器上运行；Release Thin-LTO 打包验证在 `nightly.yml` 中运行，避免每次 `main` push 触发双倍 macOS runner 竞争。
 
 ## 6. GitHub Actions CI 规范
 - 所有 Workflow / Job 必须显式声明最小 `permissions:` 与 `timeout-minutes:`。

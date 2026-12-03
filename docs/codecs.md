@@ -21,8 +21,8 @@ scripts/build-cef-codecs.sh
 ```
 
 It was run once, on 2026-11-17, on an M-series MacBook with 18GB of RAM and
-Xcode 27.2: about 15 minutes to fetch and three hours to compile, and the four
-codec checks of the smoke test passed on the bundle.
+Xcode 27.2: about 15 minutes to fetch and three hours to compile, and the
+codec checks passed on the bundle.
 
 ## What it needs
 
@@ -125,16 +125,17 @@ CEF: stock build, without H.264, AAC or HEVC
 
 ## Proof
 
-The marker only says what was asked for. The smoke test's `canPlayType` table is the
-proof that it worked:
+The marker only says what was asked for. The `canPlayType` / `MediaSource` checks in
+`scripts/codec_check.py` are the proof that it worked:
 
 ```sh
-python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app" \
-  --only codec-h264,codec-aac,codec-hevc,codec-h264-mse
+python3 scripts/codec_check.py --bundle "target/release-bundle/Orbit Browser.app"
 ```
 
-On a stock bundle those four are `xfail`. On a bundle with the marker they stop
-being expected, so if they do not pass they are `FAIL` and the run exits non-zero.
+On a stock bundle the four proprietary codec checks (`codec-h264`, `codec-aac`,
+`codec-hevc`, `codec-h264-mse`) are `xfail`. On a bundle with the marker they
+stop being expected, so if they do not pass they are `FAIL` and the run exits
+non-zero.
 
 ## Why there is no CI workflow
 

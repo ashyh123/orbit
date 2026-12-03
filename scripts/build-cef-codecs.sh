@@ -233,8 +233,7 @@ JSON
   echo
   echo "and to prove it, on the bundle that made:"
   echo
-  echo "  python3 scripts/smoke_test.py --only codec-h264,codec-aac,codec-hevc,codec-h264-mse \\"
-  echo "    --bundle \"target/release-bundle/Orbit Browser.app\""
+  echo "  python3 scripts/codec_check.py --bundle \"target/release-bundle/Orbit Browser.app\""
 }
 
 check_version_matches_the_crate

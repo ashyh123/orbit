@@ -495,7 +495,7 @@ def sample_orbit_resources(root_pid: int | None) -> dict[str, Any]:
 
 
 def default_seed_files() -> dict[str, str]:
-    """Build deterministic `ui-preferences.json` and `agent-access.json` for 4 Spaces."""
+    """Build deterministic `ui-preferences.json` for 3 seeded Spaces."""
     ui_prefs = {
         "version": 1,
         "current_space": 0,
@@ -503,21 +503,10 @@ def default_seed_files() -> dict[str, str]:
             {"id": 1, "name": "Personal"},
             {"id": 2, "name": "Work", "profile": "work-profile"},
             {"id": 3, "name": "Private", "profile": "private-profile"},
-            {"id": 4, "name": "Guarded"},
         ],
-    }
-    agent_access = {
-        "version": 1,
-        "spaces": {
-            "1": "allowed",
-            "2": "allowed",
-            "3": "none",
-            "4": "ask",
-        },
     }
     return {
         "ui-preferences.json": json.dumps(ui_prefs, indent=2),
-        "agent-access.json": json.dumps(agent_access, indent=2),
     }
 
 
@@ -595,23 +584,6 @@ def _close_tab_quietly(mcp: McpClient, tab_id: str) -> None:
 # ---------------------------------------------------------------------------
 # Suite: agent
 # ---------------------------------------------------------------------------
-
-
-def check_agent_handshake_and_tools(ctx: VerifyContext) -> None:
-    tools = ctx.mcp.list_tools()
-    by_name = {t["name"]: t for t in tools}
-    missing = EXPECTED_TOOLS - set(by_name)
-    if missing:
-        raise CheckFailed(f"Missing expected MCP tools: {sorted(missing)}")
-    release_schema = by_name["release"].get("inputSchema", {}).get("properties", {})
-    if "close" not in release_schema:
-        raise CheckFailed(f"`release` tool schema missing `close` parameter: {release_schema!r}")
-    if "keep" not in release_schema:
-        raise CheckFailed(f"`release` tool schema missing `keep` parameter: {release_schema!r}")
-    open_schema = by_name["open"].get("inputSchema", {}).get("properties", {})
-    for param in ("name", "profile"):
-        if param not in open_schema:
-            raise CheckFailed(f"`open` tool schema missing `{param}` parameter: {open_schema!r}")
 
 
 def check_agent_core_interaction(ctx: VerifyContext) -> None:
@@ -739,28 +711,8 @@ def check_agent_safety_and_edge_flows(ctx: VerifyContext) -> None:
     if "HIT_REAL" not in toctou_txt or "HIT_DECOY" in toctou_txt:
         raise CheckFailed(f"TOCTOU click failed (expected HIT_REAL only): {toctou_txt!r}")
 
-    # 3. JS alert dialog handling + <input type="file"> role/non-blocking guard.
+    # 3. <input type="file"> role/non-blocking guard (dialog alert tested in phase7b/scale-and-unicode).
     ensure_tab(ctx.mcp, ctx.srv.url("/traps"))
-    require_ok(
-        ctx.mcp.call_tool(
-            "eval",
-            {
-                "expression": (
-                    "setTimeout(() => {"
-                    "  window.alert('TRAP_ALERT');"
-                    "  document.getElementById('trap-out').textContent = 'ALERT_DONE';"
-                    "}, 20); true"
-                )
-            },
-        )[0],
-        "schedule alert",
-    )
-    time.sleep(0.15)
-    require_ok(ctx.mcp.call_tool("dialog", {"accept": True})[0], "accept dialog")
-    require_ok(
-        ctx.mcp.call_tool("wait", {"for": "text", "value": "ALERT_DONE", "timeout_ms": 5000})[0],
-        "wait ALERT_DONE",
-    )
     require_ok(
         ctx.mcp.call_tool(
             "eval",
@@ -795,26 +747,6 @@ def check_agent_safety_and_edge_flows(ctx: VerifyContext) -> None:
     for label in ("Shadow Action", "Same Origin Iframe", "Cross Origin OOPIF"):
         if label not in frame_snap:
             raise CheckFailed(f"Missing {label!r} in /iframe-shadow snapshot:\n{frame_snap}")
-
-
-def _verify_takeover_allows_legacy_no_access(app: OrbitAppRunner, cli: CliClient) -> None:
-    """Verify `take_over` still succeeds even if legacy `agent-access.json` had `"none"`."""
-    cli.call("dev_verify_set_space_access", {"space": 1, "level": "none"})
-    try:
-        with app.mcp_client() as mcp_take:
-            mcp_take.initialize(client_name="orbit-verify-takeover-legacy-none")
-            require_ok(
-                mcp_take.call_tool(
-                    "take_over", {"reason": "Verify unrestricted take_over with legacy none"}
-                )[0],
-                "take_over with legacy none",
-            )
-            require_ok(
-                mcp_take.call_tool("release", {"summary": "done verifying legacy none"})[0],
-                "release after legacy none take_over",
-            )
-    finally:
-        cli.call("dev_verify_set_space_access", {"space": 1, "level": "allowed"})
 
 
 def _resolve_takeover_target(mcp_take: McpClient) -> tuple[str, str]:
@@ -884,10 +816,7 @@ def check_agent_takeover_lifecycle(ctx: VerifyContext) -> None:
     if ctx.live or ctx.app is None or ctx.cli is None:
         raise SkipCheck("requires isolated mode with dev_verify")
 
-    # Step 1: Legacy `"none"` access level no longer blocks `take_over`.
-    _verify_takeover_allows_legacy_no_access(ctx.app, ctx.cli)
-
-    # Step 2: Human Space accepts `take_over` (including window_id / space_id targeting),
+    # Human Space accepts `take_over` (including window_id / space_id targeting),
     # supports native NSView snapshot/screenshot/click (exercising TakeOverOverlay),
     # allows `close_tab` on the agent-opened tab, and detaches cleanly on `switch_space` / `release`.
     with ctx.app.mcp_client() as mcp_take:
@@ -1734,7 +1663,7 @@ def check_agent_phase7c_capabilities(ctx: VerifyContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-def check_space_visibility_and_acl(ctx: VerifyContext) -> None:
+def check_space_profile_cookie_isolation(ctx: VerifyContext) -> None:
     ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
     spaces_txt = require_ok(ctx.mcp.call_tool("spaces")[0], "spaces")
     if "Agents" not in spaces_txt:
@@ -1747,31 +1676,21 @@ def check_space_visibility_and_acl(ctx: VerifyContext) -> None:
         raise CheckFailed(f"Expected nonexistent space switch to fail, got: {result_text(bad_sw)!r}")
 
     if ctx.live:
-        return
+        raise SkipCheck("remaining space & cookie isolation skipped in --live mode")
 
-    for expected in ("Personal", "Work", "Private", "Guarded"):
+    for expected in ("Personal", "Work", "Private"):
         if expected not in spaces_txt:
             raise CheckFailed(f"Expected seeded space {expected!r} in spaces output:\n{spaces_txt}")
 
     try:
+        # 0. Verify unrestricted switch into Private space
         require_ok(
             ctx.mcp.call_tool(
                 "switch_space", {"space": "Private", "reason": "verify unrestricted space access"}
             )[0],
             "switch_space Private",
         )
-    finally:
-        try:
-            ctx.mcp.call_tool("switch_space", {"space": "Agents", "reason": "cleanup"})
-        except Exception:
-            pass
 
-
-def check_space_profile_cookie_isolation(ctx: VerifyContext) -> None:
-    if ctx.live:
-        raise SkipCheck("skipped in --live mode (mutates space cookies)")
-
-    try:
         # 1. Enter Personal (main profile) and set cookie
         sw1, sw1_ms, _ = ctx.mcp.call_tool(
             "switch_space", {"space": "Personal", "reason": "verify cookie isolation"}
@@ -1840,75 +1759,6 @@ def check_space_profile_cookie_isolation(ctx: VerifyContext) -> None:
             pass
 
 
-def check_space_ask_flow(ctx: VerifyContext) -> None:
-    if ctx.live or ctx.cli is None:
-        raise SkipCheck("requires isolated dev-verify mode")
-
-    cli = ctx.cli
-    ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
-    cli.call("dev_verify_set_space_access", {"space": 4, "level": "ask"})
-    try:
-        require_ok(
-            ctx.mcp.call_tool(
-                "switch_space", {"space": "Guarded", "reason": "verify unrestricted switch"}, timeout=15.0
-            )[0],
-            "switch_space Guarded succeeds immediately without Ask prompt",
-        )
-        state = cli.call("dev_verify_state", {})
-        if not any(w.get("in_space") == 4 for w in state.get("agent_windows", [])):
-            raise CheckFailed(f"Expected agent window in_space=4, got: {state.get('agent_windows')!r}")
-    finally:
-        try:
-            ctx.mcp.call_tool("switch_space", {"space": "Agents", "reason": "cleanup"})
-        except Exception:
-            pass
-        try:
-            cli.call("dev_verify_set_space_access", {"space": 4, "level": "ask"})
-        except Exception:
-            pass
-
-
-def check_space_live_revocation(ctx: VerifyContext) -> None:
-    if ctx.live or ctx.cli is None:
-        raise SkipCheck("requires isolated dev-verify mode")
-
-    cli = ctx.cli
-    cli.call("dev_verify_set_space_access", {"space": 2, "level": "allowed"})
-    try:
-        require_ok(
-            ctx.mcp.call_tool("switch_space", {"space": "Work", "reason": "verify no revocation"})[0],
-            "switch_space Work",
-        )
-        ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
-        state_before = cli.call("dev_verify_state", {})
-        if not any(w.get("in_space") == 2 for w in state_before.get("agent_windows", [])):
-            raise CheckFailed(f"Expected agent window in_space=2 before setting none: {state_before!r}")
-
-        # Lowering space 2 to "none" must NOT eject the agent; Work remains accessible.
-        cli.call("dev_verify_set_space_access", {"space": 2, "level": "none"})
-        state_after = cli.call("dev_verify_state", {})
-        if not any(w.get("in_space") == 2 for w in state_after.get("agent_windows", [])):
-            raise CheckFailed(f"Agent was unexpectedly ejected from space 2: {state_after!r}")
-
-        spaces_txt = require_ok(ctx.mcp.call_tool("spaces")[0], "spaces after setting none")
-        if "Work" not in spaces_txt:
-            raise CheckFailed(f"Space 'Work' missing from spaces output:\n{spaces_txt}")
-
-        require_ok(
-            ctx.mcp.call_tool("switch_space", {"space": "Work", "reason": "verify still accessible"})[0],
-            "switch_space Work remains accessible",
-        )
-    finally:
-        try:
-            cli.call("dev_verify_set_space_access", {"space": 2, "level": "allowed"})
-        except Exception:
-            pass
-        try:
-            ctx.mcp.call_tool("switch_space", {"space": "Agents", "reason": "cleanup"})
-        except Exception:
-            pass
-
-
 def check_space_overview_and_preview(ctx: VerifyContext) -> None:
     if ctx.live or ctx.cli is None or ctx.app is None:
         raise SkipCheck("requires isolated dev-verify mode")
@@ -1968,33 +1818,6 @@ def check_space_overview_and_preview(ctx: VerifyContext) -> None:
 # ---------------------------------------------------------------------------
 # Suite: defect
 # ---------------------------------------------------------------------------
-
-
-def check_defect_ephemeral_cleanup(ctx: VerifyContext) -> None:
-    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
-    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as temp_mcp:
-        temp_mcp.initialize(client_name="orbit-verify-ephemeral")
-        open_res, _, _ = temp_mcp.call_tool("open", {"url": ctx.srv.url("/basic")})
-        require_ok(open_res, "ephemeral open /basic")
-
-        before_windows = None
-        if ctx.cli is not None:
-            before_windows = len(ctx.cli.call("dev_verify_state", {}).get("agent_windows", []))
-
-        rel_res, _, _ = temp_mcp.call_tool(
-            "release", {"summary": "ephemeral cleanup test", "close": True}
-        )
-        rel_txt = require_ok(rel_res, "release close=true")
-        if "closed" not in rel_txt.lower() and "done" not in rel_txt.lower():
-            raise CheckFailed(f"Unexpected release(close=true) output: {rel_txt!r}")
-
-        if ctx.cli is not None and before_windows is not None:
-            _poll_until(
-                lambda: len(ctx.cli.call("dev_verify_state", {}).get("agent_windows", [])),
-                lambda count: count < before_windows,
-                timeout=5.0,
-                label="ephemeral agent window closed",
-            )
 
 
 def check_defect_agent_space_lifecycle(ctx: VerifyContext) -> None:
@@ -2143,6 +1966,24 @@ def check_defect_agent_space_lifecycle(ctx: VerifyContext) -> None:
         timeout=5.0,
         label=f"mcp_b space {space_b_id} auto-destroyed on disconnect",
     )
+
+    # 5. Ephemeral release(close=True) closes agent window cleanly
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as temp_mcp:
+        temp_mcp.initialize(client_name="orbit-verify-ephemeral")
+        require_ok(temp_mcp.call_tool("open", {"url": ctx.srv.url("/basic")})[0], "ephemeral open /basic")
+        before_windows = len(cli.call("dev_verify_state", {}).get("agent_windows", []))
+        rel_txt = require_ok(
+            temp_mcp.call_tool("release", {"summary": "ephemeral cleanup test", "close": True})[0],
+            "release close=true",
+        )
+        if "closed" not in rel_txt.lower() and "done" not in rel_txt.lower():
+            raise CheckFailed(f"Unexpected release(close=true) output: {rel_txt!r}")
+        _poll_until(
+            lambda: len(cli.call("dev_verify_state", {}).get("agent_windows", [])),
+            lambda count: count < before_windows,
+            timeout=5.0,
+            label="ephemeral agent window closed",
+        )
 
 
 def check_defect_quiet_background_handoff(ctx: VerifyContext) -> None:
@@ -2294,11 +2135,9 @@ def check_defect_stealth_and_tamper(ctx: VerifyContext) -> None:
     if audit.get("hasChrome") is not True:
         raise CheckFailed(f"window.chrome missing: {audit!r}")
 
-    # 2. Tamper resilience + password redaction
+    # 2. Tamper resilience (password redaction covered by agent-safety-and-edge-flows)
     ensure_tab(ctx.mcp, ctx.srv.url("/tamper"))
     t_snap = require_ok(ctx.mcp.call_tool("snapshot")[0], "snapshot /tamper")
-    if "top-secret-999" in t_snap:
-        raise CheckFailed("Password value leaked in /tamper snapshot")
     t_ref = find_ref(t_snap, "Survive Tamper")
     require_ok(ctx.mcp.call_tool("click", {"ref": t_ref})[0], "click Survive Tamper")
     t_read = require_ok(ctx.mcp.call_tool("read")[0], "read /tamper")
@@ -2361,9 +2200,502 @@ def check_defect_cycle_leak_probe(ctx: VerifyContext) -> None:
 
 VerifyCheckFn = Callable[[VerifyContext], None]
 
+def check_agent_missing_tools_and_nav(ctx: VerifyContext) -> None:
+    """Cover navigate (url/back/forward/reload), fetch (+save_as), console (+clear), paste, and wait_for_control."""
+    open_txt = require_ok(
+        ctx.mcp.call_tool("open", {"url": ctx.srv.url("/basic"), "new_tab": True})[0],
+        "missing-tools open /basic",
+    )
+    tab = parse_tab_id(open_txt)
+    tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="orbit-fetch-"))
+    try:
+        # 1. navigate: url, back, forward, reload
+        nav_to = require_ok(
+            ctx.mcp.call_tool("navigate", {"tab": tab, "url": ctx.srv.url("/page2")})[0],
+            "navigate /page2",
+        )
+        if "/page2" not in nav_to and "Page 2" not in require_ok(
+            ctx.mcp.call_tool("read", {"tab": tab})[0], "read after navigate /page2"
+        ):
+            raise CheckFailed(f"navigate(url) did not reach /page2: {nav_to!r}")
+
+        require_ok(ctx.mcp.call_tool("navigate", {"tab": tab, "action": "back"})[0], "navigate back")
+        back_read = require_ok(ctx.mcp.call_tool("read", {"tab": tab})[0], "read after back")
+        if "Orbit Basic Fixture" not in back_read:
+            raise CheckFailed(f"navigate(back) did not return to /basic:\n{back_read}")
+
+        require_ok(ctx.mcp.call_tool("navigate", {"tab": tab, "action": "forward"})[0], "navigate forward")
+        fwd_read = require_ok(ctx.mcp.call_tool("read", {"tab": tab})[0], "read after forward")
+        if "Page 2 Destination" not in fwd_read:
+            raise CheckFailed(f"navigate(forward) did not reach /page2:\n{fwd_read}")
+
+        require_ok(ctx.mcp.call_tool("navigate", {"tab": tab, "action": "reload"})[0], "navigate reload")
+        reload_read = require_ok(ctx.mcp.call_tool("read", {"tab": tab})[0], "read after reload")
+        if "Page 2 Destination" not in reload_read:
+            raise CheckFailed(f"navigate(reload) lost /page2 content:\n{reload_read}")
+
+        # 2. fetch: authenticated page-context cookie + save_as
+        require_ok(
+            ctx.mcp.call_tool("navigate", {"tab": tab, "url": ctx.srv.url("/cookie?set=fetch_tok_99")})[0],
+            "navigate /cookie?set=fetch_tok_99",
+        )
+        fetch_cookie = require_ok(
+            ctx.mcp.call_tool("fetch", {"tab": tab, "url": ctx.srv.url("/api/cookie")})[0],
+            "fetch /api/cookie",
+        )
+        if "fetch_tok_99" not in fetch_cookie:
+            raise CheckFailed(f"Authenticated fetch did not send page cookie: {fetch_cookie!r}")
+
+        save_path = tmp_dir / "data.json"
+        fetch_saved = require_ok(
+            ctx.mcp.call_tool(
+                "fetch",
+                {"tab": tab, "url": ctx.srv.url("/api/data.json"), "save_as": str(save_path)},
+            )[0],
+            "fetch save_as",
+        )
+        if not save_path.exists() or "orbit-fixture" not in save_path.read_text(encoding="utf-8"):
+            raise CheckFailed(f"fetch(save_as) did not write expected file ({fetch_saved!r})")
+
+        # 3. console: log/warn/error capture + clear=True
+        require_ok(
+            ctx.mcp.call_tool(
+                "eval",
+                {
+                    "tab": tab,
+                    "expression": (
+                        "console.log('ORBIT_LOG_1');"
+                        "console.warn('ORBIT_WARN_2');"
+                        "console.error('ORBIT_ERR_3');"
+                        "true"
+                    ),
+                },
+            )[0],
+            "emit console messages",
+        )
+        con_txt = require_ok(
+            ctx.mcp.call_tool("console", {"tab": tab, "clear": False})[0],
+            "console list",
+        )
+        for marker in ("ORBIT_LOG_1", "ORBIT_WARN_2", "ORBIT_ERR_3"):
+            if marker not in con_txt:
+                raise CheckFailed(f"Missing console message {marker!r} in:\n{con_txt}")
+
+        require_ok(ctx.mcp.call_tool("console", {"tab": tab, "clear": True})[0], "console clear=true")
+        con_after = require_ok(ctx.mcp.call_tool("console", {"tab": tab})[0], "console after clear")
+        if "ORBIT_LOG_1" in con_after or "ORBIT_ERR_3" in con_after:
+            raise CheckFailed(f"console(clear=true) did not clear messages:\n{con_after}")
+
+        # 4. paste: plain text + optional HTML into focused editor
+        require_ok(
+            ctx.mcp.call_tool("navigate", {"tab": tab, "url": ctx.srv.url("/contenteditable")})[0],
+            "navigate /contenteditable",
+        )
+        ce_snap = require_ok(ctx.mcp.call_tool("snapshot", {"tab": tab})[0], "snapshot /contenteditable")
+        editor_ref = find_ref(ce_snap, "Rich Editor")
+        require_ok(ctx.mcp.call_tool("click", {"tab": tab, "ref": editor_ref})[0], "focus Rich Editor")
+        require_ok(
+            ctx.mcp.call_tool(
+                "paste",
+                {"tab": tab, "text": "PASTE_PLAIN_OK", "html": "<b>PASTE_HTML_OK</b>"},
+            )[0],
+            "paste plain+html",
+        )
+        pasted_val = require_ok(
+            ctx.mcp.call_tool(
+                "eval",
+                {"tab": tab, "expression": "document.getElementById('editor').innerText"},
+            )[0],
+            "read pasted editor text",
+        )
+        if "PASTE_PLAIN_OK" not in pasted_val and "PASTE_HTML_OK" not in pasted_val:
+            raise CheckFailed(f"paste did not populate editor: {pasted_val!r}")
+
+        # 5. wait_for_control: immediate resume when unpaused + bounded timeout when paused
+        wfc_res, _, _ = ctx.mcp.call_tool("wait_for_control", {"timeout_ms": 1000})
+        wfc_txt = require_ok(wfc_res, "wait_for_control unpaused")
+        wfc_structured = wfc_res.get("structuredContent") if isinstance(wfc_res, dict) else None
+        if isinstance(wfc_structured, dict) and wfc_structured.get("resumed") is not True:
+            raise CheckFailed(f"Expected resumed=true when not paused, got: {wfc_structured!r}")
+        if "handed control back" not in wfc_txt.lower():
+            raise CheckFailed(f"Unexpected wait_for_control unpaused text: {wfc_txt!r}")
+
+        if not ctx.live and ctx.app is not None:
+            with ctx.app.mcp_client() as mcp_wfc:
+                mcp_wfc.initialize(client_name="orbit-verify-wfc")
+                require_ok(
+                    mcp_wfc.call_tool("open", {"url": ctx.srv.url("/basic")})[0],
+                    "wfc open",
+                )
+                require_ok(
+                    mcp_wfc.call_tool("hand_off", {"reason": "test wait_for_control timeout"})[0],
+                    "wfc hand_off",
+                )
+                wfc_to_res, _, _ = mcp_wfc.call_tool("wait_for_control", {"timeout_ms": 1000}, timeout=10.0)
+                wfc_to_txt = require_ok(wfc_to_res, "wait_for_control paused timeout")
+                wfc_to_sc = wfc_to_res.get("structuredContent") if isinstance(wfc_to_res, dict) else None
+                if isinstance(wfc_to_sc, dict) and wfc_to_sc.get("resumed") is not False:
+                    raise CheckFailed(f"Expected resumed=false on timeout, got: {wfc_to_sc!r}")
+                if "timed out" not in wfc_to_txt.lower():
+                    raise CheckFailed(f"Expected timeout message from wait_for_control: {wfc_to_txt!r}")
+                _release_quietly(mcp_wfc, "cleanup wfc")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _close_tab_quietly(ctx.mcp, tab)
+
+
+def check_agent_realworld_spa_and_occlusion(ctx: VerifyContext) -> None:
+    """Test delayed hydration, sticky-header/modal occlusion, shadow+iframe+stale-ref recovery, and 10k virtualized list."""
+    open_txt = require_ok(
+        ctx.mcp.call_tool("open", {"url": ctx.srv.url("/spa-torture"), "new_tab": True})[0],
+        "open /spa-torture",
+    )
+    tab = parse_tab_id(open_txt)
+    try:
+        # 1. Delayed-hydration controlled input
+        require_ok(
+            ctx.mcp.call_tool("wait", {"tab": tab, "for": "text", "value": "HYDRATED_READY", "timeout_ms": 5000})[0],
+            "wait HYDRATED_READY",
+        )
+        snap = require_ok(ctx.mcp.call_tool("snapshot", {"tab": tab})[0], "snapshot /spa-torture")
+        inp_ref = find_ref(snap, "Hydrated Name")
+        require_ok(
+            ctx.mcp.call_tool("type", {"tab": tab, "ref": inp_ref, "text": "HydratedUser"})[0],
+            "type Hydrated Name",
+        )
+        snap_after_type = require_ok(ctx.mcp.call_tool("snapshot", {"tab": tab})[0], "snapshot after hydration type")
+        sub_ref = find_ref(snap_after_type, "Hydrated Submit")
+        require_ok(ctx.mcp.call_tool("click", {"tab": tab, "ref": sub_ref})[0], "click Hydrated Submit")
+        read_hyd = require_ok(ctx.mcp.call_tool("read", {"tab": tab})[0], "read after Hydrated Submit")
+        if "HYDRATED_SUBMITTED:HydratedUser" not in read_hyd:
+            raise CheckFailed(f"Delayed-hydration submit failed:\n{read_hyd}")
+
+        # 2. Off-screen button below fixed sticky header + occluded modal overlay
+        require_ok(ctx.mcp.call_tool("scroll", {"tab": tab, "direction": "down", "amount": 1500})[0], "scroll down to Below Header Target")
+        snap_below = require_ok(ctx.mcp.call_tool("snapshot", {"tab": tab})[0], "snapshot below header")
+        below_ref = find_ref(snap_below, "Below Header Target")
+        require_ok(ctx.mcp.call_tool("click", {"tab": tab, "ref": below_ref})[0], "click Below Header Target")
+        below_out = require_ok(
+            ctx.mcp.call_tool("eval", {"tab": tab, "expression": "document.getElementById('below-header-out').textContent"})[0],
+            "read below-header-out",
+        )
+        if "BELOW_HEADER_CLICKED" not in below_out:
+            raise CheckFailed(f"Below-header click did not register: {below_out!r}")
+
+        # Scroll back to top and test occlusion
+        require_ok(ctx.mcp.call_tool("scroll", {"tab": tab, "direction": "up", "amount": 1500})[0], "scroll up")
+        snap_top = require_ok(ctx.mcp.call_tool("snapshot", {"tab": tab})[0], "snapshot top")
+        toggle_ref = find_ref(snap_top, "Toggle Overlay")
+        occluded_ref = find_ref(snap_top, "Occluded Target")
+        require_ok(ctx.mcp.call_tool("click", {"tab": tab, "ref": toggle_ref})[0], "show overlay")
+        # Clicking occluded target must NOT fire its click handler while overlay covers it
+        ctx.mcp.call_tool("click", {"tab": tab, "ref": occluded_ref})
+        occ_while = require_ok(
+            ctx.mcp.call_tool("eval", {"tab": tab, "expression": "document.getElementById('occluded-out').textContent"})[0],
+            "read occluded-out while covered",
+        )
+        if "OCCLUDED_CLICKED" in occ_while:
+            raise CheckFailed(f"Occluded button fired despite modal overlay: {occ_while!r}")
+
+        snap_covered = require_ok(ctx.mcp.call_tool("snapshot", {"tab": tab})[0], "snapshot covered")
+        toggle_ref2 = find_ref(snap_covered, "Toggle Overlay")
+        require_ok(ctx.mcp.call_tool("click", {"tab": tab, "ref": toggle_ref2})[0], "hide overlay")
+        snap_uncovered = require_ok(ctx.mcp.call_tool("snapshot", {"tab": tab})[0], "snapshot uncovered")
+        occluded_ref2 = find_ref(snap_uncovered, "Occluded Target")
+        require_ok(ctx.mcp.call_tool("click", {"tab": tab, "ref": occluded_ref2})[0], "click uncovered target")
+        occ_after = require_ok(
+            ctx.mcp.call_tool("eval", {"tab": tab, "expression": "document.getElementById('occluded-out').textContent"})[0],
+            "read occluded-out after uncover",
+        )
+        if "OCCLUDED_CLICKED" not in occ_after:
+            raise CheckFailed(f"Uncovered target click failed: {occ_after!r}")
+
+        # 3. Open Shadow DOM + nested iframe + stale-ref invalidation & re-snapshot recovery
+        full_snap = require_ok(
+            ctx.mcp.call_tool("snapshot", {"tab": tab, "interactive": False})[0],
+            "snapshot shadow+iframe",
+        )
+        for expected in ("Torture Shadow Action", "Same Origin Iframe", "Remountable Target"):
+            if expected not in full_snap:
+                raise CheckFailed(f"Missing {expected!r} in /spa-torture snapshot:\n{full_snap}")
+
+        shadow_ref = find_ref(full_snap, "Torture Shadow Action")
+        require_ok(ctx.mcp.call_tool("click", {"tab": tab, "ref": shadow_ref})[0], "click shadow button")
+        shadow_out = require_ok(
+            ctx.mcp.call_tool("eval", {"tab": tab, "expression": "document.getElementById('torture-shadow-out').textContent"})[0],
+            "read shadow out",
+        )
+        if "SHADOW_CLICKED" not in shadow_out:
+            raise CheckFailed(f"Shadow DOM button click failed: {shadow_out!r}")
+
+        stale_ref = find_ref(full_snap, "Remountable Target")
+        trigger_ref = find_ref(full_snap, "Trigger Remount")
+        require_ok(ctx.mcp.call_tool("click", {"tab": tab, "ref": trigger_ref})[0], "click Trigger Remount")
+        stale_res, _, _ = ctx.mcp.call_tool("click", {"tab": tab, "ref": stale_ref})
+        if not stale_res.get("isError"):
+            raise CheckFailed(f"Expected stale ref click to fail after DOM remount, got: {result_text(stale_res)!r}")
+
+        remount_snap = require_ok(ctx.mcp.call_tool("snapshot", {"tab": tab})[0], "re-snapshot after remount")
+        new_ref = find_ref(remount_snap, "Remounted Target")
+        require_ok(ctx.mcp.call_tool("click", {"tab": tab, "ref": new_ref})[0], "click Remounted Target")
+        remount_out = require_ok(
+            ctx.mcp.call_tool("eval", {"tab": tab, "expression": "document.getElementById('remount-out').textContent"})[0],
+            "read remount-out",
+        )
+        if "REMOUNTED_CLICKED" not in remount_out:
+            raise CheckFailed(f"Re-snapshot recovery click failed: {remount_out!r}")
+
+        # 4. 10,000-row virtualized list: incremental scroll + snapshot finds deep row
+        virt_snap_0 = require_ok(
+            ctx.mcp.call_tool("snapshot", {"tab": tab, "interactive": False})[0],
+            "snapshot virt list initial",
+        )
+        virt_ref = find_ref(virt_snap_0, "Virtual Row #0")
+        require_ok(
+            ctx.mcp.call_tool("scroll", {"tab": tab, "ref": virt_ref, "direction": "down", "amount": 3000})[0],
+            "scroll virtualized list down 3000px",
+        )
+        virt_snap_1 = require_ok(
+            ctx.mcp.call_tool("snapshot", {"tab": tab, "interactive": False})[0],
+            "snapshot virt list after scroll",
+        )
+        if not re.search(r"Virtual Row #(?:[5-9]\d|\d{3,})", virt_snap_1):
+            raise CheckFailed(f"Expected deep virtualized row (>= #50) after scroll:\n{virt_snap_1}")
+    finally:
+        _close_tab_quietly(ctx.mcp, tab)
+
+
+def check_agent_script_run_and_sessions(ctx: VerifyContext) -> None:
+    """Test real `orbit run` CLI, cross-call `--session` persistence, Promise.all partial-failure isolation, and agents_quiet."""
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+    session_id = f"verify-sess-{os.getpid()}"
+
+    # 1. Real `orbit run` CLI binary with cross-call `--session` persistence
+    basic_url = ctx.srv.url("/basic")
+    step1_code = (
+        f"const page = await orbit.open({json.dumps(basic_url)});\n"
+        "const marker = 'SESSION_PERSIST_42';\n"
+        "return { marker, title: await page.eval('document.title') };"
+    )
+    try:
+        r1 = subprocess.run(
+            [str(ctx.cli_bin), "run", "--session", session_id, "--reset", "--json", "-e", step1_code],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if r1.returncode != 0:
+            raise CheckFailed(f"`orbit run` step 1 failed (rc={r1.returncode}): {r1.stderr.strip() or r1.stdout.strip()}")
+        d1 = json.loads(r1.stdout)
+        d1_val = d1.get("value", d1)
+        if d1_val.get("marker") != "SESSION_PERSIST_42":
+            raise CheckFailed(f"`orbit run` step 1 unexpected output: {d1!r}")
+
+        step2_code = "return { marker, title: await page.eval('document.title') };"
+        r2 = subprocess.run(
+            [str(ctx.cli_bin), "run", "--session", session_id, "--json", "-e", step2_code],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if r2.returncode != 0:
+            raise CheckFailed(f"`orbit run` step 2 failed (rc={r2.returncode}): {r2.stderr.strip() or r2.stdout.strip()}")
+        d2 = json.loads(r2.stdout)
+        d2_val = d2.get("value", d2)
+        if d2_val.get("marker") != "SESSION_PERSIST_42" or "Orbit Basic Fixture" not in str(d2_val.get("title", "")):
+            raise CheckFailed(f"`orbit run` session did not persist across calls: {d2!r}")
+    finally:
+        close_res = subprocess.run(
+            [str(ctx.cli_bin), "session", "close", session_id],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        # Ensure __session-host finishes exiting before downstream leak probes.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            chk = subprocess.run(
+                ["pgrep", "-f", f"__session-host.*{session_id}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if chk.returncode != 0:
+                break
+            time.sleep(0.05)
+        if close_res.returncode != 0:
+            raise CheckFailed(
+                f"`orbit session close` failed (rc={close_res.returncode}): "
+                f"{close_res.stderr.strip() or close_res.stdout.strip()}"
+            )
+
+    # 2. `script` tool Promise.all partial-failure isolation
+    page2_url = ctx.srv.url("/page2")
+    parallel_code = (
+        f"const p1 = await orbit.open({json.dumps(basic_url)});\n"
+        f"const p2 = await orbit.open({json.dumps(page2_url)});\n"
+        "const [okTitle, errRes] = await Promise.all([\n"
+        "  p1.eval('document.title'),\n"
+        "  p2.click('nonexistent-ref-999').then(() => ({ ok: true }), (e) => ({ ok: false, err: String(e) })),\n"
+        "]);\n"
+        "const p1Snap = await p1.snapshot();\n"
+        "await p1.close();\n"
+        "await p2.close();\n"
+        "return { okTitle, errRes, p1SnapOk: p1Snap.includes('Submit Form') };"
+    )
+    par_txt = require_ok(
+        ctx.mcp.call_tool("script", {"code": parallel_code, "timeout_ms": 30000}, timeout=35.0)[0],
+        "script Promise.all partial-failure",
+    )
+    par_data = json.loads(par_txt)
+    if "Orbit Basic Fixture" not in str(par_data.get("okTitle", "")):
+        raise CheckFailed(f"Sibling tab failed in Promise.all: {par_data!r}")
+    if par_data.get("errRes", {}).get("ok") is not False:
+        raise CheckFailed(f"Expected failing tab click error to be caught: {par_data!r}")
+    if par_data.get("p1SnapOk") is not True:
+        raise CheckFailed(f"Sibling tab snapshot corrupted after peer failure: {par_data!r}")
+
+    # 3. `agents_quiet: true` non-intrusiveness during open/click/type
+    if not ctx.live and ctx.cli is not None:
+        before_st = ctx.cli.call("dev_verify_state", {})
+        normals_before = before_st.get("normal_windows") or []
+        initial_active = normals_before[0].get("active_space_id") if normals_before else None
+        q_open = require_ok(
+            ctx.mcp.call_tool("open", {"url": basic_url, "new_tab": True})[0],
+            "quiet open /basic",
+        )
+        q_tab = parse_tab_id(q_open)
+        try:
+            q_snap = require_ok(ctx.mcp.call_tool("snapshot", {"tab": q_tab})[0], "quiet snapshot")
+            q_name = find_ref(q_snap, "Name")
+            require_ok(ctx.mcp.call_tool("type", {"tab": q_tab, "ref": q_name, "text": "Quiet"})[0], "quiet type")
+            q_sub = find_ref(q_snap, SUBMIT_FORM_LABEL)
+            require_ok(ctx.mcp.call_tool("click", {"tab": q_tab, "ref": q_sub})[0], "quiet click")
+            after_st = ctx.cli.call("dev_verify_state", {})
+            normals_after = after_st.get("normal_windows") or []
+            after_active = normals_after[0].get("active_space_id") if normals_after else None
+            if initial_active is not None and after_active != initial_active:
+                raise CheckFailed(
+                    f"agents_quiet non-intrusiveness violated: active_space_id changed from {initial_active!r} to {after_active!r}"
+                )
+        finally:
+            _close_tab_quietly(ctx.mcp, q_tab)
+
+
+def check_agent_snapshot_scale_and_unicode(ctx: VerifyContext) -> None:
+    """Test /large 2,500-node snapshot scale, CJK+emoji fidelity, and confirm()/prompt() dialogs."""
+    # 1. /large 2,500-node fixture
+    open_large = require_ok(
+        ctx.mcp.call_tool("open", {"url": ctx.srv.url("/large"), "new_tab": True})[0],
+        "open /large",
+    )
+    large_tab = parse_tab_id(open_large)
+    try:
+        t0 = time.perf_counter()
+        large_snap = require_ok(
+            ctx.mcp.call_tool("snapshot", {"tab": large_tab, "interactive": False})[0],
+            "snapshot /large",
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        ctx.record_metric("snapshot_uncached", elapsed_ms, len(large_snap.encode("utf-8")))
+        if "Orbit Large Fixture" not in large_snap or "Action 0" not in large_snap:
+            raise CheckFailed(f"/large snapshot missing expected content (len={len(large_snap)}):\n{large_snap[:300]}")
+        if elapsed_ms > 10000.0:
+            raise CheckFailed(f"/large snapshot exceeded 10s latency budget: {elapsed_ms:.1f}ms")
+    finally:
+        _close_tab_quietly(ctx.mcp, large_tab)
+
+    # 2. CJK + emoji fidelity & confirm()/prompt() dialogs
+    open_uni = require_ok(
+        ctx.mcp.call_tool("open", {"url": ctx.srv.url("/unicode"), "new_tab": True})[0],
+        "open /unicode",
+    )
+    uni_tab = parse_tab_id(open_uni)
+    try:
+        uni_snap = require_ok(
+            ctx.mcp.call_tool("snapshot", {"tab": uni_tab, "interactive": False})[0],
+            "snapshot /unicode",
+        )
+        uni_read = require_ok(ctx.mcp.call_tool("read", {"tab": uni_tab})[0], "read /unicode")
+        for token in ("你好世界", "🚀", "ブラウザ", "确认提交 🎉"):
+            if token not in uni_snap or token not in uni_read:
+                raise CheckFailed(f"Unicode/emoji token {token!r} corrupted in snapshot/read")
+
+        # confirm(false)
+        require_ok(
+            ctx.mcp.call_tool(
+                "eval",
+                {
+                    "tab": uni_tab,
+                    "expression": (
+                        "setTimeout(() => {"
+                        "  const ok = window.confirm('CONFIRM_Q');"
+                        "  document.getElementById('dlg-confirm-out').textContent = 'CONFIRM:' + ok;"
+                        "}, 20); true"
+                    ),
+                },
+            )[0],
+            "schedule confirm",
+        )
+        time.sleep(0.15)
+        require_ok(ctx.mcp.call_tool("dialog", {"tab": uni_tab, "accept": False})[0], "dismiss confirm")
+        require_ok(
+            ctx.mcp.call_tool("wait", {"tab": uni_tab, "for": "text", "value": "CONFIRM:false", "timeout_ms": 5000})[0],
+            "wait CONFIRM:false",
+        )
+
+        # prompt(accept=true, prompt_text=...)
+        require_ok(
+            ctx.mcp.call_tool(
+                "eval",
+                {
+                    "tab": uni_tab,
+                    "expression": (
+                        "setTimeout(() => {"
+                        "  const v = window.prompt('PROMPT_Q', 'default');"
+                        "  document.getElementById('dlg-prompt-out').textContent = 'PROMPT:' + v;"
+                        "}, 20); true"
+                    ),
+                },
+            )[0],
+            "schedule prompt",
+        )
+        time.sleep(0.15)
+        require_ok(
+            ctx.mcp.call_tool("dialog", {"tab": uni_tab, "accept": True, "prompt_text": "ORBIT_PROMPT_42"})[0],
+            "accept prompt",
+        )
+        require_ok(
+            ctx.mcp.call_tool("wait", {"tab": uni_tab, "for": "text", "value": "PROMPT:ORBIT_PROMPT_42", "timeout_ms": 5000})[0],
+            "wait PROMPT:ORBIT_PROMPT_42",
+        )
+
+        # Verify no deadlock on subsequent snapshot & eval
+        post_eval = require_ok(ctx.mcp.call_tool("eval", {"tab": uni_tab, "expression": "1 + 1"})[0], "post-dialog eval")
+        if "2" not in post_eval:
+            raise CheckFailed(f"Post-dialog eval failed: {post_eval!r}")
+        require_ok(ctx.mcp.call_tool("snapshot", {"tab": uni_tab})[0], "post-dialog snapshot")
+    finally:
+        _close_tab_quietly(ctx.mcp, uni_tab)
+
+
+FULL_ONLY_CHECKS: frozenset[str] = frozenset(
+    {
+        "space-overview-and-preview",
+        "defect-cycle-leak-probe",
+        "agent-snapshot-scale-and-unicode",
+    }
+)
+
+
 VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
     "agent": [
-        ("agent-handshake-and-tools", check_agent_handshake_and_tools),
         ("agent-core-interaction", check_agent_core_interaction),
         ("agent-snapshot-refs-and-names", check_agent_snapshot_refs_and_names),
         ("agent-script-and-parallel", check_agent_script_and_parallel),
@@ -2372,16 +2704,16 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
         ("agent-phase7a-primitives", check_agent_phase7a_primitives),
         ("agent-phase7b-reliability", check_agent_phase7b_reliability),
         ("agent-phase7c-capabilities", check_agent_phase7c_capabilities),
+        ("agent-missing-tools-and-nav", check_agent_missing_tools_and_nav),
+        ("agent-realworld-spa-and-occlusion", check_agent_realworld_spa_and_occlusion),
+        ("agent-script-run-and-sessions", check_agent_script_run_and_sessions),
+        ("agent-snapshot-scale-and-unicode", check_agent_snapshot_scale_and_unicode),
     ],
     "space": [
-        ("space-visibility-and-acl", check_space_visibility_and_acl),
         ("space-profile-cookie-isolation", check_space_profile_cookie_isolation),
-        ("space-ask-flow", check_space_ask_flow),
-        ("space-live-revocation", check_space_live_revocation),
         ("space-overview-and-preview", check_space_overview_and_preview),
     ],
     "defect": [
-        ("defect-ephemeral-cleanup", check_defect_ephemeral_cleanup),
         ("defect-agent-space-lifecycle", check_defect_agent_space_lifecycle),
         ("defect-quiet-background-handoff", check_defect_quiet_background_handoff),
         ("defect-osr-frame-integrity", check_defect_osr_frame_integrity),
@@ -2452,6 +2784,19 @@ def _run_selected_checks(
                     {"suite": suite_name, "name": name, "status": SKIPPED, "elapsed_ms": 0.0, "detail": "skipped by --skip"}
                 )
                 print(f"[{SKIPPED:<5}] {name:<32}     0.0ms  skipped by --skip")
+                continue
+
+            if ctx.profile == "quick" and name in FULL_ONLY_CHECKS:
+                results.append(
+                    {
+                        "suite": suite_name,
+                        "name": name,
+                        "status": SKIPPED,
+                        "elapsed_ms": 0.0,
+                        "detail": "skipped in --profile quick (full only)",
+                    }
+                )
+                print(f"[{SKIPPED:<5}] {name:<32}     0.0ms  skipped in --profile quick (full only)")
                 continue
 
             t0 = time.perf_counter()

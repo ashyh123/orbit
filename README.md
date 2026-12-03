@@ -246,8 +246,9 @@ taking focus. Pointing `HOME` at a scratch folder gives a throwaway profile.
 just test          # cargo test --workspace, and the Python tests
 just fmt-check     # cargo fmt --check (matches CI; excludes vendor/)
 just clippy        # cargo clippy --workspace --all-targets -- -D warnings
-just smoke         # runs the bundled app and checks it (runs automatically in GitHub CI; optional locally)
-just verify        # lightweight Agent E2E, Space & defect verification harness (needs a bundle; runs automatically in GitHub CI, optional locally; alias: `just test-agent`)
+just smoke         # runs the bundled app and checks it (local macOS gate; needs a bundle)
+just verify        # lightweight Agent E2E, Space & defect verification harness (local macOS gate; needs a bundle; alias: `just test-agent`)
+just eval          # local BYO-Agent eval pack (`scripts/agent_eval.py`; needs a bundle)
 ```
 
 The unit tests cover the pure logic: input translation, URL handling, profile
@@ -275,8 +276,8 @@ its macOS code is checked the same way with `-p xtask`.
 
 `scripts/smoke_test.py` needs only Python's standard library. It launches a bundle
 with a throwaway `HOME` and Downloads folder, serves a local test site, and drives
-pages over CDP through what the audit tried: links, downloads, dialogs, fullscreen,
-HTTP auth, permissions, codecs, error pages and a renderer crash.
+pages over CDP through links, downloads, fullscreen, HTTP auth and a renderer crash
+(media codec checks live separately in `scripts/codec_check.py`).
 
 It also checks what Orbit itself does around the pages, by two means. It runs
 commands from the command bar's table, the way the welcome page's buttons do,
@@ -291,13 +292,12 @@ The last checks kill the app, quit it and start it again, to see tabs come back.
 python3 scripts/smoke_test.py                       # the dev bundle
 python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app"
 python3 scripts/smoke_test.py --list
-python3 scripts/smoke_test.py --skip mailto         # mailto opens your Mail
 ```
 
 It prints a table and exits non-zero on a regression. Checks listed in
 `EXPECTED_FAILURES` show as `xfail`, never as a pass, and one that starts passing
 shows as `FIXED` until it is taken off the list. Results and logs go to
-`target/smoke`, and in CI they are uploaded as the `smoke-test` artifact.
+`target/smoke`.
 
 It cannot see Orbit's own chrome. gpui is not a CDP target, so a prompt is only
 noticed by the page getting shorter, and a toast or a panel window is invisible.

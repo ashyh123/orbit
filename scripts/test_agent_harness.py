@@ -72,6 +72,8 @@ class FixtureServerTests(unittest.TestCase):
                 "/visual-blue": "VISUAL_BLUE",
                 "/cache-mutate": "Mutate DOM",
                 "/snapshot-refs": "Deep Action",
+                "/spa-torture": "SPA Torture Fixture",
+                "/unicode": "你好世界 🚀 Orbit ブラウザ",
             }
             for route, marker in routes.items():
                 with opener.open(srv.url(route), timeout=5) as resp:
@@ -235,9 +237,19 @@ class OrbitAppRunnerTests(unittest.TestCase):
     def test_startup_failure_cleans_up_log_and_scratch(self) -> None:
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="orbit-runner-test-"))
         try:
-            bundle = self._make_dummy_bundle(tmp, "#!/bin/sh\necho 'failing fast'\nexit 7\n")
+            bundle = self._make_dummy_bundle(
+                tmp, "#!/bin/sh\necho \"args:$*\"\necho 'failing fast'\nexit 7\n"
+            )
             out_dir = tmp / "out"
-            runner = OrbitAppRunner(bundle, out_dir)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "http_proxy": "http://127.0.0.1:7890",
+                    "HTTPS_PROXY": "http://127.0.0.1:7890",
+                    "ALL_PROXY": "socks5://127.0.0.1:7890",
+                },
+            ):
+                runner = OrbitAppRunner(bundle, out_dir)
             # log_file must NOT be opened in __init__
             self.assertIsNone(runner.log_file)
             # CLI socket must be configured beside agent socket and <= 103 bytes
@@ -245,6 +257,8 @@ class OrbitAppRunnerTests(unittest.TestCase):
             self.assertLessEqual(len(str(runner.cli_sock_path).encode("utf-8")), 103)
             self.assertEqual(runner.env["ORBIT_DEV_CLI_SOCKET"], str(runner.cli_sock_path))
             self.assertEqual(runner.cli_env()["ORBIT_DEV_CLI_SOCKET"], str(runner.cli_sock_path))
+            for var in ("http_proxy", "HTTPS_PROXY", "ALL_PROXY"):
+                self.assertNotIn(var, runner.env)
 
             scratch_path = runner.scratch
             self.assertTrue(scratch_path.exists())
@@ -255,7 +269,9 @@ class OrbitAppRunnerTests(unittest.TestCase):
             self.assertIsNone(runner.proc)
             self.assertIsNone(runner.log_file)
             self.assertFalse(scratch_path.exists())
-            self.assertIn("failing fast", (out_dir / "app.log").read_text(encoding="utf-8"))
+            log_text = (out_dir / "app.log").read_text(encoding="utf-8")
+            self.assertIn("args:--no-proxy-server", log_text)
+            self.assertIn("failing fast", log_text)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -479,12 +495,8 @@ class VerifyHelpersTests(unittest.TestCase):
 
         seeds = default_seed_files()
         ui_prefs = json.loads(seeds["ui-preferences.json"])
-        access = json.loads(seeds["agent-access.json"])
-        self.assertEqual(len(ui_prefs["spaces"]), 4)
-        self.assertEqual(access["spaces"]["1"], "allowed")
-        self.assertEqual(access["spaces"]["2"], "allowed")
-        self.assertEqual(access["spaces"]["3"], "none")
-        self.assertEqual(access["spaces"]["4"], "ask")
+        self.assertNotIn("agent-access.json", seeds)
+        self.assertEqual([s["name"] for s in ui_prefs["spaces"]], ["Personal", "Work", "Private"])
 
 
 class McpToolParityTests(unittest.TestCase):
@@ -741,14 +753,21 @@ class UnrestrictedVerifyContractTests(unittest.TestCase):
         self.assertNotIn("Browser.close", methods)
         self.assertEqual(methods, ["Browser.getVersion", "Page.getNavigationHistory", "InvalidNoDot"])
 
-    def test_space_visibility_checks_all_four_spaces_including_private(self) -> None:
+    def test_space_visibility_checks_seeded_spaces_including_private(self) -> None:
         switched: list[str] = []
+        read_queue = [
+            "COOKIE_VAL=personal_tok",
+            "COOKIE_VAL=NONE",
+            "COOKIE_VAL=work_tok",
+            "COOKIE_VAL=personal_tok",
+            "COOKIE_VAL=NONE",
+        ]
 
         class _FakeMcp:
             def call_tool(self, name: str, arguments=None, timeout=None):
                 if name == "spaces":
                     return {
-                        "content": [{"type": "text", "text": "Agents\nPersonal\nWork\nPrivate\nGuarded"}]
+                        "content": [{"type": "text", "text": "Agents\nPersonal\nWork\nPrivate"}]
                     }, 1.0, 10
                 if name == "switch_space":
                     space = (arguments or {}).get("space")
@@ -756,6 +775,10 @@ class UnrestrictedVerifyContractTests(unittest.TestCase):
                     if space == "nonexistent-verify-space":
                         return {"isError": True, "content": [{"type": "text", "text": "not found"}]}, 1.0, 10
                     return {"content": [{"type": "text", "text": f"switched to {space}"}]}, 1.0, 10
+                if name == "open":
+                    return {"content": [{"type": "text", "text": "Opened tab w1-t9"}]}, 1.0, 10
+                if name == "read":
+                    return {"content": [{"type": "text", "text": read_queue.pop(0)}]}, 1.0, 10
                 return {"content": [{"type": "text", "text": "ok"}]}, 1.0, 10
 
         class _FakeSrv:
@@ -764,9 +787,62 @@ class UnrestrictedVerifyContractTests(unittest.TestCase):
 
         ctx = mock.Mock(mcp=_FakeMcp(), srv=_FakeSrv(), live=False)
         with mock.patch.object(harness_verify, "ensure_tab", return_value="w1-t1"):
-            harness_verify.check_space_visibility_and_acl(ctx)
+            harness_verify.check_space_profile_cookie_isolation(ctx)
         self.assertIn("Private", switched)
         self.assertIn("Agents", switched)
+
+    def test_quick_vs_full_profile_filtering_and_phase2_registration(self) -> None:
+        agent_names = [name for name, _ in harness_verify.VERIFY_SUITES["agent"]]
+        for expected in (
+            "agent-missing-tools-and-nav",
+            "agent-realworld-spa-and-occlusion",
+            "agent-script-run-and-sessions",
+            "agent-snapshot-scale-and-unicode",
+        ):
+            self.assertIn(expected, agent_names)
+
+        for legacy in (
+            "agent-handshake-and-tools",
+            "space-visibility-and-acl",
+            "space-ask-flow",
+            "space-live-revocation",
+            "defect-ephemeral-cleanup",
+        ):
+            all_names = [
+                name
+                for checks in harness_verify.VERIFY_SUITES.values()
+                for name, _ in checks
+            ]
+            self.assertNotIn(legacy, all_names)
+
+        executed: list[str] = []
+        fake_suites = {
+            "agent": [
+                ("agent-core-interaction", lambda _ctx: executed.append("core")),
+                ("agent-snapshot-scale-and-unicode", lambda _ctx: executed.append("scale")),
+            ],
+            "space": [
+                ("space-overview-and-preview", lambda _ctx: executed.append("overview")),
+            ],
+        }
+        with mock.patch.object(harness_verify, "VERIFY_SUITES", fake_suites), mock.patch("builtins.print"):
+            quick_ctx = mock.Mock(profile="quick")
+            quick_res = harness_verify._run_selected_checks(
+                quick_ctx, ["agent", "space"], set(), set(), verbose=False
+            )
+            self.assertEqual(executed, ["core"])
+            by_name = {r["name"]: r for r in quick_res}
+            self.assertEqual(by_name["agent-core-interaction"]["status"], harness_verify.OK)
+            self.assertEqual(by_name["agent-snapshot-scale-and-unicode"]["status"], harness_verify.SKIPPED)
+            self.assertEqual(by_name["space-overview-and-preview"]["status"], harness_verify.SKIPPED)
+
+            executed.clear()
+            full_ctx = mock.Mock(profile="full")
+            full_res = harness_verify._run_selected_checks(
+                full_ctx, ["agent", "space"], set(), set(), verbose=False
+            )
+            self.assertEqual(executed, ["core", "scale", "overview"])
+            self.assertTrue(all(r["status"] == harness_verify.OK for r in full_res))
 
 
 if __name__ == "__main__":

@@ -903,6 +903,140 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
+        if path == "/spa-torture":
+            body = _html_page(
+                "Orbit SPA Torture Fixture",
+                """
+                <header id="sticky-hdr" style="position:fixed; top:0; left:0; right:0; height:64px; z-index:1000; background:#111; color:#fff; display:flex; align-items:center; padding:0 16px;">
+                  Sticky Header
+                </header>
+                <main style="margin-top:80px;">
+                  <h1>SPA Torture Fixture</h1>
+
+                  <section id="hydration-sec">
+                    <span id="hydration-status">HYDRATING</span>
+                    <input id="hydrated-input" type="text" aria-label="Hydrated Name" />
+                    <button id="hydrated-submit" type="button" disabled>Hydrated Submit</button>
+                    <div id="hydrated-out">HYDRATED_IDLE</div>
+                  </section>
+
+                  <section id="occlusion-sec" style="margin:16px 0;">
+                    <button id="toggle-overlay-btn" type="button">Toggle Overlay</button>
+                    <div id="occluded-wrap" style="position:relative; display:inline-block; padding:8px;">
+                      <button id="occluded-btn" type="button">Occluded Target</button>
+                      <div id="modal-overlay" style="position:absolute; inset:0; z-index:10; display:none; background:rgba(0,0,0,0.5); color:#fff; align-items:center; justify-content:center;">
+                        Modal Overlay
+                      </div>
+                    </div>
+                    <span id="occluded-out">OCCLUDED_IDLE</span>
+                  </section>
+
+                  <section id="shadow-remount-sec" style="margin:16px 0;">
+                    <div id="torture-shadow-host"></div>
+                    <span id="torture-shadow-out"></span>
+                    <iframe id="torture-iframe" src="/iframe-inner" width="320" height="80"></iframe>
+                    <div id="remount-zone">
+                      <button id="remount-btn" type="button">Remountable Target</button>
+                    </div>
+                    <button id="trigger-remount" type="button">Trigger Remount</button>
+                    <span id="remount-out"></span>
+                  </section>
+
+                  <section id="virt-sec" style="margin:16px 0;">
+                    <div id="virt-list" tabindex="0" role="region" aria-label="Virtualized List"
+                         style="height:240px; overflow-y:auto; border:1px solid #999; position:relative;">
+                      <div id="virt-spacer" style="height:300000px; position:relative;">
+                        <div id="virt-items" style="position:absolute; top:0; left:0; right:0;"></div>
+                      </div>
+                    </div>
+                  </section>
+
+                  <div style="margin-top:900px; padding-bottom:120px;">
+                    <button id="below-header-btn" type="button">Below Header Target</button>
+                    <span id="below-header-out"></span>
+                  </div>
+                </main>
+                <script>
+                  setTimeout(() => {
+                    const inp = document.getElementById('hydrated-input');
+                    const sub = document.getElementById('hydrated-submit');
+                    const out = document.getElementById('hydrated-out');
+                    const st = document.getElementById('hydration-status');
+                    inp.addEventListener('input', () => {
+                      sub.disabled = inp.value.trim().length === 0;
+                    });
+                    sub.addEventListener('click', () => {
+                      out.textContent = 'HYDRATED_SUBMITTED:' + inp.value;
+                    });
+                    st.textContent = 'HYDRATED_READY';
+                  }, 250);
+
+                  const overlay = document.getElementById('modal-overlay');
+                  document.getElementById('toggle-overlay-btn').addEventListener('click', () => {
+                    overlay.style.display = overlay.style.display === 'none' ? 'flex' : 'none';
+                  });
+                  document.getElementById('occluded-btn').addEventListener('click', () => {
+                    document.getElementById('occluded-out').textContent = 'OCCLUDED_CLICKED';
+                  });
+
+                  const shHost = document.getElementById('torture-shadow-host');
+                  const shRoot = shHost.attachShadow({ mode: 'open' });
+                  shRoot.innerHTML = '<button id="torture-shadow-btn" type="button">Torture Shadow Action</button>';
+                  shRoot.getElementById('torture-shadow-btn').addEventListener('click', () => {
+                    document.getElementById('torture-shadow-out').textContent = 'SHADOW_CLICKED';
+                  });
+
+                  document.getElementById('trigger-remount').addEventListener('click', () => {
+                    const zone = document.getElementById('remount-zone');
+                    zone.innerHTML = '<button id="remount-btn-2" type="button">Remounted Target</button>';
+                    document.getElementById('remount-btn-2').addEventListener('click', () => {
+                      document.getElementById('remount-out').textContent = 'REMOUNTED_CLICKED';
+                    });
+                  });
+
+                  document.getElementById('below-header-btn').addEventListener('click', () => {
+                    document.getElementById('below-header-out').textContent = 'BELOW_HEADER_CLICKED';
+                  });
+
+                  const virtList = document.getElementById('virt-list');
+                  const virtItems = document.getElementById('virt-items');
+                  const ROW_H = 30;
+                  const TOTAL_ROWS = 10000;
+                  function renderVirt() {
+                    const start = Math.max(0, Math.floor(virtList.scrollTop / ROW_H));
+                    const end = Math.min(TOTAL_ROWS, start + 12);
+                    virtItems.style.top = (start * ROW_H) + 'px';
+                    let html = '';
+                    for (let i = start; i < end; i++) {
+                      html += '<button type="button" style="display:block;height:30px;line-height:30px;">Virtual Row #' + i + '</button>';
+                    }
+                    virtItems.innerHTML = html;
+                  }
+                  virtList.addEventListener('scroll', renderVirt);
+                  renderVirt();
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/unicode":
+            body = _html_page(
+                "Orbit Unicode & Dialog Fixture",
+                """
+                <h1>Unicode &amp; Dialogs</h1>
+                <p id="uni-text">你好世界 🚀 Orbit ブラウザ — café</p>
+                <button id="uni-btn" type="button" onclick="document.getElementById('uni-out').textContent='UNI_OK'">
+                  确认提交 🎉
+                </button>
+                <div id="uni-out">UNI_IDLE</div>
+                <div id="dlg-confirm-out">CONFIRM_IDLE</div>
+                <div id="dlg-prompt-out">PROMPT_IDLE</div>
+                """,
+            )
+            self._send(body)
+            return
+
         self._send(b"Not Found", content_type=TEXT_CONTENT_TYPE, status=404)
 
     def do_POST(self) -> None:  # noqa: N802

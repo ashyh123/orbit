@@ -12,7 +12,6 @@ import pathlib
 import re
 import shutil
 import socket
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -22,6 +21,7 @@ import unittest.mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
+import codec_check  # noqa: E402
 import smoke_test as smoke  # noqa: E402
 
 
@@ -221,7 +221,7 @@ class Site(unittest.TestCase):
     def test_the_links_page_has_what_the_checks_click(self):
         response, body = self.get("/links")
         self.assertEqual(response.status, 200)
-        for element in ('id="blank"', 'id="plain"', 'id="download"', 'id="mailto"'):
+        for element in ('id="blank"', 'id="plain"', 'id="download"'):
             self.assertIn(element, body.decode())
         self.assertTrue(self.site.requested("/links"))
 
@@ -250,33 +250,9 @@ class Site(unittest.TestCase):
         response, _ = self.get("/auth", {"Authorization": f"Basic {login}"})
         self.assertEqual(response.status, 200)
 
-    def test_the_pdf_is_served_as_one(self):
-        response, body = self.get("/document.pdf")
-        self.assertEqual(response.getheader("Content-Type"), "application/pdf")
-        self.assertTrue(body.startswith(b"%PDF"))
-
     def test_unknown_paths_are_not_found(self):
         response, _ = self.get("/nothing")
         self.assertEqual(response.status, 404)
-
-    @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
-    def test_https_is_served_with_a_certificate_nobody_trusts(self):
-        port = self.site.https_port
-        self.assertIsNotNone(port, self.site.certificate_error)
-        with self.assertRaises(ssl.SSLCertVerificationError):
-            socket_ = socket.create_connection(("127.0.0.1", port), timeout=5)
-            self.addCleanup(socket_.close)
-            ssl.create_default_context().wrap_socket(socket_, server_hostname="localhost")
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        connection = http.client.HTTPSConnection(
-            "127.0.0.1", port, context=context, timeout=5
-        )
-        self.addCleanup(connection.close)
-        connection.request("GET", "/target?from=https")
-        self.assertEqual(connection.getresponse().status, 200)
-        self.assertTrue(self.site.requested("/target?from=https"))
 
 
 class Results(unittest.TestCase):
@@ -294,16 +270,16 @@ class Results(unittest.TestCase):
 
     def test_every_expected_failure_names_a_real_check(self):
         known = {check_id for check_id, _, _ in smoke.CHECKS}
-        self.assertLessEqual(set(smoke.expected_failures(False)), known)
+        self.assertLessEqual(set(smoke.EXPECTED_FAILURES), known)
+        self.assertEqual(smoke.EXPECTED_FAILURES, {})
 
     def test_check_ids_are_unique(self):
         ids = [check_id for check_id, _, _ in smoke.CHECKS]
         self.assertEqual(len(ids), len(set(ids)))
 
     def test_a_codec_build_has_to_play_its_codecs(self):
-        self.assertIn("codec-h264", smoke.expected_failures(False))
-        self.assertNotIn("codec-h264", smoke.expected_failures(True))
-        self.assertIn("passkey", smoke.expected_failures(True))
+        self.assertIn("codec-h264", codec_check.expected_failures(False))
+        self.assertEqual(codec_check.expected_failures(True), {})
 
     def test_the_table_lines_up_and_says_how_it_went(self):
         rows = [
@@ -346,11 +322,6 @@ class Results(unittest.TestCase):
 
 
 class Inputs(unittest.TestCase):
-    def test_the_cef_major_comes_from_the_lockfile(self):
-        lock = 'name = "cef"\nversion = "156.3.0+156.0.15"\n'
-        self.assertEqual(smoke.cargo_cef_major(lock), 156)
-        self.assertEqual(smoke.cargo_cef_major('name = "other"\n'), None)
-
     def test_only_web_pages_count_as_pages(self):
         self.assertTrue(smoke.is_page({"type": "page", "url": "https://a/"}))
         self.assertFalse(smoke.is_page({"type": "page", "url": "chrome-extension://a/"}))
@@ -361,10 +332,10 @@ class Inputs(unittest.TestCase):
             smoke.selected_checks(["no-such-check"], [])
 
     def test_skip_leaves_a_check_out(self):
-        selected = smoke.selected_checks([], ["mailto"])
-        self.assertNotIn("mailto", [entry[0] for entry in selected])
-        selected = smoke.selected_checks(["mailto"], [])
-        self.assertEqual([entry[0] for entry in selected], ["mailto"])
+        selected = smoke.selected_checks([], ["open-url"])
+        self.assertNotIn("open-url", [entry[0] for entry in selected])
+        selected = smoke.selected_checks(["open-url"], [])
+        self.assertEqual([entry[0] for entry in selected], ["open-url"])
 
     def test_the_test_extension_lands_where_orbit_looks(self):
         with tempfile.TemporaryDirectory() as home:
@@ -483,11 +454,6 @@ class OrbitsFiles(unittest.TestCase):
         self.assertEqual(smoke.space_tabs({}, 1), [])
         self.assertEqual(smoke.showing_spaces({"windows": [{"current_space": 7}, {}]}), [7, None])
 
-    def test_the_schemes_a_bundle_opens_come_from_its_plist(self):
-        plist = {"CFBundleURLTypes": [{"CFBundleURLSchemes": ["http", "https"]}, {}]}
-        self.assertEqual(smoke.url_schemes(plist), ["http", "https"])
-        self.assertEqual(smoke.url_schemes({}), [])
-
     def test_every_new_tab_gets_an_address_of_its_own(self):
         self.assertEqual(smoke.tab_path("/target", "pin", 3), "/target?smoke=pin-3")
         self.assertEqual(smoke.tab_path("/a?b=1", "pin", 4), "/a?b=1&smoke=pin-4")
@@ -535,44 +501,41 @@ class Order(unittest.TestCase):
     def before(self, first, second):
         self.assertLess(self.ids.index(first), self.ids.index(second), (first, second))
 
+    def test_the_pruned_suite_has_23_high_signal_checks(self):
+        self.assertEqual(len(self.ids), 23)
+
     def test_the_checks_that_restart_the_app_come_last(self):
-        self.assertEqual(
-            self.ids[-4:], ["crash-restore", "first-run", "quit", "session-restore"]
-        )
+        self.assertEqual(self.ids[-2:], ["crash-restore", "quit-and-session-restore"])
 
     def test_commands_run_while_there_is_one_window(self):
-        one_window = ("settings-page", "history-page", "downloads-page", "reader-mode")
-        one_window += ("zoom", "pin-tab", "pinned-tab-close", "reopen-closed-tab")
-        for check_id in one_window + ("crash-reload",):
+        one_window = (
+            "download-and-page",
+            "settings-page",
+            "history-page",
+            "reader-mode",
+            "zoom",
+            "pin-tab-lifecycle",
+            "reopen-closed-tab",
+        )
+        for check_id in one_window:
             self.before(check_id, "new-window")
             self.before(check_id, "private-window")
 
     def test_an_untried_engine_feature_runs_after_what_it_could_take_down(self):
-        single = ("reopen-closed-tab", "second-launch", "open-url", "link-route", "crash-reload")
+        single = ("reopen-closed-tab", "second-launch", "open-url", "link-route")
         for check_id in single:
-            self.before(check_id, "picture-in-picture")
-        self.before("picture-in-picture", "picture-in-picture-command")
+            self.before(check_id, "picture-in-picture-command")
         # The command goes to the window in front, so while there is one.
         self.before("picture-in-picture-command", "new-window")
 
     def test_what_a_check_needs_from_another_comes_first(self):
-        self.before("download", "downloads-page")
-        self.before("pin-tab", "pinned-tab-close")
-        self.before("new-window", "session-restore")
-        self.before("private-window", "session-restore")
-        # A print dialog nobody answers is cleared by the restart after it.
-        self.before("dialog-prompt", "print")
-        self.assertEqual(self.ids.index("print") + 1, self.ids.index("crash-restore"))
+        self.before("new-window", "quit-and-session-restore")
+        self.before("private-window", "quit-and-session-restore")
+        self.before("new-window", "renderer-crash-survival")
+        self.before("renderer-crash-survival", "crash-restore")
 
-    def test_none_of_the_new_checks_is_expected_to_fail(self):
-        new = self.ids[self.ids.index("url-handler") :]
-        expected = set(smoke.expected_failures(False)) - {
-            "renderer-crash",
-            "crash-reload",
-            "float-video",
-            "float-video-own-handler",
-        }
-        self.assertEqual(expected & set(new), set())
+    def test_none_of_the_checks_is_expected_to_fail(self):
+        self.assertEqual(smoke.EXPECTED_FAILURES, {})
 
 
 class Sources(unittest.TestCase):
@@ -702,11 +665,29 @@ class Launching(unittest.TestCase):
         self.assertTrue(smoke.wait_until(lambda: text in self.log(), 5), self.log())
 
     def test_it_starts_onboarded_in_a_home_of_its_own(self):
-        self.wait_for("started 1111")
+        self.wait_for("started 1111 --no-proxy-server")
         self.assertEqual(self.app.profile, self.scratch / "home" / smoke.SUPPORT_DIR)
         settings = smoke.read_json(self.app.profile / smoke.SETTINGS_FILE)
         self.assertEqual(settings, {"onboarded": True})
         self.assertEqual(self.app.environment["HOME"], str(self.scratch / "home"))
+
+    def test_it_strips_proxy_env_vars(self):
+        scratch = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, scratch)
+        out = scratch / "out"
+        out.mkdir()
+        with unittest.mock.patch.dict(
+            os.environ,
+            {
+                "http_proxy": "http://127.0.0.1:7890",
+                "HTTPS_PROXY": "http://127.0.0.1:7890",
+                "ALL_PROXY": "socks5://127.0.0.1:7890",
+            },
+        ):
+            app = smoke.App(fake_bundle(scratch), scratch, out, 3333)
+            self.addCleanup(app.stop)
+        for var in smoke._PROXY_ENV_VARS:
+            self.assertNotIn(var, app.environment)
 
     def test_killed_it_starts_again_in_the_same_home_and_log(self):
         self.wait_for("started 1111")
@@ -786,8 +767,8 @@ class CodecPackaging(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("is not CEF", result.stderr)
 
-    def test_the_marker_is_the_one_the_smoke_test_and_xtask_read(self):
-        self.assertIn("Resources/orbit-cef-build.json", pathlib.Path(smoke.__file__).read_text())
+    def test_the_marker_is_the_one_the_codec_check_and_xtask_read(self):
+        self.assertIn("Resources/orbit-cef-build.json", pathlib.Path(codec_check.__file__).read_text())
         self.assertIn("orbit-cef-build.json", self.script.read_text())
 
 

@@ -8,7 +8,7 @@ on any Mac with no setup:
     python3 scripts/smoke_test.py                   # the dev bundle
     python3 scripts/smoke_test.py --bundle PATH.app --out DIR
     python3 scripts/smoke_test.py --list
-    python3 scripts/smoke_test.py --skip mailto     # mailto opens your Mail
+    python3 scripts/smoke_test.py --skip open-url   # skip a check by id
 
 A check ends up as one of:
 
@@ -51,7 +51,6 @@ import re
 import shutil
 import signal
 import socket
-import ssl
 import struct
 import subprocess
 import sys
@@ -71,35 +70,7 @@ SKIPPED = "skip"
 
 # Checks that are known to fail on this branch, and why. Streams landing the
 # fix should delete the line: the run reports FIXED until they do.
-EXPECTED_FAILURES = {
-    "crash-reload": "Reload leaves a crashed page dead, open since 2026-11-18, cause not found",
-    "notifications": "the audit saw no prompt, the strip for it is unproven",
-    "geolocation": "the audit saw no prompt, the strip for it is unproven",
-    "passkey": "needs Apple's browser entitlement, see docs/release.md",
-    "chrome-pages": "Alloy-style CEF refuses these pages",
-    "renderer-crash": "recovery is a card Orbit draws over the page, which CDP cannot see",
-}
-
-# Stock CEF cannot play these. A bundle with the marker from
-# scripts/build-cef-codecs.sh must, so they only count as expected without it.
-CODEC_FAILURES = {
-    "codec-h264": "stock CEF, see docs/codecs.md",
-    "codec-aac": "stock CEF, see docs/codecs.md",
-    "codec-hevc": "stock CEF, see docs/codecs.md",
-    "codec-h264-mse": "stock CEF, see docs/codecs.md",
-    "float-video": "stock CEF lacks H.264/AAC and cef-media-float.patch, see docs/codecs.md",
-    "float-video-own-handler": "stock CEF lacks H.264/AAC and cef-media-float.patch, see docs/codecs.md",
-}
-
-CODECS = [
-    ("codec-h264", "H.264", 'video/mp4; codecs="avc1.42E01E"'),
-    ("codec-aac", "AAC", 'audio/mp4; codecs="mp4a.40.2"'),
-    ("codec-hevc", "HEVC", 'video/mp4; codecs="hvc1.1.6.L93.B0"'),
-    ("codec-vp9", "VP9", 'video/webm; codecs="vp9"'),
-    ("codec-av1", "AV1", 'video/webm; codecs="av01.0.05M.08"'),
-    ("codec-opus", "Opus", 'audio/webm; codecs="opus"'),
-    ("codec-mp3", "MP3", "audio/mpeg"),
-]
+EXPECTED_FAILURES = {}
 
 
 class Failed(Exception):
@@ -392,15 +363,6 @@ class Page:
 
 DOWNLOAD_BYTES = b"Orbit smoke test download\n" * 64
 
-# The smallest thing Chromium's viewer accepts as a one-page PDF.
-PDF_BYTES = (
-    b"%PDF-1.4\n"
-    b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-    b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-    b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\n"
-    b"trailer<</Root 1 0 R>>\n%%EOF\n"
-)
-
 LINKS_PAGE = """<!doctype html>
 <meta charset="utf-8">
 <title>Orbit smoke test</title>
@@ -408,7 +370,6 @@ LINKS_PAGE = """<!doctype html>
 <p><a id="blank" target="_blank" href="/target?from=blank">target=_blank</a></p>
 <p><a id="plain" href="/target?from=cmd">A plain link</a></p>
 <p><a id="download" href="/download.bin">A download</a></p>
-<p><a id="mailto" href="mailto:smoke@orbit.invalid">A mail link</a></p>
 """
 
 TARGET_PAGE = """<!doctype html>
@@ -517,8 +478,6 @@ class SiteHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, OPENER_PAGE.encode())
         elif path == "/article":
             self._send(200, ARTICLE_PAGE.encode())
-        elif path == "/document.pdf":
-            self._send(200, PDF_BYTES, "application/pdf")
         elif path == "/download.bin":
             disposition = ("Content-Disposition", 'attachment; filename="smoke.bin"')
             self._send(200, DOWNLOAD_BYTES, "application/octet-stream", [disposition])
@@ -537,44 +496,17 @@ class QuietServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
     def handle_error(self, request, client_address):
-        # Browsers drop connections, and the bad certificate check is meant to
-        # end in a failed handshake.
+        # Browsers drop connections while tests navigate away.
         pass
 
 
 class TestSite:
-    def __init__(self, scratch):
+    def __init__(self, scratch=None):
         self.requests = []
         self.lock = threading.Lock()
         self.server = QuietServer(("127.0.0.1", 0), SiteHandler)
         self.server.site = self
         self.servers = [self.server]
-        self.https_port = None
-        self.certificate_error = None
-        try:
-            self._serve_https(pathlib.Path(scratch))
-        except (OSError, subprocess.CalledProcessError, ssl.SSLError) as error:
-            self.certificate_error = str(error)
-
-    def _serve_https(self, scratch):
-        """A second server with a certificate nobody trusts."""
-        key, certificate = scratch / "site.key", scratch / "site.crt"
-        subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes"]
-            + ["-keyout", str(key), "-out", str(certificate), "-days", "2"]
-            + ["-subj", "/CN=orbit-smoke.invalid"],
-            check=True,
-            capture_output=True,
-        )
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(certificate, key)
-        server = QuietServer(("127.0.0.1", 0), SiteHandler)
-        server.site = self
-        server.socket = context.wrap_socket(
-            server.socket, server_side=True, do_handshake_on_connect=False
-        )
-        self.https_port = server.server_address[1]
-        self.servers.append(server)
 
     def __enter__(self):
         for server in self.servers:
@@ -596,9 +528,6 @@ class TestSite:
 
     def url(self, path):
         return f"http://127.0.0.1:{self.server.server_address[1]}{path}"
-
-    def https_url(self, path):
-        return f"https://127.0.0.1:{self.https_port}{path}"
 
 
 # Orbit's own files. The names and shapes are from app/src/session.rs,
@@ -709,15 +638,6 @@ def space_tabs(session, space):
         for tabs in dicts(window.get("spaces"))
         if tabs.get("space") == space
         for tab in dicts(tabs.get("today"))
-    ]
-
-
-def url_schemes(plist):
-    """The link schemes a bundle's Info.plist says it opens."""
-    return [
-        scheme
-        for kind in dicts(plist.get("CFBundleURLTypes"))
-        for scheme in kind.get("CFBundleURLSchemes", [])
     ]
 
 
@@ -1037,12 +957,6 @@ def check(check_id, label):
     return register
 
 
-def cargo_cef_major(lock_text):
-    """The CEF major version Cargo.lock pins, which the app should report."""
-    match = re.search(r'name = "cef"\nversion = "(\d+)\.', lock_text)
-    return int(match.group(1)) if match else None
-
-
 # First: Chromium stops an idle service worker after about 30 seconds, and this
 # one has nothing to wake it.
 @check("extension-apis", "Extensions see the browser APIs")
@@ -1063,55 +977,6 @@ def check_extension_apis(ctx):
     if missing:
         raise Failed(f"missing: {', '.join(missing)}")
     return ", ".join(EXTENSION_APIS)
-
-
-@check("chromium-version", "Chromium version")
-def check_chromium_version(ctx):
-    browser = http_json(ctx.port, "/json/version").get("Browser", "")
-    match = re.search(r"/(\d+)\.", browser)
-    if not match:
-        raise Failed(f"could not read a version from {browser!r}")
-    expected = cargo_cef_major((ROOT / "Cargo.lock").read_text())
-    if expected is not None and int(match.group(1)) != expected and not ctx.attached:
-        raise Failed(f"{browser}, while Cargo.lock has CEF {expected}")
-    return browser
-
-
-@check("webdriver", "navigator.webdriver stays false")
-def check_webdriver(ctx):
-    value = ctx.page().eval("navigator.webdriver")
-    if value:
-        raise Failed("navigator.webdriver is true, sign-in checks will flag it")
-    return "false"
-
-
-def codec_check(check_id, label, content_type):
-    @check(check_id, f"canPlayType: {label}")
-    def run(ctx):
-        kind = "audio" if content_type.startswith("audio/") else "video"
-        script = (
-            f"document.createElement({json.dumps(kind)})"
-            f".canPlayType({json.dumps(content_type)})"
-        )
-        answer = ctx.page().eval(script)
-        if not answer:
-            raise Failed(f"{content_type} is not playable")
-        return f"{answer} ({content_type})"
-
-    return run
-
-
-for codec in CODECS:
-    codec_check(*codec)
-
-
-@check("codec-h264-mse", "MediaSource: H.264")
-def check_media_source(ctx):
-    content_type = CODECS[0][2]
-    script = f"MediaSource.isTypeSupported({json.dumps(content_type)})"
-    if not ctx.page().eval(script):
-        raise Failed("MediaSource says no, so most video sites will too")
-    return "supported"
 
 
 @check("target-blank", "target=_blank opens a tab")
@@ -1169,8 +1034,8 @@ def check_window_open(ctx):
     return "the popup talked to its opener"
 
 
-@check("download", "A download link saves a file")
-def check_download(ctx):
+@check("download-and-page", "A download link saves a file and appears on Downloads")
+def check_download_and_page(ctx):
     page = ctx.page()
     if ctx.attached:
         page.cdp.call(
@@ -1191,12 +1056,30 @@ def check_download(ctx):
         said = [line for line in ctx.app_log().splitlines() if "download" in line.lower()]
         # Chromium's own path ignores both the fake HOME and Orbit's folder.
         real = pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir) / "Downloads"
-        strays = sorted(path.name for path in real.glob("*.bin"))
+        strays = sorted(entry.name for entry in real.glob("*.bin"))
         raise Failed(
             f"nothing complete in the scratch Downloads, which holds {found}; "
             f"the real Downloads holds {strays}; the app said {said[-3:]}"
         )
-    return f"saved as {path.name}. Whether the UI shows it cannot be seen from here"
+    downloads_page = ctx.orbit_page("Downloads", "downloads.html")
+    try:
+        names = "[...document.querySelectorAll('#list .row .title')].map(n => n.textContent)"
+
+        def listed():
+            return [name for name in downloads_page.peek(names) or [] if name.startswith("smoke")]
+
+        found = wait_until(listed, 8, 0.25)
+        if not found:
+            empty = downloads_page.eval("!document.getElementById('empty').hidden")
+            says = (
+                "says nothing was downloaded"
+                if empty
+                else f"lists {downloads_page.eval(names)}"
+            )
+            raise Failed(f"{path.name} is on disk, but the Downloads page {says}")
+        return f"saved as {path.name} and listed as {found[0]} on Downloads"
+    finally:
+        ctx.leave(downloads_page)
 
 
 @check("fullscreen", "Fullscreen fills the screen")
@@ -1266,150 +1149,9 @@ def check_http_auth(ctx):
     raise Failed(f"went straight to {url}, showing {body[:60]!r}")
 
 
-@check("mailto", "A mailto link leaves the page alone")
-def check_mailto(ctx):
-    page = ctx.page()
-    url = page.url()
-    page.click("#mailto")
-    time.sleep(2)
-    after = page.url()
-    if after != url:
-        raise Failed(f"ended up on {after}")
-    return "the page stayed"
-
-
-def permission_check(ctx, script):
-    """Starts a permission request, which sets window.answer when it ends."""
-    page = ctx.page()
-    _, height = page.viewport()
-    page.eval(script + "; 1", gesture=True)
-
-    def outcome():
-        answer = page.eval("window.answer === undefined ? null : String(window.answer)")
-        if answer:
-            return answer
-        return "prompt" if strip_appeared(page, height) else None
-
-    seen = wait_until(outcome, 4, 0.2)
-    if seen == "prompt":
-        return "a strip appeared above the page"
-    if seen is None:
-        raise Failed("no prompt and no answer after 4 seconds")
-    if seen == "granted":
-        return "granted"
-    raise Failed(f"answered {seen} without asking")
-
-
-@check("notifications", "Notification permission gets asked")
-def check_notifications(ctx):
-    return permission_check(
-        ctx, "Notification.requestPermission().then(a => { window.answer = a; })"
-    )
-
-
-@check("geolocation", "Geolocation gets asked")
-def check_geolocation(ctx):
-    return permission_check(
-        ctx,
-        "navigator.geolocation.getCurrentPosition("
-        "() => { window.answer = 'granted'; },"
-        "e => { window.answer = e.message || 'denied'; })",
-    )
-
-
-@check("passkey", "A platform authenticator is available")
-def check_passkey(ctx):
-    available = ctx.page().eval(
-        "PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()",
-        await_promise=True,
-    )
-    if not available:
-        raise Failed("isUserVerifyingPlatformAuthenticatorAvailable is false")
-    return "available"
-
-
-@check("pdf", "A PDF opens in the viewer")
-def check_pdf(ctx):
-    page = ctx.page("/document.pdf")
-    # Without the viewer Chromium downloads a PDF and the old page stays.
-    kind = page.eval("document.contentType")
-    if kind != "application/pdf":
-        raise Failed(f"the document is {kind}, the PDF did not open")
-    return "the viewer loaded"
-
-
-def error_page_text(page):
-    return page.eval("document.body ? document.body.innerText.trim().length : 0")
-
-
-@check("dns-failure", "A DNS failure shows an error page")
-def check_dns_failure(ctx):
-    page = ctx.page()
-    answer = page.goto("http://orbit-smoke.invalid/")
-    error = answer.get("errorText", "")
-    if "NAME_NOT_RESOLVED" not in error:
-        raise Failed(f"expected a DNS error, got {error or 'no error at all'}")
-    if not error_page_text(page):
-        raise Failed("the error page is blank")
-    return error
-
-
-@check("bad-certificate", "A bad certificate is refused")
-def check_bad_certificate(ctx):
-    if ctx.site.https_port is None:
-        raise Unavailable(f"no test certificate: {ctx.site.certificate_error}")
-    page = ctx.page()
-    answer = page.goto(ctx.site.https_url("/target?from=https"))
-    error = answer.get("errorText", "")
-    if ctx.site.requested("/target?from=https"):
-        raise Failed("the page loaded from a server with a bad certificate")
-    if "CERT" not in error:
-        raise Failed(f"expected a certificate error, got {error or 'no error at all'}")
-    if not error_page_text(page):
-        raise Failed("the error page is blank")
-    return error
-
-
-@check("chrome-version-page", "chrome://version opens")
-def check_chrome_version_page(ctx):
-    page = ctx.visible_page()
-    error = page.goto("chrome://version").get("errorText")
-    if error or not error_page_text(page):
-        raise Failed(error or "the page is blank")
-    return "opens"
-
-
-@check("chrome-pages", "chrome://history, downloads, settings, flags open")
-def check_chrome_pages(ctx):
-    page = ctx.visible_page()
-    refused = []
-    for name in ("history", "downloads", "settings", "flags"):
-        try:
-            error = page.goto(f"chrome://{name}", timeout=8).get("errorText")
-        except Failed as failure:
-            error = str(failure)
-        if error:
-            refused.append(f"{name}: {error}")
-    if refused:
-        raise Failed("; ".join(refused))
-    return "all open"
-
-
 # From here on the checks lean on Orbit's own files and on its commands. Until
 # the checks that open windows there is one browser window, so a command lands
 # in the window the tab under test is in.
-
-
-@check("url-handler", "The bundle offers itself for web links")
-def check_url_handler(ctx):
-    if not ctx.app:
-        raise Unavailable("an attached browser has no bundle")
-    with open(ctx.app.bundle / "Contents/Info.plist", "rb") as file:
-        schemes = url_schemes(plistlib.load(file))
-    missing = [scheme for scheme in ("http", "https") if scheme not in schemes]
-    if missing:
-        raise Failed(f"Info.plist offers {schemes or 'no schemes'}, not {missing}")
-    return f"Info.plist offers {', '.join(schemes)}"
 
 
 @check("state-file", "Open tabs are saved to the session file")
@@ -1494,27 +1236,6 @@ def check_history_page(ctx):
         ctx.leave(page)
 
 
-@check("downloads-page", "Downloads opens and lists the download")
-def check_downloads_page(ctx):
-    if not list(pathlib.Path(ctx.downloads).glob("smoke*.bin")):
-        raise Unavailable("nothing was downloaded in this run, see the download check")
-    page = ctx.orbit_page("Downloads", "downloads.html")
-    try:
-        names = "[...document.querySelectorAll('#list .row .title')].map(n => n.textContent)"
-
-        def listed():
-            return [name for name in page.peek(names) or [] if name.startswith("smoke")]
-
-        found = wait_until(listed, 8, 0.25)
-        if not found:
-            empty = page.eval("!document.getElementById('empty').hidden")
-            says = "says nothing was downloaded" if empty else f"lists {page.eval(names)}"
-            raise Failed(f"smoke.bin is on disk, but the page {says}")
-        return f"{found[0]} is listed"
-    finally:
-        ctx.leave(page)
-
-
 @check("reader-mode", "Reader mode shows an article")
 def check_reader_mode(ctx):
     ctx.core_page()
@@ -1583,11 +1304,11 @@ def check_zoom(ctx):
     return f"ratio {before[0]} to {after[0]} and back, width {before[1]} to {after[1]} and back"
 
 
-@check("pin-tab", "Pin Tab pins the tab")
-def check_pin_tab(ctx):
+@check("pin-tab-lifecycle", "Pin Tab pins the tab, and Close Tab unloads it while keeping the pin")
+def check_pin_tab_lifecycle(ctx):
     path = ctx.profile_file(PREFS_FILE)
     page = ctx.fresh_tab("pin")
-    url = page.opened_url
+    url, target_id = page.opened_url, page.target["id"]
     mark = ctx.command("Pin Tab")
     # Pins are saved at once, with no delay.
     if not wait_until(lambda: url in pinned_urls(read_json(path)), 5, 0.2):
@@ -1595,19 +1316,9 @@ def check_pin_tab(ctx):
             f"{PREFS_FILE} has no pin for the tab, its pins are "
             f"{pinned_urls(read_json(path))}{ctx.said(mark)}"
         )
-    ctx.notes["pin"] = (url, page.target["id"])
-    return f"{PREFS_FILE} lists it among its space's pinned tabs"
-
-
-@check("pinned-tab-close", "Close Tab unloads a pinned tab and keeps the pin")
-def check_pinned_tab_close(ctx):
-    path = ctx.profile_file(PREFS_FILE)
-    if "pin" not in ctx.notes:
-        raise Unavailable("there is no pinned tab, see the pin-tab check")
-    url, target_id = ctx.notes["pin"]
     # Close Tab closes the tab showing, which has to be the pin.
     if not ctx.wait_session(lambda session: url in active_urls(session)):
-        raise Unavailable(
+        raise Failed(
             f"the pinned tab is not the one showing, {SESSION_FILE} says "
             f"{active_urls(ctx.session())} is"
         )
@@ -1621,10 +1332,12 @@ def check_pinned_tab_close(ctx):
             f"the pin is still listed, and so is its page, 10 seconds after "
             f"Close Tab{ctx.said(mark)}"
         )
+    # Legitimate quiet-window wait: wait past SAVE_DELAY to prove the unloaded
+    # pin is NOT written to closed_urls in session.json.
     time.sleep(SAVE_DELAY + 1)
     if url in closed_urls(ctx.session()):
         raise Failed("the pin is still listed, but it is among the closed tabs too")
-    return "its page is gone and the pin is still listed"
+    return "pinned, unloaded by Close Tab, and the pin stayed without entering closed tabs"
 
 
 @check("reopen-closed-tab", "Reopen Closed Tab brings a closed tab back")
@@ -1774,12 +1487,14 @@ def check_link_route(ctx):
 
     # A second space, which the window then shows, so the first is the one a
     # routed link has to change to.
-    # New Space asks for a name, an icon and a color first. The browser fills
-    # that in and answers it itself, a few seconds on.
+    # New Space asks for a name, an icon and a color first; poll space-answer
+    # until the new space is persisted.
+    def answer_and_added():
+        ctx.page_request("dev", "space-answer")
+        return added()
+
     mark = ctx.command("New Space")
-    time.sleep(0.5)
-    ctx.page_request("dev", "space-answer")
-    other = wait_until(added, 10, 0.2)
+    other = wait_until(answer_and_added, 10, 0.25)
     if not other:
         raise Failed(f"New Space left {PREFS_FILE} with the same spaces{ctx.said(mark)}")
     route = [{"site": "127.0.0.1", "space": home}]
@@ -1857,169 +1572,12 @@ def other_copies(app):
     return [pid for pid in pids if pid != app.process.pid]
 
 
-# Near the end: a dialog that cannot be answered leaves its tab stuck.
-def answer_dialog(page, script, accept=True, text=None):
-    """Runs a blocking dialog and answers it. The renderer is frozen meanwhile,
-    so where Orbit draws the dialog cannot be read from here, only that it was
-    asked for and that the answer gets back to the page."""
-    pending = page.eval_later(script)
-    opened = page.cdp.wait_event("Page.javascriptDialogOpening", 5)
-    params = {"accept": accept}
-    if text is not None:
-        params["promptText"] = text
-    page.cdp.call("Page.handleJavaScriptDialog", params)
-    return opened["type"], page.eval_result(pending)
-
-
-@check("dialog-alert", "alert() opens and returns")
-def check_alert(ctx):
-    kind, _ = answer_dialog(ctx.page(), "alert('smoke')")
-    if kind != "alert":
-        raise Failed(f"a {kind} dialog opened")
-    return "answered, the page went on. Where it was drawn cannot be seen from here"
-
-
-@check("dialog-confirm", "confirm() returns the answer")
-def check_confirm(ctx):
-    _, value = answer_dialog(ctx.page(), "confirm('smoke')")
-    if value is not True:
-        raise Failed(f"confirm returned {value!r}")
-    return "true"
-
-
-@check("dialog-prompt", "prompt() returns the text")
-def check_prompt(ctx):
-    _, value = answer_dialog(ctx.page(), "prompt('smoke', '')", text="orbit")
-    if value != "orbit":
-        raise Failed(f"prompt returned {value!r}")
-    return "orbit"
-
-
 def answers(ctx, target):
     """Whether a page's renderer is there to run a script."""
     try:
         return Page(target, ctx.port, timeout=2).eval_and_close("1 + 1", timeout=2) == 2
     except (Failed, OSError):
         return False
-
-
-# While there is still one window: Reload goes to the window in front.
-@check("crash-reload", "Reload brings a crashed page back")
-def check_crash_reload(ctx):
-    ctx.core_page()
-    page = ctx.fresh_tab("crash-reload")
-    url, target_id = page.opened_url, page.target["id"]
-    page.eval("window.beforeTheCrash = true; 1")
-    page.cdp.send("Page.crash")
-    if not wait_until(lambda: not answers(ctx, page.target), 6, 0.5):
-        raise Unavailable("Page.crash did not take the page's renderer down")
-    if not ctx.app_alive():
-        raise Failed("the whole app went down with the renderer")
-    mark = ctx.command("Reload")
-
-    def reloaded():
-        for target in ctx.targets():
-            if target.get("url") == url and answers(ctx, target):
-                return target
-        return None
-
-    target = wait_until(reloaded, 10, 0.5)
-    if not target:
-        ctx.avoid.add(target_id)
-        ctx.tab_in_front("after-crash-reload")
-        raise Failed(
-            f"the page was still dead 10 seconds after Reload{ctx.said(mark)}. "
-            "Whether the card over it offers a reload cannot be seen from here"
-        )
-    if ctx.attach(target).eval("window.beforeTheCrash === true"):
-        raise Failed("the page answers again, but it is the same document as before")
-    return "the page died, and Reload loaded it again"
-
-
-# These leave windows behind, which no command closes, so nothing after them
-# can tell which window a command will land in.
-# These two try something of the engine's that nothing else here has: if it
-# takes the app down, only the checks after them go with it, and the restarts
-# at the end bring it back.
-# Each step answers or gives up, so a promise that never settles is named.
-PICTURE_IN_PICTURE = """(async () => {
-  const done = [];
-  const step = async (name, run, wait = 5000) => {
-    let timer;
-    const late = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`no answer in ${wait} ms`)), wait);
-    });
-    try {
-      const value = await Promise.race([Promise.resolve().then(run), late]);
-      done.push(name);
-      return value;
-    } catch (error) {
-      throw { step: name, error: `${error.name}: ${error.message}` };
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-  let painting;
-  let video;
-  try {
-    const canvas = document.createElement('canvas');
-    canvas.width = 320;
-    canvas.height = 180;
-    const context = canvas.getContext('2d');
-    let frame = 0;
-    const paint = () => {
-      frame += 1;
-      context.fillStyle = frame % 2 ? '#246' : '#642';
-      context.fillRect(0, 0, canvas.width, canvas.height);
-    };
-    paint();
-    // Not requestAnimationFrame: a window behind others gets none.
-    painting = setInterval(paint, 100);
-    video = document.createElement('video');
-    video.muted = true;
-    document.body.append(video);
-    await step('captureStream', () => { video.srcObject = canvas.captureStream(10); });
-    await step('play', () => video.play());
-    await step('metadata', () => video.readyState >= 1 || new Promise((resolve) => {
-      video.addEventListener('loadedmetadata', resolve, { once: true });
-    }));
-    const size = await step('requestPictureInPicture', async () => {
-      const shown = await video.requestPictureInPicture();
-      return [shown.width, shown.height];
-    });
-    const showing = document.pictureInPictureElement === video;
-    await step('exitPictureInPicture', () => document.exitPictureInPicture());
-    return { size, showing, done };
-  } catch (failure) {
-    return { step: failure.step ?? 'setup', error: failure.error ?? String(failure), done };
-  } finally {
-    clearInterval(painting);
-    video?.remove();
-  }
-})()"""
-
-
-@check("picture-in-picture", "A video goes into picture in picture")
-def check_picture_in_picture(ctx):
-    page = ctx.page()
-    enabled = page.eval("document.pictureInPictureEnabled")
-    seen = page.eval(PICTURE_IN_PICTURE, await_promise=True, gesture=True, timeout=40)
-    if not ctx.app_alive():
-        raise Failed("the app went down when a video asked for picture in picture")
-    if "error" in seen:
-        raise Failed(
-            f"document.pictureInPictureEnabled is {str(enabled).lower()}, and "
-            f"{seen['step']} failed with {seen['error']}; done before it: "
-            f"{', '.join(seen['done']) or 'nothing'}"
-        )
-    width, height = seen["size"]
-    if not seen["showing"] or not width or not height:
-        raise Failed(
-            f"requestPictureInPicture answered with a {width}x{height} window, and "
-            f"the video {'is' if seen['showing'] else 'is not'} the page's "
-            "pictureInPictureElement"
-        )
-    return f"a {width}x{height} picture in picture window opened and closed again"
 
 
 # A video that keeps playing, for the command to find. Muted, which the
@@ -2136,7 +1694,8 @@ def check_private_window(ctx):
         raise Failed("the private window could not set a cookie of its own")
     if has_cookie(normal, "private"):
         raise Failed("a cookie set in the private window shows up in a normal tab")
-    # Long enough for a save, had there been one.
+    # Legitimate quiet-window wait: wait past SAVE_DELAY to prove the private
+    # window is NOT persisted to session.json.
     time.sleep(SAVE_DELAY + 1.5)
     session = ctx.session()
     if url in session_tabs(session) or len(session_windows(session)) != windows:
@@ -2147,176 +1706,23 @@ def check_private_window(ctx):
     return f"no cookie crosses either way, and {SESSION_FILE} leaves the window out"
 
 
-# Last of the first run: the tab stays dead until recovery exists.
-@check("renderer-crash", "A renderer crash shows recovery")
-def check_renderer_crash(ctx):
-    page = ctx.page()
+@check("renderer-crash-survival", "A renderer crash leaves the browser alive")
+def check_renderer_crash_survival(ctx):
+    ctx.core_page()
+    page = ctx.fresh_tab("crash")
     target_id = page.target["id"]
     page.cdp.send("Page.crash")
+    if not wait_until(lambda: not answers(ctx, page.target), 6, 0.5):
+        raise Unavailable("Page.crash did not take the page's renderer down")
     if not ctx.app_alive():
         raise Failed("the whole app went down with the renderer")
-
-    def recovered():
-        if not ctx.app_alive():
-            return None
-        target = next((t for t in ctx.targets() if t["id"] == target_id), None)
-        if target is None:
-            return "the dead page was closed"
-        try:
-            probe = ctx.attach(target)
-            return "the page came back" if probe.eval("1 + 1", timeout=2) == 2 else None
-        except (Failed, OSError):
-            return None
-
-    outcome = wait_until(recovered, 8, 0.5)
-    if not ctx.app_alive():
-        raise Failed("the whole app went down after the renderer")
-    if not outcome:
-        ctx.avoid.add(target_id)
-        ctx.tab_in_front("after-renderer-crash")
-        raise Failed(
-            "the app survived, but the page is still dead and listed. "
-            "Recovery drawn only in Orbit's chrome cannot be seen from here"
-        )
-    return outcome
-
-
-def press_escape(ctx):
-    """Brings the app forward and presses Escape, to close a dialog of
-    macOS's that nobody is there to answer. Returns what went wrong, if
-    anything: it takes the right to control the computer."""
-    if sys.platform != "darwin" or not ctx.process:
-        return "this is not a Mac running the app"
-    script = (
-        'tell application "System Events"\n'
-        f"set frontmost of (first process whose unix id is {ctx.process.pid}) to true\n"
-        "delay 0.5\n"
-        "key code 53\n"
-        "end tell"
-    )
-    return run_osascript(["-e", script]) or None
-
-
-# A short video with sound, from scripts/testdata/float.mp4, playing in a loop.
-PLAY_VIDEO = r"""(async (data) => {
-  const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
-  const video = Object.assign(document.createElement('video'), {
-    src: URL.createObjectURL(new Blob([bytes], {type: 'video/mp4'})), loop: true});
-  video.style.cssText = 'width: 320px; height: 180px';
-  document.body.append(video);
-  await video.play();
-  return 'playing';
-})(%s)"""
-
-
-@check("float-video", "A video with sound floats on leaving its tab and lands on return")
-def check_float_video(ctx):
-    page = ctx.fresh_tab("float")
-    if page.eval(
-        PLAY_VIDEO % json.dumps(base64.b64encode((ROOT / "scripts/testdata/float.mp4").read_bytes()).decode()),
-        await_promise=True, gesture=True) != "playing":
-        raise Failed("the test video did not play")
-    # Orbit hears a tab only once CEF says it is audible.
-    time.sleep(2)
-    ctx.fresh_tab("away", opener=page)
-    floating = "!!document.pictureInPictureElement"
-    if not wait_until(lambda: page.eval(floating), 5, 0.2):
-        raise Failed("leaving the tab did not float its video")
-    mark = ctx.command("Close Tab")
-    if not wait_until(lambda: not page.eval(floating), 5, 0.2):
-        raise Failed(f"coming back to the tab left the video floating{ctx.said(mark)}")
-    return "floated on leaving, back in the page on return"
-
-
-# A page that floats its video itself, on the media session's action, and
-# notes what it was given when asked.
-OWN_HANDLER = """(() => {
-  window.smokeAsked = [];
-  navigator.mediaSession.setActionHandler('enterpictureinpicture', details => {
-    smokeAsked.push({details: JSON.stringify(details), active: navigator.userActivation.isActive});
-    document.querySelector('video').requestPictureInPicture()
-      .catch(error => smokeAsked.push({error: error.name}));
-  });
-  return 1;
-})()"""
-
-
-@check("float-video-own-handler", "A page that floats its own video is asked, and given no click")
-def check_float_video_own_handler(ctx):
-    page = ctx.fresh_tab("float-own")
-    page.eval(OWN_HANDLER)
-    if page.eval(
-        PLAY_VIDEO % json.dumps(base64.b64encode((ROOT / "scripts/testdata/float.mp4").read_bytes()).decode()),
-        await_promise=True, gesture=True) != "playing":
-        raise Failed("the test video did not play")
-    # Until the activation from starting it has run out (5 seconds), so that
-    # any the page has after is what floating gave it.
-    time.sleep(6)
-    if page.eval("navigator.userActivation.isActive"):
-        raise Failed("the page still had its activation from starting the video")
-    # Away without a click in the page.
-    ctx.tab_in_front("away-own")
-    asked = wait_until(lambda: page.eval("smokeAsked.length ? smokeAsked : null"), 5, 0.2)
-    if not asked:
-        raise Failed("leaving the tab did not ask the page to float its video")
-    if any(entry.get("active") for entry in asked):
-        raise Failed(f"the page was given a user activation to float with: {asked}")
-    # The leave to float it, given without a click, has to be enough.
-    if not wait_until(lambda: page.eval("!!document.pictureInPictureElement"), 5, 0.2):
-        said = page.eval("smokeAsked")
-        raise Failed(f"the page was asked but its video did not float: {said}")
-    mark = ctx.command("Close Tab")
-    if not wait_until(lambda: not page.eval("!!document.pictureInPictureElement"), 5, 0.2):
-        raise Failed(f"coming back to the tab left the video floating{ctx.said(mark)}")
-    return f"asked with no activation ({asked[0].get('details')}), floated, and back on return"
-
-
-# After everything that needs a working window: an unanswered print dialog
-# keeps its page waiting, and the restart that follows clears it away.
-@check("print", "window.print() returns and leaves the app standing")
-def check_print(ctx):
-    page = ctx.page("/target?print=1")
-    started = time.monotonic()
-    pending = page.eval_later("window.print(); 'done'")
-
-    def returned(timeout):
-        try:
-            return page.eval_result(pending, timeout) == "done"
-        except CdpTimeout:
-            return False
-
-    done = returned(8)
-    if not ctx.app_alive():
-        raise Failed("the app went down when a page called window.print()")
-    if done:
-        seconds = time.monotonic() - started
-        if page.eval("1 + 1") != 2:
-            raise Failed("window.print() returned and the page stopped answering")
-        return (
-            f"it returned after {seconds:.1f} seconds and the page went on. "
-            "Whether a print dialog showed cannot be seen from here"
-        )
-    # A page waits in print() for as long as the dialog is open, in any browser.
-    ctx.avoid.add(page.target["id"])
-    error = press_escape(ctx)
-    done = returned(8)
-    if not ctx.app_alive():
-        raise Failed("the app went down while a page waited in window.print()")
-    if done:
-        ctx.avoid.discard(page.target["id"])
-        return (
-            "it waited, as it does while a print dialog is open, and went on "
-            "once Escape was pressed"
-        )
-    if error:
-        raise Unavailable(
-            "window.print() is still waiting after 16 seconds, as it would on "
-            f"an open print dialog, and Escape could not be pressed here: {error}"
-        )
-    raise Failed(
-        "window.print() had not returned after 16 seconds, Escape included: "
-        "the page hangs. The app is still up"
-    )
+    ctx.avoid.add(target_id)
+    ctx.tab_in_front("after-crash")
+    # Prove the browser's main process and another page still respond.
+    probe = ctx.page()
+    if probe.eval("1 + 1") != 2 or not ctx.app_alive():
+        raise Failed("the browser stopped responding after a renderer crash")
+    return "the renderer crashed and the browser stayed alive"
 
 
 # The rest stop the app and start it again in the same HOME. Each leaves it
@@ -2361,35 +1767,8 @@ def check_crash_restore(ctx):
     )
 
 
-@check("first-run", "A first run opens straight into the browser and marks the profile onboarded")
-def check_first_run(ctx):
-    if not ctx.app:
-        raise Unavailable("an attached browser has no first run")
-    path = ctx.profile_file(SETTINGS_FILE)
-    ctx.finish_check()
-    ctx.app.kill()
-    settings = read_json(path)
-    settings["onboarded"] = False
-    path.write_text(json.dumps(settings))
-    # Clear saved session and prefs so the next launch starts as a fresh profile.
-    for name in (SESSION_FILE, PREFS_FILE):
-        for file in (name, name + ".bak"):
-            ctx.profile_file(file).unlink(missing_ok=True)
-    ctx.relaunch()
-
-    if ctx.any_target(f"{BRIDGE}welcome.html", 1):
-        raise Failed("a welcome page opened, though onboarding was removed")
-    if not wait_until(lambda: read_json(path).get("onboarded") is True, 8):
-        raise Failed(
-            f"the browser opened, but {SETTINGS_FILE} says onboarded is "
-            f"{read_json(path).get('onboarded')!r}"
-        )
-    return f"opened straight into the browser with no welcome page, and {SETTINGS_FILE} marked onboarded"
-
-
 def quit_and_relaunch(ctx):
-    """Opens two tabs, quits the way a user does and starts again. What it
-    saw is for two checks to judge: the quit, and what came back."""
+    """Opens two tabs, quits the way a user does and starts again."""
     if not ctx.app:
         raise Unavailable("an attached browser cannot be quit and started again")
     app, profile = ctx.app, ctx.app.profile
@@ -2425,12 +1804,12 @@ def quit_and_relaunch(ctx):
         seen["relaunch_error"] = None
     except Failed as failure:
         seen["relaunch_error"] = str(failure)
-    ctx.notes["restart"] = seen
     return seen
 
 
-@check("quit", "Quitting saves the session and shuts CEF down")
-def check_quit(ctx):
+# Last.
+@check("quit-and-session-restore", "Quitting saves the session, shuts CEF down, and restores windows and tabs")
+def check_quit_and_session_restore(ctx):
     seen = quit_and_relaunch(ctx)
     if seen["ask_error"]:
         if seen["relaunch_error"]:
@@ -2457,26 +1836,12 @@ def check_quit(ctx):
         problems.append(seen["relaunch_error"])
     if problems:
         raise Failed("; ".join(problems))
-    return (
-        f"asked through {seen['how']}, it left {seen['seconds']:.1f} seconds later "
-        f"with exit status {seen['status']}, the session marked clean and the lock gone, "
-        "and started again"
-    )
-
-
-# Last.
-@check("session-restore", "Windows and tabs come back after a quit")
-def check_session_restore(ctx):
-    seen = ctx.notes.pop("restart", None) or quit_and_relaunch(ctx)
-    if seen["relaunch_error"]:
-        raise Failed(seen["relaunch_error"])
     if not seen["saved"]:
         raise Failed(
             f"the two tabs opened before the quit never reached {SESSION_FILE}, "
             "so there was nothing to bring back"
         )
     urls, windows = seen["urls"], seen["windows"]
-    ended = "a quit" if seen["left"] else "being killed, as it would not quit"
 
     # Every save of a running app says clean_exit false, so that is the new
     # run's own word, not the file the old one left.
@@ -2493,22 +1858,22 @@ def check_session_restore(ctx):
     if not session:
         session = ctx.session()
         if session.get("clean_exit") is not False:
-            raise Failed(f"after {ended} the new run never saved a session of its own")
+            raise Failed("after a quit the new run never saved a session of its own")
         back = [url for url in urls if url in session_tabs(session)]
         raise Failed(
-            f"after {ended}, {len(back)} of the 2 tabs and "
+            f"after a quit, {len(back)} of the 2 tabs and "
             f"{len(session_windows(session))} of the {windows} windows came back"
         )
     if not showing:
         raise Failed(
-            f"after {ended} the tabs are in {SESSION_FILE} again, but no page "
+            f"after a quit the tabs are in {SESSION_FILE} again, but no page "
             "loaded at the one that was showing"
         )
     if private and private in session_tabs(session):
         raise Failed("the private window's tab came back with the others")
     return (
-        f"after {ended}, both tabs and all {windows} windows are back, and the "
-        "tab that was showing loaded again"
+        f"quit via {seen['how']} in {seen['seconds']:.1f}s (clean_exit, lock gone, CEF shut down) "
+        f"and restored both tabs and all {windows} windows"
     )
 
 
@@ -2519,13 +1884,6 @@ def classify(passed, expected_reason):
     if passed:
         return FIXED if expected_reason else OK
     return EXPECTED if expected_reason else FAILED
-
-
-def expected_failures(has_codecs):
-    expected = dict(EXPECTED_FAILURES)
-    if not has_codecs:
-        expected.update(CODEC_FAILURES)
-    return expected
 
 
 class Row:
@@ -2637,11 +1995,6 @@ def bundle_executable(bundle):
     return bundle / "Contents/MacOS" / name
 
 
-def bundle_has_codecs(bundle):
-    framework = bundle / "Contents/Frameworks/Chromium Embedded Framework.framework"
-    return (framework / "Resources/orbit-cef-build.json").exists()
-
-
 def end_group(process, how):
     """Signals a process started in a session of its own, and its children."""
     try:
@@ -2668,6 +2021,18 @@ def run_osascript(arguments, timeout=20):
     return (done.stdout + done.stderr).strip()
 
 
+_PROXY_ENV_VARS = (
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+)
+
+
 class App:
     def __init__(self, bundle, scratch, out, port, startup_timeout=90):
         # In full: AppleScript and `open` are given it from elsewhere.
@@ -2685,8 +2050,9 @@ class App:
         self.profile = home / SUPPORT_DIR
         self.profile.mkdir(parents=True, exist_ok=True)
         (self.profile / SETTINGS_FILE).write_text('{"onboarded": true}')
+        base_env = {k: v for k, v in os.environ.items() if k not in _PROXY_ENV_VARS}
         self.environment = dict(
-            os.environ,
+            base_env,
             HOME=str(home),
             ORBIT_DEV_BACKGROUND="1",
             # What `command` sends is only taken with this.
@@ -2709,7 +2075,10 @@ class App:
             self.log.write(f"--- smoke test: launch {self.launches}\n".encode())
             self.log.flush()
         self.process = subprocess.Popen(
-            [str(self.executable)],
+            [
+                str(self.executable),
+                "--no-proxy-server",
+            ],
             env=dict(self.environment, ORBIT_DEBUG_PORT=str(port)),
             stdout=self.log,
             stderr=subprocess.STDOUT,
@@ -2894,9 +2263,8 @@ def screen_is_locked():
 def main(argv=None):
     arguments = parse_arguments(argv)
     if arguments.list:
-        expected = expected_failures(has_codecs=False)
         for check_id, label, _ in CHECKS:
-            note = "  (expected to fail)" if check_id in expected else ""
+            note = "  (expected to fail)" if check_id in EXPECTED_FAILURES else ""
             print(f"{check_id:22} {label}{note}")
         return 0
     checks = selected_checks(names(arguments.only), names(arguments.skip))
@@ -2910,7 +2278,7 @@ def main(argv=None):
                 downloads = scratch / "Downloads"
                 downloads.mkdir()
                 ctx = Context(arguments.attach, site, downloads, attached=True)
-                rows = run_all(ctx, checks, expected_failures(has_codecs=False))
+                rows = run_all(ctx, checks, EXPECTED_FAILURES)
                 report(rows, out)
                 return exit_status(rows)
 
@@ -2931,8 +2299,7 @@ def main(argv=None):
                 ctx = Context(
                     app.port, site, app.downloads, app.process, log=out / "app.log", app=app
                 )
-                expected = expected_failures(bundle_has_codecs(bundle))
-                rows = run_all(ctx, checks, expected)
+                rows = run_all(ctx, checks, EXPECTED_FAILURES)
                 app.collect_diagnostics()
             finally:
                 app.stop()

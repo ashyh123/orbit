@@ -64,6 +64,10 @@ test-agent *ARGS:
 verify *ARGS:
     python3 scripts/agent_harness.py --mode verify "$@"
 
+# Run the local BYO-Agent eval pack (`--driver scripted` or `--driver cmd --agent-cmd ...`).
+eval *ARGS:
+    python3 scripts/agent_eval.py "$@"
+
 test:
     cargo test --workspace
     python3 -m unittest discover -s scripts -p 'test_*.py'
