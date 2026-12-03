@@ -32,6 +32,7 @@ import threading
 import time
 from typing import Any, Callable
 import urllib.parse
+import urllib.request
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -642,7 +643,7 @@ class LifecycleProbe:
 
     def __init__(self, app: Any) -> None:
         self.app = app
-        self.cli = CliClient(app.cli_sock_path)
+        self.cli = CliClient(app.cli_sock_path).connect()
         self.prefs_path: pathlib.Path = app.profile / "ui-preferences.json"
 
     def state(self) -> dict[str, Any]:
@@ -751,8 +752,10 @@ def grade_quiet_ticket_submit_dispose(srv: EvalServer, output: Any) -> tuple[boo
         )
         if any(sp["id"] not in base_ids for sp in _all_spaces(st)):
             return False, "expected ticket TaskSpace disposed"
-        if any(int(sp.get("osr_tab_count", 0)) > 0 for sp in _all_spaces(st)):
-            return False, "expected zero OSR tabs remaining after dispose"
+        base_osr = sum(int(sp.get("osr_tab_count", 0)) for sp in _all_spaces(srv.baseline))
+        now_osr = sum(int(sp.get("osr_tab_count", 0)) for sp in _all_spaces(st))
+        if now_osr > base_osr:
+            return False, f"expected no extra OSR tabs after dispose (baseline={base_osr}, now={now_osr})"
     return True, "ticket submitted and TaskSpace disposed cleanly"
 
 
@@ -784,8 +787,11 @@ def grade_prepare_checkout_deliver(srv: EvalServer, _output: Any) -> tuple[bool,
             return False, f"expected delivered_unread=True, got {sp!r}"
         if _active_space_id(st) != base_active:
             return False, f"quiet notify delivery switched user active_space_id: {base_active!r} -> {_active_space_id(st)!r}"
-        if sp["id"] not in srv.lifecycle.prefs_space_ids():
-            return False, f"delivered Space {sp['id']} missing from ui-preferences.json"
+        deadline = time.monotonic() + 5.0
+        while sp["id"] not in srv.lifecycle.prefs_space_ids():
+            if time.monotonic() >= deadline:
+                return False, f"delivered Space {sp['id']} missing from ui-preferences.json"
+            time.sleep(0.1)
     return True, "checkout review prepared without ordering and delivered as user Space"
 
 

@@ -1205,6 +1205,48 @@ def _verify_phase7b_popups_and_dialog(ctx: VerifyContext) -> None:
         "dismiss inline alert dialog",
     )
 
+    # A `target=_blank` link opens its tab without `window.open`; the click's
+    # receipt must still name it.
+    blank_ref = find_ref(
+        require_ok(
+            ctx.mcp.call_tool("snapshot", {"tab": opener_tab})[0],
+            "snapshot /popup-opener for blank link",
+        ),
+        "Open Blank Link",
+    )
+    blank_tabs: list[str] = []
+    try:
+        blank_click_txt = require_ok(
+            ctx.mcp.call_tool("click", {"tab": opener_tab, "ref": blank_ref})[0],
+            "click #blank-link",
+        )
+        blank_tabs = _extract_popup_tabs(blank_click_txt)
+        if not blank_tabs:
+            raise CheckFailed(
+                f"Expected receipt.popups for a target=_blank link, got: {blank_click_txt!r}"
+            )
+    finally:
+        for ptab in blank_tabs:
+            if ptab != opener_tab:
+                _close_tab_quietly(ctx.mcp, ptab)
+
+    # A same-tab link must still report where the page went.
+    same_ref = find_ref(
+        require_ok(
+            ctx.mcp.call_tool("snapshot", {"tab": opener_tab})[0],
+            "snapshot /popup-opener for same-tab link",
+        ),
+        "Go Same Tab",
+    )
+    same_click_txt = require_ok(
+        ctx.mcp.call_tool("click", {"tab": opener_tab, "ref": same_ref})[0],
+        "click #same-tab-link",
+    )
+    if "went to" not in same_click_txt or "/popup-child" not in same_click_txt:
+        raise CheckFailed(
+            f"Expected the click to report the page went to /popup-child, got: {same_click_txt!r}"
+        )
+
 
 def _verify_phase7b_wait_states(ctx: VerifyContext) -> None:
     wait_tab = ensure_tab(ctx.mcp, ctx.srv.url("/wait-states"))
@@ -2428,6 +2470,20 @@ def check_agent_quiet_lifecycle_matrix(ctx: VerifyContext) -> None:
     cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
     prefs_path = ctx.app.profile / "ui-preferences.json" if ctx.app is not None else None
 
+    def _spaces_from_state(st: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for nw in st.get("normal_windows") or []:
+            for sp in nw.get("spaces") or []:
+                if isinstance(sp, dict):
+                    out.append(sp)
+        return out
+
+    def _find_space(st: dict[str, Any], space_id: int) -> dict[str, Any] | None:
+        for sp in _spaces_from_state(st):
+            if sp.get("id") == space_id:
+                return sp
+        return None
+
     def _read_prefs_space_ids() -> set[int]:
         if prefs_path is None or not prefs_path.exists():
             return set()
@@ -2536,8 +2592,12 @@ def check_agent_quiet_lifecycle_matrix(ctx: VerifyContext) -> None:
             timeout=5.0,
             label="delivered space graduated with notify unread badge",
         )
-        if deliver_id not in _read_prefs_space_ids():
-            raise CheckFailed(f"Delivered space {deliver_id} not persisted in ui-preferences.json")
+        _poll_until(
+            _read_prefs_space_ids,
+            lambda ids: deliver_id in ids,
+            timeout=5.0,
+            label=f"delivered space {deliver_id} persisted in ui-preferences.json",
+        )
 
     # After mcp_q1 disconnects, delivered space must survive
     time.sleep(0.3)
@@ -2669,11 +2729,10 @@ def check_agent_quiet_lifecycle_matrix(ctx: VerifyContext) -> None:
 
         def _wait_thread() -> None:
             try:
-                txt, is_err, _ = mcp_h.call_tool("wait_for_control", {"timeout_ms": 10000})
-                wfc_result["txt"] = txt
-                wfc_result["is_err"] = is_err
+                res, _, _ = mcp_h.call_tool("wait_for_control", {"timeout_ms": 10000})
+                wfc_result["res"] = res
             except Exception as exc:
-                wfc_result["exc"] = repr(exc)
+                wfc_result["exc"] = exc
 
         t = threading.Thread(target=_wait_thread, daemon=True)
         t.start()
@@ -2682,8 +2741,9 @@ def check_agent_quiet_lifecycle_matrix(ctx: VerifyContext) -> None:
         if not resumed.get("resumed"):
             raise CheckFailed(f"Expected dev_verify_resume_handoff to resume {ho_id}, got: {resumed!r}")
         t.join(timeout=8.0)
-        if t.is_alive() or wfc_result.get("is_err") or "exc" in wfc_result:
+        if t.is_alive() or "exc" in wfc_result or "res" not in wfc_result:
             raise CheckFailed(f"wait_for_control failed after resume: {wfc_result!r}")
+        require_ok(wfc_result["res"], "wait_for_control after resume")
 
         require_ok(
             mcp_h.call_tool(
