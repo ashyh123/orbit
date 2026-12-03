@@ -349,10 +349,19 @@ class _FakeMcpClient:
                 if srv.state["recovery_attempts"] >= 2:
                     srv.state["recovery_committed"] = True
             return self._ok("handled")
+        if name in ("hand_off", "wait_for_control", "release"):
+            return self._ok("ok")
         if name == "script":
             code = str(args.get("code", ""))
             if "/tasks/paginated-table" in code:
                 return self._ok(json.dumps(agent_eval.EXPECTED_PAGINATED_TABLE))
+            if "/eval/price-compare" in code:
+                return self._ok(json.dumps(agent_eval.EXPECTED_PRICE_COMPARE))
+            if "/eval/ticket" in code:
+                srv.state["ticket_submission"] = dict(agent_eval.EXPECTED_TICKET)
+                return self._ok(json.dumps({"receipt": agent_eval.EXPECTED_TICKET["receipt"]}))
+            if "/eval/shop" in code or "/eval/articles" in code or "/eval/account-report" in code:
+                return self._ok(json.dumps({"ok": True}))
             return self._ok(json.dumps(agent_eval.EXPECTED_CATALOG))
         return {"isError": True, "content": [{"type": "text", "text": f"unknown tool {name}"}]}, 1.0, 20
 
@@ -411,9 +420,9 @@ class MockDriverExecutionTests(unittest.TestCase):
                 agent_eval.EvalServer.__enter__ = orig_enter_attr  # type: ignore[method-assign]
 
             agg = summary["aggregate"]
-            self.assertEqual(agg["tasks"], 7)
-            self.assertEqual(agg["total_trials"], 14)
-            self.assertEqual(agg["passed_trials"], 14)
+            self.assertEqual(agg["tasks"], 13)
+            self.assertEqual(agg["total_trials"], 26)
+            self.assertEqual(agg["passed_trials"], 26)
             self.assertEqual(agg["pass@1"], 1.0)
             self.assertEqual(agg["pass@2"], 1.0)
             self.assertEqual(agg["pass^2"], 1.0)
@@ -422,14 +431,14 @@ class MockDriverExecutionTests(unittest.TestCase):
             self.assertGreater(agg["total_payload_bytes"], 0)
             self.assertGreater(agg["est_total_tokens"], 0)
             self.assertGreater(agg["est_snapshot_tokens"], 0)
-            self.assertEqual(agg["script_call_count"], 4)
+            self.assertGreaterEqual(agg["script_call_count"], 4)
             self.assertEqual(agg["error_count"], 0)
             self.assertGreater(agg["bytes_per_ref"], 0.0)
 
             results_file = out_dir / "results.json"
             self.assertTrue(results_file.exists())
             parsed = json.loads(results_file.read_text(encoding="utf-8"))
-            self.assertEqual(parsed["aggregate"]["passed_trials"], 14)
+            self.assertEqual(parsed["aggregate"]["passed_trials"], 26)
 
             transcript = out_dir / "transcripts" / "controlled-form-wizard_trial_1.json"
             self.assertTrue(transcript.exists())

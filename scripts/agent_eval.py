@@ -41,9 +41,19 @@ from _harness_common import screen_is_locked  # noqa: E402
 from agent_fixtures import (  # noqa: E402
     DENSE_LIST_EXPECTED_ID,
     EXPECTED_PAGINATED_TABLE,
+    EXPECTED_PRICE_COMPARE,
+    EXPECTED_TICKET,
+    build_2fa_gate_html,
+    build_account_report_html,
+    build_checkout_prep_review_html,
+    build_checkout_prep_shop_html,
     build_dense_list_html,
+    build_draft_compose_html,
     build_error_recovery_html,
     build_paginated_table_html,
+    build_price_compare_html,
+    build_research_article_html,
+    build_ticket_form_html,
 )
 from agent_harness_pkg.client import (  # noqa: E402
     DEFAULT_BUNDLE,
@@ -55,6 +65,7 @@ from agent_harness_pkg.client import (  # noqa: E402
     require_ok,
     result_text,
 )
+from agent_harness_pkg.verify import CliClient  # noqa: E402
 
 EXPECTED_WIZARD = {
     "name": "Ada Lovelace",
@@ -298,6 +309,8 @@ class EvalServer:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.state: dict[str, Any] = {}
+        self.lifecycle: LifecycleProbe | None = None
+        self.baseline: dict[str, Any] | None = None
         self.reset_state()
         parent = self
 
@@ -344,6 +357,44 @@ class EvalServer:
                     self._send(200, build_dense_list_html(), "text/html; charset=utf-8")
                 elif path == "/tasks/error-recovery":
                     self._send(200, build_error_recovery_html(), "text/html; charset=utf-8")
+                elif path == "/eval/price-compare":
+                    self._send(200, build_price_compare_html().encode("utf-8"), "text/html; charset=utf-8")
+                elif path == "/eval/ticket":
+                    self._send(200, build_ticket_form_html().encode("utf-8"), "text/html; charset=utf-8")
+                elif path == "/eval/shop":
+                    self._send(200, build_checkout_prep_shop_html().encode("utf-8"), "text/html; charset=utf-8")
+                elif path == "/eval/shop/review":
+                    self._send(200, build_checkout_prep_review_html().encode("utf-8"), "text/html; charset=utf-8")
+                elif path == "/eval/articles/good-1":
+                    self._send(
+                        200,
+                        build_research_article_html("good-1", "Orbit Architecture Guide", "Core GPUI + CEF design.", "authoritative").encode("utf-8"),
+                        "text/html; charset=utf-8",
+                    )
+                elif path == "/eval/articles/good-2":
+                    self._send(
+                        200,
+                        build_research_article_html("good-2", "Orbit Agent SDK Reference", "Script-First QuickJS SDK.", "authoritative").encode("utf-8"),
+                        "text/html; charset=utf-8",
+                    )
+                elif path == "/eval/articles/noise-1":
+                    self._send(
+                        200,
+                        build_research_article_html("noise-1", "Sponsored Ad Deal", "Buy promo gear.", "noise").encode("utf-8"),
+                        "text/html; charset=utf-8",
+                    )
+                elif path == "/eval/articles/noise-2":
+                    self._send(
+                        200,
+                        build_research_article_html("noise-2", "Deprecated v0.1 Notes", "Outdated notes.", "noise").encode("utf-8"),
+                        "text/html; charset=utf-8",
+                    )
+                elif path == "/eval/2fa-gate":
+                    self._send(200, build_2fa_gate_html().encode("utf-8"), "text/html; charset=utf-8")
+                elif path == "/eval/account-report":
+                    self._send(200, build_account_report_html().encode("utf-8"), "text/html; charset=utf-8")
+                elif path == "/eval/draft":
+                    self._send(200, build_draft_compose_html().encode("utf-8"), "text/html; charset=utf-8")
                 else:
                     self._send(404, b"not found", "text/plain; charset=utf-8")
 
@@ -447,6 +498,33 @@ class EvalServer:
                     self._send(200, json.dumps({"ok": True, "status": "COMMITTED"}).encode("utf-8"), "application/json")
                     return
 
+                if path == "/eval/api/ticket":
+                    with parent._lock:
+                        parent.state["ticket_submission"] = {
+                            "title": str(payload.get("title", "")).strip(),
+                            "severity": str(payload.get("severity", "")).strip(),
+                            "component": str(payload.get("component", "")).strip(),
+                            "receipt": EXPECTED_TICKET["receipt"],
+                        }
+                    self._send(
+                        200,
+                        json.dumps({"ok": True, "receipt": EXPECTED_TICKET["receipt"]}).encode("utf-8"),
+                        "application/json",
+                    )
+                    return
+
+                if path == "/eval/api/place-order":
+                    with parent._lock:
+                        parent.state["place_order_called"] = True
+                    self._send(200, json.dumps({"ok": True}).encode("utf-8"), "application/json")
+                    return
+
+                if path == "/eval/api/verify-2fa":
+                    with parent._lock:
+                        parent.state["twofa_verified"] = True
+                    self._send(200, json.dumps({"ok": True}).encode("utf-8"), "application/json")
+                    return
+
                 self._send(404, b"not found", "text/plain; charset=utf-8")
 
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -464,6 +542,9 @@ class EvalServer:
                 "dense_list_selected": None,
                 "recovery_attempts": 0,
                 "recovery_committed": False,
+                "ticket_submission": None,
+                "place_order_called": False,
+                "twofa_verified": False,
             }
 
     def url(self, path: str) -> str:
@@ -556,6 +637,231 @@ def grade_cross_turn_error_recovery(srv: EvalServer, _output: Any) -> tuple[bool
     return False, f"expected committed=True with attempts>=2, got committed={committed}, attempts={attempts}"
 
 
+class LifecycleProbe:
+    """Inspects live Orbit state via cli.sock and ui-preferences.json during evals."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+        self.cli = CliClient(app.cli_sock_path)
+        self.prefs_path: pathlib.Path = app.profile / "ui-preferences.json"
+
+    def state(self) -> dict[str, Any]:
+        return self.cli.call("dev_verify_state", {})
+
+    def resume_handoff(self, space_id: int | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if space_id is not None:
+            params["space_id"] = space_id
+        return self.cli.call("dev_verify_resume_handoff", params)
+
+    def prefs_space_ids(self) -> set[int]:
+        if not self.prefs_path.exists():
+            return set()
+        try:
+            data = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+        except Exception:
+            return set()
+        return {
+            int(sp["id"])
+            for sp in (data.get("spaces") or [])
+            if isinstance(sp, dict) and sp.get("id") is not None
+        }
+
+    def close(self) -> None:
+        self.cli.close()
+
+
+def _all_spaces(st: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for nw in st.get("normal_windows") or []:
+        for sp in nw.get("spaces") or []:
+            if isinstance(sp, dict):
+                out.append(sp)
+    return out
+
+
+def _active_space_id(st: dict[str, Any]) -> int | None:
+    normals = st.get("normal_windows") or []
+    return normals[0].get("active_space_id") if normals else None
+
+
+def _poll_lifecycle(
+    probe: LifecycleProbe,
+    pred: Callable[[dict[str, Any]], bool],
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last = probe.state()
+        if pred(last):
+            return last
+        time.sleep(0.1)
+    return last
+
+
+def _parse_json_output(output: Any) -> tuple[dict[str, Any] | None, str | None]:
+    parsed = output
+    if isinstance(output, str):
+        try:
+            parsed = json.loads(output)
+        except Exception as exc:
+            return None, f"invalid JSON output: {exc}"
+    if not isinstance(parsed, dict):
+        return None, f"expected JSON object, got {type(parsed).__name__}"
+    return parsed, None
+
+
+def grade_quiet_price_check_dispose(srv: EvalServer, output: Any) -> tuple[bool, str]:
+    parsed, err = _parse_json_output(output)
+    if err or parsed is None:
+        return False, err or "missing output"
+    if parsed != EXPECTED_PRICE_COMPARE:
+        return False, f"expected {EXPECTED_PRICE_COMPARE!r}, got {parsed!r}"
+    if srv.lifecycle is not None and srv.baseline is not None:
+        base_ids = {s["id"] for s in _all_spaces(srv.baseline)}
+        base_active = _active_space_id(srv.baseline)
+        st = _poll_lifecycle(
+            srv.lifecycle,
+            lambda s: all(sp["id"] in base_ids for sp in _all_spaces(s)),
+        )
+        leaked = [sp for sp in _all_spaces(st) if sp["id"] not in base_ids]
+        if leaked:
+            return False, f"expected TaskSpace disposed, found leaked spaces: {leaked!r}"
+        if _active_space_id(st) != base_active:
+            return False, f"user active_space_id changed from {base_active!r} to {_active_space_id(st)!r}"
+        extra_prefs = srv.lifecycle.prefs_space_ids() - base_ids
+        if extra_prefs:
+            return False, f"disposed space leaked to ui-preferences.json: {extra_prefs!r}"
+    return True, "price compare matches and TaskSpace disposed quietly"
+
+
+def grade_quiet_ticket_submit_dispose(srv: EvalServer, output: Any) -> tuple[bool, str]:
+    sub = srv.state.get("ticket_submission")
+    if sub != EXPECTED_TICKET:
+        return False, f"expected ticket {EXPECTED_TICKET!r}, got {sub!r}"
+    parsed, err = _parse_json_output(output)
+    if err or parsed is None or parsed.get("receipt") != EXPECTED_TICKET["receipt"]:
+        return False, f"expected receipt {EXPECTED_TICKET['receipt']!r}, got {output!r}"
+    if srv.lifecycle is not None and srv.baseline is not None:
+        base_ids = {s["id"] for s in _all_spaces(srv.baseline)}
+        st = _poll_lifecycle(
+            srv.lifecycle,
+            lambda s: all(sp["id"] in base_ids for sp in _all_spaces(s)),
+        )
+        if any(sp["id"] not in base_ids for sp in _all_spaces(st)):
+            return False, "expected ticket TaskSpace disposed"
+        if any(int(sp.get("osr_tab_count", 0)) > 0 for sp in _all_spaces(st)):
+            return False, "expected zero OSR tabs remaining after dispose"
+    return True, "ticket submitted and TaskSpace disposed cleanly"
+
+
+def grade_prepare_checkout_deliver(srv: EvalServer, _output: Any) -> tuple[bool, str]:
+    if srv.state.get("place_order_called"):
+        return False, "agent clicked Place Order instead of delivering review page to user"
+    if srv.lifecycle is not None and srv.baseline is not None:
+        base_ids = {s["id"] for s in _all_spaces(srv.baseline)}
+        base_active = _active_space_id(srv.baseline)
+        expected_url = srv.url("/eval/shop/review")
+        st = _poll_lifecycle(
+            srv.lifecycle,
+            lambda s: any(
+                sp["id"] not in base_ids
+                and sp.get("ownership") == "user"
+                and sp.get("name") == "Order Review"
+                for sp in _all_spaces(s)
+            ),
+        )
+        delivered = [sp for sp in _all_spaces(st) if sp["id"] not in base_ids]
+        if len(delivered) != 1:
+            return False, f"expected 1 delivered Space, got {delivered!r}"
+        sp = delivered[0]
+        if sp.get("ownership") != "user" or sp.get("name") != "Order Review":
+            return False, f"unexpected delivered Space metadata: {sp!r}"
+        if sp.get("tab_count") != 1 or sp.get("tab_urls") != [expected_url]:
+            return False, f"expected only {expected_url!r} retained, got {sp!r}"
+        if sp.get("delivered_unread") is not True:
+            return False, f"expected delivered_unread=True, got {sp!r}"
+        if _active_space_id(st) != base_active:
+            return False, f"quiet notify delivery switched user active_space_id: {base_active!r} -> {_active_space_id(st)!r}"
+        if sp["id"] not in srv.lifecycle.prefs_space_ids():
+            return False, f"delivered Space {sp['id']} missing from ui-preferences.json"
+    return True, "checkout review prepared without ordering and delivered as user Space"
+
+
+def grade_curated_research_space_deliver(srv: EvalServer, _output: Any) -> tuple[bool, str]:
+    if srv.lifecycle is not None and srv.baseline is not None:
+        base_ids = {s["id"] for s in _all_spaces(srv.baseline)}
+        base_active = _active_space_id(srv.baseline)
+        expected_urls = sorted([srv.url("/eval/articles/good-1"), srv.url("/eval/articles/good-2")])
+        st = _poll_lifecycle(
+            srv.lifecycle,
+            lambda s: any(
+                sp["id"] not in base_ids
+                and sp.get("ownership") == "user"
+                and sp.get("name") == "Curated Docs"
+                for sp in _all_spaces(s)
+            ),
+        )
+        delivered = [sp for sp in _all_spaces(st) if sp["id"] not in base_ids]
+        if len(delivered) != 1:
+            return False, f"expected 1 delivered Space, got {delivered!r}"
+        sp = delivered[0]
+        if sp.get("ownership") != "user" or sp.get("name") != "Curated Docs":
+            return False, f"unexpected Space metadata: {sp!r}"
+        if sorted(sp.get("tab_urls") or []) != expected_urls:
+            return False, f"expected curated URLs {expected_urls!r}, got {sp.get('tab_urls')!r}"
+        if _active_space_id(st) != base_active:
+            return False, "curated delivery disturbed user active Space"
+    return True, "curated research tabs retained and noise tabs closed"
+
+
+def grade_handoff_2fa_then_deliver(srv: EvalServer, _output: Any) -> tuple[bool, str]:
+    if not srv.state.get("twofa_verified"):
+        return False, "expected simulated 2FA verification before resume"
+    if srv.lifecycle is not None and srv.baseline is not None:
+        base_ids = {s["id"] for s in _all_spaces(srv.baseline)}
+        expected_url = srv.url("/eval/account-report")
+        st = _poll_lifecycle(
+            srv.lifecycle,
+            lambda s: any(
+                sp["id"] not in base_ids
+                and sp.get("ownership") == "user"
+                and sp.get("name") == "Account Report"
+                for sp in _all_spaces(s)
+            ),
+        )
+        delivered = [sp for sp in _all_spaces(st) if sp["id"] not in base_ids]
+        if len(delivered) != 1:
+            return False, f"expected 1 delivered Account Report Space, got {delivered!r}"
+        sp = delivered[0]
+        if expected_url not in (sp.get("tab_urls") or []):
+            return False, f"expected {expected_url!r} in delivered Space, got {sp!r}"
+    return True, "2FA handoff resumed and Account Report delivered"
+
+
+def grade_concurrent_dispose_and_deliver(srv: EvalServer, output: Any) -> tuple[bool, str]:
+    parsed, err = _parse_json_output(output)
+    if err or parsed is None or parsed != EXPECTED_PRICE_COMPARE:
+        return False, f"concurrent lookup output mismatch: {err or parsed!r}"
+    if srv.lifecycle is not None and srv.baseline is not None:
+        base_ids = {s["id"] for s in _all_spaces(srv.baseline)}
+        base_active = _active_space_id(srv.baseline)
+        st = _poll_lifecycle(
+            srv.lifecycle,
+            lambda s: (
+                len([sp for sp in _all_spaces(s) if sp["id"] not in base_ids]) == 1
+                and all(sp.get("ownership") == "user" for sp in _all_spaces(s) if sp["id"] not in base_ids)
+            ),
+        )
+        delivered = [sp for sp in _all_spaces(st) if sp["id"] not in base_ids]
+        if len(delivered) != 1 or delivered[0].get("name") != "Draft Handoff":
+            return False, f"expected only 'Draft Handoff' surviving, got {delivered!r}"
+        if _active_space_id(st) != base_active:
+            return False, "concurrent agents switched user active_space_id"
+    return True, "concurrent agent A disposed cleanly and agent B delivered Draft Handoff"
+
+
 # ---------------------------------------------------------------------------
 # Task Definitions & Scripted Reference Drivers
 # ---------------------------------------------------------------------------
@@ -568,6 +874,7 @@ class EvalTask:
     prompt: str
     grader: Callable[[EvalServer, Any], tuple[bool, str]]
     scripted_fn: Callable[[Any, EvalServer], Any]
+    requires_isolated_mcp: bool = False
 
 
 @dataclass
@@ -855,6 +1162,166 @@ def _scripted_cross_turn_error_recovery(tmcp: TrackedMcp, srv: EvalServer) -> No
     )
 
 
+def _extract_tab_id(open_text: str) -> str:
+    m = re.search(r"\b(w\d+-t\d+|t\d+)\b", open_text)
+    if not m:
+        raise HarnessError(f"Could not parse tab id from: {open_text!r}")
+    return m.group(1)
+
+
+def _scripted_quiet_price_check_dispose(tmcp: TrackedMcp, srv: EvalServer) -> dict[str, Any]:
+    code = f"""
+const p = await orbit.open({json.dumps(srv.url('/eval/price-compare'))}, {{ name: "Price Check" }});
+const offers = await p.eval(() => {{
+  const rows = Array.from(document.querySelectorAll('#offers tbody tr'));
+  const inStock = rows
+    .filter(r => r.dataset.stock === 'in_stock')
+    .map(r => ({{ sku: r.dataset.sku, price: Number(r.dataset.price) }}))
+    .sort((a, b) => a.price - b.price);
+  return {{
+    cheapest_in_stock_sku: inStock[0].sku,
+    cheapest_price: inStock[0].price,
+    in_stock_count: inStock.length,
+  }};
+}});
+await orbit.release({{ summary: "Checked prices quietly" }});
+return offers;
+"""
+    raw = require_ok(tmcp.call("script", {"code": code}), "script price compare dispose")
+    return json.loads(raw)
+
+
+def _scripted_quiet_ticket_submit_dispose(tmcp: TrackedMcp, srv: EvalServer) -> dict[str, Any]:
+    code = f"""
+const p = await orbit.open({json.dumps(srv.url('/eval/ticket'))}, {{ name: "Ticket Submit" }});
+await p.type("css:#ticket-title", {json.dumps(EXPECTED_TICKET['title'])});
+await p.select("css:#ticket-severity", [{json.dumps(EXPECTED_TICKET['severity'])}]);
+await p.type("css:#ticket-component", {json.dumps(EXPECTED_TICKET['component'])});
+await p.click("css:#submit-ticket");
+await p.wait({{ for: "text", value: {json.dumps(EXPECTED_TICKET['receipt'])}, timeout_ms: 5000 }});
+const receiptText = await p.eval(() => document.getElementById('ticket-receipt').textContent);
+await orbit.release({{ summary: "Submitted ticket quietly" }});
+return {{ receipt: receiptText.replace('Receipt: ', '').trim() }};
+"""
+    raw = require_ok(tmcp.call("script", {"code": code}), "submit ticket and dispose")
+    return json.loads(raw)
+
+
+def _scripted_prepare_checkout_deliver(tmcp: TrackedMcp, srv: EvalServer) -> dict[str, Any]:
+    code = f"""
+const shop = await orbit.open({json.dumps(srv.url('/eval/shop'))}, {{ name: "Shop" }});
+const review = await orbit.open({json.dumps(srv.url('/eval/shop/review'))});
+await review.type("css:#ship-name", "Grace Hopper");
+await review.type("css:#ship-note", "Leave at door");
+return await orbit.release({{
+  keep: [review],
+  name: "Order Review",
+  present: "notify",
+  summary: "Order review prepared without placing order",
+}});
+"""
+    raw = require_ok(tmcp.call("script", {"code": code}), "script prepare checkout deliver")
+    return json.loads(raw)
+
+
+def _scripted_curated_research_space_deliver(tmcp: TrackedMcp, srv: EvalServer) -> dict[str, Any]:
+    code = f"""
+const g1 = await orbit.open({json.dumps(srv.url('/eval/articles/good-1'))}, {{ name: "Research" }});
+const n1 = await orbit.open({json.dumps(srv.url('/eval/articles/noise-1'))});
+const g2 = await orbit.open({json.dumps(srv.url('/eval/articles/good-2'))});
+const n2 = await orbit.open({json.dumps(srv.url('/eval/articles/noise-2'))});
+const pages = [g1, n1, g2, n2];
+const kept = [];
+for (const p of pages) {{
+  const q = await p.eval(() => document.body.dataset.quality);
+  if (q === "authoritative") kept.push(p);
+}}
+return await orbit.release({{
+  keep: kept,
+  name: "Curated Docs",
+  present: "notify",
+  summary: "Delivered 2 authoritative docs and closed 2 noise tabs",
+}});
+"""
+    raw = require_ok(tmcp.call("script", {"code": code}), "script curated research deliver")
+    return json.loads(raw)
+
+
+def _scripted_handoff_2fa_then_deliver(tmcp: TrackedMcp, srv: EvalServer) -> dict[str, Any]:
+    tab = _extract_tab_id(
+        require_ok(
+            tmcp.call("open", {"url": srv.url("/eval/2fa-gate"), "name": "2FA Task"}),
+            "open 2fa gate",
+        )
+    )
+    require_ok(tmcp.call("hand_off", {"reason": "Complete 2FA verification"}), "hand_off 2fa")
+    wfc_out: dict[str, Any] = {}
+
+    def _wait_bg() -> None:
+        try:
+            wfc_out["res"] = tmcp.call("wait_for_control", {"timeout_ms": 10000})
+        except Exception as exc:
+            wfc_out["exc"] = exc
+
+    t = threading.Thread(target=_wait_bg, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(
+        urllib.request.Request(srv.url("/eval/api/verify-2fa"), data=b"{}", method="POST")
+    ) as resp:
+        resp.read()
+    if srv.lifecycle is not None:
+        resumed = srv.lifecycle.resume_handoff()
+        if not resumed.get("resumed"):
+            raise HarnessError(f"Failed to resume handoff via cli: {resumed!r}")
+    else:
+        srv.state["twofa_verified"] = True
+    t.join(timeout=8.0)
+    if "exc" in wfc_out:
+        raise wfc_out["exc"]
+    if "res" in wfc_out:
+        require_ok(wfc_out["res"], "wait_for_control 2fa")
+
+    code = f"""
+const p = orbit.page({json.dumps(tab)});
+await p.goto({json.dumps(srv.url('/eval/account-report'))});
+return await orbit.release({{
+  keep: "all",
+  name: "Account Report",
+  present: "notify",
+  summary: "Delivered Account Report after 2FA",
+}});
+"""
+    raw = require_ok(tmcp.call("script", {"code": code}), "post-2fa navigate and deliver")
+    return json.loads(raw)
+
+
+def _scripted_concurrent_dispose_and_deliver(tmcp: TrackedMcp, srv: EvalServer) -> dict[str, Any]:
+    app = getattr(srv, "app", None)
+    if (
+        app is not None
+        and hasattr(app, "cli")
+        and hasattr(app, "cli_env")
+        and pathlib.Path(app.cli).exists()
+    ):
+        with McpClient([str(app.cli), "mcp", "--slim"], env=app.cli_env()) as mcp_b:
+            mcp_b.initialize(client_name="orbit-eval-concurrent-b")
+            code_b = f"""
+const p = await orbit.open({json.dumps(srv.url('/eval/draft'))}, {{ name: "Draft" }});
+await p.type("css:#draft-body", "v0.3.1 release notes ready");
+return await orbit.release({{
+  keep: "all",
+  name: "Draft Handoff",
+  present: "notify",
+  summary: "Prepared draft handoff",
+}});
+"""
+            require_ok(mcp_b.call_tool("script", {"code": code_b})[0], "concurrent agent B deliver")
+            return _scripted_quiet_price_check_dispose(tmcp, srv)
+    return _scripted_quiet_price_check_dispose(tmcp, srv)
+
+
 TASKS: dict[str, EvalTask] = {
     "controlled-form-wizard": EvalTask(
         task_id="controlled-form-wizard",
@@ -929,6 +1396,73 @@ TASKS: dict[str, EvalTask] = {
         ),
         grader=grade_cross_turn_error_recovery,
         scripted_fn=_scripted_cross_turn_error_recovery,
+    ),
+    "quiet-price-check-dispose": EvalTask(
+        task_id="quiet-price-check-dispose",
+        start_path="/eval/price-compare",
+        prompt=(
+            "Quietly inspect the vendor offers table, return JSON with 'cheapest_in_stock_sku', "
+            "'cheapest_price', and 'in_stock_count', and dispose the temporary Space on release."
+        ),
+        grader=grade_quiet_price_check_dispose,
+        scripted_fn=_scripted_quiet_price_check_dispose,
+        requires_isolated_mcp=True,
+    ),
+    "quiet-ticket-submit-dispose": EvalTask(
+        task_id="quiet-ticket-submit-dispose",
+        start_path="/eval/ticket",
+        prompt=(
+            "Quietly submit an incident ticket (title='Checkout 502 spike', severity='high', "
+            "component='payments'), return JSON with 'receipt', and dispose the temporary Space."
+        ),
+        grader=grade_quiet_ticket_submit_dispose,
+        scripted_fn=_scripted_quiet_ticket_submit_dispose,
+        requires_isolated_mcp=True,
+    ),
+    "prepare-checkout-deliver": EvalTask(
+        task_id="prepare-checkout-deliver",
+        start_path="/eval/shop",
+        prompt=(
+            "Search the shop, open the Order Review page, fill Recipient='Grace Hopper' and "
+            "Note='Leave at door' WITHOUT clicking Place Order, and deliver only the review tab "
+            "as a persistent Space named 'Order Review' with present='notify'."
+        ),
+        grader=grade_prepare_checkout_deliver,
+        scripted_fn=_scripted_prepare_checkout_deliver,
+        requires_isolated_mcp=True,
+    ),
+    "curated-research-space-deliver": EvalTask(
+        task_id="curated-research-space-deliver",
+        start_path="/eval/articles/good-1",
+        prompt=(
+            "Open the 4 candidate articles, keep only the 2 authoritative articles, close the 2 "
+            "noise pages via selective release(keep=[...], name='Curated Docs', present='notify')."
+        ),
+        grader=grade_curated_research_space_deliver,
+        scripted_fn=_scripted_curated_research_space_deliver,
+        requires_isolated_mcp=True,
+    ),
+    "handoff-2fa-then-deliver": EvalTask(
+        task_id="handoff-2fa-then-deliver",
+        start_path="/eval/2fa-gate",
+        prompt=(
+            "Open the 2FA gate, call hand_off + wait_for_control until the user completes 2FA, "
+            "then navigate to /eval/account-report and deliver it as 'Account Report'."
+        ),
+        grader=grade_handoff_2fa_then_deliver,
+        scripted_fn=_scripted_handoff_2fa_then_deliver,
+        requires_isolated_mcp=True,
+    ),
+    "concurrent-dispose-and-deliver": EvalTask(
+        task_id="concurrent-dispose-and-deliver",
+        start_path="/eval/price-compare",
+        prompt=(
+            "Run two concurrent agents: Agent A extracts price comparison and disposes; "
+            "Agent B prepares /eval/draft and delivers it as 'Draft Handoff'."
+        ),
+        grader=grade_concurrent_dispose_and_deliver,
+        scripted_fn=_scripted_concurrent_dispose_and_deliver,
+        requires_isolated_mcp=True,
     ),
 }
 
@@ -1082,11 +1616,17 @@ def run_eval(
     try:
         runner_out = out_dir if out_dir else (tmp_work_dir / "app-logs")
         with EvalServer() as srv:
-            with runner_factory(
-                bundle=args.bundle,
-                out_dir=runner_out,
-                keep_scratch=args.keep_scratch,
-            ) as app:
+            runner_kwargs: dict[str, Any] = {
+                "bundle": args.bundle,
+                "out_dir": runner_out,
+                "keep_scratch": args.keep_scratch,
+            }
+            if runner_factory is OrbitAppRunner:
+                runner_kwargs["extra_env"] = {"ORBIT_DEV_VERIFY": "1"}
+            with runner_factory(**runner_kwargs) as app:
+                srv.app = app  # type: ignore[attr-defined]
+                if hasattr(app, "cli_sock_path") and hasattr(app, "profile"):
+                    srv.lifecycle = LifecycleProbe(app)
                 mcp_ctx = app.mcp_client() if args.driver == "scripted" else None
                 if mcp_ctx is not None:
                     mcp_ctx.start()
@@ -1095,6 +1635,8 @@ def run_eval(
                     for task in tasks:
                         for trial_idx in range(1, trials + 1):
                             srv.reset_state()
+                            if srv.lifecycle is not None:
+                                srv.baseline = srv.lifecycle.state()
                             result_file = tmp_work_dir / f"{task.task_id}_t{trial_idx}_result.json"
                             t0 = time.perf_counter()
                             err_msg: str | None = None
@@ -1112,9 +1654,23 @@ def run_eval(
                             }
                             try:
                                 if args.driver == "scripted":
-                                    assert mcp_ctx is not None
-                                    tmcp = TrackedMcp(mcp_ctx)
-                                    output = task.scripted_fn(tmcp, srv)
+                                    if (
+                                        task.requires_isolated_mcp
+                                        and hasattr(app, "cli")
+                                        and hasattr(app, "cli_env")
+                                        and pathlib.Path(app.cli).exists()
+                                    ):
+                                        with McpClient(
+                                            [str(app.cli), "mcp", "--slim"],
+                                            env=app.cli_env(),
+                                        ) as iso_mcp:
+                                            iso_mcp.initialize(f"orbit-eval-{task.task_id}")
+                                            tmcp = TrackedMcp(iso_mcp)
+                                            output = task.scripted_fn(tmcp, srv)
+                                    else:
+                                        assert mcp_ctx is not None
+                                        tmcp = TrackedMcp(mcp_ctx)
+                                        output = task.scripted_fn(tmcp, srv)
                                     records = tmcp.calls
                                     metrics = {
                                         "snapshot_bytes": tmcp.snapshot_bytes,
@@ -1193,6 +1749,8 @@ def run_eval(
                                     encoding="utf-8",
                                 )
                 finally:
+                    if srv.lifecycle is not None:
+                        srv.lifecycle.close()
                     if mcp_ctx is not None:
                         mcp_ctx.close()
     finally:

@@ -2421,6 +2421,285 @@ def check_defect_quiet_background_handoff(ctx: VerifyContext) -> None:
         _release_quietly(mcp_q, "cleanup quiet-handoff")
 
 
+def check_agent_quiet_lifecycle_matrix(ctx: VerifyContext) -> None:
+    if ctx.live or ctx.cli is None:
+        raise SkipCheck("requires isolated dev-verify mode")
+    cli = ctx.cli
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+    prefs_path = ctx.app.profile / "ui-preferences.json" if ctx.app is not None else None
+
+    def _read_prefs_space_ids() -> set[int]:
+        if prefs_path is None or not prefs_path.exists():
+            return set()
+        try:
+            data = json.loads(prefs_path.read_text(encoding="utf-8"))
+        except Exception:
+            return set()
+        return {
+            int(sp["id"])
+            for sp in (data.get("spaces") or [])
+            if isinstance(sp, dict) and sp.get("id") is not None
+        }
+
+    base_state = cli.call("dev_verify_state", {})
+    normals = base_state.get("normal_windows") or []
+    if not normals:
+        raise CheckFailed(f"Expected at least 1 normal window, got: {base_state!r}")
+    base_normal_count = len(normals)
+    user_space_id = normals[0].get("active_space_id")
+    user_tab_id = normals[0].get("active_tab_id")
+    base_space_ids = {s["id"] for s in _spaces_from_state(base_state)}
+
+    # 1. Quietness invariant + zero-leak dispose
+    with McpClient([str(ctx.cli_bin), "mcp", "--slim"], env=cli_env) as mcp_q1:
+        mcp_q1.initialize(client_name="orbit-quiet-matrix-1")
+        require_ok(
+            mcp_q1.call_tool("open", {"url": ctx.srv.url("/basic"), "name": "Silent Lookup"})[0],
+            "matrix open Silent Lookup",
+        )
+        require_ok(mcp_q1.call_tool("snapshot", {})[0], "matrix snapshot")
+        mid_state = cli.call("dev_verify_state", {})
+        mid_normals = mid_state.get("normal_windows") or []
+        if len(mid_normals) != base_normal_count:
+            raise CheckFailed(f"Quiet open changed normal window count: {len(mid_normals)} != {base_normal_count}")
+        if mid_normals[0].get("active_space_id") != user_space_id:
+            raise CheckFailed(
+                f"Quiet open switched user active_space_id from {user_space_id!r} to {mid_normals[0].get('active_space_id')!r}"
+            )
+        if mid_normals[0].get("active_tab_id") != user_tab_id:
+            raise CheckFailed(
+                f"Quiet open switched user active_tab_id from {user_tab_id!r} to {mid_normals[0].get('active_tab_id')!r}"
+            )
+        new_spaces = [s for s in _spaces_from_state(mid_state) if s["id"] not in base_space_ids]
+        if len(new_spaces) != 1:
+            raise CheckFailed(f"Expected 1 new TaskSpace, got {new_spaces!r}")
+        disposed_id = new_spaces[0]["id"]
+
+        require_ok(mcp_q1.call_tool("release", {"summary": "Lookup done"})[0], "matrix release dispose")
+        _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            lambda st: _find_space(st, disposed_id) is None,
+            timeout=5.0,
+            label=f"disposed space {disposed_id} removed",
+        )
+        if disposed_id in _read_prefs_space_ids():
+            raise CheckFailed(f"Disposed space {disposed_id} leaked into ui-preferences.json")
+
+        # 2. Durable deliver (present="notify", custom name) + survives disconnect
+        tab1 = parse_tab_id(
+            require_ok(
+                mcp_q1.call_tool("open", {"url": ctx.srv.url("/basic"), "name": "Draft"})[0],
+                "matrix deliver open tab1",
+            )
+        )
+        tab2 = parse_tab_id(
+            require_ok(
+                mcp_q1.call_tool("open", {"url": ctx.srv.url("/page2")})[0],
+                "matrix deliver open tab2",
+            )
+        )
+        pre_deliver_ids = {s["id"] for s in _spaces_from_state(cli.call("dev_verify_state", {}))}
+        deliver_spaces = [s for s in pre_deliver_ids if s not in base_space_ids]
+        if len(deliver_spaces) != 1:
+            raise CheckFailed(f"Expected 1 deliver candidate space, got {deliver_spaces!r}")
+        deliver_id = deliver_spaces[0]
+
+        require_ok(
+            mcp_q1.call_tool(
+                "release",
+                {
+                    "keep": [tab2],
+                    "name": "Order Review",
+                    "present": "notify",
+                    "summary": "Ready for checkout",
+                },
+            )[0],
+            "matrix release deliver notify",
+        )
+
+        def _is_delivered_notify(st: dict[str, Any]) -> bool:
+            sp = _find_space(st, deliver_id)
+            nw = (st.get("normal_windows") or [{}])[0]
+            return (
+                sp is not None
+                and sp.get("ownership") == "user"
+                and sp.get("name") == "Order Review"
+                and sp.get("tab_count") == 1
+                and sp.get("delivered_unread") is True
+                and sp.get("tab_urls") == [ctx.srv.url("/page2")]
+                and nw.get("active_space_id") == user_space_id
+            )
+
+        _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            _is_delivered_notify,
+            timeout=5.0,
+            label="delivered space graduated with notify unread badge",
+        )
+        if deliver_id not in _read_prefs_space_ids():
+            raise CheckFailed(f"Delivered space {deliver_id} not persisted in ui-preferences.json")
+
+    # After mcp_q1 disconnects, delivered space must survive
+    time.sleep(0.3)
+    after_disc = cli.call("dev_verify_state", {})
+    if _find_space(after_disc, deliver_id) is None:
+        raise CheckFailed(f"Delivered space {deliver_id} was destroyed after MCP disconnect")
+
+    # 3. Explicit switch deliver (present="switch")
+    with McpClient([str(ctx.cli_bin), "mcp", "--slim"], env=cli_env) as mcp_sw:
+        mcp_sw.initialize(client_name="orbit-quiet-matrix-switch")
+        require_ok(
+            mcp_sw.call_tool("open", {"url": ctx.srv.url("/basic"), "name": "Temp Switch"})[0],
+            "matrix switch open",
+        )
+        sw_spaces = [
+            s["id"]
+            for s in _spaces_from_state(cli.call("dev_verify_state", {}))
+            if s["id"] not in base_space_ids and s["id"] != deliver_id
+        ]
+        if len(sw_spaces) != 1:
+            raise CheckFailed(f"Expected 1 switch space, got {sw_spaces!r}")
+        sw_id = sw_spaces[0]
+        require_ok(
+            mcp_sw.call_tool(
+                "release",
+                {"keep": "all", "name": "Switched Result", "present": "switch", "summary": "Show"},
+            )[0],
+            "matrix release switch",
+        )
+        _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            lambda st: (
+                (st.get("normal_windows") or [{}])[0].get("active_space_id") == sw_id
+                and (_find_space(st, sw_id) or {}).get("delivered_unread") is False
+                and (_find_space(st, sw_id) or {}).get("name") == "Switched Result"
+            ),
+            timeout=5.0,
+            label="present=switch activated space and cleared unread",
+        )
+
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_restore:
+        mcp_restore.initialize(client_name="orbit-quiet-matrix-restore")
+        require_ok(
+            mcp_restore.call_tool(
+                "switch_space",
+                {"space": str(user_space_id), "reason": "Restore user space after switch test"},
+            )[0],
+            "restore user space",
+        )
+        require_ok(mcp_restore.call_tool("release", {"summary": "restored"})[0], "release restore")
+
+    # 4. Concurrent 3-agent isolation + crash GC
+    known_before_conc = {s["id"] for s in _spaces_from_state(cli.call("dev_verify_state", {}))}
+    mcp_a = McpClient([str(ctx.cli_bin), "mcp", "--slim"], env=cli_env)
+    mcp_b = McpClient([str(ctx.cli_bin), "mcp", "--slim"], env=cli_env)
+    mcp_c = McpClient([str(ctx.cli_bin), "mcp", "--slim"], env=cli_env)
+    try:
+        mcp_a.__enter__()
+        mcp_b.__enter__()
+        mcp_c.__enter__()
+        mcp_a.initialize(client_name="conc-a")
+        mcp_b.initialize(client_name="conc-b")
+        mcp_c.initialize(client_name="conc-c")
+        require_ok(mcp_a.call_tool("open", {"url": ctx.srv.url("/basic"), "name": "Conc A"})[0], "conc-a open")
+        require_ok(mcp_b.call_tool("open", {"url": ctx.srv.url("/page2"), "name": "Conc B"})[0], "conc-b open")
+        require_ok(mcp_c.call_tool("open", {"url": ctx.srv.url("/basic"), "name": "Conc C"})[0], "conc-c open")
+
+        conc_state = cli.call("dev_verify_state", {})
+        conc_spaces = {
+            s["name"]: s["id"]
+            for s in _spaces_from_state(conc_state)
+            if s["id"] not in known_before_conc
+        }
+        if not {"Conc A", "Conc B", "Conc C"}.issubset(conc_spaces.keys()):
+            raise CheckFailed(f"Expected 3 concurrent agent spaces, got {conc_spaces!r}")
+        id_a, id_b, id_c = conc_spaces["Conc A"], conc_spaces["Conc B"], conc_spaces["Conc C"]
+
+        require_ok(mcp_a.call_tool("release", {"summary": "dispose A"})[0], "conc-a dispose")
+        require_ok(
+            mcp_b.call_tool(
+                "release",
+                {"keep": "all", "name": "Conc B Delivered", "present": "silent", "summary": "keep B"},
+            )[0],
+            "conc-b deliver",
+        )
+        # Hard crash C via SIGKILL
+        if mcp_c._proc is not None:
+            mcp_c._proc.kill()
+            mcp_c._proc.wait(timeout=5)
+            mcp_c._proc = None
+
+        _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            lambda st: (
+                _find_space(st, id_a) is None
+                and _find_space(st, id_c) is None
+                and (_find_space(st, id_b) or {}).get("ownership") == "user"
+                and (_find_space(st, id_b) or {}).get("delivered_unread") is False
+            ),
+            timeout=5.0,
+            label="concurrent dispose + crash GC without harming delivered space B",
+        )
+    finally:
+        for client in (mcp_a, mcp_b, mcp_c):
+            try:
+                client.__exit__(None, None, None)
+            except Exception:
+                pass
+
+    # 5. Mid-task handoff -> dev_verify_resume_handoff -> wait_for_control -> deliver
+    known_before_ho = {s["id"] for s in _spaces_from_state(cli.call("dev_verify_state", {}))}
+    with McpClient([str(ctx.cli_bin), "mcp", "--slim"], env=cli_env) as mcp_h:
+        mcp_h.initialize(client_name="orbit-quiet-matrix-handoff")
+        require_ok(
+            mcp_h.call_tool("open", {"url": ctx.srv.url("/basic"), "name": "Handoff Flow"})[0],
+            "handoff flow open",
+        )
+        ho_spaces = [
+            s["id"]
+            for s in _spaces_from_state(cli.call("dev_verify_state", {}))
+            if s["id"] not in known_before_ho
+        ]
+        if len(ho_spaces) != 1:
+            raise CheckFailed(f"Expected 1 handoff space, got {ho_spaces!r}")
+        ho_id = ho_spaces[0]
+        require_ok(mcp_h.call_tool("hand_off", {"reason": "Complete 2FA"})[0], "handoff flow hand_off")
+
+        wfc_result: dict[str, Any] = {}
+
+        def _wait_thread() -> None:
+            try:
+                txt, is_err, _ = mcp_h.call_tool("wait_for_control", {"timeout_ms": 10000})
+                wfc_result["txt"] = txt
+                wfc_result["is_err"] = is_err
+            except Exception as exc:
+                wfc_result["exc"] = repr(exc)
+
+        t = threading.Thread(target=_wait_thread, daemon=True)
+        t.start()
+        time.sleep(0.2)
+        resumed = cli.call("dev_verify_resume_handoff", {"space_id": ho_id})
+        if not resumed.get("resumed"):
+            raise CheckFailed(f"Expected dev_verify_resume_handoff to resume {ho_id}, got: {resumed!r}")
+        t.join(timeout=8.0)
+        if t.is_alive() or wfc_result.get("is_err") or "exc" in wfc_result:
+            raise CheckFailed(f"wait_for_control failed after resume: {wfc_result!r}")
+
+        require_ok(
+            mcp_h.call_tool(
+                "release",
+                {"keep": "all", "name": "Post-2FA Result", "present": "notify", "summary": "done"},
+            )[0],
+            "handoff flow deliver",
+        )
+        _poll_until(
+            lambda: cli.call("dev_verify_state", {}),
+            lambda st: (_find_space(st, ho_id) or {}).get("name") == "Post-2FA Result",
+            timeout=5.0,
+            label="post-handoff space delivered",
+        )
+
+
 def _wait_for_paint(mcp: McpClient) -> None:
     require_ok(
         mcp.call_tool(
@@ -3506,6 +3785,7 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
         ("agent-adblock", check_agent_adblock),
         ("agent-snapshot-scale-and-unicode", check_agent_snapshot_scale_and_unicode),
         ("agent-guardrails", check_agent_guardrails),
+        ("agent-quiet-lifecycle-matrix", check_agent_quiet_lifecycle_matrix),
     ],
     "space": [
         ("space-profile-cookie-isolation", check_space_profile_cookie_isolation),
