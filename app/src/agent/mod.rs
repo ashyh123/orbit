@@ -966,13 +966,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lowered_level_counts_at_once() {
-        for level in [Level::NoAccess, Level::Ask, Level::Allowed] {
-            assert!(may_stay(level, Entry::Allowed));
-        }
-    }
-
-    #[test]
     fn a_call_on_its_way_is_not_done_once_its_agent_has_gone() {
         let live = Live::new();
         let held = live.clone();

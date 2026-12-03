@@ -233,11 +233,13 @@ impl Drop for SpaceControl {
 fn resolve_task_profile_arg(profile: Option<String>) -> (AgentProfileMode, Option<String>) {
     match profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => (AgentProfileMode::Persistent, None),
-        Some(raw) if raw.eq_ignore_ascii_case("ephemeral") => (AgentProfileMode::Ephemeral, None),
         Some(raw)
-            if raw.eq_ignore_ascii_case("persistent")
-                || raw.eq_ignore_ascii_case("agents")
-                || raw.eq_ignore_ascii_case("isolated") =>
+            if raw.eq_ignore_ascii_case("ephemeral") || raw.eq_ignore_ascii_case("isolated") =>
+        {
+            (AgentProfileMode::Ephemeral, None)
+        }
+        Some(raw)
+            if raw.eq_ignore_ascii_case("persistent") || raw.eq_ignore_ascii_case("agents") =>
         {
             (AgentProfileMode::Persistent, Some(profiles::AGENTS.into()))
         }
@@ -1369,6 +1371,14 @@ impl BrowserWindow {
                 self.index_of(id).map(|_| id)
             }
         }
+    }
+
+    /// Returns the DevTools target id of `tab` if its webview is currently live.
+    pub(crate) fn agent_tab_target(&self, tab: u64, cx: &App) -> Option<String> {
+        self.all_tabs()
+            .find(|t| t.id == tab)
+            .and_then(|t| t.webview.as_ref())
+            .and_then(|wv| wv.read(cx).target_id())
     }
 
     /// Where one of the agent's tabs is: what its tools check is on the web.
@@ -3285,6 +3295,10 @@ mod tests {
             (AgentProfileMode::Ephemeral, None)
         );
         assert_eq!(
+            resolve_task_profile_arg(Some("isolated".into())),
+            (AgentProfileMode::Ephemeral, None)
+        );
+        assert_eq!(
             resolve_task_profile_arg(Some("persistent".into())),
             (AgentProfileMode::Persistent, Some(profiles::AGENTS.into()))
         );
@@ -3315,6 +3329,7 @@ mod tests {
             ephemeral_store: None,
             temp_profile_dir: None,
             default_profile,
+            allowed_domains: None,
         };
 
         // Main-default persistent workspace upgrades to isolated Agents profile.

@@ -403,7 +403,6 @@ fn acting_on(
         })
         .map_err(|_| no_window())?
         .ok_or_else(no_tab)?;
-    refuse_own_page(&address)?;
     cx.update(|cx| guardrails_of(connection, cx))
         .check_page(&address)?;
     Ok(live)
@@ -603,8 +602,8 @@ fn doing(method: &str) -> &'static str {
         "console" => "Reading console logs",
         "network" => "Reading network logs",
         "dialog" => "Handling a dialog",
-        "switch_space" => "Asking to change space",
-        "take_over" => "Asking to take over window",
+        "switch_space" => "Changing space",
+        "take_over" => "Taking over window",
         "paste" => "Pasting text",
         "upload" => "Uploading files",
         "downloads" => "Listing downloads",
@@ -618,6 +617,7 @@ fn doing(method: &str) -> &'static str {
         "pdf" => "Saving PDF",
         "set_audio_muted" => "Toggling tab audio",
         "task" => "Managing tasks",
+        "release" => "Releasing workspace",
         _ => "Working",
     }
 }
@@ -694,6 +694,35 @@ pub fn does(method: &str) -> bool {
     )
 }
 
+/// Whether `method` with `params` hits a page and therefore hangs until
+/// timeout if a JavaScript modal dialog is open on that tab.
+fn hits_page_while_dialog_open(method: &str, params: &Value) -> bool {
+    match method {
+        "read" | "snapshot" | "click" | "type" | "press" | "scroll" | "select" | "hover"
+        | "wait" | "screenshot" | "eval" | "fetch" | "paste" | "upload" | "mouse"
+        | "drag_and_drop" | "pdf" | "navigate" => true,
+        "cookies" => matches!(
+            params.get("action").and_then(Value::as_str),
+            Some("export_state" | "import_state")
+        ),
+        _ => false,
+    }
+}
+
+/// Returns the DevTools target id of the tab `params` addresses if it already
+/// has a live webview, without waiting for navigation or sleeping tabs.
+fn live_target_for_call(connection: u64, params: &Value, cx: &mut AsyncApp) -> Option<String> {
+    let named = named_tab(params).ok()?;
+    let (window, space_id) = cx.update(|cx| workspace_of(connection, cx))?;
+    window
+        .update(cx, |this, _, cx| {
+            let tab = this.agent_tab(space_id, named)?;
+            this.agent_tab_target(tab, cx)
+        })
+        .ok()
+        .flatten()
+}
+
 async fn run(
     connection: u64,
     method: &str,
@@ -704,6 +733,11 @@ async fn run(
     // Here, not in `start`, so each of a batch's steps is checked too.
     let guardrails = cx.update(|cx| guardrails_of(connection, cx));
     check_guardrails(&guardrails, method, params)?;
+    if hits_page_while_dialog_open(method, params) {
+        if let Some(target) = live_target_for_call(connection, params, cx) {
+            refuse_while_dialog_open(&target)?;
+        }
+    }
     match method {
         "open" => open(connection, params, cancel, cx).await,
         "tabs" => tabs(connection, cx),
@@ -2006,12 +2040,6 @@ async fn page_of(
         let found = window
             .update(cx, |this, window, cx| {
                 let tab = this.agent_tab(space_id, named)?;
-                let address = this
-                    .agent_tab_address(space_id, tab, cx)
-                    .unwrap_or_default();
-                if let Err(refused) = refuse_own_page(&address) {
-                    return Some(Err(refused));
-                }
                 let page = this.agent_page_bg(space_id, tab, window, cx);
                 let resolved = page.and_then(|webview| {
                     let wv = webview.read(cx);
@@ -2079,10 +2107,6 @@ fn attach_to_act(target: &str, ffi: Option<Arc<DevToolsFfi>>, live: &Live) -> Re
     let page = attach(target, ffi)?;
     live.check()?;
     Ok(page)
-}
-
-fn refuse_own_page(_address: &str) -> Result<(), Error> {
-    Ok(())
 }
 
 fn failed(message: String) -> Error {
@@ -6025,24 +6049,81 @@ mod tests {
     }
 
     #[test]
-    fn tools_work_on_any_page_url() {
-        for url in [
-            "https://example.com/",
-            "HTTP://localhost:3000",
-            "about:blank",
-            "about:blank#top",
-            "orbit://history",
-            "chrome-extension://abcdefghijklmnop/settings.html",
-            "chrome://settings",
-            "devtools://devtools/bundled/inspector.html",
-            "view-source:https://example.com/",
-            "file:///Users/me/secret.txt",
-            "data:text/html,hi",
-            "about:settings",
-            "javascript:alert(1)",
-            "",
+    fn all_tools_are_registered_and_described() {
+        for tool in orbit_agent::tools::TOOLS {
+            if tool.name == "script" || tool.name == "spaces" {
+                continue;
+            }
+            assert!(does(tool.name), "missing tool {}", tool.name);
+            assert_ne!(
+                doing(tool.name),
+                "Working",
+                "missing doing() label for {}",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_page_hitting_tool_refuses_while_dialog_open() {
+        for tool in [
+            "read",
+            "snapshot",
+            "click",
+            "type",
+            "press",
+            "scroll",
+            "select",
+            "hover",
+            "wait",
+            "screenshot",
+            "eval",
+            "fetch",
+            "paste",
+            "upload",
+            "mouse",
+            "drag_and_drop",
+            "pdf",
+            "navigate",
         ] {
-            assert!(refuse_own_page(url).is_ok(), "{url}");
+            assert!(
+                hits_page_while_dialog_open(tool, &json!({})),
+                "{tool} should refuse while a JS dialog is open"
+            );
+        }
+        assert!(hits_page_while_dialog_open(
+            "cookies",
+            &json!({ "action": "export_state" })
+        ));
+        assert!(hits_page_while_dialog_open(
+            "cookies",
+            &json!({ "action": "import_state" })
+        ));
+        assert!(!hits_page_while_dialog_open("cookies", &json!({})));
+        for allowed in [
+            "dialog",
+            "tabs",
+            "close_tab",
+            "release",
+            "spaces",
+            "downloads",
+            "wait_for_download",
+            "hand_off",
+            "wait_for_control",
+            "task",
+            "switch_space",
+            "take_over",
+            "console",
+            "network",
+            "set_audio_muted",
+            "open",
+            "batch",
+            "script",
+        ] {
+            assert!(
+                !hits_page_while_dialog_open(allowed, &json!({})),
+                "{allowed} must remain allowed while a JS dialog is open"
+            );
         }
     }
 
@@ -6235,7 +6316,7 @@ mod tests {
     #[test]
     fn take_over_is_registered_and_validates_params() {
         assert!(does("take_over"));
-        assert_eq!(doing("take_over"), "Asking to take over window");
+        assert_eq!(doing("take_over"), "Taking over window");
         let described = asked(
             "take_over",
             &json!({ "reason": "Inspect open tab", "space": "Work" }),
@@ -6689,7 +6770,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_network_params_handles_all_actions_and_guards_har_path() {
+    fn parse_network_params_handles_all_actions() {
         assert_eq!(
             parse_network_params(&json!({})).unwrap(),
             NetworkAction::List {
