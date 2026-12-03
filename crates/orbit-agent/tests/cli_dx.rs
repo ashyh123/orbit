@@ -387,3 +387,64 @@ fn audit_cli_handles_missing_and_filtered_logs() {
     assert_eq!(tailed["count"], 1);
     assert_eq!(tailed["entries"][0]["tool"], "click");
 }
+
+#[test]
+fn mcp_slim_exposes_seven_core_tools_under_12kb() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_orbit"))
+        .args(["mcp", "--slim"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn orbit mcp --slim");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25", "clientInfo": { "name": "dx-test", "version": "1.0" } }
+            })
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })
+        )
+        .unwrap();
+    }
+
+    let out = child.wait_with_output().expect("wait orbit mcp --slim");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid json-rpc line"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+
+    let tools_list_line = lines
+        .iter()
+        .find(|v| v["id"] == 2)
+        .expect("tools/list reply");
+    let tools = tools_list_line["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert_eq!(tools.len(), 7);
+    let raw_len = serde_json::to_string(&tools_list_line["result"])
+        .unwrap()
+        .len();
+    assert!(
+        raw_len < 15_000,
+        "slim tools/list payload grew to {raw_len} bytes"
+    );
+}

@@ -255,17 +255,29 @@ pub fn inspect_client(client: McpClient, home: &Path) -> ClientStatus {
 }
 
 /// Configures `clients` (or all auto-detected clients if `clients` is empty)
-/// under `home` to run `command` with `["mcp"]`.
+/// under `home` to run `command` with `["mcp", "--slim"]` by default.
 pub fn setup_clients(
     home: &Path,
     clients: &[McpClient],
     command: &str,
     dry_run: bool,
 ) -> Result<Vec<SetupOutcome>, String> {
+    setup_clients_with_options(home, clients, command, dry_run, true)
+}
+
+/// Configures `clients` under `home` with either slim (`["mcp", "--slim"]`)
+/// or full (`["mcp"]`) MCP args.
+pub fn setup_clients_with_options(
+    home: &Path,
+    clients: &[McpClient],
+    command: &str,
+    dry_run: bool,
+    slim: bool,
+) -> Result<Vec<SetupOutcome>, String> {
     let targets = resolve_targets(home, clients);
     let mut outcomes = Vec::with_capacity(targets.len());
     for client in targets {
-        outcomes.push(setup_one(home, client, command, dry_run)?);
+        outcomes.push(setup_one(home, client, command, dry_run, slim)?);
     }
     Ok(outcomes)
 }
@@ -301,6 +313,7 @@ fn setup_one(
     client: McpClient,
     command: &str,
     dry_run: bool,
+    slim: bool,
 ) -> Result<SetupOutcome, String> {
     let path = client.config_path(home);
     let existed = path.is_file();
@@ -314,9 +327,9 @@ fn setup_one(
     };
 
     let (next_content, changed) = if client.is_toml() {
-        update_codex_toml(existing.as_deref(), command)
+        update_codex_toml(existing.as_deref(), command, slim)
     } else {
-        update_json_mcp(existing.as_deref(), &path, command)?
+        update_json_mcp(existing.as_deref(), &path, command, slim)?
     };
 
     let action = if !existed {
@@ -417,10 +430,19 @@ pub(crate) fn write_with_backup(
     Ok(backup)
 }
 
+fn mcp_args(slim: bool) -> &'static [&'static str] {
+    if slim {
+        &["mcp", "--slim"]
+    } else {
+        &["mcp"]
+    }
+}
+
 fn update_json_mcp(
     existing: Option<&str>,
     path: &Path,
     command: &str,
+    slim: bool,
 ) -> Result<(String, bool), String> {
     let mut root: Value = match existing {
         None => Value::Object(Map::new()),
@@ -442,7 +464,7 @@ fn update_json_mcp(
 
     let desired = json!({
         "command": command,
-        "args": ["mcp"],
+        "args": mcp_args(slim),
     });
 
     if let Some(existing_servers) = root_obj.get("mcpServers") {
@@ -518,11 +540,16 @@ fn toml_escape_string(s: &str) -> String {
     out
 }
 
-fn codex_orbit_section(command: &str) -> Vec<String> {
+fn codex_orbit_section(command: &str, slim: bool) -> Vec<String> {
+    let args = if slim {
+        "[\"mcp\", \"--slim\"]"
+    } else {
+        "[\"mcp\"]"
+    };
     vec![
         "[mcp_servers.orbit]".to_string(),
         format!("command = \"{}\"", toml_escape_string(command)),
-        "args = [\"mcp\"]".to_string(),
+        format!("args = {args}"),
     ]
 }
 
@@ -568,8 +595,8 @@ fn read_codex_orbit_command(raw: &str) -> Option<String> {
     None
 }
 
-fn update_codex_toml(existing: Option<&str>, command: &str) -> (String, bool) {
-    let section_lines = codex_orbit_section(command);
+fn update_codex_toml(existing: Option<&str>, command: &str, slim: bool) -> (String, bool) {
+    let section_lines = codex_orbit_section(command, slim);
     let Some(raw) = existing else {
         let mut rendered = section_lines.join("\n");
         rendered.push('\n');
@@ -696,7 +723,17 @@ mod tests {
             assert_eq!(parsed["theme"], json!("dark"));
             assert_eq!(parsed["mcpServers"]["other"]["command"], json!("npx"));
             assert_eq!(parsed["mcpServers"]["orbit"]["command"], json!(cmd));
-            assert_eq!(parsed["mcpServers"]["orbit"]["args"], json!(["mcp"]));
+            assert_eq!(
+                parsed["mcpServers"]["orbit"]["args"],
+                json!(["mcp", "--slim"])
+            );
+
+            // --full switches to full 43-tool args.
+            let full = setup_clients_with_options(&home.0, &[client], cmd, false, false).unwrap();
+            assert_eq!(full[0].action, "updated");
+            let parsed_full: Value =
+                serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(parsed_full["mcpServers"]["orbit"]["args"], json!(["mcp"]));
 
             // Uninstall removes only `orbit`.
             let removed = uninstall_clients(&home.0, &[client], false).unwrap();
@@ -739,7 +776,7 @@ mod tests {
         assert_eq!(res[0].action, "created");
         let first_text = fs::read_to_string(&cfg).unwrap();
         assert!(first_text.contains("[mcp_servers.orbit]"));
-        assert!(first_text.contains("args = [\"mcp\"]"));
+        assert!(first_text.contains("args = [\"mcp\", \"--slim\"]"));
 
         // Idempotent.
         let again = setup_clients(&home.0, &[McpClient::Codex], cmd, false).unwrap();

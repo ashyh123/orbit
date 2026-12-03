@@ -52,6 +52,7 @@ struct Server<W> {
     agent: Mutex<Agent>,
     orbit: Mutex<Orbit>,
     in_flight: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    slim: bool,
     #[cfg(feature = "script")]
     sessions: SessionManager,
 }
@@ -68,6 +69,18 @@ struct Orbit {
 /// Serves MCP on `input` and `output` until `input` ends, reaching Orbit at
 /// `socket`.
 pub fn serve<R: BufRead, W: Write + Send + 'static>(socket: PathBuf, input: R, output: W) {
+    serve_with_options(socket, input, output, false);
+}
+
+/// Serves MCP with configurable `slim` mode (`orbit mcp --slim`), which limits
+/// `tools/list` to the core Script-First subset while still allowing any
+/// registered tool to be invoked via `tools/call`.
+pub fn serve_with_options<R: BufRead, W: Write + Send + 'static>(
+    socket: PathBuf,
+    input: R,
+    output: W,
+    slim: bool,
+) {
     let server = Arc::new(Server {
         socket,
         output: Mutex::new(output),
@@ -77,6 +90,7 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(socket: PathBuf, input: R, o
         }),
         orbit: Mutex::default(),
         in_flight: Mutex::default(),
+        slim,
         #[cfg(feature = "script")]
         sessions: SessionManager::new(),
     });
@@ -137,10 +151,17 @@ impl<W: Write + Send + 'static> Server<W> {
         match method {
             "initialize" => self.answer(id, self.initialize(&params)),
             "ping" => self.answer(id, json!({})),
-            "tools/list" => self.answer(
-                id,
-                json!({ "tools": TOOLS.iter().map(tools::Tool::to_mcp).collect::<Vec<_>>() }),
-            ),
+            "tools/list" => {
+                let listed: Vec<Value> = if self.slim {
+                    tools::slim_tools()
+                        .into_iter()
+                        .map(tools::Tool::to_mcp)
+                        .collect()
+                } else {
+                    TOOLS.iter().map(tools::Tool::to_mcp).collect()
+                };
+                self.answer(id, json!({ "tools": listed }));
+            }
             "tools/call" => {
                 let server = self.clone();
                 return std::thread::Builder::new()
@@ -170,6 +191,13 @@ impl<W: Write + Send + 'static> Server<W> {
         let version = asked
             .filter(|asked| VERSIONS.contains(asked))
             .unwrap_or(VERSIONS[0]);
+        let instructions = if self.slim {
+            format!(
+                "{INSTRUCTIONS}\n\n- Slim MCP mode is active: use `script` for multi-step flows and native browser controls (`orbit.space`, `orbit.split`, `orbit.pins`, `orbit.history`, `orbit.extensions`, `orbit.downloads`)."
+            )
+        } else {
+            INSTRUCTIONS.to_string()
+        };
         json!({
             "protocolVersion": version,
             "capabilities": { "tools": { "listChanged": false } },
@@ -178,7 +206,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 "title": "Orbit",
                 "version": env!("CARGO_PKG_VERSION"),
             },
-            "instructions": INSTRUCTIONS,
+            "instructions": instructions,
         })
     }
 
@@ -608,6 +636,7 @@ mod tests {
             }),
             orbit: Mutex::default(),
             in_flight: Mutex::default(),
+            slim: false,
             #[cfg(feature = "script")]
             sessions: SessionManager::new(),
         };
@@ -648,6 +677,7 @@ mod tests {
             }),
             orbit: Mutex::default(),
             in_flight: Mutex::default(),
+            slim: false,
             sessions: SessionManager::new(),
         };
 
@@ -772,6 +802,7 @@ mod tests {
             }),
             orbit: Mutex::default(),
             in_flight: Mutex::default(),
+            slim: false,
             #[cfg(feature = "script")]
             sessions: SessionManager::new(),
         });
@@ -834,6 +865,7 @@ mod tests {
             }),
             orbit: Mutex::default(),
             in_flight: Mutex::default(),
+            slim: false,
             sessions: SessionManager::new(),
         });
 
@@ -884,5 +916,42 @@ mod tests {
 
         server.hang_up();
         orbit.join().unwrap();
+    }
+
+    #[test]
+    fn slim_mode_filters_tools_list_but_allows_all_tool_calls() {
+        let folder = Folder::new("mcp-slim");
+        let path = folder.0.join("agent.sock");
+        let hello = Arc::new(Mutex::new(None));
+        let orbit = fake_orbit(Listener::bind(&path).unwrap(), hello);
+
+        let answers = {
+            let output = Output::default();
+            let input = [
+                request(1, "initialize", json!({ "protocolVersion": "2025-11-25" })).to_string(),
+                request(2, "tools/list", json!({})).to_string(),
+                request(3, "tools/call", json!({ "name": "tabs", "arguments": {} })).to_string(),
+            ]
+            .join("\n")
+                + "\n";
+            serve_with_options(path, input.as_bytes(), output.clone(), true);
+            output.by_id()
+        };
+        orbit.join().unwrap();
+
+        let init = &answers["1"]["result"];
+        assert!(init["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Slim MCP mode is active"));
+
+        let listed = answers["2"]["result"]["tools"].as_array().unwrap();
+        assert_eq!(listed.len(), 7);
+        assert!(listed.iter().any(|t| t["name"] == "script"));
+        assert!(!listed.iter().any(|t| t["name"] == "tabs"));
+
+        // Non-slim tool `tabs` is still callable directly via tools/call.
+        assert_eq!(answers["3"]["result"]["isError"], false);
+        assert_eq!(answers["3"]["result"]["content"][0]["text"], "tabs {}");
     }
 }

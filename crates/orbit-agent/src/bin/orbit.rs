@@ -36,8 +36,8 @@ Usage:
   orbit import list [--data-path <dir>] [--json]
   orbit import --browser <browser> [--profile <dir> ...] [--data-path <dir>]
                [--only <items>] [--target <current|new-space|space:ID>] [--json]
-  orbit mcp                  Serve MCP on stdin and stdout. Add it to Claude Code with
-                             claude mcp add orbit -- \"<path to this>\" mcp
+  orbit mcp [--slim]         Serve MCP on stdin and stdout (--slim exposes 7 core Script-First tools).
+                             Add to Claude Code: claude mcp add orbit -- \"<path to this>\" mcp --slim
   orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]
                              Run a JavaScript workflow against Orbit (reads stdin if no -e or file)
   orbit session list [--json]
@@ -47,8 +47,8 @@ Usage:
   orbit tools                List the agent tools
   orbit install-cli [--path <dest>] [--source <bin>] [--uninstall] [--json]
                              Install or remove the `orbit` symlink in PATH
-  orbit setup-mcp [--client <name>] [--command <path>] [--dry-run] [--uninstall] [--json]
-                             Configure Claude Code, Cursor, Antigravity, Codex, Gemini CLI, or Windsurf
+  orbit setup-mcp [--client <name>] [--command <path>] [--slim | --full] [--dry-run] [--uninstall] [--json]
+                             Configure Claude Code, Cursor, Antigravity, Codex, Gemini CLI, or Windsurf (defaults to --slim)
   orbit skill [--json]       Print the built-in Orbit Browser SKILL.md
   orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]
                              Install or remove the built-in Orbit Browser skill
@@ -442,7 +442,16 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments.as_slice() {
-        ["mcp"] => serve(),
+        ["mcp"] => serve(false),
+        ["mcp", "--slim"] => serve(true),
+        ["mcp", "--help" | "-h"] => {
+            println!("Usage: orbit mcp [--slim]\n\nServe MCP on stdin and stdout. Pass --slim for the 7-tool Script-First surface.");
+            ExitCode::SUCCESS
+        }
+        ["mcp", other, ..] => {
+            eprintln!("orbit mcp: unknown option {other}\nUsage: orbit mcp [--slim]");
+            ExitCode::from(2)
+        }
         ["run", rest @ ..] => run_script_cli(rest),
         ["session", rest @ ..] => run_session_cli(rest),
         ["__session-host", id] => run_session_host(id),
@@ -672,12 +681,12 @@ fn print_import_result(answer: &Value) {
 }
 
 #[cfg(unix)]
-fn serve() -> ExitCode {
+fn serve(slim: bool) -> ExitCode {
     let socket = match socket() {
         Ok(socket) => socket,
         Err(code) => return code,
     };
-    mcp::serve(socket, std::io::stdin().lock(), std::io::stdout());
+    mcp::serve_with_options(socket, std::io::stdin().lock(), std::io::stdout(), slim);
     ExitCode::SUCCESS
 }
 
@@ -1031,6 +1040,7 @@ fn run_install_cli(args: &[&str]) -> ExitCode {
 struct SetupMcpArgs {
     clients: Vec<setup::McpClient>,
     command: Option<String>,
+    slim: bool,
     dry_run: bool,
     uninstall: bool,
     json_out: bool,
@@ -1041,6 +1051,7 @@ fn parse_setup_mcp_args(args: &[&str]) -> Result<Option<SetupMcpArgs>, ExitCode>
     let mut opts = SetupMcpArgs {
         clients: Vec::new(),
         command: None,
+        slim: true,
         dry_run: false,
         uninstall: false,
         json_out: false,
@@ -1051,9 +1062,17 @@ fn parse_setup_mcp_args(args: &[&str]) -> Result<Option<SetupMcpArgs>, ExitCode>
         match args[i] {
             "--help" | "-h" => {
                 println!(
-                    "Usage: orbit setup-mcp [--client <name>] [--command <path>] [--dry-run] [--uninstall] [--json]"
+                    "Usage: orbit setup-mcp [--client <name>] [--command <path>] [--slim | --full] [--dry-run] [--uninstall] [--json]"
                 );
                 return Ok(None);
+            }
+            "--slim" => {
+                opts.slim = true;
+                i += 1;
+            }
+            "--full" => {
+                opts.slim = false;
+                i += 1;
             }
             "--dry-run" => {
                 opts.dry_run = true;
@@ -1136,7 +1155,7 @@ fn run_setup_mcp(args: &[&str]) -> ExitCode {
                 }
             },
         };
-        setup::setup_clients(&home, &opts.clients, &cmd, opts.dry_run)
+        setup::setup_clients_with_options(&home, &opts.clients, &cmd, opts.dry_run, opts.slim)
     };
 
     match outcome {
@@ -1566,7 +1585,7 @@ fn list() -> ExitCode {
 }
 
 #[cfg(not(unix))]
-fn serve() -> ExitCode {
+fn serve(_slim: bool) -> ExitCode {
     unsupported()
 }
 

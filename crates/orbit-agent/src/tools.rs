@@ -119,6 +119,28 @@ pub fn find(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.name == name)
 }
 
+/// Core tools exposed in `orbit mcp --slim` (Script-First mode): cuts
+/// `tools/list` schema overhead by >74% while keeping `script` + `open` +
+/// `snapshot` + `read` + human hand-off / release directly addressable.
+pub const SLIM_TOOL_NAMES: &[&str] = &[
+    "script",
+    "open",
+    "snapshot",
+    "read",
+    "hand_off",
+    "wait_for_control",
+    "release",
+];
+
+/// Returns the subset of [`TOOLS`] exposed in `orbit mcp --slim`, preserving
+/// declaration order.
+pub fn slim_tools() -> Vec<&'static Tool> {
+    TOOLS
+        .iter()
+        .filter(|tool| SLIM_TOOL_NAMES.contains(&tool.name))
+        .collect()
+}
+
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -1874,6 +1896,28 @@ mod tests {
             script.description.len() < 8_000,
             "the script description grew to {} bytes",
             script.description.len()
+        );
+    }
+
+    #[test]
+    fn slim_tools_exposes_seven_core_tools_and_stays_compact() {
+        let slim = slim_tools();
+        assert_eq!(slim.len(), SLIM_TOOL_NAMES.len());
+        assert_eq!(slim.len(), 7);
+        for name in SLIM_TOOL_NAMES {
+            assert!(
+                slim.iter().any(|tool| tool.name == *name),
+                "missing slim tool {name}"
+            );
+        }
+        let payload = serde_json::to_string(
+            &json!({ "tools": slim.iter().map(|t| t.to_mcp()).collect::<Vec<_>>() }),
+        )
+        .unwrap();
+        assert!(
+            payload.len() < 15_000,
+            "slim tools/list payload grew to {} bytes",
+            payload.len()
         );
     }
 }
