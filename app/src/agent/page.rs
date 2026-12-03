@@ -1163,15 +1163,40 @@ impl Page {
         prev_renderer_refs: Option<&HashMap<(String, u32), String>>,
         next_ref_start: usize,
     ) -> Result<SnapshotResult, String> {
+        self.snapshot_fast_with_options(
+            bridge,
+            Options {
+                interactive,
+                ..Options::default()
+            },
+            scope,
+            selector,
+            root_renderer,
+            prev_renderer_refs,
+            next_ref_start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn snapshot_fast_with_options(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        options: Options,
+        scope: Scope,
+        selector: Option<&str>,
+        root_renderer: Option<(String, u32)>,
+        prev_renderer_refs: Option<&HashMap<(String, u32), String>>,
+        next_ref_start: usize,
+    ) -> Result<SnapshotResult, String> {
         let scope_str = match scope {
             Scope::Viewport => "viewport",
             Scope::Full => "full",
             Scope::Subtree => "subtree",
         };
         let mut params = json!({
-            "interactive": interactive,
+            "interactive": options.interactive,
             "scope": scope_str,
-            "max_refs": 400,
+            "max_refs": options.max_refs,
         });
         if let Some(sel) = selector {
             params["selector"] = json!(sel);
@@ -1226,8 +1251,12 @@ impl Page {
             main.url.clone()
         };
 
-        let (snapshot, next_ref) =
-            snapshot::build_from_renderer(&frames, interactive, prev_renderer_refs, next_ref_start);
+        let (snapshot, next_ref) = snapshot::build_from_renderer_with_options(
+            &frames,
+            options,
+            prev_renderer_refs,
+            next_ref_start,
+        );
         let document = match self.cached_loader_id() {
             Some(id) => id,
             None => self.document()?,
@@ -1259,6 +1288,30 @@ impl Page {
     pub fn snapshot_scoped_with_refs(
         &self,
         interactive: bool,
+        scope: Scope,
+        selector: Option<&str>,
+        root_node: Option<i64>,
+        prev_node_to_ref: Option<&HashMap<i64, String>>,
+        next_ref_start: usize,
+    ) -> Result<SnapshotResult, String> {
+        self.snapshot_scoped_with_options(
+            Options {
+                interactive,
+                ..Options::default()
+            },
+            scope,
+            selector,
+            root_node,
+            prev_node_to_ref,
+            next_ref_start,
+        )
+    }
+
+    /// Fast, scoped snapshot with full [`Options`], stable ref preservation,
+    /// and OOPIF cross-origin iframe stitching.
+    pub fn snapshot_scoped_with_options(
+        &self,
+        options: Options,
         scope: Scope,
         selector: Option<&str>,
         root_node: Option<i64>,
@@ -1383,10 +1436,6 @@ impl Page {
             None
         };
 
-        let options = Options {
-            interactive,
-            ..Options::default()
-        };
         let (main_snap, mut next_ref) = snapshot::build_with_refs(
             &nodes,
             &secret,

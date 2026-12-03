@@ -70,8 +70,17 @@ struct RefEntry {
     target: RefTarget,
 }
 
-/// Cache key identifying a snapshot's view parameters.
-type SnapshotCacheKey = (bool, Scope, Option<String>, Option<String>);
+/// Cache key identifying a snapshot's view parameters:
+/// `(interactive, scope, selector, root_ref, compact, fold_lists, max_bytes)`.
+type SnapshotCacheKey = (
+    bool,
+    Scope,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+    usize,
+);
 
 /// Bound on remembered per-view snapshot texts for `diff: true`.
 const MAX_SNAPSHOT_VIEWS: usize = 16;
@@ -98,12 +107,14 @@ pub struct TabRefs {
     last_texts: HashMap<SnapshotCacheKey, String>,
     /// Dirty epoch from `RendererBridge` at the time of the last renderer snapshot.
     cached_epoch: u64,
-    /// Cache key `(interactive, scope, selector, root_ref)` for the last renderer snapshot.
+    /// Cache key `(interactive, scope, selector, root_ref, compact, fold_lists, max_bytes)` for the last renderer snapshot.
     cached_key: Option<SnapshotCacheKey>,
     /// Cached `"<title>\n<url>"` heading for zero-cost cache hits.
     cached_heading: String,
     /// Ref count of the last snapshot, reported again on a cache hit.
     cached_ref_count: usize,
+    /// Folded item count of the last snapshot, reported again on a cache hit when > 0.
+    cached_folded: usize,
 }
 
 /// Folds a fresh snapshot's table into the tab's previous one.
@@ -2393,7 +2404,7 @@ async fn with_optional_snapshot(
 }
 
 struct ParsedSnapshotArgs {
-    interactive: bool,
+    options: snapshot::Options,
     diff: bool,
     selector: Option<String>,
     scope: Scope,
@@ -2411,6 +2422,19 @@ fn parse_snapshot_args(
         .get("interactive")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let compact = params
+        .get("compact")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fold_lists = params
+        .get("fold_lists")
+        .and_then(Value::as_bool)
+        .unwrap_or(compact);
+    let max_bytes = params
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(1024, 65536) as usize)
+        .unwrap_or(65536);
     let diff = params.get("diff").and_then(Value::as_bool).unwrap_or(false);
     let selector = params
         .get("selector")
@@ -2464,9 +2488,24 @@ fn parse_snapshot_args(
             "`root` or `selector` is required when `scope` is \"subtree\".",
         ));
     }
-    let cache_key: SnapshotCacheKey = (interactive, scope, selector.clone(), root_ref);
-    Ok(ParsedSnapshotArgs {
+    let options = snapshot::Options {
         interactive,
+        compact,
+        fold_lists,
+        max_bytes,
+        ..snapshot::Options::default()
+    };
+    let cache_key: SnapshotCacheKey = (
+        interactive,
+        scope,
+        selector.clone(),
+        root_ref,
+        compact,
+        fold_lists,
+        max_bytes,
+    );
+    Ok(ParsedSnapshotArgs {
+        options,
         diff,
         selector,
         scope,
@@ -2487,7 +2526,7 @@ fn try_snapshot_cache_hit(
     if epoch == 0 || Page::cached_pending_dialog(target).is_some() {
         return None;
     }
-    let (heading, last_text, ref_count) = cx.update(|cx| {
+    let (heading, last_text, ref_count, folded) = cx.update(|cx| {
         let agent = cx.global::<Agents>().agents.get(&connection)?;
         let refs = agent.refs.get(&tab)?;
         if refs.cached_epoch == epoch && refs.cached_key.as_ref() == Some(cache_key) {
@@ -2495,6 +2534,7 @@ fn try_snapshot_cache_hit(
                 refs.cached_heading.clone(),
                 refs.last_texts.get(cache_key)?.clone(),
                 refs.cached_ref_count,
+                refs.cached_folded,
             ))
         } else {
             None
@@ -2505,11 +2545,15 @@ fn try_snapshot_cache_hit(
     } else {
         last_text
     };
-    Some(json!({
+    let mut out = json!({
         "text": format!("{heading}\n\n{body}"),
         "tab": tab_name(tab),
         "refs": ref_count,
-    }))
+    });
+    if !diff && folded > 0 {
+        out["folded"] = json!(folded);
+    }
+    Some(out)
 }
 
 struct SnapshotRefTables {
@@ -2569,7 +2613,7 @@ struct SnapshotCaptureJob {
     ffi: Option<Arc<DevToolsFfi>>,
     bridge: Arc<RendererBridge>,
     live: Live,
-    interactive: bool,
+    options: snapshot::Options,
     scope: Scope,
     selector: Option<String>,
     root_lookup: Option<(String, RefTarget, String)>,
@@ -2629,9 +2673,9 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
         if epoch_before == 0 {
             epoch_before = job.bridge.bump_dirty();
         }
-        if let Ok(mut result) = page.snapshot_fast(
+        if let Ok(mut result) = page.snapshot_fast_with_options(
             &job.bridge,
-            job.interactive,
+            job.options,
             job.scope,
             job.selector.as_deref(),
             root_renderer,
@@ -2658,8 +2702,8 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
     // Seamless CDP fallback when renderer context is not ready or root ref is CDP.
     page.wait(Wait::Load, "", SNAPSHOT_LOAD).ok();
     let mut result = page
-        .snapshot_scoped_with_refs(
-            job.interactive,
+        .snapshot_scoped_with_options(
+            job.options,
             job.scope,
             job.selector.as_deref(),
             root_cdp_node,
@@ -2723,7 +2767,7 @@ async fn snapshot(
         ffi,
         bridge,
         live,
-        interactive: args.interactive,
+        options: args.options,
         scope: args.scope,
         selector: args.selector,
         root_lookup: args.root_lookup,
@@ -2756,6 +2800,7 @@ async fn snapshot(
     let used_renderer = captured.used_renderer;
     let cached_epoch = captured.cached_epoch;
     let ref_count = captured.result.snapshot.refs.len();
+    let folded = captured.result.snapshot.folded;
     cx.update(|cx| {
         if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
             let fresh = TabRefs {
@@ -2773,6 +2818,7 @@ async fn snapshot(
                 },
                 cached_heading: heading.clone(),
                 cached_ref_count: ref_count,
+                cached_folded: folded,
             };
             let prev = agent.refs.remove(&tab);
             agent.refs.insert(tab, merge_tab_refs(prev, fresh));
@@ -2791,6 +2837,9 @@ async fn snapshot(
         "tab": tab_name(tab),
         "refs": ref_count,
     });
+    if folded > 0 {
+        out["folded"] = json!(folded);
+    }
     if let Some(dialog) = captured.result.dialog {
         out["dialog"] = dialog;
     }
@@ -7063,11 +7112,12 @@ mod tests {
             cached_key: None,
             cached_heading: String::new(),
             cached_ref_count: refs.len(),
+            cached_folded: 0,
         }
     }
 
     fn full_view() -> SnapshotCacheKey {
-        (true, Scope::Full, None, None)
+        (true, Scope::Full, None, None, false, false, 65536)
     }
 
     fn header_view() -> SnapshotCacheKey {
@@ -7076,6 +7126,9 @@ mod tests {
             Scope::Viewport,
             Some(".vector-header-end".to_string()),
             None,
+            false,
+            false,
+            65536,
         )
     }
 
