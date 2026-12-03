@@ -1,4 +1,5 @@
 target/
+target-*/
 
 # Recreated by scripts/vendor-gpui.sh
 vendor/

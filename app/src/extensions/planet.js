@@ -1,5 +1,5 @@
 // The planet on the welcome page: a lit, turning sphere and its moon, in
-// characters. The one on the website (website/src/scripts/planet.js) as a
+// characters. The one on the website, rewritten as a
 // plain script, and finer: more and smaller characters, for a planet that is
 // most of a window. `orbitPlanet.turning(pre)` draws it and keeps it turning.
 const orbitPlanet = (() => {

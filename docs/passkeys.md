@@ -297,7 +297,7 @@ Two limits:
   - It talks to the tunnel server the phone names: `cable.ua5v.com` (Google) or
     `cable.auth.com` (Apple).
   - Linked phones are kept in profile prefs (`CableLinkingEventHandler`).
-  - Update `website/privacy.html` when (b) ships.
+  - Update the website privacy page when (b) ships.
 - **Secrets in the app.**
   - `qr_code` is a session secret. Never log it.
   - The PIN crosses as UTF-8. The Rust side should zero its buffer (the

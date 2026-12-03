@@ -27,7 +27,6 @@ jobs:
       contents: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
-      website: ${{ steps.filter.outputs.website }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,7 +38,6 @@ jobs:
           set -euo pipefail
 
           rust=false
-          website=false
 
           if [ "${{ github.event_name }}" = "push" ]; then
             # Always run full Rust/macOS CI on push to main.
@@ -50,7 +48,6 @@ jobs:
             elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
               changed=$(git diff --name-only HEAD~1 HEAD)
             else
-              website=true
               changed=""
             fi
           elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -64,7 +61,6 @@ jobs:
             else
               # Fallback to running everything if base SHA is unavailable.
               rust=true
-              website=true
               changed=""
             fi
           fi
@@ -73,17 +69,13 @@ jobs:
             while IFS= read -r file; do
               [ -z "$file" ] && continue
               case "$file" in
-                website/*|docs/*|*.md|.gitignore|LICENSE*|.agents/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE*) ;;
+                docs/*|*.md|.gitignore|LICENSE*|.agents/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE*) ;;
                 *) rust=true ;;
-              esac
-              case "$file" in
-                website/*|.github/workflows/ci.yml) website=true ;;
               esac
             done <<< "$changed"
           fi
 
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          echo "website=$website" >> "$GITHUB_OUTPUT"
 
   fmt:
     name: rustfmt
@@ -126,35 +118,6 @@ jobs:
 
       # Unit tests for smoke/agent scripts. Real app E2E runs happen locally.
       - run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
-
-  website:
-    name: Website
-    needs: [changes]
-    if: needs.changes.outputs.website == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: website/package-lock.json
-
-      - name: Install dependencies
-        working-directory: website
-        run: npm ci
-
-      - name: Typecheck website
-        working-directory: website
-        run: npm run check
-
-      - name: Build website
-        working-directory: website
-        run: npm run build
 
   orbit-agent-linux:
     name: orbit-agent (Linux)

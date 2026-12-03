@@ -12,7 +12,6 @@ Core product rule: **Orbit has no AI in it.** No model, no chat UI, no API key, 
 - `xtask/` — macOS `.app` bundling, code signing, notarization, DMG, Sparkle release pipeline.
 - `scripts/` — E2E smoke harness (`smoke_test.py`), media codec verifier (`codec_check.py`), Agent E2E/verify harness (`agent_harness.py`, `agent_harness_pkg/`, `agent_fixtures.py`), local BYO-Agent eval pack (`agent_eval.py`), launch/memory bench (`bench.py`), CEF watcher (`cef_watch.py`), GPUI vendoring (`vendor-gpui.sh`).
 - `vendor/zed/` — Excluded from Cargo workspace, recreated by `bash scripts/vendor-gpui.sh` from a pinned Zed commit + `patches/gpui-*.patch`. Never edit `vendor/zed/` directly without updating `patches/`.
-- `website/` — Astro + TypeScript website (`npm run check`, `npm run build`).
 - Deeper docs: [README.md](README.md), [docs/agents.md](docs/agents.md), [docs/agent-roadmap.md](docs/agent-roadmap.md), [docs/release.md](docs/release.md), [docs/codecs.md](docs/codecs.md), [docs/benchmarks/README.md](docs/benchmarks/README.md).
 
 ## Non-Negotiable Architecture Invariants
@@ -37,7 +36,6 @@ Run `just doctor` once on a fresh macOS setup.
 ### Local fast gates (default before pushing)
 - **Rust format & lint**: `just fmt-check` and `just clippy` (do not run `cargo fmt --all`, which would touch `vendor/zed`).
 - **Fast unit tests (Rust + Python)**: `just test` (`cargo test --workspace` + Python `unittest` discovery under `scripts/`).
-- **Website changes**: `cd website && npm run check && npm run build`.
 
 ### Local macOS Bundle & E2E gates (run locally when verifying GUI/CEF/Agent changes; CI runs check, unit tests, doc, and bundle build only)
 - **Build macOS bundle**: `just bundle` (required before any live browser/agent harness).
