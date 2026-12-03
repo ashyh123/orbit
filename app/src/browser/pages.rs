@@ -334,9 +334,11 @@ fn on_page_request(request: &Value, cx: &mut App) {
         // And the dialog New Space puts up, filled in and answered.
         ("dev", "space-answer") if crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some() => {
             if let Some(handle) = front_window(cx) {
-                handle
-                    .update(cx, |this, _, cx| this.dev_answer_space_dialog(cx))
-                    .ok();
+                cx.defer(move |cx| {
+                    handle
+                        .update(cx, |this, _, cx| this.dev_answer_space_dialog_now(cx))
+                        .ok();
+                });
             }
         }
         ("dev", "password-answer") if crate::dev::var_os("ORBIT_DEV_PASSWORD_ANSWER").is_some() => {

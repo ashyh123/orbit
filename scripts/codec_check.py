@@ -29,7 +29,13 @@ CODECS = [
     ("codec-mp3", "MP3", "audio/mpeg"),
 ]
 
-PROPRIETARY_CHECKS = {"codec-h264", "codec-aac", "codec-hevc", "codec-h264-mse"}
+PROPRIETARY_CHECKS = {
+    "codec-h264",
+    "codec-aac",
+    "codec-hevc",
+    "codec-h264-mse",
+    "codec-h264-decode-frame",
+}
 
 
 def bundle_has_codecs(bundle):
@@ -66,8 +72,48 @@ def check_media_source(ctx):
     return "supported"
 
 
+def check_h264_decode_frame(ctx):
+    page = ctx.page()
+    src = ctx.site.url("/float.mp4")
+    page.eval(
+        f"""(() => {{
+          let v = document.getElementById('codec-h264-video');
+          if (v) v.remove();
+          v = document.createElement('video');
+          v.id = 'codec-h264-video';
+          v.muted = true;
+          v.playsInline = true;
+          v.preload = 'auto';
+          v.src = {json.dumps(src)};
+          document.body.appendChild(v);
+          v.play().catch(() => {{}});
+          return true;
+        }})()"""
+    )
+
+    def decoded():
+        state = page.peek(
+            "(() => { const v = document.getElementById('codec-h264-video');"
+            " return v ? {ready: v.readyState, width: v.videoWidth, height: v.videoHeight,"
+            " error: v.error ? v.error.code : null} : null; })()"
+        )
+        if not state:
+            return None
+        if state["error"] is not None:
+            raise smoke.Failed(f"video element error code {state['error']}")
+        if state["ready"] >= 2 and state["width"] > 0:
+            return state
+        return None
+
+    state = smoke.wait_until(decoded, 10, 0.2)
+    if not state:
+        raise smoke.Failed("video never reached readyState >= 2 with videoWidth > 0")
+    return f"readyState={state['ready']} ({state['width']}x{state['height']})"
+
+
 CHECKS = [make_codec_check(*codec) for codec in CODECS] + [
     ("codec-h264-mse", "MediaSource: H.264", check_media_source),
+    ("codec-h264-decode-frame", "Decode H.264 frame (float.mp4)", check_h264_decode_frame),
 ]
 
 
