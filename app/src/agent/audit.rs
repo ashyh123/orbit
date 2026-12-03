@@ -167,7 +167,12 @@ fn redact_value(value: &Value, key: Option<&str>, redact_cookie_values: bool) ->
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
-                if is_sensitive_key(k, redact_cookie_values) {
+                if redact_cookie_values
+                    && k.eq_ignore_ascii_case("cookies")
+                    && (v.is_array() || v.is_object())
+                {
+                    out.insert(k.clone(), redact_value(v, Some(k), redact_cookie_values));
+                } else if is_sensitive_key(k, redact_cookie_values) {
                     out.insert(k.clone(), Value::String(REDACTED.to_string()));
                 } else {
                     out.insert(k.clone(), redact_value(v, Some(k), redact_cookie_values));

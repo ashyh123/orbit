@@ -721,6 +721,7 @@ wrap_request_handler! {
 pub(crate) struct GpuiCefRequestHandler;
 
 impl GpuiCefRequestHandler {
+    #[allow(clippy::new_ret_no_self)]
     pub(crate) fn new(page: Rc<PageState>) -> RequestHandler {
         let adblock = page.shared.adblock();
         InnerRequestHandler::new(page, adblock)

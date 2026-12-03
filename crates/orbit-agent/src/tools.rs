@@ -276,6 +276,9 @@ pub static TOOLS: &[Tool] = &[
                     "scope": { "type": "string", "enum": ["viewport", "full", "subtree"], "default": "viewport", "description": "How much of the page to include: what is in view, the whole page, or under root." },
                     "root": { "type": "string", "description": "A ref from a prior `snapshot` to scope to when scope is \"subtree\"." },
                     "diff": { "type": "boolean", "default": false, "description": "Return only added/removed lines compared to the previous snapshot of this tab." },
+                    "compact": { "type": "boolean", "default": false, "description": "Compact output: truncates long names (120 chars) and enables list folding unless `fold_lists` is explicitly false." },
+                    "fold_lists": { "type": "boolean", "description": "Fold consecutive repeating homogeneous list/card items (keeping first 3 and last 1). Defaults to true when `compact` is true, false otherwise." },
+                    "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 65536, "description": "Maximum byte budget for the snapshot body (1024-65536, default 65536)." },
                 }),
                 &[],
             )
@@ -1507,8 +1510,8 @@ mod tests {
     }
 
     #[test]
-    fn tool_count_is_38() {
-        assert_eq!(TOOLS.len(), 38);
+    fn tool_count_is_43() {
+        assert_eq!(TOOLS.len(), 43);
     }
 
     #[test]
@@ -1866,9 +1869,9 @@ mod tests {
         let script = find("script").unwrap();
         assert!(script.description.contains("declare class Page"));
         assert!(script.description.contains("declare const orbit"));
-        // Roughly 1.5k tokens at ~3.5 bytes a token for dense code.
+        // Roughly 2k tokens at ~3.5 bytes a token for 43 tools' dense TS declarations.
         assert!(
-            script.description.len() < 5_500,
+            script.description.len() < 8_000,
             "the script description grew to {} bytes",
             script.description.len()
         );

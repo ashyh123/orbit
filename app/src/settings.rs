@@ -497,6 +497,7 @@ mod tests {
             languages: vec!["sv-SE".into(), "en".into()],
             block_third_party_cookies: true,
             do_not_track: true,
+            adblock: true,
             today_archive_hours: None,
             tab_sleep_minutes: Some(60),
             space_sleep_minutes: Some(30),

@@ -427,6 +427,7 @@ fn detect_fold_run(items: &[PendingItem], start: usize) -> Option<(usize, usize)
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_single_item(
     item: &PendingItem,
     options: Options,
@@ -642,6 +643,7 @@ fn emit_items(
 /// Builds a [`Snapshot`] directly from renderer-extracted frame payloads,
 /// emitting the same `- role "name" [attrs, ref=eN]: value` format as
 /// [`build_with_refs`] while preserving stable refs via `prev_key_to_ref`.
+#[allow(dead_code)]
 pub fn build_from_renderer(
     frames: &[RendererFrameInput],
     interactive: bool,
@@ -1390,6 +1392,7 @@ fn prop_i64(raw: &Value, name: &str) -> Option<i64> {
 
 /// Text on one line: runs of white space as one space, no invisible
 /// characters, and cut at [`MAX_NAME`] characters.
+#[allow(dead_code)]
 fn clean(text: &str) -> String {
     clean_with_limit(text, MAX_NAME)
 }

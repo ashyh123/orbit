@@ -59,7 +59,7 @@ fn global_engine() -> &'static Arc<Engine> {
     static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
     ENGINE.get_or_init(|| {
         let mut set = FilterSet::new(false);
-        set.add_filters(BUNDLED_RULES.lines(), ParseOptions::default());
+        set.add_filter_list(BUNDLED_RULES.to_string(), ParseOptions::default());
         Arc::new(Engine::new_with_filter_set(set))
     })
 }
@@ -164,7 +164,9 @@ pub(crate) fn should_block_url(
     let Ok(request) = Request::new(url, source_url, resource_type, method) else {
         return false;
     };
-    global_engine().check_network_request(&request).matched
+    global_engine()
+        .check_network_request(&request)
+        .should_block()
 }
 
 #[cfg(test)]

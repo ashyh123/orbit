@@ -23,7 +23,7 @@ declare const orbit: {
 declare class Page { // every method returns a Promise; await it
   id: string; title?: string; url?: string;
   goto(url: string); back(); forward(); reload(); close();
-  snapshot(opts?: { diff?: boolean } & Opts): Promise<string>; diff(opts?: Opts): Promise<string>;
+  snapshot(opts?: { diff?: boolean; compact?: boolean; fold_lists?: boolean; max_bytes?: number } & Opts): Promise<string>; diff(opts?: Opts): Promise<string>;
   read(): Promise<string>; // page text
   click(t: Target, opts?: Opts); hover(t: Target, opts?: Opts);
   type(t: Target, text: string, opts?: Opts); // type(text) alone types into the focused element

@@ -2668,7 +2668,7 @@ const STORE_URL: &str = "https://chromewebstore.google.com/category/extensions";
 impl BrowserWindow {
     /// The profile whose extensions this window shows: the tab in front's,
     /// which a favorite may have from another space, or else the space's.
-    pub(super) fn extensions_profile(&self) -> Option<&str> {
+    pub(crate) fn extensions_profile(&self) -> Option<&str> {
         match self
             .active
             .and_then(|id| self.all_tabs().find(|tab| tab.id == id))

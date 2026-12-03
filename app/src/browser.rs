@@ -5997,12 +5997,25 @@ impl BrowserWindow {
             .unwrap_or_else(|| crate::settings::current().adblock)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn space_adblock_state(&self, space_id: u64) -> (bool, u64) {
-        (self.effective_space_adblock(space_id), 0)
+    pub(crate) fn space_adblock_state(&self, space_id: u64, cx: &App) -> (bool, u64) {
+        let enabled = self.effective_space_adblock(space_id);
+        let blocked = self
+            .spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .map(|space| {
+                space
+                    .tabs
+                    .iter()
+                    .chain(space.favorites.iter())
+                    .filter_map(|tab| tab.webview.as_ref())
+                    .map(|webview| webview.read(cx).adblock_blocked_count())
+                    .sum()
+            })
+            .unwrap_or(0);
+        (enabled, blocked)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_space_adblock(
         &mut self,
         space_id: u64,

@@ -1152,7 +1152,7 @@ impl Page {
     }
 
     /// Zero-CDP renderer shared-memory snapshot fast path.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn snapshot_fast(
         &self,
         bridge: &gpui_cef::RendererBridge,

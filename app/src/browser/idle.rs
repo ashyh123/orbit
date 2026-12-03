@@ -277,7 +277,7 @@ impl BrowserWindow {
 
     /// Whether an agent has started on a tab since it was asked whether it
     /// may sleep, or the agent in its Space is at work again: then it stays.
-    fn agent_needs(&self, id: u64, cx: &App) -> bool {
+    pub(super) fn agent_needs(&self, id: u64, cx: &App) -> bool {
         let Some(tab) = self.all_tabs().find(|tab| tab.id == id) else {
             return false;
         };
@@ -415,7 +415,7 @@ impl BrowserWindow {
 
     /// Unloads a background tab, leaving it as it looked. Showing it again
     /// loads it where it was.
-    fn sleep_tab(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn sleep_tab(&mut self, id: u64, cx: &mut Context<Self>) {
         // An agent may have started on it since it was asked.
         if self.shows_tab(id) || self.agent_needs(id, cx) {
             return;

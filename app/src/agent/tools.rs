@@ -7183,7 +7183,15 @@ mod tests {
         let mut prev = tab_refs("doc1", full_view(), "t", &[]);
         for i in 0..MAX_SNAPSHOT_VIEWS {
             prev.last_texts.insert(
-                (true, Scope::Subtree, Some(format!("#s{i}")), None),
+                (
+                    true,
+                    Scope::Subtree,
+                    Some(format!("#s{i}")),
+                    None,
+                    false,
+                    false,
+                    64 * 1024,
+                ),
                 String::new(),
             );
         }

@@ -7,12 +7,13 @@ use std::sync::{
 };
 
 use gpui::{App, AsyncApp, WindowHandle};
+use gpui_cef::DownloadAction;
 use orbit_agent::protocol::{code, Error};
 use serde_json::{json, Value};
 
 use super::Agents;
 use crate::browser::BrowserWindow;
-use crate::downloads::{state_name, DownloadAction, Downloads};
+use crate::downloads::{state_name, Downloads};
 use crate::history::{now_ms, rank, History};
 
 fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), Error> {
@@ -58,7 +59,7 @@ fn workspace_window(
         .find_map(|w| w.downcast::<BrowserWindow>())
         .ok_or_else(|| {
             Error::new(
-                code::NO_WINDOW,
+                code::FAILED,
                 "No Orbit browser window is open. Call `open` first.",
             )
         })?;
@@ -136,21 +137,29 @@ pub(super) fn space(
 
     match action {
         "info" => window
-            .update(cx, |this, _, _| {
+            .update(cx, |this, _, cx| {
                 let id = match space_arg {
                     Some(_) => this
                         .agent_resolve_space(space_arg)
                         .ok_or_else(|| failed("Space not found."))?,
                     None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
                 };
-                let info = this
+                let mut info = this
                     .agent_space_info(id)
                     .ok_or_else(|| failed("Space not found."))?;
+                let (adblock_enabled, adblock_blocked_count) = this.space_adblock_state(id, cx);
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("adblock_enabled".into(), json!(adblock_enabled));
+                    obj.insert(
+                        "adblock_blocked_count".into(),
+                        json!(adblock_blocked_count),
+                    );
+                }
                 let name = info["name"].as_str().unwrap_or("");
                 let count = info["tab_count"].as_u64().unwrap_or(0);
                 Ok(json!({
                     "space": info,
-                    "text": format!("Space {id} ({name}): {count} tab(s)."),
+                    "text": format!("Space {id} ({name}): {count} tab(s), adblock={adblock_enabled} (blocked {adblock_blocked_count})."),
                 }))
             })
             .map_err(|_| failed("Window closed."))?,
@@ -172,15 +181,15 @@ pub(super) fn space(
                             "id": t.id,
                             "title": t.title,
                             "url": t.url,
-                            "active": t.active,
-                            "asleep": t.asleep,
+                            "loading": t.loading,
+                            "showing": t.showing,
                         })
                     })
                     .collect();
                 let lines: Vec<String> = tabs
                     .iter()
                     .map(|t| {
-                        let mark = if t.active { "*" } else { " " };
+                        let mark = if t.showing { "*" } else { " " };
                         format!("{mark} t{} — {} ({})", t.id, t.title, t.url)
                     })
                     .collect();
@@ -318,20 +327,28 @@ pub(super) fn space(
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| bad_request("`enabled` (boolean) is required for set_adblock."))?;
-            let id = window
-                .update(cx, |this, _, _| match space_arg {
-                    Some(_) => this
-                        .agent_resolve_space(space_arg)
-                        .ok_or_else(|| failed("Space not found.")),
-                    None => Ok(agent_space_id.unwrap_or_else(|| this.current_space_id())),
+            window
+                .update(cx, |this, _, cx| {
+                    let id = match space_arg {
+                        Some(_) => this
+                            .agent_resolve_space(space_arg)
+                            .ok_or_else(|| failed("Space not found."))?,
+                        None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
+                    };
+                    if this.agent_space_info(id).is_none() {
+                        return Err(failed("Space not found."));
+                    }
+                    this.set_space_adblock(id, enabled, cx);
+                    let (adblock_enabled, adblock_blocked_count) =
+                        this.space_adblock_state(id, cx);
+                    Ok(json!({
+                        "space_id": id,
+                        "adblock_enabled": adblock_enabled,
+                        "adblock_blocked_count": adblock_blocked_count,
+                        "text": format!("Set adblock for space {id} to {adblock_enabled}."),
+                    }))
                 })
-                .map_err(|_| failed("Window closed."))??;
-            Err(Error::new(
-                code::UNSUPPORTED,
-                format!(
-                    "Per-space adblock toggle (space={id}, enabled={enabled}) is not yet wired to BrowserWindow::set_space_adblock."
-                ),
-            ))
+                .map_err(|_| failed("Window closed."))?
         }
 
         other => Err(bad_request(format!("Unknown `space` action {other:?}."))),
