@@ -21,6 +21,7 @@ pub fn script_file_for_gen(gen: u64) -> String {
 }
 
 /// The longest source line quoted back in an error.
+#[cfg(test)]
 const MAX_QUOTED: usize = 120;
 
 /// A place in the user's script, 1-based.
@@ -149,6 +150,7 @@ pub fn place_in_source_for(
 
 /// The message an agent sees for an error thrown by its script: the engine's
 /// message, the callee for a bare "not a function", and where it happened.
+#[cfg(test)]
 pub fn describe_in(
     script_file: &str,
     message: &str,

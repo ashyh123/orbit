@@ -521,7 +521,7 @@ pub static TOOLS: &[Tool] = &[
                 &[],
             )
         },
-        read_only: true,
+        read_only: false,
         asks_the_person: false,
     },
     Tool {
@@ -563,7 +563,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
-        asks_the_person: true,
+        asks_the_person: false,
     },
     Tool {
         name: "take_over",
@@ -582,7 +582,7 @@ pub static TOOLS: &[Tool] = &[
             )
         },
         read_only: false,
-        asks_the_person: true,
+        asks_the_person: false,
     },
     Tool {
         name: "paste",
@@ -670,7 +670,7 @@ pub static TOOLS: &[Tool] = &[
                     "delta_y": { "type": "number", "default": 0 },
                     "modifiers": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["shift", "control", "alt"] },
+                        "items": { "type": "string", "enum": ["shift", "control", "alt", "meta"] },
                     },
                     "then_snapshot": then_snapshot(),
                 }),
@@ -939,7 +939,7 @@ mod tests {
     #[test]
     fn the_instructions_name_only_tools_there_are() {
         // Answers and levels the instructions quote, which are not tools.
-        let not_tools = ["stopped", "paused", "stale_ref", "ask"];
+        let not_tools = ["stopped", "paused", "stale_ref"];
         for (index, quoted) in INSTRUCTIONS.split('`').enumerate() {
             if index % 2 == 1 && !not_tools.contains(&quoted) {
                 assert!(find(quoted).is_some(), "the instructions name `{quoted}`");
@@ -951,8 +951,8 @@ mod tests {
     fn take_over_schema_matches_contract() {
         let take_over = find("take_over").expect("take_over tool registered");
         assert!(!take_over.read_only);
-        assert!(take_over.asks_the_person);
-        assert!(take_over.timeout().is_none());
+        assert!(!take_over.asks_the_person);
+        assert!(take_over.timeout().is_some());
         let schema = (take_over.input)();
         assert_eq!(schema["type"], "object");
         assert_eq!(schema["additionalProperties"], false);
@@ -1033,8 +1033,7 @@ mod tests {
         );
 
         assert!(find("console").unwrap().read_only);
-        assert!(find("network").unwrap().read_only);
-        for name in ["batch", "eval", "fetch", "dialog", "script"] {
+        for name in ["batch", "eval", "fetch", "network", "dialog", "script"] {
             assert!(
                 !find(name).unwrap().read_only,
                 "{name} should not be read_only"
@@ -1089,9 +1088,54 @@ mod tests {
     }
 
     #[test]
-    fn phase_7a_new_and_updated_schemas_match_contract() {
+    fn tool_count_is_38() {
         assert_eq!(TOOLS.len(), 38);
+    }
 
+    #[test]
+    fn mutating_tools_are_never_marked_read_only() {
+        for name in [
+            "open",
+            "navigate",
+            "click",
+            "type",
+            "select",
+            "scroll",
+            "hover",
+            "press",
+            "mouse",
+            "drag_and_drop",
+            "upload",
+            "wait_for_download",
+            "close_tab",
+            "eval",
+            "fetch",
+            "pdf",
+            "network",
+            "dialog",
+            "switch_space",
+            "take_over",
+            "paste",
+            "hand_off",
+            "cookies",
+            "cdp",
+            "set_audio_muted",
+            "batch",
+            "release",
+            "script",
+        ] {
+            let tool = find(name).unwrap_or_else(|| panic!("missing tool {name}"));
+            assert!(
+                !tool.read_only,
+                "mutating tool `{name}` must not be read_only"
+            );
+        }
+        assert!(!find("switch_space").unwrap().asks_the_person);
+        assert!(!find("take_over").unwrap().asks_the_person);
+    }
+
+    #[test]
+    fn phase_7a_new_and_updated_schemas_match_contract() {
         let upload = find("upload").expect("upload tool registered");
         assert!(!upload.read_only);
         assert!(!upload.asks_the_person);
@@ -1160,7 +1204,7 @@ mod tests {
         assert_eq!(mouse_schema["properties"]["delta_y"]["default"], 0);
         assert_eq!(
             mouse_schema["properties"]["modifiers"]["items"]["enum"],
-            json!(["shift", "control", "alt"])
+            json!(["shift", "control", "alt", "meta"])
         );
         assert_eq!(
             mouse_schema["properties"]["then_snapshot"]["default"],
@@ -1200,8 +1244,6 @@ mod tests {
 
     #[test]
     fn phase_7b_7c_new_and_updated_schemas_match_contract() {
-        assert_eq!(TOOLS.len(), 38);
-
         let cdp = find("cdp").expect("cdp tool registered");
         assert!(!cdp.read_only);
         let cdp_schema = (cdp.input)();

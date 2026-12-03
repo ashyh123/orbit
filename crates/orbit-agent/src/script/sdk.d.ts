@@ -7,7 +7,7 @@ declare const orbit: {
   page(tabId: string): Page;
   spaces(): Promise<any>; downloads(opts?: Opts): Promise<any>;
   switchSpace(space: string, reason: string): Promise<any>;
-  takeOver(reason: string, space?: string): Promise<any>;
+  takeOver(reason: string | ({ reason: string } & Opts), space?: string | { space?: string; window_id?: string; space_id?: string; tab_id?: string }): Promise<any>;
   handOff(reason: string, opts?: { non_blocking?: boolean }): Promise<any>;
   waitForControl(timeoutMs?: number): Promise<any>;
   task(opts?: string | Opts): Promise<any>;

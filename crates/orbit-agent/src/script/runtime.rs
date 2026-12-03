@@ -414,7 +414,7 @@ impl JsEngine {
         // Drain any stale completions left over from an earlier run.
         while self.completion_rx.try_recv().is_ok() {}
 
-        let script_file = {
+        let (current_gen, script_file) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.run_gen = st.run_gen.wrapping_add(1);
             st.script_file = located::script_file_for_gen(st.run_gen);
@@ -424,7 +424,7 @@ impl JsEngine {
             st.cancel = req.cancel.clone();
             st.timers.clear();
             st.logs.clear();
-            st.script_file.clone()
+            (st.run_gen, st.script_file.clone())
         };
 
         let now_ms = self.base_instant.elapsed().as_millis() as u64;
@@ -438,6 +438,7 @@ impl JsEngine {
         let run_result = self.run_loop(
             &wrapped,
             &script_file,
+            current_gen,
             deadline,
             req.cancel.as_deref(),
         );
@@ -498,6 +499,7 @@ impl JsEngine {
         &self,
         wrapped: &str,
         script_file: &str,
+        current_gen: u64,
         deadline: Instant,
         ext_cancel: Option<&AtomicBool>,
     ) -> Result<Value, RunFailure> {
@@ -1124,7 +1126,8 @@ mod tests {
                         }),
                     ),
                     "wait" | "type" | "select" | "hover" | "cdp" | "cookies" | "pdf"
-                    | "set_audio_muted" | "network" | "task" | "release" | "hand_off" => Reply::ok(
+                    | "set_audio_muted" | "network" | "task" | "release" | "hand_off"
+                    | "take_over" => Reply::ok(
                         req.id,
                         json!({
                             "method": req.method,
@@ -2173,7 +2176,8 @@ mod tests {
 
     #[test]
     fn script_line_reads_the_innermost_frame_of_this_run_only() {
-        let trace = "Error: x\n    at helper (<script#12>:9:3)\n    at <anonymous> (<script#1>:7:5)\n";
+        let trace =
+            "Error: x\n    at helper (<script#12>:9:3)\n    at <anonymous> (<script#1>:7:5)\n";
         let frame_line = |file: &str| {
             located::first_script_frame_in(trace, file)
                 .and_then(|(line, _)| line.checked_sub(wrap_header_lines()))
@@ -2208,6 +2212,145 @@ mod tests {
 
         let out = run_once(&mgr, &client, "[1, 2, 3]", 5_000).unwrap();
         assert_eq!(out.value, json!([1, 2, 3]));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn multi_run_error_in_run_1_helper_attributes_to_run_2_line() {
+        let (_folder, client, server) = connect_mock("multi-run-err");
+        let mgr = SessionManager::new();
+        let run = |code: &str| {
+            mgr.run(
+                client.clone(),
+                ScriptRequest {
+                    code: code.into(),
+                    session: Some("multi-run-err".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+        };
+
+        // Run 1 defines a helper function that throws on line 2 of run 1.
+        run("function helperBoom() {\n  throw new Error(\"boom from helper\");\n}").unwrap();
+
+        // Run 2 calls that helper on line 2 of run 2.
+        let err = run("const ok = 1;\nhelperBoom();").unwrap_err();
+        assert_eq!(err.code, code::FAILED);
+        assert!(
+            err.message.starts_with("boom from helper"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("at script line 2: helperBoom();"),
+            "expected run 2's line, got: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("throw new Error"),
+            "must not attribute to run 1's source: {}",
+            err.message
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn page_ref_actions_forward_tab_id() {
+        let (_folder, client, server) = connect_mock("page-tab-id");
+        let mgr = SessionManager::new();
+
+        let out = run_once(
+            &mgr,
+            &client,
+            r#"
+                const p = orbit.page("t42");
+                const clicked = await p.click("e1");
+                const typedFocused = await p.type("hello");
+                const typedRef = await p.type("e2", "world");
+                const selected = await p.select("e3", ["a", "b"]);
+                const hovered = await p.hover("e4");
+                return { clicked, typedFocused, typedRef, selected, hovered };
+            "#,
+            5_000,
+        )
+        .unwrap();
+
+        assert_eq!(out.value["clicked"]["clicked"]["tab"], "t42");
+        assert_eq!(out.value["clicked"]["clicked"]["ref"], "e1");
+        assert_eq!(out.value["typedFocused"]["params"]["tab"], "t42");
+        assert_eq!(out.value["typedFocused"]["params"]["text"], "hello");
+        assert_eq!(out.value["typedRef"]["params"]["tab"], "t42");
+        assert_eq!(out.value["typedRef"]["params"]["ref"], "e2");
+        assert_eq!(out.value["typedRef"]["params"]["text"], "world");
+        assert_eq!(out.value["selected"]["params"]["tab"], "t42");
+        assert_eq!(out.value["selected"]["params"]["ref"], "e3");
+        assert_eq!(out.value["hovered"]["params"]["tab"], "t42");
+        assert_eq!(out.value["hovered"]["params"]["ref"], "e4");
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn orbit_take_over_forwards_window_space_and_tab_ids() {
+        let (_folder, client, server) = connect_mock("take-over-ids");
+        let mgr = SessionManager::new();
+
+        let out = run_once(
+            &mgr,
+            &client,
+            r#"
+                const legacy = await orbit.takeOver("need auth", "Work");
+                const withOpts = await orbit.takeOver("need auth", {
+                    space: "Work",
+                    window_id: "w2",
+                    space_id: "s3",
+                    tab_id: "t4",
+                });
+                const objOnly = await orbit.takeOver({
+                    reason: "inspect tab",
+                    window_id: "w5",
+                    space_id: "s6",
+                    tab_id: "t7",
+                });
+                return { legacy, withOpts, objOnly };
+            "#,
+            5_000,
+        )
+        .unwrap();
+
+        assert_eq!(
+            out.value["legacy"]["params"],
+            json!({ "reason": "need auth", "space": "Work" })
+        );
+        assert_eq!(
+            out.value["withOpts"]["params"],
+            json!({
+                "reason": "need auth",
+                "space": "Work",
+                "window_id": "w2",
+                "space_id": "s3",
+                "tab_id": "t4",
+            })
+        );
+        assert_eq!(
+            out.value["objOnly"]["params"],
+            json!({
+                "reason": "inspect tab",
+                "window_id": "w5",
+                "space_id": "s6",
+                "tab_id": "t7",
+            })
+        );
 
         mgr.close_all();
         drop(client);

@@ -761,17 +761,17 @@
       if (_isLocator(target)) {
         return _call("click", { tab: this.id, ...opts, locator: target });
       }
-      return _call("click", { ...opts, ref: _normRef(target) });
+      return _call("click", { tab: this.id, ...opts, ref: _normRef(target) });
     }
 
     type(target, text, opts = {}) {
       if (text === undefined) {
-        return _call("type", { text: String(target) });
+        return _call("type", { tab: this.id, text: String(target) });
       }
       if (_isLocator(target)) {
         return _call("type", { tab: this.id, ...opts, locator: target, text: String(text) });
       }
-      return _call("type", { ...opts, ref: _normRef(target), text: String(text) });
+      return _call("type", { tab: this.id, ...opts, ref: _normRef(target), text: String(text) });
     }
 
     fill(target, text, opts = {}) {
@@ -783,14 +783,14 @@
       if (_isLocator(target)) {
         return _call("select", { tab: this.id, ...opts, locator: target, values: list });
       }
-      return _call("select", { ...opts, ref: _normRef(target), values: list });
+      return _call("select", { tab: this.id, ...opts, ref: _normRef(target), values: list });
     }
 
     hover(target, opts = {}) {
       if (_isLocator(target)) {
         return _call("hover", { tab: this.id, ...opts, locator: target });
       }
-      return _call("hover", { ...opts, ref: _normRef(target) });
+      return _call("hover", { tab: this.id, ...opts, ref: _normRef(target) });
     }
 
     locator(expr, opts = {}) {
@@ -1158,11 +1158,17 @@
       return _call("switch_space", { space: String(space), reason: String(reason) });
     },
 
-    takeOver(reason, space) {
-      return _call(
-        "take_over",
-        space ? { reason: String(reason), space: String(space) } : { reason: String(reason) },
-      );
+    takeOver(reasonOrOpts, spaceOrOpts) {
+      if (reasonOrOpts && typeof reasonOrOpts === "object") {
+        return _call("take_over", { ...reasonOrOpts });
+      }
+      const params = { reason: String(reasonOrOpts) };
+      if (typeof spaceOrOpts === "string") {
+        if (spaceOrOpts) params.space = spaceOrOpts;
+      } else if (spaceOrOpts && typeof spaceOrOpts === "object") {
+        Object.assign(params, spaceOrOpts);
+      }
+      return _call("take_over", params);
     },
 
     handOff(reason, opts = {}) {
