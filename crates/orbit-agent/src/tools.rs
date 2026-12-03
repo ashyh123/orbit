@@ -215,7 +215,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "open",
         title: "Open a page",
-        description: "Opens an address (any URL scheme) in your space, in a new tab unless new_tab is false. The first call creates a Space in Orbit (using the user's Main profile by default, or profile \"ephemeral\" or \"isolated\" for a clean logged-out profile). Answers with the tab's id.",
+        description: "Opens an address (any URL scheme) in your space, in a new tab unless new_tab is false. By default the first call creates a Space in Orbit (using the user's Main profile, or profile \"ephemeral\" or \"isolated\" for a clean logged-out profile); pass `space` to attach directly to an existing user Space (or \"Agents\") without creating a new temporary space. Answers with the tab's id.",
         input: || {
             object(
                 json!({
@@ -223,6 +223,7 @@ pub static TOOLS: &[Tool] = &[
                     "new_tab": { "type": "boolean", "default": true, "description": "Open in a new tab, or in the tab showing." },
                     "name": { "type": "string", "description": "Optional human-readable name for the space when starting a new task (defaults to the first page's host)." },
                     "profile": { "type": "string", "description": "Optional profile for a new space: omit for the user's Main profile, or pass \"ephemeral\" or \"isolated\" for a clean logged-out profile." },
+                    "space": { "type": "string", "description": "Optional existing space name or id (from `spaces`) to open this page in directly without creating a new temporary space." },
                     "task_id": { "type": "string", "description": "Optional persistent task id to attach to or resume." },
                     "profile_mode": {
                         "type": "string",
@@ -665,7 +666,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "switch_space",
         title: "Switch space",
-        description: "Moves your window into one of the person's spaces (including private windows), auto-detaching any prior workspace without closing user tabs, where you are signed in as they are.",
+        description: "Attaches directly to an existing user Space (including private windows) without creating a duplicate temporary space, or switches to the isolated \"Agents\" space, auto-detaching any prior workspace without closing user tabs, where you are signed in as they are.",
         input: || {
             object(
                 json!({
@@ -1918,6 +1919,18 @@ mod tests {
             payload.len() < 15_000,
             "slim tools/list payload grew to {} bytes",
             payload.len()
+        );
+    }
+
+    #[test]
+    fn open_schema_includes_optional_space() {
+        let open = find("open").expect("open tool");
+        let schema = (open.input)();
+        assert_eq!(schema["properties"]["space"]["type"], "string");
+        let required = schema["required"].as_array().unwrap();
+        assert!(
+            !required.iter().any(|v| v.as_str() == Some("space")),
+            "space should be optional"
         );
     }
 }

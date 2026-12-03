@@ -150,9 +150,12 @@ an agent is active in.
   - Each Space tracks its `SpaceOwnership` (user-owned vs. agent-created or
     agent-claimed) and each tab tracks its `TabOrigin` (user-opened vs.
     agent-opened).
-  - Entering any of your existing Spaces via `switch_space` works immediately
-    using that Space's profile and sign-ins (auto-detaching any prior workspace
-    without closing user tabs).
+  - Entering any of your existing Spaces via `switch_space` or `open({ space })`
+    attaches directly to that Space and opens tabs there without creating a
+    duplicate domain-named space, using that Space's profile and sign-ins
+    (auto-detaching any prior workspace without closing user tabs;
+    `orbit call open '{"url":"...","space":"..."}'` preserves the tab in that
+    Space on exit).
 - **Spaces Overview indicator & live Space UI.** When one or more agents are
   active, the **Spaces Overview** toolbar button shows a subtle indicator so
   you can see agent activity without chrome clutter. Switching into an active
@@ -377,7 +380,7 @@ default; pass `strict: false` to act on the first match).
 
 | Tool | Arguments & Defaults | Behavior |
 |---|---|---|
-| `open` | `url` (required), `new_tab` (default `true`), `name`, `profile` (`"ephemeral"` / `"isolated"` or omit for Main), `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id`, `allowed_domains` (opt-in host allowlist), `read_only` (opt-in, default `false`) | Opens a URL (any scheme) in the agent's Space (creating a unified Space in the existing Orbit window on first call, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). Returns the tab id. `allowed_domains` / `read_only` declare [opt-in guardrails](#opt-in-guardrails-allowed_domains-and-read_only). |
+| `open` | `url` (required), `new_tab` (default `true`), `name`, `profile` (`"ephemeral"` / `"isolated"` or omit for Main), `space`, `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id`, `allowed_domains` (opt-in host allowlist), `read_only` (opt-in, default `false`) | Opens a URL (any scheme) in the agent's Space (creating a unified Space in the existing Orbit window on first call, attaching directly to an existing user Space via `space` without creating a duplicate domain-named space, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). `orbit call open '{"url":"...","space":"..."}'` preserves the tab in that Space on exit. Returns the tab id. `allowed_domains` / `read_only` declare [opt-in guardrails](#opt-in-guardrails-allowed_domains-and-read_only). |
 | `tabs` | *(none)* | Lists the agent window's tabs: id, title, URL, loading state, and active flag. |
 | `navigate` | `tab`, `url` or `action` (`back` \| `forward` \| `reload`) | Navigates a tab (any URL scheme) or runs history/reload navigation. Returns the final URL. |
 | `close_tab` | `tab` (required) | Closes any tab in the active Space and evicts its page state. |
@@ -404,7 +407,7 @@ default; pass `strict: false` to act on the first match).
 | `dialog` | `tab`, `accept` (default `true`), `prompt_text` | Accepts or dismisses a JavaScript `alert`, `confirm`, or `prompt` dialog. |
 | `paste` | `tab`, `text` (required), `html` | Pastes plain text (and optional HTML) into the focused element via the clipboard. |
 | `spaces` | *(none)* | Lists all of the user's spaces (including private windows), all open to agents by default, and which space the agent window is currently in. |
-| `switch_space` | `space` (required), `reason` (required) | Moves the agent window into any space (including private windows), auto-detaching any prior workspace without closing user tabs. |
+| `switch_space` | `space` (required), `reason` (required) | Attaches directly to an existing user Space (including private windows) without creating a duplicate temporary space, or switches to the isolated `"Agents"` space, auto-detaching any prior workspace without closing user tabs. |
 | `take_over` | `reason` (required), `space` | Claims any existing user Space (including private windows, native `NSView`) so the agent can inspect and act on its open tabs, auto-detaching any prior workspace without closing user tabs. |
 | `hand_off` | `reason` (required), `non_blocking` (default `false`) | Prompts the user to take over the Space (e.g. for login, 2FA, or CAPTCHA). Set `non_blocking: true` to return immediately without blocking for control. |
 | `wait_for_control` | `timeout_ms` (`1000`–`600000`, default `300000`) | Waits without MCP client timeout until the user hands control back to the agent. |

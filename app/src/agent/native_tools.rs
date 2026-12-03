@@ -50,13 +50,25 @@ fn workspace_window(
 ) -> Result<(WindowHandle<BrowserWindow>, Option<u64>), Error> {
     if let Some(agent) = cx.global::<Agents>().agents.get(&connection) {
         if let Some(window) = agent.window {
-            return Ok((window, agent.space_id));
+            if window.read(cx).is_ok() {
+                return Ok((window, agent.space_id));
+            }
         }
     }
-    let window = cx
-        .windows()
-        .into_iter()
-        .find_map(|w| w.downcast::<BrowserWindow>())
+    let window = crate::browser::frontmost_window(cx)
+        .or_else(|| {
+            cx.windows().into_iter().find_map(|w| {
+                let bw = w.downcast::<BrowserWindow>()?;
+                bw.read(cx)
+                    .is_ok_and(|this| this.is_normal_human_window())
+                    .then_some(bw)
+            })
+        })
+        .or_else(|| {
+            cx.windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<BrowserWindow>())
+        })
         .ok_or_else(|| {
             Error::new(
                 code::FAILED,
@@ -64,6 +76,48 @@ fn workspace_window(
             )
         })?;
     Ok((window, None))
+}
+
+fn normal_window_for_space_create(cx: &mut App) -> Result<WindowHandle<BrowserWindow>, Error> {
+    crate::browser::frontmost_window(cx)
+        .or_else(|| {
+            cx.windows().into_iter().find_map(|w| {
+                let bw = w.downcast::<BrowserWindow>()?;
+                bw.read(cx)
+                    .is_ok_and(|this| this.is_normal_human_window())
+                    .then_some(bw)
+            })
+        })
+        .ok_or_else(|| Error::new(code::FAILED, "No normal Orbit browser window is open."))
+}
+
+fn window_for_space_query(
+    connection: u64,
+    space_arg: Option<&str>,
+    cx: &mut App,
+) -> Result<(WindowHandle<BrowserWindow>, u64), Error> {
+    let (window, agent_space_id) = workspace_window(connection, cx)?;
+    let Some(arg) = space_arg else {
+        let id = agent_space_id
+            .or_else(|| window.read(cx).ok().map(|this| this.current_space_id()))
+            .ok_or_else(|| failed("Window closed."))?;
+        return Ok((window, id));
+    };
+    if let Ok(Some(id)) = window
+        .read(cx)
+        .map(|this| this.agent_resolve_space(Some(arg)))
+    {
+        return Ok((window, id));
+    }
+    for w in cx.windows() {
+        let Some(bw) = w.downcast::<BrowserWindow>() else {
+            continue;
+        };
+        if let Ok(Some(id)) = bw.read(cx).map(|this| this.agent_resolve_space(Some(arg))) {
+            return Ok((bw, id));
+        }
+    }
+    Err(failed("Space not found."))
 }
 
 fn parse_tab_id(name: &str) -> Result<u64, Error> {
@@ -133,79 +187,71 @@ pub(super) fn space(
         .unwrap_or("info");
     let space_arg = params.get("space").and_then(Value::as_str);
 
-    let (window, agent_space_id) = cx.update(|cx| workspace_window(connection, cx))?;
-
     match action {
-        "info" => window
-            .update(cx, |this, _, cx| {
-                let id = match space_arg {
-                    Some(_) => this
-                        .agent_resolve_space(space_arg)
-                        .ok_or_else(|| failed("Space not found."))?,
-                    None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                };
-                let mut info = this
-                    .agent_space_info(id)
-                    .ok_or_else(|| failed("Space not found."))?;
-                let (adblock_enabled, adblock_blocked_count) = this.space_adblock_state(id, cx);
-                if let Some(obj) = info.as_object_mut() {
-                    obj.insert("adblock_enabled".into(), json!(adblock_enabled));
-                    obj.insert(
-                        "adblock_blocked_count".into(),
-                        json!(adblock_blocked_count),
-                    );
-                }
-                let name = info["name"].as_str().unwrap_or("");
-                let count = info["tab_count"].as_u64().unwrap_or(0);
-                Ok(json!({
-                    "space": info,
-                    "text": format!("Space {id} ({name}): {count} tab(s), adblock={adblock_enabled} (blocked {adblock_blocked_count})."),
-                }))
-            })
-            .map_err(|_| failed("Window closed."))?,
+        "info" => {
+            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
+            window
+                .update(cx, |this, _, cx| {
+                    let mut info = this
+                        .agent_space_info(id)
+                        .ok_or_else(|| failed("Space not found."))?;
+                    let (adblock_enabled, adblock_blocked_count) = this.space_adblock_state(id, cx);
+                    if let Some(obj) = info.as_object_mut() {
+                        obj.insert("adblock_enabled".into(), json!(adblock_enabled));
+                        obj.insert(
+                            "adblock_blocked_count".into(),
+                            json!(adblock_blocked_count),
+                        );
+                    }
+                    let name = info["name"].as_str().unwrap_or("");
+                    let count = info["tab_count"].as_u64().unwrap_or(0);
+                    Ok(json!({
+                        "space": info,
+                        "text": format!("Space {id} ({name}): {count} tab(s), adblock={adblock_enabled} (blocked {adblock_blocked_count})."),
+                    }))
+                })
+                .map_err(|_| failed("Window closed."))?
+        }
 
-        "list_tabs" => window
-            .update(cx, |this, _, cx| {
-                let id = match space_arg {
-                    Some(_) => this
-                        .agent_resolve_space(space_arg)
-                        .ok_or_else(|| failed("Space not found."))?,
-                    None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                };
-                let tabs = this.agent_tabs(Some(id), cx);
-                let items: Vec<Value> = tabs
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "tab": format!("t{}", t.id),
-                            "id": t.id,
-                            "title": t.title,
-                            "url": t.url,
-                            "loading": t.loading,
-                            "showing": t.showing,
+        "list_tabs" => {
+            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
+            window
+                .update(cx, |this, _, cx| {
+                    let tabs = this.space_tabs(id, cx);
+                    let items: Vec<Value> = tabs
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "tab": format!("t{}", t.id),
+                                "id": t.id,
+                                "title": t.title,
+                                "url": t.url,
+                                "loading": t.loading,
+                                "showing": t.showing,
+                            })
                         })
-                    })
-                    .collect();
-                let lines: Vec<String> = tabs
-                    .iter()
-                    .map(|t| {
-                        let mark = if t.showing { "*" } else { " " };
-                        format!("{mark} t{} — {} ({})", t.id, t.title, t.url)
-                    })
-                    .collect();
-                let text = if lines.is_empty() {
-                    format!("Space {id} has no tabs.")
-                } else {
-                    lines.join("\n")
-                };
-                Ok(json!({
-                    "space_id": id,
-                    "tabs": items,
-                    "count": items.len(),
-                    "text": text,
-                }))
-            })
-            .map_err(|_| failed("Window closed."))?,
+                        .collect();
+                    let lines: Vec<String> = tabs
+                        .iter()
+                        .map(|t| {
+                            let mark = if t.showing { "*" } else { " " };
+                            format!("{mark} t{} — {} ({})", t.id, t.title, t.url)
+                        })
+                        .collect();
+                    let text = if lines.is_empty() {
+                        format!("Space {id} has no tabs.")
+                    } else {
+                        lines.join("\n")
+                    };
+                    Ok(json!({
+                        "space_id": id,
+                        "tabs": items,
+                        "count": items.len(),
+                        "text": text,
+                    }))
+                })
+                .map_err(|_| failed("Window closed."))?
+        }
 
         "create" => {
             let name = required_str(params, "name")?.to_string();
@@ -214,6 +260,7 @@ pub(super) fn space(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let theme = params.get("theme").and_then(Value::as_str);
+            let window = cx.update(normal_window_for_space_create)?;
             window
                 .update(cx, |this, _, cx| {
                     let info = this
@@ -231,14 +278,9 @@ pub(super) fn space(
 
         "rename" => {
             let name = required_str(params, "name")?.to_string();
+            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
             window
                 .update(cx, |this, _, cx| {
-                    let id = match space_arg {
-                        Some(_) => this
-                            .agent_resolve_space(space_arg)
-                            .ok_or_else(|| failed("Space not found."))?,
-                        None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                    };
                     this.agent_space_rename(id, name.clone(), cx)
                         .map_err(bad_request)?;
                     Ok(json!({
@@ -250,33 +292,25 @@ pub(super) fn space(
                 .map_err(|_| failed("Window closed."))?
         }
 
-        "delete" => window
-            .update(cx, |this, window, cx| {
-                let id = match space_arg {
-                    Some(_) => this
-                        .agent_resolve_space(space_arg)
-                        .ok_or_else(|| failed("Space not found."))?,
-                    None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                };
-                this.agent_space_delete(id, window, cx).map_err(failed)?;
-                Ok(json!({
-                    "space_id": id,
-                    "deleted": true,
-                    "text": format!("Deleted space {id}."),
-                }))
-            })
-            .map_err(|_| failed("Window closed."))?,
+        "delete" => {
+            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
+            window
+                .update(cx, |this, window, cx| {
+                    this.agent_space_delete(id, window, cx).map_err(failed)?;
+                    Ok(json!({
+                        "space_id": id,
+                        "deleted": true,
+                        "text": format!("Deleted space {id}."),
+                    }))
+                })
+                .map_err(|_| failed("Window closed."))?
+        }
 
         "set_theme" => {
             let theme = required_str(params, "theme")?;
+            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
             window
                 .update(cx, |this, _, cx| {
-                    let id = match space_arg {
-                        Some(_) => this
-                            .agent_resolve_space(space_arg)
-                            .ok_or_else(|| failed("Space not found."))?,
-                        None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                    };
                     this.agent_space_set_theme(id, theme, cx)
                         .map_err(bad_request)?;
                     Ok(json!({
@@ -288,59 +322,47 @@ pub(super) fn space(
                 .map_err(|_| failed("Window closed."))?
         }
 
-        "suspend" => window
-            .update(cx, |this, _, cx| {
-                let id = match space_arg {
-                    Some(_) => this
-                        .agent_resolve_space(space_arg)
-                        .ok_or_else(|| failed("Space not found."))?,
-                    None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                };
-                let slept = this.agent_space_suspend(id, cx);
-                Ok(json!({
-                    "space_id": id,
-                    "suspended": slept,
-                    "text": format!("Suspended {slept} background tab(s) in space {id}."),
-                }))
-            })
-            .map_err(|_| failed("Window closed."))?,
+        "suspend" => {
+            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
+            window
+                .update(cx, |this, _, cx| {
+                    let slept = this.agent_space_suspend(id, cx);
+                    Ok(json!({
+                        "space_id": id,
+                        "suspended": slept,
+                        "text": format!("Suspended {slept} background tab(s) in space {id}."),
+                    }))
+                })
+                .map_err(|_| failed("Window closed."))?
+        }
 
-        "wake" => window
-            .update(cx, |this, window, cx| {
-                let id = match space_arg {
-                    Some(_) => this
-                        .agent_resolve_space(space_arg)
-                        .ok_or_else(|| failed("Space not found."))?,
-                    None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                };
-                let woken = this.agent_space_wake(id, window, cx);
-                Ok(json!({
-                    "space_id": id,
-                    "woken": woken,
-                    "text": format!("Woke {woken} tab(s) in space {id}."),
-                }))
-            })
-            .map_err(|_| failed("Window closed."))?,
+        "wake" => {
+            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
+            window
+                .update(cx, |this, window, cx| {
+                    let woken = this.agent_space_wake(id, window, cx);
+                    Ok(json!({
+                        "space_id": id,
+                        "woken": woken,
+                        "text": format!("Woke {woken} tab(s) in space {id}."),
+                    }))
+                })
+                .map_err(|_| failed("Window closed."))?
+        }
 
         "set_adblock" => {
             let enabled = params
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| bad_request("`enabled` (boolean) is required for set_adblock."))?;
+            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
             window
                 .update(cx, |this, _, cx| {
-                    let id = match space_arg {
-                        Some(_) => this
-                            .agent_resolve_space(space_arg)
-                            .ok_or_else(|| failed("Space not found."))?,
-                        None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                    };
                     if this.agent_space_info(id).is_none() {
                         return Err(failed("Space not found."));
                     }
                     this.set_space_adblock(id, enabled, cx);
-                    let (adblock_enabled, adblock_blocked_count) =
-                        this.space_adblock_state(id, cx);
+                    let (adblock_enabled, adblock_blocked_count) = this.space_adblock_state(id, cx);
                     Ok(json!({
                         "space_id": id,
                         "adblock_enabled": adblock_enabled,

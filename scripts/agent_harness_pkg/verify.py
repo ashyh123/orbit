@@ -1970,6 +1970,149 @@ def check_space_overview_and_preview(ctx: VerifyContext) -> None:
             pass
 
 
+def check_space_switch_open_preserves_target_space(ctx: VerifyContext) -> None:
+    """Verify switch_space+open, one-shot disconnect, and `orbit call open` preserve target Space."""
+    if ctx.live or ctx.cli is None or ctx.app is None:
+        raise SkipCheck("requires isolated dev-verify mode")
+
+    cli = ctx.cli
+    cli_env = ctx.app.cli_env()
+
+    def _normal_spaces(st: dict[str, Any]) -> list[dict[str, Any]]:
+        normals = st.get("normal_windows", [])
+        return list(normals[0].get("spaces", [])) if normals else []
+
+    def _assert_same_spaces(label: str, base_ids: set[Any]) -> list[dict[str, Any]]:
+        spaces = _normal_spaces(cli.call("dev_verify_state", {}))
+        cur_ids = {s["id"] for s in spaces}
+        if cur_ids != base_ids:
+            raise CheckFailed(
+                f"{label}: expected space IDs {sorted(base_ids)!r}, got {sorted(cur_ids)!r} ({spaces!r})"
+            )
+        if any("127.0.0.1" in str(s.get("name", "")) for s in spaces):
+            raise CheckFailed(f"{label}: unexpected host-named space created: {spaces!r}")
+        return spaces
+
+    def _orbit_call(tool: str, params: dict[str, Any]) -> dict[str, Any]:
+        proc = subprocess.run(
+            [str(ctx.cli_bin), "call", tool, json.dumps(params)],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def _list_tabs(space_id: str) -> dict[str, Any]:
+        txt = require_ok(
+            ctx.mcp.call_tool("space", {"action": "list_tabs", "space": space_id})[0],
+            f"space list_tabs {space_id}",
+        )
+        lines = [line for line in txt.splitlines() if line.strip() and not line.endswith("has no tabs.")]
+        return {"text": txt, "lines": lines, "count": len(lines)}
+
+    sp_txt = require_ok(
+        ctx.mcp.call_tool("space", {"action": "create", "name": "CS186"})[0],
+        "space create CS186",
+    )
+    m_sp = re.search(r"Created space (\d+)", sp_txt)
+    if not m_sp:
+        raise CheckFailed(f"Expected Created space ID in: {sp_txt!r}")
+    cs186_id = m_sp.group(1)
+
+    try:
+        info_json = _orbit_call("space", {"action": "info", "space": cs186_id})
+        created_space = info_json.get("space")
+        if not isinstance(created_space, dict) or created_space.get("persisted") is not True:
+            raise CheckFailed(f"Expected persisted=True for created CS186 space, got: {info_json!r}")
+
+        base_ids = {s["id"] for s in _normal_spaces(cli.call("dev_verify_state", {}))}
+
+        # Step 2: switch_space + open + release(keep=[tab1]) on a fresh MCP session
+        with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp:
+            mcp.initialize(client_name="orbit-verify-space-switch-open")
+            require_ok(
+                mcp.call_tool(
+                    "switch_space", {"space": cs186_id, "reason": "Open CS186 course website"}
+                )[0],
+                "switch_space CS186",
+            )
+            _assert_same_spaces("after switch_space", base_ids)
+
+            open_txt = require_ok(
+                mcp.call_tool("open", {"url": ctx.srv.url("/basic")})[0],
+                "open /basic after switch_space",
+            )
+            tab1 = parse_tab_id(open_txt)
+
+            spaces_after_open = _assert_same_spaces("after open /basic", base_ids)
+            cs186_state = next((s for s in spaces_after_open if str(s.get("id")) == cs186_id), None)
+            if (
+                cs186_state is None
+                or cs186_state.get("name") != "CS186"
+                or cs186_state.get("tab_count") != 1
+            ):
+                raise CheckFailed(
+                    f"Expected CS186 (id={cs186_id}) with name='CS186' and tab_count=1, got: {cs186_state!r}"
+                )
+
+            require_ok(
+                mcp.call_tool("release", {"summary": "Done", "keep": [tab1]})[0],
+                "release keep tab1",
+            )
+
+        # Step 3: space(action="list_tabs", space=cs186_id)
+        lt3 = _list_tabs(cs186_id)
+        if lt3["count"] != 1 or not any(
+            tab1 in line and "/basic" in line for line in lt3["lines"]
+        ):
+            raise CheckFailed(f"Step 3 expected count=1 with {tab1} (/basic), got: {lt3!r}")
+
+        # Step 4: spaces tool reflects CS186 with tabs == 1 and no duplicate host-named space
+        spaces_txt = require_ok(ctx.mcp.call_tool("spaces")[0], "spaces after release")
+        if "127.0.0.1" in spaces_txt or f"CS186 (id {cs186_id}" not in spaces_txt:
+            raise CheckFailed(f"Step 4 unexpected spaces text: {spaces_txt!r}")
+        spaces_json = _orbit_call("spaces", {})
+        win_spaces = (spaces_json.get("windows") or [{}])[0].get("spaces", [])
+        cs186_win = next((s for s in win_spaces if str(s.get("id")) == cs186_id), None)
+        if cs186_win is None or cs186_win.get("name") != "CS186" or cs186_win.get("tabs") != 1:
+            raise CheckFailed(
+                f"Step 4 expected CS186 with tabs=1 in windows[0].spaces, got: {win_spaces!r}"
+            )
+        if any("127.0.0.1" in str(s.get("name", "")) for s in win_spaces):
+            raise CheckFailed(f"Step 4 unexpected host-named space in spaces: {win_spaces!r}")
+
+        # Step 5: one-shot MCP disconnect without calling release
+        with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_oneshot:
+            mcp_oneshot.initialize(client_name="orbit-verify-space-oneshot")
+            require_ok(
+                mcp_oneshot.call_tool("open", {"url": ctx.srv.url("/page2"), "space": cs186_id})[0],
+                "oneshot open /page2",
+            )
+        _poll_until(
+            lambda: _list_tabs(cs186_id),
+            lambda lt: lt["count"] == 2 and any("/page2" in line for line in lt["lines"]),
+            timeout=5.0,
+            label="CS186 list_tabs count=2 with /page2 after one-shot disconnect",
+        )
+        _assert_same_spaces("after one-shot disconnect", base_ids)
+
+        # Step 6: real `orbit call open` CLI subprocess
+        _orbit_call("open", {"url": ctx.srv.url("/basic"), "space": cs186_id})
+        _poll_until(
+            lambda: _list_tabs(cs186_id),
+            lambda lt: lt["count"] == 3,
+            timeout=5.0,
+            label="CS186 list_tabs count=3 after orbit call open",
+        )
+        _assert_same_spaces("after orbit call open", base_ids)
+    finally:
+        try:
+            ctx.mcp.call_tool("space", {"action": "delete", "space": cs186_id})
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Suite: defect
 # ---------------------------------------------------------------------------
@@ -3367,6 +3510,7 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
     "space": [
         ("space-profile-cookie-isolation", check_space_profile_cookie_isolation),
         ("space-overview-and-preview", check_space_overview_and_preview),
+        ("space-switch-open-target", check_space_switch_open_preserves_target_space),
     ],
     "defect": [
         ("defect-agent-space-lifecycle", check_defect_agent_space_lifecycle),

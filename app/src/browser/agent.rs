@@ -384,6 +384,72 @@ pub enum Go<'a> {
     Reload,
 }
 
+/// Result of checking whether a live space in a window can be claimed by an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SpaceClaimCheck {
+    Claimable { id: u64, name: String },
+    Busy { name: String },
+    NotFound,
+}
+
+impl SpaceClaimCheck {
+    /// Converts into `Ok(Some((id, name)))` when claimable, `Err(name)` when busy,
+    /// or `Ok(None)` when not found.
+    pub(crate) fn into_claim_result(self) -> Result<Option<(u64, String)>, String> {
+        match self {
+            Self::Claimable { id, name } => Ok(Some((id, name))),
+            Self::Busy { name } => Err(name),
+            Self::NotFound => Ok(None),
+        }
+    }
+}
+
+/// Checks whether any non-task space in `spaces` matches `wanted` (by numeric ID
+/// or trimmed case-insensitive name) and is claimable by `caller_connection`.
+pub(super) fn check_switch_space_candidate<'a>(
+    spaces: impl IntoIterator<Item = (u64, &'a str, bool, Option<u64>)>,
+    wanted: &str,
+    caller_connection: u64,
+) -> SpaceClaimCheck {
+    let filter = wanted.trim();
+    if filter.is_empty() {
+        return SpaceClaimCheck::NotFound;
+    }
+    let parsed_id = filter.parse::<u64>().ok();
+    let mut busy_name: Option<String> = None;
+    for (id, name, created_for_task, owner_connection) in spaces {
+        if created_for_task {
+            continue;
+        }
+        if parsed_id != Some(id) && !name.trim().eq_ignore_ascii_case(filter) {
+            continue;
+        }
+        if space_is_claimable_by(owner_connection, Some(caller_connection)) {
+            return SpaceClaimCheck::Claimable {
+                id,
+                name: name.to_string(),
+            };
+        }
+        if busy_name.is_none() {
+            busy_name = Some(name.to_string());
+        }
+    }
+    match busy_name {
+        Some(name) => SpaceClaimCheck::Busy { name },
+        None => SpaceClaimCheck::NotFound,
+    }
+}
+
+/// Only unnamed ephemeral task spaces should be auto-named from a URL host.
+pub(super) fn should_auto_name_space(created_for_task: bool, current_name: &str) -> bool {
+    created_for_task && current_name.trim().is_empty()
+}
+
+/// Whether a space is persisted to disk (never in private or agent-only windows).
+pub(super) fn space_is_persisted(is_private: bool, is_agent: bool, should_persist: bool) -> bool {
+    !is_private && !is_agent && should_persist
+}
+
 /// Whether a space with `owner_connection` can be claimed by `caller_connection`.
 pub(super) fn space_is_claimable_by(
     owner_connection: Option<u64>,
@@ -417,6 +483,30 @@ impl BrowserWindow {
             .agent
             .as_ref()
             .is_some_and(AgentMark::is_borrowed)
+    }
+
+    /// Whether this window has a non-task space matching `wanted` (by numeric ID
+    /// or trimmed case-insensitive name) and whether `caller_connection` can claim it.
+    pub(crate) fn check_switch_space_target(
+        &self,
+        wanted: &str,
+        caller_connection: u64,
+    ) -> SpaceClaimCheck {
+        if self.is_opening() || self.is_agent() || self.is_borrowed_by_agent() {
+            return SpaceClaimCheck::NotFound;
+        }
+        check_switch_space_candidate(
+            self.spaces.iter().map(|space| {
+                (
+                    space.id,
+                    space.name.as_str(),
+                    space.control.as_ref().is_some_and(|c| c.created_for_task),
+                    space.control.as_ref().map(|c| c.connection),
+                )
+            }),
+            wanted,
+            caller_connection,
+        )
     }
 
     /// Whether this window has a claimable space matching `space_filter` (by
@@ -723,6 +813,13 @@ impl BrowserWindow {
         let Some(idx) = self.space_index_of(space_id) else {
             return Err(format!("Agent space {space_id} not found"));
         };
+        if !self.spaces[idx]
+            .control
+            .as_ref()
+            .is_some_and(|c| c.created_for_task)
+        {
+            return Err("Cannot change profile_mode on an existing user space.".to_string());
+        }
         // `open` passes the mode on every call: applying it again would give
         // new tabs a fresh cookie store (splitting the space's sign-ins) or
         // copy the source profile all over again.
@@ -1095,7 +1192,7 @@ impl BrowserWindow {
         {
             self.spaces[idx].profile = None;
         }
-        if self.spaces[idx].name.trim().is_empty() {
+        if should_auto_name_space(created_for_task, &self.spaces[idx].name) {
             let fallback = self.spaces[idx]
                 .tabs
                 .first()
@@ -1224,7 +1321,11 @@ impl BrowserWindow {
             return Some(id);
         };
         let idx = self.space_index_of(sid)?;
-        if self.spaces[idx].name.trim().is_empty() {
+        let created_for_task = self.spaces[idx]
+            .control
+            .as_ref()
+            .is_some_and(|c| c.created_for_task);
+        if should_auto_name_space(created_for_task, &self.spaces[idx].name) {
             let host = crate::url::display_host(url);
             self.spaces[idx].name = if host.is_empty() {
                 "New Space".to_string()
@@ -1320,9 +1421,8 @@ impl BrowserWindow {
         Some(Rc::clone(filter))
     }
 
-    /// The agent's tabs, in sidebar order.
-    pub(crate) fn agent_tabs(&self, space_id: Option<u64>, cx: &Context<Self>) -> Vec<AgentTab> {
-        let to_agent_tab = |tab: &Tab, showing_id: Option<u64>| AgentTab {
+    fn tab_to_agent_tab(tab: &Tab, showing_id: Option<u64>, cx: &App) -> AgentTab {
+        AgentTab {
             id: tab.id,
             title: tab.title(cx),
             url: tab.url(cx),
@@ -1331,7 +1431,35 @@ impl BrowserWindow {
                 .as_ref()
                 .is_some_and(|page| page.read(cx).is_loading()),
             showing: showing_id == Some(tab.id),
+        }
+    }
+
+    /// All tabs in `space_id` (favorites + regular tabs), regardless of whether
+    /// the space is currently agent-controlled.
+    pub(crate) fn space_tabs(&self, space_id: u64, cx: &Context<Self>) -> Vec<AgentTab> {
+        let Some(idx) = self.spaces.iter().position(|space| space.id == space_id) else {
+            return Vec::new();
         };
+        let space = &self.spaces[idx];
+        let showing_id = if self.current == idx {
+            self.active
+        } else {
+            space
+                .control
+                .as_ref()
+                .and_then(|c| c.active_tab)
+                .or(space.last_active)
+        };
+        space
+            .favorites
+            .iter()
+            .chain(&space.tabs)
+            .map(|tab| Self::tab_to_agent_tab(tab, showing_id, cx))
+            .collect()
+    }
+
+    /// The agent's tabs, in sidebar order.
+    pub(crate) fn agent_tabs(&self, space_id: Option<u64>, cx: &Context<Self>) -> Vec<AgentTab> {
         match space_id {
             Some(sid) => {
                 let Some(idx) = self.space_index_of(sid) else {
@@ -1343,13 +1471,13 @@ impl BrowserWindow {
                     .favorites
                     .iter()
                     .chain(&space.tabs)
-                    .map(|tab| to_agent_tab(tab, showing_id))
+                    .map(|tab| Self::tab_to_agent_tab(tab, showing_id, cx))
                     .collect()
             }
             None => self
                 .tabs()
                 .iter()
-                .map(|tab| to_agent_tab(tab, self.active))
+                .map(|tab| Self::tab_to_agent_tab(tab, self.active, cx))
                 .collect(),
         }
     }
@@ -3213,7 +3341,7 @@ impl BrowserWindow {
             "pinned_count": space.pinned_count(),
             "favorite_count": space.favorites.len(),
             "folder_count": space.folders.len(),
-            "persisted": space.should_persist(),
+            "persisted": space_is_persisted(self.is_private(), self.is_agent(), space.should_persist()),
         }))
     }
 
@@ -3225,6 +3353,11 @@ impl BrowserWindow {
         theme: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
+        if self.is_private() || self.is_agent() {
+            return Err(
+                "Cannot create a persistent space in a private or agent-only window.".to_string(),
+            );
+        }
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("Space `name` must not be empty.".to_string());
@@ -3820,5 +3953,77 @@ mod tests {
         assert!(space_contains_tab(all(), 30));
         assert!(!space_contains_tab(all(), 99));
         assert!(!space_contains_tab(std::iter::empty(), 10));
+    }
+
+    #[test]
+    fn should_auto_name_space_only_names_unnamed_task_spaces() {
+        assert!(should_auto_name_space(true, ""));
+        assert!(should_auto_name_space(true, "   "));
+        assert!(!should_auto_name_space(true, "Research"));
+        assert!(!should_auto_name_space(false, ""));
+        assert!(!should_auto_name_space(false, "   "));
+        assert!(!should_auto_name_space(false, "Personal"));
+    }
+
+    #[test]
+    fn check_switch_space_candidate_matches_non_task_spaces_and_detects_busy() {
+        let spaces = [
+            (1_u64, "Task Space", true, Some(5_u64)),
+            (2_u64, "Work", false, None),
+            (3_u64, "Shopping", false, Some(9_u64)),
+            (4_u64, "Mine", false, Some(7_u64)),
+        ];
+
+        // Skips task spaces even if name/id matches.
+        assert_eq!(
+            check_switch_space_candidate(spaces.iter().copied(), "1", 7),
+            SpaceClaimCheck::NotFound
+        );
+        assert_eq!(
+            check_switch_space_candidate(spaces.iter().copied(), "Task Space", 7),
+            SpaceClaimCheck::NotFound
+        );
+
+        // Matches unclaimed space by trimmed case-insensitive name or numeric id.
+        assert_eq!(
+            check_switch_space_candidate(spaces.iter().copied(), "  work ", 7),
+            SpaceClaimCheck::Claimable {
+                id: 2,
+                name: "Work".to_string(),
+            }
+        );
+        assert_eq!(
+            check_switch_space_candidate(spaces.iter().copied(), "2", 7),
+            SpaceClaimCheck::Claimable {
+                id: 2,
+                name: "Work".to_string(),
+            }
+        );
+
+        // Reports Busy when claimed by another connection.
+        assert_eq!(
+            check_switch_space_candidate(spaces.iter().copied(), "shopping", 7),
+            SpaceClaimCheck::Busy {
+                name: "Shopping".to_string(),
+            }
+        );
+
+        // Same caller connection can re-claim its own space.
+        assert_eq!(
+            check_switch_space_candidate(spaces.iter().copied(), "mine", 7),
+            SpaceClaimCheck::Claimable {
+                id: 4,
+                name: "Mine".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn space_is_persisted_excludes_private_and_agent_windows() {
+        assert!(space_is_persisted(false, false, true));
+        assert!(!space_is_persisted(false, false, false));
+        assert!(!space_is_persisted(true, false, true));
+        assert!(!space_is_persisted(false, true, true));
+        assert!(!space_is_persisted(true, true, true));
     }
 }

@@ -2,7 +2,7 @@ type Ref = string;    // a ref from page.snapshot(), such as "e12"
 type Target = string; // a Ref, or a locator: "text=Sign in" | "role:button[name='Go']" | "css:#q" | "href:/docs"
 type Opts = object;   // extra arguments of the MCP tool with the same name
 declare const orbit: {
-  open(url: string, opts?: { new_tab?: boolean; name?: string; profile?: string }): Promise<Page>;
+  open(url: string, opts?: { new_tab?: boolean; name?: string; profile?: string; space?: string }): Promise<Page>;
   tabs(): Promise<Page[]>;
   page(tabId: string): Page;
   spaces(): Promise<any>;

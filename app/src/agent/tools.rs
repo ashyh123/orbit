@@ -1007,6 +1007,34 @@ fn parse_release_keep(params: &Value) -> Result<Keep, Error> {
     }
 }
 
+fn format_release_text(claimed: bool, destroyed: bool, kept_tabs: &[u64]) -> String {
+    if destroyed {
+        return "Done. Space closed.".to_string();
+    }
+    if claimed {
+        return if kept_tabs.is_empty() {
+            "Done. Detached from space.".to_string()
+        } else {
+            let kept_str = kept_tabs
+                .iter()
+                .map(|id| tab_name(*id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Done. Detached from space (kept {kept_str}).")
+        };
+    }
+    if kept_tabs.is_empty() {
+        "Done. Space handed to the person.".to_string()
+    } else {
+        let kept_str = kept_tabs
+            .iter()
+            .map(|id| tab_name(*id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("Done. Space handed to the person (kept {kept_str}).")
+    }
+}
+
 fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
     let keep = parse_release_keep(params)?;
     let claimed = cx.update(|cx| {
@@ -1075,21 +1103,10 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
                 closed_tabs: Vec::new(),
                 kept_tabs: Vec::new(),
             });
-        let text = if outcome.destroyed {
-            "Done. Space closed.".to_string()
-        } else if !outcome.kept_tabs.is_empty() {
-            let kept_str = outcome
-                .kept_tabs
-                .iter()
-                .map(|id| tab_name(*id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("Done. Space handed to the person (kept {kept_str}).")
-        } else {
-            "Done. Space handed to the person.".to_string()
-        };
+        let text = format_release_text(claimed, outcome.destroyed, &outcome.kept_tabs);
         return Ok(json!({
             "text": text,
+            "space_id": sid.to_string(),
             "closed": outcome.destroyed,
             "destroyed": outcome.destroyed,
             "detached": !outcome.destroyed,
@@ -1533,22 +1550,189 @@ fn resolve_switch_space_target(
         })
 }
 
-/// Moves an agent's window into one of the person's spaces, or back to the
-/// Agents space.
-async fn switch_space(
+enum WindowSpaceLookup {
+    Claimable {
+        window: WindowHandle<BrowserWindow>,
+        space_id: u64,
+        space_name: String,
+    },
+    Busy {
+        space_name: String,
+    },
+    NotFound,
+}
+
+fn find_switch_space_in_windows(
+    wanted: &str,
+    caller_connection: u64,
+    cx: &mut App,
+) -> WindowSpaceLookup {
+    let mut busy: Option<String> = None;
+    let windows = cx.window_stack().unwrap_or_else(|| cx.windows());
+    for window in windows
+        .into_iter()
+        .filter_map(|w| w.downcast::<BrowserWindow>())
+    {
+        let Ok(check) = window.update(cx, |this, _, _| {
+            this.check_switch_space_target(wanted, caller_connection)
+                .into_claim_result()
+        }) else {
+            continue;
+        };
+        match check {
+            Ok(Some((space_id, space_name))) => {
+                return WindowSpaceLookup::Claimable {
+                    window,
+                    space_id,
+                    space_name,
+                };
+            }
+            Err(space_name) => {
+                if busy.is_none() {
+                    busy = Some(space_name);
+                }
+            }
+            Ok(None) => {}
+        }
+    }
+    match busy {
+        Some(space_name) => WindowSpaceLookup::Busy { space_name },
+        None => WindowSpaceLookup::NotFound,
+    }
+}
+
+enum SwitchOutcome {
+    Agents {
+        window: WindowHandle<BrowserWindow>,
+        space_id: Option<u64>,
+    },
+    UserSpace {
+        window: WindowHandle<BrowserWindow>,
+        window_space_id: Option<u64>,
+        space_id: u64,
+        space_name: String,
+    },
+}
+
+fn attach_space_for_connection(
     connection: u64,
-    params: &Value,
-    cancel: Option<Arc<AtomicBool>>,
+    wanted: &str,
+    cancel: Option<&Arc<AtomicBool>>,
     cx: &mut AsyncApp,
-) -> Result<Value, Error> {
+) -> Result<SwitchOutcome, Error> {
     use super::Entry;
 
-    let wanted = params
-        .get("space")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let target = resolve_switch_space_target(wanted, || crate::prefs::spaces().0)?;
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "`space` is the name or id of a space from `spaces`.",
+        ));
+    }
 
+    if wanted.eq_ignore_ascii_case("agents") {
+        cx.update(|cx| {
+            let claimed = cx
+                .global::<Agents>()
+                .agents
+                .get(&connection)
+                .is_some_and(|agent| agent.claimed_user_space);
+            if claimed {
+                detach_current_workspace(connection, cx);
+            }
+        });
+        let (window, space_id) = cx.update(|cx| {
+            workspace_or_new(
+                connection,
+                Some("Agents".to_string()),
+                Some("agents".to_string()),
+                cx,
+            )
+        })?;
+        window
+            .update(cx, |this, window, cx| {
+                this.agent_enters(space_id, None, window, cx)
+            })
+            .map_err(|_| no_window())?;
+        cx.update(|cx| super::note_space(connection, None, cx));
+        return Ok(SwitchOutcome::Agents { window, space_id });
+    }
+
+    match cx.update(|cx| find_switch_space_in_windows(wanted, connection, cx)) {
+        WindowSpaceLookup::Busy { space_name } => {
+            return Err(Error::new(
+                code::FAILED,
+                format!("Space {space_name} is currently in use by another agent."),
+            ));
+        }
+        WindowSpaceLookup::Claimable {
+            window,
+            space_id,
+            space_name,
+        } => {
+            acting(connection, cancel, cx)?;
+            let (prev_window, prev_space_id, prev_claimed, agent_name) = cx.update(|cx| {
+                let agent = cx
+                    .global::<Agents>()
+                    .agents
+                    .get(&connection)
+                    .ok_or_else(gone)?;
+                Ok::<_, Error>((
+                    agent.window,
+                    agent.space_id,
+                    agent.claimed_user_space,
+                    agent.name.clone().unwrap_or_else(|| "An agent".to_string()),
+                ))
+            })?;
+            let already_same_claimed =
+                prev_claimed && prev_window == Some(window) && prev_space_id == Some(space_id);
+            if !already_same_claimed {
+                if prev_claimed || prev_window.is_some() {
+                    cx.update(|cx| detach_current_workspace(connection, cx));
+                }
+                let claimed = window
+                    .update(cx, |this, _, cx| {
+                        this.claim_space(space_id, connection, agent_name, cx)
+                    })
+                    .map_err(|_| no_window())?;
+                if !claimed {
+                    return Err(Error::new(
+                        code::FAILED,
+                        format!(
+                            "Could not claim space {space_name}; it may already be in use or closed."
+                        ),
+                    ));
+                }
+                cx.update(|cx| {
+                    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+                        agent.window = Some(window);
+                        agent.space_id = Some(space_id);
+                        agent.claimed_user_space = true;
+                        agent.in_space = Some((space_id, Entry::Allowed));
+                        agent.refs.clear();
+                    }
+                    hold_to_guardrails(connection, cx);
+                });
+            }
+            window
+                .update(cx, |this, win, cx| {
+                    this.sync_takeover_overlay(Some(space_id), win, cx)
+                })
+                .ok();
+            return Ok(SwitchOutcome::UserSpace {
+                window,
+                window_space_id: Some(space_id),
+                space_id,
+                space_name,
+            });
+        }
+        WindowSpaceLookup::NotFound => {}
+    }
+
+    let Some(saved) = resolve_switch_space_target(wanted, || crate::prefs::spaces().0)? else {
+        unreachable!("`agents` case handled above");
+    };
+    acting(connection, cancel, cx)?;
     cx.update(|cx| {
         let claimed = cx
             .global::<Agents>()
@@ -1559,37 +1743,58 @@ async fn switch_space(
             detach_current_workspace(connection, cx);
         }
     });
-
-    let (window, space_id) = cx.update(|cx| workspace_or_new(connection, None, None, cx))?;
-    let Some(space) = target else {
-        window
-            .update(cx, |this, window, cx| {
-                this.agent_enters(space_id, None, window, cx)
-            })
-            .map_err(|_| no_window())?;
-        cx.update(|cx| super::note_space(connection, None, cx));
-        return Ok(json!({
-            "text": "Your workspace is back in the Agents space, signed in nowhere.",
-            "current": "agents",
-        }));
-    };
-    let entry = Entry::Allowed;
-    acting(connection, cancel.as_ref(), cx)?;
+    let (window, space_id) = cx.update(|cx| {
+        workspace_or_new(
+            connection,
+            Some(saved.name.clone()),
+            saved.profile.clone(),
+            cx,
+        )
+    })?;
     window
         .update(cx, |this, window, cx| {
-            this.agent_enters(space_id, Some(&space), window, cx)
+            this.agent_enters(space_id, Some(&saved), window, cx)
         })
         .map_err(|_| no_window())?;
-    cx.update(|cx| super::note_space(connection, Some((space.id, entry)), cx));
-    Ok(json!({
-        "text": format!(
-            "Your workspace is now in {}. Tabs you open from here are signed in as the person is \
-             there, so take care: do only what they asked. Your earlier tabs stayed in the \
-             space you came from.",
-            space.name
-        ),
-        "current": space.id.to_string(),
-    }))
+    cx.update(|cx| super::note_space(connection, Some((saved.id, Entry::Allowed)), cx));
+    Ok(SwitchOutcome::UserSpace {
+        window,
+        window_space_id: space_id,
+        space_id: saved.id,
+        space_name: saved.name,
+    })
+}
+
+/// Moves an agent's window into one of the person's spaces, or back to the
+/// Agents space.
+async fn switch_space(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let wanted = params
+        .get("space")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match attach_space_for_connection(connection, wanted, cancel.as_ref(), cx)? {
+        SwitchOutcome::Agents { .. } => Ok(json!({
+            "text": "Your workspace is back in the Agents space, signed in nowhere.",
+            "current": "agents",
+        })),
+        SwitchOutcome::UserSpace {
+            space_id,
+            space_name,
+            ..
+        } => Ok(json!({
+            "text": format!(
+                "Your workspace is now in {space_name}. Tabs you open from here are placed in {space_name} and signed in as the person is there."
+            ),
+            "current": space_id.to_string(),
+            "space_id": space_id.to_string(),
+            "space": space_name,
+        })),
+    }
 }
 
 // Tabs
@@ -1789,6 +1994,54 @@ fn attach_or_create_persistent_task(
     Ok((window, space_id))
 }
 
+fn parse_open_space_arg(params: &Value) -> Result<Option<String>, Error> {
+    match params.get("space") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err(Error::new(code::BAD_REQUEST, "`space` must not be empty."))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(Value::Number(n)) => n.as_u64().map(|id| Some(id.to_string())).ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "`space` must be a non-empty string or non-negative integer.",
+            )
+        }),
+        _ => Err(Error::new(
+            code::BAD_REQUEST,
+            "`space` must be a non-empty string or non-negative integer.",
+        )),
+    }
+}
+
+fn validate_open_space_combination(
+    space: Option<&str>,
+    task_id: Option<&str>,
+    profile: Option<&str>,
+    has_profile_mode: bool,
+) -> Result<(), Error> {
+    let Some(space) = space else {
+        return Ok(());
+    };
+    if task_id.is_some() {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "`space` and `task_id` cannot be combined.",
+        ));
+    }
+    if !space.trim().eq_ignore_ascii_case("agents") && (profile.is_some() || has_profile_mode) {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "`profile` and `profile_mode` cannot be combined with an existing user `space`.",
+        ));
+    }
+    Ok(())
+}
+
 async fn open(
     connection: u64,
     params: &Value,
@@ -1801,6 +2054,7 @@ async fn open(
         .get("new_tab")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let space_arg = parse_open_space_arg(params)?;
     let space_name = params
         .get("name")
         .and_then(Value::as_str)
@@ -1820,6 +2074,12 @@ async fn open(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let profile_mode = parse_profile_mode(params)?;
+    validate_open_space_combination(
+        space_arg.as_deref(),
+        task_id.as_deref(),
+        profile.as_deref(),
+        profile_mode.is_some(),
+    )?;
 
     // Guardrails are taken on before anything opens, and kept even if this
     // address is refused.
@@ -1832,10 +2092,21 @@ async fn open(
     })?;
     guardrails.check_address(&url, "`open`")?;
 
-    let (window, space_id) = cx.update(|cx| match task_id.as_deref() {
-        Some(tid) => attach_or_create_persistent_task(connection, tid, space_name, profile, cx),
-        None => workspace_or_new(connection, space_name, profile, cx),
-    })?;
+    let (window, space_id) = if let Some(space_wanted) = space_arg.as_deref() {
+        match attach_space_for_connection(connection, space_wanted, cancel.as_ref(), cx)? {
+            SwitchOutcome::Agents { window, space_id } => (window, space_id),
+            SwitchOutcome::UserSpace {
+                window,
+                window_space_id,
+                ..
+            } => (window, window_space_id),
+        }
+    } else {
+        cx.update(|cx| match task_id.as_deref() {
+            Some(tid) => attach_or_create_persistent_task(connection, tid, space_name, profile, cx),
+            None => workspace_or_new(connection, space_name, profile, cx),
+        })?
+    };
     // Before its first tab is made, so that tab starts out held.
     cx.update(|cx| {
         sync_task_guardrails(connection, cx);
@@ -1879,6 +2150,9 @@ async fn open(
         }
     };
     let mut opened = describe_tab(window, space_id, tab, "Opened", loaded, cx)?;
+    if let Some(sid) = space_id {
+        opened["space_id"] = Value::String(sid.to_string());
+    }
     if !guardrails.is_unrestricted() {
         opened["guardrails"] = Value::String(guardrails.describe());
     }
@@ -7222,5 +7496,81 @@ mod tests {
         assert!(wants_snapshot(&json!({ "then_snapshot": true })));
         assert!(!wants_snapshot(&json!({ "then_snapshot": "yes" })));
         assert!(!wants_snapshot(&json!({})));
+    }
+
+    #[test]
+    fn parse_open_space_arg_accepts_string_or_u64() {
+        assert_eq!(parse_open_space_arg(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_open_space_arg(&json!({ "space": null })).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_open_space_arg(&json!({ "space": "  Work  " })).unwrap(),
+            Some("Work".to_string())
+        );
+        assert_eq!(
+            parse_open_space_arg(&json!({ "space": 42 })).unwrap(),
+            Some("42".to_string())
+        );
+        assert_eq!(
+            parse_open_space_arg(&json!({ "space": "   " }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_open_space_arg(&json!({ "space": -1 }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_open_space_arg(&json!({ "space": true }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn validate_open_space_combination_rejects_conflicting_args() {
+        assert!(validate_open_space_combination(None, Some("t1"), Some("ephemeral"), true).is_ok());
+        assert!(
+            validate_open_space_combination(Some("Agents"), None, Some("ephemeral"), true).is_ok()
+        );
+        assert!(validate_open_space_combination(Some("Work"), None, None, false).is_ok());
+
+        let err =
+            validate_open_space_combination(Some("Work"), Some("t1"), None, false).unwrap_err();
+        assert_eq!(err.code, code::BAD_REQUEST);
+
+        let err = validate_open_space_combination(Some("Work"), None, Some("ephemeral"), false)
+            .unwrap_err();
+        assert_eq!(err.code, code::BAD_REQUEST);
+
+        let err = validate_open_space_combination(Some("Work"), None, None, true).unwrap_err();
+        assert_eq!(err.code, code::BAD_REQUEST);
+    }
+
+    #[test]
+    fn format_release_text_distinguishes_claimed_and_task_spaces() {
+        assert_eq!(format_release_text(false, true, &[]), "Done. Space closed.");
+        assert_eq!(
+            format_release_text(false, false, &[]),
+            "Done. Space handed to the person."
+        );
+        assert_eq!(
+            format_release_text(false, false, &[3, 5]),
+            "Done. Space handed to the person (kept t3, t5)."
+        );
+        assert_eq!(
+            format_release_text(true, false, &[]),
+            "Done. Detached from space."
+        );
+        assert_eq!(
+            format_release_text(true, false, &[7]),
+            "Done. Detached from space (kept t7)."
+        );
     }
 }

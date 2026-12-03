@@ -292,12 +292,26 @@ fn teardown_agent_space(
         .ok();
 }
 
+fn teardown_keep_for_disconnect(claimed_user_space: bool) -> Keep {
+    if claimed_user_space {
+        Keep::All
+    } else {
+        Keep::None
+    }
+}
+
 fn teardown_agent_window(agent: &Agent, cx: &mut App) {
     let Some(window) = agent.window else {
         return;
     };
     if let Some(space_id) = agent.space_id {
-        teardown_agent_space(window, space_id, Keep::None, false, cx);
+        teardown_agent_space(
+            window,
+            space_id,
+            teardown_keep_for_disconnect(agent.claimed_user_space),
+            false,
+            cx,
+        );
     } else {
         window
             .update(cx, |this, win, cx| this.agent_close_window(win, cx))
@@ -1010,5 +1024,11 @@ mod tests {
         );
         assert_eq!(socket_path_from(None, Some(profile)), Some(expected));
         assert_eq!(socket_path_from(None, None), None);
+    }
+
+    #[test]
+    fn teardown_keep_for_disconnect_preserves_claimed_user_space() {
+        assert!(matches!(teardown_keep_for_disconnect(true), Keep::All));
+        assert!(matches!(teardown_keep_for_disconnect(false), Keep::None));
     }
 }
