@@ -87,6 +87,18 @@ const SILENT: &[&str] = &[
 /// rest of the page.
 const MAX_NAME: usize = 200;
 
+/// Tighter name limit used in `compact` mode.
+const MAX_NAME_COMPACT: usize = 120;
+
+/// Minimum consecutive occurrences required to fold a repeating role pattern.
+const MIN_FOLD_RUN: usize = 5;
+
+/// Number of leading occurrences kept when folding a repeating run.
+const FOLD_KEEP_HEAD: usize = 3;
+
+/// Number of trailing occurrences kept when folding a repeating run.
+const FOLD_KEEP_TAIL: usize = 1;
+
 /// Which part of the page a snapshot covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Scope {
@@ -132,6 +144,10 @@ pub struct Options {
     pub max_refs: usize,
     /// At most this many bytes of text.
     pub max_bytes: usize,
+    /// Tighter name truncation (`MAX_NAME_COMPACT = 120`).
+    pub compact: bool,
+    /// Fold consecutive homogeneous repeating role-pattern runs.
+    pub fold_lists: bool,
 }
 
 impl Default for Options {
@@ -140,6 +156,8 @@ impl Default for Options {
             interactive: true,
             max_refs: 400,
             max_bytes: 64 * 1024,
+            compact: false,
+            fold_lists: false,
         }
     }
 }
@@ -151,6 +169,8 @@ pub struct Snapshot {
     pub refs: Vec<Ref>,
     /// Elements left out for space.
     pub left_out: usize,
+    /// Number of repeating items folded by list folding.
+    pub folded: usize,
 }
 
 /// One DOM/accessibility node extracted in-process by `agent_renderer.js`.
@@ -355,6 +375,270 @@ fn match_iframe_offset(iframes: &[RendererIframe], child_url: &str) -> (f64, f64
     (0.0, 0.0)
 }
 
+enum PendingRef {
+    Renderer {
+        frame_id: String,
+        node_id: u32,
+        frame_offset: (f64, f64),
+    },
+    Cdp {
+        node: i64,
+    },
+}
+
+struct PendingItem {
+    role: String,
+    depth: usize,
+    name: String,
+    attributes: Vec<String>,
+    value_suffix: Option<String>,
+    ref_spec: Option<PendingRef>,
+    fold_protected: bool,
+}
+
+fn renderer_node_fold_protected(node: &RendererNode) -> bool {
+    node.required
+        || node.disabled
+        || node.selected == Some(true)
+        || node.checked.as_deref().is_some_and(|s| s != "false")
+        || node.expanded.is_some()
+        || node.value.as_deref().is_some_and(|v| !v.is_empty())
+}
+
+fn detect_fold_run(items: &[PendingItem], start: usize) -> Option<(usize, usize)> {
+    let remaining = items.len() - start;
+    for stride in 1..=4 {
+        if remaining < MIN_FOLD_RUN * stride {
+            continue;
+        }
+        let mut count = 1;
+        while start + (count + 1) * stride <= items.len() {
+            let matches = (0..stride)
+                .all(|k| items[start + k].role == items[start + count * stride + k].role);
+            if !matches {
+                break;
+            }
+            count += 1;
+        }
+        if count >= MIN_FOLD_RUN {
+            return Some((stride, count));
+        }
+    }
+    None
+}
+
+fn emit_single_item(
+    item: &PendingItem,
+    options: Options,
+    prev_renderer: Option<&HashMap<(String, u32), String>>,
+    prev_cdp: Option<&HashMap<i64, String>>,
+    next_id: &mut usize,
+    text: &mut String,
+    refs: &mut Vec<Ref>,
+    left_out: &mut usize,
+) -> bool {
+    let will_have_ref = item.ref_spec.is_some();
+    if text.len() >= options.max_bytes || (will_have_ref && refs.len() >= options.max_refs) {
+        *left_out += 1;
+        return false;
+    }
+
+    let shown_role = if item.role == "StaticText" {
+        "text"
+    } else {
+        item.role.as_str()
+    };
+    let mut line = format!("{}- {shown_role}", "  ".repeat(item.depth));
+    if !item.name.is_empty() {
+        line.push(' ');
+        line.push_str(&serde_json::to_string(&item.name).unwrap_or_default());
+    }
+
+    let mut attributes = item.attributes.clone();
+    let mut allocated_fresh = false;
+    let pending_ref = match &item.ref_spec {
+        Some(PendingRef::Renderer {
+            frame_id,
+            node_id,
+            frame_offset,
+        }) => {
+            let key = (frame_id.clone(), *node_id);
+            let id = if let Some(existing) = prev_renderer.and_then(|map| map.get(&key)) {
+                existing.clone()
+            } else {
+                allocated_fresh = true;
+                format!("e{}", *next_id)
+            };
+            attributes.push(format!("ref={id}"));
+            Some(Ref {
+                id,
+                node: *node_id as i64,
+                role: item.role.clone(),
+                name: item.name.clone(),
+                session_id: None,
+                renderer_ref: Some(key),
+                frame_offset: *frame_offset,
+            })
+        }
+        Some(PendingRef::Cdp { node }) => {
+            let id = if let Some(existing) = prev_cdp.and_then(|map| map.get(node)) {
+                existing.clone()
+            } else {
+                allocated_fresh = true;
+                format!("e{}", *next_id)
+            };
+            attributes.push(format!("ref={id}"));
+            Some(Ref {
+                id,
+                node: *node,
+                role: item.role.clone(),
+                name: item.name.clone(),
+                session_id: None,
+                renderer_ref: None,
+                frame_offset: (0.0, 0.0),
+            })
+        }
+        None => None,
+    };
+
+    if !attributes.is_empty() {
+        line.push_str(&format!(" [{}]", attributes.join(", ")));
+    }
+    if let Some(ref suffix) = item.value_suffix {
+        line.push_str(suffix);
+    }
+    line.push('\n');
+
+    if text.len() + line.len() > options.max_bytes {
+        *left_out += 1;
+        return false;
+    }
+
+    if allocated_fresh {
+        *next_id += 1;
+    }
+    if let Some(r) = pending_ref {
+        refs.push(r);
+    }
+    text.push_str(&line);
+    true
+}
+
+fn emit_items(
+    items: &[PendingItem],
+    options: Options,
+    prev_renderer: Option<&HashMap<(String, u32), String>>,
+    prev_cdp: Option<&HashMap<i64, String>>,
+    next_id: &mut usize,
+) -> (String, Vec<Ref>, usize, usize) {
+    let mut text = String::new();
+    let mut refs = Vec::new();
+    let mut left_out = 0usize;
+    let mut folded = 0usize;
+
+    let mut i = 0usize;
+    while i < items.len() {
+        if options.fold_lists {
+            if let Some((stride, count)) = detect_fold_run(items, i) {
+                let pattern = (0..stride)
+                    .map(|k| items[i + k].role.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                // Keep first FOLD_KEEP_HEAD occurrences.
+                for occ in 0..FOLD_KEEP_HEAD {
+                    for k in 0..stride {
+                        emit_single_item(
+                            &items[i + occ * stride + k],
+                            options,
+                            prev_renderer,
+                            prev_cdp,
+                            next_id,
+                            &mut text,
+                            &mut refs,
+                            &mut left_out,
+                        );
+                    }
+                }
+
+                // Fold middle occurrences unless protected.
+                let mut pending_fold = 0usize;
+                for occ in FOLD_KEEP_HEAD..(count - FOLD_KEEP_TAIL) {
+                    let slice = &items[i + occ * stride..i + (occ + 1) * stride];
+                    if slice.iter().any(|item| item.fold_protected) {
+                        if pending_fold > 0 {
+                            let summary = format!(
+                                "[… +{pending_fold} similar items folded ({pattern}); use selector, root, or fold_lists=false to expand]\n"
+                            );
+                            if text.len() + summary.len() <= options.max_bytes {
+                                text.push_str(&summary);
+                            }
+                            folded += pending_fold;
+                            pending_fold = 0;
+                        }
+                        for item in slice {
+                            emit_single_item(
+                                item,
+                                options,
+                                prev_renderer,
+                                prev_cdp,
+                                next_id,
+                                &mut text,
+                                &mut refs,
+                                &mut left_out,
+                            );
+                        }
+                    } else {
+                        pending_fold += 1;
+                    }
+                }
+                if pending_fold > 0 {
+                    let summary = format!(
+                        "[… +{pending_fold} similar items folded ({pattern}); use selector, root, or fold_lists=false to expand]\n"
+                    );
+                    if text.len() + summary.len() <= options.max_bytes {
+                        text.push_str(&summary);
+                    }
+                    folded += pending_fold;
+                }
+
+                // Keep last FOLD_KEEP_TAIL occurrence.
+                for occ in (count - FOLD_KEEP_TAIL)..count {
+                    for k in 0..stride {
+                        emit_single_item(
+                            &items[i + occ * stride + k],
+                            options,
+                            prev_renderer,
+                            prev_cdp,
+                            next_id,
+                            &mut text,
+                            &mut refs,
+                            &mut left_out,
+                        );
+                    }
+                }
+
+                i += count * stride;
+                continue;
+            }
+        }
+
+        emit_single_item(
+            &items[i],
+            options,
+            prev_renderer,
+            prev_cdp,
+            next_id,
+            &mut text,
+            &mut refs,
+            &mut left_out,
+        );
+        i += 1;
+    }
+
+    (text, refs, left_out, folded)
+}
+
 /// Builds a [`Snapshot`] directly from renderer-extracted frame payloads,
 /// emitting the same `- role "name" [attrs, ref=eN]: value` format as
 /// [`build_with_refs`] while preserving stable refs via `prev_key_to_ref`.
@@ -364,9 +648,29 @@ pub fn build_from_renderer(
     prev_key_to_ref: Option<&HashMap<(String, u32), String>>,
     next_ref_start: usize,
 ) -> (Snapshot, usize) {
-    let options = Options {
-        interactive,
-        ..Options::default()
+    build_from_renderer_with_options(
+        frames,
+        Options {
+            interactive,
+            ..Options::default()
+        },
+        prev_key_to_ref,
+        next_ref_start,
+    )
+}
+
+/// Builds a [`Snapshot`] from renderer-extracted frame payloads using full
+/// [`Options`] (including `compact`, `fold_lists`, and `max_bytes`).
+pub fn build_from_renderer_with_options(
+    frames: &[RendererFrameInput],
+    options: Options,
+    prev_key_to_ref: Option<&HashMap<(String, u32), String>>,
+    next_ref_start: usize,
+) -> (Snapshot, usize) {
+    let max_name = if options.compact {
+        MAX_NAME_COMPACT
+    } else {
+        MAX_NAME
     };
     let max_reused = prev_key_to_ref
         .map(|map| {
@@ -389,30 +693,15 @@ pub fn build_from_renderer(
 
     let render_frame = |frame: &RendererFrameInput,
                         frame_offset: (f64, f64),
+                        frame_options: Options,
                         next_id: &mut usize|
-     -> (String, Vec<Ref>, usize) {
-        let mut text = String::new();
-        let mut refs = Vec::new();
-        let mut left_out = 0usize;
-
+     -> (String, Vec<Ref>, usize, usize) {
+        let mut items = Vec::new();
         for node in &frame.data.nodes {
-            if interactive && !node.interactive {
+            if frame_options.interactive && !node.interactive {
                 continue;
             }
-            let will_have_ref = node.interactive;
-            if text.len() >= options.max_bytes || (will_have_ref && refs.len() >= options.max_refs)
-            {
-                left_out += 1;
-                continue;
-            }
-
-            let name = clean(&node.name);
-            let mut line = format!("- {}", node.role);
-            if !name.is_empty() {
-                line.push(' ');
-                line.push_str(&serde_json::to_string(&name).unwrap_or_default());
-            }
-
+            let name = clean_with_limit(&node.name, max_name);
             let mut attributes = Vec::new();
             if let Some(level) = node.level {
                 attributes.push(format!("level={level}"));
@@ -434,72 +723,78 @@ pub fn build_from_renderer(
             if node.required {
                 attributes.push("required".to_string());
             }
-            if will_have_ref {
-                let key = (frame.frame_id.clone(), node.id);
-                let id = if let Some(existing) = prev_key_to_ref.and_then(|map| map.get(&key)) {
-                    existing.clone()
-                } else {
-                    let fresh = format!("e{}", *next_id);
-                    *next_id += 1;
-                    fresh
-                };
-                attributes.push(format!("ref={id}"));
-                refs.push(Ref {
-                    id,
-                    node: node.id as i64,
-                    role: node.role.clone(),
-                    name: name.clone(),
-                    session_id: None,
-                    renderer_ref: Some(key),
-                    frame_offset,
-                });
-            }
-            if !attributes.is_empty() {
-                line.push_str(&format!(" [{}]", attributes.join(", ")));
-            }
-            if HAS_VALUE.contains(&node.role.as_str()) {
+            let value_suffix = if HAS_VALUE.contains(&node.role.as_str()) {
                 if node.hidden {
-                    line.push_str(": [hidden]");
+                    Some(": [hidden]".to_string())
                 } else if let Some(ref raw_val) = node.value {
-                    let value = clean(raw_val);
+                    let value = clean_with_limit(raw_val, max_name);
                     if !value.is_empty() && value != name {
-                        line.push_str(": ");
-                        line.push_str(&value);
+                        Some(format!(": {value}"))
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 }
-            }
-            line.push('\n');
-            text.push_str(&line);
+            } else {
+                None
+            };
+            let ref_spec = if node.interactive {
+                Some(PendingRef::Renderer {
+                    frame_id: frame.frame_id.clone(),
+                    node_id: node.id,
+                    frame_offset,
+                })
+            } else {
+                None
+            };
+            items.push(PendingItem {
+                role: node.role.clone(),
+                depth: 0,
+                name,
+                attributes,
+                value_suffix,
+                ref_spec,
+                fold_protected: renderer_node_fold_protected(node),
+            });
         }
-
-        (text, refs, left_out)
+        emit_items(&items, frame_options, prev_key_to_ref, None, next_id)
     };
 
-    let (mut text, mut refs, mut left_out) = if let Some(main) = frames.get(main_idx) {
-        let (mut main_text, main_refs, main_left_out) =
-            render_frame(main, (0.0, 0.0), &mut next_id);
+    let (mut text, mut refs, mut left_out, mut folded) = if let Some(main) = frames.get(main_idx) {
+        let (mut main_text, main_refs, main_left_out, main_folded) =
+            render_frame(main, (0.0, 0.0), options, &mut next_id);
         if main_left_out > 0 {
-            main_text.push_str(&format!(
+            let note = format!(
                 "… and {main_left_out} more elements, left out for space. Snapshot part of the page with `selector`.\n"
-            ));
+            );
+            if main_text.len() + note.len() <= options.max_bytes {
+                main_text.push_str(&note);
+            }
         }
         if main.data.above_count > 0 || main.data.below_count > 0 {
             if main.data.above_count > 0 {
-                main_text.push_str(&format!(
+                let hint = format!(
                     "[more content above viewport: {} elements, scrollY={}px]\n",
                     main.data.above_count, main.data.scroll_y
-                ));
+                );
+                if main_text.len() + hint.len() <= options.max_bytes {
+                    main_text.push_str(&hint);
+                }
             }
             if main.data.below_count > 0 {
-                main_text.push_str(&format!(
+                let hint = format!(
                     "[more content below viewport: {} elements, scrollY={}px, viewport {}px / page {}px]\n",
                     main.data.below_count, main.data.scroll_y, main.data.viewport_h, main.data.page_h
-                ));
+                );
+                if main_text.len() + hint.len() <= options.max_bytes {
+                    main_text.push_str(&hint);
+                }
             }
         }
-        (main_text, main_refs, main_left_out)
+        (main_text, main_refs, main_left_out, main_folded)
     } else {
-        (String::new(), Vec::new(), 0)
+        (String::new(), Vec::new(), 0, 0)
     };
 
     let main_iframes: &[RendererIframe] = frames
@@ -517,8 +812,16 @@ pub fn build_from_renderer(
             child.data.url.as_str()
         };
         let offset = match_iframe_offset(main_iframes, child_url);
-        let (child_text, child_refs, child_left_out) = render_frame(child, offset, &mut next_id);
+        let child_options = Options {
+            max_bytes: options.max_bytes.saturating_sub(text.len()),
+            max_refs: options.max_refs.saturating_sub(refs.len()),
+            ..options
+        };
+        let (child_text, child_refs, child_left_out, child_folded) =
+            render_frame(child, offset, child_options, &mut next_id);
         if child_text.is_empty() && child_refs.is_empty() {
+            left_out += child_left_out;
+            folded += child_folded;
             continue;
         }
         let label = if !child_url.is_empty() {
@@ -526,20 +829,27 @@ pub fn build_from_renderer(
         } else {
             child.data.title.as_str()
         };
-        text.push_str(&format!("\n- iframe \"{label}\"\n"));
-        for line in child_text.lines() {
-            if !line.is_empty() {
-                text.push_str("  ");
-                text.push_str(line);
-                text.push('\n');
+        let header = format!("\n- iframe \"{label}\"\n");
+        if text.len() + header.len() <= options.max_bytes {
+            text.push_str(&header);
+            for line in child_text.lines() {
+                if !line.is_empty() {
+                    let indented_len = 2 + line.len() + 1;
+                    if text.len() + indented_len <= options.max_bytes {
+                        text.push_str("  ");
+                        text.push_str(line);
+                        text.push('\n');
+                    }
+                }
             }
         }
         refs.extend(child_refs);
         left_out += child_left_out;
+        folded += child_folded;
     }
 
     if text.is_empty() {
-        text = empty_page_note(interactive).to_string();
+        text = empty_page_note(options.interactive).to_string();
     }
 
     (
@@ -547,6 +857,7 @@ pub fn build_from_renderer(
             text,
             refs,
             left_out,
+            folded,
         },
         next_id,
     )
@@ -620,11 +931,12 @@ pub fn build_with_refs(
         hidden,
         options,
         viewport,
-        prev_node_to_ref,
-        next_id: next_ref_start.max(max_reused + 1),
-        text: String::new(),
-        refs: Vec::new(),
-        left_out: 0,
+        max_name: if options.compact {
+            MAX_NAME_COMPACT
+        } else {
+            MAX_NAME
+        },
+        items: Vec::new(),
         seen: HashSet::new(),
     };
     // The root is the node no other node names as a child; Chromium sends it
@@ -637,39 +949,54 @@ pub fn build_with_refs(
     if let Some(root) = root {
         builder.walk(root, 0, false, None);
     }
-    let mut text = builder.text;
-    if builder.left_out > 0 {
-        text.push_str(&format!(
-            "… and {} more elements, left out for space. Snapshot part of the page with `selector`.\n",
-            builder.left_out
-        ));
+    let mut next_id = next_ref_start.max(max_reused + 1);
+    let (mut text, refs, left_out, folded) = emit_items(
+        &builder.items,
+        options,
+        None,
+        prev_node_to_ref,
+        &mut next_id,
+    );
+    if left_out > 0 {
+        let note = format!(
+            "… and {left_out} more elements, left out for space. Snapshot part of the page with `selector`.\n"
+        );
+        if text.len() + note.len() <= options.max_bytes {
+            text.push_str(&note);
+        }
     }
     if let Some(vp) = viewport {
         let has_above = vp.above_count > 0 || vp.scroll_y > 0;
         let has_below = vp.below_count > 0
             || (vp.page_height > 0 && vp.scroll_y + vp.viewport_height < vp.page_height);
         if has_above {
-            text.push_str(&format!(
+            let hint = format!(
                 "[more content above viewport: {} elements, scrollY={}px]\n",
                 vp.above_count, vp.scroll_y
-            ));
+            );
+            if text.len() + hint.len() <= options.max_bytes {
+                text.push_str(&hint);
+            }
         }
         if has_below {
-            text.push_str(&format!(
+            let hint = format!(
                 "[more content below viewport: {} elements, scrollY={}px, viewport {}px / page {}px]\n",
                 vp.below_count, vp.scroll_y, vp.viewport_height, vp.page_height
-            ));
+            );
+            if text.len() + hint.len() <= options.max_bytes {
+                text.push_str(&hint);
+            }
         }
     }
     if text.is_empty() {
         text = empty_page_note(options.interactive).to_string();
     }
-    let next_id = builder.next_id;
     (
         Snapshot {
             text,
-            refs: builder.refs,
-            left_out: builder.left_out,
+            refs,
+            left_out,
+            folded,
         },
         next_id,
     )
@@ -817,6 +1144,7 @@ pub fn merge_frame_snapshots(
         }
         main.refs.extend(frame_snapshot.refs);
         main.left_out += frame_snapshot.left_out;
+        main.folded += frame_snapshot.folded;
     }
     main
 }
@@ -867,11 +1195,8 @@ struct Builder<'a> {
     hidden: &'a HashSet<i64>,
     options: Options,
     viewport: Option<&'a ViewportInfo>,
-    prev_node_to_ref: Option<&'a HashMap<i64, String>>,
-    next_id: usize,
-    text: String,
-    refs: Vec<Ref>,
-    left_out: usize,
+    max_name: usize,
+    items: Vec<PendingItem>,
     /// Guards against a tree that loops back on itself.
     seen: HashSet<&'a str>,
 }
@@ -900,7 +1225,7 @@ impl<'a> Builder<'a> {
                 None => parent_visible,
             },
         };
-        let node_name = name(raw);
+        let node_name = clean_with_limit(&string_value(raw.get("name")), self.max_name);
         let duplicate_static_text = role == "StaticText"
             && !node_name.is_empty()
             && parent_emitted_name == Some(node_name.as_str());
@@ -912,7 +1237,8 @@ impl<'a> Builder<'a> {
             depth
         };
         let emitted = if shown {
-            self.line(raw, &role, &node_name, depth)
+            self.push_item(raw, &role, &node_name, depth);
+            true
         } else {
             false
         };
@@ -954,20 +1280,8 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn line(&mut self, raw: &Value, role: &str, name: &str, depth: usize) -> bool {
+    fn push_item(&mut self, raw: &Value, role: &str, name: &str, depth: usize) {
         let will_have_ref = acts(raw, role);
-        if self.text.len() >= self.options.max_bytes
-            || (will_have_ref && self.refs.len() >= self.options.max_refs)
-        {
-            self.left_out += 1;
-            return false;
-        }
-        let shown_role = if role == "StaticText" { "text" } else { role };
-        let mut line = format!("{}- {shown_role}", "  ".repeat(depth));
-        if !name.is_empty() {
-            line.push(' ');
-            line.push_str(&serde_json::to_string(name).unwrap_or_default());
-        }
         let mut attributes = Vec::new();
         if let Some(level) = prop_i64(raw, "level") {
             attributes.push(format!("level={level}"));
@@ -990,41 +1304,44 @@ impl<'a> Builder<'a> {
             }
         }
         let node = raw.get("backendDOMNodeId").and_then(Value::as_i64);
-        if let (true, Some(node)) = (will_have_ref, node) {
-            let id = if let Some(existing) = self.prev_node_to_ref.and_then(|map| map.get(&node)) {
-                existing.clone()
-            } else {
-                let fresh = format!("e{}", self.next_id);
-                self.next_id += 1;
-                fresh
-            };
-            attributes.push(format!("ref={id}"));
-            self.refs.push(Ref {
-                id,
-                node,
-                role: role.to_string(),
-                name: name.to_string(),
-                session_id: None,
-                renderer_ref: None,
-                frame_offset: (0.0, 0.0),
-            });
-        }
-        if !attributes.is_empty() {
-            line.push_str(&format!(" [{}]", attributes.join(", ")));
-        }
-        if HAS_VALUE.contains(&role) {
+        let ref_spec = match (will_have_ref, node) {
+            (true, Some(node)) => Some(PendingRef::Cdp { node }),
+            _ => None,
+        };
+        let mut has_non_empty_value = false;
+        let value_suffix = if HAS_VALUE.contains(&role) {
             let hidden = self.is_hidden(raw);
-            let value = clean(&string_value(raw.get("value")));
-            if hidden && !value.is_empty() {
-                line.push_str(": [hidden]");
-            } else if !hidden && !value.is_empty() && value != name {
-                line.push_str(": ");
-                line.push_str(&value);
+            let value = clean_with_limit(&string_value(raw.get("value")), self.max_name);
+            if !value.is_empty() {
+                has_non_empty_value = true;
             }
-        }
-        line.push('\n');
-        self.text.push_str(&line);
-        true
+            if hidden && !value.is_empty() {
+                Some(": [hidden]".to_string())
+            } else if !hidden && !value.is_empty() && value != name {
+                Some(format!(": {value}"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let fold_protected = prop_bool(raw, "required") == Some(true)
+            || prop_bool(raw, "disabled") == Some(true)
+            || prop_bool(raw, "selected") == Some(true)
+            || prop_str(raw, "checked").is_some_and(|s| s != "false")
+            || prop_bool(raw, "checked") == Some(true)
+            || prop_bool(raw, "expanded").is_some()
+            || has_non_empty_value;
+
+        self.items.push(PendingItem {
+            role: role.to_string(),
+            depth,
+            name: name.to_string(),
+            attributes,
+            value_suffix,
+            ref_spec,
+            fold_protected,
+        });
     }
 }
 
@@ -1037,10 +1354,6 @@ fn acts(raw: &Value, role: &str) -> bool {
             .and_then(Value::as_i64)
             .is_some()
         && raw.get("ignored").and_then(Value::as_bool) != Some(true)
-}
-
-fn name(raw: &Value) -> String {
-    clean(&string_value(raw.get("name")))
 }
 
 /// An AX value's `value`, as text.
@@ -1078,6 +1391,11 @@ fn prop_i64(raw: &Value, name: &str) -> Option<i64> {
 /// Text on one line: runs of white space as one space, no invisible
 /// characters, and cut at [`MAX_NAME`] characters.
 fn clean(text: &str) -> String {
+    clean_with_limit(text, MAX_NAME)
+}
+
+/// Text on one line, cut at `max_name` characters.
+fn clean_with_limit(text: &str, max_name: usize) -> String {
     let visible = text.chars().filter(|character| {
         !matches!(
             character,
@@ -1089,10 +1407,10 @@ fn clean(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    if joined.chars().count() <= MAX_NAME {
+    if joined.chars().count() <= max_name {
         return joined;
     }
-    let mut cut: String = joined.chars().take(MAX_NAME).collect();
+    let mut cut: String = joined.chars().take(max_name).collect();
     cut.push('…');
     cut
 }
@@ -1816,5 +2134,251 @@ mod tests {
         .0;
         note_load_state(&mut empty, false);
         assert_eq!(empty.text, "(The page is empty.)\n");
+    }
+
+    fn renderer_frame(nodes: Vec<RendererNode>) -> Vec<RendererFrameInput> {
+        vec![RendererFrameInput {
+            frame_id: "main".to_string(),
+            is_main: true,
+            url: "https://example.com".to_string(),
+            data: RendererExtract {
+                ok: true,
+                nodes,
+                ..Default::default()
+            },
+        }]
+    }
+
+    #[test]
+    fn compact_and_fold_lists_reduces_120_card_dense_list_by_at_least_35_percent() {
+        let mut nodes = Vec::with_capacity(240);
+        for i in 0..120 {
+            nodes.push(RendererNode {
+                id: (i * 2 + 1) as u32,
+                role: "heading".to_string(),
+                name: format!("Product Card Title #{i} with a reasonably descriptive subtitle"),
+                level: Some(3),
+                interactive: false,
+                ..Default::default()
+            });
+            nodes.push(RendererNode {
+                id: (i * 2 + 2) as u32,
+                role: "button".to_string(),
+                name: format!("Add Item #{i} to Cart"),
+                interactive: true,
+                ..Default::default()
+            });
+        }
+        let frames = renderer_frame(nodes);
+
+        let (full, _) = build_from_renderer_with_options(
+            &frames,
+            Options {
+                interactive: false,
+                compact: false,
+                fold_lists: false,
+                ..Options::default()
+            },
+            None,
+            1,
+        );
+        let (compact, _) = build_from_renderer_with_options(
+            &frames,
+            Options {
+                interactive: false,
+                compact: true,
+                fold_lists: true,
+                ..Options::default()
+            },
+            None,
+            1,
+        );
+
+        assert!(
+            compact.text.len() * 100 <= full.text.len() * 65,
+            "expected >=35% byte reduction: full={} compact={}",
+            full.text.len(),
+            compact.text.len()
+        );
+        assert_eq!(compact.folded, 116);
+        assert!(compact.text.contains("[… +116 similar items folded (heading, button); use selector, root, or fold_lists=false to expand]\n"));
+        // First 3 cards + last 1 card = 4 buttons with refs.
+        assert_eq!(compact.refs.len(), 4);
+        assert!(compact.text.contains("Product Card Title #0"));
+        assert!(compact.text.contains("Product Card Title #2"));
+        assert!(!compact.text.contains("Product Card Title #3"));
+        assert!(compact.text.contains("Product Card Title #119"));
+    }
+
+    #[test]
+    fn fold_lists_reduces_60_link_flat_list_by_at_least_50_percent() {
+        let nodes: Vec<RendererNode> = (0..60)
+            .map(|i| RendererNode {
+                id: (i + 1) as u32,
+                role: "link".to_string(),
+                name: format!("Article link number {i} in the main feed"),
+                interactive: true,
+                ..Default::default()
+            })
+            .collect();
+        let frames = renderer_frame(nodes);
+
+        let (full, _) = build_from_renderer_with_options(&frames, Options::default(), None, 1);
+        let (folded, _) = build_from_renderer_with_options(
+            &frames,
+            Options {
+                compact: true,
+                fold_lists: true,
+                ..Options::default()
+            },
+            None,
+            1,
+        );
+
+        assert!(
+            folded.text.len() * 2 <= full.text.len(),
+            "expected >=50% byte reduction: full={} folded={}",
+            full.text.len(),
+            folded.text.len()
+        );
+        assert_eq!(folded.folded, 56);
+        assert_eq!(folded.refs.len(), 4);
+        assert!(folded.text.contains("[… +56 similar items folded (link);"));
+    }
+
+    #[test]
+    fn fold_lists_never_folds_protected_middle_items_and_truncates_compact_names() {
+        let mut nodes: Vec<RendererNode> = (0..8)
+            .map(|i| RendererNode {
+                id: (i + 1) as u32,
+                role: "button".to_string(),
+                name: format!("Action {i} {}", "x".repeat(150)),
+                disabled: i == 4,
+                interactive: true,
+                ..Default::default()
+            })
+            .collect();
+        nodes[0].name = format!("First {}", "y".repeat(150));
+        let frames = renderer_frame(nodes);
+
+        let (snap, _) = build_from_renderer_with_options(
+            &frames,
+            Options {
+                compact: true,
+                fold_lists: true,
+                ..Options::default()
+            },
+            None,
+            1,
+        );
+
+        // Middle item #4 (disabled) must be preserved, splitting the middle into [3] and [5, 6].
+        assert!(snap.text.contains("[disabled, ref="));
+        assert_eq!(snap.folded, 3);
+        // Compact mode truncates names to MAX_NAME_COMPACT (120) + ellipsis.
+        assert_eq!(snap.refs[0].name.chars().count(), MAX_NAME_COMPACT + 1);
+        assert!(snap.refs[0].name.ends_with('…'));
+    }
+
+    #[test]
+    fn ref_stability_across_compact_and_non_compact_snapshots() {
+        let nodes: Vec<RendererNode> = (0..10)
+            .map(|i| RendererNode {
+                id: (100 + i) as u32,
+                role: "link".to_string(),
+                name: format!("Nav {i}"),
+                interactive: true,
+                ..Default::default()
+            })
+            .collect();
+        let frames = renderer_frame(nodes);
+
+        let (full, next1) = build_from_renderer_with_options(&frames, Options::default(), None, 1);
+        let prev_map: HashMap<(String, u32), String> = full
+            .refs
+            .iter()
+            .filter_map(|r| Some((r.renderer_ref.clone()?, r.id.clone())))
+            .collect();
+
+        let (compact, next2) = build_from_renderer_with_options(
+            &frames,
+            Options {
+                compact: true,
+                fold_lists: true,
+                ..Options::default()
+            },
+            Some(&prev_map),
+            next1,
+        );
+
+        // Kept items: 0, 1, 2, 9 -> must retain e1, e2, e3, e10.
+        assert_eq!(compact.refs.len(), 4);
+        assert_eq!(compact.refs[0].id, "e1");
+        assert_eq!(compact.refs[1].id, "e2");
+        assert_eq!(compact.refs[2].id, "e3");
+        assert_eq!(compact.refs[3].id, "e10");
+        assert!(next2 >= 11);
+    }
+
+    #[test]
+    fn emitted_lines_match_find_ref_format() {
+        let nodes: Vec<RendererNode> = (0..6)
+            .map(|i| RendererNode {
+                id: (i + 1) as u32,
+                role: "button".to_string(),
+                name: format!("Button {i}"),
+                interactive: true,
+                ..Default::default()
+            })
+            .collect();
+        let frames = renderer_frame(nodes);
+        let (snap, _) = build_from_renderer_with_options(
+            &frames,
+            Options {
+                compact: true,
+                fold_lists: true,
+                ..Options::default()
+            },
+            None,
+            1,
+        );
+
+        let ref_lines: Vec<&str> = snap.text.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(ref_lines.len(), 4);
+        for line in ref_lines {
+            assert!(line.starts_with("- button \"Button "));
+            assert!(line.contains("[ref=e"));
+            assert!(line.ends_with(']'));
+        }
+    }
+
+    #[test]
+    fn max_bytes_hard_budget_is_respected() {
+        let nodes: Vec<RendererNode> = (0..100)
+            .map(|i| RendererNode {
+                id: (i + 1) as u32,
+                role: "button".to_string(),
+                name: format!("Budget button item number {i}"),
+                interactive: true,
+                ..Default::default()
+            })
+            .collect();
+        let frames = renderer_frame(nodes);
+        let (snap, _) = build_from_renderer_with_options(
+            &frames,
+            Options {
+                max_bytes: 1024,
+                ..Options::default()
+            },
+            None,
+            1,
+        );
+
+        assert!(
+            snap.text.len() <= 1024,
+            "snapshot text exceeded hard max_bytes budget: {}",
+            snap.text.len()
+        );
+        assert!(snap.left_out > 0);
     }
 }
