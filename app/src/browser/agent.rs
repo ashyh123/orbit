@@ -188,6 +188,10 @@ pub(crate) struct FinishOutcome {
 /// external agent (either created for a task or claimed from the user).
 pub(super) struct SpaceControl {
     pub(super) connection: u64,
+    /// When a tool call of its last started or ended in this space
+    /// (`crate::agent::tools::note_call`). A `Working` agent quiet for long
+    /// enough leaves the space to go cold (`super::idle`).
+    pub(super) last_call: Instant,
     pub(super) created_for_task: bool,
     pub(super) mark: AgentMark,
     /// The agent's own active tab inside this space, independent of the
@@ -302,6 +306,20 @@ impl SpaceControl {
 
     pub(super) fn needs_attention(&self) -> bool {
         self.mark.needs_user || self.mark.asking.is_some()
+    }
+
+    /// The agent as the idle-tab watcher sees it. `calling`: a call of its
+    /// is under way right now.
+    pub(super) fn idle_use(&self, calling: bool) -> super::idle::AgentUse {
+        use super::idle::AgentUse;
+        match self.mark.state {
+            AgentState::TakenOver => AgentUse::TakenOver,
+            AgentState::Finished => AgentUse::Finished,
+            AgentState::Working => AgentUse::Working {
+                quiet_for: self.last_call.elapsed(),
+                calling,
+            },
+        }
     }
 }
 
@@ -520,6 +538,15 @@ impl BrowserWindow {
         self.space_index_of(space_id).is_some()
     }
 
+    /// An agent's call on `space_id` started or ended.
+    pub(crate) fn note_agent_call(&mut self, space_id: u64) {
+        if let Some(idx) = self.space_index_of(space_id) {
+            if let Some(control) = self.spaces[idx].control.as_mut() {
+                control.last_call = Instant::now();
+            }
+        }
+    }
+
     /// Whether `tab_id` was opened by an agent (`TabOrigin::Agent`).
     #[allow(dead_code)]
     pub(crate) fn is_agent_owned_tab(&self, space_id: Option<u64>, tab_id: u64) -> bool {
@@ -653,6 +680,7 @@ impl BrowserWindow {
             profile: resolved_profile.clone(),
             control: Some(SpaceControl {
                 connection,
+                last_call: Instant::now(),
                 created_for_task: true,
                 mark,
                 active_tab: None,
@@ -855,6 +883,7 @@ impl BrowserWindow {
         let default_profile = self.spaces[idx].profile.clone();
         self.spaces[idx].control = Some(SpaceControl {
             connection,
+            last_call: Instant::now(),
             created_for_task: false,
             mark: AgentMark::new(agent_name, true, color),
             active_tab,
@@ -900,6 +929,7 @@ impl BrowserWindow {
         let default_profile = self.spaces[idx].profile.clone();
         self.spaces[idx].control = Some(SpaceControl {
             connection,
+            last_call: Instant::now(),
             created_for_task: false,
             mark: AgentMark {
                 state: AgentState::TakenOver,
@@ -3320,6 +3350,7 @@ mod tests {
     fn resolve_agents_space_profile_isolates_persistent_main_default() {
         let make_control = |profile_mode, default_profile| SpaceControl {
             connection: 1,
+            last_call: Instant::now(),
             created_for_task: true,
             mark: sample_mark(false, AgentState::Working, false),
             active_tab: None,
@@ -3372,6 +3403,7 @@ mod tests {
         {
             let _control = SpaceControl {
                 connection: 1,
+                last_call: Instant::now(),
                 created_for_task: true,
                 mark: sample_mark(false, AgentState::Working, false),
                 active_tab: None,

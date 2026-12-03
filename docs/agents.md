@@ -82,6 +82,19 @@ and can be toggled off in Settings).
     Space and non-closing `release` detach;
   - `hand_off` (blocking or `non_blocking: true`) and `wait_for_control` for
     login, 2FA, and CAPTCHA flows.
+  - Space hibernation (`app/src/browser/idle.rs`): a Space no window shows,
+    whose newest tab has gone unused for **Settings › Tabs › Put a Space to
+    sleep after** (`space_sleep_minutes`, 5/10/15/30/60, default 10, `null` =
+    off), and whose agent is gone (`Finished`) or connected but without a
+    tool call for 5 minutes, has its loaded tabs put to sleep. A Space the
+    person has taken over, or with a call under way, stays awake, as does any
+    tab whose call holds its action lock or whose DevTools session holds state
+    a reload would lose (`network` `mock`/`block` rules, a pending file chooser
+    or JavaScript dialog, or state set via raw `cdp` such as `Fetch.enable`,
+    `Emulation.*`, `*.set*`/`*.add*`). The next call that reaches a slept tab
+    reloads it and its result says so once: the text gains a note and
+    `receipt.woke_from_sleep` lists the tab ids (e.g. `["t4"]`). Refs and
+    in-page JavaScript state from before are gone; take a new `snapshot`.
 - **In `crates/gpui-cef/`**:
   - per-tab in-process `DevToolsFfi` transport (`devtools_ffi.rs`) and
     `devtools_router.rs`;

@@ -24,6 +24,10 @@ const DEFAULT_TODAY_ARCHIVE: u64 = 12;
 /// How long a tab may sit idle before it sleeps, in minutes.
 const TAB_SLEEP_CHOICES: &[u64] = &[15, 30, 60, 120, 360];
 const DEFAULT_TAB_SLEEP: u64 = 60;
+/// How long a Space may go unused, with no agent at work in it, before all
+/// its tabs sleep, in minutes.
+const SPACE_SLEEP_CHOICES: &[u64] = &[5, 10, 15, 30, 60];
+const DEFAULT_SPACE_SLEEP: u64 = 10;
 const MAX_KEYWORDS: usize = 64;
 const MAX_LANGUAGES: usize = 8;
 const MAX_NAME: usize = 64;
@@ -61,6 +65,9 @@ pub struct Settings {
     pub today_archive_hours: Option<u64>,
     /// Minutes until an idle tab sleeps. `None` keeps them awake.
     pub tab_sleep_minutes: Option<u64>,
+    /// Minutes until every tab of a Space nobody is in sleeps (see
+    /// `crate::browser::idle`). `None` leaves it to `tab_sleep_minutes`.
+    pub space_sleep_minutes: Option<u64>,
     /// Whether a video being watched floats when its tab is left.
     pub float_videos: bool,
     /// Whether agents outside Orbit may use it: Orbit then listens on its
@@ -99,6 +106,7 @@ impl Default for Settings {
             do_not_track: false,
             today_archive_hours: Some(DEFAULT_TODAY_ARCHIVE),
             tab_sleep_minutes: Some(DEFAULT_TAB_SLEEP),
+            space_sleep_minutes: Some(DEFAULT_SPACE_SLEEP),
             float_videos: true,
             agents: true,
             agents_quiet: true,
@@ -215,6 +223,11 @@ impl Settings {
                 settings.tab_sleep_minutes = minutes;
             }
         }
+        if value.get("space_sleep_minutes").is_some() {
+            if let Some(minutes) = choice_from(&value["space_sleep_minutes"], SPACE_SLEEP_CHOICES) {
+                settings.space_sleep_minutes = minutes;
+            }
+        }
         settings.float_videos = boolean("float_videos", settings.float_videos);
         settings.agents = boolean("agents", settings.agents);
         settings.agents_quiet = boolean("agents_quiet", settings.agents_quiet);
@@ -253,6 +266,7 @@ impl Settings {
             "do_not_track": self.do_not_track,
             "today_archive_hours": self.today_archive_hours,
             "tab_sleep_minutes": self.tab_sleep_minutes,
+            "space_sleep_minutes": self.space_sleep_minutes,
             "float_videos": self.float_videos,
             "agents": self.agents,
             "agents_quiet": self.agents_quiet,
@@ -315,6 +329,10 @@ impl Settings {
                 next.tab_sleep_minutes =
                     choice_from(value, TAB_SLEEP_CHOICES).ok_or_else(invalid)?;
             }
+            "space_sleep_minutes" => {
+                next.space_sleep_minutes =
+                    choice_from(value, SPACE_SLEEP_CHOICES).ok_or_else(invalid)?;
+            }
             "float_videos" => next.float_videos = flag()?,
             "agents" => next.agents = flag()?,
             "agents_quiet" => next.agents_quiet = flag()?,
@@ -368,6 +386,7 @@ pub fn choices() -> Value {
         "app_icons": icons,
         "today_archive_hours": TODAY_ARCHIVE_CHOICES,
         "tab_sleep_minutes": TAB_SLEEP_CHOICES,
+        "space_sleep_minutes": SPACE_SLEEP_CHOICES,
     })
 }
 
@@ -474,6 +493,7 @@ mod tests {
             do_not_track: true,
             today_archive_hours: None,
             tab_sleep_minutes: Some(60),
+            space_sleep_minutes: Some(30),
             float_videos: false,
             agents: true,
             agents_quiet: false,
@@ -548,6 +568,7 @@ mod tests {
             "languages": ["en; rm -rf"],
             "today_archive_hours": 5,
             "tab_sleep_minutes": null,
+            "space_sleep_minutes": 7,
             "downloads_dir": "relative/path",
             "link_routes": [{ "site": "not a site", "space": 1 }],
             "app_icon": "../../etc/passwd",
@@ -559,6 +580,7 @@ mod tests {
         assert_eq!(settings.languages, defaults.languages);
         assert_eq!(settings.today_archive_hours, defaults.today_archive_hours);
         assert_eq!(settings.tab_sleep_minutes, None);
+        assert_eq!(settings.space_sleep_minutes, defaults.space_sleep_minutes);
         assert_eq!(settings.downloads_dir, None);
         assert_eq!(settings.link_routes, defaults.link_routes);
         assert_eq!(settings.app_icon, defaults.app_icon);
@@ -653,6 +675,7 @@ mod tests {
         assert!(refused("search_engine", json!("custom")));
         assert!(refused("today_archive_hours", json!(13)));
         assert!(refused("tab_sleep_minutes", json!(-1)));
+        assert!(refused("space_sleep_minutes", json!(7)));
         assert!(refused("languages", json!(["../../x"])));
         assert!(refused(
             "link_routes",
@@ -709,9 +732,16 @@ mod tests {
             .with_change("today_archive_hours", &json!(24))
             .unwrap()
             .with_change("tab_sleep_minutes", &Value::Null)
+            .unwrap()
+            .with_change("space_sleep_minutes", &json!(5))
             .unwrap();
         assert_eq!(settings.today_archive_hours, Some(24));
         assert_eq!(settings.tab_sleep_minutes, None);
+        assert_eq!(settings.space_sleep_minutes, Some(5));
+        let off = settings
+            .with_change("space_sleep_minutes", &Value::Null)
+            .unwrap();
+        assert_eq!(off.space_sleep_minutes, None);
     }
 
     #[test]

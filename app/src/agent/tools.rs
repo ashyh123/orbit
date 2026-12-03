@@ -151,6 +151,20 @@ fn tab_lock(tab: u64) -> Arc<futures::lock::Mutex<()>> {
     )
 }
 
+/// Whether a call holds `tab`'s action lock right now, so its page must not
+/// be unloaded under it (`crate::browser::idle`).
+pub(crate) fn tab_is_locked(tab: u64) -> bool {
+    let Some(map) = TAB_LOCKS.get() else {
+        return false;
+    };
+    let lock = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&tab)
+        .cloned();
+    lock.is_some_and(|lock| lock.try_lock().is_none())
+}
+
 pub(crate) fn evict_tab_lock(tab: u64) {
     if let Some(map) = TAB_LOCKS.get() {
         let mut guard = map
@@ -184,6 +198,7 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
         .in_flight
         .insert((connection, request.id), Arc::clone(&cancel));
     says(connection, doing(&request.method), cx);
+    note_call(connection, cx);
     let asked = asked(&request.method, &request.params);
     let listed = lists(connection, &asked, cx);
     let began = std::time::Instant::now();
@@ -201,6 +216,8 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
                 .in_flight
                 .remove(&(connection, request.id));
             says(connection, "Idle", cx);
+            note_call(connection, cx);
+            let outcome = outcome.map(|value| tell_woken(connection, value, cx));
             // The first call is what opens the window, so it is listed
             // only now.
             let listed = listed.or_else(|| lists(connection, &asked, cx));
@@ -209,6 +226,46 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Marks the agent's Space as just used, so it is not taken for idle
+/// (`crate::browser::idle`). Every tool call starts and ends here.
+fn note_call(connection: u64, cx: &mut App) {
+    if let Some((window, Some(space_id))) = workspace_of(connection, cx) {
+        window
+            .update(cx, |this, _, _| this.note_agent_call(space_id))
+            .ok();
+    }
+}
+
+/// Tells the agent, once, of the tabs its call found asleep and loaded
+/// afresh: its refs there are stale, and whatever the page held in memory
+/// (JS state, typed text, scroll) is gone.
+fn tell_woken(connection: u64, mut value: Value, cx: &mut App) -> Value {
+    let woke = cx
+        .global_mut::<Agents>()
+        .agents
+        .get_mut(&connection)
+        .map(|agent| std::mem::take(&mut agent.woke))
+        .unwrap_or_default();
+    if woke.is_empty() || !value.is_object() {
+        return value;
+    }
+    let names: Vec<String> = woke.iter().map(|tab| tab_name(*tab)).collect();
+    let note = format!(
+        " [{} had been put to sleep and was reloaded: refs from before are stale and \
+         in-page state is gone. Take a new snapshot.]",
+        names.join(", ")
+    );
+    match value.get_mut("text") {
+        Some(Value::String(text)) => text.push_str(&note),
+        _ => value["text"] = Value::String(note.trim_start().to_string()),
+    }
+    if !value.get("receipt").is_some_and(Value::is_object) {
+        value["receipt"] = json!({});
+    }
+    value["receipt"]["woke_from_sleep"] = json!(names);
+    value
 }
 
 /// A call as the console in the agent's window shows it: the tool, and what
@@ -2037,9 +2094,11 @@ async fn page_of(
     let named = named_tab(params)?;
     for _ in 0..TARGET_TRIES {
         acting(connection, cancel, cx)?;
+        let mut woke = None;
         let found = window
             .update(cx, |this, window, cx| {
                 let tab = this.agent_tab(space_id, named)?;
+                woke = this.take_slept(tab).then_some(tab);
                 let page = this.agent_page_bg(space_id, tab, window, cx);
                 let resolved = page.and_then(|webview| {
                     let wv = webview.read(cx);
@@ -2058,6 +2117,13 @@ async fn page_of(
                 Some(Ok(resolved))
             })
             .map_err(|_| no_window())?;
+        if let Some(tab) = woke {
+            cx.update(|cx| {
+                if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+                    agent.woke.push(tab);
+                }
+            });
+        }
         match found {
             None => return Err(no_tab()),
             Some(Err(refused)) => return Err(refused),

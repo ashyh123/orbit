@@ -196,6 +196,11 @@ struct TabState {
     last_file_chooser: Option<PendingFileChooser>,
     child_frames: HashMap<String, ChildFrame>,
     mock_rules: Vec<MockRule>,
+    /// `Network.setBlockedURLs` has a non-empty list in force.
+    blocks_urls: bool,
+    /// A raw `cdp` call changed session state Orbit does not track itself
+    /// (see [`cdp_call_leaves_state`]). Never cleared: a guess either way.
+    raw_state: bool,
 }
 
 impl TabState {
@@ -219,6 +224,8 @@ impl TabState {
             last_file_chooser: None,
             child_frames: HashMap::new(),
             mock_rules: Vec::new(),
+            blocks_urls: false,
+            raw_state: false,
         }
     }
 
@@ -235,6 +242,17 @@ impl TabState {
     fn note_requested_navigation(&mut self, url: &str) {
         self.nav_seq = self.nav_seq.wrapping_add(1);
         self.pending_nav = Some(url.to_string());
+    }
+
+    /// Whether this session holds something a reload of its page would lose:
+    /// interception or blocking rules the agent set, a file chooser or dialog
+    /// waiting on it, or state set through raw `cdp`.
+    fn has_live_state(&self) -> bool {
+        !self.mock_rules.is_empty()
+            || self.blocks_urls
+            || self.raw_state
+            || self.last_file_chooser.is_some()
+            || self.pending_dialog.is_some()
     }
 
     /// Updates tab state from one DevTools event. Returns `true` if waiters on
@@ -930,6 +948,26 @@ impl Page {
         })
     }
 
+    /// Whether `target`'s pooled DevTools session holds state its page would
+    /// lose by being unloaded (see `TabState::has_live_state`). Cheap: two
+    /// uncontended locks, no DevTools round trip. A page with no session
+    /// holds none.
+    pub fn has_live_state(target: &str) -> bool {
+        let session = sessions_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(target)
+            .cloned();
+        session.is_some_and(|session| {
+            session
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .has_live_state()
+        })
+    }
+
     /// Evicts `target` from the session pool, detaching its session when the
     /// last handle is dropped.
     pub fn evict(target: &str) {
@@ -962,6 +1000,17 @@ impl Page {
                 });
             }
         }
+    }
+
+    fn with_state(&self, change: impl FnOnce(&mut TabState)) {
+        change(
+            &mut self
+                .session
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
     }
 
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -3489,6 +3538,9 @@ impl Page {
         timeout: Duration,
     ) -> Result<Value, Trouble> {
         is_cdp_method_allowed(method).map_err(Trouble::Failed)?;
+        if cdp_call_leaves_state(method) {
+            self.with_state(|st| st.raw_state = true);
+        }
         self.call_timeout(method, params, timeout)
             .map_err(Trouble::Failed)
     }
@@ -3684,6 +3736,7 @@ impl Page {
     /// `Network.setBlockedURLs`.
     pub fn set_blocked_urls(&self, urls: &[String]) -> Result<(), Trouble> {
         self.call("Network.setBlockedURLs", json!({ "urls": urls }))?;
+        self.with_state(|st| st.blocks_urls = !urls.is_empty());
         Ok(())
     }
 
@@ -3725,6 +3778,7 @@ impl Page {
         }
         let _ = self.call("Fetch.disable", json!({}));
         self.call("Network.setBlockedURLs", json!({ "urls": [] }))?;
+        self.with_state(|st| st.blocks_urls = false);
         Ok(())
     }
 
@@ -4431,6 +4485,24 @@ fn selector_state_wait_js(selector_json: &str, state: SelectorState, chunk_ms: u
 
 /// Validates whether a raw CDP `Domain.method` name is well-formed
 /// (`Domain.method` with ASCII alphanumeric characters).
+/// Whether a raw `cdp` call may leave state in the DevTools session that an
+/// unloaded page would lose: a domain switched on (`Fetch.enable`), an
+/// override set (`Emulation.*`, `Network.setExtraHTTPHeaders`), something
+/// added (`Page.addScriptToEvaluateOnNewDocument`). Errs on keeping a page
+/// awake; reads like `getLayoutMetrics` do not count.
+pub fn cdp_call_leaves_state(method: &str) -> bool {
+    let Some((domain, cmd)) = method.split_once('.') else {
+        return false;
+    };
+    if cmd == "disable" {
+        return false;
+    }
+    matches!(domain, "Fetch" | "Emulation")
+        || cmd == "enable"
+        || cmd.starts_with("set")
+        || cmd.starts_with("add")
+}
+
 pub fn is_cdp_method_allowed(method: &str) -> Result<(), String> {
     let Some((domain, cmd)) = method.split_once('.') else {
         return Err(format!(
@@ -5331,6 +5403,59 @@ mod tests {
         assert_eq!(describe_key_combo("Enter", &[]), "Enter");
         assert_eq!(describe_key_combo("a", &[]), "a");
         assert_eq!(describe_key_combo("+", &mods(&["shift"])), "Shift++");
+    }
+
+    #[test]
+    fn a_session_holds_live_state_while_rules_or_a_chooser_are_in_force() {
+        let mut st = TabState::new();
+        assert!(!st.has_live_state());
+        st.mock_rules.push(MockRule {
+            url_pattern: "*".into(),
+            status: 200,
+            headers: Vec::new(),
+            body: String::new(),
+        });
+        assert!(st.has_live_state());
+        st.mock_rules.clear();
+        st.blocks_urls = true;
+        assert!(st.has_live_state());
+        st.blocks_urls = false;
+        st.apply_event(&Event {
+            method: "Page.fileChooserOpened".into(),
+            params: json!({ "mode": "selectSingle" }),
+        });
+        assert!(st.has_live_state());
+        st.last_file_chooser = None;
+        st.raw_state = true;
+        assert!(st.has_live_state());
+    }
+
+    #[test]
+    fn raw_cdp_calls_that_set_or_enable_leave_state_and_reads_do_not() {
+        for leaves in [
+            "Fetch.enable",
+            "Fetch.continueRequest",
+            "Emulation.setDeviceMetricsOverride",
+            "Network.setExtraHTTPHeaders",
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Debugger.enable",
+        ] {
+            assert!(cdp_call_leaves_state(leaves), "{leaves}");
+        }
+        for not in [
+            "Page.getLayoutMetrics",
+            "Runtime.evaluate",
+            "Fetch.disable",
+            "Network.getCookies",
+            "nonsense",
+        ] {
+            assert!(!cdp_call_leaves_state(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn a_page_with_no_session_holds_no_live_state() {
+        assert!(!Page::has_live_state("no-such-target"));
     }
 
     #[test]

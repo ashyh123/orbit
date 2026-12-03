@@ -5,6 +5,7 @@ const element = (id) => document.getElementById(id);
 const CHOICE_LABELS = {
   today_archive_hours: (hours) => (hours < 48 ? `${hours} hours` : `${hours / 24} days`),
   tab_sleep_minutes: (minutes) => (minutes < 120 ? `${minutes} minutes` : `${minutes / 60} hours`),
+  space_sleep_minutes: (minutes) => (minutes < 60 ? `${minutes} minutes` : `${minutes / 60} hour`),
 };
 let current;
 

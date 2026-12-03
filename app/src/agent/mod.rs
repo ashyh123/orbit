@@ -81,6 +81,9 @@ struct Agent {
     /// The guardrails it declared with `open`: once set, they hold for as
     /// long as it is connected, whichever workspace it is in.
     scope: Scope,
+    /// Tabs a call of its found asleep and so loaded afresh, to be told once,
+    /// in the next result (`receipt.woke_from_sleep`).
+    woke: Vec<u64>,
 }
 
 impl Drop for Agent {
@@ -300,6 +303,13 @@ fn teardown_agent_window(agent: &Agent, cx: &mut App) {
     }
 }
 
+/// Whether a call from `connection` is under way, which keeps its Space from
+/// counting as idle however long the call takes (`crate::browser::idle`).
+pub(crate) fn has_call_in_flight(connection: u64, cx: &App) -> bool {
+    cx.try_global::<Agents>()
+        .is_some_and(|agents| agents.in_flight.keys().any(|&(conn, _)| conn == connection))
+}
+
 fn stop_serving(cx: &mut App) {
     let (detached_tasks, gone) = {
         let agents = cx.global_mut::<Agents>();
@@ -438,6 +448,7 @@ fn receive(message: Inbound, cx: &mut App) {
                     notice: None,
                     live: Live::new(),
                     scope: Scope::default(),
+                    woke: Vec::new(),
                 },
             );
         }
