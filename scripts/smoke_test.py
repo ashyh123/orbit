@@ -1556,8 +1556,12 @@ def check_link_route(ctx):
     # New Space asks for a name, an icon and a color first; answer it once
     # and poll until the new space is persisted.
     mark = ctx.command("New Space")
-    ctx.page_request("dev", "space-answer")
-    other = wait_until(added, 10, 0.25)
+
+    def answer_and_added():
+        ctx.page_request("dev", "space-answer")
+        return added()
+
+    other = wait_until(answer_and_added, 10, 0.25)
     if not other:
         raise Failed(f"New Space left {PREFS_FILE} with the same spaces{ctx.said(mark)}")
     route = [{"site": "127.0.0.1", "space": home}]
