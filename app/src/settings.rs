@@ -33,7 +33,8 @@ const CUSTOM_ENGINE: &str = "custom";
 /// Settings that stay local to this Mac: an imported file never overwrites them
 /// ([`Settings::keep_experimental`]).
 /// Only the tests read it, to hold `keep_experimental` to the list.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Experimental setting keys (none currently gated here).
+#[allow(dead_code)]
 pub const EXPERIMENTAL: &[&str] = &[];
 /// The schema version of `settings.json` this build writes. See
 /// [`crate::prefs::write_versioned`] for a file from a newer one.

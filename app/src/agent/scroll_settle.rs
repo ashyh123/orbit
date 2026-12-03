@@ -85,14 +85,9 @@ pub struct ScrollWatch {
 }
 
 impl ScrollWatch {
+    #[cfg(test)]
     pub fn new(baseline: Vec<f64>) -> Self {
-        Self {
-            last: baseline.clone(),
-            baseline,
-            axis: None,
-            moved: false,
-            stable: 0,
-        }
+        Self::with_axis(baseline, None)
     }
 
     pub fn with_axis(baseline: Vec<f64>, axis: Option<ScrollAxis>) -> Self {
