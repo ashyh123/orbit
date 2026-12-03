@@ -3224,6 +3224,219 @@ fn select_toolbar_indices(
     (0..total).take(max).collect()
 }
 
+impl BrowserWindow {
+    pub(crate) fn agent_extensions_list(&self, cx: &App) -> Vec<Value> {
+        if let Some(hub) = self.space_hub(cx) {
+            let hub = hub.read(cx);
+            let mut out = Vec::with_capacity(hub.extensions.len() + hub.disabled.len());
+            for ext in &hub.extensions {
+                let key = extensions::folder_key(&ext.info.dir);
+                out.push(json!({
+                    "id": key,
+                    "chromium_id": ext.id,
+                    "name": ext.info.name,
+                    "version": ext.info.version,
+                    "description": ext.info.description,
+                    "enabled": true,
+                    "pinned": hub.is_pinned(&ext.info),
+                }));
+            }
+            for ext in &hub.disabled {
+                let key = extensions::folder_key(&ext.info.dir);
+                out.push(json!({
+                    "id": key,
+                    "chromium_id": ext.id,
+                    "name": ext.info.name,
+                    "version": ext.info.version,
+                    "description": ext.info.description,
+                    "enabled": false,
+                    "pinned": false,
+                }));
+            }
+            return out;
+        }
+        let pins = extensions::pinned();
+        let profile = self
+            .extensions_profile()
+            .unwrap_or(extensions::MAIN_PROFILE);
+        extensions::installed_dirs()
+            .into_iter()
+            .filter_map(|dir| {
+                let info = extensions::info(&dir).ok()?;
+                let key = extensions::folder_key(&dir);
+                let enabled = extensions::state_in(&dir, profile).unwrap_or(info.enabled);
+                Some(json!({
+                    "id": key,
+                    "chromium_id": Value::Null,
+                    "name": info.name,
+                    "version": info.version,
+                    "description": info.description,
+                    "enabled": enabled,
+                    "pinned": pins.iter().any(|p| p == &key),
+                }))
+            })
+            .collect()
+    }
+
+    pub(crate) fn agent_extension_info(&self, id: &str, cx: &App) -> Option<Value> {
+        if let Some(hub) = self.space_hub(cx) {
+            let hub = hub.read(cx);
+            for ext in &hub.extensions {
+                let key = extensions::folder_key(&ext.info.dir);
+                if key == id || ext.id == id {
+                    return Some(json!({
+                        "id": key,
+                        "chromium_id": ext.id,
+                        "name": ext.info.name,
+                        "version": ext.info.version,
+                        "description": ext.info.description,
+                        "enabled": true,
+                        "pinned": hub.is_pinned(&ext.info),
+                        "popup": ext.info.popup,
+                        "side_panel": ext.info.side_panel,
+                        "options": ext.info.options,
+                        "abilities": ext.info.abilities,
+                        "reach": ext.info.reach,
+                    }));
+                }
+            }
+            for ext in &hub.disabled {
+                let key = extensions::folder_key(&ext.info.dir);
+                if key == id || ext.id.as_deref() == Some(id) {
+                    return Some(json!({
+                        "id": key,
+                        "chromium_id": ext.id,
+                        "name": ext.info.name,
+                        "version": ext.info.version,
+                        "description": ext.info.description,
+                        "enabled": false,
+                        "pinned": false,
+                        "popup": ext.info.popup,
+                        "side_panel": ext.info.side_panel,
+                        "options": ext.info.options,
+                        "abilities": ext.info.abilities,
+                        "reach": ext.info.reach,
+                    }));
+                }
+            }
+            return None;
+        }
+        for dir in extensions::installed_dirs() {
+            let key = extensions::folder_key(&dir);
+            if key == id {
+                if let Ok(info) = extensions::info(&dir) {
+                    let profile = self
+                        .extensions_profile()
+                        .unwrap_or(extensions::MAIN_PROFILE);
+                    let enabled = extensions::state_in(&dir, profile).unwrap_or(info.enabled);
+                    let pinned = extensions::pinned().iter().any(|p| p == &key);
+                    return Some(json!({
+                        "id": key,
+                        "chromium_id": Value::Null,
+                        "name": info.name,
+                        "version": info.version,
+                        "description": info.description,
+                        "enabled": enabled,
+                        "pinned": pinned,
+                        "popup": info.popup,
+                        "side_panel": info.side_panel,
+                        "options": info.options,
+                        "abilities": info.abilities,
+                        "reach": info.reach,
+                    }));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn agent_extension_set_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        if let Some(hub) = self.space_hub(cx) {
+            let resolved_key = {
+                let h = hub.read(cx);
+                h.extensions
+                    .iter()
+                    .find(|e| extensions::folder_key(&e.info.dir) == id || e.id == id)
+                    .map(|e| extensions::folder_key(&e.info.dir))
+                    .or_else(|| {
+                        h.disabled
+                            .iter()
+                            .find(|e| {
+                                extensions::folder_key(&e.info.dir) == id
+                                    || e.id.as_deref() == Some(id)
+                            })
+                            .map(|e| extensions::folder_key(&e.info.dir))
+                    })
+            }
+            .ok_or_else(|| format!("Extension {id:?} not found."))?;
+            hub.update(cx, |hub, cx| {
+                if enabled {
+                    hub.enable(&resolved_key, cx);
+                } else {
+                    hub.disable(&resolved_key, cx);
+                }
+            });
+            return Ok(());
+        }
+        let dir = extensions::installed_dirs()
+            .into_iter()
+            .find(|dir| extensions::folder_key(dir) == id)
+            .ok_or_else(|| format!("Extension {id:?} not found."))?;
+        let profile = self
+            .extensions_profile()
+            .unwrap_or(extensions::MAIN_PROFILE);
+        extensions::set_state_in(&dir, profile, Some(enabled));
+        Ok(())
+    }
+
+    pub(crate) fn agent_extension_pin(
+        &self,
+        id: &str,
+        pinned: bool,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        if let Some(hub) = self.space_hub(cx) {
+            let (resolved_key, currently_pinned) = {
+                let h = hub.read(cx);
+                let ext = h
+                    .extensions
+                    .iter()
+                    .find(|e| extensions::folder_key(&e.info.dir) == id || e.id == id)
+                    .ok_or_else(|| format!("Enabled extension {id:?} not found for pinning."))?;
+                let key = extensions::folder_key(&ext.info.dir);
+                let is_pinned = h.is_pinned(&ext.info);
+                (key, is_pinned)
+            };
+            if currently_pinned != pinned {
+                hub.update(cx, |hub, cx| hub.toggle_pin(&resolved_key, cx));
+            }
+            return Ok(());
+        }
+        let dir = extensions::installed_dirs()
+            .into_iter()
+            .find(|dir| extensions::folder_key(dir) == id)
+            .ok_or_else(|| format!("Extension {id:?} not found."))?;
+        let key = extensions::folder_key(&dir);
+        let mut pins = extensions::pinned();
+        pins.retain(|p| p != &key);
+        if pinned {
+            if pins.len() >= MAX_PINNED {
+                return Err(format!(
+                    "Only {MAX_PINNED} extensions can be pinned. Unpin one first."
+                ));
+            }
+            pins.push(key);
+        }
+        extensions::set_pinned(&pins);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

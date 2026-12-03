@@ -326,6 +326,10 @@ fn asked(method: &str, params: &Value) -> String {
         "path",
         "task_id",
         "request_id",
+        "name",
+        "layout",
+        "query",
+        "id",
     ] {
         if let Some(value) = given(key) {
             parts.push(short(value));
@@ -682,7 +686,7 @@ fn doing(method: &str) -> &'static str {
         "take_over" => "Taking over window",
         "paste" => "Pasting text",
         "upload" => "Uploading files",
-        "downloads" => "Listing downloads",
+        "downloads" => "Managing downloads",
         "wait_for_download" => "Waiting for a download",
         "mouse" => "Moving the mouse",
         "drag_and_drop" => "Dragging and dropping",
@@ -694,6 +698,11 @@ fn doing(method: &str) -> &'static str {
         "set_audio_muted" => "Toggling tab audio",
         "task" => "Managing tasks",
         "release" => "Releasing workspace",
+        "space" => "Managing spaces",
+        "split" => "Managing split view",
+        "pins" => "Managing pins",
+        "history" => "Browsing history",
+        "extensions" => "Managing extensions",
         _ => "Working",
     }
 }
@@ -767,6 +776,11 @@ pub fn does(method: &str) -> bool {
             | "set_audio_muted"
             | "task"
             | "release"
+            | "space"
+            | "split"
+            | "pins"
+            | "history"
+            | "extensions"
     )
 }
 
@@ -862,6 +876,11 @@ async fn run(
         "set_audio_muted" => set_audio_muted_tool(connection, params, cancel, cx).await,
         "task" => task_tool(connection, params, cx).await,
         "release" => release(connection, params, cx),
+        "space" => super::native_tools::space(connection, params, cancel.as_ref(), cx),
+        "split" => super::native_tools::split(connection, params, cancel.as_ref(), cx),
+        "pins" => super::native_tools::pins(connection, params, cancel.as_ref(), cx),
+        "history" => super::native_tools::history(connection, params, cancel.as_ref(), cx),
+        "extensions" => super::native_tools::extensions(connection, params, cancel.as_ref(), cx),
         _ => Err(Error::new(code::UNKNOWN_METHOD, "There is no such tool.")),
     }
 }
@@ -4497,58 +4516,7 @@ fn downloads_tool(
     cancel: Option<&Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
-    acting(connection, cancel, cx)?;
-    let limit = params
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(20)
-        .clamp(1, 200) as usize;
-    let active_only = params
-        .get("active_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let (items, active_count, lines) = cx.update(|cx| {
-        let downloads = crate::downloads::Downloads::global(cx);
-        let list = downloads.read(cx).list();
-        let active_count = list.items().iter().filter(|item| item.is_active()).count();
-        let mut items = Vec::new();
-        let mut lines = Vec::new();
-        for item in list
-            .items()
-            .iter()
-            .filter(|item| !active_only || item.is_active())
-            .take(limit)
-        {
-            let name = item.name();
-            let path = item.path.to_string_lossy().into_owned();
-            let state = crate::downloads::state_name(item.state);
-            lines.push(format!("- [{}] {} ({}, {})", item.key, name, state, path));
-            items.push(json!({
-                "key": item.key,
-                "name": name,
-                "url": item.url,
-                "path": path,
-                "state": state,
-                "received": item.received,
-                "total": item.total,
-                "speed": item.speed,
-            }));
-        }
-        (items, active_count, lines)
-    });
-
-    let text = if lines.is_empty() {
-        "No downloads.".to_string()
-    } else {
-        lines.join("\n")
-    };
-    Ok(json!({
-        "downloads": items,
-        "count": items.len(),
-        "active": active_count,
-        "text": text,
-    }))
+    super::native_tools::downloads(connection, params, cancel, cx)
 }
 
 fn parse_wait_for_download_params(

@@ -3179,6 +3179,387 @@ fn should_guard_agent_input_decision(
     !active_is_user_tab
 }
 
+impl BrowserWindow {
+    /// Resolves a space selector (numeric ID or case-insensitive name) or
+    /// falls back to the current active space ID.
+    pub(crate) fn agent_resolve_space(&self, space: Option<&str>) -> Option<u64> {
+        let Some(query) = space.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some(self.current_space_id());
+        };
+        if let Ok(id) = query.parse::<u64>() {
+            if self.spaces.iter().any(|s| s.id == id) {
+                return Some(id);
+            }
+        }
+        let lower = query.to_lowercase();
+        self.spaces
+            .iter()
+            .find(|s| s.name.to_lowercase() == lower)
+            .map(|s| s.id)
+    }
+
+    /// Detailed metadata for a space.
+    pub(crate) fn agent_space_info(&self, space_id: u64) -> Option<serde_json::Value> {
+        let space = self.spaces.iter().find(|s| s.id == space_id)?;
+        let active_id = self.current_space_id();
+        Some(serde_json::json!({
+            "id": space.id,
+            "name": space.name,
+            "icon": space.icon,
+            "profile": space.profile,
+            "ownership": space.ownership().as_str(),
+            "is_active": space.id == active_id,
+            "tab_count": space.tabs.len(),
+            "pinned_count": space.pinned_count(),
+            "favorite_count": space.favorites.len(),
+            "folder_count": space.folders.len(),
+            "persisted": space.should_persist(),
+        }))
+    }
+
+    /// Creates a new persistent user space.
+    pub(crate) fn agent_space_create(
+        &mut self,
+        name: String,
+        profile: Option<String>,
+        theme: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Space `name` must not be empty.".to_string());
+        }
+        let id = crate::prefs::new_space_id();
+        let space_theme = match theme {
+            Some(t) => parse_space_theme(t)?,
+            None => crate::style::theme_preset(0),
+        };
+        let resolved_profile = profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("main"))
+            .map(str::to_string);
+        self.spaces.push(Space {
+            id,
+            name: trimmed.to_string(),
+            icon: String::new(),
+            theme: space_theme,
+            tabs: Vec::new(),
+            favorites: Vec::new(),
+            last_active: None,
+            pins_collapsed: false,
+            folders: Vec::new(),
+            profile: resolved_profile,
+            control: None,
+        });
+        self.save_spaces(cx);
+        cx.notify();
+        Ok(self
+            .agent_space_info(id)
+            .unwrap_or_else(|| serde_json::json!({ "id": id, "name": trimmed })))
+    }
+
+    /// Renames a space by ID.
+    pub(crate) fn agent_space_rename(
+        &mut self,
+        space_id: u64,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Space `name` must not be empty.".to_string());
+        }
+        let space = self
+            .spaces
+            .iter_mut()
+            .find(|s| s.id == space_id)
+            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        space.name = trimmed.to_string();
+        self.save_spaces(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Deletes a space by ID (refusing to delete the last persisted space).
+    pub(crate) fn agent_space_delete(
+        &mut self,
+        space_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let idx = self
+            .spaces
+            .iter()
+            .position(|s| s.id == space_id)
+            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        if self.spaces[idx].should_persist()
+            && self.spaces.iter().filter(|s| s.should_persist()).count() <= 1
+        {
+            return Err("Cannot delete the last persisted space.".to_string());
+        }
+        self.delete_space(space_id, window, cx);
+        Ok(())
+    }
+
+    /// Applies a preset theme (by name or index 0-9) to a space.
+    pub(crate) fn agent_space_set_theme(
+        &mut self,
+        space_id: u64,
+        theme: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let parsed = parse_space_theme(theme)?;
+        if space_id == self.current_space_id() {
+            self.set_space_theme(parsed, cx);
+            return Ok(());
+        }
+        let space = self
+            .spaces
+            .iter_mut()
+            .find(|s| s.id == space_id)
+            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        space.theme = parsed;
+        self.save_spaces(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Sleeps loaded background tabs in `space_id`, returning how many slept.
+    pub(crate) fn agent_space_suspend(&mut self, space_id: u64, cx: &mut Context<Self>) -> usize {
+        let ids: Vec<u64> = self
+            .spaces
+            .iter()
+            .find(|s| s.id == space_id)
+            .map(|s| {
+                s.tabs
+                    .iter()
+                    .chain(s.favorites.iter())
+                    .filter(|t| t.webview.is_some())
+                    .map(|t| t.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut count = 0;
+        for id in ids {
+            if !self.shows_tab(id) && !self.agent_needs(id, cx) {
+                self.sleep_tab(id, cx);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Wakes unloaded tabs in `space_id`, returning how many were loaded.
+    pub(crate) fn agent_space_wake(
+        &mut self,
+        space_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let ids: Vec<u64> = self
+            .spaces
+            .iter()
+            .find(|s| s.id == space_id)
+            .map(|s| {
+                s.tabs
+                    .iter()
+                    .chain(s.favorites.iter())
+                    .filter(|t| t.webview.is_none())
+                    .map(|t| t.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut count = 0;
+        for id in ids {
+            if self.profile_ready_for(id, window, cx) {
+                self.load_tab(id, false, window, cx);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Lists favorites, pinned tabs, and folders in `space_id`.
+    pub(crate) fn agent_pins_list(&self, space_id: u64, cx: &App) -> Option<serde_json::Value> {
+        let space = self.spaces.iter().find(|s| s.id == space_id)?;
+        let favorites: Vec<serde_json::Value> = space
+            .favorites
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "tab": format!("t{}", t.id),
+                    "id": t.id,
+                    "title": t.title(cx),
+                    "url": t.url(cx),
+                })
+            })
+            .collect();
+        let pinned: Vec<serde_json::Value> = space
+            .tabs
+            .iter()
+            .filter(|t| t.pinned)
+            .map(|t| {
+                serde_json::json!({
+                    "tab": format!("t{}", t.id),
+                    "id": t.id,
+                    "title": t.title(cx),
+                    "url": t.url(cx),
+                    "folder_id": t.folder,
+                })
+            })
+            .collect();
+        let folders: Vec<serde_json::Value> = space
+            .folders
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "id": f.id,
+                    "name": f.name,
+                    "parent": f.parent,
+                    "collapsed": f.collapsed,
+                })
+            })
+            .collect();
+        Some(serde_json::json!({
+            "space_id": space.id,
+            "space_name": space.name,
+            "favorites": favorites,
+            "pinned": pinned,
+            "folders": folders,
+        }))
+    }
+
+    /// Pins or unpins `tab_id` in `space_id`.
+    pub(crate) fn agent_set_pin(
+        &mut self,
+        space_id: u64,
+        tab_id: u64,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let space_idx = self
+            .spaces
+            .iter()
+            .position(|s| s.id == space_id)
+            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        if !pinned {
+            if let Some(fav_idx) = self.spaces[space_idx]
+                .favorites
+                .iter()
+                .position(|t| t.id == tab_id)
+            {
+                let mut tab = self.spaces[space_idx].favorites.remove(fav_idx);
+                tab.pinned = false;
+                tab.folder = None;
+                let boundary = self.spaces[space_idx].pinned_count();
+                self.spaces[space_idx].tabs.insert(boundary, tab);
+                self.save_spaces(cx);
+                cx.notify();
+                return Ok(());
+            }
+        }
+        let tab_idx = self.spaces[space_idx]
+            .tabs
+            .iter()
+            .position(|t| t.id == tab_id)
+            .ok_or_else(|| format!("Tab t{tab_id} not found in space {space_id}."))?;
+        if self.spaces[space_idx].tabs[tab_idx].pinned == pinned {
+            return Ok(());
+        }
+        let mut tab = self.spaces[space_idx].tabs.remove(tab_idx);
+        tab.pinned = pinned;
+        tab.folder = None;
+        if pinned {
+            tab.url = tab.url(cx);
+            tab.title = tab.title(cx);
+        }
+        let boundary = self.spaces[space_idx].pinned_count();
+        self.spaces[space_idx].tabs.insert(boundary, tab);
+        self.save_spaces(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Adds or removes `tab_id` from favorites in `space_id`.
+    pub(crate) fn agent_set_favorite(
+        &mut self,
+        space_id: u64,
+        tab_id: u64,
+        favorite: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let space_idx = self
+            .spaces
+            .iter()
+            .position(|s| s.id == space_id)
+            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        if favorite {
+            if self.spaces[space_idx]
+                .favorites
+                .iter()
+                .any(|t| t.id == tab_id)
+            {
+                return Ok(());
+            }
+            let tab_idx = self.spaces[space_idx]
+                .tabs
+                .iter()
+                .position(|t| t.id == tab_id)
+                .ok_or_else(|| format!("Tab t{tab_id} not found in space {space_id}."))?;
+            let mut tab = self.spaces[space_idx].tabs.remove(tab_idx);
+            tab.pinned = true;
+            tab.folder = None;
+            tab.url = tab.url(cx);
+            tab.title = tab.title(cx);
+            self.spaces[space_idx].favorites.push(tab);
+        } else {
+            let Some(fav_idx) = self.spaces[space_idx]
+                .favorites
+                .iter()
+                .position(|t| t.id == tab_id)
+            else {
+                return Ok(());
+            };
+            let mut tab = self.spaces[space_idx].favorites.remove(fav_idx);
+            tab.pinned = true;
+            tab.folder = None;
+            let boundary = self.spaces[space_idx].pinned_count();
+            self.spaces[space_idx].tabs.insert(boundary, tab);
+        }
+        self.save_spaces(cx);
+        cx.notify();
+        Ok(())
+    }
+}
+
+fn parse_space_theme(theme: &str) -> Result<SpaceTheme, String> {
+    let trimmed = theme.trim();
+    if let Ok(index) = trimmed.parse::<usize>() {
+        if index < 10 {
+            return Ok(crate::style::theme_preset(index));
+        }
+    }
+    let idx = match trimmed.to_lowercase().as_str() {
+        "graphite" => 0,
+        "indigo" => 1,
+        "violet" => 2,
+        "rose" => 3,
+        "sunset" => 4,
+        "amber" => 5,
+        "forest" => 6,
+        "ocean" => 7,
+        "dusk" => 8,
+        "aurora" => 9,
+        _ => {
+            return Err(format!(
+                "Unknown theme {trimmed:?}. Use a preset name (graphite, indigo, violet, rose, sunset, amber, forest, ocean, dusk, aurora) or index 0-9."
+            ))
+        }
+    };
+    Ok(crate::style::theme_preset(idx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

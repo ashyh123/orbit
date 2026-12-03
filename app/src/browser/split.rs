@@ -2437,6 +2437,124 @@ impl BrowserWindow {
             .child(half(right, 1. - pair.share))
             .into_any_element()
     }
+
+    pub(crate) fn agent_split_status(&self) -> serde_json::Value {
+        let panes: Vec<String> = self
+            .visible_pane_ids()
+            .into_iter()
+            .map(|id| format!("t{id}"))
+            .collect();
+        let pairs: Vec<serde_json::Value> = self
+            .links
+            .splits
+            .pairs()
+            .iter()
+            .map(|pair| {
+                serde_json::json!({
+                    "left": format!("t{}", pair.left),
+                    "right": format!("t{}", pair.right),
+                    "share": pair.share,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "layout": self.current_layout_kind().as_str(),
+            "pane_count": self.active_pane_count(),
+            "active_tab": self.active.map(|id| format!("t{id}")),
+            "panes": panes,
+            "pairs": pairs,
+        })
+    }
+
+    pub(crate) fn agent_split_join(
+        &mut self,
+        tab_a: u64,
+        tab_b: u64,
+        side: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        if tab_a == tab_b {
+            return Err("`tab` and `other_tab` must be different tabs.".to_string());
+        }
+        if !self.in_view(tab_a) {
+            return Err(format!("Tab t{tab_a} is not in the active space."));
+        }
+        if !self.in_view(tab_b) {
+            return Err(format!("Tab t{tab_b} is not in the active space."));
+        }
+        let (left, right) = match side {
+            Some("left") => (tab_b, tab_a),
+            _ => (tab_a, tab_b),
+        };
+        self.links.splits.join(left, right);
+        self.active = Some(tab_a);
+        if self.profile_ready_for(tab_a, window, cx) {
+            self.load_tab(tab_a, false, window, cx);
+        }
+        if self.profile_ready_for(tab_b, window, cx) {
+            self.load_tab(tab_b, false, window, cx);
+        }
+        self.land_video_of(tab_b, cx);
+        cx.notify();
+        Ok(self.agent_split_status())
+    }
+
+    pub(crate) fn agent_split_add(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        if !self.in_view(tab_id) {
+            return Err(format!("Tab t{tab_id} is not in the active space."));
+        }
+        self.add_to_split(tab_id, window, cx);
+        Ok(self.agent_split_status())
+    }
+
+    pub(crate) fn agent_split_remove(
+        &mut self,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        self.remove_from_split(tab_id, cx);
+        Ok(self.agent_split_status())
+    }
+
+    pub(crate) fn agent_split_set_layout(
+        &mut self,
+        layout: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let kind = match layout {
+            "single" => LayoutKind::Single,
+            "cols2" => LayoutKind::Columns2,
+            "cols3" => LayoutKind::Columns3,
+            "main_stack" => LayoutKind::MainAndStack,
+            "grid2x2" => LayoutKind::Grid2x2,
+            _ => {
+                return Err(format!(
+                "Invalid layout {layout:?}. Expected single, cols2, cols3, main_stack, or grid2x2."
+            ))
+            }
+        };
+        self.set_layout_kind(kind, window, cx);
+        Ok(self.agent_split_status())
+    }
+
+    pub(crate) fn agent_split_separate(
+        &mut self,
+        tab_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let target = tab_id
+            .or(self.active)
+            .ok_or_else(|| "No active tab to separate from split.".to_string())?;
+        self.separate_split(target, cx);
+        Ok(self.agent_split_status())
+    }
 }
 
 #[cfg(test)]

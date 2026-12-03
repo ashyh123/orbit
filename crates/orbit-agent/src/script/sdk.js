@@ -1150,8 +1150,34 @@
       return _call("spaces", {});
     },
 
+    space(opts = {}) {
+      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
+      return _call("space", params);
+    },
+
+    split(opts = {}) {
+      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
+      return _call("split", params);
+    },
+
+    pins(opts = {}) {
+      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
+      return _call("pins", params);
+    },
+
+    history(opts = {}) {
+      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
+      return _call("history", params);
+    },
+
+    extensions(opts = {}) {
+      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
+      return _call("extensions", params);
+    },
+
     downloads(opts = {}) {
-      return _call("downloads", opts);
+      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
+      return _call("downloads", params);
     },
 
     switchSpace(space, reason) {
