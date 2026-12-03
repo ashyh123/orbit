@@ -293,3 +293,97 @@ fn doctor_and_status_against_mock_cli_socket() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn audit_cli_handles_missing_and_filtered_logs() {
+    let dir = TempDir::new("orbit-dx-audit", None);
+    let dir_str = dir.path().to_str().expect("utf8 dir");
+    let sock_path = dir.path().join("agent.sock");
+    let sock_str = sock_path.to_str().expect("utf8 sock");
+    let env = [("HOME", dir_str), ("ORBIT_DEV_AGENT_SOCKET", sock_str)];
+
+    // Missing log file exits 0 in both text and JSON modes.
+    let missing_text = run_orbit(&["audit"], &env);
+    assert!(missing_text.status.success());
+    let missing_stdout = String::from_utf8_lossy(&missing_text.stdout);
+    assert!(missing_stdout.contains("No audit log found"));
+
+    let missing_json = run_orbit_json(&["audit", "--json"], &env);
+    assert_eq!(missing_json["count"], 0);
+    assert_eq!(missing_json["entries"], json!([]));
+
+    // Write sample JSONL entries beside the socket path.
+    let log_path = dir.path().join("agent-audit.jsonl");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let old_ms = now_ms.saturating_sub(3_600_000);
+    let recent_ms = now_ms.saturating_sub(5_000);
+    let lines = [
+        json!({
+            "ts": "2026-12-03T10:00:00.000Z",
+            "ts_ms": old_ms,
+            "conn": 1,
+            "agent": "claude",
+            "tool": "open",
+            "space": "Main",
+            "ok": true,
+            "error_code": null,
+            "ms": 15,
+            "params": {"url": "https://example.com"}
+        }),
+        json!({
+            "ts": "2026-12-03T11:29:55.000Z",
+            "ts_ms": recent_ms,
+            "conn": 1,
+            "agent": "claude",
+            "tool": "navigate",
+            "space": "Main",
+            "ok": true,
+            "error_code": null,
+            "ms": 42,
+            "params": {"url": "https://orbit.test"}
+        }),
+        json!({
+            "ts": "2026-12-03T11:29:58.000Z",
+            "ts_ms": recent_ms + 3_000,
+            "conn": 1,
+            "agent": "claude",
+            "tool": "click",
+            "space": "Main",
+            "ok": false,
+            "error_code": "not_found",
+            "ms": 7,
+            "params": {"ref": "e1"}
+        }),
+    ];
+    let body = lines
+        .iter()
+        .map(|v| serde_json::to_string(v).expect("serialize"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&log_path, body).expect("write audit log");
+
+    let filtered = run_orbit_json(
+        &["audit", "--since", "1m", "--tool", "navigate", "--json"],
+        &env,
+    );
+    assert_eq!(filtered["count"], 1);
+    assert_eq!(filtered["entries"][0]["tool"], "navigate");
+
+    let tailed = run_orbit_json(
+        &[
+            "audit",
+            "--path",
+            log_path.to_str().unwrap(),
+            "--tail",
+            "1",
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(tailed["count"], 1);
+    assert_eq!(tailed["entries"][0]["tool"], "click");
+}

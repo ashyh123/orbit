@@ -11,6 +11,7 @@
 //! - [`mcp`] and [`tools`]: the MCP server, and the tools it offers.
 //! - [`scope`]: the guardrails an agent may declare for itself.
 
+pub mod audit;
 #[cfg(unix)]
 pub mod client;
 #[cfg(unix)]

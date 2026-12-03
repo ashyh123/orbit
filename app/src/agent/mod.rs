@@ -18,6 +18,7 @@
 //! and taking over the person's own windows via `take_over`.
 
 pub mod access;
+pub mod audit;
 pub mod page;
 pub mod replies;
 mod scroll_settle;

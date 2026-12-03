@@ -19,10 +19,10 @@ use std::{io::Read, sync::Arc};
 use orbit_agent::script::{
     session_host, ScriptRequest, SessionManager, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS,
 };
-#[cfg(not(unix))]
-use orbit_agent::skill;
 #[cfg(unix)]
-use orbit_agent::{client::Client, doctor, install, mcp, protocol, setup, skill, tools};
+use orbit_agent::{audit, client::Client, doctor, install, mcp, protocol, setup, skill, tools};
+#[cfg(not(unix))]
+use orbit_agent::{audit, protocol, skill};
 #[cfg(unix)]
 use serde_json::{json, Value};
 
@@ -54,6 +54,8 @@ Usage:
                              Install or remove the built-in Orbit Browser skill
   orbit doctor [--json]      Check Orbit CLI, sockets, sessions, and MCP client setup
   orbit status [--json]      Show live Orbit Browser & agent status
+  orbit audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]
+                             Inspect local agent tool call audit log
   orbit --version
 
 For `orbit import`, Orbit Browser only needs to be running (Experimental Agents is not required).
@@ -80,6 +82,19 @@ orbit session - Manage persistent script sessions
 Usage:
   orbit session list [--json]
   orbit session close <id>";
+
+const AUDIT_USAGE: &str = "\
+orbit audit - Inspect the local JSONL agent tool call audit log
+
+Usage:
+  orbit audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]
+
+Options:
+  --tail <N>                 Show the last N matching entries (default 50)
+  --since <dur|iso|ms>       Filter entries at or after 30s, 5m, 2h, 1d, UTC RFC3339, or epoch ms
+  --tool <name>              Filter entries by tool name
+  --path <file>              Read a specific audit log file instead of the profile default
+  --json                     Print JSON { path, count, entries }";
 
 const IMPORT_USAGE: &str = "\
 orbit import - Import data from other browsers into the running Orbit Browser
@@ -440,6 +455,7 @@ fn main() -> ExitCode {
         ["install-skill", rest @ ..] => run_install_skill_cli(rest),
         ["doctor", rest @ ..] => run_doctor_cli(rest),
         ["status", rest @ ..] => run_status_cli(rest),
+        ["audit", rest @ ..] => run_audit_cli(rest),
         ["import", rest @ ..] => run_import_cli(rest),
         ["--version" | "-V"] => {
             println!("orbit {}", env!("CARGO_PKG_VERSION"));
@@ -1324,6 +1340,103 @@ fn run_status_cli(args: &[&str]) -> ExitCode {
         println!("{}", report.format_status());
     }
     ExitCode::SUCCESS
+}
+
+enum AuditCommand {
+    Help,
+    Query(audit::AuditQuery),
+}
+
+fn parse_audit_args(args: &[&str]) -> Result<AuditCommand, String> {
+    let mut query = audit::AuditQuery::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => return Ok(AuditCommand::Help),
+            "--json" => {
+                query.json = true;
+                i += 1;
+            }
+            "--tail" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--tail requires a non-negative integer".to_string())?;
+                query.tail = raw.parse::<usize>().map_err(|_| {
+                    format!("invalid --tail {raw:?}; expected a non-negative integer")
+                })?;
+                i += 2;
+            }
+            "--since" => {
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    "--since requires a duration, UTC RFC3339 timestamp, or epoch ms".to_string()
+                })?;
+                query.since_ms = Some(audit::parse_since(raw, audit::now_epoch_ms())?);
+                i += 2;
+            }
+            "--tool" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--tool requires a tool name".to_string())?;
+                if raw.is_empty() {
+                    return Err("--tool cannot be empty".to_string());
+                }
+                query.tool = Some((*raw).to_string());
+                i += 2;
+            }
+            "--path" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--path requires a file path".to_string())?;
+                if raw.is_empty() {
+                    return Err("--path cannot be empty".to_string());
+                }
+                query.path = Some(std::path::PathBuf::from(raw));
+                i += 2;
+            }
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    Ok(AuditCommand::Query(query))
+}
+
+fn run_audit_cli(args: &[&str]) -> ExitCode {
+    let query = match parse_audit_args(args) {
+        Ok(AuditCommand::Help) => {
+            println!("{AUDIT_USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(AuditCommand::Query(query)) => query,
+        Err(message) => {
+            eprintln!("orbit audit: {message}\n\n{AUDIT_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let path = match query.path.clone().or_else(protocol::audit_log_path) {
+        Some(path) => path,
+        None => {
+            eprintln!("orbit audit: HOME isn't set and --path was not provided");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match audit::read_entries(&path, &query) {
+        Ok(report) => {
+            if query.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
+                );
+            } else {
+                println!("{}", report.format_text());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("orbit audit: {message}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(unix)]

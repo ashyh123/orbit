@@ -233,6 +233,14 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
             // only now.
             let listed = listed.or_else(|| lists(connection, &asked, cx));
             answers(connection, listed, &outcome, began.elapsed(), cx);
+            super::audit::record(
+                connection,
+                &request.method,
+                &request.params,
+                &outcome,
+                began.elapsed(),
+                cx,
+            );
             super::reply(connection, request.id, outcome, cx)
         });
     })

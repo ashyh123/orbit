@@ -22,6 +22,9 @@ pub const PROTOCOL: u64 = 1;
 /// The socket, in Orbit's profile folder.
 pub const SOCKET_NAME: &str = "agent.sock";
 
+/// The local JSONL audit log file, stored beside `agent.sock`.
+pub const AUDIT_LOG_NAME: &str = "agent-audit.jsonl";
+
 /// The dedicated local-user CLI socket (`orbit import`), kept separate from
 /// `agent.sock` so CLI imports work without enabling Experimental Agents and
 /// are never exposed to external MCP agents.
@@ -62,6 +65,16 @@ pub fn socket_path() -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME")?;
     Some(socket_for_profile(&profile_in(Path::new(&home))))
+}
+
+/// The audit log path inside `dir`.
+pub fn audit_log_for_profile(dir: &Path) -> PathBuf {
+    dir.join(AUDIT_LOG_NAME)
+}
+
+/// Where the local audit log lives: beside [`socket_path`].
+pub fn audit_log_path() -> Option<PathBuf> {
+    socket_path()?.parent().map(audit_log_for_profile)
 }
 
 /// The profile folder under `home`.
