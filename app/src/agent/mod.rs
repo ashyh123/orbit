@@ -350,10 +350,20 @@ pub fn apply_setting(cx: &mut App) {
 /// Where the socket goes: where `orbit` looks for this profile's, unless a
 /// development build is told otherwise.
 pub(crate) fn socket_path() -> Option<PathBuf> {
-    if let Ok(path) = crate::dev::var(protocol::SOCKET_OVERRIDE) {
+    socket_path_from(
+        crate::dev::var_os(protocol::SOCKET_OVERRIDE),
+        crate::prefs::profile_dir(),
+    )
+}
+
+fn socket_path_from(
+    override_path: Option<std::ffi::OsString>,
+    profile_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path.filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    Some(protocol::socket_for_profile(&crate::prefs::profile_dir()?))
+    Some(protocol::socket_for_profile(&profile_dir?))
 }
 
 fn handle_connection_closed(connection: u64, cx: &mut App) {
@@ -964,5 +974,25 @@ mod tests {
     #[test]
     fn the_profile_folder_is_where_orbit_agent_looks() {
         assert_eq!(protocol::PROFILE_FOLDER, crate::brand::NAME);
+    }
+
+    #[test]
+    fn socket_path_ignores_empty_override_and_falls_back_to_profile() {
+        let profile = PathBuf::from("/tmp/orbit-profile");
+        let expected = protocol::socket_for_profile(&profile);
+
+        assert_eq!(
+            socket_path_from(
+                Some(std::ffi::OsString::from("/tmp/custom-agent.sock")),
+                Some(profile.clone()),
+            ),
+            Some(PathBuf::from("/tmp/custom-agent.sock"))
+        );
+        assert_eq!(
+            socket_path_from(Some(std::ffi::OsString::from("")), Some(profile.clone())),
+            Some(expected.clone())
+        );
+        assert_eq!(socket_path_from(None, Some(profile)), Some(expected));
+        assert_eq!(socket_path_from(None, None), None);
     }
 }

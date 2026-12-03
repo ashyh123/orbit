@@ -576,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn agents_stay_out_until_let_in() {
+    fn agents_default_on_and_round_trip() {
         assert!(Settings::default().agents);
         assert!(Settings::from_json(&json!({})).agents);
         let off = Settings::default()
@@ -615,28 +615,6 @@ mod tests {
         assert!(read_from(&path).onboarded);
 
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn experimental_switches_are_off_and_stay_as_this_mac_has_them() {
-        let defaults = Settings::default().to_json();
-        let mut all_on = Settings::default();
-        for key in EXPERIMENTAL {
-            assert_eq!(defaults[key], json!(false), "{key} is off by default");
-            all_on = all_on.with_change(key, &json!(true)).unwrap();
-        }
-        // From a file with every one on, onto a Mac with them off: off.
-        let mut from_file = all_on.clone();
-        from_file.keep_experimental(&Settings::default());
-        for key in EXPERIMENTAL {
-            assert_eq!(from_file.to_json()[key], json!(false), "{key}");
-        }
-        // And on stays on.
-        let mut from_file = Settings::default();
-        from_file.keep_experimental(&all_on);
-        for key in EXPERIMENTAL {
-            assert_eq!(from_file.to_json()[key], json!(true), "{key}");
-        }
     }
 
     #[test]

@@ -32,12 +32,20 @@ struct CliServer {
 impl Global for CliServer {}
 
 fn socket_path() -> Option<PathBuf> {
-    if let Some(path) = crate::dev::var_os(protocol::CLI_SOCKET_OVERRIDE).filter(|p| !p.is_empty())
-    {
+    socket_path_from(
+        crate::dev::var_os(protocol::CLI_SOCKET_OVERRIDE),
+        crate::prefs::profile_dir(),
+    )
+}
+
+fn socket_path_from(
+    override_path: Option<std::ffi::OsString>,
+    profile_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path.filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    let profile = crate::prefs::profile_dir()?;
-    Some(protocol::cli_socket_for_profile(&profile))
+    Some(protocol::cli_socket_for_profile(&profile_dir?))
 }
 
 /// Starts listening on `cli.sock` for local `orbit import` commands.
@@ -197,18 +205,36 @@ fn handle_status(request: &Request, cx: &App) -> Reply {
     }
     Reply::ok(
         request.id,
-        json!({
-            "orbit": env!("CARGO_PKG_VERSION"),
-            "protocol": PROTOCOL,
-            "agents_enabled": settings.agents,
-            "agents_quiet": settings.agents_quiet,
-            "agent_socket": crate::agent::socket_path().map(|p| p.display().to_string()),
-            "cli_socket": socket_path().map(|p| p.display().to_string()),
-            "windows": windows.len(),
-            "active_agents": active_agents,
-            "active_tasks": active_tasks,
-        }),
+        status_payload(
+            &settings,
+            crate::agent::socket_path(),
+            socket_path(),
+            windows.len(),
+            active_agents,
+            active_tasks,
+        ),
     )
+}
+
+fn status_payload(
+    settings: &crate::settings::Settings,
+    agent_socket: Option<PathBuf>,
+    cli_socket: Option<PathBuf>,
+    windows: usize,
+    active_agents: usize,
+    active_tasks: usize,
+) -> Value {
+    json!({
+        "orbit": env!("CARGO_PKG_VERSION"),
+        "protocol": PROTOCOL,
+        "agents_enabled": settings.agents,
+        "agents_quiet": settings.agents_quiet,
+        "agent_socket": agent_socket.map(|p| p.display().to_string()),
+        "cli_socket": cli_socket.map(|p| p.display().to_string()),
+        "windows": windows,
+        "active_agents": active_agents,
+        "active_tasks": active_tasks,
+    })
 }
 
 fn handle_dev_verify_state(request: &Request, cx: &App) -> Reply {
@@ -755,5 +781,47 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[test]
+    fn cli_socket_path_ignores_empty_override_and_falls_back_to_profile() {
+        let profile = PathBuf::from("/tmp/orbit-profile");
+        let expected = protocol::cli_socket_for_profile(&profile);
+
+        assert_eq!(
+            socket_path_from(
+                Some(std::ffi::OsString::from("/tmp/custom-cli.sock")),
+                Some(profile.clone()),
+            ),
+            Some(PathBuf::from("/tmp/custom-cli.sock"))
+        );
+        assert_eq!(
+            socket_path_from(Some(std::ffi::OsString::from("")), Some(profile.clone())),
+            Some(expected.clone())
+        );
+        assert_eq!(socket_path_from(None, Some(profile)), Some(expected));
+        assert_eq!(socket_path_from(None, None), None);
+    }
+
+    #[test]
+    fn status_payload_reports_resolved_sockets_and_counts() {
+        let settings = crate::settings::Settings::default();
+        let payload = status_payload(
+            &settings,
+            Some(PathBuf::from("/tmp/agent.sock")),
+            Some(PathBuf::from("/tmp/cli.sock")),
+            2,
+            1,
+            1,
+        );
+        assert_eq!(payload["orbit"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(payload["protocol"], json!(PROTOCOL));
+        assert_eq!(payload["agents_enabled"], json!(settings.agents));
+        assert_eq!(payload["agents_quiet"], json!(settings.agents_quiet));
+        assert_eq!(payload["agent_socket"], json!("/tmp/agent.sock"));
+        assert_eq!(payload["cli_socket"], json!("/tmp/cli.sock"));
+        assert_eq!(payload["windows"], json!(2));
+        assert_eq!(payload["active_agents"], json!(1));
+        assert_eq!(payload["active_tasks"], json!(1));
     }
 }

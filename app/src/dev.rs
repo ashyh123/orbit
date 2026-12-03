@@ -126,4 +126,29 @@ mod tests {
             ["ORBIT_DEBUG_PORT", "ORBIT_DEV_CALL"]
         );
     }
+
+    #[test]
+    fn signed_release_gates_agent_and_cli_dev_hooks() {
+        let dev_hooks = [
+            "ORBIT_DEV_AGENT_SOCKET",
+            "ORBIT_DEV_CLI_SOCKET",
+            "ORBIT_DEV_VERIFY",
+            "ORBIT_DEV_COMMANDS",
+        ];
+        for name in dev_hooks {
+            assert!(is_hook(name), "{name} must be gated in signed releases");
+            assert_eq!(gated(allowed_in(true), || name), None);
+        }
+        let mut sorted = ignored(dev_hooks.iter().map(|name| name.to_string()));
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            [
+                "ORBIT_DEV_AGENT_SOCKET",
+                "ORBIT_DEV_CLI_SOCKET",
+                "ORBIT_DEV_COMMANDS",
+                "ORBIT_DEV_VERIFY",
+            ]
+        );
+    }
 }
