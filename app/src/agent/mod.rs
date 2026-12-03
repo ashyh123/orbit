@@ -36,7 +36,10 @@ use std::{
 
 use futures::{channel::mpsc, StreamExt};
 use gpui::{App, Global, WindowHandle};
-use orbit_agent::protocol::{self, code, Error, Reply, Request, PROTOCOL};
+use orbit_agent::{
+    protocol::{self, code, Error, Reply, Request, PROTOCOL},
+    scope::Scope,
+};
 use serde_json::{json, Value};
 
 use self::{
@@ -75,6 +78,9 @@ struct Agent {
     /// Ends when the agent goes, or is sent out of a space, so that what its
     /// calls still had on the way is not done.
     live: Live,
+    /// The guardrails it declared with `open`: once set, they hold for as
+    /// long as it is connected, whichever workspace it is in.
+    scope: Scope,
 }
 
 impl Drop for Agent {
@@ -179,6 +185,9 @@ pub(crate) struct PersistentTask<W = WindowHandle<crate::browser::BrowserWindow>
     pub(crate) state: TaskState,
     pub(crate) owner_connection: Option<u64>,
     pub(crate) hand_off_reason: Option<String>,
+    /// The guardrails of the agent that made it: whoever claims it next is
+    /// held to them too.
+    pub(crate) scope: Scope,
 }
 
 /// Registry of persistent agent tasks keyed by `task_id`.
@@ -428,6 +437,7 @@ fn receive(message: Inbound, cx: &mut App) {
                     in_space: None,
                     notice: None,
                     live: Live::new(),
+                    scope: Scope::default(),
                 },
             );
         }

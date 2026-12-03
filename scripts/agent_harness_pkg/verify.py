@@ -1913,6 +1913,104 @@ def check_space_overview_and_preview(ctx: VerifyContext) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _require_refused(res: dict[str, Any], label: str, *needles: str) -> str:
+    text = result_text(res) or str(res.get("rpcError", ""))
+    if not res.get("isError") or not text.startswith("refused"):
+        raise CheckFailed(f"{label}: expected a `refused` error, got isError={res.get('isError')!r} {text!r}")
+    for needle in needles:
+        if needle not in text:
+            raise CheckFailed(f"{label}: expected {needle!r} in refusal: {text!r}")
+    return text
+
+
+def check_agent_guardrails(ctx: VerifyContext) -> None:
+    """Opt-in `allowed_domains` / `read_only` on `open`, each on a fresh
+    connection so the sticky guardrails never leak into other checks."""
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+    # The fixture server listens on 127.0.0.1; `localhost` reaches the same
+    # server under another host name, so it stands in for "elsewhere"
+    # without any public network.
+    elsewhere = ctx.srv.url("/page2").replace("127.0.0.1", "localhost", 1)
+
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp:
+        mcp.initialize(client_name="orbit-verify-allowed-domains")
+        refused = mcp.call_tool(
+            "open", {"url": elsewhere, "allowed_domains": ["127.0.0.1"]}
+        )[0]
+        _require_refused(refused, "open outside allowed_domains", "localhost", "127.0.0.1")
+        # The guardrail stuck although that address was refused.
+        opened = require_ok(
+            mcp.call_tool("open", {"url": ctx.srv.url("/basic")})[0], "open inside allowed_domains"
+        )
+        tab = parse_tab_id(opened)
+        _require_refused(
+            mcp.call_tool("navigate", {"tab": tab, "url": elsewhere})[0],
+            "navigate outside allowed_domains",
+            "localhost",
+        )
+        _require_refused(
+            mcp.call_tool(
+                "open", {"url": ctx.srv.url("/basic"), "allowed_domains": ["example.com"]}
+            )[0],
+            "changing guardrails",
+            "cannot change",
+        )
+        # A page script heading elsewhere is held back in the browser itself.
+        require_ok(
+            mcp.call_tool(
+                "eval", {"tab": tab, "expression": f"location.href = {json.dumps(elsewhere)}; 1"}
+            )[0],
+            "eval location change",
+        )
+        # Bounded condition wait: it should time out, since the page stays put.
+        mcp.call_tool("wait", {"tab": tab, "for": "url", "value": "localhost", "timeout_ms": 1500})
+        held = require_ok(mcp.call_tool("read", {"tab": tab})[0], "read after held navigation")
+        if "Orbit Basic Fixture" not in held:
+            raise CheckFailed(f"Expected the tab to stay on /basic, read: {held[:300]!r}")
+        require_ok(
+            mcp.call_tool("navigate", {"tab": tab, "url": ctx.srv.url("/page2")})[0],
+            "navigate inside allowed_domains",
+        )
+        require_ok(mcp.call_tool("release", {"summary": "allowed_domains check"})[0], "release")
+
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp:
+        mcp.initialize(client_name="orbit-verify-read-only")
+        opened = require_ok(
+            mcp.call_tool("open", {"url": ctx.srv.url("/basic"), "read_only": True})[0],
+            "open read_only",
+        )
+        tab = parse_tab_id(opened)
+        snap = require_ok(mcp.call_tool("snapshot", {"tab": tab})[0], "snapshot while read_only")
+        submit = find_ref(snap, SUBMIT_FORM_LABEL)
+        _require_refused(
+            mcp.call_tool("click", {"tab": tab, "ref": submit})[0], "click while read_only", "read_only"
+        )
+        _require_refused(
+            mcp.call_tool("eval", {"tab": tab, "expression": "1"})[0],
+            "eval while read_only",
+            "read_only",
+        )
+        batch_txt = require_ok(
+            mcp.call_tool(
+                "batch",
+                {
+                    "steps": [
+                        {"tool": "read", "args": {"tab": tab}},
+                        {"tool": "click", "args": {"tab": tab, "ref": submit}},
+                    ]
+                },
+            )[0],
+            "batch while read_only",
+        )
+        if "click FAILED (refused)" not in batch_txt:
+            raise CheckFailed(f"Expected the batch's click step to be refused: {batch_txt!r}")
+        require_ok(
+            mcp.call_tool("navigate", {"tab": tab, "url": ctx.srv.url("/page2")})[0],
+            "navigate while read_only",
+        )
+        require_ok(mcp.call_tool("release", {"summary": "read_only check"})[0], "release")
+
+
 def check_defect_agent_space_lifecycle(ctx: VerifyContext) -> None:
     if ctx.live or ctx.cli is None:
         raise SkipCheck("requires isolated dev-verify mode")
@@ -2801,6 +2899,7 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
         ("agent-realworld-spa-and-occlusion", check_agent_realworld_spa_and_occlusion),
         ("agent-script-run-and-sessions", check_agent_script_run_and_sessions),
         ("agent-snapshot-scale-and-unicode", check_agent_snapshot_scale_and_unicode),
+        ("agent-guardrails", check_agent_guardrails),
     ],
     "space": [
         ("space-profile-cookie-isolation", check_space_profile_cookie_isolation),

@@ -64,6 +64,11 @@ pub use platform::{
     OsrFrameHandle, RendererBridge, Runtime, TakeOverOverlay, Webview,
 };
 
+/// Whether a page may go to an address: see
+/// [`Webview::set_navigation_filter`]. Called on the main thread from inside
+/// CEF's callbacks, so it must not reach into gpui's `App`.
+pub type NavigationFilter = std::rc::Rc<dyn Fn(&str) -> bool>;
+
 /// Raw UTF-8 JSON payload returned from a single renderer frame over
 /// [`RendererBridge`].
 #[derive(Debug, Clone)]

@@ -618,6 +618,8 @@ impl PopupSeed {
             shared.set_reserved_shortcuts(template.reserved_shortcuts.clone());
             shared.set_popup_template(template.clone());
         }
+        // Held where its opener is held.
+        shared.set_navigation_filter(opener.navigation_filter());
         let media = media::MediaState::new(shared.clone());
         let private = template.as_ref().is_some_and(|template| template.private);
         let answers_requests = template
@@ -1475,6 +1477,15 @@ impl Webview {
     /// crashed or failed to load. `None` lets it go again.
     pub fn hold_in_place(&self, prefix: Option<String>) {
         self.page.hold_to(prefix);
+    }
+
+    /// Keeps the page's main frame from going anywhere `filter` says no to,
+    /// whoever asks: a link, a script, a redirect, back or forward. A popup
+    /// or a Cmd-click to such an address is not opened either, and a popup
+    /// that is opened takes the filter with it. Frames inside the page, and
+    /// what the page fetches, are not held. `None` lets it go again.
+    pub fn set_navigation_filter(&self, filter: Option<crate::NavigationFilter>) {
+        self.shared.set_navigation_filter(filter);
     }
 
     /// Downloads `url` to `path`, rather than into the downloads folder.

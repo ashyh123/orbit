@@ -17,7 +17,10 @@ use std::{
 use base64::Engine as _;
 use gpui::{App, AsyncApp, Entity, WindowHandle};
 use gpui_cef::{devtools::DevToolsFfi, DownloadState, RendererBridge, Webview};
-use orbit_agent::protocol::{code, Error, Request};
+use orbit_agent::{
+    protocol::{code, Error, Request},
+    scope::Scope as Guardrails,
+};
 use serde_json::{json, Value};
 
 use super::{
@@ -175,6 +178,7 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
         super::reply(connection, request.id, Err(stopped), cx);
         return;
     }
+    hold_to_guardrails(connection, cx);
     let cancel = Arc::new(AtomicBool::new(false));
     cx.global_mut::<Agents>()
         .in_flight
@@ -400,7 +404,119 @@ fn acting_on(
         .map_err(|_| no_window())?
         .ok_or_else(no_tab)?;
     refuse_own_page(&address)?;
+    cx.update(|cx| guardrails_of(connection, cx))
+        .check_page(&address)?;
     Ok(live)
+}
+
+/// The guardrails `connection` declared with `open`, if any.
+fn guardrails_of(connection: u64, cx: &App) -> Guardrails {
+    cx.global::<Agents>()
+        .agents
+        .get(&connection)
+        .map(|agent| agent.scope.clone())
+        .unwrap_or_default()
+}
+
+/// Takes on the guardrails `open` asked for: see [`Guardrails::adopt`].
+fn adopt_guardrails(
+    connection: u64,
+    requested: Option<Guardrails>,
+    cx: &mut App,
+) -> Result<Guardrails, Error> {
+    let agent = cx
+        .global_mut::<Agents>()
+        .agents
+        .get_mut(&connection)
+        .ok_or_else(gone)?;
+    agent.scope = agent.scope.adopt(requested)?;
+    Ok(agent.scope.clone())
+}
+
+/// Takes on the guardrails of persistent task `task_id`, if it has any, so
+/// that claiming it again does not get out of them.
+fn inherit_task_guardrails(connection: u64, task_id: &str, cx: &mut App) -> Result<(), Error> {
+    let agents = cx.global::<Agents>();
+    let Some(task) = agents.tasks.get(task_id) else {
+        return Ok(());
+    };
+    let owned_by_another = task
+        .owner_connection
+        .is_some_and(|other| other != connection && agents.agents.contains_key(&other));
+    if owned_by_another || task.scope.is_unrestricted() {
+        return Ok(());
+    }
+    let scope = task.scope.clone();
+    adopt_guardrails(connection, Some(scope), cx).map(|_| ())
+}
+
+/// Gives the agent's persistent task, if it has one, its guardrails.
+fn sync_task_guardrails(connection: u64, cx: &mut App) {
+    let agents = cx.global_mut::<Agents>();
+    let Some(agent) = agents.agents.get(&connection) else {
+        return;
+    };
+    let (task_id, scope) = (agent.task_id.clone(), agent.scope.clone());
+    if let Some(task) = task_id.and_then(|tid| agents.tasks.get_mut(&tid)) {
+        task.scope = scope;
+    }
+}
+
+/// Holds the agent's tabs to its `allowed_domains` in the browser itself,
+/// so a link, script or redirect does not take them elsewhere between calls.
+fn hold_to_guardrails(connection: u64, cx: &mut App) {
+    let Some(agent) = cx.global::<Agents>().agents.get(&connection) else {
+        return;
+    };
+    let (window, space_id) = (agent.window, agent.space_id);
+    let allowed = agent.scope.allowed_domains.clone();
+    if let Some(window) = window {
+        window
+            .update(cx, |this, _, cx| {
+                this.agent_hold_to_domains(space_id, allowed.as_ref(), cx)
+            })
+            .ok();
+    }
+}
+
+/// Refuses a call the agent's guardrails rule out: one that acts while it is
+/// read-only, or one that sends a page outside its `allowed_domains`. `open`
+/// checks its address itself, once it has taken on what it declares.
+fn check_guardrails(guardrails: &Guardrails, method: &str, params: &Value) -> Result<(), Error> {
+    if method == "open" || guardrails.is_unrestricted() {
+        return Ok(());
+    }
+    guardrails.check_call(method, params)?;
+    let target = match method {
+        "navigate" if params.get("action").and_then(Value::as_str).is_none() => {
+            web_address(params).ok()
+        }
+        "fetch" => params
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(absolute_fetch_address),
+        "cdp" => params
+            .pointer("/params/url")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    };
+    match target {
+        Some(url) => guardrails.check_address(&url, &format!("`{method}`")),
+        None => Ok(()),
+    }
+}
+
+/// The address `fetch` is given, when it names where it goes rather than a
+/// path on the page's own site. A scheme without a host, such as
+/// `http:evil.net`, counts, and is refused for want of a host.
+fn absolute_fetch_address(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.starts_with("//") {
+        return Some(format!("https:{url}"));
+    }
+    let before_path = url.split(['/', '?', '#']).next().unwrap_or_default();
+    before_path.contains(':').then(|| url.to_string())
 }
 
 /// Refuses an agent whose workspace the person has taken over, with the button
@@ -585,6 +701,9 @@ async fn run(
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
+    // Here, not in `start`, so each of a batch's steps is checked too.
+    let guardrails = cx.update(|cx| guardrails_of(connection, cx));
+    check_guardrails(&guardrails, method, params)?;
     match method {
         "open" => open(connection, params, cancel, cx).await,
         "tabs" => tabs(connection, cx),
@@ -1522,6 +1641,7 @@ fn attach_or_create_persistent_task(
     let task_label = label.unwrap_or_else(|| task_id.to_string());
     let (window, space_id) = workspace_or_new(connection, Some(task_label.clone()), profile, cx)?;
     if let Some(sid) = space_id {
+        let scope = guardrails_of(connection, cx);
         let agents = cx.global_mut::<Agents>();
         agents.tasks.insert(PersistentTask {
             task_id: task_id.to_string(),
@@ -1531,6 +1651,7 @@ fn attach_or_create_persistent_task(
             state: TaskState::Active,
             owner_connection: Some(connection),
             hand_off_reason: None,
+            scope,
         });
         if let Some(agent) = agents.agents.get_mut(&connection) {
             agent.task_id = Some(task_id.to_string());
@@ -1546,6 +1667,7 @@ async fn open(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let url = web_address(params)?;
+    let requested = Guardrails::requested(params)?;
     let new_tab = params
         .get("new_tab")
         .and_then(Value::as_bool)
@@ -1570,10 +1692,26 @@ async fn open(
         .map(str::to_string);
     let profile_mode = parse_profile_mode(params)?;
 
+    // Guardrails are taken on before anything opens, and kept even if this
+    // address is refused.
+    let guardrails = cx.update(|cx| {
+        adopt_guardrails(connection, requested, cx)?;
+        if let Some(tid) = task_id.as_deref() {
+            inherit_task_guardrails(connection, tid, cx)?;
+        }
+        Ok::<_, Error>(guardrails_of(connection, cx))
+    })?;
+    guardrails.check_address(&url, "`open`")?;
+
     let (window, space_id) = cx.update(|cx| match task_id.as_deref() {
         Some(tid) => attach_or_create_persistent_task(connection, tid, space_name, profile, cx),
         None => workspace_or_new(connection, space_name, profile, cx),
     })?;
+    // Before its first tab is made, so that tab starts out held.
+    cx.update(|cx| {
+        sync_task_guardrails(connection, cx);
+        hold_to_guardrails(connection, cx);
+    });
 
     if let (Some(mode), Some(sid)) = (profile_mode, space_id) {
         window
@@ -1611,7 +1749,11 @@ async fn open(
             return Err(error);
         }
     };
-    describe_tab(window, space_id, tab, "Opened", loaded, cx)
+    let mut opened = describe_tab(window, space_id, tab, "Opened", loaded, cx)?;
+    if !guardrails.is_unrestricted() {
+        opened["guardrails"] = Value::String(guardrails.describe());
+    }
+    Ok(opened)
 }
 
 async fn navigate(
@@ -5280,6 +5422,7 @@ fn task_create(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
                 "Persistent tasks require an Orbit host window with Spaces.",
             )
         })?;
+        let scope = guardrails_of(connection, cx);
         let agents = cx.global_mut::<Agents>();
         agents.tasks.insert(PersistentTask {
             task_id: task_id.clone(),
@@ -5289,6 +5432,7 @@ fn task_create(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
             state: TaskState::Active,
             owner_connection: Some(connection),
             hand_off_reason: None,
+            scope,
         });
         if let Some(agent) = agents.agents.get_mut(&connection) {
             agent.task_id = Some(task_id.clone());
@@ -5390,6 +5534,7 @@ fn task_claim(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
                 format!("Task {task_id:?} is currently owned by another active connection."),
             ));
         }
+        inherit_task_guardrails(connection, &task_id, cx)?;
         let agent_name = cx
             .global::<Agents>()
             .agents
@@ -5422,6 +5567,8 @@ fn task_claim(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
             agent.task_id = Some(task_id.clone());
             agent.refs.clear();
         }
+        sync_task_guardrails(connection, cx);
+        hold_to_guardrails(connection, cx);
         let tabs = task_tabs_json(task.window, task.space_id, cx);
         Ok((task.space_id, tabs))
     })?;
@@ -5741,6 +5888,14 @@ mod tests {
         }
     }
 
+    fn guarded(domains: Option<&[&str]>, read_only: bool) -> Guardrails {
+        Guardrails {
+            allowed_domains: domains
+                .map(|domains| orbit_agent::scope::DomainAllowlist::parse(domains).unwrap()),
+            read_only,
+        }
+    }
+
     #[test]
     fn renderer_exception_during_locate_is_a_failure_not_a_bad_locator() {
         let (not_found, err) = locate_error(json!({ "ok": false, "error": "Illegal invocation" }));
@@ -5784,6 +5939,59 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn without_guardrails_every_call_goes_through() {
+        let open = Guardrails::default();
+        for tool in orbit_agent::tools::TOOLS {
+            assert!(does(tool.name) || tool.name == "script" || tool.name == "spaces");
+            assert!(check_guardrails(&open, tool.name, &json!({})).is_ok());
+        }
+        assert!(check_guardrails(&open, "navigate", &json!({ "url": "file:///etc" })).is_ok());
+        assert!(check_guardrails(&open, "fetch", &json!({ "url": "https://x.net" })).is_ok());
+    }
+
+    #[test]
+    fn read_only_refuses_acting_calls_and_batch_steps_alike() {
+        let read_only = guarded(None, true);
+        let refused = check_guardrails(&read_only, "click", &json!({ "ref": "e1" })).unwrap_err();
+        assert_eq!(refused.code, code::REFUSED);
+        assert!(check_guardrails(&read_only, "snapshot", &json!({})).is_ok());
+        assert!(check_guardrails(&read_only, "navigate", &json!({ "url": "a.com" })).is_ok());
+        // `batch` itself passes; `run` checks each step as it comes.
+        assert!(check_guardrails(&read_only, "batch", &json!({ "steps": [] })).is_ok());
+        assert!(check_guardrails(&read_only, "network", &json!({ "action": "mock" })).is_err());
+        assert!(check_guardrails(&read_only, "network", &json!({})).is_ok());
+        // `open` adopts its own guardrails and checks its address itself.
+        assert!(check_guardrails(&read_only, "open", &json!({ "url": "x" })).is_ok());
+    }
+
+    #[test]
+    fn allowed_domains_hold_navigate_fetch_and_cdp() {
+        let scoped = guarded(Some(&["example.com"]), false);
+        let go = |method: &str, params: Value| check_guardrails(&scoped, method, &params);
+        assert!(go("navigate", json!({ "url": "www.example.com/a" })).is_ok());
+        let refused = go("navigate", json!({ "url": "evil.net" })).unwrap_err();
+        assert_eq!(refused.code, code::REFUSED);
+        assert!(refused.message.contains("evil.net"));
+        assert!(refused.message.contains("example.com"));
+        assert!(go("navigate", json!({ "action": "back" })).is_ok());
+        assert!(go("navigate", json!({ "url": "file:///etc/hosts" })).is_err());
+        assert!(go("fetch", json!({ "url": "/api/items" })).is_ok());
+        assert!(go("fetch", json!({ "url": "https://api.example.com/x" })).is_ok());
+        assert!(go("fetch", json!({ "url": "https://evil.net/x" })).is_err());
+        assert!(go("fetch", json!({ "url": "//evil.net/x" })).is_err());
+        assert!(go("fetch", json!({ "url": "http:evil.net/x" })).is_err());
+        let cdp = |url: &str| {
+            go(
+                "cdp",
+                json!({ "method": "Page.navigate", "params": { "url": url } }),
+            )
+        };
+        assert!(cdp("https://example.com/").is_ok());
+        assert!(cdp("https://evil.net/").is_err());
+        assert!(go("click", json!({ "ref": "e1" })).is_ok());
     }
 
     #[test]
@@ -6553,6 +6761,7 @@ mod tests {
             state: TaskState::Active,
             owner_connection: Some(10),
             hand_off_reason: None,
+            scope: Guardrails::default(),
         });
         assert_eq!(reg.len(), 1);
         assert!(reg.contains("t-persist"));

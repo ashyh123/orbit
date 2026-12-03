@@ -64,8 +64,9 @@ tool) — including direct semantic locators, unrestricted `cdp`, `cookies` /
 `storageState`, `pdf`, `set_audio_muted`, persistent `task` spaces, network
 mocking/HAR, `wait` visibility states and `waitForFunction`, cancellation
 propagation, Main profile default for `open` with optional `ephemeral` /
-`isolated` profile isolation, and unrestricted Space access; see
-[docs/agents.md](docs/agents.md).
+`isolated` profile isolation, unrestricted Space access by default, and
+opt-in agent-declared guardrails (`open` with `allowed_domains` / `read_only`);
+see [docs/agents.md](docs/agents.md).
 
 ### The `orbit` CLI
 

@@ -456,6 +456,13 @@ wrap_request_handler! {
             let Some(url) = request.map(|request| text(&request.url())) else {
                 return 0;
             };
+            // Not knowing which frame, it counts as the main one.
+            if frame.as_ref().is_none_or(|frame| frame.is_main() != 0)
+                && !self.page.shared.may_navigate(&url)
+            {
+                log::info!("navigation filter: not going to {url}");
+                return 1;
+            }
             if frame.as_ref().is_some_and(|frame| frame.is_main() != 0) {
                 if !self.page.may_go_to(&url) {
                     log::debug!("held in place: not going to {url}");
@@ -491,7 +498,7 @@ wrap_request_handler! {
             else {
                 return 0;
             };
-            let event = if user_gesture == 0 {
+            let event = if user_gesture == 0 || !self.page.shared.may_navigate(&url) {
                 WebviewEvent::PopupBlocked(url)
             } else if !crate::is_browser_url(&url) {
                 // In the name of the frame the link is in, as in

@@ -1767,6 +1767,10 @@ impl BrowserWindow {
             ..Self::page_options(url)
         };
         let webview = cx.new(|cx| Webview::new(window, cx, options));
+        // Before the page has gone anywhere: CEF asks only once the pump runs.
+        if let Some(filter) = self.agent_nav_filter_for_tab(tab_id) {
+            webview.read(cx).set_navigation_filter(Some(filter));
+        }
         Self::watch_webview(tab_id, &webview, window, cx);
         webview
     }

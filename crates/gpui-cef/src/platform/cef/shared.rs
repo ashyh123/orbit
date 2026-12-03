@@ -194,6 +194,9 @@ pub(crate) struct Shared {
     /// What a popup of this browser's takes after it: the same right-click
     /// menu and keyboard shortcuts.
     popup_template: RefCell<Option<super::PopupTemplate>>,
+    /// Where the main frame, and popups it opens, may go: see
+    /// [`crate::Webview::set_navigation_filter`].
+    navigation_filter: RefCell<Option<crate::NavigationFilter>>,
     /// Set on a popup: the page that opened it, its seed still waiting.
     popup_seed: RefCell<Option<super::PopupSeed>>,
     /// Popups of this page CEF is still creating, by its id for them.
@@ -302,6 +305,7 @@ impl Shared {
             events: RefCell::new(Vec::new()),
             closing: Cell::new(false),
             popup_template: RefCell::new(None),
+            navigation_filter: RefCell::new(None),
             popup_seed: RefCell::new(None),
             creating_popups: RefCell::new(Default::default()),
             target_id: RefCell::new(None),
@@ -561,6 +565,22 @@ impl Shared {
 
     pub(crate) fn popup_template(&self) -> Option<super::PopupTemplate> {
         self.popup_template.borrow().clone()
+    }
+
+    pub(crate) fn set_navigation_filter(&self, filter: Option<crate::NavigationFilter>) {
+        *self.navigation_filter.borrow_mut() = filter;
+    }
+
+    pub(crate) fn navigation_filter(&self) -> Option<crate::NavigationFilter> {
+        self.navigation_filter.borrow().clone()
+    }
+
+    /// Whether the navigation filter, if any, lets the page go to `url`.
+    pub(crate) fn may_navigate(&self, url: &str) -> bool {
+        // Cloned out first: the filter is the application's code, and must
+        // not run with this borrowed.
+        let filter = self.navigation_filter();
+        filter.is_none_or(|filter| filter(url))
     }
 
     pub(crate) fn set_popup_seed(&self, seed: super::PopupSeed) {

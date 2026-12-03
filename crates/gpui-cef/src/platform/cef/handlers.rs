@@ -956,7 +956,10 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let url = target_url.map(|url| url.to_string()).unwrap_or_default();
-            if user_gesture == 0 {
+            // An empty address is a blank window the opener fills in; the
+            // popup takes the opener's filter, which holds it from then on.
+            let filtered = !url.is_empty() && !self.shared.may_navigate(&url);
+            if user_gesture == 0 || filtered {
                 self.shared.push_event(crate::WebviewEvent::PopupBlocked(url));
                 return 1;
             }

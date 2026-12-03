@@ -10,8 +10,10 @@
 //! acting in it is `crate::agent::page`, over DevTools.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     path::PathBuf,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -20,7 +22,8 @@ use gpui::{
     BoxShadow, Context, Entity, FontWeight, KeyDownEvent, MouseButton, Role, SharedString,
     Transformation, Window,
 };
-use gpui_cef::Webview;
+use gpui_cef::{NavigationFilter, Webview};
+use orbit_agent::scope::DomainAllowlist;
 
 pub(crate) use super::profiles::AgentProfileMode;
 use super::{profiles, BrowserWindow, Space, SpaceTheme, Tab, TabOrigin, ThemeColor};
@@ -102,6 +105,10 @@ pub(super) struct AgentMark {
     borrowed: bool,
     /// Native macOS CoreAnimation HUD overlay when active over a windowed page.
     overlay: Option<gpui_cef::TakeOverOverlay>,
+    /// Whether the agent is the one driving its pages now: `Working`, with a
+    /// connection. Shared with its tabs' navigation filters, which let the
+    /// person go anywhere while they have taken over.
+    driving: Rc<Cell<bool>>,
 }
 
 impl AgentMark {
@@ -116,7 +123,14 @@ impl AgentMark {
             cursor: None,
             borrowed,
             overlay: None,
+            driving: Rc::new(Cell::new(true)),
         }
+    }
+
+    /// Changes its state, and with it whether it is driving.
+    fn set_state(&mut self, state: AgentState) {
+        self.state = state;
+        self.driving.set(state == AgentState::Working);
     }
 
     fn is_dedicated(&self) -> bool {
@@ -194,6 +208,9 @@ pub(super) struct SpaceControl {
     pub(super) temp_profile_dir: Option<PathBuf>,
     /// Default profile name restored when switching back from a bound user space.
     pub(super) default_profile: Option<String>,
+    /// The `allowed_domains` the agent declared, and the filter that holds
+    /// its tabs here to them: see [`BrowserWindow::agent_hold_to_domains`].
+    pub(super) allowed_domains: Option<(DomainAllowlist, NavigationFilter)>,
 }
 
 impl Drop for SpaceControl {
@@ -643,6 +660,7 @@ impl BrowserWindow {
                 ephemeral_store,
                 temp_profile_dir: None,
                 default_profile: resolved_profile,
+                allowed_domains: None,
             }),
         });
         cx.notify();
@@ -748,6 +766,7 @@ impl BrowserWindow {
         if let Some(control) = self.spaces[idx].control.as_mut() {
             control.connection = 0;
             control.mark.cursor = None;
+            control.mark.driving.set(false);
             if let Some(answer) = control
                 .mark
                 .asking
@@ -778,7 +797,7 @@ impl BrowserWindow {
         control.connection = new_connection;
         control.mark.name = agent_name.into();
         if control.mark.state != AgentState::TakenOver {
-            control.mark.state = AgentState::Working;
+            control.mark.set_state(AgentState::Working);
         }
         cx.notify();
         true
@@ -843,6 +862,7 @@ impl BrowserWindow {
             ephemeral_store: None,
             temp_profile_dir: None,
             default_profile,
+            allowed_domains: None,
         });
         cx.notify();
         true
@@ -888,6 +908,7 @@ impl BrowserWindow {
                     answer: Some(tx),
                     seen: Instant::now(),
                 }),
+                driving: Rc::new(Cell::new(false)),
                 ..AgentMark::new(agent_name, true, next_arrow_color())
             },
             active_tab,
@@ -897,6 +918,7 @@ impl BrowserWindow {
             ephemeral_store: None,
             temp_profile_dir: None,
             default_profile,
+            allowed_domains: None,
         });
         cx.notify();
         Some(rx)
@@ -930,6 +952,8 @@ impl BrowserWindow {
             .expect("space_index_of checked control.is_some()");
         let connection = control.connection;
         let created_for_task = control.created_for_task;
+        // No agent drives what stays: its pages go wherever the person goes.
+        control.mark.driving.set(false);
 
         if let Some(mut overlay) = control.mark.overlay.take() {
             overlay.detach();
@@ -978,6 +1002,9 @@ impl BrowserWindow {
         let space = &self.spaces[idx];
         for tab in space.tabs.iter().chain(&space.favorites) {
             release_agent_hold(tab, true, cx);
+            if let Some(webview) = &tab.webview {
+                webview.read(cx).set_navigation_filter(None);
+            }
         }
         self.discard_agent_tabs(tabs_to_drop, cx);
 
@@ -1198,6 +1225,67 @@ impl BrowserWindow {
             cx.notify();
         }
         Some(id)
+    }
+
+    /// Holds the agent's own tabs in `space_id` to `allowed` (`None` lets
+    /// them go anywhere): a main frame going elsewhere is stopped, whether a
+    /// link, a script or a redirect sends it, and so is a popup, while the
+    /// agent drives. Tabs made later take the filter as their page is built
+    /// ([`Self::agent_nav_filter_for_tab`]), and popups from their opener.
+    /// The person's own tabs in a space the agent took over are not held.
+    /// A fallback agent window (`space_id` `None`) is not held either: the
+    /// agent's calls are still checked.
+    pub(crate) fn agent_hold_to_domains(
+        &mut self,
+        space_id: Option<u64>,
+        allowed: Option<&DomainAllowlist>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = space_id.and_then(|sid| self.space_index_of(sid)) else {
+            return;
+        };
+        let space = &mut self.spaces[idx];
+        let Some(control) = space.control.as_mut() else {
+            return;
+        };
+        let unchanged = match (&control.allowed_domains, allowed) {
+            (None, None) => true,
+            (Some((held, _)), Some(allowed)) => held == allowed,
+            _ => false,
+        };
+        if !unchanged {
+            control.allowed_domains = allowed.map(|allowed| {
+                let driving = Rc::clone(&control.mark.driving);
+                let domains = allowed.clone();
+                let filter: NavigationFilter =
+                    Rc::new(move |url: &str| !driving.get() || domains.allows(url));
+                (allowed.clone(), filter)
+            });
+        }
+        let filter = control
+            .allowed_domains
+            .as_ref()
+            .map(|(_, filter)| Rc::clone(filter));
+        for tab in &space.tabs {
+            if tab.origin != TabOrigin::Agent {
+                continue;
+            }
+            if let Some(webview) = &tab.webview {
+                webview.read(cx).set_navigation_filter(filter.clone());
+            }
+        }
+    }
+
+    /// The navigation filter a page built for `tab_id` starts with: its
+    /// agent's, if it is an agent's tab in a space held to `allowed_domains`.
+    pub(super) fn agent_nav_filter_for_tab(&self, tab_id: u64) -> Option<NavigationFilter> {
+        let (space_idx, tab_idx) = self.find_tab(tab_id)?;
+        let space = self.spaces.get(space_idx)?;
+        if space.tabs.get(tab_idx)?.origin != TabOrigin::Agent {
+            return None;
+        }
+        let (_, filter) = space.control.as_ref()?.allowed_domains.as_ref()?;
+        Some(Rc::clone(filter))
     }
 
     /// The agent's tabs, in sidebar order.
@@ -1487,7 +1575,7 @@ impl BrowserWindow {
         if let Some(agent) = &mut self.links.agent {
             agent.cursor = None;
             agent.asking = None;
-            agent.state = AgentState::Finished;
+            agent.set_state(AgentState::Finished);
             if let Some(mut overlay) = agent.overlay.take() {
                 overlay.detach();
             }
@@ -2159,7 +2247,7 @@ impl BrowserWindow {
     fn agent_stop(&mut self, cx: &mut Context<Self>) {
         if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::Working {
-                agent.state = AgentState::TakenOver;
+                agent.set_state(AgentState::TakenOver);
                 agent.needs_user = false;
                 agent.doing = SharedString::default();
                 agent.cursor = None;
@@ -2216,7 +2304,7 @@ impl BrowserWindow {
     ) {
         if let Some(agent) = self.agent_mark_for_mut(space_id) {
             if agent.state != AgentState::Finished {
-                agent.state = AgentState::TakenOver;
+                agent.set_state(AgentState::TakenOver);
                 agent.needs_user = true;
                 agent.cursor = None;
                 agent.doing = reason.trim().to_string().into();
@@ -2245,7 +2333,7 @@ impl BrowserWindow {
         );
         if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::TakenOver {
-                agent.state = AgentState::Working;
+                agent.set_state(AgentState::Working);
                 agent.needs_user = false;
                 agent.doing = SharedString::default();
                 if let Some(overlay) = agent.overlay.as_ref() {
@@ -3066,6 +3154,7 @@ mod tests {
             cursor: None,
             borrowed,
             overlay: None,
+            driving: Rc::new(Cell::new(state == AgentState::Working)),
         }
     }
 
@@ -3277,6 +3366,7 @@ mod tests {
                 ephemeral_store: None,
                 temp_profile_dir: Some(dir.clone()),
                 default_profile: None,
+                allowed_domains: None,
             };
         }
 

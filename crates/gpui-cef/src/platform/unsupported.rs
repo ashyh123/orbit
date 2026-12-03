@@ -172,6 +172,8 @@ impl Webview {
 
     pub fn hold_in_place(&self, _prefix: Option<String>) {}
 
+    pub fn set_navigation_filter(&self, _filter: Option<crate::NavigationFilter>) {}
+
     /// Not supported on this backend.
     pub fn set_audio_muted(&self, _muted: bool) {}
 

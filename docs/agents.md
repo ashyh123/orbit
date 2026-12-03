@@ -275,6 +275,75 @@ never trusting external clients over the socket:
   `source_space_id` into a throwaway profile.
 - **Import isolation:** browser and settings imports never target an agent or
   private window.
+- **Opt-in guardrails:** an agent may scope itself with `allowed_domains` and
+  `read_only` on `open`; see below. Without them nothing above changes.
+
+### Opt-in guardrails: `allowed_domains` and `read_only`
+
+Agents drive the person's real, signed-in browser, so a page that injects
+instructions could steer an agent somewhere harmful. An agent (or whoever
+configures it) can scope itself by passing either option to `open`:
+
+```json
+{ "url": "https://docs.example.com", "allowed_domains": ["example.com"], "read_only": true }
+```
+
+- **Sticky for the connection.** Once declared, the guardrails hold for every
+  later call on that connection, whichever workspace it is in (including after
+  `release`, `take_over`, `switch_space`, and `hand_off`), and are stored on a
+  persistent `task_id` so whoever claims it later inherits them. A later `open`
+  may repeat them or leave them out; asking for different ones is refused
+  (`refused`). They end with the connection (and with the task).
+- **`read_only: true`** refuses (`refused`) every call whose tool acts, decided
+  by the `Effect` each tool carries in `crates/orbit-agent/src/tools.rs`:
+  - *Refused:* `click`, `type`, `paste`, `select`, `press`, `mouse`,
+    `drag_and_drop`, `upload`, `eval`, `fetch`, `cdp`, `dialog`, `close_tab`,
+    `set_audio_muted`, `cookies` `set`/`delete`/`clear`/`import_state`,
+    `network` `block`/`mock`/`clear_rules`, and `wait` `for: "function"`.
+  - *Allowed:* `snapshot`, `read`, `screenshot`, `pdf`, `tabs`, `console`,
+    `network` `list`/`body`/`har`, `cookies` `get`/`export_state`, `wait`
+    (other than `function`), `downloads`, `wait_for_download`, `spaces`,
+    `wait_for_control`, `scroll`, `hover`; navigation (`open`, `navigate`); and
+    session management (`hand_off`, `release`, `task`, `take_over`,
+    `switch_space`). `batch` steps and the `orbit.*` calls a `script` makes
+    reach Orbit as ordinary calls and are judged one by one.
+- **`allowed_domains: ["example.com", ...]`** allows each host and its
+  subdomains (`example.com` allows `www.example.com`, not `notexample.com`).
+  Entries may carry a scheme, port or path, which are ignored; a leading `*.`
+  is accepted but not needed; give internationalized names in punycode.
+  `about:blank` is always allowed; every other non-web address (`file:`,
+  `data:`, `javascript:`, `orbit://`, `chrome://`, extension pages) is
+  refused. Enforced at three points:
+  1. `open`, `navigate` (`url`), `fetch` (absolute `url`) and `cdp`
+     (`params.url`) are refused before anything happens, naming the host and
+     the list.
+  2. In the browser, each agent-opened tab in the agent's Space carries a
+     navigation filter (`gpui_cef::Webview::set_navigation_filter`): a
+     top-frame navigation to another host is cancelled whatever starts it (a
+     click the agent made, a page script, a server redirect, back/forward),
+     and so is a popup or Cmd-click to one; a popup that does open inherits
+     the filter. The filter stands aside while the person has taken over or
+     was handed the Space, and is removed when the Space is released.
+  3. Any call that works in a tab (`snapshot`, `read`, `click`, ...) is refused
+     while that tab shows a page outside the list, telling the agent to
+     `navigate` back.
+- **What is not enforced (limits):**
+  - Frames inside a page (iframes) and what a page loads or sends
+    (subresources, XHR/`fetch` from page scripts, WebSockets, form posts that
+    stay in the frame) are not limited. `allowed_domains` limits where the
+    agent's tabs go, not which hosts its pages talk to; use `read_only` to
+    keep the agent from running script or typing into pages.
+  - The person's own tabs in a Space the agent took over are not filtered in
+    the browser (only point 3 applies to the agent's calls there), so a
+    click the agent makes in such a tab can still leave the list once.
+  - Tabs created other than by `open` or as a popup (for example a target
+    created through `cdp`) are not filtered until the next call, and a
+    fallback standalone agent window (no Orbit window open) gets points 1
+    and 3 only.
+  - A refused navigation is cancelled silently in the page; the agent sees
+    the page stay where it was.
+  - Guardrails are voluntary: an agent that never declares them is
+    unrestricted, and a new connection starts unrestricted.
 
 ## The 38 MCP tools
 
@@ -290,7 +359,7 @@ default; pass `strict: false` to act on the first match).
 
 | Tool | Arguments & Defaults | Behavior |
 |---|---|---|
-| `open` | `url` (required), `new_tab` (default `true`), `name`, `profile` (`"ephemeral"` / `"isolated"` or omit for Main), `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id` | Opens a URL (any scheme) in the agent's Space (creating a unified Space in the existing Orbit window on first call, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). Returns the tab id. |
+| `open` | `url` (required), `new_tab` (default `true`), `name`, `profile` (`"ephemeral"` / `"isolated"` or omit for Main), `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id`, `allowed_domains` (opt-in host allowlist), `read_only` (opt-in, default `false`) | Opens a URL (any scheme) in the agent's Space (creating a unified Space in the existing Orbit window on first call, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). Returns the tab id. `allowed_domains` / `read_only` declare [opt-in guardrails](#opt-in-guardrails-allowed_domains-and-read_only). |
 | `tabs` | *(none)* | Lists the agent window's tabs: id, title, URL, loading state, and active flag. |
 | `navigate` | `tab`, `url` or `action` (`back` \| `forward` \| `reload`) | Navigates a tab (any URL scheme) or runs history/reload navigation. Returns the final URL. |
 | `close_tab` | `tab` (required) | Closes any tab in the active Space and evicts its page state. |
