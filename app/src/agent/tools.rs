@@ -932,6 +932,25 @@ fn workspace_or_new(
         .unwrap_or_else(|| "An agent".to_string());
     if let Some(host) = crate::browser::frontmost_window(cx) {
         if let Ok(space_id) = host.update(cx, |this, _, cx| {
+            this.create_task_space(
+                connection,
+                name.clone(),
+                space_name.clone(),
+                profile.clone(),
+                cx,
+            )
+        }) {
+            if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+                agent.window = Some(host);
+                agent.space_id = Some(space_id);
+                agent.claimed_user_space = false;
+                agent.refs.clear();
+            }
+            return Ok((host, Some(space_id)));
+        }
+    }
+    if let Some(host) = crate::open_window(WindowStart::quiet_home(), cx) {
+        if let Ok(space_id) = host.update(cx, |this, _, cx| {
             this.create_task_space(connection, name.clone(), space_name, profile, cx)
         }) {
             if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
@@ -1007,6 +1026,50 @@ fn parse_release_keep(params: &Value) -> Result<Keep, Error> {
     }
 }
 
+fn parse_release_present(params: &Value) -> Result<crate::browser::DeliverPresent, Error> {
+    use crate::browser::DeliverPresent;
+    match params.get("present") {
+        None | Some(Value::Null) => Ok(DeliverPresent::Notify),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "notify" => Ok(DeliverPresent::Notify),
+            "switch" => Ok(DeliverPresent::Switch),
+            "silent" => Ok(DeliverPresent::Silent),
+            other => Err(Error::new(
+                code::BAD_REQUEST,
+                format!(
+                    "{other:?} is not valid for `present`. Pass \"notify\", \"switch\", or \"silent\"."
+                ),
+            )),
+        },
+        Some(_) => Err(Error::new(
+            code::BAD_REQUEST,
+            "`present` must be \"notify\", \"switch\", or \"silent\".",
+        )),
+    }
+}
+
+fn parse_release_name(params: &Value) -> Result<Option<String>, Error> {
+    match params.get("name") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(_) => Err(Error::new(
+            code::BAD_REQUEST,
+            "`name` must be a string when provided.",
+        )),
+    }
+}
+
+fn present_label(present: crate::browser::DeliverPresent) -> &'static str {
+    match present {
+        crate::browser::DeliverPresent::Notify => "notify",
+        crate::browser::DeliverPresent::Switch => "switch",
+        crate::browser::DeliverPresent::Silent => "silent",
+    }
+}
+
 fn format_release_text(claimed: bool, destroyed: bool, kept_tabs: &[u64]) -> String {
     if destroyed {
         return "Done. Space closed.".to_string();
@@ -1037,6 +1100,9 @@ fn format_release_text(claimed: bool, destroyed: bool, kept_tabs: &[u64]) -> Str
 
 fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
     let keep = parse_release_keep(params)?;
+    let present = parse_release_present(params)?;
+    let name = parse_release_name(params)?;
+    let deliver = crate::browser::DeliverOptions { name, present };
     let claimed = cx.update(|cx| {
         cx.global::<Agents>()
             .agents
@@ -1049,6 +1115,7 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
             "closed": false,
             "destroyed": false,
             "detached": false,
+            "delivered": false,
             "kept_tabs": [],
             "closed_tabs": [],
         }));
@@ -1063,6 +1130,7 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
                         "closed": false,
                         "destroyed": false,
                         "detached": false,
+                        "delivered": false,
                         "kept_tabs": [],
                         "closed_tabs": [],
                     }));
@@ -1096,20 +1164,36 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
         });
         let outcome = window
             .update(cx, |this, win, cx| {
-                this.finish_agent_space(sid, keep, false, win, cx)
+                this.finish_agent_space_with_options(sid, keep, deliver, false, win, cx)
             })
             .unwrap_or(FinishOutcome {
                 destroyed: false,
                 closed_tabs: Vec::new(),
                 kept_tabs: Vec::new(),
             });
+        let delivered = !outcome.destroyed && !claimed;
+        let space_name = if outcome.destroyed {
+            None
+        } else {
+            window
+                .update(cx, |this, _, _| {
+                    this.agent_space_info(sid).and_then(|info| {
+                        info.get("name").and_then(Value::as_str).map(str::to_string)
+                    })
+                })
+                .ok()
+                .flatten()
+        };
         let text = format_release_text(claimed, outcome.destroyed, &outcome.kept_tabs);
         return Ok(json!({
             "text": text,
             "space_id": sid.to_string(),
+            "space_name": space_name,
             "closed": outcome.destroyed,
             "destroyed": outcome.destroyed,
             "detached": !outcome.destroyed,
+            "delivered": delivered,
+            "present": delivered.then_some(present_label(present)),
             "kept_tabs": outcome.kept_tabs.iter().map(|id| tab_name(*id)).collect::<Vec<_>>(),
             "closed_tabs": outcome.closed_tabs.iter().map(|id| tab_name(*id)).collect::<Vec<_>>(),
         }));
@@ -6780,6 +6864,68 @@ mod tests {
                 .unwrap_err()
                 .code,
             code::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn parse_release_present_defaults_to_notify_and_validates_values() {
+        use crate::browser::DeliverPresent;
+        assert_eq!(
+            parse_release_present(&json!({})).unwrap(),
+            DeliverPresent::Notify
+        );
+        assert_eq!(
+            parse_release_present(&json!({ "present": "NOTIFY" })).unwrap(),
+            DeliverPresent::Notify
+        );
+        assert_eq!(
+            parse_release_present(&json!({ "present": "switch" })).unwrap(),
+            DeliverPresent::Switch
+        );
+        assert_eq!(
+            parse_release_present(&json!({ "present": "silent" })).unwrap(),
+            DeliverPresent::Silent
+        );
+        assert_eq!(
+            parse_release_present(&json!({ "present": "loud" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_release_present(&json!({ "present": 42 }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn parse_release_name_trims_and_ignores_blank() {
+        assert_eq!(parse_release_name(&json!({})).unwrap(), None);
+        assert_eq!(parse_release_name(&json!({ "name": "   " })).unwrap(), None);
+        assert_eq!(
+            parse_release_name(&json!({ "name": "  Order Review  " })).unwrap(),
+            Some("Order Review".to_string())
+        );
+        assert_eq!(
+            parse_release_name(&json!({ "name": 123 }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn format_release_text_distinguishes_disposed_delivered_and_detached() {
+        assert_eq!(format_release_text(false, true, &[]), "Done. Space closed.");
+        assert_eq!(
+            format_release_text(false, false, &[4]),
+            "Done. Space handed to the person (kept t4)."
+        );
+        assert_eq!(
+            format_release_text(true, false, &[]),
+            "Done. Detached from space."
         );
     }
 

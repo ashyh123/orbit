@@ -333,6 +333,7 @@ fn icon_only(icon: &str, theme: &SpaceTheme) -> Space {
         folders: Vec::new(),
         profile: None,
         control: None,
+        delivered_unread: false,
     }
 }
 
@@ -2278,6 +2279,7 @@ impl BrowserWindow {
             folders: Vec::new(),
             profile: None,
             control: None,
+            delivered_unread: false,
         });
         self.enter_space(self.spaces.len() - 1, None, window, cx);
         // Saved once it is the one showing, so that it still is next time.

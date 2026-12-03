@@ -15,7 +15,7 @@ metadata:
 
 # Orbit Browser (`orbit` v{{VERSION}})
 
-Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts, enabled by default via `agents: true` in **Settings › Experimental › Let agents use Orbit**; `cli.sock` for `orbit import`, `orbit status`, and `orbit doctor`).
+Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts, enabled by default via `agents: true` in **Settings › Experimental › Let agents use Orbit**; `cli.sock` for `orbit import`, `orbit status`, and `orbit doctor`). If Orbit isn't running yet on macOS, `orbit` automatically launches it silently in the background (`--background`, opt out with `ORBIT_NO_AUTO_LAUNCH=1`) without stealing focus.
 
 > **Version Freshness & Truncation Guard**: `orbit skill` prints the version-matched guide ending with `[orbit-browser:skill] end of guide`. If `orbit --version` differs from `{{VERSION}}` or that sentinel line is missing, run `orbit skill` (or `orbit skill > "$TMPDIR/orbit-browser-skill.md"` and read in slices) before continuing.
 
@@ -28,7 +28,10 @@ Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents c
 - **`orbit call <tool> '{...}'`**: One-off CLI invocation for a single tool without MCP or a script file.
 
 ### 2. Profile & Space Model
-- **Default `open`** → **Main profile** (signed-in user profile in a new TaskSpace). Pass `profile: "ephemeral"` or `profile: "isolated"` (or `profile_mode: "ephemeral"`) for a clean, logged-out ephemeral session with zero cookie leakage.
+- **Default `open`** → **Main profile** (signed-in user profile in a new quiet TaskSpace; never steals focus or switches the user's Space). Pass `profile: "ephemeral"` or `profile: "isolated"` (or `profile_mode: "ephemeral"`) for a clean, logged-out ephemeral session with zero cookie leakage.
+- **Dispose vs. Deliver on `release`**:
+  - **Dispose (no user handoff needed)**: call `release({ summary })` (default `keep: []`) to close agent tabs and destroy the temporary Space with zero residue in `ui-preferences.json` / `session.json`.
+  - **Deliver (hand results to the user)**: call `release({ keep: ["t2"] | "all", name: "Order Review", present: "notify" | "switch" | "silent", summary })` to drop noise tabs, promote kept tabs to a persistent user Space (default `present: "notify"` adds a sidebar badge without stealing focus), and preserve it across disconnects (it sleeps when idle instead of auto-destroying).
 - **Safe logged-in copy (`profile_mode: "clone_space"`, `source_space_id`)**: Clones cookies from a user Space into an isolated ephemeral Space without touching the user's live session.
 - **Any user Space (`spaces` → `switch_space(space, reason)` or `open({ url, space })`)**: All Spaces and windows (including private windows) are open to agents by default without `No access` or `Ask` gates. `switch_space` and `open({ space })` attach directly and open tabs in the target Space (no duplicate domain-named space; `orbit call open '{"url":"...","space":"..."}'` preserves the tab in that Space on exit), auto-detaching any prior workspace without closing user tabs.
 - **Live human window (`spaces` → `take_over({ reason, window_id?, space_id?, tab_id? })`)**: Attaches directly to any open user window/Space (including private windows) with Orbit's native CoreAnimation HUD, auto-detaching any prior workspace without closing user tabs.

@@ -90,7 +90,7 @@ impl BrowserWindow {
         (self.spaces_overview, self.overview_opening)
     }
 
-    pub(crate) fn verify_window_snapshot(&self, _cx: &App) -> Value {
+    pub(crate) fn verify_window_snapshot(&self, cx: &App) -> Value {
         let active_space = self.spaces.get(self.current);
         let split_pane_count = match self.active_pane_count() {
             0 | 1 => 0,
@@ -102,6 +102,18 @@ impl BrowserWindow {
             .map(|space| {
                 let (preview_file_exists, preview_file_bytes) =
                     super::space_preview::preview_file_info(space.id);
+                let mut loaded_tab_count = 0usize;
+                let mut osr_tab_count = 0usize;
+                let mut tab_urls = Vec::with_capacity(space.tabs.len() + space.favorites.len());
+                for tab in space.favorites.iter().chain(&space.tabs) {
+                    tab_urls.push(tab.url(cx));
+                    if let Some(webview) = &tab.webview {
+                        loaded_tab_count += 1;
+                        if !webview.read(cx).is_windowed() {
+                            osr_tab_count += 1;
+                        }
+                    }
+                }
                 json!({
                     "id": space.id,
                     "name": space.name,
@@ -109,16 +121,27 @@ impl BrowserWindow {
                     "ownership": space.ownership().as_str(),
                     "created_for_task": space.control.as_ref().is_some_and(|c| c.created_for_task),
                     "is_agent": space.is_agent_controlled(),
+                    "delivered_unread": space.delivered_unread,
                     "tab_count": space.tabs.len() + space.favorites.len(),
+                    "loaded_tab_count": loaded_tab_count,
+                    "osr_tab_count": osr_tab_count,
+                    "tab_urls": tab_urls,
                     "has_preview_in_memory": self.space_previews.contains_key(&space.id),
                     "preview_file_exists": preview_file_exists,
                     "preview_file_bytes": preview_file_bytes,
                 })
             })
             .collect();
+        let active_tab_id = self.active.map(|id| format!("t{id}"));
+        let active_tab_url = self
+            .active
+            .and_then(|id| self.all_tabs().find(|tab| tab.id == id))
+            .map(|tab| tab.url(cx));
         json!({
             "active_space_id": active_space.map(|s| s.id),
             "active_space_name": active_space.map(|s| s.name.as_str()).unwrap_or(""),
+            "active_tab_id": active_tab_id,
+            "active_tab_url": active_tab_url,
             "spaces_overview": self.spaces_overview,
             "overview_opening": self.overview_opening,
             "split_pane_count": split_pane_count,
@@ -172,6 +195,7 @@ impl BrowserWindow {
             pins_collapsed: false,
             profile: None,
             control: None,
+            delivered_unread: false,
         };
         self.spaces.push(space);
         self.save_spaces(cx);
@@ -578,6 +602,7 @@ impl BrowserWindow {
             )
         });
 
+        let delivered_unread = space.delivered_unread;
         let caption = div()
             .mt(px(8.))
             .px(px(4.))
@@ -589,10 +614,27 @@ impl BrowserWindow {
             .child(
                 div()
                     .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(colors().text))
-                    .child(space_name.to_string()),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(delivered_unread, |row| {
+                        row.child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(gpui::rgb(space.theme.accent())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba(colors().text))
+                            .child(space_name.to_string()),
+                    ),
             )
             .child(
                 div()

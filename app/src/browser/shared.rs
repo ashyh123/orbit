@@ -158,6 +158,7 @@ impl BrowserWindow {
             folders: super::folders::saved_folders(&saved.folders),
             profile: saved.profile.clone(),
             control: None,
+            delivered_unread: false,
         }
     }
 

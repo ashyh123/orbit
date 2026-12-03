@@ -1271,6 +1271,7 @@ mod tests {
             folders,
             profile: None,
             control: None,
+            delivered_unread: false,
         }
     }
 

@@ -1235,6 +1235,12 @@
       } else if (summaryOrOpts && typeof summaryOrOpts === "object") {
         if (summaryOrOpts.summary !== undefined) params.summary = String(summaryOrOpts.summary);
         if (summaryOrOpts.close !== undefined) params.close = Boolean(summaryOrOpts.close);
+        if (summaryOrOpts.name !== undefined && summaryOrOpts.name !== null) {
+          params.name = String(summaryOrOpts.name);
+        }
+        if (summaryOrOpts.present !== undefined && summaryOrOpts.present !== null) {
+          params.present = String(summaryOrOpts.present);
+        }
         if (summaryOrOpts.keep !== undefined) {
           if (summaryOrOpts.keep === "all") {
             params.keep = "all";

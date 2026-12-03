@@ -142,6 +142,7 @@ fn immediate_reply_with_verify(request: &Request, verify_enabled: bool) -> Optio
         | "dev_verify_toggle_overview"
         | "dev_verify_set_space_access"
         | "dev_verify_answer_ask"
+        | "dev_verify_resume_handoff"
             if verify_enabled =>
         {
             None
@@ -179,6 +180,9 @@ fn handle_request(request: Request, replies: Replies, cx: &mut App) {
         }
         "dev_verify_answer_ask" if dev_verify_enabled() => {
             send_reply(&replies, handle_dev_verify_answer_ask(&request, cx))
+        }
+        "dev_verify_resume_handoff" if dev_verify_enabled() => {
+            send_reply(&replies, handle_dev_verify_resume_handoff(&request, cx))
         }
         _ => {}
     }
@@ -255,6 +259,7 @@ fn handle_dev_verify_state(request: &Request, cx: &App) -> Reply {
         request.id,
         json!({
             "pid": std::process::id(),
+            "app_active": cx.active_window().is_some(),
             "normal_windows": normal_windows,
             "agent_windows": agent_windows,
         }),
@@ -321,6 +326,45 @@ fn handle_dev_verify_toggle_overview(request: &Request, cx: &mut App) -> Reply {
             Error::new(code::FAILED, "The Orbit window closed."),
         ),
     }
+}
+
+fn handle_dev_verify_resume_handoff(request: &Request, cx: &mut App) -> Reply {
+    let space_id = match request.params.get("space_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        Some(_) => {
+            return Reply::error(
+                request.id,
+                Error::new(
+                    code::BAD_REQUEST,
+                    "`space_id` must be an integer or numeric string.",
+                ),
+            );
+        }
+    };
+    for window in cx.windows() {
+        if let Some(handle) = window.downcast::<BrowserWindow>() {
+            if let Ok(Some(resumed_sid)) = handle.update(cx, |this, _, cx| {
+                this.dev_verify_resume_handoff(space_id, cx)
+            }) {
+                return Reply::ok(
+                    request.id,
+                    json!({
+                        "resumed": true,
+                        "space_id": resumed_sid,
+                    }),
+                );
+            }
+        }
+    }
+    Reply::ok(
+        request.id,
+        json!({
+            "resumed": false,
+            "space_id": Value::Null,
+        }),
+    )
 }
 
 fn handle_dev_verify_set_space_access(request: &Request, cx: &mut App) -> Reply {
@@ -760,6 +804,7 @@ mod tests {
             "dev_verify_toggle_overview",
             "dev_verify_set_space_access",
             "dev_verify_answer_ask",
+            "dev_verify_resume_handoff",
         ];
         for method in methods {
             let req = Request {

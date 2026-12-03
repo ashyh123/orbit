@@ -42,6 +42,8 @@ pub struct WindowStart {
     private: Option<EphemeralStore>,
     /// An agent's window, and what the agent calls itself.
     agent: Option<String>,
+    /// Opened quietly in the background without stealing focus.
+    background: bool,
     bounds: Option<Bounds<Pixels>>,
     /// The display `bounds` are on.
     display: Option<DisplayId>,
@@ -115,6 +117,7 @@ impl WindowStart {
             opening,
             private,
             agent: None,
+            background: false,
             bounds: None,
             display: None,
             source: None,
@@ -130,12 +133,25 @@ impl WindowStart {
         }
     }
 
+    /// A normal browser window opened quietly in the background with no initial
+    /// tab, so an agent TaskSpace can live inside it and deliver cleanly.
+    pub fn quiet_home() -> Self {
+        Self {
+            background: true,
+            ..Self::opening(Opening::Urls(Vec::new()), None)
+        }
+    }
+
     pub fn is_private(&self) -> bool {
         self.private.is_some()
     }
 
     pub fn is_agent(&self) -> bool {
         self.agent.is_some()
+    }
+
+    pub fn is_background(&self) -> bool {
+        self.background
     }
 
     /// Where it goes, if not in the middle of the screen.
@@ -523,6 +539,7 @@ impl BrowserWindow {
             folders: Vec::new(),
             profile: None,
             control: None,
+            delivered_unread: false,
         }];
         self.current = 0;
     }
@@ -643,6 +660,7 @@ impl BrowserWindow {
             opening,
             private: self.links.private.clone(),
             agent: None,
+            background: false,
             bounds: place.map(|(bounds, _)| bounds),
             display: place.and_then(|(_, display)| display),
             source: Some(source),

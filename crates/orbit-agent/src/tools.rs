@@ -1010,19 +1010,26 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "release",
         title: "Finish",
-        description: "Tells Orbit you are done. By default (keep omitted or []), closes your agent-opened tabs and auto-destroys the space when no user tabs remain; pass keep: [\"t4\"] or keep: \"all\" to retain result pages and smoothly hand the space to the user as a permanent Space. Always detaches cleanly from a taken-over user space without closing user tabs.",
+        description: "Tells Orbit you are done. Default (keep omitted or []) closes your tabs and auto-destroys the temporary Space with zero residue; pass keep: [\"t4\"] or keep: \"all\" (with optional name & present) to deliver a persistent Space to the user (delivered Spaces sleep when idle, never auto-destroy). On a taken-over user Space, detaches without closing user tabs.",
         input: || {
             object(
                 json!({
                     "summary": { "type": "string", "description": "What you did, in a sentence the person will read." },
                     "keep": {
-                        "description": "Which agent-opened tabs to keep when finishing: omit or [] to close them and auto-destroy the space when no user tabs remain; an array of tab ids such as [\"t4\"] to keep only those tabs and hand the space to the user; or \"all\" to keep all tabs.",
+                        "description": "Tabs to keep: omit or [] to dispose the Space; tab id array [\"t4\"] or \"all\" to deliver to the user.",
                         "oneOf": [
                             { "type": "string", "enum": ["all"] },
                             { "type": "array", "items": { "type": "string" } }
                         ]
                     },
-                    "close": { "type": "boolean", "default": true, "description": "Destroy the temporary agent space when finishing (defaults to true; ignored on taken-over human windows). Retained for backward compatibility; prefer keep." },
+                    "name": { "type": "string", "description": "Optional Space name when delivering to the user." },
+                    "present": {
+                        "type": "string",
+                        "enum": ["notify", "switch", "silent"],
+                        "default": "notify",
+                        "description": "How to present a delivered Space: \"notify\" (sidebar badge, no focus steal), \"switch\", or \"silent\"."
+                    },
+                    "close": { "type": "boolean", "default": true, "description": "Legacy alias for keep; prefer keep." },
                 }),
                 &[],
             )

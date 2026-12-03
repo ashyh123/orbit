@@ -1075,6 +1075,7 @@ impl BrowserWindow {
                     folders: super::folders::saved_folders(&saved.folders),
                     profile: saved.profile,
                     control: None,
+                    delivered_unread: false,
                 });
                 self.spaces.len() - 1
             });

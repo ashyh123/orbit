@@ -78,7 +78,7 @@ mod split;
 mod tabdrag;
 mod unread;
 
-pub(crate) use agent::{FinishOutcome, Go, Grant, Keep};
+pub(crate) use agent::{DeliverOptions, DeliverPresent, FinishOutcome, Go, Grant, Keep};
 pub(crate) use extensions::{eval_in_core_of, profile_key};
 pub(crate) use links::frontmost_window;
 pub use links::{open_urls, Arrivals, WindowStart};
@@ -238,6 +238,9 @@ struct Space {
     /// Runtime agent control attached when an external agent is driving this
     /// space (either created for a task or claimed from the user).
     control: Option<agent::SpaceControl>,
+    /// True after an agent delivers this space with `present: "notify"` until
+    /// the person enters the space.
+    delivered_unread: bool,
 }
 
 impl Space {
@@ -480,6 +483,15 @@ fn sidebar_toggle_left(fullscreen: bool) -> f32 {
     } else {
         TRAFFIC_LIGHTS_WIDTH
     }
+}
+
+/// Whether the native macOS traffic light buttons should be hidden.
+///
+/// Only the frameless onboarding window hides them. In fullscreen, AppKit
+/// moves those three standard buttons into its auto-hiding fullscreen titlebar,
+/// so hiding them leaves the revealed fullscreen titlebar empty.
+fn should_hide_traffic_lights(onboarding: bool, fullscreen: bool) -> bool {
+    onboarding && !fullscreen
 }
 
 /// The address pill's hover group: what shows only while the pointer is on
@@ -2537,6 +2549,7 @@ impl BrowserWindow {
             return;
         }
         if index == self.current {
+            self.spaces[index].delivered_unread = false;
             if let Some(id) = tab {
                 self.activate(id, window, cx);
             }
@@ -2566,6 +2579,7 @@ impl BrowserWindow {
         }
         self.active = None;
         self.current = index;
+        self.spaces[index].delivered_unread = false;
         self.space_switch = Some(SpaceSwitch {
             start: Instant::now(),
             from_theme,
@@ -5500,9 +5514,10 @@ impl BrowserWindow {
         if sliding {
             log::debug!(target: "input", "slide: out {shown:.2}, docked {docked:.2}, floating {floating}, windowed {windowed}");
         }
-        // Keep traffic lights visible cleanly in docked sidebar, collapsed
-        // sidebar (sitting in the top toolbar left), and Spaces Overview.
-        let hide_traffic_lights = onboarding || fullscreen;
+        // Keep traffic lights visible in docked sidebar, collapsed sidebar
+        // (sitting in the top toolbar left), Spaces Overview, and fullscreen
+        // (where AppKit hosts them in its auto-hiding fullscreen titlebar).
+        let hide_traffic_lights = should_hide_traffic_lights(onboarding, fullscreen);
         if hide_traffic_lights != self.traffic_lights_hidden {
             self.traffic_lights_hidden = hide_traffic_lights;
             crate::window_chrome::set_traffic_lights_hidden(window, hide_traffic_lights);
@@ -6099,6 +6114,7 @@ mod tests {
             folders: Vec::new(),
             profile: None,
             control: None,
+            delivered_unread: false,
         };
         space.insert_tab(Tab::unloaded(1, "https://a.test".into(), "A".into(), false));
         space.insert_tab(Tab::unloaded(2, "https://b.test".into(), "B".into(), false));
@@ -6164,5 +6180,13 @@ mod tests {
             sidebar_toggle_left(false)
         );
         assert_eq!(SIDEBAR_PAD_X, sidebar_toggle_left(true));
+    }
+
+    #[test]
+    fn traffic_lights_stay_unhidden_in_fullscreen() {
+        assert!(!should_hide_traffic_lights(false, false));
+        assert!(!should_hide_traffic_lights(false, true));
+        assert!(should_hide_traffic_lights(true, false));
+        assert!(!should_hide_traffic_lights(true, true));
     }
 }

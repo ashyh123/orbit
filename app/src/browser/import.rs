@@ -213,6 +213,7 @@ impl BrowserWindow {
                         folders: Vec::new(),
                         profile: space.profile.clone(),
                         control: None,
+                        delivered_unread: false,
                     });
                     added.spaces.push(id);
                     self.spaces.len() - 1

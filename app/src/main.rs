@@ -179,7 +179,7 @@ fn window_options(start: &WindowStart, cx: &App) -> WindowOptions {
         // An agent's window does not come to the front or take the keyboard:
         // whoever opens it puts it behind the window in front
         // (`window_chrome::show_behind`).
-        focus: !start.is_agent() && !launch_in_background(),
+        focus: !start.is_agent() && !start.is_background() && !launch_in_background(),
         show: !start.is_agent(),
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),

@@ -463,6 +463,22 @@ pub(super) fn space_contains_tab(tabs: impl IntoIterator<Item = u64>, tab_id: u6
     tabs.into_iter().any(|id| id == tab_id)
 }
 
+/// How a newly delivered agent Space should be presented to the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeliverPresent {
+    #[default]
+    Notify,
+    Switch,
+    Silent,
+}
+
+/// Delivery options when finishing an agent-controlled Space without destroying it.
+#[derive(Debug, Clone, Default)]
+pub struct DeliverOptions {
+    pub name: Option<String>,
+    pub present: DeliverPresent,
+}
+
 impl BrowserWindow {
     /// Whether this is a dedicated agent window (not a borrowed human window).
     pub(crate) fn is_agent(&self) -> bool {
@@ -782,6 +798,7 @@ impl BrowserWindow {
                 default_profile: resolved_profile,
                 allowed_domains: None,
             }),
+            delivered_unread: false,
         });
         cx.notify();
         id
@@ -1053,16 +1070,36 @@ impl BrowserWindow {
         Some(rx)
     }
 
+    /// Finishes agent control over `space_id` with default delivery options.
+    pub(crate) fn finish_agent_space(
+        &mut self,
+        space_id: u64,
+        keep: Keep,
+        notify_agent_closed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FinishOutcome {
+        self.finish_agent_space_with_options(
+            space_id,
+            keep,
+            DeliverOptions::default(),
+            notify_agent_closed,
+            window,
+            cx,
+        )
+    }
+
     /// Finishes agent control over `space_id`.
     /// - Closes and CDP-evicts unkept `TabOrigin::Agent` tabs + stashed tabs.
     /// - Never closes `TabOrigin::User` tabs, pinned tabs, or favorites.
     /// - Promotes kept `TabOrigin::Agent` tabs to `TabOrigin::User`.
     /// - Destroys the space only when `created_for_task && space.tabs.is_empty() && space.favorites.is_empty()`.
-    /// - Otherwise clears `space.control = None`, ensures a non-empty name, and persists via `save_spaces`.
-    pub(crate) fn finish_agent_space(
+    /// - Otherwise clears `space.control = None`, applies optional delivery `name`/`present`, and persists via `save_spaces`.
+    pub(crate) fn finish_agent_space_with_options(
         &mut self,
         space_id: u64,
         keep: Keep,
+        deliver: DeliverOptions,
         notify_agent_closed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1192,6 +1229,16 @@ impl BrowserWindow {
         {
             self.spaces[idx].profile = None;
         }
+        if created_for_task {
+            if let Some(custom_name) = deliver
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.spaces[idx].name = custom_name.to_string();
+            }
+        }
         if should_auto_name_space(created_for_task, &self.spaces[idx].name) {
             let fallback = self.spaces[idx]
                 .tabs
@@ -1215,6 +1262,23 @@ impl BrowserWindow {
             self.close_find(window, cx);
             if let Some(next) = self.spaces[idx].last_active {
                 self.activate(next, window, cx);
+            }
+        }
+        if created_for_task {
+            match deliver.present {
+                DeliverPresent::Notify => {
+                    if self.current != idx {
+                        self.spaces[idx].delivered_unread = true;
+                    }
+                }
+                DeliverPresent::Switch => {
+                    self.spaces[idx].delivered_unread = false;
+                    self.enter_space(idx, None, window, cx);
+                    crate::window_chrome::show_in_front_quietly(window, cx);
+                }
+                DeliverPresent::Silent => {
+                    self.spaces[idx].delivered_unread = false;
+                }
             }
         }
         self.save_spaces(cx);
@@ -1295,6 +1359,7 @@ impl BrowserWindow {
             folders: Vec::new(),
             profile: Some(profiles::AGENTS.into()),
             control: None,
+            delivered_unread: false,
         }];
         self.current = 0;
     }
@@ -1976,6 +2041,7 @@ impl BrowserWindow {
                         folders: Vec::new(),
                         profile: saved.profile.clone(),
                         control: None,
+                        delivered_unread: false,
                     });
                     self.spaces.len() - 1
                 }
@@ -2511,6 +2577,50 @@ impl BrowserWindow {
                 cx.notify();
             }
         }
+    }
+
+    /// Dev-verify helper: resumes a handed-off agent Space (by `space_id` or the
+    /// first `TakenOver` Space in this window) as if the person clicked `交给 Agent`.
+    pub(crate) fn dev_verify_resume_handoff(
+        &mut self,
+        space_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let idx = match space_id {
+            Some(sid) => self.spaces.iter().position(|space| {
+                space.id == sid
+                    && space
+                        .control
+                        .as_ref()
+                        .is_some_and(|c| c.mark.state == AgentState::TakenOver)
+            }),
+            None => self.spaces.iter().position(|space| {
+                space
+                    .control
+                    .as_ref()
+                    .is_some_and(|c| c.mark.state == AgentState::TakenOver)
+            }),
+        };
+        if let Some(idx) = idx {
+            let sid = self.spaces[idx].id;
+            let guard_input = should_guard_agent_input_decision(
+                true,
+                crate::settings::current().agents_quiet,
+                self.active_tab_is_user_tab(),
+            );
+            if let Some(control) = self.spaces[idx].control.as_mut() {
+                control.mark.set_state(AgentState::Working);
+                control.mark.needs_user = false;
+                control.mark.doing = SharedString::default();
+                if let Some(overlay) = control.mark.overlay.as_ref() {
+                    overlay.set_intent("", control.mark.color >> 8, false);
+                    overlay.set_input_shield(guard_input);
+                }
+            }
+            cx.notify();
+            return Some(sid);
+        }
+        None
     }
 
     /// Syncs the native `TakeOverOverlay` for the currently visible space.
@@ -3384,6 +3494,7 @@ impl BrowserWindow {
             folders: Vec::new(),
             profile: resolved_profile,
             control: None,
+            delivered_unread: false,
         });
         self.save_spaces(cx);
         cx.notify();

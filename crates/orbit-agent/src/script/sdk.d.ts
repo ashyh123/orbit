@@ -17,7 +17,7 @@ declare const orbit: {
   handOff(reason: string, opts?: { non_blocking?: boolean }): Promise<any>;
   waitForControl(timeoutMs?: number): Promise<any>;
   task(opts?: string | Opts): Promise<any>;
-  release(opts?: string | { summary?: string; close?: boolean; keep?: "all" | (Page | string)[] }): Promise<any>;
+  release(opts?: string | { summary?: string; close?: boolean; keep?: "all" | (Page | string)[]; name?: string; present?: "notify" | "switch" | "silent" }): Promise<any>;
   call(tool: string, args?: Opts): Promise<any>; // any Orbit MCP tool by name
 };
 declare class Page { // every method returns a Promise; await it

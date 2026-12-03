@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
@@ -43,7 +43,27 @@ pub const ORBIT_LEFT: &str = "Orbit closed the connection: it quit, or agents we
 impl Client {
     /// Connects to the socket at `path` and says hello as `name` `version`.
     pub fn connect(path: &Path, name: &str, version: &str) -> Result<Self, Error> {
-        let stream = socket::connect(path).map_err(|error| not_reachable(path, &error))?;
+        let stream = match socket::connect(path) {
+            Ok(stream) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && should_auto_launch(path) =>
+            {
+                if let Some(app) = find_orbit_app_bundle() {
+                    if launch_orbit_in_background(&app).is_ok() {
+                        wait_for_socket(path, Duration::from_secs(10))
+                            .map_err(|err| not_reachable(path, &err))?
+                    } else {
+                        return Err(not_reachable(path, &error));
+                    }
+                } else {
+                    return Err(not_reachable(path, &error));
+                }
+            }
+            Err(error) => return Err(not_reachable(path, &error)),
+        };
         let reader = stream
             .try_clone()
             .map_err(|error| Error::new(code::FAILED, error.to_string()))?;
@@ -295,6 +315,97 @@ fn not_reachable(path: &Path, error: &io::Error) -> Error {
     Error::new(code::FAILED, message)
 }
 
+const AUTO_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTO_LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+fn should_auto_launch_for(
+    path: &Path,
+    opt_out: bool,
+    has_explicit_app: bool,
+    default_path: Option<&Path>,
+) -> bool {
+    if cfg!(not(target_os = "macos")) || opt_out {
+        return false;
+    }
+    if path.file_name().and_then(|n| n.to_str()) == Some(protocol::CLI_SOCKET_NAME) {
+        return false;
+    }
+    if has_explicit_app {
+        return true;
+    }
+    default_path.is_some_and(|default| default == path)
+}
+
+fn should_auto_launch(path: &Path) -> bool {
+    should_auto_launch_for(
+        path,
+        std::env::var_os("ORBIT_NO_AUTO_LAUNCH").is_some(),
+        std::env::var_os("ORBIT_AUTO_LAUNCH_APP").is_some(),
+        protocol::socket_path().as_deref(),
+    )
+}
+
+fn app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    (bundle_dir.extension().and_then(|e| e.to_str()) == Some("app"))
+        .then(|| bundle_dir.to_path_buf())
+}
+
+fn find_orbit_app_bundle() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("ORBIT_AUTO_LAUNCH_APP") {
+        let candidate = PathBuf::from(path);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bundle) = app_bundle_from_exe(&exe) {
+            return Some(bundle);
+        }
+    }
+    let installed = PathBuf::from("/Applications/Orbit Browser.app");
+    installed.exists().then_some(installed)
+}
+
+fn launch_orbit_in_background(app: &Path) -> io::Result<()> {
+    let _ = AUTO_LAUNCH_TIMEOUT;
+    std::process::Command::new("/usr/bin/open")
+        .args(["-g", "-j", "-a"])
+        .arg(app)
+        .args(["--args", "--background"])
+        .spawn()?;
+    Ok(())
+}
+
+fn wait_for_socket(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match socket::connect(path) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(AUTO_LAUNCH_POLL_INTERVAL);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +593,60 @@ mod tests {
 
         drop(client);
         orbit.join().unwrap();
+    }
+
+    #[test]
+    fn auto_launch_disabled_for_custom_socket_by_default() {
+        let default_sock = Path::new("/tmp/orbit-default/agent.sock");
+        let custom_sock = Path::new("/tmp/orbit-custom/agent.sock");
+        let cli_sock = Path::new("/tmp/orbit-default/cli.sock");
+        assert!(!should_auto_launch_for(
+            custom_sock,
+            false,
+            false,
+            Some(default_sock)
+        ));
+        assert!(!should_auto_launch_for(
+            cli_sock,
+            false,
+            true,
+            Some(default_sock)
+        ));
+        if cfg!(target_os = "macos") {
+            assert!(should_auto_launch_for(
+                default_sock,
+                false,
+                false,
+                Some(default_sock)
+            ));
+            assert!(should_auto_launch_for(
+                custom_sock,
+                false,
+                true,
+                Some(default_sock)
+            ));
+        }
+    }
+
+    #[test]
+    fn auto_launch_respects_opt_out_flag() {
+        let default_sock = Path::new("/tmp/orbit-default/agent.sock");
+        assert!(!should_auto_launch_for(
+            default_sock,
+            true,
+            true,
+            Some(default_sock)
+        ));
+    }
+
+    #[test]
+    fn find_orbit_app_from_exe_inside_bundle() {
+        let exe = Path::new("/Applications/Orbit Browser.app/Contents/MacOS/orbit");
+        assert_eq!(
+            app_bundle_from_exe(exe),
+            Some(PathBuf::from("/Applications/Orbit Browser.app"))
+        );
+        let dev_exe = Path::new("/repo/target/debug/orbit");
+        assert_eq!(app_bundle_from_exe(dev_exe), None);
     }
 }
