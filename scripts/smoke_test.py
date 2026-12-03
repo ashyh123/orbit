@@ -481,6 +481,9 @@ class SiteHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/download.bin":
             disposition = ("Content-Disposition", 'attachment; filename="smoke.bin"')
             self._send(200, DOWNLOAD_BYTES, "application/octet-stream", [disposition])
+        elif path == "/float.mp4":
+            data = (ROOT / "scripts/testdata/float.mp4").read_bytes()
+            self._send(200, data, "video/mp4")
         elif path == "/auth":
             expected = "Basic " + base64.b64encode(AUTH_USER.encode()).decode()
             if self.headers.get("Authorization") == expected:
@@ -1022,7 +1025,7 @@ def check_window_open(ctx):
     page = ctx.page()
     page.eval(
         "window.addEventListener('message', e => { window.fromPopup = e.data; });"
-        "window.open('/opener', 'popup'); 1",
+        "window.open('/opener', 'popup', 'width=520,height=420'); 1",
         gesture=True,
     )
 
@@ -1031,7 +1034,25 @@ def check_window_open(ctx):
 
     if wait_until(answered, 5) != "opened":
         raise Failed("the popup never reached window.opener")
-    return "the popup talked to its opener"
+    popup = ctx.new_target("/opener", 5)
+    if not popup:
+        raise Failed("the popup target never appeared")
+    popup_page = ctx.attach(popup)
+    try:
+        def adopted_bounds():
+            w, h = popup_page.viewport()
+            return (w, h) if w > 0 and h > 0 else None
+
+        size = wait_until(adopted_bounds, 5, 0.2)
+        if not size:
+            raise Failed("the popup adopted zero bounds")
+        return f"the popup talked to its opener ({size[0]}x{size[1]})"
+    finally:
+        try:
+            popup_page.eval("window.close(); 1")
+        except (Failed, OSError):
+            pass
+        popup_page.close()
 
 
 @check("download-and-page", "A download link saves a file and appears on Downloads")
@@ -1092,16 +1113,50 @@ def check_fullscreen(ctx):
         gesture=True,
     )
 
-    def grown():
-        size = page.viewport()
-        return size if size[0] > before[0] and size[1] > before[1] else None
+    def full_chrome_hidden():
+        metrics = page.peek(
+            "[window.innerWidth, window.innerHeight, window.outerWidth, window.outerHeight]"
+        )
+        if not metrics:
+            return None
+        iw, ih, ow, oh = metrics
+        if iw > before[0] and ih > before[1] and (ow - iw) <= 2 and (oh - ih) <= 2:
+            return metrics
+        return None
 
-    size = wait_until(grown, 5, 0.2)
+    metrics = wait_until(full_chrome_hidden, 5, 0.2)
     screen = page.eval("[screen.width, screen.height]")
+    if not metrics:
+        actual = page.eval(
+            "[window.innerWidth, window.innerHeight, window.outerWidth, window.outerHeight]"
+        )
+        page.eval("document.exitFullscreen().catch(() => {}); 1", gesture=True)
+        raise Failed(
+            f"fullscreen did not hide chrome or grow from {before[0]}x{before[1]}: {actual}"
+        )
+    iw, ih, ow, oh = metrics
     page.eval("document.exitFullscreen().catch(() => {}); 1", gesture=True)
-    if not size:
-        raise Failed(f"reported success but stayed {before[0]}x{before[1]}")
-    return f"{before[0]}x{before[1]} grew to {size[0]}x{size[1]}, screen {screen}"
+
+    def restored():
+        if page.peek("document.fullscreenElement !== null"):
+            return None
+        size = page.viewport()
+        diffs = page.peek(
+            "[window.outerWidth - window.innerWidth, window.outerHeight - window.innerHeight]"
+        )
+        if not size or not diffs:
+            return None
+        if size[1] <= before[1] + 2 and diffs[1] > 2:
+            return size
+        return None
+
+    restored_size = wait_until(restored, 5, 0.2)
+    if not restored_size:
+        raise Failed("exitFullscreen() did not restore chrome")
+    return (
+        f"{before[0]}x{before[1]} grew to {iw}x{ih} (outer {ow}x{oh}), "
+        f"restored {restored_size[0]}x{restored_size[1]}, screen {screen}"
+    )
 
 
 def strip_appeared(page, height):
@@ -1487,14 +1542,11 @@ def check_link_route(ctx):
 
     # A second space, which the window then shows, so the first is the one a
     # routed link has to change to.
-    # New Space asks for a name, an icon and a color first; poll space-answer
-    # until the new space is persisted.
-    def answer_and_added():
-        ctx.page_request("dev", "space-answer")
-        return added()
-
+    # New Space asks for a name, an icon and a color first; answer it once
+    # and poll until the new space is persisted.
     mark = ctx.command("New Space")
-    other = wait_until(answer_and_added, 10, 0.25)
+    ctx.page_request("dev", "space-answer")
+    other = wait_until(added, 10, 0.25)
     if not other:
         raise Failed(f"New Space left {PREFS_FILE} with the same spaces{ctx.said(mark)}")
     route = [{"site": "127.0.0.1", "space": home}]
@@ -1622,8 +1674,7 @@ def check_picture_in_picture_command(ctx):
     if not wait_until(lambda: page.peek(floating), 8, 0.2):
         raise Failed(
             "the video was still in its page 8 seconds after the command"
-            f"{ctx.said(mark)}. If picture-in-picture failed too, the engine "
-            "cannot float a video at all; if not, the command's click did not count"
+            f"{ctx.said(mark)}"
         )
     mark = ctx.command("Picture in Picture")
     if not wait_until(lambda: page.peek("document.pictureInPictureElement === null"), 8, 0.2):
@@ -1648,9 +1699,14 @@ def check_new_window(ctx):
         )
     if not new:
         raise Failed(f"{SESSION_FILE} lists a new window, but no page opened in it")
+    new_url = new[0].get("url", "")
+    if not ctx.attached and not (
+        new_url.startswith(ctx.site.url("")) or new_url == "about:blank"
+    ):
+        raise Failed(f"new window loaded non-hermetic URL {new_url!r}")
     return (
         f"{SESSION_FILE} went from {before} to {len(session_windows(session))} windows, "
-        f"the new one at {new[0].get('url')}"
+        f"the new one at {new_url}"
     )
 
 
@@ -1733,19 +1789,28 @@ def check_renderer_crash_survival(ctx):
 def check_crash_restore(ctx):
     if not ctx.app:
         raise Unavailable("an attached browser cannot be killed and started again")
-    url = ctx.fresh_tab("crash-restore").opened_url
+    url1 = ctx.fresh_tab("crash-restore-1").opened_url
+    before_windows = len(session_windows(ctx.session()))
+    ctx.command("New Window")
+    if not ctx.wait_session(lambda session: len(session_windows(session)) > before_windows, 10):
+        raise Failed("New Window did not open a second window for crash-restore")
+    ctx.tabs_opened += 1
+    url2 = ctx.site.url(tab_path("/target", "crash-restore-2", ctx.tabs_opened))
+    ctx.page_request("dev", "open", url=url2)
 
     def saved(session):
-        return url in session_tabs(session) and url in active_urls(session)
+        tabs = set(session_tabs(session))
+        active = set(active_urls(session))
+        return {url1, url2} <= tabs and {url1, url2} <= active
 
     if not ctx.wait_session(saved):
-        raise Failed(f"the tab never reached {SESSION_FILE}, so there is nothing to restore")
+        raise Failed(f"both window tabs never reached {SESSION_FILE}, so there is nothing to restore")
     ctx.finish_check()
     ctx.app.kill()
     # The lock of a process that is gone must not keep the next one out.
     ctx.relaunch(asleep=True)
 
-    # The new run's own save, with the tab still the one to show.
+    # The new run's own save, with both windows' tabs still the ones to show.
     def kept(session):
         return session.get("clean_exit") is False and saved(session)
 
@@ -1753,17 +1818,20 @@ def check_crash_restore(ctx):
         tabs = session_tabs(ctx.session())
         raise Failed(
             f"the app started again, but {SESSION_FILE} "
-            f"{'no longer has it as the tab showing' if url in tabs else f'lists {tabs[-3:]}'}"
+            f"did not keep both active tabs (lists {tabs[-4:]})"
         )
     # Back asleep: a page that took the browser down must not do it again.
-    if ctx.new_target(url, 3):
-        raise Failed("the app started again and loaded the tab before it was clicked")
+    if ctx.new_target(url1, 3) or ctx.new_target(url2, 1):
+        raise Failed("the app started again and loaded a tab before it was clicked")
     ctx.page_request("dev", "wake")
-    if not ctx.new_target(url, 20):
-        raise Failed("the app started again with the tab asleep, but it never loaded when woken")
+    if not ctx.new_target(url1, 20) or not ctx.new_target(url2, 20):
+        raise Failed(
+            "the app started again with tabs asleep across both windows, "
+            "but not all windows loaded when woken"
+        )
     return (
-        "killed outright, it started again with the tab asleep, and loaded it "
-        "when it was clicked"
+        "killed outright, it started again with tabs asleep across both windows, "
+        "and loaded them when woken"
     )
 
 
@@ -2034,7 +2102,7 @@ _PROXY_ENV_VARS = (
 
 
 class App:
-    def __init__(self, bundle, scratch, out, port, startup_timeout=90):
+    def __init__(self, bundle, scratch, out, port, startup_timeout=90, home_url="about:blank"):
         # In full: AppleScript and `open` are given it from elsewhere.
         self.bundle = pathlib.Path(bundle).resolve()
         self.executable = bundle_executable(self.bundle)
@@ -2057,6 +2125,8 @@ class App:
             ORBIT_DEV_BACKGROUND="1",
             # What `command` sends is only taken with this.
             ORBIT_DEV_COMMANDS="1",
+            # Keep new windows/spaces offline and hermetic.
+            ORBIT_DEV_HOME=home_url,
             # Chromium asks macOS for Downloads, which ignores a fake HOME.
             ORBIT_DOWNLOAD_DIR=str(self.downloads),
             GPUI_CEF_LOG=str(out / "cef.log"),
@@ -2290,7 +2360,14 @@ def main(argv=None):
                     "the screen is locked, and a locked Mac draws no windows: unlock it first", out
                 )
             print(f"Testing {bundle}", flush=True)
-            app = App(bundle, scratch, out, free_port(), arguments.startup_timeout)
+            app = App(
+                bundle,
+                scratch,
+                out,
+                free_port(),
+                arguments.startup_timeout,
+                home_url=site.url("/links"),
+            )
             try:
                 reason = app.wait_for_page(arguments.startup_timeout)
                 if reason:

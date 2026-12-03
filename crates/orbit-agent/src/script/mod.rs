@@ -21,6 +21,32 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 /// Maximum allowed script execution timeout in milliseconds (10 minutes).
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 
+/// The most JSON a script's returned value may take, in bytes (32 KB). A
+/// bigger value comes back as its first 32 KB of JSON, as a string, with a
+/// note asking the model to filter inside the script, so one careless
+/// `return` cannot flood the model's context.
+pub const MAX_RETURN_BYTES: usize = 32 * 1024;
+
+/// `value`, or, when its JSON is longer than [`MAX_RETURN_BYTES`], the start
+/// of that JSON with a note saying it was cut and what to do instead.
+pub fn bound_return_value(value: Value) -> Value {
+    let json = serde_json::to_string(&value).unwrap_or_default();
+    if json.len() <= MAX_RETURN_BYTES {
+        return value;
+    }
+    let mut cut = MAX_RETURN_BYTES;
+    while !json.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Value::String(format!(
+        "{}\n[Orbit cut this result off: it was {} bytes of JSON, and a script may return at most {MAX_RETURN_BYTES}. \
+         Filter, slice or summarize inside the script and return only what you need, \
+         or save it with fs.writeJson(path, value) and return the path.]",
+        &json[..cut],
+        json.len(),
+    ))
+}
+
 /// A request to execute a JavaScript snippet in the embedded QuickJS-NG runtime.
 #[derive(Debug, Clone)]
 pub struct ScriptRequest {
@@ -74,4 +100,29 @@ fn format_output_text(value: &Value, logs: &[String]) -> String {
         }
     }
     parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_values_past_the_limit_are_cut_on_a_char_boundary() {
+        let small = json!({ "rows": [1, 2, 3] });
+        assert_eq!(bound_return_value(small.clone()), small);
+
+        let at_limit = Value::String("a".repeat(MAX_RETURN_BYTES - 2));
+        assert_eq!(bound_return_value(at_limit.clone()), at_limit);
+
+        // Three-byte characters, so the cut lands inside one unless it moves.
+        let big = json!({ "text": "界".repeat(MAX_RETURN_BYTES) });
+        let Value::String(cut) = bound_return_value(big) else {
+            panic!("a cut value is a string");
+        };
+        let (kept, note) = cut.split_once("\n[Orbit cut this result off").unwrap();
+        assert!(kept.len() <= MAX_RETURN_BYTES && kept.len() > MAX_RETURN_BYTES - 4);
+        assert!(kept.starts_with("{\"text\":\"界界"));
+        assert!(note.contains(&format!("{} bytes of JSON", 3 * MAX_RETURN_BYTES + 11)));
+        assert!(note.contains("inside the script"));
+    }
 }

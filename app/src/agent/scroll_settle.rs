@@ -21,8 +21,35 @@ const STABLE_POLLS: u32 = 2;
 const UNMOVED_GRACE: Duration = Duration::from_millis(250);
 /// The longest the whole wait may take.
 const SETTLE_LIMIT: Duration = Duration::from_millis(1000);
-/// Offsets closer than this count as equal.
-const EPSILON: f64 = 0.01;
+/// Offsets closer than this count as equal and do not count as movement.
+const EPSILON: f64 = 0.5;
+
+/// Which axis the wheel scroll targeted, so perpendicular jitter on an inner
+/// scroller does not mask movement on the requested axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollAxis {
+    Horizontal,
+    Vertical,
+}
+
+impl ScrollAxis {
+    pub fn from_delta(dx: f64, dy: f64) -> Option<Self> {
+        if dx == 0. && dy == 0. {
+            None
+        } else if dx.abs() > dy.abs() {
+            Some(Self::Horizontal)
+        } else {
+            Some(Self::Vertical)
+        }
+    }
+
+    fn matches(self, delta: (f64, f64)) -> bool {
+        match self {
+            Self::Horizontal => delta.0.abs() >= EPSILON,
+            Self::Vertical => delta.1.abs() >= EPSILON,
+        }
+    }
+}
 
 /// How a watched scroll ended.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,6 +79,7 @@ pub struct ScrollReport {
 pub struct ScrollWatch {
     baseline: Vec<f64>,
     last: Vec<f64>,
+    axis: Option<ScrollAxis>,
     moved: bool,
     stable: u32,
 }
@@ -61,6 +89,17 @@ impl ScrollWatch {
         Self {
             last: baseline.clone(),
             baseline,
+            axis: None,
+            moved: false,
+            stable: 0,
+        }
+    }
+
+    pub fn with_axis(baseline: Vec<f64>, axis: Option<ScrollAxis>) -> Self {
+        Self {
+            last: baseline.clone(),
+            baseline,
+            axis,
             moved: false,
             stable: 0,
         }
@@ -92,17 +131,39 @@ impl ScrollWatch {
     }
 
     fn report(&self, settle: Settle) -> ScrollReport {
-        let pairs = self
-            .baseline
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(self.last.as_chunks::<2>().0.iter());
-        let mut window = (0., 0.);
-        for (before, after) in pairs {
-            window = (after[0], after[1]);
+        let base_pairs = self.baseline.as_chunks::<2>().0;
+        let last_pairs = self.last.as_chunks::<2>().0;
+        let window = last_pairs.last().map(|p| (p[0], p[1])).unwrap_or((0., 0.));
+
+        if base_pairs.len() == last_pairs.len() {
+            if let Some(axis) = self.axis {
+                for (before, after) in base_pairs.iter().zip(last_pairs.iter()) {
+                    let delta = (after[0] - before[0], after[1] - before[1]);
+                    if axis.matches(delta) {
+                        return ScrollReport {
+                            settle,
+                            moved: delta,
+                            position: (after[0], after[1]),
+                        };
+                    }
+                }
+            }
+            for (before, after) in base_pairs.iter().zip(last_pairs.iter()) {
+                let delta = (after[0] - before[0], after[1] - before[1]);
+                if delta.0.abs() >= EPSILON || delta.1.abs() >= EPSILON {
+                    return ScrollReport {
+                        settle,
+                        moved: delta,
+                        position: (after[0], after[1]),
+                    };
+                }
+            }
+        } else if let (Some(before), Some(after)) = (base_pairs.last(), last_pairs.last()) {
             let delta = (after[0] - before[0], after[1] - before[1]);
-            if delta.0.abs() >= 0.5 || delta.1.abs() >= 0.5 {
+            if self.axis.is_some_and(|axis| axis.matches(delta))
+                || delta.0.abs() >= EPSILON
+                || delta.1.abs() >= EPSILON
+            {
                 return ScrollReport {
                     settle,
                     moved: delta,
@@ -110,6 +171,12 @@ impl ScrollWatch {
                 };
             }
         }
+
+        let settle = if settle == Settle::Settled {
+            Settle::Unmoved
+        } else {
+            settle
+        };
         ScrollReport {
             settle,
             moved: (0., 0.),
@@ -311,5 +378,38 @@ mod tests {
             position: (300., 0.),
         };
         assert!(describe(None, "right", 600., Some(sideways)).contains("300 of 600"));
+    }
+
+    #[test]
+    fn subpixel_nudge_does_not_report_settled_zero_pixels() {
+        let samples = vec![&[0., 0.2][..]; 12];
+        let (report, _) = run(&[0., 0.], &samples).unwrap();
+        assert_eq!(report.settle, Settle::Unmoved);
+        assert_eq!(report.moved, (0., 0.));
+        assert!(describe(None, "down", 600., Some(report)).contains("nothing moved"));
+    }
+
+    #[test]
+    fn cross_axis_inner_movement_does_not_mask_requested_axis_scroll() {
+        let mut watch = ScrollWatch::with_axis(vec![0., 0., 0., 0.], Some(ScrollAxis::Vertical));
+        let mut report = None;
+        for i in 1..=4u32 {
+            report = watch.observe(vec![2., 0., 0., 500.], POLL * i);
+            if report.is_some() {
+                break;
+            }
+        }
+        let report = report.unwrap();
+        assert_eq!(report.settle, Settle::Settled);
+        assert_eq!(report.moved, (0., 500.));
+        assert_eq!(report.position, (0., 500.));
+    }
+
+    #[test]
+    fn snap_back_to_baseline_reports_unmoved() {
+        let (report, _) = run(&[0., 0.], &[&[0., 20.], &[0., 0.], &[0., 0.], &[0., 0.]]).unwrap();
+        assert_eq!(report.settle, Settle::Unmoved);
+        assert_eq!(report.moved, (0., 0.));
+        assert_eq!(report.position, (0., 0.));
     }
 }

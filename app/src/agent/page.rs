@@ -20,7 +20,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use gpui_cef::devtools::{DevToolsFfi, Event, Session};
 use serde_json::{json, Value};
 
-use super::scroll_settle::{self, ScrollReport, ScrollWatch};
+use super::scroll_settle::{self, ScrollAxis, ScrollReport, ScrollWatch};
 use super::snapshot::{self, Options, Scope, Snapshot, ViewportInfo};
 
 /// How long one DevTools command gets by default.
@@ -2133,7 +2133,9 @@ impl Page {
             json!({ "deltaX": dx, "deltaY": dy }),
         );
         let report = match (&dispatched, watched) {
-            (Ok(()), Some((chain, baseline))) => self.await_scroll(&chain, baseline),
+            (Ok(()), Some((chain, baseline))) => {
+                self.await_scroll(&chain, baseline, ScrollAxis::from_delta(dx, dy))
+            }
             _ => None,
         };
         let _ = self.call_timeout(
@@ -2189,9 +2191,14 @@ impl Page {
     }
 
     /// Polls `chain` until [`ScrollWatch`] says the scroll is over.
-    fn await_scroll(&self, chain: &str, baseline: Vec<f64>) -> Option<ScrollReport> {
+    fn await_scroll(
+        &self,
+        chain: &str,
+        baseline: Vec<f64>,
+        axis: Option<ScrollAxis>,
+    ) -> Option<ScrollReport> {
         let started = Instant::now();
-        let mut watch = ScrollWatch::new(baseline);
+        let mut watch = ScrollWatch::with_axis(baseline, axis);
         loop {
             thread::sleep(scroll_settle::POLL);
             let sample = self.scroll_sample(chain)?;
@@ -3142,29 +3149,25 @@ impl Page {
     /// spinning, so it is left for the `dialog` tool. Says whether it
     /// terminated anything.
     fn stop_runaway_script(&self) -> bool {
-        if self
+        let pending_dialog = self
             .session
             .state
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pending_dialog
-            .is_some()
-        {
-            return false;
-        }
-        let idle = self
-            .call_timeout(
-                "Runtime.evaluate",
-                json!({ "expression": "0", "returnByValue": true }),
-                USER_EVAL_PROBE,
-            )
-            .is_ok();
-        if idle {
-            return false;
-        }
-        let _ = self.call_timeout("Runtime.terminateExecution", json!({}), ANSWER);
-        true
+            .is_some();
+        decide_stop_runaway_script(
+            pending_dialog,
+            || {
+                self.call_timeout(
+                    "Runtime.evaluate",
+                    json!({ "expression": "0", "returnByValue": true }),
+                    USER_EVAL_PROBE,
+                )
+            },
+            || self.call_timeout("Runtime.terminateExecution", json!({}), ANSWER),
+        )
     }
 
     /// Performs an in-page `window.fetch` with `credentials: 'include'`.
@@ -4119,6 +4122,23 @@ fn is_terminated_error(message: &str) -> bool {
 /// The DevTools transport's client-side deadline error (`"{method} timed out"`).
 fn is_timeout_error(message: &str) -> bool {
     message.ends_with("timed out")
+}
+
+fn decide_stop_runaway_script(
+    pending_dialog: bool,
+    probe: impl FnOnce() -> Result<Value, String>,
+    terminate: impl FnOnce() -> Result<Value, String>,
+) -> bool {
+    if pending_dialog {
+        return false;
+    }
+    let Err(err) = probe() else {
+        return false;
+    };
+    if !is_timeout_error(&err) || is_session_dead_error(&err) {
+        return false;
+    }
+    terminate().is_ok()
 }
 
 fn eval_overrun_message(timeout: Duration, stopped: bool) -> String {
@@ -5575,5 +5595,50 @@ mod tests {
         );
         assert_eq!(find_pierced_node(&doc_root, "text=secret"), Some(42));
         assert_eq!(find_pierced_node(&doc_root, "css:#missing"), None);
+    }
+
+    #[test]
+    fn stop_runaway_script_returns_false_on_dead_session_and_failed_terminate() {
+        let mut terminate_called = false;
+        assert!(!decide_stop_runaway_script(
+            true,
+            || panic!("probe should not run with a pending dialog"),
+            || {
+                terminate_called = true;
+                Ok(json!({}))
+            },
+        ));
+        assert!(!terminate_called);
+
+        assert!(!decide_stop_runaway_script(
+            false,
+            || Ok(json!(0)),
+            || panic!("terminate should not run when isolate is idle"),
+        ));
+
+        for dead_or_transport in [
+            "Target closed",
+            "the page went away",
+            "Session with given id not found",
+            "Broken pipe",
+        ] {
+            assert!(!decide_stop_runaway_script(
+                false,
+                || Err(dead_or_transport.to_string()),
+                || panic!("terminate should not run on {dead_or_transport}"),
+            ));
+        }
+
+        assert!(!decide_stop_runaway_script(
+            false,
+            || Err("Runtime.evaluate timed out".to_string()),
+            || Err("Target closed".to_string()),
+        ));
+
+        assert!(decide_stop_runaway_script(
+            false,
+            || Err("Runtime.evaluate timed out".to_string()),
+            || Ok(json!({})),
+        ));
     }
 }

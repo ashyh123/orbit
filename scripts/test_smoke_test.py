@@ -254,6 +254,13 @@ class Site(unittest.TestCase):
         response, _ = self.get("/nothing")
         self.assertEqual(response.status, 404)
 
+    def test_float_mp4_is_served_as_video_mp4(self):
+        response, body = self.get("/float.mp4")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "video/mp4")
+        expected = (smoke.ROOT / "scripts/testdata/float.mp4").read_bytes()
+        self.assertEqual(body, expected)
+
 
 class Results(unittest.TestCase):
     def test_a_known_failure_is_never_a_pass(self):
@@ -770,6 +777,24 @@ class CodecPackaging(unittest.TestCase):
     def test_the_marker_is_the_one_the_codec_check_and_xtask_read(self):
         self.assertIn("Resources/orbit-cef-build.json", pathlib.Path(codec_check.__file__).read_text())
         self.assertIn("orbit-cef-build.json", self.script.read_text())
+
+    def test_h264_decode_frame_check_is_registered_and_parses_video_state(self):
+        names = [name for name, _, _ in codec_check.CHECKS]
+        self.assertIn("codec-h264-decode-frame", names)
+        self.assertIn("codec-h264-decode-frame", codec_check.PROPRIETARY_CHECKS)
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.peek.return_value = {"ready": 4, "width": 320, "height": 240, "error": None}
+        fake_ctx = unittest.mock.MagicMock()
+        fake_ctx.page.return_value = fake_page
+        fake_ctx.site.url.return_value = "http://127.0.0.1:1234/float.mp4"
+
+        result = codec_check.check_h264_decode_frame(fake_ctx)
+        self.assertEqual(result, "readyState=4 (320x240)")
+
+        fake_page.peek.return_value = {"ready": 0, "width": 0, "height": 0, "error": 4}
+        with self.assertRaisesRegex(smoke.Failed, "error code 4"):
+            codec_check.check_h264_decode_frame(fake_ctx)
 
 
 if __name__ == "__main__":

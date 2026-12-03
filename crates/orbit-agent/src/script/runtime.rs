@@ -31,6 +31,11 @@ use super::{
 const MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_STACK_SIZE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Bounds on what a failed run's error tells the model.
+const MAX_ERROR_MESSAGE_CHARS: usize = 2_000;
+const MAX_SOURCE_LINE_CHARS: usize = 200;
+const MAX_LISTED_CALLS: usize = 12;
+
 /// Manages persistent and ephemeral QuickJS-NG script execution sessions.
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, SessionHandle>>,
@@ -64,6 +69,11 @@ enum Completion {
 
 struct RunState {
     run_gen: u64,
+    /// The file name this run's script is evaluated under, so its frames can
+    /// be told apart from the SDK's and from earlier runs' in a stack.
+    script_file: String,
+    /// The Orbit calls this run made, oldest first.
+    calls: Vec<CallRecord>,
     client: Option<Arc<Client>>,
     deadline: Instant,
     cancel: Option<Arc<AtomicBool>>,
@@ -73,17 +83,46 @@ struct RunState {
 }
 
 enum RunFailure {
-    Timeout,
+    /// The deadline passed; `trace` is the interrupted code's stack, if any.
+    Timeout {
+        trace: String,
+    },
     Cancelled,
-    JsError(Error),
-    /// The user's script threw; mapped onto its source in `execute`.
-    Thrown(Thrown),
+    /// The script failed; `trace` holds the stacks that may name its line.
+    JsError {
+        err: Error,
+        trace: String,
+    },
 }
 
-/// What a script threw, before it is placed in the user's source.
-#[derive(Debug, Clone, PartialEq)]
-struct Thrown {
-    code: String,
+impl RunFailure {
+    fn failed(message: impl Into<String>) -> Self {
+        RunFailure::JsError {
+            err: Error::new(code::FAILED, message),
+            trace: String::new(),
+        }
+    }
+}
+
+/// One Orbit call a script made, kept to explain a failed run.
+#[derive(Debug, Clone)]
+struct CallRecord {
+    id: u64,
+    method: String,
+    /// The script line that made the call, when its stack showed it.
+    line: Option<usize>,
+    outcome: CallOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallOutcome {
+    Pending,
+    Done,
+    Failed,
+}
+
+/// A JavaScript exception, as its message and its stack.
+struct JsException {
     message: String,
     stack: String,
 }
@@ -313,6 +352,8 @@ impl JsEngine {
         let (completion_tx, completion_rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(RunState {
             run_gen: 0,
+            script_file: String::new(),
+            calls: Vec::new(),
             client: None,
             deadline: Instant::now(),
             cancel: None,
@@ -373,15 +414,17 @@ impl JsEngine {
         // Drain any stale completions left over from an earlier run.
         while self.completion_rx.try_recv().is_ok() {}
 
-        let current_gen = {
+        let (current_gen, script_file) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.run_gen = st.run_gen.wrapping_add(1);
+            st.script_file = located::script_file_for_gen(st.run_gen);
+            st.calls.clear();
             st.client = Some(client);
             st.deadline = deadline;
             st.cancel = req.cancel.clone();
             st.timers.clear();
             st.logs.clear();
-            st.run_gen
+            (st.run_gen, st.script_file.clone())
         };
 
         let now_ms = self.base_instant.elapsed().as_millis() as u64;
@@ -392,47 +435,61 @@ impl JsEngine {
         let body = transform::transform_script(&req.code);
         let wrapped = wrap_script(&body);
 
-        let run_result = self.run_loop(&wrapped, current_gen, deadline, req.cancel.as_deref());
+        let run_result = self.run_loop(
+            &wrapped,
+            &script_file,
+            current_gen,
+            deadline,
+            req.cancel.as_deref(),
+        );
 
         // Always disarm the interrupt deadline and detach the client/timers.
         self.deadline_ms.store(0, Ordering::Relaxed);
         self.set_interrupt_handler(None);
-        let logs = {
+        let (logs, calls) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.client = None;
             st.cancel = None;
             st.timers.clear();
-            std::mem::take(&mut st.logs)
+            (std::mem::take(&mut st.logs), std::mem::take(&mut st.calls))
         };
 
         let duration_ms = start.elapsed().as_millis() as u64;
         match run_result {
             Ok(value) => Ok(ScriptOutput {
-                value,
+                value: super::bound_return_value(value),
                 logs,
                 duration_ms,
             }),
-            Err(RunFailure::Timeout) => {
+            Err(RunFailure::Timeout { trace }) => {
                 self.tainted = true;
                 Err(Error::new(
                     code::FAILED,
-                    format!("Script timed out after {timeout_ms} ms"),
+                    describe_failure(
+                        &format!("Script timed out after {timeout_ms} ms"),
+                        true,
+                        &body,
+                        &req.code,
+                        &trace,
+                        &script_file,
+                        &calls,
+                    ),
                 ))
             }
             Err(RunFailure::Cancelled) => {
                 self.tainted = true;
                 Err(Error::new(code::REFUSED, "Cancelled."))
             }
-            Err(RunFailure::JsError(err)) => Err(err),
-            Err(RunFailure::Thrown(thrown)) => Err(Error::new(
-                &thrown.code,
-                located::describe_in(
-                    &located::script_file_for_gen(current_gen),
-                    &thrown.message,
-                    &thrown.stack,
+            Err(RunFailure::JsError { err, trace }) => Err(Error::new(
+                &err.code,
+                describe_failure(
+                    &err.message,
+                    false,
                     &body,
                     &req.code,
-                    wrap_header_lines(),
+                    &trace,
+                    &script_file,
+                    &calls,
                 ),
             )),
         }
@@ -441,6 +498,7 @@ impl JsEngine {
     fn run_loop(
         &self,
         wrapped: &str,
+        script_file: &str,
         current_gen: u64,
         deadline: Instant,
         ext_cancel: Option<&AtomicBool>,
@@ -450,19 +508,10 @@ impl JsEngine {
         // Initial evaluation of the async IIFE wrapper.
         let eval_res = self.ctx.with(|ctx| -> Result<(), RunFailure> {
             let mut options = EvalOptions::default();
-            options.filename = Some(located::script_file_for_gen(current_gen));
+            options.filename = Some(script_file.to_string());
             match ctx.eval_with_options::<(), _>(wrapped, options) {
                 Ok(()) => Ok(()),
-                Err(_) => {
-                    let thrown = thrown_from(ctx.catch());
-                    if is_ext_cancelled() {
-                        Err(RunFailure::Cancelled)
-                    } else if self.is_timed_out_or_interrupted(deadline, &thrown.message) {
-                        Err(RunFailure::Timeout)
-                    } else {
-                        Err(RunFailure::Thrown(thrown))
-                    }
-                }
+                Err(_) => Err(self.classify(extract_caught_error(&ctx), deadline, ext_cancel)),
             }
         });
         eval_res?;
@@ -473,21 +522,7 @@ impl JsEngine {
                 match ctx.drain_jobs() {
                     Ok(()) => Ok(()),
                     Err(job_err) => {
-                        let thrown = match job_err.into_value(&ctx) {
-                            Ok(val) => thrown_from(val),
-                            Err(e) => Thrown {
-                                code: code::FAILED.to_string(),
-                                message: format!("Script job error: {e}"),
-                                stack: String::new(),
-                            },
-                        };
-                        if is_ext_cancelled() {
-                            Err(RunFailure::Cancelled)
-                        } else if self.is_timed_out_or_interrupted(deadline, &thrown.message) {
-                            Err(RunFailure::Timeout)
-                        } else {
-                            Err(RunFailure::Thrown(thrown))
-                        }
+                        Err(self.classify(extract_job_error(&ctx, job_err), deadline, ext_cancel))
                     }
                 }
             });
@@ -495,10 +530,7 @@ impl JsEngine {
 
             // 2. Check whether the async IIFE has settled.
             if let Some(settled) = check_run_done(&self.ctx)? {
-                return match settled {
-                    Ok(val) => Ok(val),
-                    Err(thrown) => Err(RunFailure::Thrown(thrown)),
-                };
+                return settled;
             }
 
             // 3. Check cancellation and deadline.
@@ -507,7 +539,9 @@ impl JsEngine {
             }
             let now = Instant::now();
             if now >= deadline || self.cancelled.load(Ordering::Relaxed) {
-                return Err(RunFailure::Timeout);
+                return Err(RunFailure::Timeout {
+                    trace: String::new(),
+                });
             }
 
             // 4. Fire any expired sleep timers.
@@ -538,6 +572,14 @@ impl JsEngine {
                         // Stale reply from a previous timed-out run; ignore.
                         continue;
                     }
+                    self.record_outcome(
+                        id,
+                        if outcome.is_ok() {
+                            CallOutcome::Done
+                        } else {
+                            CallOutcome::Failed
+                        },
+                    );
                     match outcome {
                         Ok(val) => {
                             let json_str =
@@ -553,19 +595,42 @@ impl JsEngine {
                     // Loop back to fire expired timers or check cancellation/deadline.
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(RunFailure::JsError(Error::new(
-                        code::FAILED,
+                    return Err(RunFailure::failed(
                         "Script completion channel closed unexpectedly.",
-                    )));
+                    ));
                 }
             }
         }
     }
 
-    fn is_timed_out_or_interrupted(&self, deadline: Instant, msg: &str) -> bool {
-        Instant::now() >= deadline
+    /// What an exception the engine threw means: a cancel, a timeout (the
+    /// interrupt handler fired), or the script's own error.
+    fn classify(
+        &self,
+        exc: JsException,
+        deadline: Instant,
+        ext_cancel: Option<&AtomicBool>,
+    ) -> RunFailure {
+        if ext_cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            RunFailure::Cancelled
+        } else if Instant::now() >= deadline
             || self.cancelled.load(Ordering::Relaxed)
-            || msg.contains("interrupted")
+            || exc.message.contains("interrupted")
+        {
+            RunFailure::Timeout { trace: exc.stack }
+        } else {
+            RunFailure::JsError {
+                err: Error::new(code::FAILED, exc.message),
+                trace: exc.stack,
+            }
+        }
+    }
+
+    fn record_outcome(&self, id: u64, outcome: CallOutcome) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(call) = st.calls.iter_mut().rev().find(|c| c.id == id) {
+            call.outcome = outcome;
+        }
     }
 }
 
@@ -573,14 +638,23 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
     ctx.with(|ctx| -> rquickjs::Result<()> {
         let globals = ctx.globals();
 
-        // __orbit_start(id: u64, method: String, params_json: String)
+        // __orbit_start(id: u64, method: String, params_json: String, site: String)
         {
             let state = state.clone();
             let func = Function::new(
                 ctx.clone(),
-                move |id: u64, method: String, params_json: String| {
+                move |id: u64, method: String, params_json: String, site: String| {
                     let (client, run_gen, deadline, cancel, tx) = {
-                        let st = state.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                        let line = located::first_script_frame_in(&site, &st.script_file)
+                            .and_then(|(line, _)| line.checked_sub(wrap_header_lines()))
+                            .filter(|&line| line >= 1);
+                        st.calls.push(CallRecord {
+                            id,
+                            method: method.clone(),
+                            line,
+                            outcome: CallOutcome::Pending,
+                        });
                         (
                             st.client.clone(),
                             st.run_gen,
@@ -724,7 +798,7 @@ fn eval_sdk(ctx: &Context) -> Result<(), Error> {
     ctx.with(|ctx| match ctx.eval::<(), _>(SDK_JS) {
         Ok(()) => Ok(()),
         Err(_) => {
-            let msg = extract_caught_error(&ctx);
+            let msg = extract_caught_error(&ctx).message;
             Err(Error::new(
                 code::FAILED,
                 format!("Failed to initialize Orbit SDK: {msg}"),
@@ -769,7 +843,7 @@ fn wrap_script(body: &str) -> String {
     )
 }
 
-fn check_run_done(ctx: &Context) -> Result<Option<Result<Value, Thrown>>, RunFailure> {
+fn check_run_done(ctx: &Context) -> Result<Option<Result<Value, RunFailure>>, RunFailure> {
     ctx.with(|ctx| {
         let globals = ctx.globals();
         let done: bool = globals.get("__orbit_run_done").unwrap_or(false);
@@ -789,41 +863,125 @@ fn check_run_done(ctx: &Context) -> Result<Option<Result<Value, Thrown>>, RunFai
     })
 }
 
-fn parse_serialized_js_error(raw: &str) -> Thrown {
+fn parse_serialized_js_error(raw: &str) -> RunFailure {
     let Ok(obj) = serde_json::from_str::<Value>(raw) else {
-        return Thrown {
-            code: code::FAILED.to_string(),
-            message: raw.to_string(),
-            stack: String::new(),
-        };
+        return RunFailure::failed(raw);
     };
     let field = |name: &str| {
         obj.get(name)
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
     };
-    Thrown {
-        code: field("code").unwrap_or_else(|| code::FAILED.to_string()),
-        message: field("message").unwrap_or_else(|| raw.to_string()),
-        stack: field("stack").unwrap_or_default(),
+    let err_code = field("code").unwrap_or(code::FAILED);
+    let message = field("message").unwrap_or(raw);
+    // The error's own stack first; then, for a failed Orbit call, the stack
+    // of the script line that made it.
+    let trace = [field("stack"), field("site")]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+    RunFailure::JsError {
+        err: Error::new(err_code, message),
+        trace,
+    }
+}
+
+/// The error a failed run answers with: the message, the script line it
+/// failed at, and the Orbit calls it made, all bounded in size.
+///
+/// A timeout's line is only "near": QuickJS marks a loop too tight to hold
+/// any call at the start of its function rather than at the loop.
+fn describe_failure(
+    message: &str,
+    timed_out: bool,
+    body: &str,
+    source: &str,
+    trace: &str,
+    script_file: &str,
+    calls: &[CallRecord],
+) -> String {
+    let last_line_of = |outcome: CallOutcome| {
+        calls
+            .iter()
+            .rev()
+            .find(|c| c.outcome == outcome)
+            .and_then(|c| c.line)
+    };
+    let place = located::place_in_source_for(script_file, trace, body, source, wrap_header_lines());
+    let mut message_owned = message.trim_end().to_string();
+    if let Some(p) = place {
+        if message_owned == "not a function" {
+            if let Some(line_text) = source.lines().nth(p.line - 1) {
+                if let Some((callee, _)) = located::callee_at(line_text, p.column) {
+                    message_owned = format!("{callee} is not a function");
+                }
+            }
+        }
+    }
+    let mut out = clip(&message_owned, MAX_ERROR_MESSAGE_CHARS);
+    let line = place
+        .map(|p| p.line)
+        .or_else(|| last_line_of(CallOutcome::Failed))
+        .or_else(|| last_line_of(CallOutcome::Pending));
+    if let Some((line, text)) = line.and_then(|n| Some((n, source.lines().nth(n - 1)?))) {
+        out.push_str(&format!(
+            "\n  {} script line {line}: {}",
+            if timed_out { "near" } else { "at" },
+            clip(text.trim(), MAX_SOURCE_LINE_CHARS)
+        ));
+    }
+    let list = |outcome: CallOutcome| {
+        let matching: Vec<&CallRecord> = calls.iter().filter(|c| c.outcome == outcome).collect();
+        let skipped = matching.len().saturating_sub(MAX_LISTED_CALLS);
+        let mut names: Vec<String> = matching[skipped..]
+            .iter()
+            .map(|c| match c.line {
+                Some(line) => format!("{} (line {line})", c.method),
+                None => c.method.clone(),
+            })
+            .collect();
+        if skipped > 0 {
+            names.insert(0, format!("...{skipped} earlier"));
+        }
+        (matching.len(), names.join(", "))
+    };
+    let (done, done_names) = list(CallOutcome::Done);
+    out.push_str(&format!(
+        "\n  orbit calls completed before the failure: {done}"
+    ));
+    if done > 0 {
+        out.push_str(&format!(" ({done_names})"));
+    }
+    for (outcome, label) in [
+        (CallOutcome::Failed, "failed"),
+        (CallOutcome::Pending, "still running"),
+    ] {
+        let (count, names) = list(outcome);
+        if count > 0 {
+            out.push_str(&format!("\n  orbit calls {label}: {names}"));
+        }
+    }
+    out
+}
+
+/// `text` cut to at most `max` characters, marked when cut.
+fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}...", &text[..at]),
+        None => text.to_string(),
     }
 }
 
 fn call_orbit_resolve(ctx: &Context, id: u64, json_str: &str) -> Result<(), RunFailure> {
     ctx.with(|ctx| {
-        let func: Function = ctx.globals().get("__orbit_resolve").map_err(|e| {
-            RunFailure::JsError(Error::new(
-                code::FAILED,
-                format!("Missing __orbit_resolve: {e}"),
-            ))
-        })?;
+        let func: Function = ctx
+            .globals()
+            .get("__orbit_resolve")
+            .map_err(|e| RunFailure::failed(format!("Missing __orbit_resolve: {e}")))?;
         match func.call::<_, ()>((id, json_str)) {
             Ok(()) => Ok(()),
-            Err(_) => Err(RunFailure::JsError(Error::new(
-                code::FAILED,
-                extract_caught_error(&ctx),
-            ))),
+            Err(_) => Err(RunFailure::failed(extract_caught_error(&ctx).message)),
         }
     })
 }
@@ -835,18 +993,13 @@ fn call_orbit_reject(
     message: &str,
 ) -> Result<(), RunFailure> {
     ctx.with(|ctx| {
-        let func: Function = ctx.globals().get("__orbit_reject").map_err(|e| {
-            RunFailure::JsError(Error::new(
-                code::FAILED,
-                format!("Missing __orbit_reject: {e}"),
-            ))
-        })?;
+        let func: Function = ctx
+            .globals()
+            .get("__orbit_reject")
+            .map_err(|e| RunFailure::failed(format!("Missing __orbit_reject: {e}")))?;
         match func.call::<_, ()>((id, err_code, message)) {
             Ok(()) => Ok(()),
-            Err(_) => Err(RunFailure::JsError(Error::new(
-                code::FAILED,
-                extract_caught_error(&ctx),
-            ))),
+            Err(_) => Err(RunFailure::failed(extract_caught_error(&ctx).message)),
         }
     })
 }
@@ -870,33 +1023,38 @@ fn next_timer_instant(state: &Arc<Mutex<RunState>>) -> Option<Instant> {
     st.timers.iter().map(|(at, _)| *at).min()
 }
 
-fn extract_caught_error(ctx: &Ctx<'_>) -> String {
-    thrown_from(ctx.catch()).message
+fn extract_caught_error(ctx: &Ctx<'_>) -> JsException {
+    let val = ctx.catch();
+    format_js_exception(val)
 }
 
-/// Reads a thrown JS value: an exception's message and stack, or the value
-/// itself as text.
-fn thrown_from(val: JsValue<'_>) -> Thrown {
-    let mut thrown = Thrown {
-        code: code::FAILED.to_string(),
-        message: String::new(),
-        stack: String::new(),
-    };
+fn extract_job_error(ctx: &Ctx<'_>, job_err: rquickjs::JobError) -> JsException {
+    match job_err.into_value(ctx) {
+        Ok(val) => format_js_exception(val),
+        Err(e) => JsException {
+            message: format!("Script job error: {e}"),
+            stack: String::new(),
+        },
+    }
+}
+
+fn format_js_exception(val: JsValue<'_>) -> JsException {
     if let Some(exc) = val.as_exception() {
-        thrown.message = exc.message().unwrap_or_default();
-        thrown.stack = exc.stack().unwrap_or_default();
-        if thrown.message.is_empty() {
-            thrown.message = thrown.stack.clone();
-        }
-        if !thrown.message.is_empty() {
-            return thrown;
+        let msg = exc.message().unwrap_or_default();
+        let stack = exc.stack().unwrap_or_default();
+        let message = if msg.is_empty() { stack.clone() } else { msg };
+        if !message.is_empty() {
+            return JsException { message, stack };
         }
     }
-    thrown.message = match val.as_string().map(|s| s.to_string()) {
-        Some(Ok(text)) => text,
-        _ => format!("{val:?}"),
+    let message = match val.as_string().and_then(|s| s.to_string().ok()) {
+        Some(s) => s,
+        None => format!("{val:?}"),
     };
-    thrown
+    JsException {
+        message,
+        stack: String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -968,7 +1126,8 @@ mod tests {
                         }),
                     ),
                     "wait" | "type" | "select" | "hover" | "cdp" | "cookies" | "pdf"
-                    | "set_audio_muted" | "network" | "task" | "release" | "hand_off" => Reply::ok(
+                    | "set_audio_muted" | "network" | "task" | "release" | "hand_off"
+                    | "take_over" => Reply::ok(
                         req.id,
                         json!({
                             "method": req.method,
@@ -1190,31 +1349,55 @@ mod tests {
 
         let err = run("undefinedThing.foo()");
         assert_eq!(err.code, code::FAILED);
-        assert_eq!(
-            err.message,
-            "undefinedThing is not defined (script line 1:1: undefinedThing.foo())"
+        assert!(
+            err.message.starts_with("undefinedThing is not defined"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("at script line 1: undefinedThing.foo()"),
+            "{}",
+            err.message
         );
 
         let err = run("const n = 1;\nawait orbit.eval(n)");
-        assert_eq!(
-            err.message,
-            "orbit.eval is not a function (script line 2:7: await orbit.eval(n))"
+        assert!(
+            err.message.starts_with("orbit.eval is not a function"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("at script line 2: await orbit.eval(n)"),
+            "{}",
+            err.message
         );
 
         let err = run("const x =\n  2;\nfunction f() {\n  return missing.y;\n}\nf()");
         assert!(
+            err.message.starts_with("missing is not defined"),
+            "{}",
             err.message
-                .starts_with("missing is not defined (script line 4:"),
+        );
+        assert!(
+            err.message.contains("at script line 4: return missing.y;"),
             "{}",
             err.message
         );
 
         let err = run("let ok = 1;\nfoo(;");
-        assert!(err.message.contains("(script line 2:"), "{}", err.message);
+        assert!(
+            err.message.contains("at script line 2: foo(;"),
+            "{}",
+            err.message
+        );
 
         let err = run("throw new Error('boom')");
+        assert!(err.message.starts_with("boom"), "{}", err.message);
         assert!(
-            err.message.starts_with("boom (script line 1:"),
+            err.message
+                .contains("at script line 1: throw new Error('boom')"),
             "{}",
             err.message
         );
@@ -1761,6 +1944,412 @@ mod tests {
         assert_eq!(
             out.value["relRes"]["params"],
             json!({ "summary": "done", "keep": ["t42"] })
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    fn run_once(
+        mgr: &SessionManager,
+        client: &Arc<Client>,
+        code: &str,
+        timeout_ms: u64,
+    ) -> Result<ScriptOutput, Error> {
+        mgr.run(
+            client.clone(),
+            ScriptRequest {
+                code: code.into(),
+                session: None,
+                reset: false,
+                timeout_ms,
+                cancel: None,
+            },
+        )
+    }
+
+    #[test]
+    fn wrap_script_puts_the_script_after_its_prefix_lines() {
+        let wrapped = wrap_script("MARK");
+        assert_eq!(
+            wrapped.lines().position(|line| line == "MARK"),
+            Some(wrap_header_lines())
+        );
+    }
+
+    #[test]
+    fn a_throw_names_its_line_and_the_calls_that_finished() {
+        let (_folder, client, server) = connect_mock("err-context");
+        let mgr = SessionManager::new();
+
+        let err = run_once(
+            &mgr,
+            &client,
+            "const p = await orbit.open(\"https://example.com\");\n\
+             const s = await p.snapshot();\n\
+             await p.click(findRef(s, \"Sign in\"));\n\
+             if (s.length > 0) {\n\
+             \x20 throw new Error(\"no results\");\n\
+             }",
+            5_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, code::FAILED);
+        assert!(err.message.starts_with("no results"), "{}", err.message);
+        assert!(
+            err.message
+                .contains("at script line 5: throw new Error(\"no results\");"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains(
+                "orbit calls completed before the failure: 3 (open (line 1), snapshot (line 2), click (line 3))"
+            ),
+            "{}",
+            err.message
+        );
+
+        // A syntax error names its line too.
+        let err = run_once(&mgr, &client, "const a = 1;\nconst b = ;\n", 5_000).unwrap_err();
+        assert!(
+            err.message.contains("at script line 2: const b = ;"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("orbit calls completed before the failure: 0"),
+            "{}",
+            err.message
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_orbit_call_keeps_its_code_and_names_the_line_that_made_it() {
+        let (_folder, client, server) = connect_mock("err-call-line");
+        let mgr = SessionManager::new();
+
+        let err = run_once(
+            &mgr,
+            &client,
+            "const a = await orbit.call(\"echo\", { n: 1 });\n\
+             // a comment, then a helper\n\
+             async function step() { return orbit.call(\"fail_stopped\", {}); }\n\
+             await step();",
+            5_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, code::STOPPED);
+        assert!(
+            err.message.starts_with("The person closed the window."),
+            "{}",
+            err.message
+        );
+        // The innermost script frame: the helper's line.
+        assert!(
+            err.message
+                .contains("at script line 3: async function step()"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("completed before the failure: 1 (echo (line 1))"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("orbit calls failed: fail_stopped (line 3)"),
+            "{}",
+            err.message
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_timeout_names_where_the_script_was() {
+        let (_folder, client, server) = connect_mock("err-timeout");
+        let mgr = SessionManager::new();
+
+        // Waiting outside any call.
+        let err = run_once(
+            &mgr,
+            &client,
+            "await orbit.call(\"echo\", {});\nawait sleep(5000);",
+            200,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.starts_with("Script timed out after 200 ms"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("completed before the failure: 1 (echo (line 1))"),
+            "{}",
+            err.message
+        );
+
+        // Waiting on a call (last: the mock answers nothing else meanwhile).
+        let err = run_once(
+            &mgr,
+            &client,
+            "await orbit.call(\"echo\", {});\nawait orbit.call(\"slow_echo\", { ms: 1500 });",
+            300,
+        )
+        .unwrap_err();
+        // The call's own wait ends with the script's deadline, so the error is
+        // either the call's or the timeout's; both name the line.
+        assert!(err.message.contains("slow_echo"), "{}", err.message);
+        assert!(
+            err.message
+                .contains("script line 2: await orbit.call(\"slow_echo\""),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("completed before the failure: 1 (echo (line 1))"),
+            "{}",
+            err.message
+        );
+
+        // A busy loop is interrupted where it spins.
+        let err = run_once(
+            &mgr,
+            &client,
+            "let i = 0;\nwhile (true) {\n  i = Math.max(i, 1) + 1;\n}",
+            200,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.starts_with("Script timed out"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("near script line 3: i = Math.max(i, 1) + 1;"),
+            "{}",
+            err.message
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn failure_descriptions_stay_bounded() {
+        let calls: Vec<CallRecord> = (0..500)
+            .map(|id| CallRecord {
+                id,
+                method: format!("method_{id}"),
+                line: Some(1),
+                outcome: match id % 3 {
+                    0 => CallOutcome::Done,
+                    1 => CallOutcome::Failed,
+                    _ => CallOutcome::Pending,
+                },
+            })
+            .collect();
+        let source = format!("{}\n", "x".repeat(50_000));
+        let message = "m".repeat(50_000);
+        let described = describe_failure(&message, false, &source, &source, "", "f.js", &calls);
+        assert!(described.len() < 6_000, "{} bytes", described.len());
+        assert!(described.contains("completed before the failure: 167 (...155 earlier, "));
+        assert!(described.contains("at script line 1: xxx"));
+        assert!(described.contains("method_498"));
+        assert!(!described.contains("method_0 ("));
+    }
+
+    #[test]
+    fn script_line_reads_the_innermost_frame_of_this_run_only() {
+        let trace =
+            "Error: x\n    at helper (<script#12>:9:3)\n    at <anonymous> (<script#1>:7:5)\n";
+        let frame_line = |file: &str| {
+            located::first_script_frame_in(trace, file)
+                .and_then(|(line, _)| line.checked_sub(wrap_header_lines()))
+        };
+        assert_eq!(frame_line("<script#1>"), Some(3));
+        assert_eq!(frame_line("<script#12>"), Some(5));
+        assert_eq!(frame_line("<script#2>"), None);
+    }
+
+    #[test]
+    fn a_huge_return_value_is_cut_with_a_note() {
+        let (_folder, client, server) = connect_mock("big-return");
+        let mgr = SessionManager::new();
+
+        let out = run_once(&mgr, &client, "'x'.repeat(100000)", 5_000).unwrap();
+        let text = out.value.as_str().unwrap();
+        assert!(
+            text.len() < crate::script::MAX_RETURN_BYTES + 512,
+            "{} bytes",
+            text.len()
+        );
+        assert!(
+            text.contains("100002 bytes of JSON"),
+            "{}",
+            &text[text.len() - 300..]
+        );
+        assert!(
+            text.contains("Filter, slice or summarize inside the script"),
+            "{}",
+            &text[text.len() - 300..]
+        );
+
+        let out = run_once(&mgr, &client, "[1, 2, 3]", 5_000).unwrap();
+        assert_eq!(out.value, json!([1, 2, 3]));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn multi_run_error_in_run_1_helper_attributes_to_run_2_line() {
+        let (_folder, client, server) = connect_mock("multi-run-err");
+        let mgr = SessionManager::new();
+        let run = |code: &str| {
+            mgr.run(
+                client.clone(),
+                ScriptRequest {
+                    code: code.into(),
+                    session: Some("multi-run-err".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+        };
+
+        // Run 1 defines a helper function that throws on line 2 of run 1.
+        run("function helperBoom() {\n  throw new Error(\"boom from helper\");\n}").unwrap();
+
+        // Run 2 calls that helper on line 2 of run 2.
+        let err = run("const ok = 1;\nhelperBoom();").unwrap_err();
+        assert_eq!(err.code, code::FAILED);
+        assert!(
+            err.message.starts_with("boom from helper"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("at script line 2: helperBoom();"),
+            "expected run 2's line, got: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("throw new Error"),
+            "must not attribute to run 1's source: {}",
+            err.message
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn page_ref_actions_forward_tab_id() {
+        let (_folder, client, server) = connect_mock("page-tab-id");
+        let mgr = SessionManager::new();
+
+        let out = run_once(
+            &mgr,
+            &client,
+            r#"
+                const p = orbit.page("t42");
+                const clicked = await p.click("e1");
+                const typedFocused = await p.type("hello");
+                const typedRef = await p.type("e2", "world");
+                const selected = await p.select("e3", ["a", "b"]);
+                const hovered = await p.hover("e4");
+                return { clicked, typedFocused, typedRef, selected, hovered };
+            "#,
+            5_000,
+        )
+        .unwrap();
+
+        assert_eq!(out.value["clicked"]["clicked"]["tab"], "t42");
+        assert_eq!(out.value["clicked"]["clicked"]["ref"], "e1");
+        assert_eq!(out.value["typedFocused"]["params"]["tab"], "t42");
+        assert_eq!(out.value["typedFocused"]["params"]["text"], "hello");
+        assert_eq!(out.value["typedRef"]["params"]["tab"], "t42");
+        assert_eq!(out.value["typedRef"]["params"]["ref"], "e2");
+        assert_eq!(out.value["typedRef"]["params"]["text"], "world");
+        assert_eq!(out.value["selected"]["params"]["tab"], "t42");
+        assert_eq!(out.value["selected"]["params"]["ref"], "e3");
+        assert_eq!(out.value["hovered"]["params"]["tab"], "t42");
+        assert_eq!(out.value["hovered"]["params"]["ref"], "e4");
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn orbit_take_over_forwards_window_space_and_tab_ids() {
+        let (_folder, client, server) = connect_mock("take-over-ids");
+        let mgr = SessionManager::new();
+
+        let out = run_once(
+            &mgr,
+            &client,
+            r#"
+                const legacy = await orbit.takeOver("need auth", "Work");
+                const withOpts = await orbit.takeOver("need auth", {
+                    space: "Work",
+                    window_id: "w2",
+                    space_id: "s3",
+                    tab_id: "t4",
+                });
+                const objOnly = await orbit.takeOver({
+                    reason: "inspect tab",
+                    window_id: "w5",
+                    space_id: "s6",
+                    tab_id: "t7",
+                });
+                return { legacy, withOpts, objOnly };
+            "#,
+            5_000,
+        )
+        .unwrap();
+
+        assert_eq!(
+            out.value["legacy"]["params"],
+            json!({ "reason": "need auth", "space": "Work" })
+        );
+        assert_eq!(
+            out.value["withOpts"]["params"],
+            json!({
+                "reason": "need auth",
+                "space": "Work",
+                "window_id": "w2",
+                "space_id": "s3",
+                "tab_id": "t4",
+            })
+        );
+        assert_eq!(
+            out.value["objOnly"]["params"],
+            json!({
+                "reason": "inspect tab",
+                "window_id": "w5",
+                "space_id": "s6",
+                "tab_id": "t7",
+            })
         );
 
         mgr.close_all();

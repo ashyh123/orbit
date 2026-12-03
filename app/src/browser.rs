@@ -100,7 +100,8 @@ pub fn space_names(cx: &App) -> Vec<(u64, String)> {
 
 /// The page a new window or tab opens on: the chosen search engine's.
 fn home_url() -> String {
-    crate::settings::current().engine().home_url().to_string()
+    crate::dev::var("ORBIT_DEV_HOME")
+        .unwrap_or_else(|_| crate::settings::current().engine().home_url().to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2601,8 +2602,9 @@ impl BrowserWindow {
     /// color and profile. Nothing is made until that is answered.
     fn new_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Not while this window is handling the key or click that asked.
-        cx.defer_in(window, |this, window, cx| {
-            this.open_space_dialog(false, true, window, cx)
+        let takes_keyboard = !crate::launch_in_background();
+        cx.defer_in(window, move |this, window, cx| {
+            this.open_space_dialog(false, takes_keyboard, window, cx)
         });
     }
 

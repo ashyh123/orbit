@@ -410,7 +410,11 @@ impl SpaceDialog {
         // name: that is for whoever presses it, to type in.
         window.focus(&self.focus, cx);
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() && !this.picking_file {
+            if !window.is_window_active()
+                && !this.picking_file
+                && !crate::launch_in_background()
+                && !(this.mode == Mode::New && crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some())
+            {
                 this.close(true, cx);
             }
         });
@@ -492,6 +496,15 @@ impl SpaceDialog {
     fn close_popover(&mut self, cx: &mut Context<Self>) -> bool {
         cx.notify();
         self.popover.take().is_some()
+    }
+
+    /// Dev tool: fills the dialog in with test values.
+    fn fill_dev_defaults(&mut self, cx: &mut Context<Self>) {
+        self.name
+            .update(cx, |name, cx| name.set_text("Work", false, cx));
+        self.set_icon("briefcase".into(), cx);
+        let theme = theme_presets().remove(4);
+        self.set_theme(theme, cx);
     }
 
     /// A popover: a small card of the space's color, hung under the button
@@ -2100,6 +2113,7 @@ impl BrowserWindow {
         if editing {
             self.check_extensions_reach(window, cx);
         }
+        let takes_keyboard = takes_keyboard && !crate::launch_in_background();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(window.bounds())),
             titlebar: None,
@@ -2230,7 +2244,12 @@ impl BrowserWindow {
             cx.background_executor()
                 .timer(Duration::from_secs_f32(LEAVE + 0.3))
                 .await;
-            cx.update(|cx| close_overlay(window.into(), cx));
+            cx.update(|cx| {
+                let handle: gpui::AnyWindowHandle = window.into();
+                if cx.windows().contains(&handle) {
+                    close_overlay(handle, cx);
+                }
+            });
         })
         .detach();
     }
@@ -2291,6 +2310,23 @@ impl BrowserWindow {
         }
     }
 
+    /// Dev tool: fills the dialog in and confirms it immediately without
+    /// the demo sleep. Idempotent when the dialog is already answered.
+    pub(super) fn dev_answer_space_dialog_now(&mut self, cx: &mut Context<Self>) {
+        let Some(window) = self.space_dialog.as_ref().map(|open| open.window) else {
+            return;
+        };
+        window
+            .update(cx, |dialog, _, cx| {
+                if dialog.done {
+                    return;
+                }
+                dialog.fill_dev_defaults(cx);
+                dialog.confirm(cx);
+            })
+            .ok();
+    }
+
     /// Dev tool: fills the dialog in and answers it, as someone would, to
     /// check that a space comes of it. ORBIT_DEV_NEW_SPACE=create.
     pub(super) fn dev_answer_space_dialog(&mut self, cx: &mut Context<Self>) {
@@ -2302,16 +2338,19 @@ impl BrowserWindow {
             cx.background_executor().timer(pause).await;
             window
                 .update(cx, |dialog, _, cx| {
-                    dialog
-                        .name
-                        .update(cx, |name, cx| name.set_text("Work", false, cx));
-                    dialog.set_icon("briefcase".into(), cx);
-                    let theme = theme_presets().remove(4);
-                    dialog.set_theme(theme, cx);
+                    if !dialog.done {
+                        dialog.fill_dev_defaults(cx);
+                    }
                 })
                 .ok();
             cx.background_executor().timer(pause).await;
-            window.update(cx, |dialog, _, cx| dialog.confirm(cx)).ok();
+            window
+                .update(cx, |dialog, _, cx| {
+                    if !dialog.done {
+                        dialog.confirm(cx);
+                    }
+                })
+                .ok();
         })
         .detach();
     }
