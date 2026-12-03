@@ -13,6 +13,7 @@
 //!    run loop; see [`pump`] for why it cannot live on gpui's executor.
 
 mod adblock;
+pub use adblock::set_adblock_custom_rules_path;
 pub mod capture;
 mod copy;
 pub mod devtools_ffi;

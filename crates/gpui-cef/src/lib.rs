@@ -60,8 +60,9 @@ pub use page::{
 };
 pub use panics::guard;
 pub use platform::{
-    engine_version, floats_videos, init, profile_ready, saves_passwords, EphemeralStore,
-    OsrFrameHandle, RendererBridge, Runtime, TakeOverOverlay, Webview,
+    engine_version, floats_videos, init, profile_ready, saves_passwords,
+    set_adblock_custom_rules_path, EphemeralStore, OsrFrameHandle, RendererBridge, Runtime,
+    TakeOverOverlay, Webview,
 };
 
 /// Whether a page may go to an address: see

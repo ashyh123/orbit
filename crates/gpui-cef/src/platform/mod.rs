@@ -12,7 +12,7 @@ mod imp;
 #[path = "unsupported.rs"]
 mod imp;
 
-pub use imp::{init, EphemeralStore, Runtime, Webview};
+pub use imp::{init, set_adblock_custom_rules_path, EphemeralStore, Runtime, Webview};
 
 #[cfg(target_os = "macos")]
 pub use imp::capture::OsrFrameHandle;

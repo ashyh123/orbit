@@ -12,10 +12,12 @@ and can be toggled off in Settings).
 ## What is built
 
 - **The `orbit` CLI & MCP server** (`crates/orbit-agent/`):
-  - `orbit mcp`: MCP server over stdio (`initialize`, `tools/list`,
+  - `orbit mcp [--slim]`: MCP server over stdio (`initialize`, `tools/list`,
     `tools/call`, `ping`, `notifications/cancelled` with end-to-end
     cancellation propagation into `agent.sock` and QuickJS-NG scripts) exposing
-    43 tools plus server instructions;
+    43 tools plus server instructions (`--slim` exposes the 7-tool Script-First
+    surface to cut initial `tools/list` schema overhead by >70% while still
+    accepting all 43 tools in `tools/call` and `script`);
   - `orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
     runs programmable JavaScript workflows in the embedded QuickJS-NG
     (`rquickjs`) runtime;
@@ -26,9 +28,12 @@ and can be toggled off in Settings).
   - `orbit install-cli [--path <dest>] [--uninstall] [--json]`: symlinks
     `orbit` into `/usr/local/bin` or `~/.local/bin` (also exposed in
     Settings › Agents);
-  - `orbit setup-mcp [--client <name>] [--command <path>] [--dry-run] [--uninstall] [--json]`:
+  - `orbit setup-mcp [--client <name>] [--command <path>] [--slim | --full] [--dry-run] [--uninstall] [--json]`:
     auto-detects and configures Claude Code, Cursor, Antigravity, Codex, Gemini
-    CLI, and Windsurf with `.bak` backups;
+    CLI, and Windsurf with `.bak` backups (defaults to `["mcp", "--slim"]`; pass
+    `--full` for all 43 tools);
+  - `orbit audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]`:
+    inspects `<profile>/agent-audit.jsonl` (`0600`, size-rotated, redacted);
   - `orbit skill [--json]` and `orbit install-skill [--dir <path>] [--client <claude|agents|codex|all>] [--uninstall] [--json]`:
     outputs or installs the built-in `orbit-browser` `SKILL.md`;
   - `orbit doctor [--json]` and `orbit status [--json]`: checks CLI/PATH,

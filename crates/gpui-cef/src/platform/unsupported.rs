@@ -388,6 +388,9 @@ impl Webview {
     }
 }
 
+/// Not supported on this backend.
+pub fn set_adblock_custom_rules_path(_path: std::path::PathBuf) {}
+
 /// Stub for unsupported platforms matching the macOS `TakeOverOverlay` API.
 pub struct TakeOverOverlay {
     _never: (),

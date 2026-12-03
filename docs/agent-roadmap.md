@@ -108,7 +108,7 @@
 - [ ] **`Cmd+K` Clean Markdown + Live MCP Pinned Resource（`orbit://context/pinned`）**：
   - 零 AI 锁定的极速上下文工作流：从 `Cmd+K` 或右键菜单一键 **(a) 复制为精简 Markdown**、**(b) 将当前标签页或选中元素 Pin 为随 `dirty_epoch` 自动刷新的实时 MCP 资源（`orbit://context/pinned`）**、**(c) 在当前页直接运行 QuickJS Skill**。
 - [x] **Native `adblock-rust` in CEF**：
-  - 在 `crates/gpui-cef` 的 `CefResourceRequestHandler::on_before_resource_load`（CEF IO 线程）中原生嵌入 Brave `adblock-rust` 引擎，绕过 `localhost` / `127.0.0.1` / `chrome-extension://` / `orbit://`，并支持全局设置与按 Space 开关（`space(action="set_adblock")`）。
+  - 在 `crates/gpui-cef` 的 `CefResourceRequestHandler::on_before_resource_load`（CEF IO 线程）中原生嵌入 Brave `adblock-rust` 引擎，绕过 `localhost` / `127.0.0.1` / `chrome-extension://` / `orbit://`，支持 `orbit://settings` 全局开关、`<profile>/adblock-rules.txt` 离线自定义规则及按 Space 开关（`space(action="set_adblock")`）。
   - 既填补 Chromium 158 下 MV2 uBlock Origin 退场的空白，也大幅降低 Agent 面对的 DOM 噪音与弹窗遮挡失败率。
 - [ ] **0.13ms Native Keyboard Hint-Mode + Local Site Boosts**：
   - 复用 `agent_renderer.js` 的 0.13ms 交互元素几何引擎，提供零扩展延迟的 Vimium/SigmaOS 风格键盘提示导航（如 `Cmd+Shift+F`）。
@@ -116,4 +116,19 @@
 - [ ] **Arc-Refugee Space Rules + 24h Auto-Archive + Tab Suspension**：
   - 扩展 `links.rs` 支持站内点击按 URL 规则自动路由至目标 Space（Air Traffic Control）。
   - 支持未固定标签页 24h 自动归档 / SigmaOS 风格 "Mark Done"。
-  - 引入后台标签页自动休眠机制（扩展 `idle.rs`），进一步压低 10-site 场景下的内存占用向 Safari 靠拢。
+  - [x] 引入 Space 级自动休眠机制（`idle.rs`），后台闲置 Space 自动释放渲染内存，支持 `receipt.woke_from_sleep` 提示。
+
+---
+
+## v0.3.0 已落地与后续版本聚焦（v0.4.0 → v0.5.0）
+
+- **v0.3.0 已落地能力**：
+  - [x] 统一无限制 Space 模型 + opt-in `allowed_domains` / `read_only` 护栏（43 工具 `Effect` 分类）
+  - [x] `snapshot(compact, fold_lists, max_bytes)` 列表折叠与 Token 压缩
+  - [x] 本地 `0600` JSONL 审计日志（`agent-audit.jsonl` + `orbit audit` CLI）
+  - [x] 5 个原生控制工具（`space`、`split`、`pins`、`history`、`extensions`）+ 扩展 `downloads`
+  - [x] CEF IO 线程原生 `adblock-rust` + `orbit://settings` 开关 + `<profile>/adblock-rules.txt` 离线自定义规则
+  - [x] `orbit mcp --slim`（7 工具 Script-First 模式，`orbit setup-mcp` 默认启用，首轮 Schema 开销降低 >70%）
+- **v0.4.0（主力日用闭环）**：Adblock v2（EasyList/EasyPrivacy 本地规则包、侧边栏/地址栏计数与 Cosmetic 隐藏）、侧边栏 Space 活跃 Agent 徽标 + 轻量审计抽屉、H.264/AAC/HEVC CEF 构建 + Apple Developer ID 签名/公证与 Sparkle 自动更新、1Password/Bitwarden 密码扩展零 glitch 打磨。
+- **v0.5.0（原生 Agent 护城河）**：`orbit.watch` 事件驱动唤醒、`orbit record` → 5ms QuickJS Skill、WebMCP（`document.modelContext`）桥接、`Cmd+K` Clean Markdown + `orbit://context/pinned`、Arc 风格 URL 自动路由与 24h 自动归档。
+- **明确反目标（不做）**：不内置任何 AI 模型/聊天/订阅；不继续平铺膨胀 MCP 工具；现阶段不做 Windows/Linux 移植；不做云账号同步服务端；不卷无头云爬虫赛道。

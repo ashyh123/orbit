@@ -500,6 +500,9 @@ fn finish_launch(
     activate: bool,
     cx: &mut App,
 ) {
+    if let Some(dir) = crate::prefs::profile_dir() {
+        gpui_cef::set_adblock_custom_rules_path(dir.join("adblock-rules.txt"));
+    }
     match cef.start(cx) {
         Ok(()) => {}
         // Orbit is running, and has what this launch was given.

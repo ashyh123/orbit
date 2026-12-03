@@ -23,7 +23,8 @@ Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents c
 
 ### 1. Execution Surface
 - **Default for any multi-step work: one `script` call (MCP) or `orbit run --session <id>` (CLI)**: Execute open, act, wait, and snapshot in **one call** without LLM round-trips; branch with `if`/loops on what the page shows instead of returning to you between steps. The `script` tool description lists the full SDK as TypeScript declarations. Persistent sessions keep top-level bindings and `Page` handles across invocations; clean up with `orbit session close <id>`. A failure names the script line and the Orbit calls that completed first, so fix that line and rerun. Return only what you need: results over 32 KB of JSON are cut off.
-- **Single `orbit mcp` tools (43)**: For exploring — a first look at an unknown page, or when the next step truly depends on seeing a screenshot or snapshot first. Once you know the page, switch back to `script`.
+- **Single `orbit mcp` tools (43 full / 7 `--slim`)**: `orbit setup-mcp` defaults to `--slim` (`script`, `open`, `snapshot`, `read`, `hand_off`, `wait_for_control`, `release` — cutting `tools/list` schema overhead by >70% while `script` retains full SDK access). For exploring an unknown page, take a `snapshot` (pass `{ compact: true }` on list-heavy pages to fold repeating rows/cards); once you know the page, switch back to `script`.
+- **`orbit audit [--tail N] [--since 1h] [--tool <name>] [--json]`**: Inspect the local `0600` redacted JSONL agent audit log (`<profile>/agent-audit.jsonl`).
 - **`orbit call <tool> '{...}'`**: One-off CLI invocation for a single tool without MCP or a script file.
 
 ### 2. Profile & Space Model

@@ -6032,6 +6032,20 @@ impl BrowserWindow {
         }
         cx.notify();
     }
+
+    pub(crate) fn apply_global_adblock(&self, cx: &App) {
+        let global_enabled = crate::settings::current().adblock;
+        for space in &self.spaces {
+            if self.space_adblock.contains_key(&space.id) {
+                continue;
+            }
+            for tab in space.tabs.iter().chain(space.favorites.iter()) {
+                if let Some(webview) = &tab.webview {
+                    webview.read(cx).set_adblock_enabled(global_enabled);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

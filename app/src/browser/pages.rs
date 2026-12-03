@@ -242,6 +242,14 @@ fn apply_privacy(cx: &App) {
     eval_in_core(&format!("window.__orbitPrivacy?.({wanted})"), cx);
 }
 
+fn apply_global_adblock(cx: &App) {
+    for window in cx.windows() {
+        if let Some(handle) = window.downcast::<crate::browser::BrowserWindow>() {
+            let _ = handle.read_with(cx, |this, cx| this.apply_global_adblock(cx));
+        }
+    }
+}
+
 /// The hidden page is up: what had to wait for it can go ahead.
 fn on_core_ready(cx: &mut App) {
     apply_privacy(cx);
@@ -619,6 +627,9 @@ fn change_setting(request: &Value, cx: &mut App) {
             if key == "agents" {
                 crate::agent::apply_setting(cx);
             }
+            if key == "adblock" {
+                apply_global_adblock(cx);
+            }
             send_settings(None, cx);
         }
         Err(error) => send_settings(Some(error), cx),
@@ -831,6 +842,7 @@ fn finish_import(imported: sync::Imported, cx: &mut App) {
     }
     settings::set(imported.settings);
     apply_privacy(cx);
+    apply_global_adblock(cx);
     send_settings(None, cx);
     let sync::Imported {
         spaces, favorites, ..

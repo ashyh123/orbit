@@ -1,8 +1,11 @@
 //! Native `adblock-rust` network request filtering for CEF's IO thread.
 
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, OnceLock,
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
 };
 
 use adblock::{lists::ParseOptions, request::Request, Engine, FilterSet};
@@ -54,12 +57,34 @@ impl AdblockControl {
     }
 }
 
-/// Shared, immutable adblock engine initialized once from the bundled ruleset.
+static CUSTOM_RULES_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Registers an optional local filter-list file (e.g. `<profile>/adblock-rules.txt`)
+/// to merge with the bundled ruleset when the global adblock engine initializes.
+pub fn set_adblock_custom_rules_path(path: PathBuf) {
+    let _ = CUSTOM_RULES_PATH.set(path);
+}
+
+fn build_filter_set(bundled: &str, custom: Option<&str>) -> FilterSet {
+    let mut set = FilterSet::new(false);
+    set.add_filter_list(bundled.to_string(), ParseOptions::default());
+    if let Some(extra) = custom {
+        if !extra.trim().is_empty() {
+            set.add_filter_list(extra.to_string(), ParseOptions::default());
+        }
+    }
+    set
+}
+
+/// Shared, immutable adblock engine initialized once from the bundled ruleset
+/// plus any optional offline custom rules file.
 fn global_engine() -> &'static Arc<Engine> {
     static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
     ENGINE.get_or_init(|| {
-        let mut set = FilterSet::new(false);
-        set.add_filter_list(BUNDLED_RULES.to_string(), ParseOptions::default());
+        let custom = CUSTOM_RULES_PATH
+            .get()
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        let set = build_filter_set(BUNDLED_RULES, custom.as_deref());
         Arc::new(Engine::new_with_filter_set(set))
     })
 }
@@ -317,5 +342,27 @@ mod tests {
             p95_us < max_allowed_us,
             "p95 matching latency {p95_us:.2}µs exceeded {max_allowed_us:.0}µs"
         );
+    }
+
+    #[test]
+    fn custom_rules_merge_with_bundled_rules() {
+        let set = build_filter_set(BUNDLED_RULES, Some("||custom-tracker.example^\n"));
+        let engine = Engine::new_with_filter_set(set);
+        let custom_req = Request::new(
+            "https://custom-tracker.example/pixel.js",
+            "https://example.com/",
+            "script",
+            "GET",
+        )
+        .unwrap();
+        assert!(engine.check_network_request(&custom_req).should_block());
+        let bundled_req = Request::new(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com/",
+            "script",
+            "GET",
+        )
+        .unwrap();
+        assert!(engine.check_network_request(&bundled_req).should_block());
     }
 }

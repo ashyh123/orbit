@@ -571,6 +571,21 @@ def check_agent_tools_list_parity(ctx: VerifyContext) -> None:
         extra = sorted(actual - expected)
         raise CheckFailed(f"MCP tools/list parity mismatch: missing={missing} extra={extra}")
 
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+    with McpClient([str(ctx.cli_bin), "mcp", "--slim"], env=cli_env) as slim_mcp:
+        slim_mcp.initialize(client_name="orbit-verify-slim")
+        slim_tools = slim_mcp.list_tools()
+        slim_names = {t["name"] for t in slim_tools if isinstance(t, dict) and "name" in t}
+        expected_slim = {"script", "open", "snapshot", "read", "hand_off", "wait_for_control", "release"}
+        if slim_names != expected_slim:
+            raise CheckFailed(f"MCP --slim tools/list mismatch: got {sorted(slim_names)}")
+        slim_bytes = len(json.dumps({"tools": slim_tools}).encode("utf-8"))
+        if slim_bytes >= 15000:
+            raise CheckFailed(f"MCP --slim tools/list payload too large: {slim_bytes}B")
+        res = slim_mcp.call_tool("script", {"code": "1 + 2"})[0]
+        if "3" not in require_ok(res, "slim script"):
+            raise CheckFailed(f"Unexpected slim script output: {res!r}")
+
 
 def check_agent_core_interaction(ctx: VerifyContext) -> None:
     ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
