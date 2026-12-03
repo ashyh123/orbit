@@ -51,7 +51,7 @@ from agent_harness_pkg import (  # noqa: E402
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Orbit Agent E2E verification harness")
-    parser.add_argument("--mode", choices=["verify", "test"], default="verify")
+    parser.add_argument("--mode", choices=["verify"], default="verify")
     parser.add_argument("--bundle", type=pathlib.Path, default=DEFAULT_BUNDLE)
     parser.add_argument("--out", type=str, default=None)
     parser.add_argument("--keep-scratch", action="store_true")

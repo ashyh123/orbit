@@ -7,29 +7,31 @@ import os
 import pathlib
 import re
 import shutil
-import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from typing import Any, BinaryIO
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _harness_common import (  # noqa: E402
+    PROXY_ENV_VARS,
+    clean_proxy_env,
+    end_process_group,
+    poll_until,
+)
+
 ROOT = SCRIPTS_DIR.parent
 SUPPORT_DIR = pathlib.Path("Library/Application Support/Orbit Browser")
 DEFAULT_BUNDLE = ROOT / "target/bundle/orbit-browser.app"
 
 _TAB_ID_RE = re.compile(r"\b((?:w\d+-)?t\d+)\b")
-_PROXY_ENV_VARS = (
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-)
+_PROXY_ENV_VARS = PROXY_ENV_VARS
+_end_process_group = end_process_group
 
 
 class CheckFailed(Exception):
@@ -38,32 +40,6 @@ class CheckFailed(Exception):
 
 class HarnessError(Exception):
     """Raised on startup or infrastructure failure (exit code 2)."""
-
-
-def _end_process_group(proc: subprocess.Popen[Any] | None, grace: float = 3.0) -> None:
-    if proc is None:
-        return
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        return
-    if proc.poll() is None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            pass
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 class McpClient:
@@ -380,7 +356,7 @@ class OrbitAppRunner:
         self.downloads = self.scratch / "Downloads"
         self.downloads.mkdir()
 
-        base_env = {k: v for k, v in os.environ.items() if k not in _PROXY_ENV_VARS}
+        base_env = clean_proxy_env()
         self.env = dict(
             base_env,
             HOME=str(self.home),
@@ -408,25 +384,31 @@ class OrbitAppRunner:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
+
+            def _check_ready() -> bool:
+                assert self.proc is not None
                 if self.proc.poll() is not None:
                     raise HarnessError(
                         f"Orbit exited prematurely with code {self.proc.returncode}. See {self.out_dir / 'app.log'}"
                     )
-                if self.sock_path.exists():
-                    return self
-                time.sleep(0.05)
-            raise HarnessError(
-                f"Timed out waiting {timeout}s for agent socket {self.sock_path}. See {self.out_dir / 'app.log'}"
+                return self.sock_path.exists()
+
+            poll_until(
+                _check_ready,
+                bool,
+                timeout=timeout,
+                interval=0.05,
+                label=f"agent socket {self.sock_path} (see {self.out_dir / 'app.log'})",
+                error_cls=HarnessError,
             )
+            return self
         except BaseException:
             self.stop()
             raise
 
     def cli_env(self) -> dict[str, str]:
         return dict(
-            os.environ,
+            clean_proxy_env(),
             HOME=str(self.home),
             ORBIT_DEV_AGENT_SOCKET=str(self.sock_path),
             ORBIT_DEV_CLI_SOCKET=str(self.cli_sock_path),
@@ -436,7 +418,7 @@ class OrbitAppRunner:
         return McpClient([str(self.cli), "mcp"], env=self.cli_env())
 
     def stop(self) -> None:
-        _end_process_group(self.proc)
+        end_process_group(self.proc)
         self.proc = None
         if self.log_file is not None:
             if not self.log_file.closed:

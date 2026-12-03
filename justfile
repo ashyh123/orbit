@@ -49,18 +49,18 @@ bundle:
 run: bundle
     open target/bundle/orbit-browser.app
 
-# Run the app for real and drive it over CDP. Needs a bundle. GitHub Actions CI
-# runs this automatically on PRs (optional locally when debugging macOS GUI/CEF/Agent changes).
+# Local macOS gate: run the app for real and drive it over CDP. Needs a bundle.
+# (Not run in GitHub Actions CI, which runs check, unit tests, doc, and bundle build only.)
 smoke *ARGS:
     python3 scripts/smoke_test.py "$@"
 
-# Run the lightweight Agent E2E & Space verification suite (alias for `just verify --profile quick`).
-# GitHub Actions CI runs this automatically on PRs (optional locally when debugging macOS GUI/CEF/Agent changes).
+# Local macOS gate: lightweight Agent E2E & Space verification suite (alias for `just verify --profile quick`).
+# (Not run in GitHub Actions CI.)
 test-agent *ARGS:
     python3 scripts/agent_harness.py --mode verify --profile quick "$@"
 
-# Run the lightweight Space-style verification suite (isolated or --live).
-# GitHub Actions CI runs this automatically on PRs (optional locally when debugging macOS GUI/CEF/Agent changes).
+# Local macOS gate: lightweight Space-style verification suite (isolated or --live).
+# (Not run in GitHub Actions CI.)
 verify *ARGS:
     python3 scripts/agent_harness.py --mode verify "$@"
 

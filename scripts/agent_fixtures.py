@@ -64,6 +64,209 @@ JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 TEXT_CONTENT_TYPE = "text/plain; charset=utf-8"
 
 
+# ---------------------------------------------------------------------------
+# v0.3.0 Eval Fixtures (shared with scripts/agent_eval.py)
+# ---------------------------------------------------------------------------
+
+
+def _generate_paginated_table_rows() -> list[dict[str, object]]:
+    categories = ("compute", "storage", "network", "security")
+    regions = ("us-east", "eu-west", "ap-south")
+    rows: list[dict[str, object]] = []
+    for i in range(1, 101):
+        rows.append(
+            {
+                "id": f"ROW-{i:03d}",
+                "category": categories[(i - 1) % len(categories)],
+                "region": regions[(i - 1) % len(regions)],
+                "status": "active" if (i % 5) != 0 else "paused",
+                "cost": 50 + ((i * 37) % 950),
+            }
+        )
+    return rows
+
+
+PAGINATED_TABLE_ROWS = _generate_paginated_table_rows()
+
+
+def _compute_expected_paginated_table() -> dict[str, object]:
+    matching = [
+        r for r in PAGINATED_TABLE_ROWS if r["category"] == "compute" and r["status"] == "active"
+    ]
+    highest = max(matching, key=lambda r: (int(r["cost"]), str(r["id"])))
+    return {
+        "matching_count": len(matching),
+        "total_cost": sum(int(r["cost"]) for r in matching),
+        "highest_cost_id": str(highest["id"]),
+    }
+
+
+EXPECTED_PAGINATED_TABLE = _compute_expected_paginated_table()
+DENSE_LIST_EXPECTED_ID = "ITEM-087"
+
+
+def build_paginated_table_html() -> bytes:
+    """5-page filterable table (100 rows, 20 per page) for stepwise vs PTC comparison."""
+    rows_json = json.dumps(PAGINATED_TABLE_ROWS)
+    body = f"""
+    <h1>Cloud Resource Usage (100 Rows)</h1>
+    <div id="filters">
+      <label>Category
+        <select id="category-filter" aria-label="Category Filter">
+          <option value="all">all</option>
+          <option value="compute">compute</option>
+          <option value="storage">storage</option>
+          <option value="network">network</option>
+          <option value="security">security</option>
+        </select>
+      </label>
+      <label>Status
+        <select id="status-filter" aria-label="Status Filter">
+          <option value="all">all</option>
+          <option value="active">active</option>
+          <option value="paused">paused</option>
+        </select>
+      </label>
+    </div>
+    <table id="resource-table" border="1" cellspacing="0" cellpadding="4">
+      <thead>
+        <tr><th>ID</th><th>Category</th><th>Region</th><th>Status</th><th>Cost</th></tr>
+      </thead>
+      <tbody id="table-body"></tbody>
+    </table>
+    <div id="pagination">
+      <button id="prev-page" type="button">Prev</button>
+      <span id="page-indicator">Page 1 of 5</span>
+      <button id="next-page" type="button">Next</button>
+    </div>
+    <script>
+      const ALL_ROWS = {rows_json};
+      const PAGE_SIZE = 20;
+      let currentPage = 1;
+
+      function filteredRows() {{
+        const cat = document.getElementById('category-filter').value;
+        const st = document.getElementById('status-filter').value;
+        return ALL_ROWS.filter(r =>
+          (cat === 'all' || r.category === cat) &&
+          (st === 'all' || r.status === st)
+        );
+      }}
+
+      function render() {{
+        const rows = filteredRows();
+        const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+        if (currentPage > totalPages) currentPage = totalPages;
+        const start = (currentPage - 1) * PAGE_SIZE;
+        const pageRows = rows.slice(start, start + PAGE_SIZE);
+        const tbody = document.getElementById('table-body');
+        tbody.innerHTML = pageRows.map(r =>
+          `<tr data-id="${{r.id}}" data-category="${{r.category}}" data-region="${{r.region}}" data-status="${{r.status}}" data-cost="${{r.cost}}">` +
+          `<td>${{r.id}}</td><td>${{r.category}}</td><td>${{r.region}}</td><td>${{r.status}}</td><td>${{r.cost}}</td>` +
+          `</tr>`
+        ).join('');
+        document.getElementById('page-indicator').textContent = `Page ${{currentPage}} of ${{totalPages}}`;
+        document.getElementById('prev-page').disabled = currentPage <= 1;
+        document.getElementById('next-page').disabled = currentPage >= totalPages;
+      }}
+
+      document.getElementById('category-filter').addEventListener('change', () => {{ currentPage = 1; render(); }});
+      document.getElementById('status-filter').addEventListener('change', () => {{ currentPage = 1; render(); }});
+      document.getElementById('prev-page').addEventListener('click', () => {{ if (currentPage > 1) {{ currentPage--; render(); }} }});
+      document.getElementById('next-page').addEventListener('click', () => {{
+        const totalPages = Math.max(1, Math.ceil(filteredRows().length / PAGE_SIZE));
+        if (currentPage < totalPages) {{ currentPage++; render(); }}
+      }});
+      render();
+    </script>
+    """
+    return _html_page("Paginated Table Extract", body)
+
+
+def build_dense_list_html() -> bytes:
+    """120 repetitive cards with decorative wrappers/badges for snapshot token budgeting."""
+    cards: list[str] = []
+    for i in range(1, 121):
+        item_id = f"ITEM-{i:03d}"
+        title = f"Priority Target {i:03d}" if item_id == DENSE_LIST_EXPECTED_ID else f"Standard Card {i:03d}"
+        tier = (i % 3) + 1
+        cards.append(
+            f"<div class='card-outer'><div class='card-shell'><div class='card-inner' data-item-id='{item_id}'>"
+            f"<div class='badge-row'><span class='badge'>tier-{tier}</span><span class='badge'>env-prod</span></div>"
+            f"<div class='title-wrap'><h3>{title}</h3><p class='meta'>SKU group {i % 7}</p></div>"
+            f"<div class='actions'><button type='button' class='claim-btn' data-id='{item_id}'>Claim {item_id}</button></div>"
+            f"</div></div></div>"
+        )
+    body = (
+        "<h1>Dense Card Catalog (120 Cards)</h1>"
+        "<div id='dense-status'>IDLE</div>"
+        "<div id='dense-grid'>"
+        + "\n".join(cards)
+        + """</div>
+        <script>
+          document.getElementById('dense-grid').addEventListener('click', async (ev) => {
+            const btn = ev.target.closest('.claim-btn');
+            if (!btn) return;
+            const id = btn.dataset.id;
+            const res = await fetch('/api/dense-list/select', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id })
+            });
+            const data = await res.json();
+            document.getElementById('dense-status').textContent = data.ok ? ('SELECTED:' + id) : 'SELECT_FAILED';
+          });
+        </script>
+        """
+    )
+    return _html_page("Dense List Snapshot Budget", body)
+
+
+def build_error_recovery_html() -> bytes:
+    """Fixture exercising stale_ref remount + confirm() dialog + transient 503 retry."""
+    body = """
+    <h1>Cross-Turn Error Recovery</h1>
+    <div id="mount-zone">
+      <button id="refresh-btn" type="button">Refresh List</button>
+      <button id="proceed-btn" type="button">Proceed</button>
+    </div>
+    <div id="recovery-status">IDLE</div>
+    <script>
+      function bindZone() {
+        const zone = document.getElementById('mount-zone');
+        zone.querySelector('#refresh-btn').addEventListener('click', () => {
+          zone.innerHTML =
+            '<button id="refresh-btn" type="button">Refresh List</button>' +
+            '<button id="proceed-btn" type="button">Proceed</button>';
+          document.getElementById('recovery-status').textContent = 'REMOUNTED';
+          bindZone();
+        });
+        zone.querySelector('#proceed-btn').addEventListener('click', async () => {
+          if (!window.confirm('Proceed with retryable commit?')) {
+            document.getElementById('recovery-status').textContent = 'CANCELLED';
+            return;
+          }
+          const res = await fetch('/api/recovery/commit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'commit' })
+          });
+          const data = await res.json();
+          if (res.status === 503) {
+            document.getElementById('recovery-status').textContent = 'RETRY_NEEDED';
+          } else if (res.ok && data.ok) {
+            document.getElementById('recovery-status').textContent = 'RECOVERY_COMMITTED';
+          } else {
+            document.getElementById('recovery-status').textContent = 'COMMIT_ERROR';
+          }
+        });
+      }
+      bindZone();
+    </script>
+    """
+    return _html_page("Cross-Turn Error Recovery", body)
+
+
 class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
     cross_origin_base: str = ""
 
@@ -895,12 +1098,6 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 body,
                 extra_headers=[("Set-Cookie", "orbit_secret=httponly_val; HttpOnly; Path=/")],
             )
-            return
-
-        if path == "/cookies-check":
-            cookie_val = html.escape(self.headers.get("Cookie", ""))
-            payload = json.dumps({"cookie": cookie_val}).encode("utf-8")
-            self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
         if path == "/spa-torture":

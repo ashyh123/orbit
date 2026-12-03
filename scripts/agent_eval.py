@@ -22,6 +22,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -36,13 +37,20 @@ SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from _harness_common import screen_is_locked  # noqa: E402
+from agent_fixtures import (  # noqa: E402
+    DENSE_LIST_EXPECTED_ID,
+    EXPECTED_PAGINATED_TABLE,
+    build_dense_list_html,
+    build_error_recovery_html,
+    build_paginated_table_html,
+)
 from agent_harness_pkg.client import (  # noqa: E402
     DEFAULT_BUNDLE,
     CheckFailed,
     HarnessError,
     McpClient,
     OrbitAppRunner,
-    ensure_tab,
     find_ref,
     require_ok,
     result_text,
@@ -330,6 +338,12 @@ class EvalServer:
                     name, sku, price, in_stock = _CATALOG_PAGES[path]
                     html = _render_catalog_item(name, sku, price, in_stock)
                     self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                elif path == "/tasks/paginated-table":
+                    self._send(200, build_paginated_table_html(), "text/html; charset=utf-8")
+                elif path == "/tasks/dense-list":
+                    self._send(200, build_dense_list_html(), "text/html; charset=utf-8")
+                elif path == "/tasks/error-recovery":
+                    self._send(200, build_error_recovery_html(), "text/html; charset=utf-8")
                 else:
                     self._send(404, b"not found", "text/plain; charset=utf-8")
 
@@ -411,6 +425,28 @@ class EvalServer:
                         )
                     return
 
+                if path == "/api/dense-list/select":
+                    selected_id = str(payload.get("id", "")).strip()
+                    with parent._lock:
+                        parent.state["dense_list_selected"] = selected_id
+                    self._send(200, json.dumps({"ok": True, "id": selected_id}).encode("utf-8"), "application/json")
+                    return
+
+                if path == "/api/recovery/commit":
+                    with parent._lock:
+                        attempts = int(parent.state.get("recovery_attempts", 0)) + 1
+                        parent.state["recovery_attempts"] = attempts
+                        if attempts == 1:
+                            self._send(
+                                503,
+                                json.dumps({"ok": False, "error": "transient_503", "retry": True}).encode("utf-8"),
+                                "application/json",
+                            )
+                            return
+                        parent.state["recovery_committed"] = True
+                    self._send(200, json.dumps({"ok": True, "status": "COMMITTED"}).encode("utf-8"), "application/json")
+                    return
+
                 self._send(404, b"not found", "text/plain; charset=utf-8")
 
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -425,6 +461,9 @@ class EvalServer:
                 "checkout_cart": None,
                 "checkout_order": None,
                 "deleted": False,
+                "dense_list_selected": None,
+                "recovery_attempts": 0,
+                "recovery_committed": False,
             }
 
     def url(self, path: str) -> str:
@@ -488,6 +527,35 @@ def grade_parallel_catalog_extract(_srv: EvalServer, output: Any) -> tuple[bool,
     return False, f"expected {EXPECTED_CATALOG!r}, got {parsed!r}"
 
 
+def grade_ptc_paginated_table_extract(_srv: EvalServer, output: Any) -> tuple[bool, str]:
+    parsed = output
+    if isinstance(output, str):
+        try:
+            parsed = json.loads(output)
+        except Exception as exc:
+            return False, f"invalid JSON output: {exc}"
+    if not isinstance(parsed, dict):
+        return False, f"expected JSON object, got {type(parsed).__name__}"
+    if parsed == EXPECTED_PAGINATED_TABLE:
+        return True, "paginated table extraction matches expected aggregate"
+    return False, f"expected {EXPECTED_PAGINATED_TABLE!r}, got {parsed!r}"
+
+
+def grade_dense_list_snapshot_budget(srv: EvalServer, _output: Any) -> tuple[bool, str]:
+    selected = srv.state.get("dense_list_selected")
+    if selected == DENSE_LIST_EXPECTED_ID:
+        return True, f"selected expected card {DENSE_LIST_EXPECTED_ID}"
+    return False, f"expected {DENSE_LIST_EXPECTED_ID!r}, got {selected!r}"
+
+
+def grade_cross_turn_error_recovery(srv: EvalServer, _output: Any) -> tuple[bool, str]:
+    attempts = int(srv.state.get("recovery_attempts", 0) or 0)
+    committed = bool(srv.state.get("recovery_committed"))
+    if committed and attempts >= 2:
+        return True, f"recovered and committed after {attempts} attempts"
+    return False, f"expected committed=True with attempts>=2, got committed={committed}, attempts={attempts}"
+
+
 # ---------------------------------------------------------------------------
 # Task Definitions & Scripted Reference Drivers
 # ---------------------------------------------------------------------------
@@ -510,26 +578,54 @@ class ToolCallRecord:
     is_error: bool
 
 
+_REF_RE = re.compile(r"\bref=e\d+\b")
+
+
 class TrackedMcp:
-    """Thin wrapper around McpClient that records tool call count and snapshot bytes."""
+    """Thin wrapper around McpClient that records tool call count, payload bytes, and tokens."""
 
     def __init__(self, mcp: McpClient) -> None:
         self._mcp = mcp
         self.calls: list[ToolCallRecord] = []
         self.snapshot_bytes: int = 0
+        self.snapshot_ref_count: int = 0
+        self.total_payload_bytes: int = 0
+        self.script_call_count: int = 0
+        self.error_count: int = 0
+
+    @property
+    def est_total_tokens(self) -> int:
+        return math.ceil(self.total_payload_bytes / 4)
+
+    @property
+    def est_snapshot_tokens(self) -> int:
+        return math.ceil(self.snapshot_bytes / 4)
+
+    @property
+    def bytes_per_ref(self) -> float:
+        if self.snapshot_ref_count <= 0:
+            return 0.0
+        return round(self.snapshot_bytes / self.snapshot_ref_count, 2)
 
     def call(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
         res, elapsed_ms, raw_bytes = self._mcp.call_tool(name, arguments, timeout=timeout)
+        is_err = bool(res.get("isError"))
         self.calls.append(
             ToolCallRecord(
                 tool=name,
                 latency_ms=round(elapsed_ms, 2),
                 raw_bytes=raw_bytes,
-                is_error=bool(res.get("isError")),
+                is_error=is_err,
             )
         )
+        self.total_payload_bytes += raw_bytes
         if name == "snapshot":
             self.snapshot_bytes += raw_bytes
+            self.snapshot_ref_count += len(_REF_RE.findall(result_text(res)))
+        if name == "script":
+            self.script_call_count += 1
+        if is_err:
+            self.error_count += 1
         return res
 
     def open_tab(self, url: str) -> str:
@@ -678,6 +774,82 @@ try {{
     return parsed
 
 
+def _scripted_ptc_paginated_table_extract(tmcp: TrackedMcp, srv: EvalServer) -> dict[str, Any]:
+    url = srv.url("/tasks/paginated-table")
+    code = f"""
+const page = await orbit.open({json.dumps(url)});
+try {{
+  const matches = [];
+  for (let p = 0; p < 5; p++) {{
+    const rows = await page.eval(`Array.from(document.querySelectorAll('#table-body tr')).map(tr => ({{
+      id: tr.dataset.id,
+      category: tr.dataset.category,
+      status: tr.dataset.status,
+      cost: Number(tr.dataset.cost)
+    }}))`);
+    for (const r of rows) {{
+      if (r.category === 'compute' && r.status === 'active') matches.push(r);
+    }}
+    const hasNext = await page.eval(`!document.getElementById('next-page').disabled`);
+    if (!hasNext) break;
+    await page.eval(`document.getElementById('next-page').click()`);
+  }}
+  matches.sort((a, b) => (b.cost - a.cost) || a.id.localeCompare(b.id));
+  return JSON.stringify({{
+    matching_count: matches.length,
+    total_cost: matches.reduce((s, r) => s + r.cost, 0),
+    highest_cost_id: matches[0].id
+  }});
+}} finally {{
+  await page.close().catch(() => null);
+}}
+"""
+    res = tmcp.call("script", {"code": code}, timeout=30.0)
+    txt = require_ok(res, "script ptc paginated table extract")
+    parsed = json.loads(txt)
+    if not isinstance(parsed, dict):
+        raise CheckFailed(f"Expected dict from paginated table script, got {parsed!r}")
+    return parsed
+
+
+def _scripted_dense_list_snapshot_budget(tmcp: TrackedMcp, srv: EvalServer) -> None:
+    tab = tmcp.ensure_tab(srv.url("/tasks/dense-list"))
+    snap = require_ok(tmcp.call("snapshot", {"tab": tab}), "snapshot dense list")
+    claim_ref = find_ref(snap, f"Claim {DENSE_LIST_EXPECTED_ID}", role="button")
+    require_ok(tmcp.call("click", {"tab": tab, "ref": claim_ref}), "click Claim target")
+    require_ok(
+        tmcp.call("wait", {"tab": tab, "for": "text", "value": f"SELECTED:{DENSE_LIST_EXPECTED_ID}", "timeout_ms": 5000}),
+        "wait SELECTED target",
+    )
+
+
+def _scripted_cross_turn_error_recovery(tmcp: TrackedMcp, srv: EvalServer) -> None:
+    tab = tmcp.ensure_tab(srv.url("/tasks/error-recovery"))
+    snap1 = require_ok(tmcp.call("snapshot", {"tab": tab}), "snapshot error recovery initial")
+    refresh_ref = find_ref(snap1, "Refresh List", role="button")
+    require_ok(tmcp.call("click", {"tab": tab, "ref": refresh_ref}), "click Refresh List")
+    require_ok(
+        tmcp.call("wait", {"tab": tab, "for": "text", "value": "REMOUNTED", "timeout_ms": 5000}),
+        "wait REMOUNTED",
+    )
+
+    snap2 = require_ok(tmcp.call("snapshot", {"tab": tab}), "snapshot after remount")
+    proceed_ref = find_ref(snap2, "Proceed", role="button")
+    require_ok(tmcp.call("click", {"tab": tab, "ref": proceed_ref}), "click Proceed attempt 1")
+    require_ok(tmcp.call("dialog", {"tab": tab, "accept": True}), "accept confirm dialog attempt 1")
+    require_ok(
+        tmcp.call("wait", {"tab": tab, "for": "text", "value": "RETRY_NEEDED", "timeout_ms": 5000}),
+        "wait RETRY_NEEDED",
+    )
+
+    require_ok(tmcp.call("click", {"tab": tab, "ref": proceed_ref}), "click Proceed attempt 2")
+    require_ok(tmcp.call("dialog", {"tab": tab, "accept": True}), "accept confirm dialog attempt 2")
+    require_ok(
+        tmcp.call("wait", {"tab": tab, "for": "text", "value": "RECOVERY_COMMITTED", "timeout_ms": 5000}),
+        "wait RECOVERY_COMMITTED",
+    )
+
+
 TASKS: dict[str, EvalTask] = {
     "controlled-form-wizard": EvalTask(
         task_id="controlled-form-wizard",
@@ -721,6 +893,38 @@ TASKS: dict[str, EvalTask] = {
         grader=grade_parallel_catalog_extract,
         scripted_fn=_scripted_parallel_catalog_extract,
     ),
+    "ptc-paginated-table-extract": EvalTask(
+        task_id="ptc-paginated-table-extract",
+        start_path="/tasks/paginated-table",
+        prompt=(
+            "Extract all 100 rows across the 5-page resource table, filter to category='compute' "
+            "and status='active', and write JSON to ORBIT_RESULT_FILE with keys "
+            "'matching_count', 'total_cost', and 'highest_cost_id'."
+        ),
+        grader=grade_ptc_paginated_table_extract,
+        scripted_fn=_scripted_ptc_paginated_table_extract,
+    ),
+    "dense-list-snapshot-budget": EvalTask(
+        task_id="dense-list-snapshot-budget",
+        start_path="/tasks/dense-list",
+        prompt=(
+            "Locate 'Priority Target 087' in the 120-card dense list and click its "
+            "'Claim ITEM-087' button."
+        ),
+        grader=grade_dense_list_snapshot_budget,
+        scripted_fn=_scripted_dense_list_snapshot_budget,
+    ),
+    "cross-turn-error-recovery": EvalTask(
+        task_id="cross-turn-error-recovery",
+        start_path="/tasks/error-recovery",
+        prompt=(
+            "Click 'Refresh List' (remounting controls), re-snapshot to get fresh refs, "
+            "click 'Proceed' and accept the confirm() dialog, then retry after the transient 503 "
+            "until RECOVERY_COMMITTED."
+        ),
+        grader=grade_cross_turn_error_recovery,
+        scripted_fn=_scripted_cross_turn_error_recovery,
+    ),
 }
 
 
@@ -738,6 +942,13 @@ class TrialResult:
     latency_ms: float
     tool_call_count: int
     snapshot_bytes: int
+    total_payload_bytes: int = 0
+    est_total_tokens: int = 0
+    est_snapshot_tokens: int = 0
+    script_call_count: int = 0
+    error_count: int = 0
+    snapshot_ref_count: int = 0
+    bytes_per_ref: float = 0.0
     error: str | None = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
@@ -770,7 +981,7 @@ def _run_cmd_driver(
     agent_cmd: str,
     result_file: pathlib.Path,
     timeout: float,
-) -> tuple[Any, list[ToolCallRecord], int]:
+) -> tuple[Any, list[ToolCallRecord], dict[str, Any]]:
     env = dict(
         app.cli_env(),
         ORBIT_SOCKET=str(app.sock_path),
@@ -796,6 +1007,10 @@ def _run_cmd_driver(
     output: Any = None
     tool_calls: list[ToolCallRecord] = []
     snapshot_bytes = 0
+    snapshot_ref_count = 0
+    total_payload_bytes: int | None = None
+    script_call_count: int | None = None
+    error_count: int | None = None
     if result_file.exists():
         raw_text = result_file.read_text(encoding="utf-8").strip()
         if raw_text:
@@ -804,6 +1019,13 @@ def _run_cmd_driver(
                 meta = output.pop("_eval_meta")
                 if isinstance(meta, dict):
                     snapshot_bytes = int(meta.get("snapshot_bytes", 0) or 0)
+                    snapshot_ref_count = int(meta.get("snapshot_ref_count", 0) or 0)
+                    if "total_payload_bytes" in meta and meta["total_payload_bytes"] is not None:
+                        total_payload_bytes = int(meta["total_payload_bytes"])
+                    if "script_call_count" in meta and meta["script_call_count"] is not None:
+                        script_call_count = int(meta["script_call_count"])
+                    if "error_count" in meta and meta["error_count"] is not None:
+                        error_count = int(meta["error_count"])
                     for tc in meta.get("tool_calls", []):
                         if isinstance(tc, dict):
                             tool_calls.append(
@@ -814,13 +1036,32 @@ def _run_cmd_driver(
                                     is_error=bool(tc.get("is_error", False)),
                                 )
                             )
-    return output, tool_calls, snapshot_bytes
+    if total_payload_bytes is None:
+        total_payload_bytes = sum(tc.raw_bytes for tc in tool_calls)
+    if script_call_count is None:
+        script_call_count = sum(1 for tc in tool_calls if tc.tool == "script")
+    if error_count is None:
+        error_count = sum(1 for tc in tool_calls if tc.is_error)
+    metrics = {
+        "snapshot_bytes": snapshot_bytes,
+        "snapshot_ref_count": snapshot_ref_count,
+        "total_payload_bytes": total_payload_bytes,
+        "est_total_tokens": math.ceil(total_payload_bytes / 4),
+        "est_snapshot_tokens": math.ceil(snapshot_bytes / 4),
+        "script_call_count": script_call_count,
+        "error_count": error_count,
+        "bytes_per_ref": round(snapshot_bytes / snapshot_ref_count, 2) if snapshot_ref_count > 0 else 0.0,
+    }
+    return output, tool_calls, metrics
 
 
 def run_eval(
     args: argparse.Namespace,
     runner_factory: Callable[..., OrbitAppRunner] = OrbitAppRunner,
 ) -> dict[str, Any]:
+    if runner_factory is OrbitAppRunner and screen_is_locked():
+        raise HarnessError("macOS screen is locked; unlock the display before running Orbit evals.")
+
     tasks = _select_tasks(args.only)
     trials = args.trials
     out_dir = pathlib.Path(args.out).resolve() if args.out else None
@@ -854,16 +1095,34 @@ def run_eval(
                             err_msg: str | None = None
                             output: Any = None
                             records: list[ToolCallRecord] = []
-                            snap_bytes = 0
+                            metrics: dict[str, Any] = {
+                                "snapshot_bytes": 0,
+                                "snapshot_ref_count": 0,
+                                "total_payload_bytes": 0,
+                                "est_total_tokens": 0,
+                                "est_snapshot_tokens": 0,
+                                "script_call_count": 0,
+                                "error_count": 0,
+                                "bytes_per_ref": 0.0,
+                            }
                             try:
                                 if args.driver == "scripted":
                                     assert mcp_ctx is not None
                                     tmcp = TrackedMcp(mcp_ctx)
                                     output = task.scripted_fn(tmcp, srv)
                                     records = tmcp.calls
-                                    snap_bytes = tmcp.snapshot_bytes
+                                    metrics = {
+                                        "snapshot_bytes": tmcp.snapshot_bytes,
+                                        "snapshot_ref_count": tmcp.snapshot_ref_count,
+                                        "total_payload_bytes": tmcp.total_payload_bytes,
+                                        "est_total_tokens": tmcp.est_total_tokens,
+                                        "est_snapshot_tokens": tmcp.est_snapshot_tokens,
+                                        "script_call_count": tmcp.script_call_count,
+                                        "error_count": tmcp.error_count,
+                                        "bytes_per_ref": tmcp.bytes_per_ref,
+                                    }
                                 else:
-                                    output, records, snap_bytes = _run_cmd_driver(
+                                    output, records, metrics = _run_cmd_driver(
                                         task,
                                         app,
                                         srv,
@@ -887,7 +1146,14 @@ def run_eval(
                                 detail=detail,
                                 latency_ms=latency_ms,
                                 tool_call_count=len(records),
-                                snapshot_bytes=snap_bytes,
+                                snapshot_bytes=int(metrics["snapshot_bytes"]),
+                                total_payload_bytes=int(metrics["total_payload_bytes"]),
+                                est_total_tokens=int(metrics["est_total_tokens"]),
+                                est_snapshot_tokens=int(metrics["est_snapshot_tokens"]),
+                                script_call_count=int(metrics["script_call_count"]),
+                                error_count=int(metrics["error_count"]),
+                                snapshot_ref_count=int(metrics["snapshot_ref_count"]),
+                                bytes_per_ref=float(metrics["bytes_per_ref"]),
                                 error=err_msg,
                                 tool_calls=[asdict(r) for r in records],
                             )
@@ -905,6 +1171,13 @@ def run_eval(
                                             "latency_ms": tr.latency_ms,
                                             "tool_call_count": tr.tool_call_count,
                                             "snapshot_bytes": tr.snapshot_bytes,
+                                            "total_payload_bytes": tr.total_payload_bytes,
+                                            "est_total_tokens": tr.est_total_tokens,
+                                            "est_snapshot_tokens": tr.est_snapshot_tokens,
+                                            "script_call_count": tr.script_call_count,
+                                            "error_count": tr.error_count,
+                                            "snapshot_ref_count": tr.snapshot_ref_count,
+                                            "bytes_per_ref": tr.bytes_per_ref,
                                             "error": tr.error,
                                             "output": output,
                                             "tool_calls": tr.tool_calls,
@@ -941,6 +1214,14 @@ def summarize_results(
         latencies = [r.latency_ms for r in t_rows]
         tool_counts = [r.tool_call_count for r in t_rows]
         snap_bytes = [r.snapshot_bytes for r in t_rows]
+        payload_bytes = [r.total_payload_bytes for r in t_rows]
+        est_tokens = [r.est_total_tokens for r in t_rows]
+        est_snap_tokens = [r.est_snapshot_tokens for r in t_rows]
+        script_calls = [r.script_call_count for r in t_rows]
+        errors = [r.error_count for r in t_rows]
+        ref_counts = [r.snapshot_ref_count for r in t_rows]
+        total_snap = sum(snap_bytes)
+        total_refs = sum(ref_counts)
         per_task[task.task_id] = {
             "trials": n,
             "passed": c,
@@ -950,8 +1231,18 @@ def summarize_results(
             "mean_latency_ms": round(sum(latencies) / n, 2) if n else 0.0,
             "total_tool_calls": sum(tool_counts),
             "mean_tool_calls": round(sum(tool_counts) / n, 2) if n else 0.0,
-            "total_snapshot_bytes": sum(snap_bytes),
-            "mean_snapshot_bytes": round(sum(snap_bytes) / n, 2) if n else 0.0,
+            "total_snapshot_bytes": total_snap,
+            "mean_snapshot_bytes": round(total_snap / n, 2) if n else 0.0,
+            "total_payload_bytes": sum(payload_bytes),
+            "mean_payload_bytes": round(sum(payload_bytes) / n, 2) if n else 0.0,
+            "est_total_tokens": sum(est_tokens),
+            "mean_est_total_tokens": round(sum(est_tokens) / n, 2) if n else 0.0,
+            "est_snapshot_tokens": sum(est_snap_tokens),
+            "mean_est_snapshot_tokens": round(sum(est_snap_tokens) / n, 2) if n else 0.0,
+            "script_call_count": sum(script_calls),
+            "error_count": sum(errors),
+            "snapshot_ref_count": total_refs,
+            "bytes_per_ref": round(total_snap / total_refs, 2) if total_refs > 0 else 0.0,
         }
 
     total_tasks = len(tasks)
@@ -969,6 +1260,8 @@ def summarize_results(
         else 0.0
     )
     total_trials = len(all_trials)
+    agg_snap_bytes = sum(r.snapshot_bytes for r in all_trials)
+    agg_refs = sum(r.snapshot_ref_count for r in all_trials)
     return {
         "driver": driver,
         "trials_per_task": trials,
@@ -983,7 +1276,14 @@ def summarize_results(
             if total_trials
             else 0.0,
             "total_tool_calls": sum(r.tool_call_count for r in all_trials),
-            "total_snapshot_bytes": sum(r.snapshot_bytes for r in all_trials),
+            "total_snapshot_bytes": agg_snap_bytes,
+            "total_payload_bytes": sum(r.total_payload_bytes for r in all_trials),
+            "est_total_tokens": sum(r.est_total_tokens for r in all_trials),
+            "est_snapshot_tokens": sum(r.est_snapshot_tokens for r in all_trials),
+            "script_call_count": sum(r.script_call_count for r in all_trials),
+            "error_count": sum(r.error_count for r in all_trials),
+            "snapshot_ref_count": agg_refs,
+            "bytes_per_ref": round(agg_snap_bytes / agg_refs, 2) if agg_refs > 0 else 0.0,
         },
         "tasks": per_task,
         "trials": [
@@ -995,11 +1295,86 @@ def summarize_results(
                 "latency_ms": r.latency_ms,
                 "tool_call_count": r.tool_call_count,
                 "snapshot_bytes": r.snapshot_bytes,
+                "total_payload_bytes": r.total_payload_bytes,
+                "est_total_tokens": r.est_total_tokens,
+                "est_snapshot_tokens": r.est_snapshot_tokens,
+                "script_call_count": r.script_call_count,
+                "error_count": r.error_count,
+                "snapshot_ref_count": r.snapshot_ref_count,
+                "bytes_per_ref": r.bytes_per_ref,
                 "error": r.error,
             }
             for r in all_trials
         ],
     }
+
+
+def compare_eval_results(
+    baseline: dict[str, Any],
+    current: dict[str, Any],
+    regression_pct: float = 20.0,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Compare current eval summary against a baseline `results.json`.
+
+    Fails (`passed=False`) if any shared task's `pass@1` drops, or if
+    `mean_est_total_tokens` / `mean_latency_ms` regresses beyond `regression_pct`%.
+    """
+    base_tasks = baseline.get("tasks", {})
+    curr_tasks = current.get("tasks", {})
+    rows: list[dict[str, Any]] = []
+    passed = True
+
+    for task_id, curr in curr_tasks.items():
+        if task_id not in base_tasks:
+            continue
+        base = base_tasks[task_id]
+        base_pass = float(base.get("pass@1", 0.0))
+        curr_pass = float(curr.get("pass@1", 0.0))
+        pass_regressed = curr_pass < base_pass
+
+        base_tokens = float(base.get("mean_est_total_tokens", 0.0))
+        curr_tokens = float(curr.get("mean_est_total_tokens", 0.0))
+        tokens_delta_pct = ((curr_tokens - base_tokens) / base_tokens) * 100.0 if base_tokens > 0 else 0.0
+        tokens_regressed = base_tokens > 0 and tokens_delta_pct > regression_pct
+
+        base_lat = float(base.get("mean_latency_ms", 0.0))
+        curr_lat = float(curr.get("mean_latency_ms", 0.0))
+        lat_delta_pct = ((curr_lat - base_lat) / base_lat) * 100.0 if base_lat > 0 else 0.0
+        lat_regressed = base_lat > 0 and lat_delta_pct > regression_pct
+
+        regressed = pass_regressed or tokens_regressed or lat_regressed
+        if regressed:
+            passed = False
+
+        rows.append(
+            {
+                "task_id": task_id,
+                "baseline_pass@1": base_pass,
+                "current_pass@1": curr_pass,
+                "baseline_tokens": base_tokens,
+                "current_tokens": curr_tokens,
+                "tokens_delta_pct": round(tokens_delta_pct, 1),
+                "baseline_latency_ms": base_lat,
+                "current_latency_ms": curr_lat,
+                "latency_delta_pct": round(lat_delta_pct, 1),
+                "regressed": regressed,
+            }
+        )
+    return passed, rows
+
+
+def format_eval_compare_table(rows: list[dict[str, Any]], regression_pct: float) -> str:
+    lines = [
+        f"{'Task':<30} {'Pass@1':>13} {'Tokens':>16} {'Latency':>16} {'Status':>8}",
+        "-" * 87,
+    ]
+    for r in rows:
+        pass_str = f"{r['baseline_pass@1']:.2f}->{r['current_pass@1']:.2f}"
+        tok_str = f"{r['tokens_delta_pct']:+.1f}%"
+        lat_str = f"{r['latency_delta_pct']:+.1f}%"
+        status = f"REGR>{regression_pct:.0f}%" if r["regressed"] else "ok"
+        lines.append(f"{r['task_id']:<30} {pass_str:>13} {tok_str:>16} {lat_str:>16} {status:>8}")
+    return "\n".join(lines)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1012,6 +1387,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", type=str, default=None, help="Directory for results.json and transcripts")
     parser.add_argument("--keep-scratch", action="store_true")
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-trial timeout in seconds for --driver cmd")
+    parser.add_argument("--compare", type=str, default=None, help="Baseline results.json path for regression gate")
+    parser.add_argument("--regression-pct", type=float, default=20.0, help="Allowed regression percentage")
     args = parser.parse_args(argv)
     if args.trials < 1:
         parser.error("--trials must be >= 1")
@@ -1025,7 +1402,14 @@ def main(argv: list[str] | None = None) -> int:
     summary = run_eval(args)
     print(json.dumps(summary["aggregate"], indent=2))
     agg = summary["aggregate"]
-    return 0 if agg["passed_trials"] == agg["total_trials"] and agg["total_trials"] > 0 else 1
+    passed = agg["passed_trials"] == agg["total_trials"] and agg["total_trials"] > 0
+    if args.compare:
+        baseline = json.loads(pathlib.Path(args.compare).read_text(encoding="utf-8"))
+        cmp_ok, rows = compare_eval_results(baseline, summary, args.regression_pct)
+        print(format_eval_compare_table(rows, args.regression_pct))
+        if not cmp_ok:
+            passed = False
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import agent_eval  # noqa: E402
+import _harness_common  # noqa: E402
 
 
 class MetricsTests(unittest.TestCase):
@@ -181,6 +182,65 @@ class FixtureAndGraderTests(unittest.TestCase):
             ok, _ = agent_eval.grade_parallel_catalog_extract(srv, "not-json")
             self.assertFalse(ok)
 
+    def test_ptc_paginated_table_route_and_grader(self) -> None:
+        with agent_eval.EvalServer() as srv:
+            code, html = self._get(srv.url("/tasks/paginated-table"))
+            self.assertEqual(code, 200)
+            self.assertIn("ROW-001", html)
+            self.assertIn("ROW-100", html)
+            self.assertIn("next-page", html)
+
+            ok, _ = agent_eval.grade_ptc_paginated_table_extract(srv, agent_eval.EXPECTED_PAGINATED_TABLE)
+            self.assertTrue(ok)
+            ok, _ = agent_eval.grade_ptc_paginated_table_extract(
+                srv, json.dumps(agent_eval.EXPECTED_PAGINATED_TABLE)
+            )
+            self.assertTrue(ok)
+            ok, _ = agent_eval.grade_ptc_paginated_table_extract(srv, {"matching_count": 0})
+            self.assertFalse(ok)
+            ok, _ = agent_eval.grade_ptc_paginated_table_extract(srv, "bad-json")
+            self.assertFalse(ok)
+
+    def test_dense_list_route_and_grader(self) -> None:
+        with agent_eval.EvalServer() as srv:
+            code, html = self._get(srv.url("/tasks/dense-list"))
+            self.assertEqual(code, 200)
+            self.assertIn("Priority Target 087", html)
+            self.assertIn("ITEM-120", html)
+
+            ok, _ = agent_eval.grade_dense_list_snapshot_budget(srv, None)
+            self.assertFalse(ok)
+
+            status, body = self._post_json(srv.url("/api/dense-list/select"), {"id": "ITEM-087"})
+            self.assertEqual(status, 200)
+            self.assertTrue(body["ok"])
+            ok, _ = agent_eval.grade_dense_list_snapshot_budget(srv, None)
+            self.assertTrue(ok)
+
+    def test_cross_turn_error_recovery_route_and_grader(self) -> None:
+        with agent_eval.EvalServer() as srv:
+            code, html = self._get(srv.url("/tasks/error-recovery"))
+            self.assertEqual(code, 200)
+            self.assertIn("Refresh List", html)
+            self.assertIn("window.confirm", html)
+
+            ok, _ = agent_eval.grade_cross_turn_error_recovery(srv, None)
+            self.assertFalse(ok)
+
+            # First commit returns 503 transient error
+            status1, body1 = self._post_json(srv.url("/api/recovery/commit"), {"action": "commit"})
+            self.assertEqual(status1, 503)
+            self.assertFalse(body1["ok"])
+            ok, _ = agent_eval.grade_cross_turn_error_recovery(srv, None)
+            self.assertFalse(ok)
+
+            # Second commit succeeds
+            status2, body2 = self._post_json(srv.url("/api/recovery/commit"), {"action": "commit"})
+            self.assertEqual(status2, 200)
+            self.assertTrue(body2["ok"])
+            ok, _ = agent_eval.grade_cross_turn_error_recovery(srv, None)
+            self.assertTrue(ok)
+
 
 class CliArgTests(unittest.TestCase):
     def test_parse_args_defaults_and_validation(self) -> None:
@@ -256,6 +316,12 @@ class _FakeMcpClient:
                 )
             if "/tasks/delete" in self._current_url:
                 return self._ok('- button "Delete Workspace" [ref=e20]')
+            if "/tasks/dense-list" in self._current_url:
+                return self._ok('- button "Claim ITEM-087" [ref=e30]')
+            if "/tasks/error-recovery" in self._current_url:
+                if self._step == 0:
+                    return self._ok('- button "Refresh List" [ref=e40]\n- button "Proceed" [ref=e41]')
+                return self._ok('- button "Refresh List" [ref=e42]\n- button "Proceed" [ref=e43]')
             return self._ok("")
         if name == "type":
             return self._ok("typed")
@@ -270,12 +336,23 @@ class _FakeMcpClient:
                 self._step = 1
             elif ref == "e13":
                 srv.state["checkout_order"] = dict(agent_eval.EXPECTED_CHECKOUT)
+            elif ref == "e30":
+                srv.state["dense_list_selected"] = agent_eval.DENSE_LIST_EXPECTED_ID
+            elif ref == "e40":
+                self._step = 1
             return self._ok("clicked")
         if name == "dialog":
             if args.get("prompt_text") == "DELETE":
                 srv.state["deleted"] = True
+            elif "/tasks/error-recovery" in self._current_url and args.get("accept"):
+                srv.state["recovery_attempts"] = int(srv.state.get("recovery_attempts", 0)) + 1
+                if srv.state["recovery_attempts"] >= 2:
+                    srv.state["recovery_committed"] = True
             return self._ok("handled")
         if name == "script":
+            code = str(args.get("code", ""))
+            if "/tasks/paginated-table" in code:
+                return self._ok(json.dumps(agent_eval.EXPECTED_PAGINATED_TABLE))
             return self._ok(json.dumps(agent_eval.EXPECTED_CATALOG))
         return {"isError": True, "content": [{"type": "text", "text": f"unknown tool {name}"}]}, 1.0, 20
 
@@ -334,25 +411,32 @@ class MockDriverExecutionTests(unittest.TestCase):
                 agent_eval.EvalServer.__enter__ = orig_enter_attr  # type: ignore[method-assign]
 
             agg = summary["aggregate"]
-            self.assertEqual(agg["tasks"], 4)
-            self.assertEqual(agg["total_trials"], 8)
-            self.assertEqual(agg["passed_trials"], 8)
+            self.assertEqual(agg["tasks"], 7)
+            self.assertEqual(agg["total_trials"], 14)
+            self.assertEqual(agg["passed_trials"], 14)
             self.assertEqual(agg["pass@1"], 1.0)
             self.assertEqual(agg["pass@2"], 1.0)
             self.assertEqual(agg["pass^2"], 1.0)
             self.assertGreater(agg["total_tool_calls"], 0)
             self.assertGreater(agg["total_snapshot_bytes"], 0)
+            self.assertGreater(agg["total_payload_bytes"], 0)
+            self.assertGreater(agg["est_total_tokens"], 0)
+            self.assertGreater(agg["est_snapshot_tokens"], 0)
+            self.assertEqual(agg["script_call_count"], 4)
+            self.assertEqual(agg["error_count"], 0)
+            self.assertGreater(agg["bytes_per_ref"], 0.0)
 
             results_file = out_dir / "results.json"
             self.assertTrue(results_file.exists())
             parsed = json.loads(results_file.read_text(encoding="utf-8"))
-            self.assertEqual(parsed["aggregate"]["passed_trials"], 8)
+            self.assertEqual(parsed["aggregate"]["passed_trials"], 14)
 
             transcript = out_dir / "transcripts" / "controlled-form-wizard_trial_1.json"
             self.assertTrue(transcript.exists())
             t_data = json.loads(transcript.read_text(encoding="utf-8"))
             self.assertTrue(t_data["passed"])
             self.assertGreater(len(t_data["tool_calls"]), 0)
+            self.assertGreater(t_data["est_total_tokens"], 0)
 
     def test_cmd_driver_executes_external_command_with_env(self) -> None:
         agent_script = (
@@ -390,6 +474,131 @@ class MockDriverExecutionTests(unittest.TestCase):
             self.assertEqual(agg["pass@1"], 1.0)
             self.assertEqual(agg["total_tool_calls"], 1)
             self.assertEqual(agg["total_snapshot_bytes"], 128)
+            self.assertEqual(agg["total_payload_bytes"], 64)
+            self.assertEqual(agg["est_total_tokens"], 16)
+            self.assertEqual(agg["est_snapshot_tokens"], 32)
+            self.assertEqual(agg["script_call_count"], 1)
+            self.assertEqual(agg["error_count"], 0)
+
+    def test_cmd_driver_nonzero_exit_timeout_and_invalid_json(self) -> None:
+        cases = [
+            ("nonzero", f"{sys.executable} -c \"import sys; sys.stderr.write('boom'); sys.exit(2)\"", 5.0, "HarnessError"),
+            ("timeout", f"{sys.executable} -c \"import time; time.sleep(2.0)\"", 0.2, "TimeoutExpired"),
+            ("badjson", f"{sys.executable} -c \"import os; open(os.environ['ORBIT_RESULT_FILE'], 'w').write('{{bad')\"", 5.0, "JSONDecodeError"),
+        ]
+        for label, cmd, timeout_s, expected_err in cases:
+            with self.subTest(case=label):
+                args = agent_eval.parse_args(
+                    [
+                        "--driver",
+                        "cmd",
+                        "--agent-cmd",
+                        cmd,
+                        "--only",
+                        "parallel-catalog-extract",
+                        "--timeout",
+                        str(timeout_s),
+                    ]
+                )
+                summary = agent_eval.run_eval(
+                    args,
+                    runner_factory=lambda **kw: _FakeAppRunner(**kw),
+                )
+                self.assertEqual(summary["aggregate"]["passed_trials"], 0)
+                trial = summary["trials"][0]
+                self.assertFalse(trial["passed"])
+                self.assertIn(expected_err, trial["error"])
+
+    def test_scratch_dir_cleanup_respects_keep_scratch(self) -> None:
+        created_scratches: list[pathlib.Path] = []
+
+        def tracking_runner(**kw: Any) -> _FakeAppRunner:
+            r = _FakeAppRunner(**kw)
+            created_scratches.append(r.scratch)
+            return r
+
+        # Default: keep_scratch=False -> cleaned up
+        args_clean = agent_eval.parse_args(
+            ["--driver", "cmd", "--agent-cmd", f"{sys.executable} -c pass", "--only", "dialog-gated-delete"]
+        )
+        agent_eval.run_eval(args_clean, runner_factory=tracking_runner)
+        self.assertEqual(len(created_scratches), 1)
+        self.assertFalse(created_scratches[0].exists())
+
+        # --keep-scratch -> retained
+        args_keep = agent_eval.parse_args(
+            [
+                "--driver",
+                "cmd",
+                "--agent-cmd",
+                f"{sys.executable} -c pass",
+                "--only",
+                "dialog-gated-delete",
+                "--keep-scratch",
+            ]
+        )
+        agent_eval.run_eval(args_keep, runner_factory=tracking_runner)
+        self.assertEqual(len(created_scratches), 2)
+        self.assertTrue(created_scratches[1].exists())
+        shutil.rmtree(created_scratches[1], ignore_errors=True)
+
+
+class CompareAndCommonTests(unittest.TestCase):
+    def test_compare_eval_results_detects_pass_token_and_latency_regressions(self) -> None:
+        baseline = {
+            "tasks": {
+                "t1": {"pass@1": 1.0, "mean_est_total_tokens": 100.0, "mean_latency_ms": 200.0},
+                "t2": {"pass@1": 1.0, "mean_est_total_tokens": 100.0, "mean_latency_ms": 200.0},
+            }
+        }
+        ok_curr = {
+            "tasks": {
+                "t1": {"pass@1": 1.0, "mean_est_total_tokens": 110.0, "mean_latency_ms": 210.0},
+                "t2": {"pass@1": 1.0, "mean_est_total_tokens": 90.0, "mean_latency_ms": 190.0},
+            }
+        }
+        passed, rows = agent_eval.compare_eval_results(baseline, ok_curr, regression_pct=20.0)
+        self.assertTrue(passed)
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(any(r["regressed"] for r in rows))
+
+        # Token regression (>20%)
+        tok_regr = {
+            "tasks": {
+                "t1": {"pass@1": 1.0, "mean_est_total_tokens": 150.0, "mean_latency_ms": 200.0},
+            }
+        }
+        passed, rows = agent_eval.compare_eval_results(baseline, tok_regr, regression_pct=20.0)
+        self.assertFalse(passed)
+        self.assertTrue(rows[0]["regressed"])
+
+        # Pass rate drop
+        pass_regr = {
+            "tasks": {
+                "t1": {"pass@1": 0.5, "mean_est_total_tokens": 100.0, "mean_latency_ms": 200.0},
+            }
+        }
+        passed, rows = agent_eval.compare_eval_results(baseline, pass_regr, regression_pct=20.0)
+        self.assertFalse(passed)
+        self.assertTrue(rows[0]["regressed"])
+
+        table = agent_eval.format_eval_compare_table(rows, 20.0)
+        self.assertIn("REGR>20%", table)
+
+    def test_harness_common_helpers(self) -> None:
+        env = {"PATH": "/usr/bin", "http_proxy": "http://127.0.0.1:8888", "HTTPS_PROXY": "http://x"}
+        cleaned = _harness_common.clean_proxy_env(env)
+        self.assertEqual(cleaned, {"PATH": "/usr/bin"})
+
+        attempts = {"n": 0}
+
+        def _fn() -> int:
+            attempts["n"] += 1
+            return attempts["n"]
+
+        self.assertEqual(_harness_common.poll_until(_fn, lambda v: v >= 3, timeout=1.0, interval=0.005), 3)
+        with self.assertRaises(TimeoutError):
+            _harness_common.poll_until(lambda: False, bool, timeout=0.05, interval=0.01, label="never")
 
 
 if __name__ == "__main__":
