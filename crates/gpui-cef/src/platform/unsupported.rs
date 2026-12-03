@@ -373,6 +373,19 @@ impl Webview {
 
     /// Not supported on this backend.
     pub fn add_to_dictionary(&self, _word: &str) {}
+
+    /// Not supported on this backend.
+    pub fn set_adblock_enabled(&self, _enabled: bool) {}
+
+    /// Not supported on this backend.
+    pub fn adblock_enabled(&self) -> bool {
+        false
+    }
+
+    /// Not supported on this backend.
+    pub fn adblock_blocked_count(&self) -> u64 {
+        0
+    }
 }
 
 /// Stub for unsupported platforms matching the macOS `TakeOverOverlay` API.

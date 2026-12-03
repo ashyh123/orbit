@@ -61,6 +61,8 @@ pub struct Settings {
     pub languages: Vec<String>,
     pub block_third_party_cookies: bool,
     pub do_not_track: bool,
+    /// Whether the built-in network adblocker is enabled by default.
+    pub adblock: bool,
     /// Hours until an idle Today tab is archived. `None` keeps them.
     pub today_archive_hours: Option<u64>,
     /// Minutes until an idle tab sleeps. `None` keeps them awake.
@@ -104,6 +106,7 @@ impl Default for Settings {
             languages: Vec::new(),
             block_third_party_cookies: false,
             do_not_track: false,
+            adblock: true,
             today_archive_hours: Some(DEFAULT_TODAY_ARCHIVE),
             tab_sleep_minutes: Some(DEFAULT_TAB_SLEEP),
             space_sleep_minutes: Some(DEFAULT_SPACE_SLEEP),
@@ -213,6 +216,7 @@ impl Settings {
             settings.block_third_party_cookies,
         );
         settings.do_not_track = boolean("do_not_track", settings.do_not_track);
+        settings.adblock = boolean("adblock", settings.adblock);
         if value.get("today_archive_hours").is_some() {
             if let Some(hours) = choice_from(&value["today_archive_hours"], TODAY_ARCHIVE_CHOICES) {
                 settings.today_archive_hours = hours;
@@ -264,6 +268,7 @@ impl Settings {
             "languages": self.languages,
             "block_third_party_cookies": self.block_third_party_cookies,
             "do_not_track": self.do_not_track,
+            "adblock": self.adblock,
             "today_archive_hours": self.today_archive_hours,
             "tab_sleep_minutes": self.tab_sleep_minutes,
             "space_sleep_minutes": self.space_sleep_minutes,
@@ -321,6 +326,7 @@ impl Settings {
             }
             "block_third_party_cookies" => next.block_third_party_cookies = flag()?,
             "do_not_track" => next.do_not_track = flag()?,
+            "adblock" => next.adblock = flag()?,
             "today_archive_hours" => {
                 next.today_archive_hours =
                     choice_from(value, TODAY_ARCHIVE_CHOICES).ok_or_else(invalid)?;
@@ -764,5 +770,23 @@ mod tests {
         for bad in ["", "e", "english", "en_US", "en--US", "en,sv", "--x"] {
             assert!(!is_language_tag(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn adblock_defaults_to_true_and_toggles() {
+        let defaults = Settings::default();
+        assert!(defaults.adblock);
+
+        let parsed_empty = Settings::from_json(&json!({}));
+        assert!(parsed_empty.adblock);
+
+        let disabled = defaults.with_change("adblock", &json!(false)).unwrap();
+        assert!(!disabled.adblock);
+        assert_eq!(disabled.to_json()["adblock"], json!(false));
+
+        let roundtrip = Settings::from_json(&disabled.to_json());
+        assert!(!roundtrip.adblock);
+
+        assert!(defaults.with_change("adblock", &json!("yes")).is_err());
     }
 }

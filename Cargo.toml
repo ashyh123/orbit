@@ -29,6 +29,7 @@ license = "GPL-3.0-only"
 gpui = { path = "vendor/zed/crates/gpui" }
 gpui_platform = { path = "vendor/zed/crates/gpui_platform", features = ["font-kit", "runtime_shaders"] }
 cef = "158"
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 log = "0.4"
 parking_lot = "0.12"
 sha2 = { version = "0.10", features = ["oid"] }

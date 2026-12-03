@@ -16,6 +16,7 @@ serde_json = "1"
 gpui_platform.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+adblock.workspace = true
 cef.workspace = true
 image = "0.25"
 libc = "0.2"

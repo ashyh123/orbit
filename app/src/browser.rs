@@ -915,6 +915,8 @@ pub struct BrowserWindow {
     /// Last non-agent user space viewed in this window, so closing or toggling
     /// out of an ephemeral Agent Space returns smoothly to it.
     last_user_space: Option<u64>,
+    /// Per-Space adblock overrides (`None`/absent falls back to `Settings.adblock`).
+    space_adblock: HashMap<u64, bool>,
 }
 
 impl BrowserWindow {
@@ -1017,6 +1019,7 @@ impl BrowserWindow {
             recent_cleared_urls: HashSet::new(),
             address_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             last_user_space: None,
+            space_adblock: HashMap::new(),
         }
     }
 
@@ -1767,6 +1770,21 @@ impl BrowserWindow {
             ..Self::page_options(url)
         };
         let webview = cx.new(|cx| Webview::new(window, cx, options));
+        let space_id = self
+            .spaces
+            .iter()
+            .find(|space| {
+                space
+                    .tabs
+                    .iter()
+                    .chain(space.favorites.iter())
+                    .any(|tab| tab.id == tab_id)
+            })
+            .map(|space| space.id)
+            .unwrap_or_else(|| self.space().id);
+        webview
+            .read(cx)
+            .set_adblock_enabled(self.effective_space_adblock(space_id));
         // Before the page has gone anywhere: CEF asks only once the pump runs.
         if let Some(filter) = self.agent_nav_filter_for_tab(tab_id) {
             webview.read(cx).set_navigation_filter(Some(filter));
@@ -5969,6 +5987,38 @@ fn save_space_icon(path: &std::path::Path) -> Result<String, String> {
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     crate::prefs::write_atomic(&dir.join(&name), &bytes).map_err(|error| error.to_string())?;
     Ok(name)
+}
+
+impl BrowserWindow {
+    fn effective_space_adblock(&self, space_id: u64) -> bool {
+        self.space_adblock
+            .get(&space_id)
+            .copied()
+            .unwrap_or_else(|| crate::settings::current().adblock)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn space_adblock_state(&self, space_id: u64) -> (bool, u64) {
+        (self.effective_space_adblock(space_id), 0)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_space_adblock(
+        &mut self,
+        space_id: u64,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.space_adblock.insert(space_id, enabled);
+        if let Some(space) = self.spaces.iter().find(|space| space.id == space_id) {
+            for tab in space.tabs.iter().chain(space.favorites.iter()) {
+                if let Some(webview) = &tab.webview {
+                    webview.read(cx).set_adblock_enabled(enabled);
+                }
+            }
+        }
+        cx.notify();
+    }
 }
 
 #[cfg(test)]

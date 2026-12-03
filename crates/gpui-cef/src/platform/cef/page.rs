@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 // The wrap_* macros name CEF's traits unqualified, as in `handlers`.
@@ -436,9 +436,56 @@ fn crash_kind(status: TerminationStatus) -> CrashKind {
     }
 }
 
+wrap_resource_request_handler! {
+    struct GpuiCefResourceRequestHandler {
+        adblock: Arc<super::adblock::AdblockControl>,
+    }
+
+    impl ResourceRequestHandler {
+        /// Runs on CEF's IO thread; only touches atomic `AdblockControl` and
+        /// the immutable global `adblock::Engine`.
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut cef::Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            if !self.adblock.is_enabled() {
+                return ReturnValue::CONTINUE;
+            }
+            let Some(request) = request else {
+                return ReturnValue::CONTINUE;
+            };
+            let url = text(&request.url());
+            if super::adblock::should_bypass(&url) {
+                return ReturnValue::CONTINUE;
+            }
+            let resource_type = request.resource_type();
+            if resource_type == ResourceType::MAIN_FRAME {
+                return ReturnValue::CONTINUE;
+            }
+            let source_url = frame
+                .as_ref()
+                .map(|f| text(&f.url()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| text(&request.referrer_url()));
+            let method = text(&request.method());
+            let method = if method.is_empty() { "GET" } else { method.as_str() };
+            let rtype = super::adblock::map_resource_type(resource_type);
+            if super::adblock::should_block_url(&url, &source_url, rtype, method) {
+                self.adblock.increment_blocked();
+                return ReturnValue::CANCEL;
+            }
+            ReturnValue::CONTINUE
+        }
+    }
+}
+
 wrap_request_handler! {
-    pub(crate) struct GpuiCefRequestHandler {
+    struct InnerRequestHandler {
         page: Rc<PageState>,
+        adblock: Arc<super::adblock::AdblockControl>,
     }
 
     impl RequestHandler {
@@ -624,6 +671,34 @@ wrap_request_handler! {
                 .withdraw(|answer| matches!(answer, Answer::Unresponsive(_)));
         }
 
+        /// Runs on CEF's IO thread; never touches `self.page` (`Rc<PageState>`).
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut cef::Frame>,
+            request: Option<&mut Request>,
+            is_navigation: ::std::os::raw::c_int,
+            is_download: ::std::os::raw::c_int,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            if !self.adblock.is_enabled() || is_download != 0 {
+                return None;
+            }
+            if is_navigation != 0 && frame.as_ref().is_some_and(|f| f.is_main() != 0) {
+                return None;
+            }
+            if let Some(request) = request {
+                if request.resource_type() == ResourceType::MAIN_FRAME {
+                    return None;
+                }
+                if super::adblock::should_bypass(&text(&request.url())) {
+                    return None;
+                }
+            }
+            Some(GpuiCefResourceRequestHandler::new(Arc::clone(&self.adblock)))
+        }
+
         fn on_render_process_terminated(
             &self,
             _browser: Option<&mut Browser>,
@@ -640,6 +715,15 @@ wrap_request_handler! {
                 .shared
                 .push_event(WebviewEvent::Crashed(crash_kind(status)));
         }
+    }
+}
+
+pub(crate) struct GpuiCefRequestHandler;
+
+impl GpuiCefRequestHandler {
+    pub(crate) fn new(page: Rc<PageState>) -> RequestHandler {
+        let adblock = page.shared.adblock();
+        InnerRequestHandler::new(page, adblock)
     }
 }
 

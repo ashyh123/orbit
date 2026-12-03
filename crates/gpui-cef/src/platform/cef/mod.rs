@@ -12,6 +12,7 @@
 //! 4. CEF's message loop is driven by a `CFRunLoopTimer` installed on the main
 //!    run loop; see [`pump`] for why it cannot live on gpui's executor.
 
+mod adblock;
 pub mod capture;
 mod copy;
 pub mod devtools_ffi;
@@ -1524,6 +1525,21 @@ impl Webview {
         if let Some(host) = self.host() {
             host.add_word_to_dictionary(Some(&word.into()));
         }
+    }
+
+    /// Enables or disables native adblocking for this webview.
+    pub fn set_adblock_enabled(&self, enabled: bool) {
+        self.shared.set_adblock_enabled(enabled);
+    }
+
+    /// Whether native adblocking is currently enabled for this webview.
+    pub fn adblock_enabled(&self) -> bool {
+        self.shared.adblock_enabled()
+    }
+
+    /// Number of network requests blocked by native adblocking for this webview.
+    pub fn adblock_blocked_count(&self) -> u64 {
+        self.shared.adblock_blocked_count()
     }
 
     /// Runs an editing command (copy, paste, ...) on the focused frame.

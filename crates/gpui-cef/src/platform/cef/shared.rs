@@ -271,6 +271,8 @@ pub(crate) struct Shared {
     display_avail_rect: Cell<ScreenRect>,
     /// Host window bounds in screen coordinates (DIP), or `None` before GPUI paints.
     window_screen_rect: Cell<Option<ScreenRect>>,
+    /// Per-webview adblock toggle and blocked-request counter (shared with CEF's IO thread).
+    adblock: Arc<super::adblock::AdblockControl>,
 }
 
 impl Shared {
@@ -338,7 +340,24 @@ impl Shared {
             display_rect: Cell::new(DEFAULT_DISPLAY_RECT),
             display_avail_rect: Cell::new(DEFAULT_DISPLAY_AVAIL_RECT),
             window_screen_rect: Cell::new(None),
+            adblock: Arc::new(super::adblock::AdblockControl::new(true)),
         })
+    }
+
+    pub(crate) fn adblock(&self) -> Arc<super::adblock::AdblockControl> {
+        Arc::clone(&self.adblock)
+    }
+
+    pub(crate) fn set_adblock_enabled(&self, enabled: bool) {
+        self.adblock.set_enabled(enabled);
+    }
+
+    pub(crate) fn adblock_enabled(&self) -> bool {
+        self.adblock.is_enabled()
+    }
+
+    pub(crate) fn adblock_blocked_count(&self) -> u64 {
+        self.adblock.blocked_count()
     }
 
     /// Queue a message the page posted; the pump emits it on its next pass.
