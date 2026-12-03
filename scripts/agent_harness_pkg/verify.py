@@ -16,6 +16,7 @@ import pathlib
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -3014,6 +3015,274 @@ def check_agent_v021_qa_regressions(ctx: VerifyContext) -> None:
     require_ok(ctx.mcp.call_tool("dialog", {"tab": loc_tab, "accept": True})[0], "accept QA_BLOCK")
 
 
+def check_agent_snapshot_compression(ctx: VerifyContext) -> None:
+    """Verify compact + list-folding snapshot reduces dense-list bytes >=35% while keeping refs clickable."""
+    tab = ensure_tab(ctx.mcp, ctx.srv.url("/dense-list"))
+    try:
+        full_snap = require_ok(
+            ctx.mcp.call_tool("snapshot", {"tab": tab, "scope": "full", "compact": False})[0],
+            "snapshot full uncompressed",
+        )
+        compact_res, _, _ = ctx.mcp.call_tool(
+            "snapshot", {"tab": tab, "scope": "full", "compact": True}
+        )
+        compact_snap = require_ok(compact_res, "snapshot full compact")
+        if "[… +" not in compact_snap:
+            raise CheckFailed(f"Expected list-folding marker `[… +` in compact snapshot: {compact_snap[:400]!r}")
+        if len(compact_snap) > int(0.65 * len(full_snap)):
+            raise CheckFailed(
+                f"Compact snapshot did not achieve >=35% reduction: compact={len(compact_snap)}B vs full={len(full_snap)}B"
+            )
+        # First item ref remains clickable in compact mode.
+        first_ref = find_ref(compact_snap, "Claim ITEM-001")
+        require_ok(ctx.mcp.call_tool("click", {"tab": tab, "ref": first_ref})[0], "click first folded-list ref")
+        _poll_until(
+            lambda: require_ok(
+                ctx.mcp.call_tool("eval", {"tab": tab, "expression": "document.getElementById('dense-status')?.textContent || ''"})[0],
+                "read dense-status",
+            ),
+            lambda txt: "SELECTED:ITEM-001" in txt,
+            timeout=3.0,
+            label="dense-status SELECTED:ITEM-001",
+        )
+        # Explicit fold_lists=False restores all items.
+        unfolded_snap = require_ok(
+            ctx.mcp.call_tool("snapshot", {"tab": tab, "scope": "full", "compact": True, "fold_lists": False})[0],
+            "snapshot fold_lists=false",
+        )
+        if "[… +" in unfolded_snap:
+            raise CheckFailed("Expected fold_lists=false to disable folding")
+        if "Claim ITEM-087" not in unfolded_snap:
+            raise CheckFailed("Expected unfolded snapshot to include Claim ITEM-087")
+    finally:
+        _close_tab_quietly(ctx.mcp, tab)
+
+
+def check_agent_audit_log(ctx: VerifyContext) -> None:
+    """Verify agent-audit.jsonl exists with 0600 perms, valid JSONL, secret redaction, and `orbit audit` CLI."""
+    tab = ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
+    try:
+        # Trigger a tool call containing a sensitive cookie value to verify redaction.
+        require_ok(
+            ctx.mcp.call_tool(
+                "cookies",
+                {
+                    "action": "set",
+                    "cookies": [
+                        {
+                            "name": "audit_test_cookie",
+                            "value": "SUPER_SECRET_COOKIE_VALUE_XYZ",
+                            "url": ctx.srv.url("/basic"),
+                        }
+                    ],
+                },
+            )[0],
+            "set cookie for audit redaction check",
+        )
+        require_ok(
+            ctx.mcp.call_tool("cookies", {"action": "delete", "name": "audit_test_cookie", "url": ctx.srv.url("/basic")})[0],
+            "delete audit test cookie",
+        )
+    finally:
+        _close_tab_quietly(ctx.mcp, tab)
+
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+    sock_path = cli_env.get("ORBIT_DEV_AGENT_SOCKET")
+    cmd = [str(ctx.cli_bin), "audit", "--tail", "25", "--json"]
+    if sock_path:
+        audit_path = pathlib.Path(sock_path).parent / "agent-audit.jsonl"
+        if not audit_path.exists():
+            raise CheckFailed(f"Expected audit log at {audit_path}")
+        mode = stat.S_IMODE(audit_path.stat().st_mode)
+        if mode != 0o600:
+            raise CheckFailed(f"Expected 0600 permissions on {audit_path}, got {oct(mode)}")
+        raw_lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not raw_lines:
+            raise CheckFailed(f"Audit log {audit_path} is empty")
+        for ln in raw_lines[-20:]:
+            entry = json.loads(ln)
+            for key in ("ts", "tool", "ok", "ms"):
+                if key not in entry:
+                    raise CheckFailed(f"Missing {key!r} in audit JSONL entry: {entry!r}")
+            if "SUPER_SECRET_COOKIE_VALUE_XYZ" in ln:
+                raise CheckFailed("Unredacted cookie secret found in agent-audit.jsonl")
+        cmd.extend(["--path", str(audit_path)])
+
+    proc = subprocess.run(cmd, env=cli_env, capture_output=True, text=True, timeout=15, check=False)
+    if proc.returncode != 0:
+        raise CheckFailed(f"`orbit audit` failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+    parsed = json.loads(proc.stdout)
+    if parsed.get("count", 0) < 1 or not parsed.get("entries"):
+        raise CheckFailed(f"`orbit audit --json` returned no entries: {parsed!r}")
+
+
+def check_agent_native_orbit_control(ctx: VerifyContext) -> None:
+    """Verify native Orbit tools (`space`, `split`, `pins`, `history`, `extensions`, `downloads`), SDK, and read_only."""
+    cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
+    tab1 = ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
+    tab2 = ensure_tab(ctx.mcp, ctx.srv.url("/page2"))
+    created_space_id: int | None = None
+    created_folder_id: int | None = None
+    try:
+        # 1. `space`: info, create, rename, list_tabs, suspend, wake, delete
+        info_txt = require_ok(ctx.mcp.call_tool("space", {"action": "info"})[0], "space info")
+        if "tab(s)" not in info_txt:
+            raise CheckFailed(f"Unexpected space info text: {info_txt!r}")
+        _, sp_payload, _ = ctx.mcp.call_tool("space", {"action": "create", "name": "VerifyNativeSpace"})
+        created_space_id = int(sp_payload["space"]["id"])
+        require_ok(
+            ctx.mcp.call_tool("space", {"action": "rename", "space": str(created_space_id), "name": "VerifyNativeRenamed"})[0],
+            "space rename",
+        )
+        require_ok(ctx.mcp.call_tool("space", {"action": "list_tabs"})[0], "space list_tabs")
+        require_ok(ctx.mcp.call_tool("space", {"action": "suspend"})[0], "space suspend")
+        require_ok(ctx.mcp.call_tool("space", {"action": "wake"})[0], "space wake")
+        require_ok(
+            ctx.mcp.call_tool("space", {"action": "delete", "space": str(created_space_id)})[0],
+            "space delete",
+        )
+        created_space_id = None
+
+        # 2. `split`: status, join, set_layout, separate
+        require_ok(ctx.mcp.call_tool("split", {"action": "status"})[0], "split status")
+        require_ok(
+            ctx.mcp.call_tool("split", {"action": "join", "tab": tab1, "other_tab": tab2})[0],
+            "split join",
+        )
+        require_ok(
+            ctx.mcp.call_tool("split", {"action": "set_layout", "layout": "cols2"})[0],
+            "split set_layout",
+        )
+        require_ok(ctx.mcp.call_tool("split", {"action": "separate"})[0], "split separate")
+
+        # 3. `pins`: pin, list, folder_create, folder_move, folder_delete, unpin, favorite, unfavorite
+        require_ok(ctx.mcp.call_tool("pins", {"action": "pin", "tab": tab1})[0], "pins pin")
+        _, f_payload, _ = ctx.mcp.call_tool("pins", {"action": "folder_create", "name": "VerifyFolder"})
+        created_folder_id = int(f_payload["folder_id"])
+        require_ok(
+            ctx.mcp.call_tool("pins", {"action": "folder_move", "tab": tab1, "folder_id": str(created_folder_id)})[0],
+            "pins folder_move",
+        )
+        pins_txt = require_ok(ctx.mcp.call_tool("pins", {"action": "list"})[0], "pins list")
+        if "VerifyFolder" not in pins_txt:
+            raise CheckFailed(f"Expected VerifyFolder in pins list: {pins_txt!r}")
+        require_ok(
+            ctx.mcp.call_tool("pins", {"action": "folder_delete", "folder_id": str(created_folder_id)})[0],
+            "pins folder_delete",
+        )
+        created_folder_id = None
+        require_ok(ctx.mcp.call_tool("pins", {"action": "unpin", "tab": tab1})[0], "pins unpin")
+        require_ok(ctx.mcp.call_tool("pins", {"action": "favorite", "tab": tab2})[0], "pins favorite")
+        require_ok(ctx.mcp.call_tool("pins", {"action": "unfavorite", "tab": tab2})[0], "pins unfavorite")
+
+        # 4. `history`, `extensions`, `downloads`
+        require_ok(ctx.mcp.call_tool("history", {"action": "recent", "limit": 5})[0], "history recent")
+        require_ok(ctx.mcp.call_tool("history", {"action": "search", "query": "basic"})[0], "history search")
+        require_ok(ctx.mcp.call_tool("extensions", {"action": "list"})[0], "extensions list")
+        require_ok(ctx.mcp.call_tool("downloads", {"action": "list", "limit": 5})[0], "downloads list")
+
+        # 5. QuickJS `orbit run` SDK forwarding
+        sdk_code = (
+            "const sp = await orbit.space('info');\n"
+            "const st = await orbit.split('status');\n"
+            "const pn = await orbit.pins('list');\n"
+            "const hs = await orbit.history({ action: 'recent', limit: 3 });\n"
+            "const ex = await orbit.extensions('list');\n"
+            "return { hasSpace: Boolean(sp.space), hasSplit: typeof st.split === 'object' || 'split' in st, "
+            "hasPins: Array.isArray(pn.pins), hasHistory: Array.isArray(hs.entries), hasExt: Array.isArray(ex.extensions) };"
+        )
+        r = subprocess.run(
+            [str(ctx.cli_bin), "run", "--json", "-e", sdk_code],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if r.returncode != 0:
+            raise CheckFailed(f"`orbit run` native SDK failed (rc={r.returncode}): {r.stderr.strip() or r.stdout.strip()}")
+        val = json.loads(r.stdout).get("value", {})
+        if not all(val.get(k) for k in ("hasSpace", "hasSplit", "hasPins", "hasHistory", "hasExt")):
+            raise CheckFailed(f"`orbit run` native SDK returned incomplete flags: {val!r}")
+
+        # 6. `read_only` guardrail allows native reads and refuses native mutations
+        with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as ro_mcp:
+            ro_mcp.initialize(client_name="orbit-verify-native-readonly")
+            require_ok(
+                ro_mcp.call_tool("open", {"url": ctx.srv.url("/basic"), "read_only": True})[0],
+                "open read_only for native tools",
+            )
+            for read_call in (
+                ("space", {"action": "info"}),
+                ("split", {"action": "status"}),
+                ("pins", {"action": "list"}),
+                ("history", {"action": "recent", "limit": 2}),
+                ("extensions", {"action": "list"}),
+                ("downloads", {"action": "list"}),
+            ):
+                require_ok(ro_mcp.call_tool(read_call[0], read_call[1])[0], f"read_only allows {read_call[0]}")
+            for write_call in (
+                ("space", {"action": "create", "name": "BlockedSpace"}),
+                ("pins", {"action": "folder_create", "name": "BlockedFolder"}),
+                ("history", {"action": "forget", "url": "https://example.com"}),
+                ("downloads", {"action": "cancel", "id": 99999}),
+            ):
+                _require_refused(
+                    ro_mcp.call_tool(write_call[0], write_call[1])[0],
+                    f"read_only refuses {write_call[0]}:{write_call[1]['action']}",
+                    "read_only",
+                )
+            require_ok(ro_mcp.call_tool("release", {"summary": "native readonly check"})[0], "release ro_mcp")
+    finally:
+        if created_folder_id is not None:
+            ctx.mcp.call_tool("pins", {"action": "folder_delete", "folder_id": str(created_folder_id)})
+        if created_space_id is not None:
+            ctx.mcp.call_tool("space", {"action": "delete", "space": str(created_space_id)})
+        _close_tab_quietly(ctx.mcp, tab2)
+        _close_tab_quietly(ctx.mcp, tab1)
+
+
+def check_agent_adblock(ctx: VerifyContext) -> None:
+    """Verify native CEF IO-thread adblock blocks external ad script while bypassing 127.0.0.1 and toggling per-Space."""
+    tab = ensure_tab(ctx.mcp, ctx.srv.url("/adblock-test"))
+    try:
+        state = _poll_until(
+            lambda: json.loads(
+                require_ok(
+                    ctx.mcp.call_tool(
+                        "eval",
+                        {
+                            "tab": tab,
+                            "expression": "JSON.stringify({ local: Boolean(window.__localAdLoaded), extLoaded: Boolean(window.__externalAdLoaded), extErr: Boolean(window.__externalAdError) })",
+                        },
+                    )[0],
+                    "read adblock flags",
+                )
+            ),
+            lambda d: d.get("local") is True and (d.get("extErr") is True or d.get("extLoaded") is True),
+            timeout=5.0,
+            label="adblock fixture script states",
+        )
+        if state.get("extLoaded"):
+            raise CheckFailed(f"External ad script unexpectedly loaded: {state!r}")
+
+        _, sp_payload, _ = ctx.mcp.call_tool("space", {"action": "info"})
+        sp = sp_payload.get("space", {})
+        if not sp.get("adblock_enabled", False):
+            raise CheckFailed(f"Expected adblock_enabled=true on space info: {sp!r}")
+        if int(sp.get("adblock_blocked_count", 0)) < 1:
+            raise CheckFailed(f"Expected adblock_blocked_count >= 1 after blocking external ad script: {sp!r}")
+
+        _, off_payload, _ = ctx.mcp.call_tool("space", {"action": "set_adblock", "enabled": False})
+        if off_payload.get("adblock_enabled") is not False:
+            raise CheckFailed(f"Expected adblock_enabled=false after toggle: {off_payload!r}")
+        _, on_payload, _ = ctx.mcp.call_tool("space", {"action": "set_adblock", "enabled": True})
+        if on_payload.get("adblock_enabled") is not True:
+            raise CheckFailed(f"Expected adblock_enabled=true after restore: {on_payload!r}")
+    finally:
+        _close_tab_quietly(ctx.mcp, tab)
+
+
 FULL_ONLY_CHECKS: frozenset[str] = frozenset(
     {
         "space-overview-and-preview",
@@ -3038,6 +3307,10 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
         ("agent-realworld-spa-and-occlusion", check_agent_realworld_spa_and_occlusion),
         ("agent-script-run-and-sessions", check_agent_script_run_and_sessions),
         ("agent-v021-qa-regressions", check_agent_v021_qa_regressions),
+        ("agent-snapshot-compression", check_agent_snapshot_compression),
+        ("agent-audit-log", check_agent_audit_log),
+        ("agent-native-orbit-control", check_agent_native_orbit_control),
+        ("agent-adblock", check_agent_adblock),
         ("agent-snapshot-scale-and-unicode", check_agent_snapshot_scale_and_unicode),
         ("agent-guardrails", check_agent_guardrails),
     ],

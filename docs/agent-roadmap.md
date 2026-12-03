@@ -107,8 +107,8 @@
   - 当 Agent 通过 `Promise.all` 扇出 4–9 个后台标签页时，一键平铺为基于 GPUI Metal 的实时缩略网格，直观展示各标签页加载、滚动与提取状态，点击任意卡片即可放大查看或接管。
 - [ ] **`Cmd+K` Clean Markdown + Live MCP Pinned Resource（`orbit://context/pinned`）**：
   - 零 AI 锁定的极速上下文工作流：从 `Cmd+K` 或右键菜单一键 **(a) 复制为精简 Markdown**、**(b) 将当前标签页或选中元素 Pin 为随 `dirty_epoch` 自动刷新的实时 MCP 资源（`orbit://context/pinned`）**、**(c) 在当前页直接运行 QuickJS Skill**。
-- [ ] **Native `adblock-rust` in CEF**：
-  - 在 `crates/gpui-cef` 的 `CefResourceRequestHandler::on_before_resource_load` 中原生嵌入 Brave `adblock-rust` 引擎，按 Space 开关广告、追踪器与 GDPR Cookie 弹窗拦截。
+- [x] **Native `adblock-rust` in CEF**：
+  - 在 `crates/gpui-cef` 的 `CefResourceRequestHandler::on_before_resource_load`（CEF IO 线程）中原生嵌入 Brave `adblock-rust` 引擎，绕过 `localhost` / `127.0.0.1` / `chrome-extension://` / `orbit://`，并支持全局设置与按 Space 开关（`space(action="set_adblock")`）。
   - 既填补 Chromium 158 下 MV2 uBlock Origin 退场的空白，也大幅降低 Agent 面对的 DOM 噪音与弹窗遮挡失败率。
 - [ ] **0.13ms Native Keyboard Hint-Mode + Local Site Boosts**：
   - 复用 `agent_renderer.js` 的 0.13ms 交互元素几何引擎，提供零扩展延迟的 Vimium/SigmaOS 风格键盘提示导航（如 `Cmd+Shift+F`）。

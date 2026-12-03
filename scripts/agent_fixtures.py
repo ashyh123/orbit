@@ -1234,10 +1234,57 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/dense-list":
+            self._send(build_dense_list_html())
+            return
+
+        if path == "/ads/banner.js":
+            self._send(
+                b"window.__localAdLoaded = true;",
+                content_type="application/javascript; charset=utf-8",
+            )
+            return
+
+        if path == "/adblock-test":
+            body = _html_page(
+                "Orbit Adblock Fixture",
+                """
+                <h1>Adblock Fixture</h1>
+                <div id="adblock-status">LOADING</div>
+                <script>
+                  window.__localAdLoaded = false;
+                  window.__externalAdLoaded = false;
+                  window.__externalAdError = false;
+                </script>
+                <script src="/ads/banner.js"></script>
+                <script
+                  src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"
+                  onload="window.__externalAdLoaded = true;"
+                  onerror="window.__externalAdError = true;"
+                ></script>
+                <script>
+                  document.getElementById('adblock-status').textContent = 'READY';
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
         self._send(b"Not Found", content_type=TEXT_CONTENT_TYPE, status=404)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/api/dense-list/select":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                data = json.loads(raw_body.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                data = {}
+            payload = json.dumps({"ok": True, "id": data.get("id", "")}).encode("utf-8")
+            self._send(payload, content_type=JSON_CONTENT_TYPE)
+            return
+
         if parsed.path == "/api/echo":
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw_body = self.rfile.read(length) if length > 0 else b""
