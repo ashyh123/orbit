@@ -3120,7 +3120,12 @@ def check_agent_native_orbit_control(ctx: VerifyContext) -> None:
     """Verify native Orbit tools (`space`, `split`, `pins`, `history`, `extensions`, `downloads`), SDK, and read_only."""
     cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
     tab1 = ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
-    tab2 = ensure_tab(ctx.mcp, ctx.srv.url("/page2"))
+    tab2 = parse_tab_id(
+        require_ok(
+            ctx.mcp.call_tool("open", {"url": ctx.srv.url("/page2"), "new_tab": True})[0],
+            "open tab2 for native control",
+        )
+    )
     created_space_id: int | None = None
     created_folder_id: int | None = None
     try:
@@ -3128,8 +3133,14 @@ def check_agent_native_orbit_control(ctx: VerifyContext) -> None:
         info_txt = require_ok(ctx.mcp.call_tool("space", {"action": "info"})[0], "space info")
         if "tab(s)" not in info_txt:
             raise CheckFailed(f"Unexpected space info text: {info_txt!r}")
-        _, sp_payload, _ = ctx.mcp.call_tool("space", {"action": "create", "name": "VerifyNativeSpace"})
-        created_space_id = int(sp_payload["space"]["id"])
+        sp_txt = require_ok(
+            ctx.mcp.call_tool("space", {"action": "create", "name": "VerifyNativeSpace"})[0],
+            "space create",
+        )
+        m_sp = re.search(r"Created space (\d+)", sp_txt)
+        if not m_sp:
+            raise CheckFailed(f"Expected Created space ID in: {sp_txt!r}")
+        created_space_id = int(m_sp.group(1))
         require_ok(
             ctx.mcp.call_tool("space", {"action": "rename", "space": str(created_space_id), "name": "VerifyNativeRenamed"})[0],
             "space rename",
@@ -3143,29 +3154,45 @@ def check_agent_native_orbit_control(ctx: VerifyContext) -> None:
         )
         created_space_id = None
 
-        # 2. `split`: status, join, set_layout, separate
+        # 2. `split`: status on background space, and join/set_layout/separate on active space via take_over
         require_ok(ctx.mcp.call_tool("split", {"action": "status"})[0], "split status")
-        require_ok(
-            ctx.mcp.call_tool("split", {"action": "join", "tab": tab1, "other_tab": tab2})[0],
-            "split join",
-        )
-        require_ok(
-            ctx.mcp.call_tool("split", {"action": "set_layout", "layout": "cols2"})[0],
-            "split set_layout",
-        )
-        require_ok(ctx.mcp.call_tool("split", {"action": "separate"})[0], "split separate")
+        with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as split_mcp:
+            split_mcp.initialize(client_name="orbit-verify-native-split")
+            require_ok(split_mcp.call_tool("take_over", {"reason": "verify native split"})[0], "take_over for split")
+            sp_t1 = parse_tab_id(
+                require_ok(split_mcp.call_tool("open", {"url": ctx.srv.url("/basic"), "new_tab": True})[0], "split open t1")
+            )
+            sp_t2 = parse_tab_id(
+                require_ok(split_mcp.call_tool("open", {"url": ctx.srv.url("/page2"), "new_tab": True})[0], "split open t2")
+            )
+            require_ok(
+                split_mcp.call_tool("split", {"action": "join", "tab": sp_t1, "other_tab": sp_t2})[0],
+                "split join",
+            )
+            require_ok(
+                split_mcp.call_tool("split", {"action": "set_layout", "layout": "cols2"})[0],
+                "split set_layout",
+            )
+            require_ok(split_mcp.call_tool("split", {"action": "separate"})[0], "split separate")
+            require_ok(split_mcp.call_tool("release", {"summary": "split verify"})[0], "release split_mcp")
 
         # 3. `pins`: pin, list, folder_create, folder_move, folder_delete, unpin, favorite, unfavorite
         require_ok(ctx.mcp.call_tool("pins", {"action": "pin", "tab": tab1})[0], "pins pin")
-        _, f_payload, _ = ctx.mcp.call_tool("pins", {"action": "folder_create", "name": "VerifyFolder"})
-        created_folder_id = int(f_payload["folder_id"])
+        f_txt = require_ok(
+            ctx.mcp.call_tool("pins", {"action": "folder_create", "name": "VerifyFolder"})[0],
+            "pins folder_create",
+        )
+        m_f = re.search(r"Created folder (\d+)", f_txt)
+        if not m_f:
+            raise CheckFailed(f"Expected Created folder ID in: {f_txt!r}")
+        created_folder_id = int(m_f.group(1))
         require_ok(
             ctx.mcp.call_tool("pins", {"action": "folder_move", "tab": tab1, "folder_id": str(created_folder_id)})[0],
             "pins folder_move",
         )
         pins_txt = require_ok(ctx.mcp.call_tool("pins", {"action": "list"})[0], "pins list")
-        if "VerifyFolder" not in pins_txt:
-            raise CheckFailed(f"Expected VerifyFolder in pins list: {pins_txt!r}")
+        if "1 pinned tab(s), 1 folder(s)" not in pins_txt:
+            raise CheckFailed(f"Expected 1 pinned tab and 1 folder in pins list: {pins_txt!r}")
         require_ok(
             ctx.mcp.call_tool("pins", {"action": "folder_delete", "folder_id": str(created_folder_id)})[0],
             "pins folder_delete",
@@ -3189,7 +3216,7 @@ def check_agent_native_orbit_control(ctx: VerifyContext) -> None:
             "const hs = await orbit.history({ action: 'recent', limit: 3 });\n"
             "const ex = await orbit.extensions('list');\n"
             "return { hasSpace: Boolean(sp.space), hasSplit: typeof st.split === 'object' || 'split' in st, "
-            "hasPins: Array.isArray(pn.pins), hasHistory: Array.isArray(hs.entries), hasExt: Array.isArray(ex.extensions) };"
+            "hasPins: Array.isArray(pn.pinned) && Array.isArray(pn.favorites) && Array.isArray(pn.folders), hasHistory: Array.isArray(hs.entries), hasExt: Array.isArray(ex.extensions) };"
         )
         r = subprocess.run(
             [str(ctx.cli_bin), "run", "--json", "-e", sdk_code],
@@ -3266,19 +3293,27 @@ def check_agent_adblock(ctx: VerifyContext) -> None:
         if state.get("extLoaded"):
             raise CheckFailed(f"External ad script unexpectedly loaded: {state!r}")
 
-        _, sp_payload, _ = ctx.mcp.call_tool("space", {"action": "info"})
-        sp = sp_payload.get("space", {})
-        if not sp.get("adblock_enabled", False):
-            raise CheckFailed(f"Expected adblock_enabled=true on space info: {sp!r}")
-        if int(sp.get("adblock_blocked_count", 0)) < 1:
-            raise CheckFailed(f"Expected adblock_blocked_count >= 1 after blocking external ad script: {sp!r}")
+        sp_txt = require_ok(ctx.mcp.call_tool("space", {"action": "info"})[0], "space info")
+        m_ab = re.search(r"adblock=(true|false) \(blocked (\d+)\)", sp_txt)
+        if not m_ab:
+            raise CheckFailed(f"Expected adblock state in space info text: {sp_txt!r}")
+        if m_ab.group(1) != "true":
+            raise CheckFailed(f"Expected adblock=true on space info: {sp_txt!r}")
+        if int(m_ab.group(2)) < 1:
+            raise CheckFailed(f"Expected blocked >= 1 after blocking external ad script: {sp_txt!r}")
 
-        _, off_payload, _ = ctx.mcp.call_tool("space", {"action": "set_adblock", "enabled": False})
-        if off_payload.get("adblock_enabled") is not False:
-            raise CheckFailed(f"Expected adblock_enabled=false after toggle: {off_payload!r}")
-        _, on_payload, _ = ctx.mcp.call_tool("space", {"action": "set_adblock", "enabled": True})
-        if on_payload.get("adblock_enabled") is not True:
-            raise CheckFailed(f"Expected adblock_enabled=true after restore: {on_payload!r}")
+        off_txt = require_ok(
+            ctx.mcp.call_tool("space", {"action": "set_adblock", "enabled": False})[0],
+            "space set_adblock false",
+        )
+        if "to false" not in off_txt:
+            raise CheckFailed(f"Expected adblock set to false: {off_txt!r}")
+        on_txt = require_ok(
+            ctx.mcp.call_tool("space", {"action": "set_adblock", "enabled": True})[0],
+            "space set_adblock true",
+        )
+        if "to true" not in on_txt:
+            raise CheckFailed(f"Expected adblock set to true: {on_txt!r}")
     finally:
         _close_tab_quietly(ctx.mcp, tab)
 

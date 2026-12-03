@@ -1059,6 +1059,11 @@ def check_window_open(ctx):
         except (Failed, OSError):
             pass
         popup_page.close()
+        wait_until(
+            lambda: all(t.get("id") != popup["id"] for t in ctx.targets()),
+            3,
+            0.05,
+        )
 
 
 @check("download-and-page", "A download link saves a file and appears on Downloads")

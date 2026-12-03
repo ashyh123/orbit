@@ -336,7 +336,7 @@ class _FakeMcpClient:
                 self._step = 1
             elif ref == "e13":
                 srv.state["checkout_order"] = dict(agent_eval.EXPECTED_CHECKOUT)
-            elif ref == "e30":
+            elif ref == "e30" or f"Claim {agent_eval.DENSE_LIST_EXPECTED_ID}" in str(args.get("locator", "")):
                 srv.state["dense_list_selected"] = agent_eval.DENSE_LIST_EXPECTED_ID
             elif ref == "e40":
                 self._step = 1

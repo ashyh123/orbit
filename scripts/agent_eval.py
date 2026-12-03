@@ -814,9 +814,14 @@ try {{
 
 def _scripted_dense_list_snapshot_budget(tmcp: TrackedMcp, srv: EvalServer) -> None:
     tab = tmcp.ensure_tab(srv.url("/tasks/dense-list"))
-    snap = require_ok(tmcp.call("snapshot", {"tab": tab}), "snapshot dense list")
-    claim_ref = find_ref(snap, f"Claim {DENSE_LIST_EXPECTED_ID}", role="button")
-    require_ok(tmcp.call("click", {"tab": tab, "ref": claim_ref}), "click Claim target")
+    require_ok(
+        tmcp.call("snapshot", {"tab": tab, "scope": "full", "compact": True}),
+        "snapshot dense list",
+    )
+    require_ok(
+        tmcp.call("click", {"tab": tab, "locator": f"text=Claim {DENSE_LIST_EXPECTED_ID}"}),
+        "click Claim target",
+    )
     require_ok(
         tmcp.call("wait", {"tab": tab, "for": "text", "value": f"SELECTED:{DENSE_LIST_EXPECTED_ID}", "timeout_ms": 5000}),
         "wait SELECTED target",
