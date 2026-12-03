@@ -1118,7 +1118,7 @@ mod tests {
                         }),
                     ),
                     "upload" | "downloads" | "wait_for_download" | "mouse" | "drag_and_drop"
-                    | "press" => Reply::ok(
+                    | "press" | "space" | "split" | "pins" | "history" | "extensions" => Reply::ok(
                         req.id,
                         json!({
                             "method": req.method,
@@ -2349,6 +2349,90 @@ mod tests {
                 "window_id": "w5",
                 "space_id": "s6",
                 "tab_id": "t7",
+            })
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sdk_native_tools_forward_expected_payloads() {
+        let (_folder, client, server) = connect_mock("sdk-native-tools");
+        let mgr = SessionManager::new();
+
+        let code = r#"
+            const sp = await orbit.space({ action: "create", name: "Work", theme: "ocean" });
+            const spStr = await orbit.space("list_tabs");
+            const spl = await orbit.split({ action: "join", tab: "t1", other_tab: "t2", side: "right" });
+            const pn = await orbit.pins({ action: "folder_create", name: "Docs" });
+            const hi = await orbit.history({ action: "search", query: "orbit", limit: 10 });
+            const ex = await orbit.extensions({ action: "set_enabled", id: "abc", enabled: false });
+            const dl = await orbit.downloads({ action: "pause", id: 7 });
+            return { sp, spStr, spl, pn, hi, ex, dl };
+        "#;
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: code.into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            out.value["sp"],
+            json!({
+                "method": "space",
+                "params": { "action": "create", "name": "Work", "theme": "ocean" }
+            })
+        );
+        assert_eq!(
+            out.value["spStr"],
+            json!({
+                "method": "space",
+                "params": { "action": "list_tabs" }
+            })
+        );
+        assert_eq!(
+            out.value["spl"],
+            json!({
+                "method": "split",
+                "params": { "action": "join", "tab": "t1", "other_tab": "t2", "side": "right" }
+            })
+        );
+        assert_eq!(
+            out.value["pn"],
+            json!({
+                "method": "pins",
+                "params": { "action": "folder_create", "name": "Docs" }
+            })
+        );
+        assert_eq!(
+            out.value["hi"],
+            json!({
+                "method": "history",
+                "params": { "action": "search", "query": "orbit", "limit": 10 }
+            })
+        );
+        assert_eq!(
+            out.value["ex"],
+            json!({
+                "method": "extensions",
+                "params": { "action": "set_enabled", "id": "abc", "enabled": false }
+            })
+        );
+        assert_eq!(
+            out.value["dl"],
+            json!({
+                "method": "downloads",
+                "params": { "action": "pause", "id": 7 }
             })
         );
 

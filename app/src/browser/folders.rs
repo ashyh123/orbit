@@ -861,6 +861,132 @@ impl BrowserWindow {
         self.save_spaces(cx);
         cx.notify();
     }
+
+    pub(crate) fn agent_folder_create(
+        &mut self,
+        space_id: u64,
+        name: String,
+        parent: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let space_idx = self
+            .spaces
+            .iter()
+            .position(|s| s.id == space_id)
+            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        let id = self.next_folder_id();
+        let folder_name = {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                NEW_FOLDER.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let space = &mut self.spaces[space_idx];
+        space.pins_collapsed = false;
+        let mut tree = space.tree();
+        tree.insert_folder(
+            Folder {
+                id,
+                parent,
+                name: folder_name.clone(),
+                collapsed: false,
+            },
+            None,
+        );
+        space.set_tree(tree);
+        self.save_spaces(cx);
+        cx.notify();
+        Ok(serde_json::json!({
+            "id": id,
+            "name": folder_name,
+            "parent": parent,
+            "space_id": space_id,
+        }))
+    }
+
+    pub(crate) fn agent_folder_move_tab(
+        &mut self,
+        space_id: u64,
+        tab_id: u64,
+        folder_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let space_idx = self
+            .spaces
+            .iter()
+            .position(|s| s.id == space_id)
+            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        if let Some(fid) = folder_id {
+            if !self.spaces[space_idx].folders.iter().any(|f| f.id == fid) {
+                return Err(format!("Folder {fid} not found in space {space_id}."));
+            }
+        }
+        // If the tab is a favorite, demote it to a pinned tab first.
+        if let Some(fav_idx) = self.spaces[space_idx]
+            .favorites
+            .iter()
+            .position(|t| t.id == tab_id)
+        {
+            let mut tab = self.spaces[space_idx].favorites.remove(fav_idx);
+            tab.pinned = true;
+            tab.folder = None;
+            let boundary = self.spaces[space_idx].pinned_count();
+            self.spaces[space_idx].tabs.insert(boundary, tab);
+        }
+        let tab_idx = self.spaces[space_idx]
+            .tabs
+            .iter()
+            .position(|t| t.id == tab_id)
+            .ok_or_else(|| format!("Tab t{tab_id} not found in space {space_id}."))?;
+        if !self.spaces[space_idx].tabs[tab_idx].pinned {
+            let mut tab = self.spaces[space_idx].tabs.remove(tab_idx);
+            tab.url = tab.url(cx);
+            tab.title = tab.title(cx);
+            tab.pinned = true;
+            let boundary = self.spaces[space_idx].pinned_count();
+            self.spaces[space_idx].tabs.insert(boundary, tab);
+        }
+        let place = match folder_id {
+            Some(fid) => Place::Into(fid),
+            None => Place::End,
+        };
+        let space = &mut self.spaces[space_idx];
+        let mut tree = space.tree();
+        tree.move_pin(tab_id, place);
+        space.set_tree(tree);
+        self.save_spaces(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn agent_folder_delete(
+        &mut self,
+        space_id: u64,
+        folder_id: u64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let space_idx = self
+            .spaces
+            .iter()
+            .position(|s| s.id == space_id)
+            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        if !self.spaces[space_idx]
+            .folders
+            .iter()
+            .any(|f| f.id == folder_id)
+        {
+            return Err(format!("Folder {folder_id} not found in space {space_id}."));
+        }
+        let space = &mut self.spaces[space_idx];
+        let mut tree = space.tree();
+        tree.remove_folder(folder_id);
+        space.set_tree(tree);
+        self.save_spaces(cx);
+        cx.notify();
+        Ok(())
+    }
 }
 
 #[cfg(test)]

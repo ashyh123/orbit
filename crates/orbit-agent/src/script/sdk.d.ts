@@ -5,7 +5,13 @@ declare const orbit: {
   open(url: string, opts?: { new_tab?: boolean; name?: string; profile?: string }): Promise<Page>;
   tabs(): Promise<Page[]>;
   page(tabId: string): Page;
-  spaces(): Promise<any>; downloads(opts?: Opts): Promise<any>;
+  spaces(): Promise<any>;
+  space(opts?: string | { action?: "info" | "list_tabs" | "create" | "rename" | "delete" | "set_theme" | "suspend" | "wake" | "set_adblock"; space?: string; name?: string; profile?: string; theme?: string; enabled?: boolean }): Promise<any>;
+  split(opts?: string | { action?: "status" | "join" | "add" | "remove" | "set_layout" | "separate"; tab?: string; other_tab?: string; layout?: "single" | "cols2" | "cols3" | "main_stack" | "grid2x2"; side?: "left" | "right" }): Promise<any>;
+  pins(opts?: string | { action?: "list" | "pin" | "unpin" | "favorite" | "unfavorite" | "folder_create" | "folder_move" | "folder_delete"; tab?: string; folder_id?: number | string; name?: string; space?: string }): Promise<any>;
+  history(opts?: string | { action?: "recent" | "search" | "forget"; query?: string; url?: string; limit?: number }): Promise<any>;
+  extensions(opts?: string | { action?: "list" | "info" | "set_enabled" | "pin"; id?: string; enabled?: boolean; pinned?: boolean }): Promise<any>;
+  downloads(opts?: string | { action?: "list" | "pause" | "resume" | "cancel" | "reveal" | "forget"; id?: number | string; limit?: number; active_only?: boolean }): Promise<any>;
   switchSpace(space: string, reason: string): Promise<any>;
   takeOver(reason: string | ({ reason: string } & Opts), space?: string | { space?: string; window_id?: string; space_id?: string; tab_id?: string }): Promise<any>;
   handOff(reason: string, opts?: { non_blocking?: boolean }): Promise<any>;

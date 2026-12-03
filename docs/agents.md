@@ -15,7 +15,7 @@ and can be toggled off in Settings).
   - `orbit mcp`: MCP server over stdio (`initialize`, `tools/list`,
     `tools/call`, `ping`, `notifications/cancelled` with end-to-end
     cancellation propagation into `agent.sock` and QuickJS-NG scripts) exposing
-    38 tools plus server instructions;
+    43 tools plus server instructions;
   - `orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
     runs programmable JavaScript workflows in the embedded QuickJS-NG
     (`rquickjs`) runtime;
@@ -358,7 +358,7 @@ configures it) can scope itself by passing either option to `open`:
   - Guardrails are voluntary: an agent that never declares them is
     unrestricted, and a new connection starts unrestricted.
 
-## The 38 MCP tools
+## The 43 MCP tools
 
 MCP clients expose these as `mcp__orbit__<name>`. `tab` is optional on most
 tools and defaults to the active tab in the agent window (tab ids look like
@@ -385,7 +385,7 @@ default; pass `strict: false` to act on the first match).
 | `select` | `tab`, `ref` or `locator`, `nth`, `strict` (default `true`), `values` (required array), `then_snapshot` (default `false`) | Selects options in a `<select>` element identified by `ref` or `locator`, by value or label. |
 | `hover` | `tab`, `ref` or `locator`, `nth`, `strict` (default `true`) | Moves the pointer over an element identified by `ref` or `locator` (e.g. for hover menus). |
 | `upload` | `tab`, `ref` (optional), `files` (required array of absolute paths, or `[]` to clear), `then_snapshot` (default `false`) | Attaches local files to a `<input type="file">` element (`ref`) or supplies files to the last intercepted file chooser dialog when `ref` is omitted. |
-| `downloads` | `limit` (`1`–`200`, default `20`), `active_only` (default `false`) | Lists recent or active downloads tracked by Orbit (key, filename, state, path, bytes). |
+| `downloads` | `action` (`list` \| `pause` \| `resume` \| `cancel` \| `reveal` \| `forget`, default `"list"`), `id`, `limit` (`1`–`200`, default `20`), `active_only` (default `false`) | Lists recent or active downloads tracked by Orbit (id/key, filename, state, path, bytes) or controls a download by `id`. |
 | `wait_for_download` | `tab`, `save_as`, `timeout_ms` (`100`–`110000`, default `30000`), `since_key` | Waits for the next download triggered from `tab` to finish, optionally overriding its destination file or directory via `save_as` (works for `Content-Disposition`, `blob:`, and POST downloads). |
 | `mouse` | `tab`, `action` (`click` \| `move` \| `down` \| `up` \| `wheel`, required), `x` (required), `y` (required), `button` (`left` \| `right` \| `middle`, default `"left"`), `double` (default `false`), `delta_x` (default `0`), `delta_y` (default `0`), `modifiers` (`shift`, `control`, `alt`), `then_snapshot` (default `false`) | Dispatches coordinate-level mouse events for Canvas, WebGL, SVG, maps, and custom pointer widgets. |
 | `drag_and_drop` | `tab`, `source_ref` or `source_x`/`source_y`, `target_ref` or `target_x`/`target_y`, `steps` (`1`–`50`, default `10`), `then_snapshot` (default `false`) | Performs a smooth multi-step pointer drag from a source element or coordinate to a target element or coordinate. |
@@ -410,6 +410,11 @@ default; pass `strict: false` to act on the first match).
 | `set_audio_muted` | `tab`, `muted` (required boolean) | Mutes or unmutes audio playback for a tab. |
 | `task` | `action` (`list` \| `create` \| `claim` \| `detach` \| `close`, required), `task_id`, `label`, `keep` (`"all"` or array of tab ids) | Manages persistent cross-turn `TaskSpace` lifecycles across stateless or reconnecting agent sessions. |
 | `release` | `summary`, `keep` (`"all"` or array of tab ids, default `[]`), `close` (default `true`, legacy) | Marks the agent's task finished with an optional user-facing summary. Default (`keep` omitted or `[]`) closes agent-opened tabs and auto-destroys the Space when no user tabs remain; `keep: ["t4"]` or `keep: "all"` retains those tabs and smoothly hands the Space to the user as a permanent Space. On a taken-over Space, always detaches without closing user tabs. |
+| `space` | `action` (`info` \| `list_tabs` \| `create` \| `rename` \| `delete` \| `set_theme` \| `suspend` \| `wake` \| `set_adblock`, default `"info"`), `space`, `name`, `profile`, `theme`, `enabled` | Inspects or manages Orbit Spaces (metadata, tab listing, creation, renaming, deletion, theme presets, sleeping/waking tabs, per-space adblock). |
+| `split` | `action` (`status` \| `join` \| `add` \| `remove` \| `set_layout` \| `separate`, default `"status"`), `tab`, `other_tab`, `layout` (`single` \| `cols2` \| `cols3` \| `main_stack` \| `grid2x2`), `side` (`left` \| `right`) | Inspects or controls split-pane layouts in the active window. |
+| `pins` | `action` (`list` \| `pin` \| `unpin` \| `favorite` \| `unfavorite` \| `folder_create` \| `folder_move` \| `folder_delete`, default `"list"`), `tab`, `folder_id`, `name`, `space` | Lists or manages pinned tabs, favorites, and pin folders in a Space. |
+| `history` | `action` (`recent` \| `search` \| `forget`, default `"recent"`), `query`, `url`, `limit` (`1`–`200`, default `20`) | Lists recent browsing history, searches history entries, or forgets a URL. |
+| `extensions` | `action` (`list` \| `info` \| `set_enabled` \| `pin`, default `"list"`), `id`, `enabled`, `pinned` | Lists installed Chrome extensions, inspects details, toggles enabled state, or pins/unpins in the toolbar. |
 
 **Server instructions.** `orbit mcp` sends `tools::INSTRUCTIONS` on `initialize`
 describing the snapshot/ref loop, `script` and `batch` workflows, space

@@ -713,19 +713,25 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "downloads",
-        title: "List downloads",
-        description: "Lists recent downloads tracked by Orbit, including their keys, statuses, and saved paths.",
+        title: "Manage downloads",
+        description: "Lists recent downloads tracked by Orbit or controls a download (pause, resume, cancel, reveal, forget).",
         input: || {
             object(
                 json!({
+                    "action": { "type": "string", "enum": ["list", "pause", "resume", "cancel", "reveal", "forget"], "default": "list" },
+                    "id": { "type": ["integer", "string"], "description": "Download key (integer or string) for pause, resume, cancel, reveal, or forget." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
                     "active_only": { "type": "boolean", "default": false },
                 }),
                 &[],
             )
         },
-        read_only: true,
-        effect: Effect::Reads,
+        read_only: false,
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("list"),
+            reads: &["list"],
+        },
         asks_the_person: false,
     },
     Tool {
@@ -999,6 +1005,125 @@ pub static TOOLS: &[Tool] = &[
         effect: Effect::Manages,
         asks_the_person: false,
     },
+    Tool {
+        name: "space",
+        title: "Manage spaces",
+        description: "Inspects or manages Orbit Spaces (info, list_tabs, create, rename, delete, set_theme, suspend, wake, set_adblock).",
+        input: || {
+            object(
+                json!({
+                    "action": { "type": "string", "enum": ["info", "list_tabs", "create", "rename", "delete", "set_theme", "suspend", "wake", "set_adblock"], "default": "info" },
+                    "space": { "type": "string", "description": "Target space name or id (defaults to active space)." },
+                    "name": { "type": "string", "description": "Space name for create or rename." },
+                    "profile": { "type": "string", "description": "Optional profile name or mode for create." },
+                    "theme": { "type": "string", "description": "Preset theme name or index (0-9) for set_theme." },
+                    "enabled": { "type": "boolean", "description": "Enable or disable adblock for set_adblock." },
+                }),
+                &[],
+            )
+        },
+        read_only: false,
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("info"),
+            reads: &["info", "list_tabs"],
+        },
+        asks_the_person: false,
+    },
+    Tool {
+        name: "split",
+        title: "Manage split view",
+        description: "Inspects or controls split-pane layouts in the active Orbit window.",
+        input: || {
+            object(
+                json!({
+                    "action": { "type": "string", "enum": ["status", "join", "add", "remove", "set_layout", "separate"], "default": "status" },
+                    "tab": tab(),
+                    "other_tab": { "type": "string", "description": "Second tab id (e.g. \"t4\") for join." },
+                    "layout": { "type": "string", "enum": ["single", "cols2", "cols3", "main_stack", "grid2x2"], "description": "Layout mode for set_layout." },
+                    "side": { "type": "string", "enum": ["left", "right"], "description": "Side placement when joining." },
+                }),
+                &[],
+            )
+        },
+        read_only: false,
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("status"),
+            reads: &["status"],
+        },
+        asks_the_person: false,
+    },
+    Tool {
+        name: "pins",
+        title: "Manage pins and favorites",
+        description: "Lists or manages pinned tabs, favorites, and pin folders in a Space.",
+        input: || {
+            object(
+                json!({
+                    "action": { "type": "string", "enum": ["list", "pin", "unpin", "favorite", "unfavorite", "folder_create", "folder_move", "folder_delete"], "default": "list" },
+                    "tab": tab(),
+                    "folder_id": { "type": ["integer", "string"], "description": "Target folder id for folder_move or folder_delete." },
+                    "name": { "type": "string", "description": "Folder name for folder_create." },
+                    "space": { "type": "string", "description": "Optional space name or id." },
+                }),
+                &[],
+            )
+        },
+        read_only: false,
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("list"),
+            reads: &["list"],
+        },
+        asks_the_person: false,
+    },
+    Tool {
+        name: "history",
+        title: "Browse history",
+        description: "Lists recent history, searches history entries, or forgets a URL from history.",
+        input: || {
+            object(
+                json!({
+                    "action": { "type": "string", "enum": ["recent", "search", "forget"], "default": "recent" },
+                    "query": { "type": "string", "description": "Search query for search." },
+                    "url": { "type": "string", "description": "URL to forget." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                }),
+                &[],
+            )
+        },
+        read_only: false,
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("recent"),
+            reads: &["recent", "search"],
+        },
+        asks_the_person: false,
+    },
+    Tool {
+        name: "extensions",
+        title: "Manage extensions",
+        description: "Lists installed extensions, inspects extension info, enables/disables, or pins extensions.",
+        input: || {
+            object(
+                json!({
+                    "action": { "type": "string", "enum": ["list", "info", "set_enabled", "pin"], "default": "list" },
+                    "id": { "type": "string", "description": "Extension key or id." },
+                    "enabled": { "type": "boolean", "description": "Enable or disable the extension for set_enabled." },
+                    "pinned": { "type": "boolean", "description": "Pin or unpin the extension for pin." },
+                }),
+                &[],
+            )
+        },
+        read_only: false,
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("list"),
+            reads: &["list", "info"],
+        },
+        asks_the_person: false,
+    },
 ];
 
 #[cfg(test)]
@@ -1035,7 +1160,7 @@ mod tests {
 
     #[test]
     fn every_tool_is_classified_for_read_only_workspaces() {
-        assert_eq!(TOOLS.len(), 38, "a tool was added or removed");
+        assert_eq!(TOOLS.len(), 43, "a tool was added or removed");
         let reads = |tool: &Tool| !tool.acts(&json!({}));
         let classified: Vec<(&str, Effect)> = TOOLS.iter().map(|t| (t.name, t.effect)).collect();
         for (name, effect) in &classified {
@@ -1116,6 +1241,11 @@ mod tests {
             "downloads",
             "wait_for_download",
             "spaces",
+            "space",
+            "split",
+            "pins",
+            "history",
+            "extensions",
             "wait_for_control",
             "scroll",
             "hover",
@@ -1145,6 +1275,62 @@ mod tests {
         assert!(!acts("wait", json!({ "for": "load" })));
         // A predicate is JavaScript the page runs.
         assert!(acts("wait", json!({ "for": "function" })));
+
+        // Consolidated native Orbit control tools & extended downloads.
+        assert!(!acts("space", json!({})));
+        assert!(!acts("space", json!({ "action": "info" })));
+        assert!(!acts("space", json!({ "action": "list_tabs" })));
+        for action in [
+            "create",
+            "rename",
+            "delete",
+            "set_theme",
+            "suspend",
+            "wake",
+            "set_adblock",
+        ] {
+            assert!(acts("space", json!({ "action": action })), "space {action}");
+        }
+
+        assert!(!acts("split", json!({})));
+        assert!(!acts("split", json!({ "action": "status" })));
+        for action in ["join", "add", "remove", "set_layout", "separate"] {
+            assert!(acts("split", json!({ "action": action })), "split {action}");
+        }
+
+        assert!(!acts("pins", json!({})));
+        assert!(!acts("pins", json!({ "action": "list" })));
+        for action in [
+            "pin",
+            "unpin",
+            "favorite",
+            "unfavorite",
+            "folder_create",
+            "folder_move",
+            "folder_delete",
+        ] {
+            assert!(acts("pins", json!({ "action": action })), "pins {action}");
+        }
+
+        assert!(!acts("history", json!({})));
+        assert!(!acts("history", json!({ "action": "recent" })));
+        assert!(!acts("history", json!({ "action": "search" })));
+        assert!(acts("history", json!({ "action": "forget" })));
+
+        assert!(!acts("extensions", json!({})));
+        assert!(!acts("extensions", json!({ "action": "list" })));
+        assert!(!acts("extensions", json!({ "action": "info" })));
+        assert!(acts("extensions", json!({ "action": "set_enabled" })));
+        assert!(acts("extensions", json!({ "action": "pin" })));
+
+        assert!(!acts("downloads", json!({})));
+        assert!(!acts("downloads", json!({ "action": "list" })));
+        for action in ["pause", "resume", "cancel", "reveal", "forget"] {
+            assert!(
+                acts("downloads", json!({ "action": action })),
+                "downloads {action}"
+            );
+        }
     }
 
     #[test]
@@ -1389,10 +1575,11 @@ mod tests {
         );
 
         let downloads = find("downloads").expect("downloads tool registered");
-        assert!(downloads.read_only);
+        assert!(!downloads.read_only);
         assert!(!downloads.asks_the_person);
         let downloads_schema = (downloads.input)();
         assert_eq!(downloads_schema["required"], json!([]));
+        assert_eq!(downloads_schema["properties"]["action"]["default"], "list");
         assert_eq!(downloads_schema["properties"]["limit"]["minimum"], 1);
         assert_eq!(downloads_schema["properties"]["limit"]["maximum"], 200);
         assert_eq!(downloads_schema["properties"]["limit"]["default"], 20);
