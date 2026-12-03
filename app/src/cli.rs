@@ -202,7 +202,7 @@ fn handle_status(request: &Request, cx: &App) -> Reply {
             "protocol": PROTOCOL,
             "agents_enabled": settings.agents,
             "agents_quiet": settings.agents_quiet,
-            "agent_socket": protocol::socket_path().map(|p| p.display().to_string()),
+            "agent_socket": crate::agent::socket_path().map(|p| p.display().to_string()),
             "cli_socket": socket_path().map(|p| p.display().to_string()),
             "windows": windows.len(),
             "active_agents": active_agents,

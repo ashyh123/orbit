@@ -11,7 +11,14 @@
 
 /// File name the wrapped user script is evaluated under, so its stack frames
 /// are told apart from the SDK's.
+#[cfg(test)]
 pub const SCRIPT_FILE: &str = "<script>";
+
+/// Per-run file name so stack frames from an earlier run in a persistent
+/// session cannot be misattributed to the current run's source lines.
+pub fn script_file_for_gen(gen: u64) -> String {
+    format!("<script#{gen}>")
+}
 
 /// The longest source line quoted back in an error.
 const MAX_QUOTED: usize = 120;
@@ -23,11 +30,11 @@ pub struct Place {
     pub column: usize,
 }
 
-/// Finds the innermost stack frame in [`SCRIPT_FILE`] and returns its
+/// Finds the innermost stack frame in `script_file` and returns its
 /// `(line, column)` in the wrapped script. QuickJS frames read
-/// `    at name (<script>:12:5)`.
-fn first_script_frame(stack: &str) -> Option<(usize, usize)> {
-    let marker = format!("{SCRIPT_FILE}:");
+/// `    at name (<script#1>:12:5)`.
+fn first_script_frame_in(stack: &str, script_file: &str) -> Option<(usize, usize)> {
+    let marker = format!("{script_file}:");
     stack.lines().find_map(|frame| {
         let rest = &frame[frame.find(&marker)? + marker.len()..];
         let mut parts = rest.split(|c: char| !c.is_ascii_digit());
@@ -35,6 +42,11 @@ fn first_script_frame(stack: &str) -> Option<(usize, usize)> {
         let column = parts.next().and_then(|c| c.parse().ok()).unwrap_or(1);
         Some((line, column))
     })
+}
+
+#[cfg(test)]
+fn first_script_frame(stack: &str) -> Option<(usize, usize)> {
+    first_script_frame_in(stack, SCRIPT_FILE)
 }
 
 /// Maps a 1-based column on `transformed` to the same spot on `original` by
@@ -117,14 +129,15 @@ fn callee_at(line: &str, column: usize) -> Option<(String, usize)> {
 }
 
 /// Where in `source` the error with `stack` happened, given the transformed
-/// body that ran and how many lines the wrapper put before it.
-pub fn place_in_source(
+/// body that ran, its `script_file`, and how many lines the wrapper put before it.
+pub fn place_in_source_for(
+    script_file: &str,
     stack: &str,
     body: &str,
     source: &str,
     header_lines: usize,
 ) -> Option<Place> {
-    let (wrapped_line, wrapped_column) = first_script_frame(stack)?;
+    let (wrapped_line, wrapped_column) = first_script_frame_in(stack, script_file)?;
     let line = wrapped_line.checked_sub(header_lines)?;
     let original = source.lines().nth(line.checked_sub(1)?)?;
     let transformed = body.lines().nth(line - 1).unwrap_or(original);
@@ -136,14 +149,15 @@ pub fn place_in_source(
 
 /// The message an agent sees for an error thrown by its script: the engine's
 /// message, the callee for a bare "not a function", and where it happened.
-pub fn describe(
+pub fn describe_in(
+    script_file: &str,
     message: &str,
     stack: &str,
     body: &str,
     source: &str,
     header_lines: usize,
 ) -> String {
-    let Some(place) = place_in_source(stack, body, source, header_lines) else {
+    let Some(place) = place_in_source_for(script_file, stack, body, source, header_lines) else {
         return message.to_string();
     };
     let line = source.lines().nth(place.line - 1).unwrap_or_default();
@@ -166,6 +180,17 @@ pub fn describe(
         "{message} (script line {}:{}: {quoted})",
         place.line, place.column
     )
+}
+
+#[cfg(test)]
+pub fn describe(
+    message: &str,
+    stack: &str,
+    body: &str,
+    source: &str,
+    header_lines: usize,
+) -> String {
+    describe_in(SCRIPT_FILE, message, stack, body, source, header_lines)
 }
 
 #[cfg(test)]
@@ -225,6 +250,24 @@ mod tests {
         assert_eq!(
             describe("boom", "    at f (<script>:40:1)\n", body, source, 4),
             "boom"
+        );
+    }
+
+    #[test]
+    fn skips_earlier_session_gen_frames_even_when_line_numbers_overlap() {
+        let run2_source = "const a = 1;\nbad()";
+        let run2_body = "globalThis.a = 1;\nreturn (bad());";
+        let stack = "    at bad (<script#1>:5:3)\n    at <anonymous> (<script#2>:6:1)\n";
+        assert_eq!(
+            describe_in(
+                &script_file_for_gen(2),
+                "missing is not defined",
+                stack,
+                run2_body,
+                run2_source,
+                4,
+            ),
+            "missing is not defined (script line 2:1: bad())"
         );
     }
 }

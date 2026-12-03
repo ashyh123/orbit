@@ -349,7 +349,7 @@ pub fn apply_setting(cx: &mut App) {
 
 /// Where the socket goes: where `orbit` looks for this profile's, unless a
 /// development build is told otherwise.
-fn socket_path() -> Option<PathBuf> {
+pub(crate) fn socket_path() -> Option<PathBuf> {
     if let Ok(path) = crate::dev::var(protocol::SOCKET_OVERRIDE) {
         return Some(PathBuf::from(path));
     }

@@ -5874,9 +5874,10 @@ impl BrowserWindow {
                             )
                         })
                         // Full-width 44px top toolbar above the page area.
-                        .when(!onboarding && !self.is_agent(), |area| {
-                            area.child(self.render_top_toolbar(fullscreen, cx))
-                        })
+                        .when(
+                            !onboarding && !self.is_agent() && !self.is_page_fullscreen(),
+                            |area| area.child(self.render_top_toolbar(fullscreen, cx)),
+                        )
                         // Minimal draggable titlebar for dedicated agent windows only.
                         .children(self.render_agent_titlebar(cx))
                         .children(self.render_agent_question_inline(cx))

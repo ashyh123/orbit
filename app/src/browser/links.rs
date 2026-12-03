@@ -357,9 +357,18 @@ pub(super) fn adopted(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Entity<Webview>> {
+    adopted_in_bounds(popup, None, window, cx)
+}
+
+pub(super) fn adopted_in_bounds(
+    popup: PopupId,
+    initial_bounds: Option<Bounds<Pixels>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<Webview>> {
     Webview::can_adopt(popup).then(|| {
         cx.new(|cx| {
-            Webview::adopt(popup, window, cx).unwrap_or_else(|| {
+            Webview::adopt_in_bounds(popup, initial_bounds, window, cx).unwrap_or_else(|| {
                 log::warn!("a popup went away while it was being adopted");
                 Webview::new(window, cx, BrowserWindow::page_options("about:blank"))
             })
@@ -821,7 +830,11 @@ impl BrowserWindow {
                 self.open_window_for(Opening::Popup(popup), source, None, cx)
             }
             Place::Tab | Place::BackgroundTab => {
-                let Some(webview) = adopted(popup, window, cx) else {
+                let initial_bounds = self
+                    .tab_webview(tab_id)
+                    .or_else(|| self.active_webview())
+                    .map(|webview| webview.read(cx).bounds());
+                let Some(webview) = adopted_in_bounds(popup, initial_bounds, window, cx) else {
                     return;
                 };
                 let id = self.add_tab_under(tab_id, url.to_string(), profile);

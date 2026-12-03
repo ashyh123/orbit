@@ -231,6 +231,18 @@ fn resolve_task_profile_arg(profile: Option<String>) -> (AgentProfileMode, Optio
     }
 }
 
+/// Resolves (and upgrades from Main if needed) the profile used when an agent
+/// enters the isolated Agents space (`switch_space("Agents")`).
+/// Returns `(profile, upgraded_from_main)`.
+fn resolve_agents_space_profile(control: &mut SpaceControl) -> (Option<String>, bool) {
+    let upgraded =
+        control.profile_mode == AgentProfileMode::Persistent && control.default_profile.is_none();
+    if upgraded {
+        control.default_profile = Some(profiles::AGENTS.into());
+    }
+    (control.default_profile.clone(), upgraded)
+}
+
 /// Ends what the agent side holds on `tab`'s page: its per-tab call lock and
 /// its DevTools session. A page that stays open (`stays_open`), now the
 /// person's, also gets its file chooser back; one about to close does not
@@ -1525,12 +1537,40 @@ impl BrowserWindow {
                 .as_ref()
                 .and_then(|c| c.bound_space.as_ref().map(|b| b.id));
             if old_key == target_key {
+                let mut upgraded = false;
+                if space.is_none() {
+                    if let Some((next_profile, did_upgrade)) =
+                        self.spaces[idx].control.as_mut().map(|control| {
+                            let (next_profile, did_upgrade) = resolve_agents_space_profile(control);
+                            if did_upgrade {
+                                control.active_tab = None;
+                            }
+                            (next_profile, did_upgrade)
+                        })
+                    {
+                        upgraded = did_upgrade;
+                        if self.spaces[idx].profile != next_profile {
+                            self.spaces[idx].profile = next_profile;
+                        }
+                    }
+                }
+                if upgraded {
+                    let old_tabs = std::mem::take(&mut self.spaces[idx].tabs);
+                    for tab in old_tabs {
+                        release_agent_hold(&tab, false, cx);
+                    }
+                    self.spaces[idx].last_active = None;
+                    if self.current == idx {
+                        self.active = None;
+                        self.close_find(window, cx);
+                    }
+                }
                 self.agent_cursor_goes(Some(sid));
                 cx.notify();
                 return;
             }
             let prev_tabs = std::mem::take(&mut self.spaces[idx].tabs);
-            let (next_tabs, next_active) = {
+            let (next_tabs, next_active, agents_profile, dropped_tabs) = {
                 let Some(control) = self.spaces[idx].control.as_mut() else {
                     return;
                 };
@@ -1543,19 +1583,34 @@ impl BrowserWindow {
                     id: saved.id,
                     name: saved.name.clone(),
                 });
-                control
-                    .stashed_tabs
-                    .remove(&target_key)
-                    .unwrap_or_else(|| (Vec::new(), None))
+                let (agents_profile, upgraded) = if space.is_none() {
+                    resolve_agents_space_profile(control)
+                } else {
+                    (None, false)
+                };
+                let (next_tabs, next_active, dropped_tabs) = if upgraded {
+                    let dropped = control
+                        .stashed_tabs
+                        .remove(&target_key)
+                        .map(|(tabs, _)| tabs)
+                        .unwrap_or_default();
+                    (Vec::new(), None, dropped)
+                } else {
+                    let (tabs, active) = control
+                        .stashed_tabs
+                        .remove(&target_key)
+                        .unwrap_or_else(|| (Vec::new(), None));
+                    (tabs, active, Vec::new())
+                };
+                (next_tabs, next_active, agents_profile, dropped_tabs)
             };
-            let default_profile = self.spaces[idx]
-                .control
-                .as_ref()
-                .and_then(|c| c.default_profile.clone());
+            for tab in dropped_tabs {
+                release_agent_hold(&tab, false, cx);
+            }
             self.spaces[idx].tabs = next_tabs;
             self.spaces[idx].profile = match space {
                 Some(saved) => saved.profile.clone(),
-                None => default_profile,
+                None => agents_profile,
             };
             if let Some(control) = self.spaces[idx].control.as_mut() {
                 control.active_tab = next_active;
@@ -3079,6 +3134,50 @@ mod tests {
         assert_eq!(
             resolve_task_profile_arg(Some("Work".into())),
             (AgentProfileMode::Persistent, Some("Work".into()))
+        );
+    }
+
+    #[test]
+    fn resolve_agents_space_profile_isolates_persistent_main_default() {
+        let make_control = |profile_mode, default_profile| SpaceControl {
+            connection: 1,
+            created_for_task: true,
+            mark: sample_mark(false, AgentState::Working, false),
+            active_tab: None,
+            bound_space: None,
+            stashed_tabs: HashMap::new(),
+            profile_mode,
+            ephemeral_store: None,
+            temp_profile_dir: None,
+            default_profile,
+        };
+
+        // Main-default persistent workspace upgrades to isolated Agents profile.
+        let mut main_default = make_control(AgentProfileMode::Persistent, None);
+        assert_eq!(
+            resolve_agents_space_profile(&mut main_default),
+            (Some(profiles::AGENTS.into()), true)
+        );
+        assert_eq!(main_default.default_profile, Some(profiles::AGENTS.into()));
+
+        // Already-isolated persistent workspace stays on Agents profile without upgrading.
+        let mut already_agents =
+            make_control(AgentProfileMode::Persistent, Some(profiles::AGENTS.into()));
+        assert_eq!(
+            resolve_agents_space_profile(&mut already_agents),
+            (Some(profiles::AGENTS.into()), false)
+        );
+
+        // Ephemeral workspace keeps None (isolation comes from EphemeralStore).
+        let mut ephemeral = make_control(AgentProfileMode::Ephemeral, None);
+        assert_eq!(resolve_agents_space_profile(&mut ephemeral), (None, false));
+        assert_eq!(ephemeral.default_profile, None);
+
+        // Cloned workspace keeps its clone profile.
+        let mut cloned = make_control(AgentProfileMode::CloneSpace(7), Some("clone".into()));
+        assert_eq!(
+            resolve_agents_space_profile(&mut cloned),
+            (Some("clone".into()), false)
         );
     }
 

@@ -289,6 +289,21 @@ impl Webview {
     }
 
     /// Popups never open on this backend.
+    pub fn adopt_in_bounds(
+        _popup: crate::PopupId,
+        _initial_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Self> {
+        None
+    }
+
+    /// The last layout bounds reported for this webview.
+    pub fn bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        gpui::Bounds::default()
+    }
+
+    /// Popups never open on this backend.
     pub fn can_adopt(_popup: crate::PopupId) -> bool {
         false
     }

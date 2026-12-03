@@ -225,7 +225,7 @@
 
   <section class="pane" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
   <section class="card">
-    <div class="row"><div><p class="note">An agent is an AI tool you run on this Mac, such as Claude Code. {{short_name}} has no AI of its own and sends nothing anywhere: what an agent reads goes wherever that agent sends it. An agent opens a window of its own in {{short_name}} and browses in it. You see what it does there, and can take the window over at any time. To stop agents altogether, turn them off under Experimental.</p></div></div>
+    <div class="row"><div><p class="note">An agent is an AI tool you run on this Mac, such as Claude Code. {{short_name}} has no AI of its own and sends nothing anywhere: what an agent reads goes wherever that agent sends it. An agent creates a space in your {{short_name}} window (or works in your existing spaces) and browses there. You can see what it does and take over at any time. To stop agents altogether, turn them off under Experimental.</p></div></div>
     <div class="row" id="agent-setup">
       <div>
         <label for="agent-kind">Connect an agent</label>
@@ -257,7 +257,7 @@
 
   <h2 class="group" id="agent-spaces-title">Spaces agents can use</h2>
   <section class="card">
-    <div class="row"><div><p class="note">An agent starts in a space of its own, signed in nowhere. When Agents is enabled, all of your Spaces are open to agents—signed in as you are there, on every site.</p></div></div>
+    <div class="row"><div><p class="note">By default, agents open in your Main profile—signed in as you are—unless an agent requests an isolated or ephemeral session or switches to the Agents space. While Agents is enabled, all of your Spaces are open to agents.</p></div></div>
     <div id="agent-spaces"></div>
   </section>
   </section>
@@ -401,7 +401,7 @@
     <div class="row">
       <div>
         Let agents use {{short_name}}
-        <p class="note">AI tools you run on this Mac, such as Claude Code, can browse in a window of their own. Set them up under Agents once this is on.</p>
+        <p class="note">AI tools you run on this Mac, such as Claude Code, can browse in spaces inside {{short_name}}. Set them up under Agents once this is on.</p>
       </div>
       <label class="switch"><input type="checkbox" data-setting="agents" aria-label="Let agents use {{short_name}}"><span></span></label>
     </div>

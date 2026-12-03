@@ -319,13 +319,16 @@ fn on_page_request(request: &Value, cx: &mut App) {
                     .ok();
             }
         }
-        // The tab a launch after a crash brought back asleep, woken as a
-        // click on it would.
+        // The tabs a launch after a crash brought back asleep, woken as a
+        // click on each window's tab would. Every restored window is woken so
+        // an asleep tab in a background window is not left behind.
         ("dev", "wake") if crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some() => {
-            if let Some(handle) = front_window(cx) {
-                handle
-                    .update(cx, |this, window, cx| this.wake_asleep_tab(window, cx))
-                    .ok();
+            for window in cx.windows() {
+                if let Some(handle) = window.downcast::<BrowserWindow>() {
+                    handle
+                        .update(cx, |this, window, cx| this.wake_asleep_tab(window, cx))
+                        .ok();
+                }
             }
         }
         // And the dialog New Space puts up, filled in and answered.
@@ -652,6 +655,7 @@ fn on_downloads_request(action: &str, request: &Value, cx: &mut App) {
 
 /// Runs a command from the table, in the window in front.
 fn run_command(name: &str, cx: &mut App) {
+    use gpui::Focusable as _;
     let Some(command) = command_named(name) else {
         log::warn!("a page asked for a command that does not exist: {name}");
         return;
@@ -659,8 +663,12 @@ fn run_command(name: &str, cx: &mut App) {
     log::info!("command: {name}");
     if let Some(handle) = front_window(cx) {
         handle
-            .update(cx, |_, window, cx| {
-                window.dispatch_action((command.action)(), cx)
+            .update(cx, |this, window, cx| {
+                let root_focus = this.focus_handle(cx);
+                if !root_focus.contains_focused(window, cx) {
+                    window.focus(&root_focus, cx);
+                }
+                window.dispatch_action((command.action)(), cx);
             })
             .ok();
     }

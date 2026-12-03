@@ -967,6 +967,17 @@ impl Webview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Self> {
+        Self::adopt_in_bounds(popup, None, window, cx)
+    }
+
+    /// Like [`Webview::adopt`], but uses `initial_bounds` (when non-empty)
+    /// before the first GPUI layout pass instead of the full window viewport.
+    pub fn adopt_in_bounds(
+        popup: crate::PopupId,
+        initial_bounds: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Self> {
         let popup = POPUPS.with(|popups| popups.borrow_mut().remove(&popup))?;
         let ReadyPopup {
             shared,
@@ -978,10 +989,12 @@ impl Webview {
             osr,
             accelerated,
         } = popup;
-        let bounds = Bounds {
-            origin: point(px(0.), px(0.)),
-            size: window.viewport_size(),
-        };
+        let bounds = initial_bounds
+            .filter(|bounds| bounds.size.width > px(0.) && bounds.size.height > px(0.))
+            .unwrap_or_else(|| Bounds {
+                origin: point(px(0.), px(0.)),
+                size: window.viewport_size(),
+            });
         if osr {
             shared.set_layout(bounds, window.scale_factor(), None);
         } else {
@@ -998,6 +1011,11 @@ impl Webview {
             window,
             cx,
         ))
+    }
+
+    /// The last layout bounds reported for this webview.
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.shared.bounds()
     }
 
     /// Whether `popup` is still there to adopt. `adopt` builds a webview from
@@ -1037,6 +1055,8 @@ impl Webview {
             shared.set_target_observer(host.add_dev_tools_message_observer(Some(&mut observer)));
             host.execute_dev_tools_method(0, Some(&"Target.getTargetInfo".into()), None);
         }
+
+        shared.set_window(window.window_handle());
 
         let pump = pump::register(
             shared.clone(),

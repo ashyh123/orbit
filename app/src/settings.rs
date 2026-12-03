@@ -598,6 +598,26 @@ mod tests {
     }
 
     #[test]
+    fn onboarded_defaults_false_and_round_trips() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit-settings-onboarded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        assert!(!Settings::default().onboarded);
+        assert!(!Settings::from_json(&json!({})).onboarded);
+
+        let settings = Settings {
+            onboarded: true,
+            ..Default::default()
+        };
+        write_to(&path, &settings).unwrap();
+        assert!(read_from(&path).onboarded);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn experimental_switches_are_off_and_stay_as_this_mac_has_them() {
         let defaults = Settings::default().to_json();
         let mut all_on = Settings::default();

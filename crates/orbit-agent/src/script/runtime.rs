@@ -426,7 +426,8 @@ impl JsEngine {
             Err(RunFailure::JsError(err)) => Err(err),
             Err(RunFailure::Thrown(thrown)) => Err(Error::new(
                 &thrown.code,
-                located::describe(
+                located::describe_in(
+                    &located::script_file_for_gen(current_gen),
                     &thrown.message,
                     &thrown.stack,
                     &body,
@@ -449,7 +450,7 @@ impl JsEngine {
         // Initial evaluation of the async IIFE wrapper.
         let eval_res = self.ctx.with(|ctx| -> Result<(), RunFailure> {
             let mut options = EvalOptions::default();
-            options.filename = Some(located::SCRIPT_FILE.to_string());
+            options.filename = Some(located::script_file_for_gen(current_gen));
             match ctx.eval_with_options::<(), _>(wrapped, options) {
                 Ok(()) => Ok(()),
                 Err(_) => {
