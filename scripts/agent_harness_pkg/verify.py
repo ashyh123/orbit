@@ -1,7 +1,7 @@
 """Lightweight Space-style verification suite (`--mode verify`) for Orbit.
 
 Standard library only. Supports both isolated seeded-profile runs (default,
-with `ORBIT_DEV_VERIFY=1` and 4 pre-seeded Spaces) and non-destructive `--live`
+with `ORBIT_DEV_VERIFY=1` and 3 pre-seeded Spaces) and non-destructive `--live`
 runs against an already-running Orbit instance.
 """
 
@@ -27,6 +27,11 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent.parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _harness_common import screen_is_locked  # noqa: E402
 from agent_fixtures import FixtureServer
 
 from .client import (
@@ -64,46 +69,13 @@ NONEXISTENT_TAKEOVER_SPACE_ID = "999999"
 
 ALL_SUITES = ("agent", "space", "defect")
 
-EXPECTED_TOOLS = {
-    "open",
-    "tabs",
-    "navigate",
-    "close_tab",
-    "snapshot",
-    "read",
-    "click",
-    "type",
-    "press",
-    "scroll",
-    "select",
-    "hover",
-    "wait",
-    "screenshot",
-    "batch",
-    "eval",
-    "fetch",
-    "console",
-    "network",
-    "dialog",
-    "spaces",
-    "switch_space",
-    "take_over",
-    "paste",
-    "hand_off",
-    "wait_for_control",
-    "script",
-    "release",
-    "upload",
-    "downloads",
-    "wait_for_download",
-    "mouse",
-    "drag_and_drop",
-    "cdp",
-    "cookies",
-    "pdf",
-    "set_audio_muted",
-    "task",
-}
+_RUST_TOOL_NAME_RE = re.compile(r'Tool\s*\{\s*name:\s*"([^"]+)"')
+
+
+def _parse_rust_tool_names() -> set[str]:
+    tools_rs = ROOT / "crates" / "orbit-agent" / "src" / "tools.rs"
+    text = tools_rs.read_text(encoding="utf-8")
+    return set(_RUST_TOOL_NAME_RE.findall(text))
 
 PERF_METRIC_KEYS = (
     "snapshot_cached",
@@ -587,6 +559,16 @@ def _close_tab_quietly(mcp: McpClient, tab_id: str) -> None:
 # ---------------------------------------------------------------------------
 # Suite: agent
 # ---------------------------------------------------------------------------
+
+
+def check_agent_tools_list_parity(ctx: VerifyContext) -> None:
+    expected = _parse_rust_tool_names()
+    tools = ctx.mcp.list_tools()
+    actual = {t["name"] for t in tools if isinstance(t, dict) and "name" in t}
+    if actual != expected:
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        raise CheckFailed(f"MCP tools/list parity mismatch: missing={missing} extra={extra}")
 
 
 def check_agent_core_interaction(ctx: VerifyContext) -> None:
@@ -1311,78 +1293,136 @@ def _release_quietly(mcp: McpClient, summary: str) -> None:
         pass
 
 
-def _verify_phase7b_session_isolation(ctx: VerifyContext) -> None:
+def check_agent_profile_isolation_matrix(ctx: VerifyContext) -> None:
     cli_env = ctx.app.cli_env() if ctx.app is not None else dict(os.environ)
-    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_s1:
-        mcp_s1.initialize(client_name="orbit-verify-iso-1")
+    # (a) `profile: "ephemeral"` is isolated from Main & sibling ephemeral sessions.
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_e1:
+        mcp_e1.initialize(client_name="orbit-verify-eph-1")
         try:
-            open_s1 = require_ok(
-                mcp_s1.call_tool(
+            open_e1 = require_ok(
+                mcp_e1.call_tool(
                     "open",
+                    {"url": ctx.srv.url("/cookie?set=eph_session_1"), "profile": "ephemeral"},
+                )[0],
+                "eph-1 open /cookie?set",
+            )
+            tab_e1 = parse_tab_id(open_e1)
+            require_ok(
+                mcp_e1.call_tool(
+                    "eval",
                     {
-                        "url": ctx.srv.url("/cookie?set=iso_session_1"),
-                        "profile": "isolated",
-                        "profile_mode": "ephemeral",
+                        "tab": tab_e1,
+                        "expression": "localStorage.setItem('iso_k', 'eph_v1'); localStorage.getItem('iso_k')",
                     },
+                )[0],
+                "eph-1 set localStorage",
+            )
+            _verify_isolated_second_session(ctx, cli_env, profile="ephemeral")
+        finally:
+            _release_quietly(mcp_e1, "cleanup eph-1")
+
+    # (b) `profile: "isolated"` is also per-session ephemeral (zero cookie bleed across sessions).
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_i1:
+        mcp_i1.initialize(client_name="orbit-verify-iso-1")
+        try:
+            open_i1 = require_ok(
+                mcp_i1.call_tool(
+                    "open",
+                    {"url": ctx.srv.url("/cookie?set=iso_session_1"), "profile": "isolated"},
                 )[0],
                 "iso-1 open /cookie?set",
             )
-            tab_s1 = parse_tab_id(open_s1)
+            tab_i1 = parse_tab_id(open_i1)
             require_ok(
-                mcp_s1.call_tool(
+                mcp_i1.call_tool(
                     "eval",
                     {
-                        "tab": tab_s1,
+                        "tab": tab_i1,
                         "expression": "localStorage.setItem('iso_k', 'iso_v1'); localStorage.getItem('iso_k')",
                     },
                 )[0],
                 "iso-1 set localStorage",
             )
-            _verify_isolated_second_session(ctx, cli_env)
+            _verify_isolated_second_session(ctx, cli_env, profile="isolated")
         finally:
-            _release_quietly(mcp_s1, "cleanup iso-1")
+            _release_quietly(mcp_i1, "cleanup iso-1")
+
+    # (c) `profile: "agents"` uses shared persistent `profiles::AGENTS` across sessions.
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_a1:
+        mcp_a1.initialize(client_name="orbit-verify-agents-1")
+        try:
+            require_ok(
+                mcp_a1.call_tool(
+                    "open",
+                    {"url": ctx.srv.url("/cookie?set=agents_shared_tok"), "profile": "agents"},
+                )[0],
+                "agents-1 open /cookie?set",
+            )
+        finally:
+            _release_quietly(mcp_a1, "cleanup agents-1")
+    with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_a2:
+        mcp_a2.initialize(client_name="orbit-verify-agents-2")
+        try:
+            open_a2 = require_ok(
+                mcp_a2.call_tool(
+                    "open",
+                    {"url": ctx.srv.url(COOKIE_PATH), "profile": "agents"},
+                )[0],
+                "agents-2 open /cookie",
+            )
+            tab_a2 = parse_tab_id(open_a2)
+            read_a2 = require_ok(
+                mcp_a2.call_tool("read", {"tab": tab_a2})[0],
+                "agents-2 read /cookie",
+            )
+            if "COOKIE_VAL=agents_shared_tok" not in read_a2:
+                raise CheckFailed(f"Persistent agents profile did not share cookie across sessions: {read_a2!r}")
+            require_ok(
+                mcp_a2.call_tool("cdp", {"tab": tab_a2, "method": "Network.clearBrowserCookies"})[0],
+                "agents-2 clear cookies",
+            )
+        finally:
+            _release_quietly(mcp_a2, "cleanup agents-2")
 
 
-def _verify_isolated_second_session(ctx: VerifyContext, cli_env: dict[str, str]) -> None:
+def _verify_isolated_second_session(
+    ctx: VerifyContext, cli_env: dict[str, str], profile: str = "ephemeral"
+) -> None:
     with McpClient([str(ctx.cli_bin), "mcp"], env=cli_env) as mcp_s2:
-        mcp_s2.initialize(client_name="orbit-verify-iso-2")
+        mcp_s2.initialize(client_name=f"orbit-verify-{profile}-2")
         try:
             open_s2 = require_ok(
                 mcp_s2.call_tool(
                     "open",
-                    {
-                        "url": ctx.srv.url(COOKIE_PATH),
-                        "profile": "isolated",
-                        "profile_mode": "ephemeral",
-                    },
+                    {"url": ctx.srv.url(COOKIE_PATH), "profile": profile},
                 )[0],
-                "iso-2 open /cookie",
+                f"{profile}-2 open /cookie",
             )
             tab_s2 = parse_tab_id(open_s2)
             read_s2 = require_ok(
                 mcp_s2.call_tool("read", {"tab": tab_s2})[0],
-                "iso-2 read /cookie",
+                f"{profile}-2 read /cookie",
             )
             if COOKIE_NONE_MARKER not in read_s2:
-                raise CheckFailed(f"Cookie leaked across isolated sessions: {read_s2!r}")
+                raise CheckFailed(f"Cookie leaked across {profile} sessions: {read_s2!r}")
             ls_s2 = require_ok(
                 mcp_s2.call_tool(
                     "eval",
                     {"tab": tab_s2, "expression": "localStorage.getItem('iso_k')"},
                 )[0],
-                "iso-2 read localStorage",
+                f"{profile}-2 read localStorage",
             )
-            if "iso_v1" in ls_s2:
-                raise CheckFailed(f"localStorage leaked across isolated sessions: {ls_s2!r}")
+            if "iso_v1" in ls_s2 or "eph_v1" in ls_s2:
+                raise CheckFailed(f"localStorage leaked across {profile} sessions: {ls_s2!r}")
         finally:
-            _release_quietly(mcp_s2, "cleanup iso-2")
+            _release_quietly(mcp_s2, f"cleanup {profile}-2")
 
 
 def check_agent_phase7b_reliability(ctx: VerifyContext) -> None:
     _verify_phase7b_popups_and_dialog(ctx)
     _verify_phase7b_wait_states(ctx)
     _verify_phase7b_contenteditable(ctx)
-    _verify_phase7b_session_isolation(ctx)
+    check_agent_profile_isolation_matrix(ctx)
 
 
 def _eval_text(mcp: McpClient, tab: str, expression: str, label: str) -> str:
@@ -1826,17 +1866,16 @@ def check_space_profile_cookie_isolation(ctx: VerifyContext) -> None:
         if "COOKIE_VAL=personal_tok" not in txt_p2:
             raise CheckFailed(f"Personal cookie did not persist cleanly:\n{txt_p2}")
 
-        # 4. Switch to Agents (isolated agents-profile) -> open a fresh tab so we don't
-        # reuse a pre-existing Main-profile tab that was stashed before switch_space.
+        # 4. Switch to Agents (isolated agents-profile): verify Main-profile tabs are
+        # cleared/dropped on upgrade so reusing/opening lands cleanly in agents-profile.
         sw4, _, _ = ctx.mcp.call_tool(
             "switch_space", {"space": "Agents", "reason": "return to Agents space"}
         )
         require_ok(sw4, "switch_space Agents")
-        open_a_txt = require_ok(
-            ctx.mcp.call_tool("open", {"url": ctx.srv.url(COOKIE_PATH), "new_tab": True})[0],
-            "open Agents /cookie",
-        )
-        agents_tab = parse_tab_id(open_a_txt)
+        agents_tabs_txt = require_ok(ctx.mcp.call_tool("tabs")[0], "tabs after switch_space Agents")
+        if "/cookie" in agents_tabs_txt:
+            raise CheckFailed(f"Stale Main-profile tab remained after switch_space('Agents'):\n{agents_tabs_txt}")
+        agents_tab = ensure_tab(ctx.mcp, ctx.srv.url(COOKIE_PATH))
         try:
             txt_a = require_ok(
                 ctx.mcp.call_tool("read", {"tab": agents_tab})[0], "read Agents /cookie"
@@ -1859,7 +1898,14 @@ def check_space_overview_and_preview(ctx: VerifyContext) -> None:
     cli = ctx.cli
     app = ctx.app
     cli.call("dev_verify_open_in_normal", {"url": ctx.srv.url("/visual-red")})
-    time.sleep(0.5)
+    _poll_until(
+        lambda: cli.call("dev_verify_state", {}),
+        lambda st: any(
+            w.get("normal_windows") for w in [st] if isinstance(w, dict)
+        ),
+        timeout=5.0,
+        label="normal window open for overview",
+    )
 
     try:
         t0 = time.perf_counter()
@@ -2699,6 +2745,31 @@ def check_agent_script_run_and_sessions(ctx: VerifyContext) -> None:
         d2_val = d2.get("value", d2)
         if d2_val.get("marker") != "SESSION_PERSIST_42" or "Orbit Basic Fixture" not in str(d2_val.get("title", "")):
             raise CheckFailed(f"`orbit run` session did not persist across calls: {d2!r}")
+
+        # Cross-run error attribution: helper defined in step3 throws when called on line 2 of step4
+        step3_code = "function helperBoom() {\n  return missingVar.x;\n}\nreturn true;"
+        r3 = subprocess.run(
+            [str(ctx.cli_bin), "run", "--session", session_id, "--json", "-e", step3_code],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if r3.returncode != 0:
+            raise CheckFailed(f"`orbit run` step 3 failed: {r3.stderr.strip() or r3.stdout.strip()}")
+        step4_code = "const ok = 1;\nhelperBoom();"
+        r4 = subprocess.run(
+            [str(ctx.cli_bin), "run", "--session", session_id, "--json", "-e", step4_code],
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        err4 = (r4.stderr + "\n" + r4.stdout).strip()
+        if r4.returncode == 0 or "script line 2:" not in err4 or "helperBoom()" not in err4:
+            raise CheckFailed(f"Cross-run error attribution misattributed line/snippet: {err4!r}")
     finally:
         close_res = subprocess.run(
             [str(ctx.cli_bin), "session", "close", session_id],
@@ -2834,8 +2905,12 @@ def check_agent_snapshot_scale_and_unicode(ctx: VerifyContext) -> None:
             )[0],
             "schedule confirm",
         )
-        time.sleep(0.15)
-        require_ok(ctx.mcp.call_tool("dialog", {"tab": uni_tab, "accept": False})[0], "dismiss confirm")
+        _poll_until(
+            lambda: ctx.mcp.call_tool("dialog", {"tab": uni_tab, "accept": False})[0],
+            lambda res: not res.get("isError"),
+            timeout=3.0,
+            label="dismiss confirm",
+        )
         require_ok(
             ctx.mcp.call_tool("wait", {"tab": uni_tab, "for": "text", "value": "CONFIRM:false", "timeout_ms": 5000})[0],
             "wait CONFIRM:false",
@@ -2857,10 +2932,11 @@ def check_agent_snapshot_scale_and_unicode(ctx: VerifyContext) -> None:
             )[0],
             "schedule prompt",
         )
-        time.sleep(0.15)
-        require_ok(
-            ctx.mcp.call_tool("dialog", {"tab": uni_tab, "accept": True, "prompt_text": "ORBIT_PROMPT_42"})[0],
-            "accept prompt",
+        _poll_until(
+            lambda: ctx.mcp.call_tool("dialog", {"tab": uni_tab, "accept": True, "prompt_text": "ORBIT_PROMPT_42"})[0],
+            lambda res: not res.get("isError"),
+            timeout=3.0,
+            label="accept prompt",
         )
         require_ok(
             ctx.mcp.call_tool("wait", {"tab": uni_tab, "for": "text", "value": "PROMPT:ORBIT_PROMPT_42", "timeout_ms": 5000})[0],
@@ -2876,6 +2952,68 @@ def check_agent_snapshot_scale_and_unicode(ctx: VerifyContext) -> None:
         _close_tab_quietly(ctx.mcp, uni_tab)
 
 
+def check_agent_v021_qa_regressions(ctx: VerifyContext) -> None:
+    """Quick E2E regressions for v0.2.1 QA fixes: dialog refusal, runaway eval, readonly type, Meta+a, inline SVG."""
+    tab = ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
+    # 1. Runaway eval timeout stop + immediate recovery
+    runaway_res, _, _ = ctx.mcp.call_tool(
+        "eval", {"tab": tab, "expression": "while (true) {}", "timeout_ms": 400}, timeout=8.0
+    )
+    if not runaway_res.get("isError"):
+        raise CheckFailed(f"Expected runaway eval to fail/timeout, got: {result_text(runaway_res)!r}")
+    recovered = require_ok(ctx.mcp.call_tool("eval", {"tab": tab, "expression": "1 + 1"})[0], "eval after runaway")
+    if "2" not in recovered:
+        raise CheckFailed(f"Tab unusable after runaway eval stop: {recovered!r}")
+
+    # 2. macOS Meta+a + Backspace on editable input
+    snap = require_ok(ctx.mcp.call_tool("snapshot", {"tab": tab})[0], "snapshot /basic")
+    name_ref = find_ref(snap, "Name")
+    require_ok(ctx.mcp.call_tool("type", {"tab": tab, "ref": name_ref, "text": "OrbitQA"})[0], "type OrbitQA")
+    require_ok(ctx.mcp.call_tool("press", {"tab": tab, "key": "Meta+a"})[0], "press Meta+a")
+    require_ok(ctx.mcp.call_tool("press", {"tab": tab, "key": "Backspace"})[0], "press Backspace")
+    val = require_ok(
+        ctx.mcp.call_tool("eval", {"tab": tab, "expression": "document.querySelector('input[name=name]')?.value ?? ''"})[0],
+        "check input cleared",
+    )
+    if "OrbitQA" in val:
+        raise CheckFailed(f"Meta+a + Backspace did not clear input: {val!r}")
+
+    # 3. Inline <svg> locator does not throw
+    loc_tab = ensure_tab(ctx.mcp, ctx.srv.url("/locators"))
+    require_ok(
+        ctx.mcp.call_tool(
+            "eval",
+            {
+                "tab": loc_tab,
+                "expression": "document.body.insertAdjacentHTML('beforeend', '<svg><title>SvgMark</title></svg>'); true",
+            },
+        )[0],
+        "inject inline svg",
+    )
+    require_ok(ctx.mcp.call_tool("click", {"tab": loc_tab, "locator": "text=Shadow Action"})[0], "locator with inline svg")
+
+    # 4. Open JS alert -> page-hitting calls refuse fast (<3s) and recover after dialog accept
+    require_ok(
+        ctx.mcp.call_tool(
+            "eval",
+            {"tab": loc_tab, "expression": "setTimeout(() => alert('QA_BLOCK'), 10); true"},
+        )[0],
+        "schedule alert",
+    )
+    _poll_until(
+        lambda: ctx.mcp.call_tool("snapshot", {"tab": loc_tab})[0],
+        lambda res: bool(res.get("isError")),
+        timeout=3.0,
+        label="snapshot fast refusal while dialog open",
+    )
+    t0 = time.perf_counter()
+    eval_blocked, _, _ = ctx.mcp.call_tool("eval", {"tab": loc_tab, "expression": "1 + 1"}, timeout=5.0)
+    elapsed = time.perf_counter() - t0
+    if not eval_blocked.get("isError") or elapsed > 3.0:
+        raise CheckFailed(f"Expected fast dialog refusal for eval, got isError={eval_blocked.get('isError')} in {elapsed:.2f}s")
+    require_ok(ctx.mcp.call_tool("dialog", {"tab": loc_tab, "accept": True})[0], "accept QA_BLOCK")
+
+
 FULL_ONLY_CHECKS: frozenset[str] = frozenset(
     {
         "space-overview-and-preview",
@@ -2887,6 +3025,7 @@ FULL_ONLY_CHECKS: frozenset[str] = frozenset(
 
 VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
     "agent": [
+        ("agent-tools-list-parity", check_agent_tools_list_parity),
         ("agent-core-interaction", check_agent_core_interaction),
         ("agent-snapshot-refs-and-names", check_agent_snapshot_refs_and_names),
         ("agent-script-and-parallel", check_agent_script_and_parallel),
@@ -2898,6 +3037,7 @@ VERIFY_SUITES: dict[str, list[tuple[str, VerifyCheckFn]]] = {
         ("agent-missing-tools-and-nav", check_agent_missing_tools_and_nav),
         ("agent-realworld-spa-and-occlusion", check_agent_realworld_spa_and_occlusion),
         ("agent-script-run-and-sessions", check_agent_script_run_and_sessions),
+        ("agent-v021-qa-regressions", check_agent_v021_qa_regressions),
         ("agent-snapshot-scale-and-unicode", check_agent_snapshot_scale_and_unicode),
         ("agent-guardrails", check_agent_guardrails),
     ],
@@ -3033,6 +3173,9 @@ def run_verify(args: argparse.Namespace) -> int:
     skip = set(getattr(args, "skip", None) or [])
     profile = getattr(args, "profile", "quick")
     live = bool(getattr(args, "live", False))
+    if not live and screen_is_locked():
+        print("Screen is locked; GPUI/CEF cannot draw frames. Unlock screen and retry.", file=sys.stderr)
+        return 2
     max_rss_growth_mb = float(getattr(args, "max_rss_growth_mb", 150.0))
     verbose = bool(getattr(args, "verbose", False))
 

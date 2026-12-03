@@ -505,7 +505,9 @@ class McpToolParityTests(unittest.TestCase):
         source = tools_rs.read_text(encoding="utf-8")
         rust_tools = set(re.findall(r'Tool\s*\{\s*name:\s*"([^"]+)"', source))
         self.assertTrue(rust_tools, "Failed to parse any Tool entries from tools.rs")
-        self.assertEqual(harness_verify.EXPECTED_TOOLS, rust_tools)
+        self.assertEqual(harness_verify._parse_rust_tool_names(), rust_tools)
+        self.assertIn("agent-tools-list-parity", [n for n, _ in harness_verify.VERIFY_SUITES["agent"]])
+        self.assertIn("agent-v021-qa-regressions", [n for n, _ in harness_verify.VERIFY_SUITES["agent"]])
 
 
 class _DummyMcp:

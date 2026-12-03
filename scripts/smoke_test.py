@@ -60,6 +60,12 @@ import time
 import traceback
 import urllib.parse
 
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _harness_common import PROXY_ENV_VARS as _PROXY_ENV_VARS, clean_proxy_env, screen_is_locked  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 OK = "ok"
@@ -2089,18 +2095,6 @@ def run_osascript(arguments, timeout=20):
     return (done.stdout + done.stderr).strip()
 
 
-_PROXY_ENV_VARS = (
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-)
-
-
 class App:
     def __init__(self, bundle, scratch, out, port, startup_timeout=90, home_url="about:blank"):
         # In full: AppleScript and `open` are given it from elsewhere.
@@ -2118,7 +2112,7 @@ class App:
         self.profile = home / SUPPORT_DIR
         self.profile.mkdir(parents=True, exist_ok=True)
         (self.profile / SETTINGS_FILE).write_text('{"onboarded": true}')
-        base_env = {k: v for k, v in os.environ.items() if k not in _PROXY_ENV_VARS}
+        base_env = clean_proxy_env()
         self.environment = dict(
             base_env,
             HOME=str(home),
@@ -2313,21 +2307,6 @@ def parse_arguments(argv):
 
 def names(option):
     return [name for name in option.split(",") if name]
-
-
-def screen_is_locked():
-    """Whether the Mac's screen is locked. The app draws no frames then, so
-    a tab is never laid out and no command reaches a window: most checks
-    would fail on a browser that works."""
-    if sys.platform != "darwin":
-        return False
-    try:
-        listed = subprocess.run(
-            ["ioreg", "-n", "Root", "-d1"], capture_output=True, text=True, timeout=10
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return '"CGSSessionScreenIsLocked"=Yes' in listed
 
 
 def main(argv=None):
