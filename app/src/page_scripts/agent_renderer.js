@@ -13,6 +13,7 @@
   const _WeakRef = WeakRef;
   const _Set = Set;
   const _MutationObserver = MutationObserver;
+  const _navigation = typeof navigation !== 'undefined' ? navigation : null;
   const _Event = Event;
   const _Promise = Promise;
   const _queueMicrotask = typeof queueMicrotask === 'function' ? queueMicrotask : null;
@@ -1444,10 +1445,47 @@
     };
   }
 
+  // --- Click watch ---
+  // Whether a click started a navigation of this window. The Navigation API's
+  // `navigate` event fires synchronously while the click is dispatched (a
+  // link, a form submit, a script setting `location`), so once the browser has
+  // the click acknowledged, `click_effects` can answer without waiting to see.
+  let clickWatchInstalled = false;
+  let clickWatchArmed = false;
+  let clickWatchNavigated = false;
+
+  function onClickWatchNavigate() {
+    if (clickWatchArmed) clickWatchNavigated = true;
+  }
+
+  function armClickWatch() {
+    clickWatchArmed = false;
+    clickWatchNavigated = false;
+    if (!_navigation) return;
+    if (!clickWatchInstalled) {
+      try {
+        call(etAddEventListener, _navigation, 'navigate', onClickWatchNavigate);
+        clickWatchInstalled = true;
+      } catch (_) {
+        return;
+      }
+    }
+    clickWatchArmed = true;
+  }
+
+  function opClickEffects() {
+    const watched = clickWatchArmed;
+    const navigated = clickWatchNavigated;
+    clickWatchArmed = false;
+    clickWatchNavigated = false;
+    return { ok: true, watched: watched, navigated: navigated };
+  }
+
   // --- Op 2: aim ---
   function opAim(params) {
     const el = lookupNode(params.node_id);
     if (!el) return { ok: false, gone: true };
+    if (params.watch) armClickWatch();
 
     try {
       call(elScrollIntoView, el, { block: 'center', inline: 'center', behavior: 'instant' });
@@ -2378,6 +2416,8 @@
         result = opExtract(params || {});
       } else if (op === 'aim') {
         result = opAim(params || {});
+      } else if (op === 'click_effects') {
+        result = opClickEffects();
       } else if (op === 'focus_clear') {
         result = opFocusClear(params || {});
       } else if (op === 'verify_value') {

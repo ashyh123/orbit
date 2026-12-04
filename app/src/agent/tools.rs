@@ -2645,28 +2645,67 @@ fn snapshot_space_tabs(connection: u64, cx: &mut AsyncApp) -> Vec<u64> {
     })
 }
 
+/// How an action's receipt learns whether the action opened a popup.
+enum PopupWatch {
+    /// The action cannot open one.
+    Never,
+    /// It might, and nothing says so as it happens: look again after a pause.
+    Linger,
+    /// A plain left click. A page's `window.open` and `target=_blank` links
+    /// reach `on_before_popup` through a synchronous IPC, so the tab's popup
+    /// count has moved before the click is acknowledged, or not at all.
+    Counted {
+        bridge: Arc<RendererBridge>,
+        before: u64,
+    },
+}
+
+/// How long [`PopupWatch::Linger`] pauses before looking again.
+const POPUP_LINGER: Duration = Duration::from_millis(50);
+/// How long a counted popup request may take to show up as a tab. One that
+/// was blocked or handed to another app never does, and costs this much.
+const POPUP_ARRIVAL: Duration = Duration::from_millis(300);
+/// How often to look for a counted popup's tab.
+const POPUP_POLL: Duration = Duration::from_millis(5);
+
 async fn collect_action_receipt(
     connection: u64,
     target: &str,
     before_tabs: &[u64],
-    may_spawn_popup: bool,
+    popup_watch: PopupWatch,
     cx: &mut AsyncApp,
 ) -> Option<(Value, String)> {
-    let mut new_ids: Vec<u64> = snapshot_space_tabs(connection, cx)
-        .into_iter()
-        .filter(|id| !before_tabs.contains(id))
-        .collect();
-    let mut dialog = Page::cached_pending_dialog(target);
-
-    if may_spawn_popup && new_ids.is_empty() && dialog.is_none() {
-        cx.background_executor()
-            .timer(Duration::from_millis(50))
-            .await;
-        new_ids = snapshot_space_tabs(connection, cx)
+    let new_tabs = |cx: &mut AsyncApp| -> Vec<u64> {
+        snapshot_space_tabs(connection, cx)
             .into_iter()
             .filter(|id| !before_tabs.contains(id))
-            .collect();
-        dialog = Page::cached_pending_dialog(target);
+            .collect()
+    };
+    let mut new_ids = new_tabs(cx);
+    let mut dialog = Page::cached_pending_dialog(target);
+
+    if new_ids.is_empty() && dialog.is_none() {
+        match popup_watch {
+            PopupWatch::Never => {}
+            PopupWatch::Linger => {
+                cx.background_executor().timer(POPUP_LINGER).await;
+                new_ids = new_tabs(cx);
+                dialog = Page::cached_pending_dialog(target);
+            }
+            PopupWatch::Counted { bridge, before } => {
+                if bridge.popup_requests() != before {
+                    let deadline = std::time::Instant::now() + POPUP_ARRIVAL;
+                    while new_ids.is_empty()
+                        && dialog.is_none()
+                        && std::time::Instant::now() < deadline
+                    {
+                        cx.background_executor().timer(POPUP_POLL).await;
+                        new_ids = new_tabs(cx);
+                        dialog = Page::cached_pending_dialog(target);
+                    }
+                }
+            }
+        }
     }
 
     if new_ids.is_empty() && dialog.is_none() {
@@ -3518,6 +3557,16 @@ async fn click(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let before_tabs = snapshot_space_tabs(connection, cx);
+    // A middle or right click opens tabs through `on_open_url_from_tab`,
+    // which is not tied to the click's acknowledgement.
+    let popup_watch = if button == "left" {
+        PopupWatch::Counted {
+            bridge: Arc::clone(&bridge),
+            before: bridge.popup_requests(),
+        }
+    } else {
+        PopupWatch::Linger
+    };
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let outcome = off_main(cx, move || {
         let page = attach_to_act(&el.target, el.ffi, &live)?;
@@ -3552,8 +3601,14 @@ async fn click(
     let (x, y, went) = forget_if_stale(connection, tab, outcome, cx)?;
     bridge.bump_dirty();
     points(connection, (x, y), true, cx);
-    let receipt =
-        collect_action_receipt(connection, &target_for_receipt, &before_tabs, true, cx).await;
+    let receipt = collect_action_receipt(
+        connection,
+        &target_for_receipt,
+        &before_tabs,
+        popup_watch,
+        cx,
+    )
+    .await;
     let text = click_reply(&name, went.as_deref(), wants_snapshot(params));
     with_optional_snapshot(connection, tab, params, text, receipt, cancel, cx).await
 }
@@ -3653,8 +3708,18 @@ async fn type_text(
     if let Some(at) = at {
         points(connection, at, false, cx);
     }
-    let receipt =
-        collect_action_receipt(connection, &target_for_receipt, &before_tabs, submit, cx).await;
+    let receipt = collect_action_receipt(
+        connection,
+        &target_for_receipt,
+        &before_tabs,
+        if submit {
+            PopupWatch::Linger
+        } else {
+            PopupWatch::Never
+        },
+        cx,
+    )
+    .await;
     let then = if submit { ", and pressed Enter" } else { "" };
     let went = went.map_or(String::new(), |to| format!(" The page went to {to}."));
     let warning = readback
@@ -3730,8 +3795,14 @@ async fn press(
     })
     .await?;
     bridge.bump_dirty();
-    let receipt =
-        collect_action_receipt(connection, &target_for_receipt, &before_tabs, true, cx).await;
+    let receipt = collect_action_receipt(
+        connection,
+        &target_for_receipt,
+        &before_tabs,
+        PopupWatch::Linger,
+        cx,
+    )
+    .await;
     let went = went.map_or(String::new(), |to| format!(" The page went to {to}."));
     let verb = match action_label.as_str() {
         "down" => "Held down",
@@ -3902,8 +3973,14 @@ async fn select(
     .await;
     let chosen = forget_if_stale(connection, tab, outcome, cx)?;
     bridge.bump_dirty();
-    let receipt =
-        collect_action_receipt(connection, &target_for_receipt, &before_tabs, false, cx).await;
+    let receipt = collect_action_receipt(
+        connection,
+        &target_for_receipt,
+        &before_tabs,
+        PopupWatch::Never,
+        cx,
+    )
+    .await;
     let msg = format!("Chose {} in {name}.", chosen.join(", "));
     with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
 }
@@ -5109,8 +5186,18 @@ async fn mouse_tool(
     })
     .await?;
     bridge.bump_dirty();
-    let receipt =
-        collect_action_receipt(connection, &target_for_receipt, &before_tabs, may_popup, cx).await;
+    let receipt = collect_action_receipt(
+        connection,
+        &target_for_receipt,
+        &before_tabs,
+        if may_popup {
+            PopupWatch::Linger
+        } else {
+            PopupWatch::Never
+        },
+        cx,
+    )
+    .await;
     let msg = format!("Mouse {action_label} at ({:.0}, {:.0}).", at.0, at.1);
     with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
 }
@@ -5307,8 +5394,14 @@ async fn drag_and_drop_tool(
     .await?;
     points(connection, end, false, cx);
     bridge.bump_dirty();
-    let receipt =
-        collect_action_receipt(connection, &target_for_receipt, &before_tabs, false, cx).await;
+    let receipt = collect_action_receipt(
+        connection,
+        &target_for_receipt,
+        &before_tabs,
+        PopupWatch::Never,
+        cx,
+    )
+    .await;
     let msg = format!(
         "Dragged from ({:.0}, {:.0}) to ({:.0}, {:.0}).",
         start.0, start.1, end.0, end.1

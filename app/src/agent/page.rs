@@ -70,6 +70,8 @@ const MAX_LOGS: usize = 200;
 const MAX_INFLIGHT_META: usize = 500;
 /// How long `settle_after_action` waits to see if an action triggered navigation.
 const SETTLE_DETECT: Duration = Duration::from_millis(15);
+/// How long to wait for the page to say whether a click navigated it.
+const CLICK_EFFECTS: Duration = Duration::from_millis(250);
 /// How long `settle_after_action` waits for a requested main-frame navigation
 /// (form submit, script) to start loading before giving up on it.
 const PENDING_NAV_GRACE: Duration = Duration::from_secs(1);
@@ -1866,6 +1868,50 @@ impl Page {
         }
     }
 
+    /// After a plain left click in the main frame, which `aim` armed the
+    /// page's click watch for: whether the click started no navigation. The
+    /// Navigation API's `navigate` event fires while the click is dispatched,
+    /// so the page knows by the time the click is acknowledged, and
+    /// [`Self::settle_after_action`]'s wait to see is not needed. `false`
+    /// whenever anything is unclear, which leaves it to that wait.
+    fn click_changed_nothing(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        frame_id: &str,
+        before_loader: &str,
+        before_nav_seq: u64,
+    ) -> bool {
+        {
+            let st = self
+                .session
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A page held by a dialog cannot answer; the settle returns at
+            // once for it anyway.
+            let quiet = !st.dead
+                && st.pending_dialog.is_none()
+                && !st.loading
+                && st.pending_nav.is_none()
+                && st.nav_seq == before_nav_seq
+                && st.loader_id.as_deref().is_none_or(|id| id == before_loader);
+            if !quiet {
+                return false;
+            }
+        }
+        let Ok(payload) = bridge.request_frame(frame_id, "click_effects", "{}", CLICK_EFFECTS)
+        else {
+            return false;
+        };
+        let Ok(resp) = parse_renderer_json(&payload.bytes) else {
+            return false;
+        };
+        payload.is_main
+            && resp["watched"].as_bool() == Some(true)
+            && resp["navigated"].as_bool() == Some(false)
+    }
+
     /// Event-driven settle after an action: waits up to 15ms on `TabState`
     /// `Condvar` to detect whether navigation started. If not, returns `None`
     /// immediately; if navigation started, waits until `!loading` (up to
@@ -2606,7 +2652,10 @@ impl Page {
         };
         let before_nav_seq = self.nav_seq();
 
-        let params = json!({ "node_id": node_id, "force": force }).to_string();
+        // A plain left click has the page note whether it starts a
+        // navigation (see `click_changed_nothing`).
+        let watch = button == "left";
+        let params = json!({ "node_id": node_id, "force": force, "watch": watch }).to_string();
         let payload = bridge
             .request_frame(frame_id, "aim", &params, Duration::from_secs(3))
             .map_err(Trouble::Failed)?;
@@ -2625,8 +2674,14 @@ impl Page {
         let at = (x, y);
 
         self.click_at(at, button, double)?;
-        let went =
-            self.settle_after_action(&before_loader, before_nav_seq, Duration::from_secs(10));
+        let went = if watch
+            && payload.is_main
+            && self.click_changed_nothing(bridge, frame_id, &before_loader, before_nav_seq)
+        {
+            None
+        } else {
+            self.settle_after_action(&before_loader, before_nav_seq, Duration::from_secs(10))
+        };
         Ok((x, y, went))
     }
 

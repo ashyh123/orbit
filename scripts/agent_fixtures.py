@@ -899,6 +899,8 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 <button id="alert-btn" type="button" onclick="alert('inline-dialog-check');">
                   Trigger Inline Alert
                 </button>
+                <p><a id="blank-link" href="/popup-child" target="_blank">Open Blank Link</a></p>
+                <p><a id="same-tab-link" href="/popup-child">Go Same Tab</a></p>
                 <div id="msg">waiting</div>
                 <script>
                   window.addEventListener('message', (e) => {

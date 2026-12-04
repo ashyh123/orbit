@@ -342,6 +342,11 @@ wrap_task! {
 pub struct RendererBridge {
     browser: Mutex<Option<Browser>>,
     dirty_epoch: AtomicU64,
+    /// Popups this tab's pages have asked for (`on_before_popup`). A page's
+    /// `window.open` and `target=_blank` links reach the browser through a
+    /// synchronous IPC, so the count has already moved by the time the input
+    /// event that caused them is acknowledged.
+    popup_requests: AtomicU64,
     next_req_id: AtomicU64,
     pending: Mutex<HashMap<u64, Arc<PendingRequest>>>,
 }
@@ -351,6 +356,7 @@ impl RendererBridge {
         Arc::new(Self {
             browser: Mutex::new(None),
             dirty_epoch: AtomicU64::new(0),
+            popup_requests: AtomicU64::new(0),
             next_req_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
         })
@@ -386,6 +392,16 @@ impl RendererBridge {
     /// Increments the dirty counter and returns the new epoch.
     pub fn bump_dirty(&self) -> u64 {
         self.dirty_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// How many popups this tab's pages have asked for so far.
+    pub fn popup_requests(&self) -> u64 {
+        self.popup_requests.load(Ordering::Acquire)
+    }
+
+    /// Counts a popup request; called from `on_before_popup`.
+    pub(crate) fn note_popup_request(&self) {
+        self.popup_requests.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Broadcasts an `"orbit.agent.req"` message to all valid web frames in
@@ -578,6 +594,15 @@ mod tests {
         overflow.extend_from_slice(&1u64.to_le_bytes());
         overflow.extend_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(decode_shm_payload(&overflow), None);
+    }
+
+    #[test]
+    fn popup_requests_count_each_request() {
+        let bridge = RendererBridge::new();
+        assert_eq!(bridge.popup_requests(), 0);
+        bridge.note_popup_request();
+        bridge.note_popup_request();
+        assert_eq!(bridge.popup_requests(), 2);
     }
 
     #[test]

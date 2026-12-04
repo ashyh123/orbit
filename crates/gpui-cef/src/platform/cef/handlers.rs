@@ -955,6 +955,9 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            // Counted whatever becomes of it, so an agent's click knows a
+            // popup was asked for and waits to see where it lands.
+            self.shared.renderer_bridge().note_popup_request();
             let url = target_url.map(|url| url.to_string()).unwrap_or_default();
             // An empty address is a blank window the opener fills in; the
             // popup takes the opener's filter, which holds it from then on.
