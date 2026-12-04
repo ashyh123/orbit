@@ -412,17 +412,6 @@ impl LittleWindow {
             saving: None,
         };
         this.save_session(cx);
-        // Dev tool: ORBIT_DEV_TEAR_OFF=back puts a tab that was taken out of
-        // its window back a while later, as the button would.
-        if this.torn.is_some() && crate::dev::var("ORBIT_DEV_TEAR_OFF").as_deref() == Ok("back") {
-            cx.spawn_in(window, async move |this, cx| {
-                let wait = std::time::Duration::from_secs(8);
-                cx.background_executor().timer(wait).await;
-                this.update_in(cx, |this, window, cx| this.move_to_tab(None, window, cx))
-                    .ok();
-            })
-            .detach();
-        }
         this
     }
 

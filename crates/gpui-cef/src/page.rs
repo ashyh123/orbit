@@ -291,7 +291,6 @@ pub enum RuntimeEvent {
 
 /// Whether a frame at `url` takes its origin from the frame that made it
 /// rather than from its address.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn inherits_origin(url: &str) -> bool {
     let bare = url.split(['?', '#']).next().unwrap_or_default();
     bare.is_empty()

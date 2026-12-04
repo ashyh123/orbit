@@ -193,6 +193,9 @@ struct TabState {
     last_inflight_empty: Instant,
     console_logs: VecDeque<Value>,
     network_logs: VecDeque<Value>,
+    api_index: super::api_index::ApiIndex,
+    network_seq: u64,
+    network_watchers: usize,
     pending_dialog: Option<Value>,
     file_chooser_count: u64,
     last_file_chooser: Option<PendingFileChooser>,
@@ -221,6 +224,9 @@ impl TabState {
             last_inflight_empty: Instant::now(),
             console_logs: VecDeque::with_capacity(MAX_LOGS),
             network_logs: VecDeque::with_capacity(MAX_LOGS),
+            api_index: super::api_index::ApiIndex::new(),
+            network_seq: 0,
+            network_watchers: 0,
             pending_dialog: None,
             file_chooser_count: 0,
             last_file_chooser: None,
@@ -404,9 +410,9 @@ impl TabState {
                         .as_ref()
                         .map(|m| m.request_headers.clone())
                         .unwrap_or_else(|| json!({}));
-                    let post_data = meta
-                        .as_ref()
-                        .and_then(|m| m.post_data.clone())
+                    let post_data_str = meta.as_ref().and_then(|m| m.post_data.clone());
+                    let post_data = post_data_str
+                        .clone()
                         .map(Value::String)
                         .unwrap_or(Value::Null);
                     let response_headers = resp
@@ -414,12 +420,14 @@ impl TabState {
                         .filter(|v| v.is_object())
                         .cloned()
                         .unwrap_or_else(|| json!({}));
-                    let resource_type = event
+                    let resource_type_str = event
                         .params
                         .get("type")
                         .and_then(Value::as_str)
                         .map(str::to_string)
-                        .or_else(|| meta.as_ref().and_then(|m| m.resource_type.clone()))
+                        .or_else(|| meta.as_ref().and_then(|m| m.resource_type.clone()));
+                    let resource_type = resource_type_str
+                        .clone()
                         .map(Value::String)
                         .unwrap_or(Value::Null);
                     let timestamp = meta
@@ -428,6 +436,16 @@ impl TabState {
                         .filter(|t| *t > 0.0)
                         .or_else(|| event.params.get("timestamp").and_then(Value::as_f64))
                         .unwrap_or(0.0);
+                    self.api_index.record(
+                        &method,
+                        &url,
+                        status.as_u64(),
+                        mime.as_str().unwrap_or(""),
+                        resource_type_str.as_deref(),
+                        &request_headers,
+                        post_data_str.as_deref(),
+                    );
+                    self.network_seq = self.network_seq.wrapping_add(1);
                     push_capped(
                         &mut self.network_logs,
                         json!({
@@ -444,6 +462,7 @@ impl TabState {
                             "timestamp": timestamp,
                         }),
                     );
+                    return self.network_watchers > 0;
                 }
                 false
             }
@@ -712,6 +731,84 @@ impl TabSession {
         st.loading = false;
         self.state.1.notify_all();
     }
+
+    /// Dispatches a batch of CDP commands in one pipeline and waits for all
+    /// replies, returning `Ok(Vec::new())` immediately if a JS modal dialog
+    /// opens so the caller can surface `receipt.dialog` without timing out.
+    fn call_pipeline_dialog_aware(
+        &self,
+        child_session: Option<&str>,
+        commands: &[(&str, Value)],
+        timeout: Duration,
+    ) -> Result<Vec<Value>, String> {
+        match &self.transport {
+            Transport::Ffi(ffi) => {
+                let wake: gpui_cef::devtools::WakeCallback = {
+                    let state = self.state.clone();
+                    Arc::new(move || state.1.notify_all())
+                };
+                let mut pending = ffi.start_pipeline(child_session, commands, Some(wake))?;
+                let deadline = Instant::now() + timeout;
+                let (lock, cvar) = &*self.state;
+                let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    if let Some(res) = pending.try_poll() {
+                        return res;
+                    }
+                    if st.pending_dialog.is_some() {
+                        return Ok(Vec::new());
+                    }
+                    if st.dead {
+                        return Err("The tab closed.".into());
+                    }
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err("CDP input pipeline timed out".into());
+                    };
+                    if rem.is_zero() {
+                        return Err("CDP input pipeline timed out".into());
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(st, rem.min(Duration::from_millis(50)))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st = guard;
+                }
+            }
+            Transport::Pipe(_) => {
+                let mut results = Vec::with_capacity(commands.len());
+                for (method, params) in commands {
+                    {
+                        let st = self
+                            .state
+                            .0
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if st.pending_dialog.is_some() {
+                            return Ok(Vec::new());
+                        }
+                        if st.dead {
+                            return Err("The tab closed.".into());
+                        }
+                    }
+                    let val = self.call_on(child_session, method, params.clone(), timeout)?;
+                    results.push(val);
+                    {
+                        let st = self
+                            .state
+                            .0
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if st.pending_dialog.is_some() {
+                            return Ok(Vec::new());
+                        }
+                        if st.dead {
+                            return Err("The tab closed.".into());
+                        }
+                    }
+                }
+                Ok(results)
+            }
+        }
+    }
 }
 
 /// Process-wide pool of persistent per-target DevTools sessions.
@@ -735,6 +832,18 @@ fn evict_if_same(target: &str, session_id: u64) {
     }
 }
 
+/// Dispatch mode for input actions (`click`, `type`, `batch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputMode {
+    /// Fast renderer-direct form input with browser-trusted clicks.
+    #[default]
+    Auto,
+    /// Native browser input (`aim`/`focus_clear` + CDP/trusted events).
+    Trusted,
+    /// Renderer-direct execution for both typing and left clicks.
+    Fast,
+}
+
 /// Outcome of typing into an optional target node: where `type` aimed, the
 /// URL the page went to when submitted, and the field's value read back after
 /// typing (when there was a text field to read and no Enter press).
@@ -752,6 +861,34 @@ fn field_readback(answer: &Value) -> Option<super::replies::FieldReadback> {
         answer["type"].as_str().unwrap_or_default(),
         answer["value"].as_str().unwrap_or_default(),
     )
+}
+
+/// Input request descriptor for [`Page::fetch_all`].
+#[derive(Debug, Clone)]
+pub struct FetchRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Value,
+    pub body: Option<String>,
+}
+
+/// Condition descriptor for [`Page::wait_watch`].
+#[derive(Debug, Clone)]
+pub struct WatchCondition {
+    pub kind: String,
+    pub value: String,
+    pub state: Option<String>,
+    pub attribute: Option<String>,
+    pub expected: Option<String>,
+}
+
+/// Matched condition result returned by [`Page::wait_watch`].
+#[derive(Debug, Clone)]
+pub struct WatchHit {
+    pub matched_index: usize,
+    pub kind: String,
+    pub value: String,
+    pub detail: Value,
 }
 
 /// A handle to a pooled DevTools session for one page target.
@@ -1126,6 +1263,17 @@ impl Page {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         st.pending_dialog.clone()
+    }
+
+    /// Returns the cached main-frame URL from `TabState` without any DevTools IPC.
+    pub fn cached_main_url(&self) -> Option<String> {
+        self.session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .main_url
+            .clone()
     }
 
     /// What names the document showing. It changes when the page goes
@@ -1803,50 +1951,9 @@ impl Page {
         method: &str,
         params: Value,
     ) -> Result<(), String> {
-        let session = self.session.clone();
-        let child = child_session.map(str::to_string);
-        let method_owned = method.to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let state_notify = self.session.state.clone();
-        let timeout = Duration::from_secs(10);
-        std::thread::Builder::new()
-            .name("orbit-cdp-input".into())
-            .spawn(move || {
-                let res = session.call_on(child.as_deref(), &method_owned, params, timeout);
-                let _ = tx.send(res);
-                state_notify.1.notify_all();
-            })
-            .map_err(|e| format!("Failed to spawn CDP input thread: {e}"))?;
-
-        let deadline = Instant::now() + timeout;
-        let (lock, cvar) = &*self.session.state;
-        let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            match rx.try_recv() {
-                Ok(Ok(_)) => return Ok(()),
-                Ok(Err(e)) => return Err(e),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Err(format!("{method} aborted"));
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-            if st.pending_dialog.is_some() {
-                return Ok(());
-            }
-            if st.dead {
-                return Err("The tab closed.".into());
-            }
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(format!("{method} timed out"));
-            };
-            if rem.is_zero() {
-                return Err(format!("{method} timed out"));
-            }
-            let (guard, _) = cvar
-                .wait_timeout(st, rem.min(Duration::from_millis(50)))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            st = guard;
-        }
+        self.session
+            .call_pipeline_dialog_aware(child_session, &[(method, params)], Duration::from_secs(10))
+            .map(|_| ())
     }
 
     fn mouse_in(
@@ -1868,6 +1975,23 @@ impl Page {
         }
     }
 
+    /// Returns whether the tab is still on `before_loader` / `before_nav_seq`
+    /// with no dialog, close, or pending/active navigation.
+    fn is_tab_quiet(&self, before_loader: &str, before_nav_seq: u64) -> bool {
+        let st = self
+            .session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !st.dead
+            && st.pending_dialog.is_none()
+            && !st.loading
+            && st.pending_nav.is_none()
+            && st.nav_seq == before_nav_seq
+            && st.loader_id.as_deref().is_none_or(|id| id == before_loader)
+    }
+
     /// After a plain left click in the main frame, which `aim` armed the
     /// page's click watch for: whether the click started no navigation. The
     /// Navigation API's `navigate` event fires while the click is dispatched,
@@ -1881,24 +2005,10 @@ impl Page {
         before_loader: &str,
         before_nav_seq: u64,
     ) -> bool {
-        {
-            let st = self
-                .session
-                .state
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // A page held by a dialog cannot answer; the settle returns at
-            // once for it anyway.
-            let quiet = !st.dead
-                && st.pending_dialog.is_none()
-                && !st.loading
-                && st.pending_nav.is_none()
-                && st.nav_seq == before_nav_seq
-                && st.loader_id.as_deref().is_none_or(|id| id == before_loader);
-            if !quiet {
-                return false;
-            }
+        // A page held by a dialog cannot answer; the settle returns at
+        // once for it anyway.
+        if !self.is_tab_quiet(before_loader, before_nav_seq) {
+            return false;
         }
         let Ok(payload) = bridge.request_frame(frame_id, "click_effects", "{}", CLICK_EFFECTS)
         else {
@@ -1907,9 +2017,7 @@ impl Page {
         let Ok(resp) = parse_renderer_json(&payload.bytes) else {
             return false;
         };
-        payload.is_main
-            && resp["watched"].as_bool() == Some(true)
-            && resp["navigated"].as_bool() == Some(false)
+        resp["watched"].as_bool() == Some(true) && resp["navigated"].as_bool() == Some(false)
     }
 
     /// Event-driven settle after an action: waits up to 15ms on `TabState`
@@ -2214,12 +2322,33 @@ impl Page {
         button: &str,
         double: bool,
     ) -> Result<(), Trouble> {
-        self.mouse_in(child_session, "mouseMoved", at, json!({}))?;
+        let mut events = Vec::with_capacity(if double { 5 } else { 3 });
+        events.push(json!({ "type": "mouseMoved", "x": at.0, "y": at.1 }));
         for count in 1..=if double { 2 } else { 1 } {
-            let press = json!({ "button": button, "clickCount": count });
-            self.mouse_in(child_session, "mousePressed", at, press.clone())?;
-            self.mouse_in(child_session, "mouseReleased", at, press)?;
+            events.push(json!({
+                "type": "mousePressed",
+                "x": at.0,
+                "y": at.1,
+                "button": button,
+                "clickCount": count,
+            }));
+            events.push(json!({
+                "type": "mouseReleased",
+                "x": at.0,
+                "y": at.1,
+                "button": button,
+                "clickCount": count,
+            }));
         }
+        let commands: Vec<(&str, Value)> = events
+            .into_iter()
+            .map(|ev| ("Input.dispatchMouseEvent", ev))
+            .collect();
+        self.session.call_pipeline_dialog_aware(
+            child_session,
+            &commands,
+            Duration::from_secs(10),
+        )?;
         Ok(())
     }
 
@@ -2567,13 +2696,23 @@ impl Page {
                 if !commands.is_empty() {
                     event["commands"] = json!(commands);
                 }
-                self.call_on(child_session, "Input.dispatchKeyEvent", event.clone())?;
                 if action == "press" {
-                    event["type"] = json!("keyUp");
-                    if let Some(obj) = event.as_object_mut() {
+                    let mut up_event = event.clone();
+                    up_event["type"] = json!("keyUp");
+                    if let Some(obj) = up_event.as_object_mut() {
                         obj.remove("text");
                         obj.remove("commands");
                     }
+                    let commands = [
+                        ("Input.dispatchKeyEvent", event),
+                        ("Input.dispatchKeyEvent", up_event),
+                    ];
+                    self.session.call_pipeline_dialog_aware(
+                        child_session,
+                        &commands,
+                        Duration::from_secs(10),
+                    )?;
+                } else {
                     self.call_on(child_session, "Input.dispatchKeyEvent", event)?;
                 }
                 Ok(())
@@ -2645,6 +2784,7 @@ impl Page {
         button: &str,
         double: bool,
         force: bool,
+        mode: InputMode,
     ) -> Result<(f64, f64, Option<String>), Trouble> {
         let before_loader = match self.cached_loader_id() {
             Some(id) => id,
@@ -2655,6 +2795,35 @@ impl Page {
         // A plain left click has the page note whether it starts a
         // navigation (see `click_changed_nothing`).
         let watch = button == "left";
+        if mode == InputMode::Fast && watch && !double {
+            let params = json!({ "node_id": node_id, "force": force, "watch": watch }).to_string();
+            let payload = bridge
+                .request_frame(frame_id, "tx_click", &params, Duration::from_secs(3))
+                .map_err(Trouble::Failed)?;
+            let resp = parse_renderer_json(&payload.bytes)?;
+            if resp["ok"].as_bool() != Some(true) {
+                return Err(renderer_trouble(&resp, "renderer tx_click failed"));
+            }
+            let x = resp["x"]
+                .as_f64()
+                .ok_or_else(|| Trouble::Failed("renderer tx_click missing x".into()))?
+                + frame_offset.0;
+            let y = resp["y"]
+                .as_f64()
+                .ok_or_else(|| Trouble::Failed("renderer tx_click missing y".into()))?
+                + frame_offset.1;
+            let went = if watch
+                && payload.is_main
+                && resp["watched"].as_bool() == Some(true)
+                && resp["navigated"].as_bool() == Some(false)
+            {
+                None
+            } else {
+                self.settle_after_action(&before_loader, before_nav_seq, Duration::from_secs(10))
+            };
+            return Ok((x, y, went));
+        }
+
         let params = json!({ "node_id": node_id, "force": force, "watch": watch }).to_string();
         let payload = bridge
             .request_frame(frame_id, "aim", &params, Duration::from_secs(3))
@@ -2672,9 +2841,19 @@ impl Page {
             .ok_or_else(|| Trouble::Failed("renderer aim missing y".into()))?
             + frame_offset.1;
         let at = (x, y);
+        let aim_watched = resp["watched"].as_bool() == Some(true);
+        let before_nav_hint = bridge.nav_hint_epoch();
 
         self.click_at(at, button, double)?;
-        let went = if watch
+        let went = if watch && payload.is_main && aim_watched {
+            if bridge.nav_hint_epoch() == before_nav_hint
+                && self.is_tab_quiet(&before_loader, before_nav_seq)
+            {
+                None
+            } else {
+                self.settle_after_action(&before_loader, before_nav_seq, Duration::from_secs(10))
+            }
+        } else if watch
             && payload.is_main
             && self.click_changed_nothing(bridge, frame_id, &before_loader, before_nav_seq)
         {
@@ -2695,9 +2874,10 @@ impl Page {
         st.resolve_oopif_session(frame_id, frame_url)
     }
 
-    /// Renderer-backed fast type: focuses/clears in the renderer, inserts text
-    /// via `Input.insertText` (routed to the OOPIF child session when applicable),
-    /// verifies value (unless `submit`), and settles when `submit` is true.
+    /// Renderer-backed fast type: in `Auto`/`Fast` mode without `submit`,
+    /// attempts single-hop `tx_type` in the renderer and falls back seamlessly
+    /// to `focus_clear` -> `Input.insertText` -> `verify_value` when
+    /// `fallback_cdp` is requested (or in `Trusted` / `submit` mode).
     #[allow(clippy::too_many_arguments)]
     pub fn type_renderer_node(
         &self,
@@ -2708,12 +2888,32 @@ impl Page {
         text: &str,
         clear: bool,
         submit: bool,
+        mode: InputMode,
     ) -> Result<TypeOutcome, Trouble> {
         let before_loader = match self.cached_loader_id() {
             Some(id) => id,
             None => self.document()?,
         };
         let before_nav_seq = self.nav_seq();
+
+        if mode != InputMode::Trusted && !submit {
+            let tx_params = json!({ "node_id": node_id, "text": text, "clear": clear }).to_string();
+            let payload = bridge
+                .request_frame(frame_id, "tx_type", &tx_params, Duration::from_secs(3))
+                .map_err(Trouble::Failed)?;
+            let resp = parse_renderer_json(&payload.bytes)?;
+            if resp["ok"].as_bool() != Some(true) {
+                return Err(renderer_trouble(&resp, "renderer tx_type failed"));
+            }
+            if resp["fallback_cdp"].as_bool() != Some(true) {
+                let at = match (resp["x"].as_f64(), resp["y"].as_f64()) {
+                    (Some(x), Some(y)) => Some((x + frame_offset.0, y + frame_offset.1)),
+                    _ => None,
+                };
+                let readback = field_readback(&resp);
+                return Ok((at, None, readback));
+            }
+        }
 
         let params = json!({ "node_id": node_id, "clear": clear }).to_string();
         let payload = bridge
@@ -2771,6 +2971,29 @@ impl Page {
         };
 
         Ok((at, went, readback))
+    }
+
+    /// Executes an atomic multi-step renderer transaction (`op: "tx"`).
+    pub fn run_renderer_tx(
+        &self,
+        bridge: &gpui_cef::RendererBridge,
+        frame_id: &str,
+        tx_params: &Value,
+    ) -> Result<Value, Trouble> {
+        let target_frame = if frame_id == "main" { "" } else { frame_id };
+        let payload = bridge
+            .request_frame(
+                target_frame,
+                "tx",
+                &tx_params.to_string(),
+                Duration::from_secs(3),
+            )
+            .map_err(Trouble::Failed)?;
+        let resp = parse_renderer_json(&payload.bytes)?;
+        if resp["ok"].as_bool() != Some(true) {
+            return Err(renderer_trouble(&resp, "renderer tx failed"));
+        }
+        Ok(resp)
     }
 
     /// Renderer-backed fast `<select>` option selection.
@@ -2897,31 +3120,30 @@ impl Page {
         timeout: Duration,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<bool, String> {
+        self.wait_cancellable_with_bridge(what, value, timeout, cancel, None)
+    }
+
+    /// Event-driven wait with an optional `RendererBridge` for zero-polling
+    /// renderer-side `MutationObserver` / navigation watches.
+    pub fn wait_cancellable_with_bridge(
+        &self,
+        what: Wait,
+        value: &str,
+        timeout: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+        bridge: Option<&gpui_cef::RendererBridge>,
+    ) -> Result<bool, String> {
         let until = Instant::now() + timeout;
         if is_cancelled(cancel) {
             return Err("Cancelled.".into());
         }
         match what {
-            Wait::Load => self.wait_js_predicate(
-                "document.readyState === 'complete'",
-                until,
-                Duration::from_millis(50),
-                cancel,
-            ),
-            Wait::Arrival => self.wait_js_predicate(
-                "location.href !== 'about:blank' && document.readyState === 'complete'",
-                until,
-                Duration::from_millis(50),
-                cancel,
-            ),
-            Wait::Url => {
-                let needle = Value::from(value).to_string();
-                let question = format!("location.href.includes({needle})");
-                self.wait_js_predicate(&question, until, Duration::from_millis(40), cancel)
-            }
+            Wait::Load => self.wait_load_event(until, cancel),
+            Wait::Arrival => self.wait_arrival_event(until, cancel),
+            Wait::Url => self.wait_url_event(value, until, cancel, bridge),
             Wait::NetworkIdle => self.wait_network_idle(until, cancel),
             Wait::Text | Wait::Selector | Wait::SelectorState(_) => {
-                self.wait_dom_mutation(what, value, until, cancel)
+                self.wait_dom_watch_or_mutation(what, value, until, cancel, bridge)
             }
             Wait::Function => self
                 .wait_for_function(value, &Value::Null, timeout, cancel)
@@ -2929,37 +3151,333 @@ impl Page {
         }
     }
 
-    fn wait_js_predicate(
+    /// Waits on `TabState`'s condvar until `loader_id` changes from `before`,
+    /// `timeout` expires, or `cancel` is set.
+    pub(crate) fn wait_for_loader_change(
         &self,
-        question: &str,
-        until: Instant,
-        poll_cap: Duration,
+        before: &str,
+        timeout: Duration,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<bool, String> {
+        if is_cancelled(cancel) {
+            return Err("Cancelled.".into());
+        }
+        let until = Instant::now() + timeout;
         let (lock, cvar) = &*self.session.state;
-        loop {
-            if is_cancelled(cancel) {
-                return Err("Cancelled.".into());
-            }
-            if self.ask(question).ok().and_then(|v| v.as_bool()) == Some(true) {
-                return Ok(true);
-            }
-            let Some(rem) = remaining_before(until) else {
-                return Ok(false);
-            };
+        {
             let st = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.dead {
                 return Ok(false);
             }
-            let (guard, _) = cvar
-                .wait_timeout(st, rem.min(poll_cap))
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.dead {
-                return Ok(false);
+            if st.loader_id.as_deref().is_some_and(|id| id != before) {
+                return Ok(true);
+            }
+            let needs_doc_check = st.loader_id.is_none();
+            drop(st);
+            if needs_doc_check {
+                if let Ok(now) = self.document() {
+                    if now != before {
+                        return Ok(true);
+                    }
+                }
             }
         }
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            if st.dead {
+                return Ok(false);
+            }
+            if st.loader_id.as_deref().is_some_and(|id| id != before) {
+                return Ok(true);
+            }
+            let Some(rem) = remaining_before(until) else {
+                return Ok(false);
+            };
+            let (guard, _) = cvar
+                .wait_timeout(st, rem.min(Duration::from_millis(100)))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
+        }
+    }
+
+    fn wait_state_until(
+        &self,
+        until: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+        mut pred: impl FnMut(&TabState) -> bool,
+    ) -> Result<bool, String> {
+        let (lock, cvar) = &*self.session.state;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            if st.dead {
+                return Ok(false);
+            }
+            if pred(&st) {
+                return Ok(true);
+            }
+            let Some(rem) = remaining_before(until) else {
+                return Ok(false);
+            };
+            let wait_dur = if cancel.is_some() {
+                rem.min(Duration::from_millis(50))
+            } else {
+                rem
+            };
+            let (guard, _) = cvar
+                .wait_timeout(st, wait_dur)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
+        }
+    }
+
+    fn wait_load_event(
+        &self,
+        until: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<bool, String> {
+        let (initial_seq, needs_initial_check) = {
+            let st = self
+                .session
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.dead {
+                return Ok(false);
+            }
+            if !st.loading && st.load_seq > 0 {
+                return Ok(true);
+            }
+            (st.load_seq, st.load_seq == 0)
+        };
+        if needs_initial_check
+            && self
+                .ask("document.readyState === 'complete'")
+                .ok()
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        {
+            return Ok(true);
+        }
+        self.wait_state_until(until, cancel, |st| !st.loading && st.load_seq > initial_seq)
+    }
+
+    fn wait_arrival_event(
+        &self,
+        until: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<bool, String> {
+        let needs_initial_check = {
+            let st = self
+                .session
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.dead {
+                return Ok(false);
+            }
+            if is_arrived(&st) {
+                return Ok(true);
+            }
+            st.load_seq == 0
+        };
+        if needs_initial_check
+            && self
+                .ask("location.href !== 'about:blank' && document.readyState === 'complete'")
+                .ok()
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        {
+            return Ok(true);
+        }
+        self.wait_state_until(until, cancel, is_arrived)
+    }
+
+    fn wait_url_event(
+        &self,
+        value: &str,
+        until: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+        bridge: Option<&gpui_cef::RendererBridge>,
+    ) -> Result<bool, String> {
+        let needs_href_check = {
+            let st = self
+                .session
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.dead {
+                return Ok(false);
+            }
+            if st.main_url.as_deref().is_some_and(|u| u.contains(value)) {
+                return Ok(true);
+            }
+            st.main_url.is_none()
+        };
+        if needs_href_check
+            && self
+                .ask("location.href")
+                .ok()
+                .and_then(|v| v.as_str().map(|s| s.contains(value)))
+                == Some(true)
+        {
+            return Ok(true);
+        }
+        if let Some(b) = bridge {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            let Some(rem) = remaining_before(until) else {
+                return Ok(false);
+            };
+            match b.arm_watch("", json!({ "kind": "url", "url": value }), rem, cancel) {
+                Ok(Some(_)) => return Ok(true),
+                Ok(None) => return Ok(false),
+                Err(e) if e == "Cancelled." => return Err(e),
+                Err(_) => {}
+            }
+        }
+        self.wait_state_until(until, cancel, |st| {
+            st.main_url.as_deref().is_some_and(|u| u.contains(value))
+        })
+    }
+
+    fn wait_dom_watch_or_mutation(
+        &self,
+        what: Wait,
+        value: &str,
+        until: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+        bridge: Option<&gpui_cef::RendererBridge>,
+    ) -> Result<bool, String> {
+        if let Some(b) = bridge {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            let Some(rem) = remaining_before(until) else {
+                return Ok(false);
+            };
+            let spec = dom_watch_spec(what, value);
+            match b.arm_watch("", spec, rem, cancel) {
+                Ok(Some(_)) => return Ok(true),
+                Ok(None) => return Ok(false),
+                Err(e) if e == "Cancelled." => return Err(e),
+                Err(_) => {}
+            }
+        }
+        self.wait_dom_mutation(what, value, until, cancel)
+    }
+
+    /// Waits until any of `conditions` matches (DOM/URL via `RendererBridge`
+    /// and/or `network` URL substring via `TabState`), returning the first hit.
+    pub fn wait_watch(
+        &self,
+        conditions: &[WatchCondition],
+        timeout: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+        bridge: Option<&gpui_cef::RendererBridge>,
+    ) -> Result<Option<WatchHit>, String> {
+        if conditions.is_empty() {
+            return Err("watch requires at least one condition".into());
+        }
+        if is_cancelled(cancel) {
+            return Err("Cancelled.".into());
+        }
+
+        let mut dom_entries: Vec<(usize, &WatchCondition, Value)> = Vec::new();
+        let mut net_entries: Vec<(usize, &WatchCondition)> = Vec::new();
+        for (idx, cond) in conditions.iter().enumerate() {
+            if cond.kind == "network" {
+                net_entries.push((idx, cond));
+            } else {
+                let spec = build_dom_watch_spec(cond)?;
+                dom_entries.push((idx, cond, spec));
+            }
+        }
+
+        let until = Instant::now() + timeout;
+
+        if net_entries.is_empty() {
+            let b =
+                bridge.ok_or_else(|| "renderer bridge unavailable for DOM watch".to_string())?;
+            let dom_specs: Vec<Value> = dom_entries.iter().map(|(_, _, s)| s.clone()).collect();
+            let spec = json!({ "kind": "any", "conditions": dom_specs });
+            return match b.arm_watch("", spec, timeout, cancel)? {
+                Some(matched) => Ok(Some(map_dom_watch_hit(&dom_entries, matched))),
+                None => Ok(None),
+            };
+        }
+
+        if dom_entries.is_empty() {
+            return wait_network_watch(&self.session.state, &net_entries, until, cancel, None);
+        }
+
+        let b = bridge.ok_or_else(|| "renderer bridge unavailable for DOM watch".to_string())?;
+        let dom_specs: Vec<Value> = dom_entries.iter().map(|(_, _, s)| s.clone()).collect();
+        let spec = json!({ "kind": "any", "conditions": dom_specs });
+        let race_cancel = Arc::new(AtomicBool::new(false));
+
+        let (dom_res, net_res) = thread::scope(|s| {
+            let net_handle = s.spawn(|| {
+                let res = wait_network_watch(
+                    &self.session.state,
+                    &net_entries,
+                    until,
+                    cancel,
+                    Some(&race_cancel),
+                );
+                if matches!(res, Ok(Some(_)) | Err(_)) {
+                    race_cancel.store(true, Ordering::Release);
+                }
+                res
+            });
+
+            let dom_res = b.arm_watch("", spec, timeout, Some(&race_cancel));
+            if matches!(dom_res, Ok(Some(_))) || matches!(&dom_res, Err(e) if e != "Cancelled.") {
+                race_cancel.store(true, Ordering::Release);
+                self.session.state.1.notify_all();
+            }
+
+            let net_res = net_handle
+                .join()
+                .unwrap_or_else(|_| Err("network watch thread panicked".into()));
+            (dom_res, net_res)
+        });
+
+        if is_cancelled(cancel) {
+            return Err("Cancelled.".into());
+        }
+        if let Ok(Some(matched)) = dom_res {
+            return Ok(Some(map_dom_watch_hit(&dom_entries, matched)));
+        }
+        if let Ok(Some(hit)) = net_res {
+            return Ok(Some(hit));
+        }
+        if let Err(e) = dom_res {
+            if e != "Cancelled." {
+                return Err(e);
+            }
+        }
+        if let Err(e) = net_res {
+            if e != "Cancelled." {
+                return Err(e);
+            }
+        }
+        Ok(None)
     }
 
     fn wait_network_idle(
@@ -3005,7 +3523,7 @@ impl Page {
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<bool, String> {
         let needle = Value::from(value).to_string();
-        let max_chunk_ms: u64 = if cancel.is_some() { 50 } else { 200 };
+        const MAX_CHUNK_MS: u64 = 200;
         loop {
             if is_cancelled(cancel) {
                 return Err("Cancelled.".into());
@@ -3013,7 +3531,7 @@ impl Page {
             let Some(rem) = remaining_before(until) else {
                 return Ok(false);
             };
-            let chunk_ms = rem.as_millis().min(max_chunk_ms as u128).max(1) as u64;
+            let chunk_ms = rem.as_millis().min(MAX_CHUNK_MS as u128).max(1) as u64;
             let expr = dom_wait_expression(what, &needle, chunk_ms);
             let cdp_timeout = Duration::from_millis(chunk_ms) + Duration::from_secs(2);
             match self.call_timeout(
@@ -3407,6 +3925,95 @@ impl Page {
         }
     }
 
+    /// Executes a batch of in-page `window.fetch` requests using a bounded
+    /// `Promise.all` worker pool (`concurrency` clamped to `1..=16`).
+    pub fn fetch_all(
+        &self,
+        requests: &[FetchRequest],
+        concurrency: usize,
+    ) -> Result<Vec<Value>, Trouble> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = concurrency.clamp(1, 16);
+        let reqs_json: Vec<Value> = requests
+            .iter()
+            .map(|r| {
+                let headers = if r.headers.is_object() {
+                    r.headers.clone()
+                } else {
+                    json!({})
+                };
+                json!({
+                    "url": r.url,
+                    "method": r.method,
+                    "headers": headers,
+                    "body": r.body,
+                })
+            })
+            .collect();
+        let reqs_literal = Value::Array(reqs_json).to_string();
+        let expression = format!(
+            "(async () => {{
+                const reqs = {reqs_literal};
+                const limit = {limit};
+                const results = new Array(reqs.length);
+                let next = 0;
+                async function worker() {{
+                    while (next < reqs.length) {{
+                        const idx = next++;
+                        const r = reqs[idx];
+                        try {{
+                            const opts = {{
+                                method: r.method || 'GET',
+                                headers: (r.headers && typeof r.headers === 'object') ? r.headers : {{}},
+                                credentials: 'include'
+                            }};
+                            const m = String(opts.method).toUpperCase();
+                            if (r.body !== null && r.body !== undefined && m !== 'GET' && m !== 'HEAD') {{
+                                opts.body = r.body;
+                            }}
+                            const resp = await window.fetch(r.url, opts);
+                            const content_type = resp.headers.get('content-type') || '';
+                            const body = await resp.text();
+                            results[idx] = {{
+                                index: idx,
+                                status: resp.status,
+                                ok: resp.ok,
+                                url: resp.url,
+                                content_type,
+                                body
+                            }};
+                        }} catch (err) {{
+                            results[idx] = {{
+                                index: idx,
+                                status: 0,
+                                ok: false,
+                                url: r.url,
+                                content_type: '',
+                                body: '',
+                                error: String(err && err.message ? err.message : err)
+                            }};
+                        }}
+                    }}
+                }}
+                const workers = [];
+                const n = Math.min(limit, reqs.length);
+                for (let i = 0; i < n; i++) workers.push(worker());
+                await Promise.all(workers);
+                return results;
+            }})()"
+        );
+
+        let result = self.eval(&expression, Duration::from_secs(60))?;
+        match result {
+            Value::Array(arr) => Ok(arr),
+            other => Err(Trouble::Failed(format!(
+                "fetch_all expected array result, got {other}"
+            ))),
+        }
+    }
+
     /// Returns up to `limit` most recent network log entries, optionally
     /// clearing the buffer.
     pub fn network_logs(&self, clear: bool, limit: usize) -> Vec<Value> {
@@ -3423,6 +4030,17 @@ impl Page {
             st.network_logs.clear();
         }
         out
+    }
+
+    /// Returns up to `limit` most recently observed JSON/GraphQL API endpoints.
+    pub fn api_endpoints(&self, filter: Option<&str>, limit: usize) -> Vec<Value> {
+        let st = self
+            .session
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.api_index.list(filter, limit)
     }
 
     /// Accepts or dismisses an open JavaScript dialog (`alert`, `confirm`,
@@ -4870,6 +5488,176 @@ fn remaining_before(until: Instant) -> Option<Duration> {
     }
 }
 
+fn is_arrived(st: &TabState) -> bool {
+    !st.loading
+        && st
+            .main_url
+            .as_deref()
+            .is_some_and(|u| !u.is_empty() && u != "about:blank")
+}
+
+fn selector_state_str(state: SelectorState) -> &'static str {
+    match state {
+        SelectorState::Attached => "attached",
+        SelectorState::Visible => "visible",
+        SelectorState::Hidden => "hidden",
+        SelectorState::Detached => "detached",
+    }
+}
+
+fn dom_watch_spec(what: Wait, value: &str) -> Value {
+    match what {
+        Wait::Text => json!({ "kind": "text", "text": value }),
+        Wait::Selector => json!({ "kind": "selector", "selector": value, "state": "attached" }),
+        Wait::SelectorState(state) => json!({
+            "kind": "selector",
+            "selector": value,
+            "state": selector_state_str(state),
+        }),
+        _ => unreachable!(),
+    }
+}
+
+fn build_dom_watch_spec(c: &WatchCondition) -> Result<Value, String> {
+    match c.kind.as_str() {
+        "selector" => Ok(json!({
+            "kind": "selector",
+            "selector": c.value,
+            "state": c.state.as_deref().unwrap_or("attached"),
+        })),
+        "text" => Ok(json!({
+            "kind": "text",
+            "text": c.value,
+        })),
+        "url" => Ok(json!({
+            "kind": "url",
+            "url": c.value,
+        })),
+        "attribute" => {
+            let attr = c
+                .attribute
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "attribute watch condition requires attribute".to_string())?;
+            let mut spec = json!({
+                "kind": "attribute",
+                "selector": c.value,
+                "attribute": attr,
+            });
+            if let Some(expected) = &c.expected {
+                spec["value"] = json!(expected);
+            }
+            Ok(spec)
+        }
+        other => Err(format!("unsupported watch condition kind: {other}")),
+    }
+}
+
+fn map_dom_watch_hit(dom_entries: &[(usize, &WatchCondition, Value)], matched: Value) -> WatchHit {
+    let sub_idx = matched.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let (orig_idx, orig_cond, _) = dom_entries
+        .get(sub_idx)
+        .or_else(|| dom_entries.first())
+        .expect("dom_entries non-empty");
+    WatchHit {
+        matched_index: *orig_idx,
+        kind: orig_cond.kind.clone(),
+        value: orig_cond.value.clone(),
+        detail: matched,
+    }
+}
+
+struct NetworkWatcherGuard<'a>(&'a Arc<(Mutex<TabState>, Condvar)>);
+
+impl Drop for NetworkWatcherGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .0
+             .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.network_watchers = st.network_watchers.saturating_sub(1);
+    }
+}
+
+fn wait_network_watch(
+    state: &Arc<(Mutex<TabState>, Condvar)>,
+    net_entries: &[(usize, &WatchCondition)],
+    until: Instant,
+    outer_cancel: Option<&Arc<AtomicBool>>,
+    race_cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Option<WatchHit>, String> {
+    {
+        let mut st = state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.network_watchers += 1;
+    }
+    // Declared before `st` so `st` (MutexGuard) is always dropped before `_guard` locks in Drop.
+    let _guard = NetworkWatcherGuard(state);
+    let (lock, cvar) = &**state;
+    let mut st = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let pre_existing_ids: HashSet<String> = st
+        .network_logs
+        .iter()
+        .filter_map(|e| e.get("request_id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    let mut last_seq = st.network_seq;
+
+    loop {
+        if is_cancelled(outer_cancel) || is_cancelled(race_cancel) {
+            return Err("Cancelled.".into());
+        }
+        if st.dead {
+            return Ok(None);
+        }
+        if st.network_seq != last_seq {
+            last_seq = st.network_seq;
+            for entry in st.network_logs.iter() {
+                if entry.get("status").is_none_or(Value::is_null) {
+                    continue;
+                }
+                let is_preexisting = entry
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| pre_existing_ids.contains(id));
+                if is_preexisting {
+                    continue;
+                }
+                let Some(url) = entry.get("url").and_then(Value::as_str) else {
+                    continue;
+                };
+                for (orig_idx, cond) in net_entries {
+                    if url.contains(&cond.value) {
+                        return Ok(Some(WatchHit {
+                            matched_index: *orig_idx,
+                            kind: cond.kind.clone(),
+                            value: cond.value.clone(),
+                            detail: json!({
+                                "url": url,
+                                "status": entry["status"],
+                                "method": entry["method"],
+                            }),
+                        }));
+                    }
+                }
+            }
+        }
+        let Some(rem) = remaining_before(until) else {
+            return Ok(None);
+        };
+        let (next_st, _) = cvar
+            .wait_timeout(st, rem.min(Duration::from_millis(50)))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st = next_st;
+    }
+}
+
 fn dom_wait_expression(what: Wait, needle: &str, chunk_ms: u64) -> String {
     match what {
         Wait::Text => format!(
@@ -5869,5 +6657,167 @@ mod tests {
             || Err("Runtime.evaluate timed out".to_string()),
             || Ok(json!({})),
         ));
+    }
+
+    #[test]
+    fn arrival_and_dom_watch_spec_helpers() {
+        let mut st = TabState::new();
+        assert!(!is_arrived(&st));
+
+        st.main_url = Some("about:blank".to_string());
+        assert!(!is_arrived(&st));
+
+        st.main_url = Some("https://example.test/page".to_string());
+        st.loading = true;
+        assert!(!is_arrived(&st));
+
+        st.loading = false;
+        assert!(is_arrived(&st));
+
+        assert_eq!(
+            dom_watch_spec(Wait::Text, "READY_40MS"),
+            json!({ "kind": "text", "text": "READY_40MS" })
+        );
+        assert_eq!(
+            dom_watch_spec(Wait::Selector, "#late-el"),
+            json!({ "kind": "selector", "selector": "#late-el", "state": "attached" })
+        );
+        assert_eq!(
+            dom_watch_spec(Wait::SelectorState(SelectorState::Visible), "#late-el"),
+            json!({ "kind": "selector", "selector": "#late-el", "state": "visible" })
+        );
+        assert_eq!(
+            dom_watch_spec(Wait::SelectorState(SelectorState::Hidden), "#late-el"),
+            json!({ "kind": "selector", "selector": "#late-el", "state": "hidden" })
+        );
+        assert_eq!(
+            dom_watch_spec(Wait::SelectorState(SelectorState::Detached), "#late-el"),
+            json!({ "kind": "selector", "selector": "#late-el", "state": "detached" })
+        );
+    }
+
+    #[test]
+    fn network_response_populates_api_index_and_wakes_active_watchers() {
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+        let mut st = TabState::new();
+        st.apply_event(&ev(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": "req-1",
+                "type": "Fetch",
+                "request": {
+                    "url": "https://example.com/api/items?page=1&limit=5",
+                    "method": "GET",
+                    "headers": { "X-CSRF-Token": "secret-val" }
+                }
+            }),
+        ));
+        // No active network watchers -> returns false, but still records api_index & bumps seq.
+        assert!(!st.apply_event(&ev(
+            "Network.responseReceived",
+            json!({
+                "requestId": "req-1",
+                "type": "Fetch",
+                "response": {
+                    "url": "https://example.com/api/items?page=1&limit=5",
+                    "status": 200,
+                    "mimeType": "application/json"
+                }
+            })
+        )));
+        assert_eq!(st.network_seq, 1);
+        let apis = st.api_index.list(None, 10);
+        assert_eq!(apis.len(), 1);
+        assert_eq!(apis[0]["template"], "/api/items");
+        assert_eq!(apis[0]["auth_headers"], json!(["x-csrf-token"]));
+
+        // Active network watcher -> apply_event returns true to wake Condvar.
+        st.network_watchers = 1;
+        assert!(st.apply_event(&ev(
+            "Network.responseReceived",
+            json!({
+                "requestId": "req-2",
+                "type": "Fetch",
+                "response": {
+                    "url": "https://example.com/api/items?page=2&limit=5",
+                    "status": 200,
+                    "mimeType": "application/json"
+                }
+            })
+        )));
+        assert_eq!(st.network_seq, 2);
+    }
+
+    #[test]
+    fn wait_network_watch_matches_new_entries_and_decrements_watcher_count() {
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+        let state = Arc::new((Mutex::new(TabState::new()), Condvar::new()));
+        {
+            let mut st = state.0.lock().unwrap();
+            st.apply_event(&ev(
+                "Network.responseReceived",
+                json!({
+                    "requestId": "old-1",
+                    "response": {
+                        "url": "https://example.com/api/items?page=2",
+                        "status": 200,
+                        "mimeType": "application/json"
+                    }
+                }),
+            ));
+        }
+
+        let state_bg = state.clone();
+        let handle = thread::spawn(move || {
+            let mut st = state_bg.0.lock().unwrap();
+            while st.network_watchers == 0 {
+                drop(st);
+                thread::yield_now();
+                st = state_bg.0.lock().unwrap();
+            }
+            let wake = st.apply_event(&ev(
+                "Network.responseReceived",
+                json!({
+                    "requestId": "new-2",
+                    "response": {
+                        "url": "https://example.com/api/items?page=2",
+                        "status": 200,
+                        "mimeType": "application/json"
+                    }
+                }),
+            ));
+            assert!(wake);
+            state_bg.1.notify_all();
+        });
+
+        let cond = WatchCondition {
+            kind: "network".into(),
+            value: "page=2".into(),
+            state: None,
+            attribute: None,
+            expected: None,
+        };
+        let hit = wait_network_watch(
+            &state,
+            &[(3, &cond)],
+            Instant::now() + Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("should match new network response");
+
+        assert_eq!(hit.matched_index, 3);
+        assert_eq!(hit.kind, "network");
+        assert_eq!(hit.value, "page=2");
+        assert_eq!(hit.detail["status"], 200);
+        assert_eq!(state.0.lock().unwrap().network_watchers, 0);
+        handle.join().unwrap();
     }
 }

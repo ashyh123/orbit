@@ -12,19 +12,14 @@ use gpui::{Context, RenderImage, Window};
 use super::BrowserWindow;
 
 const PREVIEW_DIR: &str = "space-previews";
-const THUMB_MAX_W: u32 = 1280;
-const THUMB_MAX_H: u32 = 800;
+const THUMB_MAX_W: u32 = 640;
+const THUMB_MAX_H: u32 = 400;
 const PREVIEW_ASPECT: f32 = 0.625;
 const JPEG_QUALITY: u8 = 78;
-const SETTLE_DELAY: Duration = Duration::from_millis(500);
 const RECAPTURE_COOLDOWN: Duration = Duration::from_secs(4);
 const PREVIEW_OPEN_TIMEOUT: Duration = Duration::from_millis(220);
 
-/// Decodes a captured page screenshot, top-crops it to at most 16:10,
-/// downscales (never upscales) to fit within [`THUMB_MAX_W`]×[`THUMB_MAX_H`],
-/// encodes a JPEG copy for disk persistence, and returns a GPUI BGRA
-/// [`RenderImage`] alongside the JPEG bytes.
-pub(super) fn decode_and_prepare_preview(bytes: &[u8]) -> Option<(Arc<RenderImage>, Vec<u8>)> {
+fn crop_and_resize_preview(bytes: &[u8]) -> Option<image::DynamicImage> {
     let img = image::load_from_memory(bytes).ok()?;
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
@@ -38,17 +33,21 @@ pub(super) fn decode_and_prepare_preview(bytes: &[u8]) -> Option<(Arc<RenderImag
         img
     };
 
-    let resized = if cropped.width() > THUMB_MAX_W || cropped.height() > THUMB_MAX_H {
-        cropped.resize(
-            THUMB_MAX_W,
-            THUMB_MAX_H,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        cropped
-    };
+    Some(
+        if cropped.width() > THUMB_MAX_W || cropped.height() > THUMB_MAX_H {
+            cropped.resize(
+                THUMB_MAX_W,
+                THUMB_MAX_H,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            cropped
+        },
+    )
+}
 
-    let rgb = resized.to_rgb8();
+fn encode_preview_jpeg(img: &image::DynamicImage) -> Option<Vec<u8>> {
+    let rgb = img.to_rgb8();
     let mut jpeg_bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, JPEG_QUALITY)
         .encode(
@@ -58,12 +57,33 @@ pub(super) fn decode_and_prepare_preview(bytes: &[u8]) -> Option<(Arc<RenderImag
             image::ExtendedColorType::Rgb8,
         )
         .ok()?;
+    Some(jpeg_bytes)
+}
 
-    let mut bgra = resized.to_rgba8();
+fn image_to_render_image(img: &image::DynamicImage) -> Arc<RenderImage> {
+    let mut bgra = img.to_rgba8();
     for pixel in bgra.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    let render_image = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
+    Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]))
+}
+
+/// Decodes a captured page screenshot, top-crops it to at most 16:10,
+/// downscales (never upscales) to fit within [`THUMB_MAX_W`]×[`THUMB_MAX_H`],
+/// and encodes a JPEG copy without allocating a GPUI [`RenderImage`].
+pub(super) fn prepare_preview_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let resized = crop_and_resize_preview(bytes)?;
+    encode_preview_jpeg(&resized)
+}
+
+/// Decodes a captured page screenshot, top-crops it to at most 16:10,
+/// downscales (never upscales) to fit within [`THUMB_MAX_W`]×[`THUMB_MAX_H`],
+/// encodes a JPEG copy for disk persistence, and returns a GPUI BGRA
+/// [`RenderImage`] alongside the JPEG bytes.
+pub(super) fn decode_and_prepare_preview(bytes: &[u8]) -> Option<(Arc<RenderImage>, Vec<u8>)> {
+    let resized = crop_and_resize_preview(bytes)?;
+    let jpeg_bytes = encode_preview_jpeg(&resized)?;
+    let render_image = image_to_render_image(&resized);
     Some((render_image, jpeg_bytes))
 }
 
@@ -71,11 +91,7 @@ pub(super) fn decode_and_prepare_preview(bytes: &[u8]) -> Option<(Arc<RenderImag
 /// [`RenderImage`].
 pub(super) fn decode_disk_preview(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let img = image::load_from_memory(bytes).ok()?;
-    let mut bgra = img.to_rgba8();
-    for pixel in bgra.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
+    Some(image_to_render_image(&img))
 }
 
 fn preview_dir() -> Option<PathBuf> {
@@ -101,7 +117,13 @@ fn save_preview_bytes_at(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    crate::prefs::write_atomic(path, bytes).map_err(|error| error.to_string())
+    let tmp = path.with_extension("jpg.tmp");
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&tmp);
+            error.to_string()
+        })
 }
 
 fn save_preview_bytes(space_id: u64, bytes: &[u8]) -> Result<(), String> {
@@ -125,52 +147,124 @@ fn delete_preview_file(space_id: u64) {
     }
 }
 
+fn capture_target_raw(target_id: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+
+    let encoded = gpui_cef::extensions::capture_page(target_id, "jpeg", Some(JPEG_QUALITY)).ok()?;
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .ok()
+}
+
+fn persist_if_not_private(space_id: u64, private: bool, jpeg_bytes: &[u8]) {
+    if !private {
+        if let Err(error) = save_preview_bytes(space_id, jpeg_bytes) {
+            log::warn!("failed to save space preview for {space_id}: {error}");
+        }
+    }
+}
+
+fn capture_target_to_jpeg(target_id: &str, space_id: u64, private: bool) -> Option<Vec<u8>> {
+    let raw = capture_target_raw(target_id)?;
+    let jpeg_bytes = prepare_preview_jpeg(&raw)?;
+    persist_if_not_private(space_id, private, &jpeg_bytes);
+    Some(jpeg_bytes)
+}
+
 fn capture_target_to_preview(
     target_id: &str,
     space_id: u64,
     private: bool,
-) -> Option<Arc<RenderImage>> {
-    use base64::Engine as _;
-
-    let encoded = gpui_cef::extensions::capture_page(target_id, "jpeg", Some(JPEG_QUALITY)).ok()?;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(encoded.as_bytes())
-        .ok()?;
+) -> Option<(Arc<RenderImage>, Vec<u8>)> {
+    let raw = capture_target_raw(target_id)?;
     let (img, jpeg_bytes) = decode_and_prepare_preview(&raw)?;
-    if !private {
-        if let Err(error) = save_preview_bytes(space_id, &jpeg_bytes) {
-            log::warn!("failed to save space preview for {space_id}: {error}");
-        }
-    }
-    Some(img)
+    persist_if_not_private(space_id, private, &jpeg_bytes);
+    Some((img, jpeg_bytes))
 }
 
 impl BrowserWindow {
-    /// Loads persisted Space preview thumbnails from disk on startup.
+    /// Stores a decoded Space preview in memory, evicting any replaced
+    /// [`RenderImage`] from GPUI's texture atlas.
+    pub(super) fn set_space_preview(
+        &mut self,
+        space_id: u64,
+        img: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old) = self.space_previews.insert(space_id, img) {
+            cx.drop_image(old, None);
+        }
+    }
+
+    /// Drops all decoded Space preview [`RenderImage`]s from memory and GPUI's
+    /// texture atlas.
+    pub(super) fn clear_space_previews_in_memory(&mut self, cx: &mut Context<Self>) {
+        for (_, img) in self.space_previews.drain() {
+            cx.drop_image(img, None);
+        }
+    }
+
+    /// Drops all decoded Space preview [`RenderImage`]s when Spaces Overview
+    /// is closed.
+    pub(super) fn clear_space_previews_if_not_overview(&mut self, cx: &mut Context<Self>) {
+        if !self.spaces_overview {
+            self.clear_space_previews_in_memory(cx);
+        }
+    }
+
+    /// Loads persisted and ephemeral Space preview thumbnails into memory on
+    /// demand when Spaces Overview is opening or open.
     pub(super) fn load_saved_space_previews(&mut self, cx: &mut Context<Self>) {
-        if self.is_private() {
+        if !self.spaces_overview && !self.overview_opening {
             return;
         }
-        let space_ids: Vec<u64> = self.spaces.iter().map(|s| s.id).collect();
-        if space_ids.is_empty() {
+        let window_private = self.is_private();
+        let mut ephemeral_to_decode: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut disk_to_load: Vec<u64> = Vec::new();
+        for space in &self.spaces {
+            if self.space_previews.contains_key(&space.id) {
+                continue;
+            }
+            if let Some(jpeg_bytes) = self.ephemeral_space_preview_jpegs.get(&space.id) {
+                ephemeral_to_decode.push((space.id, jpeg_bytes.clone()));
+            } else if !window_private && space.should_persist() {
+                disk_to_load.push(space.id);
+            }
+        }
+        if ephemeral_to_decode.is_empty() && disk_to_load.is_empty() {
             return;
         }
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    space_ids
-                        .into_iter()
-                        .filter_map(|id| load_preview_from_disk(id).map(|img| (id, img)))
-                        .collect::<Vec<_>>()
+                    let mut results: Vec<(u64, Arc<RenderImage>)> = Vec::new();
+                    for (id, bytes) in ephemeral_to_decode {
+                        if let Some(img) = decode_disk_preview(&bytes) {
+                            results.push((id, img));
+                        }
+                    }
+                    for id in disk_to_load {
+                        if let Some(img) = load_preview_from_disk(id) {
+                            results.push((id, img));
+                        }
+                    }
+                    results
                 })
                 .await;
             if loaded.is_empty() {
                 return;
             }
             this.update(cx, |this, cx| {
+                // Drop decoded images without inserting if Overview closed
+                // before background decoding finished.
+                if !this.spaces_overview && !this.overview_opening {
+                    return;
+                }
                 for (id, img) in loaded {
-                    this.space_previews.entry(id).or_insert(img);
+                    if !this.space_previews.contains_key(&id) {
+                        this.set_space_preview(id, img, cx);
+                    }
                 }
                 cx.notify();
             })
@@ -179,45 +273,10 @@ impl BrowserWindow {
         .detach();
     }
 
-    /// Schedules a debounced capture of the active space once the page settles.
-    pub(super) fn schedule_space_preview_capture(&mut self, space_id: u64, cx: &mut Context<Self>) {
-        if self.spaces_overview || self.space().id != space_id {
-            return;
-        }
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        if tab.crashed.is_some() {
-            return;
-        }
-        let Some(webview) = tab.webview.as_ref() else {
-            return;
-        };
-        if webview.read(cx).is_loading() {
-            return;
-        }
-        let url = tab.url(cx);
-        if self
-            .preview_captured_at
-            .get(&space_id)
-            .is_some_and(|(prev_url, at)| prev_url == &url && at.elapsed() < RECAPTURE_COOLDOWN)
-        {
-            return;
-        }
-
-        self.preview_capture_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SETTLE_DELAY).await;
-            this.update(cx, |this, cx| {
-                if !this.spaces_overview && this.space().id == space_id {
-                    this.capture_active_space_preview(space_id, false, cx);
-                }
-            })
-            .ok();
-        }));
-    }
-
-    /// Captures the active tab's rendered page for `space_id`, updating the
-    /// in-memory preview cache and persisting to disk for non-private windows.
+    /// Captures the active tab's rendered page for `space_id` as a compressed
+    /// JPEG (persisted to disk for persistent spaces, or stored in
+    /// `ephemeral_space_preview_jpegs` for ephemeral spaces). Decodes into
+    /// `space_previews` only when Spaces Overview is open or opening.
     pub(super) fn capture_active_space_preview(
         &mut self,
         space_id: u64,
@@ -252,19 +311,23 @@ impl BrowserWindow {
                     .background_executor()
                     .spawn(async move {
                         let encoded = handle.encode(true, true, JPEG_QUALITY).ok()?;
-                        let (img, jpeg_bytes) = decode_and_prepare_preview(&encoded.bytes)?;
-                        if !private {
-                            if let Err(error) = save_preview_bytes(space_id, &jpeg_bytes) {
-                                log::warn!("failed to save space preview for {space_id}: {error}");
-                            }
-                        }
-                        Some(img)
+                        let jpeg_bytes = prepare_preview_jpeg(&encoded.bytes)?;
+                        persist_if_not_private(space_id, private, &jpeg_bytes);
+                        Some(jpeg_bytes)
                     })
                     .await;
-                if let Some(img) = captured {
+                if let Some(jpeg_bytes) = captured {
                     this.update(cx, |this, cx| {
-                        this.space_previews.insert(space_id, img);
-                        cx.notify();
+                        if private {
+                            this.ephemeral_space_preview_jpegs
+                                .insert(space_id, jpeg_bytes.clone());
+                        }
+                        if this.spaces_overview || this.overview_opening {
+                            if let Some(img) = decode_disk_preview(&jpeg_bytes) {
+                                this.set_space_preview(space_id, img, cx);
+                                cx.notify();
+                            }
+                        }
                     })
                     .ok();
                 }
@@ -279,12 +342,20 @@ impl BrowserWindow {
             cx.spawn(async move |this, cx| {
                 let captured = cx
                     .background_executor()
-                    .spawn(async move { capture_target_to_preview(&target_id, space_id, private) })
+                    .spawn(async move { capture_target_to_jpeg(&target_id, space_id, private) })
                     .await;
-                if let Some(img) = captured {
+                if let Some(jpeg_bytes) = captured {
                     this.update(cx, |this, cx| {
-                        this.space_previews.insert(space_id, img);
-                        cx.notify();
+                        if private {
+                            this.ephemeral_space_preview_jpegs
+                                .insert(space_id, jpeg_bytes.clone());
+                        }
+                        if this.spaces_overview || this.overview_opening {
+                            if let Some(img) = decode_disk_preview(&jpeg_bytes) {
+                                this.set_space_preview(space_id, img, cx);
+                                cx.notify();
+                            }
+                        }
                     })
                     .ok();
                 }
@@ -311,7 +382,7 @@ impl BrowserWindow {
         // Snapshot any background ephemeral Agent Spaces into memory (zero-copy
         // OSR IOSurface, never written to disk) so Spaces Overview shows live
         // previews for them immediately.
-        let bg_agent_captures: Vec<(u64, gpui_cef::OsrFrameHandle)> = self
+        let bg_agent_captures: Vec<(u64, bool, gpui_cef::OsrFrameHandle)> = self
             .spaces
             .iter()
             .filter(|space| space.is_agent_controlled() && space.id != self.space().id)
@@ -325,23 +396,31 @@ impl BrowserWindow {
                     .and_then(|id| space.tabs.iter().find(|t| t.id == id))
                     .or_else(|| space.tabs.first())?;
                 let handle = tab.webview.as_ref()?.read(cx).capture_osr_frame()?;
-                Some((space.id, handle))
+                let private = self.is_private() || !space.should_persist();
+                Some((space.id, private, handle))
             })
             .collect();
-        for (agent_sid, handle) in bg_agent_captures {
+        for (agent_sid, bg_private, handle) in bg_agent_captures {
             cx.spawn(async move |this, cx| {
                 let captured = cx
                     .background_executor()
                     .spawn(async move {
                         let encoded = handle.encode(true, true, JPEG_QUALITY).ok()?;
-                        let (img, _) = decode_and_prepare_preview(&encoded.bytes)?;
-                        Some(img)
+                        let (img, jpeg_bytes) = decode_and_prepare_preview(&encoded.bytes)?;
+                        persist_if_not_private(agent_sid, bg_private, &jpeg_bytes);
+                        Some((img, jpeg_bytes))
                     })
                     .await;
-                if let Some(img) = captured {
+                if let Some((img, jpeg_bytes)) = captured {
                     this.update(cx, |this, cx| {
-                        this.space_previews.insert(agent_sid, img);
-                        cx.notify();
+                        if bg_private {
+                            this.ephemeral_space_preview_jpegs
+                                .insert(agent_sid, jpeg_bytes);
+                        }
+                        if this.spaces_overview || this.overview_opening {
+                            this.set_space_preview(agent_sid, img, cx);
+                            cx.notify();
+                        }
                     })
                     .ok();
                 }
@@ -374,18 +453,20 @@ impl BrowserWindow {
                     .spawn(async move {
                         let encoded = handle.encode(true, true, JPEG_QUALITY).ok()?;
                         let (img, jpeg_bytes) = decode_and_prepare_preview(&encoded.bytes)?;
-                        if !private {
-                            if let Err(error) = save_preview_bytes(space_id, &jpeg_bytes) {
-                                log::warn!("failed to save space preview for {space_id}: {error}");
-                            }
-                        }
-                        Some(img)
+                        persist_if_not_private(space_id, private, &jpeg_bytes);
+                        Some((img, jpeg_bytes))
                     })
                     .await;
-                if let Some(img) = captured {
+                if let Some((img, jpeg_bytes)) = captured {
                     this.update(cx, |this, cx| {
-                        this.space_previews.insert(space_id, img);
-                        cx.notify();
+                        if private {
+                            this.ephemeral_space_preview_jpegs
+                                .insert(space_id, jpeg_bytes);
+                        }
+                        if this.spaces_overview || this.overview_opening {
+                            this.set_space_preview(space_id, img, cx);
+                            cx.notify();
+                        }
                     })
                     .ok();
                 }
@@ -399,20 +480,27 @@ impl BrowserWindow {
                 .insert(space_id, (url, Instant::now()));
             self.overview_opening = true;
 
-            let (tx, rx) = futures::channel::oneshot::channel::<Option<Arc<RenderImage>>>();
+            let (tx, rx) =
+                futures::channel::oneshot::channel::<Option<(Arc<RenderImage>, Vec<u8>)>>();
             let bg_capture = cx.background_executor().spawn(async move {
-                let img = capture_target_to_preview(&target_id, space_id, private);
-                let _ = tx.send(img.clone());
-                img
+                let captured = capture_target_to_preview(&target_id, space_id, private);
+                let _ = tx.send(captured.clone());
+                captured
             });
 
             cx.spawn_in(window, async move |this, cx| {
                 let timer = cx.background_executor().timer(PREVIEW_OPEN_TIMEOUT);
                 futures::pin_mut!(rx, timer);
                 match futures::future::select(rx, timer).await {
-                    futures::future::Either::Left((Ok(Some(img)), _)) => {
+                    futures::future::Either::Left((Ok(Some((img, jpeg_bytes))), _)) => {
                         this.update_in(cx, |this, window, cx| {
-                            this.space_previews.insert(space_id, img);
+                            if private {
+                                this.ephemeral_space_preview_jpegs
+                                    .insert(space_id, jpeg_bytes);
+                            }
+                            if this.spaces_overview || this.overview_opening {
+                                this.set_space_preview(space_id, img, cx);
+                            }
                             if this.overview_opening {
                                 this.enter_spaces_overview_now(window, cx);
                             } else {
@@ -436,10 +524,16 @@ impl BrowserWindow {
                             }
                         })
                         .ok();
-                        if let Some(img) = bg_capture.await {
+                        if let Some((img, jpeg_bytes)) = bg_capture.await {
                             this.update_in(cx, |this, _window, cx| {
-                                this.space_previews.insert(space_id, img);
-                                cx.notify();
+                                if private {
+                                    this.ephemeral_space_preview_jpegs
+                                        .insert(space_id, jpeg_bytes);
+                                }
+                                if this.spaces_overview || this.overview_opening {
+                                    this.set_space_preview(space_id, img, cx);
+                                    cx.notify();
+                                }
                             })
                             .ok();
                         }
@@ -455,7 +549,10 @@ impl BrowserWindow {
 
     /// Removes the cached preview and deletes its persisted JPEG file.
     pub(super) fn remove_space_preview(&mut self, space_id: u64, cx: &mut Context<Self>) {
-        self.space_previews.remove(&space_id);
+        if let Some(old) = self.space_previews.remove(&space_id) {
+            cx.drop_image(old, None);
+        }
+        self.ephemeral_space_preview_jpegs.remove(&space_id);
         self.preview_captured_at.remove(&space_id);
         if !self.is_private() {
             cx.background_executor()
@@ -528,13 +625,46 @@ mod tests {
 
         let bytes = render_img.as_bytes(0).expect("render image frame bytes");
         let w = size.width.0 as usize;
-        // Sample inside the preserved top half (y = 100 of 800, x = 380 of 1280).
-        let idx = (100 * w + 380) * 4;
+        // Sample inside the preserved top half (y = 50 of 400, x = 190 of 640).
+        let idx = (50 * w + 190) * 4;
         let (b, g, r, a) = (bytes[idx], bytes[idx + 1], bytes[idx + 2], bytes[idx + 3]);
         assert!((i32::from(b) - 20).abs() <= 4, "expected B≈20, got {b}");
         assert!((i32::from(g) - 100).abs() <= 4, "expected G≈100, got {g}");
         assert!((i32::from(r) - 240).abs() <= 4, "expected R≈240, got {r}");
         assert_eq!(a, 255);
+    }
+
+    #[test]
+    fn prepare_preview_jpeg_resizes_to_640x400_without_render_image() {
+        let img = image::RgbaImage::from_pixel(1600, 1000, image::Rgba([30, 140, 210, 255]));
+        let png = encode_png(&img);
+
+        let jpeg_bytes = prepare_preview_jpeg(&png).expect("prepare_preview_jpeg should succeed");
+        assert!(
+            jpeg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "expected JPEG magic header"
+        );
+
+        let decoded = decode_disk_preview(&jpeg_bytes).expect("decode_disk_preview should succeed");
+        let size = decoded.size(0);
+        assert_eq!(size.width.0, 640);
+        assert_eq!(size.height.0, 400);
+    }
+
+    #[test]
+    fn jpeg_only_disk_round_trip_preserves_dimensions_and_color() {
+        let dir = TempDir::new("jpeg-only-roundtrip");
+        let path = dir.0.join("99.jpg");
+
+        let img = image::RgbaImage::from_pixel(1280, 800, image::Rgba([50, 180, 90, 255]));
+        let png = encode_png(&img);
+        let jpeg_bytes = prepare_preview_jpeg(&png).expect("prepare jpeg");
+
+        save_preview_bytes_at(&path, &jpeg_bytes).expect("save jpeg");
+        let loaded = load_preview_from_path(&path).expect("load jpeg");
+        let size = loaded.size(0);
+        assert_eq!(size.width.0, 640);
+        assert_eq!(size.height.0, 400);
     }
 
     #[test]

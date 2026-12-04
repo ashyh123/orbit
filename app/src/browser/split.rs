@@ -355,8 +355,6 @@ pub(super) struct Splits {
     motion: Option<Motion>,
     /// The pages kept at a size of their own while something slides.
     held: Vec<Entity<Webview>>,
-    /// Set by the dev tool that lights a side up with no drag going on.
-    dev_drag: bool,
     /// Where in its preview the pointer has hold of a tab in hand.
     grab: Rc<Cell<Point<Pixels>>>,
     /// Where the preview of a tab in hand is, in the window.
@@ -896,7 +894,7 @@ impl BrowserWindow {
         // A drag that ended without a word, cancelled say, leaves nothing
         // behind: a tab still in hand would keep its holes in the page,
         // and the page under them deaf to the pointer.
-        if self.dragging_tab.is_some() && !cx.has_active_drag() && !self.links.splits.dev_drag {
+        if self.dragging_tab.is_some() && !cx.has_active_drag() {
             self.dragging_tab = None;
             self.links.splits.drop = None;
             self.links.splits.drop_since = None;
@@ -1829,24 +1827,6 @@ impl BrowserWindow {
             .children(close)
             // The same edge where the button is not.
             .when(!hovered, |half| half.child(div().flex_shrink_0().w(px(3.))))
-    }
-
-    /// Dev tool: lights a side up as if `dragged` were held over it, for a
-    /// look at it with no pointer.
-    pub(super) fn dev_split_drop(&mut self, side: &str, cx: &mut Context<Self>) {
-        let dragged = self
-            .tabs()
-            .iter()
-            .map(|tab| tab.id)
-            .find(|id| !self.shows_tab(*id));
-        self.dragging_tab = dragged;
-        self.links.splits.dev_drag = true;
-        self.links.splits.drop_since = Some(Instant::now());
-        self.links.splits.drop = Some(match side {
-            "left" => Side::Left,
-            _ => Side::Right,
-        });
-        cx.notify();
     }
 
     /// The hole in the pages for that side to light up in, where a page is

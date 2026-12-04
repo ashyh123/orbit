@@ -28,6 +28,7 @@ mod keychain;
 mod link_drop;
 mod logging;
 mod login_item;
+mod memory_pressure;
 mod move_to_applications;
 mod notifications;
 mod page_channel;
@@ -519,6 +520,7 @@ fn finish_launch(
     cx.set_global(Engine(cef.clone()));
     browser::init(cx);
     browser::start_notifications(cx);
+    memory_pressure::start(cx);
     agent::init(cx);
     cli::init(cx);
     downloads::Downloads::init(cx);

@@ -2,27 +2,18 @@
 //! user's own script: line, column, the source line, and for "not a function"
 //! the callee that was not one.
 //!
-//! The runtime evaluates `wrap(transform(code))` under [`SCRIPT_FILE`].
+//! The runtime evaluates `wrap(transform(code))` under [`script_file_for_gen`].
 //! [`super::transform::transform_script`] keeps every line where it was, so a
 //! wrapped line maps to a user line by subtracting the wrapper's header lines.
 //! Columns can shift where the transform rewrote a statement's head
 //! (`const x =` to `globalThis.x =`, a trailing expression to `return (...)`),
 //! so they are found again by matching the rest of the line in the original.
 
-/// File name the wrapped user script is evaluated under, so its stack frames
-/// are told apart from the SDK's.
-#[cfg(test)]
-pub const SCRIPT_FILE: &str = "<script>";
-
 /// Per-run file name so stack frames from an earlier run in a persistent
 /// session cannot be misattributed to the current run's source lines.
 pub fn script_file_for_gen(gen: u64) -> String {
     format!("<script#{gen}>")
 }
-
-/// The longest source line quoted back in an error.
-#[cfg(test)]
-const MAX_QUOTED: usize = 120;
 
 /// A place in the user's script, 1-based.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +34,6 @@ pub(super) fn first_script_frame_in(stack: &str, script_file: &str) -> Option<(u
         let column = parts.next().and_then(|c| c.parse().ok()).unwrap_or(1);
         Some((line, column))
     })
-}
-
-#[cfg(test)]
-fn first_script_frame(stack: &str) -> Option<(usize, usize)> {
-    first_script_frame_in(stack, SCRIPT_FILE)
 }
 
 /// Maps a 1-based column on `transformed` to the same spot on `original` by
@@ -148,64 +134,9 @@ pub fn place_in_source_for(
     })
 }
 
-/// The message an agent sees for an error thrown by its script: the engine's
-/// message, the callee for a bare "not a function", and where it happened.
-#[cfg(test)]
-pub fn describe_in(
-    script_file: &str,
-    message: &str,
-    stack: &str,
-    body: &str,
-    source: &str,
-    header_lines: usize,
-) -> String {
-    let Some(place) = place_in_source_for(script_file, stack, body, source, header_lines) else {
-        return message.to_string();
-    };
-    let line = source.lines().nth(place.line - 1).unwrap_or_default();
-    let mut message = message.to_string();
-    let mut place = place;
-    if message == "not a function" {
-        if let Some((callee, column)) = callee_at(line, place.column) {
-            message = format!("{callee} is not a function");
-            place.column = column;
-        }
-    }
-    let quoted = line.trim();
-    let quoted = if quoted.chars().count() > MAX_QUOTED {
-        let cut: String = quoted.chars().take(MAX_QUOTED).collect();
-        format!("{cut}…")
-    } else {
-        quoted.to_string()
-    };
-    format!(
-        "{message} (script line {}:{}: {quoted})",
-        place.line, place.column
-    )
-}
-
-#[cfg(test)]
-pub fn describe(
-    message: &str,
-    stack: &str,
-    body: &str,
-    source: &str,
-    header_lines: usize,
-) -> String {
-    describe_in(SCRIPT_FILE, message, stack, body, source, header_lines)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reads_the_innermost_script_frame() {
-        let stack = "    at OrbitError (eval_script:3:9)\n    at f (<script>:6:37)\n    at <anonymous> (<script>:7:9)\n";
-        assert_eq!(first_script_frame(stack), Some((6, 37)));
-        assert_eq!(first_script_frame("    at x (eval_script:1:1)\n"), None);
-        assert_eq!(first_script_frame("    at <script>:9\n"), Some((9, 1)));
-    }
 
     #[test]
     fn maps_columns_past_rewritten_statement_heads() {
@@ -235,41 +166,21 @@ mod tests {
     }
 
     #[test]
-    fn describes_errors_at_the_users_line() {
-        let source = "const page = 1;\nawait orbit.eval(1)";
-        let body = "globalThis.page = 1;\nreturn (await orbit.eval(1));";
-        let stack = "    at <anonymous> (<script>:6:21)\n    at <eval> (<script>:7:1)\n";
+    fn places_errors_in_source_and_skips_earlier_generations() {
+        let source = "const a = 1;\nawait orbit.eval(1)";
+        let body = "globalThis.a = 1;\nreturn (await orbit.eval(1));";
+        let gen2 = script_file_for_gen(2);
+        let stack = "    at bad (<script#1>:5:3)\n    at <anonymous> (<script#2>:6:21)\n";
         assert_eq!(
-            describe("not a function", stack, body, source, 4),
-            "orbit.eval is not a function (script line 2:7: await orbit.eval(1))"
+            place_in_source_for(&gen2, stack, body, source, 4),
+            Some(Place {
+                line: 2,
+                column: 13
+            })
         );
-        // Without a frame in the script the message is left alone.
         assert_eq!(
-            describe("boom", "    at x (eval_script:1:1)\n", body, source, 4),
-            "boom"
-        );
-        // Lines outside this script (a function from an earlier run) are skipped.
-        assert_eq!(
-            describe("boom", "    at f (<script>:40:1)\n", body, source, 4),
-            "boom"
-        );
-    }
-
-    #[test]
-    fn skips_earlier_session_gen_frames_even_when_line_numbers_overlap() {
-        let run2_source = "const a = 1;\nbad()";
-        let run2_body = "globalThis.a = 1;\nreturn (bad());";
-        let stack = "    at bad (<script#1>:5:3)\n    at <anonymous> (<script#2>:6:1)\n";
-        assert_eq!(
-            describe_in(
-                &script_file_for_gen(2),
-                "missing is not defined",
-                stack,
-                run2_body,
-                run2_source,
-                4,
-            ),
-            "missing is not defined (script line 2:1: bad())"
+            place_in_source_for(&gen2, "    at x (eval_script:1:1)\n", body, source, 4),
+            None
         );
     }
 }

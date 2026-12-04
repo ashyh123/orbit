@@ -1,4 +1,4 @@
-(function(notifyDirty) {
+(function(notifyDirty, notifyWatch) {
   'use strict';
 
   // --- Capture ALL native JS & DOM primitives before any page script runs ---
@@ -15,9 +15,13 @@
   const _MutationObserver = MutationObserver;
   const _navigation = typeof navigation !== 'undefined' ? navigation : null;
   const _Event = Event;
+  const _InputEvent = typeof InputEvent !== 'undefined' ? InputEvent : null;
+  const _MouseEvent = typeof MouseEvent !== 'undefined' ? MouseEvent : null;
+  const _PointerEvent = typeof PointerEvent !== 'undefined' ? PointerEvent : null;
   const _Promise = Promise;
   const _queueMicrotask = typeof queueMicrotask === 'function' ? queueMicrotask : null;
   const _parseInt = parseInt;
+  const _parseFloat = parseFloat;
   const _isNaN = Number.isNaN;
   const _isFinite = Number.isFinite;
   const mathMax = Math.max;
@@ -43,10 +47,13 @@
   const mapGet = Map.prototype.get;
   const mapSet = Map.prototype.set;
   const mapDelete = Map.prototype.delete;
+  const mapForEach = Map.prototype.forEach;
+  const getMapSize = findGetter(Map.prototype, 'size');
   const wrDeref = WeakRef.prototype.deref;
   const setHas = Set.prototype.has;
   const setAdd = Set.prototype.add;
   const moObserve = MutationObserver.prototype.observe;
+  const moDisconnect = MutationObserver.prototype.disconnect;
   const promiseResolve = _Promise.resolve.bind(_Promise);
   const promiseThen = _Promise.prototype.then;
 
@@ -87,6 +94,7 @@
   const ImageProto = HTMLImageElement.prototype;
   const IFrameProto = HTMLIFrameElement.prototype;
   const ShadowRootProto = typeof ShadowRoot !== 'undefined' ? ShadowRoot.prototype : null;
+  const LocationProto = typeof Location !== 'undefined' ? Location.prototype : null;
   const CSSStyleProto = typeof CSSStyleDeclaration !== 'undefined' ? CSSStyleDeclaration.prototype : null;
   const RectProto =
     typeof DOMRectReadOnly !== 'undefined'
@@ -104,6 +112,7 @@
   const docQuerySelectorAll = DocProto.querySelectorAll;
   const docElementsFromPoint = DocProto.elementsFromPoint;
   const docGetElementById = DocProto.getElementById;
+  const docGetElementsByTagName = DocProto ? DocProto.getElementsByTagName : null;
   const docCreateRange = DocProto.createRange;
   const srElementsFromPoint = ShadowRootProto ? ShadowRootProto.elementsFromPoint : null;
   const srGetElementById = ShadowRootProto ? ShadowRootProto.getElementById : null;
@@ -128,7 +137,9 @@
   const nodeGetRootNode = NodeProto.getRootNode;
 
   const htmlFocus = HtmlElProto.focus;
+  const htmlClick = HtmlElProto.click;
   const etAddEventListener = EventTarget.prototype.addEventListener;
+  const etRemoveEventListener = EventTarget.prototype.removeEventListener;
   const etDispatchEvent = EventTarget.prototype.dispatchEvent;
   const winGetComputedStyle =
     (typeof Window !== 'undefined' && Window.prototype.getComputedStyle) || win.getComputedStyle;
@@ -161,6 +172,7 @@
   const getDocBody = findGetter(DocProto, 'body');
   const getDocElement = findGetter(DocProto, 'documentElement');
   const getDocURL = findGetter(DocProto, 'URL');
+  const getLocationHref = LocationProto ? findGetter(LocationProto, 'href') : null;
   const getDocDefaultView = findGetter(DocProto, 'defaultView');
 
   const getWinInnerWidth = findGetter(win, 'innerWidth');
@@ -242,6 +254,32 @@
     'META',
     'LINK',
     'TITLE',
+    'DEFS',
+    'CLIPPATH',
+    'LINEARGRADIENT',
+    'RADIALGRADIENT',
+    'STOP',
+    'MASK',
+    'FILTER',
+    'SYMBOL',
+  ]);
+
+  const TX_TYPE_UNSUPPORTED_INPUT_TYPES = new _Set([
+    'file',
+    'date',
+    'time',
+    'datetime-local',
+    'month',
+    'week',
+    'color',
+    'range',
+    'checkbox',
+    'radio',
+    'button',
+    'submit',
+    'reset',
+    'image',
+    'hidden',
   ]);
 
   const INTERACTIVE_ROLES = new _Set([
@@ -520,7 +558,10 @@
   function getStyleProp(style, prop) {
     if (!style) return '';
     try {
-      return cssGetPropertyValue ? call(cssGetPropertyValue, style, prop) : '';
+      if (cssGetPropertyValue) {
+        return call(cssGetPropertyValue, style, prop);
+      }
+      return typeof style[prop] === 'string' ? style[prop] : '';
     } catch (_) {
       return '';
     }
@@ -1220,6 +1261,60 @@
     }
   }
 
+  // --- WebMCP detection ---
+  function detectWebMcpToolNames() {
+    try {
+      const mc =
+        (typeof navigator !== 'undefined' && navigator.modelContext) ||
+        (doc && doc.modelContext);
+      if (!mc) return [];
+
+      let raw = null;
+      if (typeof mc.getTools === 'function') {
+        const res = mc.getTools();
+        if (arrayIsArray(res)) raw = res;
+      }
+      if (!raw && mc.tools !== undefined && mc.tools !== null) {
+        raw = mc.tools;
+      }
+      if (!raw && typeof mc.listTools === 'function') {
+        const res = mc.listTools();
+        if (arrayIsArray(res)) raw = res;
+      }
+      if (!raw) return [];
+
+      const names = [];
+      if (arrayIsArray(raw)) {
+        for (let i = 0; i < raw.length && names.length < 32; i++) {
+          const t = raw[i];
+          if (t && typeof t.name === 'string' && t.name.length > 0) {
+            names[names.length] = t.name;
+          }
+        }
+      } else if (typeof Symbol !== 'undefined' && typeof raw[Symbol.iterator] === 'function') {
+        for (const entry of raw) {
+          if (names.length >= 32) break;
+          if (entry && typeof entry.name === 'string' && entry.name.length > 0) {
+            names[names.length] = entry.name;
+          } else if (
+            arrayIsArray(entry) &&
+            entry.length >= 2 &&
+            entry[1] &&
+            typeof entry[1].name === 'string' &&
+            entry[1].name.length > 0
+          ) {
+            names[names.length] = entry[1].name;
+          } else if (arrayIsArray(entry) && typeof entry[0] === 'string' && entry[0].length > 0) {
+            names[names.length] = entry[0];
+          }
+        }
+      }
+      return names;
+    } catch (_) {
+      return [];
+    }
+  }
+
   // --- Op 1: extract ---
   function opExtract(params) {
     ensureDirtyObservers();
@@ -1267,7 +1362,7 @@
     let belowCount = 0;
 
     if (!root) {
-      return {
+      const emptyOut = {
         ok: true,
         title: title,
         url: url,
@@ -1279,6 +1374,9 @@
         nodes: nodes,
         iframes: iframes,
       };
+      const webmcpNames = detectWebMcpToolNames();
+      if (webmcpNames.length > 0) emptyOut.webmcp = webmcpNames;
+      return emptyOut;
     }
 
     const baseOffset = getFrameOffsetForElement(root);
@@ -1287,7 +1385,14 @@
     const stackEl = [root];
     const stackSel = [false];
 
+    let hasIframes = true;
+    try {
+      if (docGetElementsByTagName) hasIframes = collLength(call(docGetElementsByTagName, doc, 'iframe')) > 0;
+    } catch (_) {}
+
     while (stackEl.length > 0) {
+      if (scope === 'full' && nodes.length >= maxRefs && !hasIframes) break;
+
       const idx = stackEl.length - 1;
       const el = stackEl[idx];
       const inVisibleSelect = stackSel[idx];
@@ -1337,56 +1442,58 @@
       }
 
       let childInVisibleSelect = inVisibleSelect;
-      const role = computeRole(el, tag);
-      if (role !== null) {
-        const isInteractive = call(setHas, INTERACTIVE_ROLES, role);
-        const shouldEmit = interactiveOnly
-          ? isInteractive
-          : isInteractive || call(setHas, CONTENT_ROLES, role);
+      if (!(scope === 'full' && nodes.length >= maxRefs)) {
+        const role = computeRole(el, tag);
+        if (role !== null) {
+          const isInteractive = call(setHas, INTERACTIVE_ROLES, role);
+          const shouldEmit = interactiveOnly
+            ? isInteractive
+            : isInteractive || call(setHas, CONTENT_ROLES, role);
 
-        if (shouldEmit) {
-          let visibleInViewport = true;
-          if (scope === 'viewport') {
-            if (tag === 'OPTION' && inVisibleSelect) {
-              visibleInViewport = true;
-            } else {
-              const r = getRect(el);
-              if (r.width === 0 && r.height === 0) {
-                visibleInViewport = false;
-              } else if (r.bottom <= 0) {
-                aboveCount++;
-                visibleInViewport = false;
-              } else if (r.top >= viewportH) {
-                belowCount++;
-                visibleInViewport = false;
-              } else if (tag === 'SELECT') {
-                childInVisibleSelect = true;
+          if (shouldEmit) {
+            let visibleInViewport = true;
+            if (scope === 'viewport') {
+              if (tag === 'OPTION' && inVisibleSelect) {
+                visibleInViewport = true;
+              } else {
+                const r = getRect(el);
+                if (r.width === 0 && r.height === 0) {
+                  visibleInViewport = false;
+                } else if (r.bottom <= 0) {
+                  aboveCount++;
+                  visibleInViewport = false;
+                } else if (r.top >= viewportH) {
+                  belowCount++;
+                  visibleInViewport = false;
+                } else if (tag === 'SELECT') {
+                  childInVisibleSelect = true;
+                }
               }
+            } else if (tag === 'SELECT') {
+              childInVisibleSelect = true;
             }
-          } else if (tag === 'SELECT') {
-            childInVisibleSelect = true;
-          }
 
-          if (visibleInViewport && nodes.length < maxRefs) {
-            const secret = isSecretField(el, tag);
-            const name = computeName(el, tag, role, secret);
-            const value = computeValue(el, tag, role, secret);
-            // Skip unnamed non-interactive content wrappers like empty <p> or <li>
-            if (isInteractive || name.length > 0 || (value !== null && value.length > 0)) {
-              nodes[nodes.length] = {
-                id: getOrAssignId(el),
-                role: role,
-                name: name,
-                value: value,
-                hidden: secret,
-                level: computeLevel(el, tag, role),
-                checked: computeChecked(el, tag, role),
-                selected: computeSelected(el, tag, role),
-                expanded: computeExpanded(el),
-                disabled: computeDisabled(el, tag),
-                required: computeRequired(el, tag),
-                interactive: isInteractive,
-              };
+            if (visibleInViewport && nodes.length < maxRefs) {
+              const secret = isSecretField(el, tag);
+              const name = computeName(el, tag, role, secret);
+              const value = computeValue(el, tag, role, secret);
+              // Skip unnamed non-interactive content wrappers like empty <p> or <li>
+              if (isInteractive || name.length > 0 || (value !== null && value.length > 0)) {
+                nodes[nodes.length] = {
+                  id: getOrAssignId(el),
+                  role: role,
+                  name: name,
+                  value: value,
+                  hidden: secret,
+                  level: computeLevel(el, tag, role),
+                  checked: computeChecked(el, tag, role),
+                  selected: computeSelected(el, tag, role),
+                  expanded: computeExpanded(el),
+                  disabled: computeDisabled(el, tag),
+                  required: computeRequired(el, tag),
+                  interactive: isInteractive,
+                };
+              }
             }
           }
         }
@@ -1431,7 +1538,7 @@
       }
     }
 
-    return {
+    const out = {
       ok: true,
       title: title,
       url: url,
@@ -1443,6 +1550,9 @@
       nodes: nodes,
       iframes: iframes,
     };
+    const webmcpNames = detectWebMcpToolNames();
+    if (webmcpNames.length > 0) out.webmcp = webmcpNames;
+    return out;
   }
 
   // --- Click watch ---
@@ -1455,7 +1565,11 @@
   let clickWatchNavigated = false;
 
   function onClickWatchNavigate() {
-    if (clickWatchArmed) clickWatchNavigated = true;
+    if (!clickWatchArmed) return;
+    clickWatchNavigated = true;
+    try {
+      if (typeof notifyDirty === 'function') notifyDirty('nav');
+    } catch (_) {}
   }
 
   function armClickWatch() {
@@ -1482,10 +1596,8 @@
   }
 
   // --- Op 2: aim ---
-  function opAim(params) {
-    const el = lookupNode(params.node_id);
-    if (!el) return { ok: false, gone: true };
-    if (params.watch) armClickWatch();
+  function aimElement(el, params) {
+    if (params.watch && win === win.top) armClickWatch();
 
     try {
       call(elScrollIntoView, el, { block: 'center', inline: 'center', behavior: 'instant' });
@@ -1546,13 +1658,31 @@
       ok: true,
       x: x,
       y: y,
+      localX: localX,
+      localY: localY,
       frame_offset: frameOffset,
+      watched: clickWatchArmed,
       rect: {
         left: r.left + frameOffset.x,
         top: r.top + frameOffset.y,
         width: r.width,
         height: r.height,
       },
+    };
+  }
+
+  function opAim(params) {
+    const el = lookupNode(params.node_id);
+    if (!el) return { ok: false, gone: true };
+    const aimed = aimElement(el, params);
+    if (!aimed.ok) return aimed;
+    return {
+      ok: true,
+      x: aimed.x,
+      y: aimed.y,
+      frame_offset: aimed.frame_offset,
+      watched: aimed.watched,
+      rect: aimed.rect,
     };
   }
 
@@ -1712,8 +1842,9 @@
 
   // --- Op 5: select ---
   function opSelect(params) {
-    const el = lookupNode(params.node_id);
-    if (!el) return { ok: false, gone: true };
+    const target = resolveTargetEl(params);
+    if (!target.ok) return target;
+    const el = target.el;
 
     if (getTag(el) !== 'SELECT') {
       return {
@@ -2345,7 +2476,7 @@
     return { ok: true, chosen: matches[0] };
   }
 
-  function opLocate(params) {
+  function resolveLocateMatch(params) {
     ensureDirtyObservers();
 
     const locator = typeof params.locator === 'string' ? params.locator : '';
@@ -2379,7 +2510,43 @@
     const collectError = collectLocateMatches(ctx);
     if (collectError) return collectError;
 
-    const selection = selectLocateMatch(ctx.matches, locator, hasNth, nth, strict);
+    return selectLocateMatch(ctx.matches, locator, hasNth, nth, strict);
+  }
+
+  function resolveTargetEl(params) {
+    if (params.node_id !== undefined && params.node_id !== null) {
+      const el = lookupNode(params.node_id);
+      if (!el) return { ok: false, gone: true };
+      const tag = getTag(el);
+      const role = computeRole(el, tag);
+      const secret = isSecretField(el, tag);
+      const name = computeName(el, tag, role, secret) || '';
+      return {
+        ok: true,
+        el: el,
+        node_id: params.node_id,
+        role: role,
+        name: name,
+      };
+    }
+    if (typeof params.locator === 'string') {
+      const selection = resolveLocateMatch(params);
+      if (!selection.ok) return selection;
+      const chosen = selection.chosen;
+      const nodeId = getOrAssignId(chosen.el);
+      return {
+        ok: true,
+        el: chosen.el,
+        node_id: nodeId,
+        role: chosen.role,
+        name: chosen.name || '',
+      };
+    }
+    return { ok: false, gone: true };
+  }
+
+  function opLocate(params) {
+    const selection = resolveLocateMatch(params);
     if (!selection.ok) return selection;
 
     const chosen = selection.chosen;
@@ -2406,6 +2573,512 @@
     };
   }
 
+  // --- Renderer Native Transaction Engine (tx, tx_type, tx_click) ---
+  function opTxType(params) {
+    const target = resolveTargetEl(params);
+    if (!target.ok) return target;
+    const el = target.el;
+
+    try {
+      call(elScrollIntoView, el, { block: 'center', inline: 'center', behavior: 'instant' });
+    } catch (_) {}
+
+    const r = getRect(el);
+    const frameOffset = getFrameOffsetForElement(el);
+    const x = r.left + r.width / 2 + frameOffset.x;
+    const y = r.top + r.height / 2 + frameOffset.y;
+
+    const tag = getTag(el);
+    const isInput = tag === 'INPUT';
+    const isTextArea = tag === 'TEXTAREA';
+    if ((!isInput && !isTextArea) || isEditable(el)) {
+      return { ok: true, fallback_cdp: true, x: x, y: y, node_id: target.node_id };
+    }
+
+    let inputType = '';
+    if (isInput) {
+      inputType = lower((getInputType ? call(getInputType, el) : '') || getAttr(el, 'type') || 'text');
+      if (call(setHas, TX_TYPE_UNSUPPORTED_INPUT_TYPES, inputType)) {
+        return { ok: true, fallback_cdp: true, x: x, y: y, node_id: target.node_id };
+      }
+    }
+
+    const getVal = isTextArea ? getTextAreaValue : getInputValue;
+    const setVal = isTextArea ? setTextAreaValue : setInputValue;
+    if (!getVal || !setVal) {
+      return { ok: true, fallback_cdp: true, x: x, y: y, node_id: target.node_id };
+    }
+
+    try {
+      call(htmlFocus, el);
+    } catch (_) {}
+
+    const text = typeof params.text === 'string' ? params.text : '';
+    const clear = !!params.clear;
+    const prevVal = call(getVal, el) || '';
+    const nextVal = clear ? text : prevVal + text;
+
+    call(setVal, el, nextVal);
+
+    const tracker = el._valueTracker;
+    if (tracker && typeof tracker.setValue === 'function') {
+      tracker.setValue(prevVal);
+    }
+
+    const InputEv = _InputEvent || _Event;
+    call(
+      etDispatchEvent,
+      el,
+      new InputEv('beforeinput', {
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertText',
+        data: text,
+      })
+    );
+    call(
+      etDispatchEvent,
+      el,
+      new InputEv('input', {
+        bubbles: true,
+        composed: true,
+        inputType: 'insertText',
+        data: text,
+      })
+    );
+    call(etDispatchEvent, el, new _Event('change', { bubbles: true }));
+
+    const actual = call(getVal, el) || '';
+    if (actual !== nextVal) {
+      return { ok: true, fallback_cdp: true, x: x, y: y, node_id: target.node_id };
+    }
+
+    return {
+      ok: true,
+      x: x,
+      y: y,
+      kind: isTextArea ? 'textarea' : 'input',
+      type: inputType,
+      value: actual,
+      node_id: target.node_id,
+      name: target.name,
+      role: target.role,
+    };
+  }
+
+  function opTxClick(params) {
+    const target = resolveTargetEl(params);
+    if (!target.ok) return target;
+    const el = target.el;
+
+    const aimed = aimElement(el, params);
+    if (!aimed.ok) return aimed;
+
+    const ptrInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: aimed.localX,
+      clientY: aimed.localY,
+      button: 0,
+      buttons: 1,
+    };
+    const PtrEv = _PointerEvent || _MouseEvent || _Event;
+    const MouseEv = _MouseEvent || _Event;
+
+    call(etDispatchEvent, el, new PtrEv('pointerdown', ptrInit));
+    call(etDispatchEvent, el, new MouseEv('mousedown', ptrInit));
+    if (htmlFocus) {
+      try {
+        call(htmlFocus, el);
+      } catch (_) {}
+    }
+    call(etDispatchEvent, el, new PtrEv('pointerup', ptrInit));
+    call(etDispatchEvent, el, new MouseEv('mouseup', ptrInit));
+
+    if (htmlClick) {
+      try {
+        call(htmlClick, el);
+      } catch (_) {
+        if (typeof el.click === 'function') {
+          el.click();
+        } else {
+          call(etDispatchEvent, el, new MouseEv('click', ptrInit));
+        }
+      }
+    } else if (typeof el.click === 'function') {
+      el.click();
+    } else {
+      call(etDispatchEvent, el, new MouseEv('click', ptrInit));
+    }
+
+    const clickEffects = opClickEffects();
+    return {
+      ok: true,
+      x: aimed.x,
+      y: aimed.y,
+      watched: clickEffects.watched,
+      navigated: clickEffects.navigated,
+      node_id: target.node_id,
+      name: target.name,
+      role: target.role,
+    };
+  }
+
+  function opTx(params) {
+    const steps = arrayIsArray(params.steps) ? params.steps : [];
+    const stopOnError = params.stop_on_error !== false;
+    const results = [];
+    let stoppedEarly = false;
+    let fallbackFrom = null;
+    let navigated = false;
+    let watched = false;
+    let lastPoint = null;
+
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i] || {};
+      const stepOp = step.op;
+      let stepRes;
+
+      if (stepOp === 'type') {
+        stepRes = opTxType(step);
+      } else if (stepOp === 'select') {
+        stepRes = opSelect(step);
+      } else if (stepOp === 'scroll') {
+        const target = resolveTargetEl(step);
+        stepRes = target.ok ? aimElement(target.el, { force: true }) : target;
+      } else if (stepOp === 'click') {
+        stepRes = opTxClick(step);
+      } else {
+        stepRes = { ok: false, error: 'Unknown tx step op: ' + String(stepOp) };
+      }
+
+      if (stepRes && typeof stepRes.x === 'number' && typeof stepRes.y === 'number') {
+        lastPoint = { x: stepRes.x, y: stepRes.y };
+      }
+
+      if (stepOp === 'type' && stepRes && stepRes.fallback_cdp) {
+        return {
+          ok: true,
+          results: results,
+          stopped_early: false,
+          fallback_from: i,
+          navigated: navigated,
+          watched: watched,
+          last_point: lastPoint,
+          extract: null,
+        };
+      }
+
+      if (!stepRes || !stepRes.ok) {
+        results[results.length] = stepRes || { ok: false, error: 'Step failed' };
+        if (stopOnError) {
+          stoppedEarly = true;
+          break;
+        }
+        continue;
+      }
+
+      results[results.length] = stepRes;
+
+      if (stepOp === 'click') {
+        if (stepRes.watched) watched = true;
+        if (stepRes.navigated) {
+          navigated = true;
+          if (i + 1 < steps.length) {
+            fallbackFrom = i + 1;
+            break;
+          }
+        }
+      }
+    }
+
+    let extract = null;
+    if (
+      params.then_extract &&
+      typeof params.then_extract === 'object' &&
+      !stoppedEarly &&
+      fallbackFrom === null &&
+      !navigated
+    ) {
+      extract = opExtract(params.then_extract);
+    }
+
+    return {
+      ok: true,
+      results: results,
+      stopped_early: stoppedEarly,
+      fallback_from: fallbackFrom,
+      navigated: navigated,
+      watched: watched,
+      last_point: lastPoint,
+      extract: extract,
+    };
+  }
+
+  // --- Op: watch_arm / watch_cancel (Push-based DOM & navigation watch) ---
+  const activeWatches = new _Map();
+  let watchObserver = null;
+  let watchNavListenersInstalled = false;
+
+  function activeWatchCount() {
+    return getMapSize ? call(getMapSize, activeWatches) : activeWatches.size;
+  }
+
+  function getWatchCurrentUrl() {
+    try {
+      if (getLocationHref && win && win.location) {
+        const href = call(getLocationHref, win.location);
+        if (typeof href === 'string') return href;
+      }
+    } catch (_) {}
+    try {
+      if (getDocURL) {
+        const u = call(getDocURL, doc);
+        if (typeof u === 'string' && u.length > 0) return u;
+      }
+    } catch (_) {}
+    try {
+      if (win && win.location && typeof win.location.href === 'string') {
+        return win.location.href;
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  function isWatchElVisible(el) {
+    if (!el || !isElConnected(el)) return false;
+    let rect;
+    try {
+      rect = getRect(el);
+    } catch (_) {
+      return false;
+    }
+    if (!rect || !(rect.width > 0 && rect.height > 0)) return false;
+    const style = getElComputedStyle(el, null);
+    if (!style) return false;
+    const display = getStyleProp(style, 'display');
+    const visibility = getStyleProp(style, 'visibility');
+    if (display === 'none' || visibility === 'hidden' || visibility === 'collapse') return false;
+    const opacityStr = getStyleProp(style, 'opacity');
+    if (opacityStr !== '') {
+      const opacity = _parseFloat(opacityStr);
+      if (!_isNaN(opacity) && opacity <= 0) return false;
+    }
+    return true;
+  }
+
+  function evaluateSingleWatchCondition(cond) {
+    if (!cond || typeof cond !== 'object') return false;
+    const kind = cond.kind;
+    if (kind === 'selector') {
+      const sel = typeof cond.selector === 'string' ? cond.selector : '';
+      if (!sel) return false;
+      let el = null;
+      try {
+        el = call(docQuerySelector, doc, sel);
+      } catch (_) {
+        return false;
+      }
+      const state = cond.state || 'attached';
+      if (state === 'attached') return Boolean(el);
+      if (state === 'detached') return !el;
+      if (state === 'visible') return isWatchElVisible(el);
+      if (state === 'hidden') return !isWatchElVisible(el);
+      return false;
+    }
+    if (kind === 'text') {
+      if (typeof cond.text !== 'string') return false;
+      const body = getDocBody ? call(getDocBody, doc) : null;
+      if (!body) return false;
+      let txt = '';
+      try {
+        txt = getInnerText
+          ? call(getInnerText, body)
+          : getTextContent
+            ? call(getTextContent, body)
+            : '';
+      } catch (_) {
+        return false;
+      }
+      if (typeof txt !== 'string') {
+        try {
+          txt = getTextContent ? call(getTextContent, body) : '';
+        } catch (_) {
+          return false;
+        }
+      }
+      return typeof txt === 'string' && call(strIndexOf, txt, cond.text) !== -1;
+    }
+    if (kind === 'url') {
+      if (typeof cond.url !== 'string') return false;
+      const href = getWatchCurrentUrl();
+      return call(strIndexOf, href, cond.url) !== -1;
+    }
+    if (kind === 'attribute') {
+      const sel = typeof cond.selector === 'string' ? cond.selector : '';
+      const attr = typeof cond.attribute === 'string' ? cond.attribute : '';
+      if (!sel || !attr) return false;
+      let el = null;
+      try {
+        el = call(docQuerySelector, doc, sel);
+      } catch (_) {
+        return false;
+      }
+      if (!el) return false;
+      if (cond.value !== undefined && cond.value !== null) {
+        return getAttr(el, attr) === String(cond.value);
+      }
+      return hasAttr(el, attr);
+    }
+    return false;
+  }
+
+  function evaluateWatchSpec(spec) {
+    if (!spec || typeof spec !== 'object') return null;
+    if (spec.kind === 'any') {
+      const conditions = arrayIsArray(spec.conditions) ? spec.conditions : [];
+      for (let i = 0; i < conditions.length; i++) {
+        const cond = conditions[i];
+        if (evaluateSingleWatchCondition(cond)) {
+          return { kind: cond.kind, index: i };
+        }
+      }
+      return null;
+    }
+    if (evaluateSingleWatchCondition(spec)) {
+      return { kind: spec.kind };
+    }
+    return null;
+  }
+
+  function teardownWatchListeners() {
+    if (watchObserver) {
+      try {
+        call(moDisconnect, watchObserver);
+      } catch (_) {}
+      watchObserver = null;
+    }
+    if (watchNavListenersInstalled) {
+      if (_navigation) {
+        try {
+          call(etRemoveEventListener, _navigation, 'navigate', evaluateActiveWatches);
+        } catch (_) {}
+        try {
+          call(etRemoveEventListener, _navigation, 'currententrychange', evaluateActiveWatches);
+        } catch (_) {}
+      }
+      try {
+        call(etRemoveEventListener, win, 'popstate', evaluateActiveWatches);
+      } catch (_) {}
+      try {
+        call(etRemoveEventListener, win, 'hashchange', evaluateActiveWatches);
+      } catch (_) {}
+      watchNavListenersInstalled = false;
+    }
+  }
+
+  function evaluateActiveWatches() {
+    if (activeWatchCount() === 0) return;
+    const triggered = [];
+    call(mapForEach, activeWatches, function(spec, watchIdKey) {
+      const matched = evaluateWatchSpec(spec);
+      if (matched) {
+        triggered[triggered.length] = { id: watchIdKey, matched: matched };
+      }
+    });
+    if (triggered.length === 0) return;
+    for (let i = 0; i < triggered.length; i++) {
+      call(mapDelete, activeWatches, triggered[i].id);
+    }
+    if (activeWatchCount() === 0) {
+      teardownWatchListeners();
+    }
+    for (let i = 0; i < triggered.length; i++) {
+      try {
+        if (typeof notifyWatch === 'function') {
+          notifyWatch(triggered[i].id, jsonStringify(triggered[i].matched));
+        }
+      } catch (_) {}
+    }
+  }
+
+  function ensureWatchListeners() {
+    if (!watchObserver) {
+      const root = (getDocElement ? call(getDocElement, doc) : null) || doc;
+      if (root) {
+        try {
+          const obs = new _MutationObserver(evaluateActiveWatches);
+          call(moObserve, obs, root, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            characterData: true,
+          });
+          watchObserver = obs;
+        } catch (_) {}
+      }
+    }
+    if (!watchNavListenersInstalled) {
+      watchNavListenersInstalled = true;
+      if (_navigation) {
+        try {
+          call(etAddEventListener, _navigation, 'navigate', evaluateActiveWatches);
+        } catch (_) {}
+        try {
+          call(etAddEventListener, _navigation, 'currententrychange', evaluateActiveWatches);
+        } catch (_) {}
+      }
+      try {
+        call(etAddEventListener, win, 'popstate', evaluateActiveWatches);
+      } catch (_) {}
+      try {
+        call(etAddEventListener, win, 'hashchange', evaluateActiveWatches);
+      } catch (_) {}
+    }
+  }
+
+  function isValidWatchSpec(params) {
+    if (!params || typeof params !== 'object') return false;
+    const kind = params.kind;
+    if (kind === 'selector' || kind === 'text' || kind === 'url' || kind === 'attribute') {
+      return true;
+    }
+    if (kind === 'any') {
+      return arrayIsArray(params.conditions) && params.conditions.length > 0;
+    }
+    return false;
+  }
+
+  function opWatchArm(params) {
+    if (!params || params.watch_id === undefined || params.watch_id === null) {
+      return { ok: false, error: 'Missing watch_id' };
+    }
+    if (!isValidWatchSpec(params)) {
+      return { ok: false, error: 'Invalid watch kind or conditions' };
+    }
+    const immediateMatch = evaluateWatchSpec(params);
+    if (immediateMatch) {
+      return { ok: true, immediate: true, matched: immediateMatch };
+    }
+    const watchKey = String(params.watch_id);
+    call(mapSet, activeWatches, watchKey, params);
+    ensureWatchListeners();
+    return { ok: true, immediate: false };
+  }
+
+  function opWatchCancel(params) {
+    if (!params || params.watch_id === undefined || params.watch_id === null) {
+      return { ok: false, error: 'Missing watch_id' };
+    }
+    const watchKey = String(params.watch_id);
+    call(mapDelete, activeWatches, watchKey);
+    if (activeWatchCount() === 0) {
+      teardownWatchListeners();
+    }
+    return { ok: true };
+  }
+
   // --- Dispatcher ---
   return function handle(op, paramsJson) {
     try {
@@ -2430,6 +3103,16 @@
         result = opUnmarkFileInput(params || {});
       } else if (op === 'locate') {
         result = opLocate(params || {});
+      } else if (op === 'tx') {
+        result = opTx(params || {});
+      } else if (op === 'tx_type') {
+        result = opTxType(params || {});
+      } else if (op === 'tx_click') {
+        result = opTxClick(params || {});
+      } else if (op === 'watch_arm') {
+        result = opWatchArm(params || {});
+      } else if (op === 'watch_cancel') {
+        result = opWatchCancel(params || {});
       } else {
         result = { ok: false, error: 'Unknown agent op: ' + op };
       }

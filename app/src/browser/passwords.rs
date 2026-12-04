@@ -52,28 +52,6 @@ impl BrowserWindow {
         cx.notify();
     }
 
-    /// Answers the active page's prompt as its buttons would, by name. See
-    /// `ORBIT_DEV_PASSWORD_ANSWER` in `pages.rs`.
-    pub(super) fn dev_answer_password_prompt(&mut self, answer: &str, cx: &mut Context<Self>) {
-        let answer = match answer {
-            "save" => PasswordAnswer::Save,
-            "never" => PasswordAnswer::Never,
-            "not-now" => PasswordAnswer::NotNow,
-            "closed" => PasswordAnswer::Closed,
-            _ => return log::warn!("no such answer to a password prompt: {answer}"),
-        };
-        let prompt = self
-            .active_webview()
-            .and_then(|page| page.read(cx).password_prompt());
-        match (self.active, prompt) {
-            (Some(tab), Some(prompt)) => {
-                log::info!("answering password prompt {} with {answer:?}", prompt.id);
-                self.answer_password_prompt(tab, prompt.id, answer, cx);
-            }
-            _ => log::info!("no password prompt to answer"),
-        }
-    }
-
     /// The offer to save the sign-in just made in the active page, as a strip
     /// above it. None while nothing is offered.
     pub(super) fn render_password_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

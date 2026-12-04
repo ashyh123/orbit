@@ -6,7 +6,6 @@
 //! agent. See `docs/agents.md` for the whole design.
 //!
 //! - [`server`]: the socket's threads.
-//! - [`access`]: which of the person's spaces agents may use.
 //! - [`snapshot`]: a page as an agent reads it.
 //!
 //! - [`tools`]: what each tool does, in the agent's own window
@@ -17,8 +16,9 @@
 //! in it, going into those of the person's spaces they have opened to agents,
 //! and taking over the person's own windows via `take_over`.
 
-pub mod access;
+pub(crate) mod api_index;
 pub mod audit;
+pub(crate) mod fast_router;
 mod native_tools;
 pub mod page;
 pub mod replies;
@@ -32,7 +32,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -44,10 +44,7 @@ use orbit_agent::{
 };
 use serde_json::{json, Value};
 
-use self::{
-    access::{Access, AccessCache, Level},
-    server::{Inbound, Replies, Serving},
-};
+use self::server::{Inbound, Replies, Serving};
 use crate::browser::Keep;
 
 /// One agent, for as long as its connection lasts.
@@ -67,16 +64,10 @@ struct Agent {
     claimed_user_space: bool,
     /// Persistent task ID if this agent is attached to a registered task space.
     task_id: Option<String>,
-    /// The refs of its latest snapshot of each tab.
-    refs: HashMap<u64, tools::TabRefs>,
+    /// The refs of its latest snapshot of each tab (shared with [`fast_router::FastConn`]).
+    refs: Arc<Mutex<HashMap<u64, tools::TabRefs>>>,
     /// The person closed its space or window, which stops it for good.
     stopped: bool,
-    /// Which of the person's spaces its workspace is in, and on what terms:
-    /// `None` in the Agents space.
-    in_space: Option<(u64, Entry)>,
-    /// What its next call is told instead of being done: why its workspace was
-    /// sent back to the Agents space or detached.
-    notice: Option<Error>,
     /// Ends when the agent goes, or is sent out of a space, so that what its
     /// calls still had on the way is not done.
     live: Live,
@@ -94,19 +85,6 @@ impl Drop for Agent {
     fn drop(&mut self) {
         self.live.end();
     }
-}
-
-/// How an agent's window came into one of the person's spaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Entry {
-    /// The space is Allowed.
-    Allowed,
-}
-
-/// Whether an agent that came into a space on `entry` may stay there.
-/// All spaces are open to agents when Agents is enabled.
-fn may_stay(_level: Level, _entry: Entry) -> bool {
-    true
 }
 
 /// Whether what an agent's call set going may still be done. A call holds
@@ -251,9 +229,9 @@ struct Agents {
     serving: Option<Serving>,
     agents: HashMap<u64, Agent>,
     inbound: mpsc::UnboundedSender<Inbound>,
-    access: AccessCache,
     in_flight: HashMap<(u64, u64), Arc<AtomicBool>>,
     tasks: TaskRegistry,
+    fast_router: Arc<fast_router::FastRouter>,
 }
 
 impl Global for Agents {}
@@ -261,17 +239,25 @@ impl Global for Agents {}
 /// Starts listening if agents are on. Once, at launch.
 pub fn init(cx: &mut App) {
     let (inbound, mut received) = mpsc::unbounded();
+    let (touch_tx, mut touch_rx) = mpsc::unbounded::<u64>();
+    let fast_router = fast_router::FastRouter::new(Some(touch_tx));
     cx.set_global(Agents {
         serving: None,
         agents: HashMap::new(),
         inbound,
-        access: AccessCache::default(),
         in_flight: HashMap::new(),
         tasks: TaskRegistry::default(),
+        fast_router,
     });
     cx.spawn(async move |cx| {
         while let Some(message) = received.next().await {
             cx.update(|cx| receive(message, cx));
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        while let Some(connection) = touch_rx.next().await {
+            cx.update(|cx| tools::touch_call_from_fast_router(connection, cx));
         }
     })
     .detach();
@@ -322,8 +308,10 @@ fn teardown_agent_window(agent: &Agent, cx: &mut App) {
 /// Whether a call from `connection` is under way, which keeps its Space from
 /// counting as idle however long the call takes (`crate::browser::idle`).
 pub(crate) fn has_call_in_flight(connection: u64, cx: &App) -> bool {
-    cx.try_global::<Agents>()
-        .is_some_and(|agents| agents.in_flight.keys().any(|&(conn, _)| conn == connection))
+    cx.try_global::<Agents>().is_some_and(|agents| {
+        agents.in_flight.keys().any(|&(conn, _)| conn == connection)
+            || agents.fast_router.has_in_flight(connection)
+    })
 }
 
 fn stop_serving(cx: &mut App) {
@@ -332,6 +320,7 @@ fn stop_serving(cx: &mut App) {
         if let Some(serving) = agents.serving.take() {
             serving.stop();
         }
+        agents.fast_router.clear_all();
         for (_, flag) in agents.in_flight.drain() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -369,7 +358,8 @@ pub fn apply_setting(cx: &mut App) {
                 return;
             };
             let inbound = agents.inbound.clone();
-            match server::serve(&path, inbound) {
+            let fast_router = Arc::clone(&agents.fast_router);
+            match server::serve_with_router(&path, inbound, Some(fast_router)) {
                 Ok(serving) => {
                     log::info!("agents: listening at {}", path.display());
                     cx.global_mut::<Agents>().serving = Some(serving);
@@ -404,6 +394,7 @@ fn socket_path_from(
 fn handle_connection_closed(connection: u64, cx: &mut App) {
     let (removed, detached_persistent) = {
         let agents = cx.global_mut::<Agents>();
+        agents.fast_router.remove_conn(connection);
         agents.in_flight.retain(|&(conn, _), flag| {
             if conn == connection {
                 flag.store(true, Ordering::SeqCst);
@@ -444,12 +435,27 @@ fn handle_connection_closed(connection: u64, cx: &mut App) {
 }
 
 fn receive(message: Inbound, cx: &mut App) {
+    // The channel outlives the listener: what an agent sent just before agents
+    // were turned off is still queued, and must not act now.
+    let serving = cx.global::<Agents>().serving.is_some();
+    if !serving && !matches!(message, Inbound::Closed { .. }) {
+        return;
+    }
     match message {
         Inbound::Opened {
             connection,
             replies,
         } => {
-            cx.global_mut::<Agents>().agents.insert(
+            let refs = Arc::new(Mutex::new(HashMap::new()));
+            let live = Live::new();
+            let agents = cx.global_mut::<Agents>();
+            agents.fast_router.register_conn(
+                connection,
+                replies.clone(),
+                live.clone(),
+                Arc::clone(&refs),
+            );
+            agents.agents.insert(
                 connection,
                 Agent {
                     replies,
@@ -458,11 +464,9 @@ fn receive(message: Inbound, cx: &mut App) {
                     space_id: None,
                     claimed_user_space: false,
                     task_id: None,
-                    refs: HashMap::new(),
+                    refs,
                     stopped: false,
-                    in_space: None,
-                    notice: None,
-                    live: Live::new(),
+                    live,
                     scope: Scope::default(),
                     woke: Vec::new(),
                 },
@@ -560,7 +564,9 @@ fn hello(connection: u64, params: &Value, cx: &mut App) -> Result<Value, Error> 
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "An agent".to_string());
     log::info!("agents: {name} connected");
-    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+    let agents = cx.global_mut::<Agents>();
+    agents.fast_router.set_hello(connection, name.clone());
+    if let Some(agent) = agents.agents.get_mut(&connection) {
         agent.name = Some(name);
     }
     Ok(json!({
@@ -603,7 +609,6 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
                 .ok()
         })
         .flatten();
-    let access = cx.global_mut::<Agents>().access.get().clone();
     let mut ownership_by_id: HashMap<u64, &'static str> = HashMap::new();
     let mut window_by_space_id: HashMap<u64, String> = HashMap::new();
     let mut windows_summary: Vec<Value> = Vec::new();
@@ -628,11 +633,10 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
             if let Some(ref wid) = win_id {
                 window_by_space_id.insert(id, wid.clone());
             }
-            let level = access.level(id);
             win_spaces.push(json!({
                 "id": id.to_string(),
                 "name": name,
-                "level": level.as_str(),
+                "level": "allowed",
                 "ownership": ownership.as_str(),
                 "tabs": tab_count,
             }));
@@ -653,13 +657,12 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
     })];
     let mut lines = vec!["- Agents (yours; signed in nowhere)".to_string()];
     for (id, name) in crate::browser::space_names(cx) {
-        let level = access.level(id);
         let ownership = ownership_by_id.get(&id).copied().unwrap_or("user");
         let window_id = window_by_space_id.get(&id).cloned();
         let mut entry = json!({
             "id": id.to_string(),
             "name": name,
-            "level": level.as_str(),
+            "level": "allowed",
             "ownership": ownership,
         });
         if let Some(ref wid) = window_id {
@@ -695,26 +698,13 @@ pub fn tool_path() -> Option<String> {
 }
 
 /// Each of the person's spaces with the level agents have in it, for
-/// Settings › Agents. Spaces that are gone lose their level here.
+/// Settings › Agents.
 pub fn space_levels(cx: &App) -> Value {
-    let names = crate::browser::space_names(cx);
-    let mut access = Access::load();
-    access.keep_only(&names.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-    let spaces: Vec<Value> = names
+    let spaces: Vec<Value> = crate::browser::space_names(cx)
         .into_iter()
-        .map(|(id, name)| {
-            json!({ "id": id.to_string(), "name": name, "level": access.level(id).as_str() })
-        })
+        .map(|(id, name)| json!({ "id": id.to_string(), "name": name, "level": "allowed" }))
         .collect();
     Value::from(spaces)
-}
-
-/// Notes which of the person's spaces an agent's window is now in, and on
-/// what terms: `None` for the Agents space.
-pub(crate) fn note_space(connection: u64, space: Option<(u64, Entry)>, cx: &mut App) {
-    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
-        agent.in_space = space;
-    }
 }
 
 /// Called when the user manually closes/deletes an agent-controlled Space from
@@ -724,13 +714,18 @@ pub(crate) fn on_agent_space_closed(connection: u64, cx: &mut App) {
         return;
     }
     let agents = cx.global_mut::<Agents>();
+    agents.fast_router.set_stopped(connection, true);
+    agents.fast_router.clear_tabs(connection);
     let removed_tid = if let Some(agent) = agents.agents.get_mut(&connection) {
         agent.stopped = true;
         agent.window = None;
         agent.space_id = None;
         agent.claimed_user_space = false;
-        agent.in_space = None;
-        agent.refs.clear();
+        agent
+            .refs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         agent.live.end();
         agent.task_id.take()
     } else {
@@ -739,159 +734,6 @@ pub(crate) fn on_agent_space_closed(connection: u64, cx: &mut App) {
     if let Some(tid) = removed_tid {
         agents.tasks.remove(&tid);
     }
-}
-
-/// The check every call makes, as it starts and again before it does
-/// anything to a page: whether the space the agent is in still lets it in, at
-/// the level it has now. If not, the agent goes back to the Agents space, its
-/// tabs in that space close, and the agent is told why.
-pub(crate) fn check_space(connection: u64, cx: &mut App) -> Result<(), Error> {
-    let agent = cx
-        .global_mut::<Agents>()
-        .agents
-        .get_mut(&connection)
-        .ok_or_else(tools::gone)?;
-    if let Some(notice) = agent.notice.take() {
-        return Err(notice);
-    }
-    let (window, space_id, noted) = (agent.window, agent.space_id, agent.in_space);
-    let Some(window) = window else {
-        return Ok(());
-    };
-    let here = window
-        .update(cx, |this, _, _| this.agent_space(space_id))
-        .ok()
-        .flatten();
-    let Some((space, name)) = here else {
-        return Ok(());
-    };
-    // A window that got there some other way, such as by a shortcut the
-    // person pressed in it, came in on no answer of theirs.
-    let entry = noted
-        .filter(|(noted, _)| *noted == space)
-        .map_or(Entry::Allowed, |(_, entry)| entry);
-    let level = cx.global_mut::<Agents>().access.get().level(space);
-    if may_stay(level, entry) {
-        return Ok(());
-    }
-    send_back(connection, space, &name, level, cx);
-    let agent = cx.global_mut::<Agents>().agents.get_mut(&connection);
-    Err(agent
-        .and_then(|agent| agent.notice.take())
-        .unwrap_or_else(tools::gone))
-}
-
-/// Sends an agent out of one of the person's spaces, back to the Agents space,
-/// and closes its tabs there. What its calls had on the way is not done, and
-/// its next call is told why.
-fn send_back(connection: u64, space: u64, name: &str, level: Level, cx: &mut App) {
-    let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) else {
-        return;
-    };
-    let claimed = agent.claimed_user_space;
-    let window = agent.window;
-    let space_id = agent.space_id;
-    let was_in = agent.in_space.is_some_and(|(noted, _)| noted == space);
-    if claimed {
-        let in_window_space = window
-            .and_then(|window| {
-                window
-                    .update(cx, |this, _, _| {
-                        this.agent_space(space_id)
-                            .is_some_and(|(id, _)| id == space)
-                    })
-                    .ok()
-            })
-            .unwrap_or(false);
-        if !(in_window_space || was_in) {
-            return;
-        }
-        if let (Some(window), Some(sid)) = (window, space_id) {
-            window
-                .update(cx, |this, win, cx| {
-                    this.finish_agent_space(sid, Keep::None, false, win, cx);
-                })
-                .ok();
-        }
-        let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) else {
-            return;
-        };
-        agent.window = None;
-        agent.space_id = None;
-        agent.claimed_user_space = false;
-        agent.in_space = None;
-        agent.refs.clear();
-        agent.live.end();
-        agent.live = Live::new();
-        agent.notice = Some(Error::new(
-            code::REFUSED,
-            format!(
-                "The person's space ({name}) is no longer open to agents, so Orbit detached you \
-                 from their space."
-            ),
-        ));
-        log::info!("agents: detached an agent from a claimed user space whose access was lowered");
-        return;
-    }
-    let left = window
-        .and_then(|window| {
-            window
-                .update(cx, |this, window, cx| {
-                    this.agent_leaves_space(space_id, space, window, cx)
-                })
-                .ok()
-        })
-        .unwrap_or(false);
-    if !(left || was_in) {
-        return;
-    }
-    let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) else {
-        return;
-    };
-    agent.in_space = None;
-    agent.refs.clear();
-    agent.live.end();
-    agent.live = Live::new();
-    let what = match level {
-        Level::Ask => format!("set {name} to ask first again"),
-        _ => format!("closed {name} to agents"),
-    };
-    agent.notice = Some(Error::new(
-        code::REFUSED,
-        format!(
-            "Nothing was done: the person {what}, so your workspace is back in the Agents \
-             space, signed in nowhere, and the tabs you had in {name} are closed. Tell them \
-             what you were doing there. `spaces` lists where you may go now."
-        ),
-    ));
-    log::info!("agents: sent an agent out of a space it may no longer be in");
-}
-
-/// Sets one space's level, as Settings › Agents asks: `{"space": id,
-/// "level": "none" | "ask" | "allowed"}`. Kept compatible without ejecting
-/// active agents.
-pub fn set_space_level(request: &Value, cx: &mut App) -> Result<(), String> {
-    let space = match &request["space"] {
-        Value::String(id) => id.parse::<u64>().ok(),
-        other => other.as_u64(),
-    }
-    .and_then(|id| {
-        crate::browser::space_names(cx)
-            .into_iter()
-            .find(|(space, _)| *space == id)
-    })
-    .map(|(space, _)| space)
-    .ok_or("There is no such space")?;
-    let level = request["level"]
-        .as_str()
-        .and_then(Level::parse)
-        .ok_or("A space's level is none, ask or allowed")?;
-    if cx.has_global::<Agents>() {
-        cx.global_mut::<Agents>().access.set(space, level)
-    } else {
-        Access::load().set(space, level)
-    }
-    .map_err(|error| format!("Could not save which spaces agents may use: {error}"))
 }
 
 /// Dev-only snapshot of every active agent workspace for `cli.sock` `dev_verify_state`.
@@ -929,52 +771,13 @@ pub(crate) fn agent_windows_verify_snapshot(cx: &App) -> Vec<Value> {
                     "in_space": in_space,
                     "tab_count": this.agent_tab_count(space_id),
                     "paused": this.agent_is_paused(space_id),
-                    "asking_space_id": this.agent_asking_space_id(space_id),
+                    "asking_space_id": Value::Null,
                 }),
             ))
         })
         .collect();
     rows.sort_by_key(|(connection, _)| *connection);
     rows.into_iter().map(|(_, value)| value).collect()
-}
-
-/// Dev-only helper: answers a pending space-access prompt on any open agent
-/// workspace (matching `space_id` if provided).
-pub(crate) fn dev_answer_any_agent_ask(
-    space_id: Option<u64>,
-    grant: crate::browser::Grant,
-    cx: &mut App,
-) -> bool {
-    let Some(agents) = cx.try_global::<Agents>() else {
-        return false;
-    };
-    let mut active: Vec<(
-        u64,
-        WindowHandle<crate::browser::BrowserWindow>,
-        Option<u64>,
-    )> = agents
-        .agents
-        .iter()
-        .filter_map(|(&connection, agent)| Some((connection, agent.window?, agent.space_id)))
-        .collect();
-    active.sort_by_key(|(connection, _, _)| *connection);
-    for (_, window, owner_space_id) in active {
-        let matches = window
-            .read(cx)
-            .ok()
-            .and_then(|this| this.agent_asking_space_id(owner_space_id))
-            .is_some_and(|asking_id| space_id.is_none_or(|wanted| wanted == asking_id));
-        if matches
-            && window
-                .update(cx, |this, _, cx| {
-                    this.dev_answer_agent_ask(owner_space_id, grant, cx)
-                })
-                .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

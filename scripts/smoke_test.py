@@ -519,7 +519,9 @@ class TestSite:
 
     def __enter__(self):
         for server in self.servers:
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            threading.Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            ).start()
         return self
 
     def __exit__(self, *exc):
@@ -2329,6 +2331,15 @@ def main(argv=None):
     out = arguments.out
     out.mkdir(parents=True, exist_ok=True)
 
+    if not arguments.attach:
+        bundle = arguments.bundle
+        if not (bundle / "Contents/Info.plist").is_file():
+            return startup_failure(f"{bundle} is not a bundle, build it first", out)
+        if screen_is_locked():
+            return startup_failure(
+                "the screen is locked, and a locked Mac draws no windows: unlock it first", out
+            )
+
     with tempfile.TemporaryDirectory(prefix="orbit-smoke-") as scratch:
         scratch = pathlib.Path(scratch).resolve()
         with TestSite(scratch) as site:
@@ -2340,13 +2351,6 @@ def main(argv=None):
                 report(rows, out)
                 return exit_status(rows)
 
-            bundle = arguments.bundle
-            if not (bundle / "Contents/Info.plist").is_file():
-                return startup_failure(f"{bundle} is not a bundle, build it first", out)
-            if screen_is_locked():
-                return startup_failure(
-                    "the screen is locked, and a locked Mac draws no windows: unlock it first", out
-                )
             print(f"Testing {bundle}", flush=True)
             app = App(
                 bundle,

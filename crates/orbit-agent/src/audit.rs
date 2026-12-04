@@ -244,7 +244,7 @@ pub fn read_entries(path: &Path, query: &AuditQuery) -> Result<AuditReport, Stri
     let file = File::open(path)
         .map_err(|err| format!("failed to open audit log {}: {err}", path.display()))?;
     let reader = BufReader::new(file);
-    let mut entries = Vec::new();
+    let mut entries = std::collections::VecDeque::with_capacity(query.tail);
 
     for line in reader.lines() {
         let line =
@@ -274,18 +274,19 @@ pub fn read_entries(path: &Path, query: &AuditQuery) -> Result<AuditReport, Stri
             }
         }
 
-        entries.push(entry);
-    }
-
-    if entries.len() > query.tail {
-        let drop_count = entries.len() - query.tail;
-        entries.drain(..drop_count);
+        if query.tail == 0 {
+            continue;
+        }
+        if entries.len() == query.tail {
+            entries.pop_front();
+        }
+        entries.push_back(entry);
     }
 
     Ok(AuditReport {
         path: path.to_path_buf(),
         exists: true,
-        entries,
+        entries: entries.into(),
     })
 }
 

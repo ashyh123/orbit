@@ -704,7 +704,9 @@ impl SharePicker {
                     continue;
                 };
                 let open = this.update(cx, |this, cx| {
-                    this.thumbnails.insert(index, picture);
+                    if let Some(old) = this.thumbnails.insert(index, picture) {
+                        cx.drop_image(old, None);
+                    }
                     cx.notify();
                 });
                 if open.is_err() {
@@ -732,6 +734,9 @@ impl SharePicker {
             .filter(|_| share)
             .and_then(|index| self.sources.get(index))
             .map(|source| source.kind);
+        for (_, img) in self.thumbnails.drain() {
+            cx.drop_image(img, None);
+        }
         let (tab, request) = (self.tab, std::mem::take(&mut self.request));
         self.browser
             .update(cx, |browser, _, cx| {

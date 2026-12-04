@@ -15,7 +15,7 @@
 //!   long as it does, and only the holder removes an old socket.
 //!
 //! Any program the person runs can connect. That is the point of the switch
-//! in Settings, which is off until they turn it on, and of the agent window,
+//! in Settings, which is on by default and turns the socket off, and of the agent window,
 //! which shows whenever an agent is at work.
 
 use std::{
@@ -126,10 +126,6 @@ impl Listener {
                 return self.accept().map(Some);
             }
         }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 }
 

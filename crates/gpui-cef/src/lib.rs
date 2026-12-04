@@ -1,17 +1,10 @@
-//! Embed a real browser engine as a [gpui] element.
+//! Embed a real Chromium (CEF) browser engine as a [gpui] element on macOS.
 //!
-//! The backend is chosen per platform:
-//!
-//! | OS      | Engine                        | How it is composited |
-//! |---------|-------------------------------|----------------------|
-//! | macOS   | Chromium (CEF)                | Rendered off-screen and drawn as an ordinary gpui element, so it takes part in gpui's paint order: it can be clipped, rounded, and have other elements drawn on top of it. |
-//! | Windows | WebView2 (wry)                | A native child window parented to the gpui window and kept in sync with the laid-out rect. Being a child HWND, it is **always in front of** everything gpui draws. |
-//!
-//! Why Chromium on macOS: `WKWebView` can only be attached as a child view, so it
-//! never becomes part of gpui's scene — no rounded clipping, nothing on top of
-//! it. CEF supports off-screen rendering, which makes the page just another
-//! texture gpui can composite. WebView2 has no public off-screen API, so the
-//! Windows backend uses the straightforward child-window approach.
+//! CEF renders off-screen and is drawn as an ordinary gpui element, so it takes
+//! part in gpui's paint order: it can be clipped, rounded, and have other
+//! elements drawn on top of it. (`WKWebView` can only be attached as a child
+//! view, so it never becomes part of gpui's scene — no rounded clipping,
+//! nothing on top of it.)
 //!
 //! # Usage
 //!
@@ -41,9 +34,6 @@
 // around it is the whole point.
 #![allow(clippy::needless_doctest_main)]
 
-// Only the CEF backend has a DevTools pipe to route; elsewhere it is here for
-// its types and its tests.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod devtools_router;
 mod options;
 mod page;
@@ -112,8 +102,10 @@ pub mod extensions {
 /// [`devtools::DevToolsFfi`]. Every call blocks until Chromium answers, so keep
 /// them off the main thread.
 pub mod devtools {
-    pub use crate::devtools_router::Event;
-    pub use crate::platform::devtools::{call_session, events_for_session, DevToolsFfi, Session};
+    pub use crate::devtools_router::{Event, WakeCallback};
+    pub use crate::platform::devtools::{
+        call_session, events_for_session, DevToolsFfi, PendingPipeline, Session,
+    };
 }
 
 /// A step of page zoom, as Chrome's Cmd-+, Cmd-- and Cmd-0 take it.

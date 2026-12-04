@@ -38,6 +38,26 @@ const SENSITIVE_KEY_PARTS: &[&str] = &[
 ];
 
 static AUDIT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static AUDIT_WRITER: Mutex<Option<CachedAuditFile>> = Mutex::new(None);
+
+struct CachedAuditFile {
+    path: PathBuf,
+    file: fs::File,
+    bytes: u64,
+}
+
+/// Audit metadata captured on the GPUI main thread for off-thread redaction and disk I/O.
+pub(crate) struct PreparedAudit {
+    path: PathBuf,
+    connection: u64,
+    agent: Option<String>,
+    tool: String,
+    space: Option<String>,
+    ok: bool,
+    error_code: Option<String>,
+    ms: u64,
+    params: Value,
+}
 
 /// Resolves the active audit log path from the current agent socket path.
 pub(crate) fn log_path() -> Option<PathBuf> {
@@ -46,20 +66,18 @@ pub(crate) fn log_path() -> Option<PathBuf> {
         .map(protocol::audit_log_for_profile)
 }
 
-/// Records a completed agent tool call to the local JSONL audit log.
-pub(crate) fn record(
+/// Captures the main-thread state needed to write an audit entry off the main thread.
+pub(crate) fn prepare(
     connection: u64,
     tool: &str,
     params: &Value,
     outcome: &Result<Value, Error>,
     elapsed: Duration,
     cx: &App,
-) {
-    let Some(path) = log_path() else {
-        return;
-    };
+) -> Option<PreparedAudit> {
+    let path = log_path()?;
 
-    let (agent_name, space_id) = cx
+    let (agent, space_id) = cx
         .global::<Agents>()
         .agents
         .get(&connection)
@@ -74,21 +92,89 @@ pub(crate) fn record(
             .unwrap_or_else(|| format!("space:{id}"))
     });
 
+    Some(PreparedAudit {
+        path,
+        connection,
+        agent,
+        tool: tool.to_string(),
+        space,
+        ok: outcome.is_ok(),
+        error_code: outcome.as_ref().err().map(|err| err.code.to_string()),
+        ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        params: params.clone(),
+    })
+}
+
+/// Redacts, serializes, and appends a prepared audit record using a cached file handle.
+pub(crate) fn write_prepared(rec: PreparedAudit) {
     let (ts, ts_ms) = format_utc_rfc3339(SystemTime::now());
     let entry = json!({
         "ts": ts,
         "ts_ms": ts_ms,
-        "conn": connection,
-        "agent": agent_name,
-        "tool": tool,
-        "space": space,
-        "ok": outcome.is_ok(),
-        "error_code": outcome.as_ref().err().map(|err| err.code.as_str()),
-        "ms": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-        "params": redact_params(tool, params),
+        "conn": rec.connection,
+        "agent": rec.agent,
+        "tool": rec.tool,
+        "space": rec.space,
+        "ok": rec.ok,
+        "error_code": rec.error_code,
+        "ms": rec.ms,
+        "params": redact_params(&rec.tool, &rec.params),
     });
 
-    let _ = write_entry_to_path(&path, &entry, DEFAULT_MAX_BYTES);
+    let Ok(line) = serde_json::to_string(&entry) else {
+        return;
+    };
+
+    let _guard = AUDIT_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut writer = AUDIT_WRITER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if let Some(cached) = writer.as_mut() {
+        if cached.path == rec.path
+            && cached.bytes < DEFAULT_MAX_BYTES
+            && writeln!(cached.file, "{line}").is_ok()
+        {
+            cached.bytes = cached.bytes.saturating_add(line.len() as u64 + 1);
+            return;
+        }
+        *writer = None;
+    }
+
+    if let Some(parent) = rec.path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if rotate_if_needed(&rec.path, DEFAULT_MAX_BYTES).is_err() {
+        return;
+    }
+
+    let existed = rec.path.exists();
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+
+    let Ok(mut file) = options.open(&rec.path) else {
+        return;
+    };
+    #[cfg(unix)]
+    if !existed {
+        let _ = fs::set_permissions(&rec.path, fs::Permissions::from_mode(0o600));
+    }
+
+    if writeln!(file, "{line}").is_err() {
+        return;
+    }
+    let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    *writer = Some(CachedAuditFile {
+        path: rec.path,
+        file,
+        bytes,
+    });
 }
 
 /// Formats `time` as UTC RFC3339 with millisecond precision and returns `(iso, epoch_ms)`.
@@ -249,6 +335,7 @@ fn rotate_if_needed(path: &Path, max_bytes: u64) -> std::io::Result<()> {
 }
 
 /// Appends one JSONL audit entry to `path`, rotating at `max_bytes` and enforcing `0o600`.
+#[cfg(test)]
 pub fn write_entry_to_path(path: &Path, entry: &Value, max_bytes: u64) -> std::io::Result<()> {
     let _guard = AUDIT_WRITE_LOCK
         .lock()

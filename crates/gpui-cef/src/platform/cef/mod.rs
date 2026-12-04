@@ -584,6 +584,7 @@ pub(crate) struct PopupTemplate {
     answers_requests: bool,
     pub(crate) osr: bool,
     pub(crate) accelerated: bool,
+    pub(crate) eager_agent_bridge: bool,
 }
 
 /// A popup CEF is about to create.
@@ -858,16 +859,25 @@ impl Webview {
             answers_requests: options.answers_requests,
             osr: parent_view.is_none(),
             accelerated,
+            eager_agent_bridge: options.eager_agent_bridge,
         });
         let mut client =
             handlers::GpuiCefClient::build(shared.clone(), media.clone(), page.clone());
         let mut context = request_context(&options);
+        let mut extra_info = if options.eager_agent_bridge {
+            cef::dictionary_value_create().inspect(|dict| {
+                use cef::ImplDictionaryValue as _;
+                dict.set_bool(Some(&"orbit_eager_agent".into()), 1);
+            })
+        } else {
+            None
+        };
         let browser = browser_host_create_browser_sync(
             Some(&window_info),
             Some(&mut client),
             Some(&options.url.as_str().into()),
             Some(&browser_settings),
-            None,
+            extra_info.as_mut(),
             context.as_mut(),
         );
 
@@ -1206,6 +1216,7 @@ impl Webview {
 
     /// Runs JavaScript in the page.
     pub fn eval(&self, script: &str) {
+        self.unfreeze();
         if let Some(page) = self.shared.webkit() {
             return page.eval(script);
         }
@@ -1217,6 +1228,7 @@ impl Webview {
     /// Runs JavaScript in the page and every frame in it. Cross-origin frames
     /// are out of [`Self::eval`]'s reach, however much of the page they are.
     pub fn eval_in_all_frames(&self, script: &str) {
+        self.unfreeze();
         let Some(browser) = &self.browser else { return };
         let mut frames = cef::CefStringList::new();
         browser.frame_identifiers(Some(&mut frames));
@@ -1235,6 +1247,7 @@ impl Webview {
     /// as after a real one: it could open a window. So this is for a moment
     /// the user chose, not for whenever a page would like one.
     pub fn eval_as_user(&self, script: &str) {
+        self.unfreeze();
         use cef::ImplDictionaryValue as _;
         let (Some(host), Some(mut params)) = (self.host(), cef::dictionary_value_create()) else {
             return;
@@ -1558,9 +1571,72 @@ impl Webview {
         }
     }
 
+    /// Whether this Chromium tab is currently frozen via `Page.setWebLifecycleState`.
+    pub fn is_frozen(&self) -> bool {
+        self.shared.is_frozen()
+    }
+
+    /// Asks V8 to release as much JS heap memory as possible without unloading the page.
+    pub fn purge_js_memory(&self) {
+        if self.shared.webkit().is_some() {
+            return;
+        }
+        if let Some(host) = self.host() {
+            host.execute_dev_tools_method(
+                0,
+                Some(&"Memory.forciblyPurgeJavaScriptMemory".into()),
+                None,
+            );
+        }
+    }
+
+    /// Freezes a background Chromium page via `Page.setWebLifecycleState("frozen")`
+    /// after purging JS memory. Returns `false` if already frozen, WebKit, or no host.
+    pub fn freeze(&self) -> bool {
+        if self.shared.webkit().is_some() || self.shared.is_frozen() {
+            return false;
+        }
+        self.purge_js_memory();
+        if self.set_web_lifecycle_state("frozen") {
+            self.shared.set_frozen(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resumes a frozen Chromium page via `Page.setWebLifecycleState("active")`.
+    pub fn unfreeze(&self) {
+        if !self.shared.is_frozen() {
+            return;
+        }
+        self.shared.set_frozen(false);
+        self.set_web_lifecycle_state("active");
+    }
+
+    fn set_web_lifecycle_state(&self, state: &str) -> bool {
+        use cef::ImplDictionaryValue as _;
+        if self.shared.webkit().is_some() {
+            return false;
+        }
+        let (Some(host), Some(mut params)) = (self.host(), cef::dictionary_value_create()) else {
+            return false;
+        };
+        params.set_string(Some(&"state".into()), Some(&state.into()));
+        host.execute_dev_tools_method(
+            0,
+            Some(&"Page.setWebLifecycleState".into()),
+            Some(&mut params),
+        );
+        true
+    }
+
     /// Tells CEF whether the page is on screen. A hidden page stops painting
     /// and throttles its timers, which is what keeps background tabs cheap.
     pub fn set_hidden(&self, hidden: bool) {
+        if !hidden {
+            self.unfreeze();
+        }
         if let Some(host) = self.host() {
             host.was_hidden(hidden as _);
         }
@@ -1568,6 +1644,9 @@ impl Webview {
             self.shared.request_native_hidden(hidden);
         } else {
             self.shared.set_osr_hidden(hidden);
+            if hidden {
+                self.shared.release_osr_buffers();
+            }
         }
     }
 
@@ -1590,6 +1669,7 @@ impl Webview {
     /// Marks the off-screen view active, wakes it from hidden state if needed,
     /// and immediately triggers an external begin-frame.
     pub fn pulse_osr_frame(&self) {
+        self.unfreeze();
         self.mark_osr_active();
         if self.shared.is_windowed() {
             return;
@@ -1609,9 +1689,15 @@ impl Webview {
         if self.shared.is_windowed() {
             return;
         }
+        if !hidden {
+            self.unfreeze();
+        }
         self.shared.set_osr_hidden(hidden);
         if let Some(host) = self.host() {
             host.was_hidden(hidden as _);
+        }
+        if hidden {
+            self.shared.release_osr_buffers();
         }
     }
 
@@ -1625,12 +1711,14 @@ impl Webview {
     /// Lazily attaches and returns this tab's per-tab in-process CEF FFI
     /// DevTools transport. Returns `None` if no Chromium browser is attached.
     pub fn devtools_ffi(&self) -> Option<Arc<devtools_ffi::DevToolsFfi>> {
+        self.unfreeze();
         self.shared.devtools_ffi()
     }
 
     /// Returns this tab's direct browser-to-renderer IPC bridge for fast-path
     /// DOM extraction and interaction.
     pub fn renderer_bridge(&self) -> Arc<renderer_bridge::RendererBridge> {
+        self.unfreeze();
         self.shared.renderer_bridge()
     }
 
@@ -2229,6 +2317,7 @@ mod tests {
             answers_requests: true,
             osr: true,
             accelerated: true,
+            eager_agent_bridge: true,
         });
 
         let handoff = PopupSeed::prepare(

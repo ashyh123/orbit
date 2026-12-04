@@ -214,6 +214,8 @@ pub(crate) struct Shared {
     renderer_bridge: Arc<super::renderer_bridge::RendererBridge>,
     /// Off-screen mode: whether `BrowserHost::was_hidden(1)` is currently active.
     osr_hidden: Cell<bool>,
+    /// Whether this Chromium tab is currently frozen via `Page.setWebLifecycleState`.
+    frozen: Cell<bool>,
     /// The page's icon, decoded to BGRA, once CEF has downloaded it.
     favicon: RefCell<Option<Arc<RenderImage>>>,
     /// Bumped per favicon download, so a slow download for the previous page
@@ -319,6 +321,7 @@ impl Shared {
             input_in_flight: Arc::default(),
             renderer_bridge: super::renderer_bridge::RendererBridge::new(),
             osr_hidden: Cell::new(false),
+            frozen: Cell::new(false),
             favicon: RefCell::new(None),
             favicon_request: Cell::new(0),
             backdrop: Cell::new(0xffffff),
@@ -539,6 +542,26 @@ impl Shared {
         self.osr_hidden.get()
     }
 
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen.get()
+    }
+
+    pub(crate) fn set_frozen(&self, frozen: bool) {
+        self.frozen.set(frozen);
+    }
+
+    /// Drops retained off-screen frame and GPU copy buffers when hiding an OSR
+    /// view. Any displaced CPU frame is queued in `stale_cpu` and `dirty` is
+    /// set so the pump drops it from gpui's texture cache.
+    pub(crate) fn release_osr_buffers(&self) {
+        self.view.clear();
+        self.popup.clear();
+        *self.copier.borrow_mut() = None;
+        if self.view.stale_cpu.borrow().is_some() || self.popup.stale_cpu.borrow().is_some() {
+            self.dirty.set(true);
+        }
+    }
+
     pub(crate) fn push_message(&self, message: String) {
         self.messages.borrow_mut().push(message);
         self.dirty.set(true);
@@ -753,16 +776,19 @@ impl Shared {
     fn apply_native_frame(&self, view: super::native::NativeView) {
         // The sidebar's hole, with the page faint in it, or else the spots,
         // with none of the page in them.
-        let holes: Vec<_> = match self.overlay.get() {
-            Some(overlay) => vec![overlay],
-            None => {
-                let spots = self.spots.borrow();
-                spots
-                    .iter()
-                    .map(|(bounds, radius)| (*bounds, *radius, 0.))
-                    .collect()
-            }
-        };
+        if let Some(overlay) = self.overlay.get() {
+            view.set_frame(self.bounds.get(), self.held_size.get(), &[overlay]);
+            return;
+        }
+        let spots = self.spots.borrow();
+        if spots.is_empty() {
+            view.set_frame(self.bounds.get(), self.held_size.get(), &[]);
+            return;
+        }
+        let holes: Vec<_> = spots
+            .iter()
+            .map(|(bounds, radius)| (*bounds, *radius, 0.))
+            .collect();
         view.set_frame(self.bounds.get(), self.held_size.get(), &holes);
     }
 
@@ -1041,13 +1067,14 @@ impl Shared {
     pub(crate) fn copy_accelerated_frame(
         &self,
         source: &core_video::pixel_buffer::CVPixelBuffer,
+        is_popup: bool,
     ) -> Result<core_video::pixel_buffer::CVPixelBuffer, String> {
         let mut copier = self.copier.borrow_mut();
         let copier = match copier.as_mut() {
             Some(copier) => copier,
             None => copier.insert(super::copy::SurfaceCopier::new()?),
         };
-        copier.copy(source)
+        copier.copy(source, is_popup)
     }
 
     /// The size `get_view_rect` reports to CEF.
@@ -1779,6 +1806,46 @@ mod tests {
         );
 
         assert_eq!(shared.screen_point(10, 15), (134, 107));
+    }
+
+    #[test]
+    fn frozen_defaults_false_and_toggles() {
+        let shared = Shared::new("about:blank".into());
+        assert!(!shared.is_frozen());
+        shared.set_frozen(true);
+        assert!(shared.is_frozen());
+        shared.set_frozen(false);
+        assert!(!shared.is_frozen());
+    }
+
+    #[test]
+    fn release_osr_buffers_clears_frames_and_marks_dirty_for_cpu_frames() {
+        let shared = Shared::new("about:blank".into());
+        let view_frame = cpu_frame(4, 4);
+        let popup_frame = cpu_frame(2, 2);
+        shared.put_frame(Frame::Cpu(view_frame.clone()));
+        shared.put_popup_frame(Frame::Cpu(popup_frame.clone()));
+        shared.set_popup_visible(true);
+        assert!(shared.take_dirty());
+
+        shared.release_osr_buffers();
+
+        assert!(shared.with_frame(|f| f.is_none()));
+        assert!(shared.with_popup(|p| p.is_none()));
+        assert!(shared.take_dirty());
+        let stale = shared.take_stale_cpu_frames();
+        assert_eq!(stale.len(), 2);
+        assert!(Arc::ptr_eq(&stale[0], &view_frame));
+        assert!(Arc::ptr_eq(&stale[1], &popup_frame));
+    }
+
+    #[test]
+    fn release_osr_buffers_without_cpu_frames_does_not_mark_dirty() {
+        let shared = Shared::new("about:blank".into());
+        assert!(!shared.take_dirty());
+        shared.release_osr_buffers();
+        assert!(!shared.take_dirty());
+        assert!(shared.take_stale_cpu_frames().is_empty());
     }
 
     fn cpu_frame(width: u32, height: u32) -> Arc<RenderImage> {

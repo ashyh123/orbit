@@ -14,13 +14,6 @@ use gpui::{
 
 /// Every color the UI draws with, as RGBA.
 pub struct Palette {
-    /// The opacity of the window's tint at its top and bottom: dense enough
-    /// that text stays readable over any desktop, with just enough
-    /// translucency that the blur still shows color from behind.
-    #[allow(dead_code)]
-    pub tint_top_alpha: u32,
-    #[allow(dead_code)]
-    pub tint_bottom_alpha: u32,
     pub glass: u32,
     pub glass_hover: u32,
     pub glass_active: u32,
@@ -50,8 +43,6 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    tint_top_alpha: 0xff,
-    tint_bottom_alpha: 0xff,
     glass: 0x262626ff,
     glass_hover: 0x232323ff,
     glass_active: 0x2a2a2aff,
@@ -74,8 +65,6 @@ pub const DARK: Palette = Palette {
 /// Arc's light look: the active tab is a bright white pill on the tinted
 /// glass, and text is near black.
 pub const LIGHT: Palette = Palette {
-    tint_top_alpha: 0xff,
-    tint_bottom_alpha: 0xff,
     glass: 0xffffffff,
     glass_hover: 0xe8eaeef5,
     glass_active: 0xe5e7ebff,
@@ -603,21 +592,6 @@ pub fn floating_card_shadow() -> Vec<BoxShadow> {
         edge_highlight(),
         BoxShadow::new(px(0.), px(12.), rgba(colors().shadow).into()).blur_radius(px(32.)),
     ]
-}
-
-/// A keycap, for shortcut hints.
-#[allow(dead_code)]
-pub fn key_hint(keys: &'static str) -> Div {
-    div()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .bg(rgba(colors().glass))
-        .border_1()
-        .border_color(rgba(colors().stroke))
-        .text_xs()
-        .text_color(rgba(colors().text_dim))
-        .child(keys)
 }
 
 /// Lets a strip of the window drag it around, the way a native titlebar does.

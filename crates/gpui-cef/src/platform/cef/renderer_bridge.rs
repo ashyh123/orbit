@@ -10,7 +10,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
@@ -30,6 +30,10 @@ const MSG_REQ: &str = "orbit.agent.req";
 const MSG_RES: &str = "orbit.agent.res";
 /// Renderer -> Browser dirty notification message name.
 const MSG_DIRTY: &str = "orbit.agent.dirty";
+/// Renderer -> Browser navigation hint message name.
+const MSG_NAV_HINT: &str = "orbit.agent.nav_hint";
+/// Renderer -> Browser push-watch hit notification message name.
+const MSG_WATCH_HIT: &str = "orbit.agent.watch_hit";
 
 /// Shared-memory reply binary header:
 /// `[req_id: u64 LE (8 bytes)][payload_len: u32 LE (4 bytes)][utf8 json bytes]`.
@@ -334,6 +338,36 @@ wrap_task! {
     }
 }
 
+struct WatchWaiter {
+    result: Mutex<Option<Result<serde_json::Value, String>>>,
+    cvar: Condvar,
+}
+
+impl WatchWaiter {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn deliver(&self, payload: serde_json::Value) {
+        let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(Ok(payload));
+        }
+        self.cvar.notify_all();
+    }
+
+    fn fail(&self, message: String) {
+        let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(Err(message));
+        }
+        self.cvar.notify_all();
+    }
+}
+
 /// Per-tab direct browser-to-renderer IPC bridge.
 ///
 /// Safe to share across background threads (`Send + Sync`). Requests are
@@ -342,6 +376,7 @@ wrap_task! {
 pub struct RendererBridge {
     browser: Mutex<Option<Browser>>,
     dirty_epoch: AtomicU64,
+    nav_hint_epoch: AtomicU64,
     /// Popups this tab's pages have asked for (`on_before_popup`). A page's
     /// `window.open` and `target=_blank` links reach the browser through a
     /// synchronous IPC, so the count has already moved by the time the input
@@ -349,6 +384,8 @@ pub struct RendererBridge {
     popup_requests: AtomicU64,
     next_req_id: AtomicU64,
     pending: Mutex<HashMap<u64, Arc<PendingRequest>>>,
+    next_watch_id: AtomicU64,
+    watchers: Mutex<HashMap<u64, Arc<WatchWaiter>>>,
 }
 
 impl RendererBridge {
@@ -356,9 +393,12 @@ impl RendererBridge {
         Arc::new(Self {
             browser: Mutex::new(None),
             dirty_epoch: AtomicU64::new(0),
+            nav_hint_epoch: AtomicU64::new(0),
             popup_requests: AtomicU64::new(0),
             next_req_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            next_watch_id: AtomicU64::new(1),
+            watchers: Mutex::new(HashMap::new()),
         })
     }
 
@@ -368,7 +408,8 @@ impl RendererBridge {
     }
 
     /// Releases the CEF [`Browser`] handle on close (`on_before_close`) and
-    /// fails any in-flight requests so callers wake up immediately.
+    /// fails any in-flight requests and active watchers so callers wake up
+    /// immediately.
     pub(crate) fn clear_browser(&self) {
         let _ = self
             .browser
@@ -382,6 +423,13 @@ impl RendererBridge {
         for req in in_flight {
             req.fail("browser closed".to_string());
         }
+        let active_watchers: Vec<Arc<WatchWaiter>> = {
+            let mut map = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, w)| w).collect()
+        };
+        for w in active_watchers {
+            w.fail("browser closed".to_string());
+        }
     }
 
     /// Returns the monotonically increasing DOM/navigation dirty counter.
@@ -392,6 +440,16 @@ impl RendererBridge {
     /// Increments the dirty counter and returns the new epoch.
     pub fn bump_dirty(&self) -> u64 {
         self.dirty_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Returns the monotonically increasing navigation hint counter.
+    pub fn nav_hint_epoch(&self) -> u64 {
+        self.nav_hint_epoch.load(Ordering::Acquire)
+    }
+
+    /// Increments the navigation hint counter and returns the new epoch.
+    pub fn bump_nav_hint(&self) -> u64 {
+        self.nav_hint_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// How many popups this tab's pages have asked for so far.
@@ -506,6 +564,151 @@ impl RendererBridge {
         result
     }
 
+    /// Arms a push-based renderer watch (`watch_arm`) on `frame_id` and blocks
+    /// until the condition matches, `cancel` is signalled, the browser closes,
+    /// or `timeout` expires.
+    ///
+    /// Returns `Ok(Some(matched))` when the watch fires (or matches
+    /// immediately), `Ok(None)` on timeout, `Err("Cancelled.")` on cancel, or
+    /// `Err(...)` if arming failed or the browser closed.
+    pub fn arm_watch(
+        &self,
+        frame_id: &str,
+        mut spec: serde_json::Value,
+        timeout: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Option<serde_json::Value>, String> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Cancelled.".to_string());
+        }
+
+        let watch_id = self.next_watch_id.fetch_add(1, Ordering::Relaxed);
+        spec["watch_id"] = serde_json::json!(watch_id);
+        let waiter = Arc::new(WatchWaiter::new());
+        self.watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(watch_id, waiter.clone());
+
+        let arm_timeout = timeout.min(Duration::from_secs(2));
+        let frame_reply =
+            match self.request_frame(frame_id, "watch_arm", &spec.to_string(), arm_timeout) {
+                Ok(reply) => reply,
+                Err(err) => {
+                    self.watchers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&watch_id);
+                    return Err(err);
+                }
+            };
+
+        let resp: serde_json::Value = match serde_json::from_slice(&frame_reply.bytes) {
+            Ok(val) => val,
+            Err(err) => {
+                self.watchers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&watch_id);
+                return Err(format!("invalid watch_arm response: {err}"));
+            }
+        };
+
+        if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            self.watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&watch_id);
+            let msg = resp
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("watch_arm failed");
+            return Err(msg.to_string());
+        }
+
+        if resp.get("immediate").and_then(|v| v.as_bool()) == Some(true) {
+            self.watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&watch_id);
+            return Ok(Some(resp["matched"].clone()));
+        }
+
+        self.wait_watch(watch_id, frame_id, &waiter, timeout, cancel)
+    }
+
+    fn wait_watch(
+        &self,
+        watch_id: u64,
+        frame_id: &str,
+        waiter: &WatchWaiter,
+        timeout: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = waiter.result.lock().unwrap_or_else(|e| e.into_inner());
+
+        loop {
+            if let Some(res) = guard.take() {
+                drop(guard);
+                self.watchers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&watch_id);
+                return res.map(Some);
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                drop(guard);
+                self.watchers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&watch_id);
+                self.send_watch_cancel(frame_id, watch_id);
+                return Err("Cancelled.".to_string());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                drop(guard);
+                self.watchers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&watch_id);
+                self.send_watch_cancel(frame_id, watch_id);
+                return Ok(None);
+            }
+            let step = (deadline - now).min(Duration::from_millis(50));
+            let (next_guard, _) = waiter
+                .cvar
+                .wait_timeout(guard, step)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+    }
+
+    fn send_watch_cancel(&self, frame_id: &str, watch_id: u64) {
+        let Some(browser) = self
+            .browser
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let params = serde_json::json!({ "watch_id": watch_id }).to_string();
+        let mut task = DispatchSingleFrameTask::new(
+            browser,
+            Arc::<str>::from(frame_id),
+            req_id,
+            Arc::<str>::from("watch_cancel"),
+            Arc::<str>::from(params),
+            Arc::new(PendingRequest::new()),
+        );
+        if cef::post_task(ThreadId::UI, Some(&mut task)) != 0 {
+            super::pump::schedule(0.);
+        }
+    }
+
     /// Handles an incoming renderer -> browser `ProcessMessage` on the CEF UI
     /// thread. Returns `true` if the message belonged to this bridge.
     pub(crate) fn on_message_received(
@@ -519,6 +722,10 @@ impl RendererBridge {
                 self.bump_dirty();
                 true
             }
+            MSG_NAV_HINT => {
+                self.bump_nav_hint();
+                true
+            }
             MSG_RES => {
                 if let Some((req_id, bytes)) = decode_response_message(message) {
                     let payload = FramePayload {
@@ -528,6 +735,21 @@ impl RendererBridge {
                         bytes,
                     };
                     self.deliver_payload(req_id, payload);
+                }
+                true
+            }
+            MSG_WATCH_HIT => {
+                if let Some(args) = message.argument_list() {
+                    if args.size() >= 2 {
+                        let watch_id_str = CefStringUtf16::from(&args.string(0)).to_string();
+                        let payload_str = CefStringUtf16::from(&args.string(1)).to_string();
+                        if let (Ok(watch_id), Ok(payload)) = (
+                            watch_id_str.parse::<u64>(),
+                            serde_json::from_str::<serde_json::Value>(&payload_str),
+                        ) {
+                            self.deliver_watch_hit(watch_id, payload);
+                        }
+                    }
                 }
                 true
             }
@@ -544,6 +766,18 @@ impl RendererBridge {
             .cloned();
         if let Some(pending) = pending {
             pending.deliver(payload);
+        }
+    }
+
+    fn deliver_watch_hit(&self, watch_id: u64, payload: serde_json::Value) {
+        let waiter = self
+            .watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&watch_id)
+            .cloned();
+        if let Some(waiter) = waiter {
+            waiter.deliver(payload);
         }
     }
 }
@@ -612,6 +846,15 @@ mod tests {
         assert_eq!(bridge.bump_dirty(), 1);
         assert_eq!(bridge.bump_dirty(), 2);
         assert_eq!(bridge.dirty_epoch(), 2);
+    }
+
+    #[test]
+    fn nav_hint_epoch_increments_monotonically() {
+        let bridge = RendererBridge::new();
+        assert_eq!(bridge.nav_hint_epoch(), 0);
+        assert_eq!(bridge.bump_nav_hint(), 1);
+        assert_eq!(bridge.bump_nav_hint(), 2);
+        assert_eq!(bridge.nav_hint_epoch(), 2);
     }
 
     #[test]
@@ -707,5 +950,70 @@ mod tests {
 
         let err = handle.join().unwrap().unwrap_err();
         assert_eq!(err, "browser closed");
+    }
+
+    #[test]
+    fn watch_hit_delivers_payload_and_cleans_up_waiter() {
+        let bridge = RendererBridge::new();
+        let waiter = Arc::new(WatchWaiter::new());
+        bridge.watchers.lock().unwrap().insert(11, waiter.clone());
+
+        let b = bridge.clone();
+        let w = waiter.clone();
+        let handle =
+            std::thread::spawn(move || b.wait_watch(11, "main", &w, Duration::from_secs(2), None));
+
+        std::thread::sleep(Duration::from_millis(10));
+        bridge.deliver_watch_hit(11, serde_json::json!({ "matched": true, "text": "ok" }));
+
+        let res = handle.join().unwrap().expect("watch should succeed");
+        assert_eq!(
+            res,
+            Some(serde_json::json!({ "matched": true, "text": "ok" }))
+        );
+        assert!(!bridge.watchers.lock().unwrap().contains_key(&11));
+    }
+
+    #[test]
+    fn watch_cancel_wakes_promptly_and_cleans_up_waiter() {
+        let bridge = RendererBridge::new();
+        let waiter = Arc::new(WatchWaiter::new());
+        bridge.watchers.lock().unwrap().insert(22, waiter.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let b = bridge.clone();
+        let w = waiter.clone();
+        let c = cancel.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            b.wait_watch(22, "main", &w, Duration::from_secs(5), Some(&c))
+        });
+
+        std::thread::sleep(Duration::from_millis(15));
+        cancel.store(true, Ordering::Release);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err, "Cancelled.");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!bridge.watchers.lock().unwrap().contains_key(&22));
+    }
+
+    #[test]
+    fn clear_browser_wakes_and_fails_active_watchers() {
+        let bridge = RendererBridge::new();
+        let waiter = Arc::new(WatchWaiter::new());
+        bridge.watchers.lock().unwrap().insert(33, waiter.clone());
+
+        let b = bridge.clone();
+        let w = waiter.clone();
+        let handle =
+            std::thread::spawn(move || b.wait_watch(33, "main", &w, Duration::from_secs(5), None));
+
+        std::thread::sleep(Duration::from_millis(10));
+        bridge.clear_browser();
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err, "browser closed");
+        assert!(bridge.watchers.lock().unwrap().is_empty());
     }
 }

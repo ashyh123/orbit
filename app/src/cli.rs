@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::{
     agent::server::{self, Inbound, Replies, Serving},
-    browser::{normal_browser_window, shared::SharedSpaces, BrowserWindow, Grant},
+    browser::{normal_browser_window, shared::SharedSpaces, BrowserWindow},
     browser_import::{self, Choice, ImportPlacement, Source},
 };
 
@@ -140,8 +140,6 @@ fn immediate_reply_with_verify(request: &Request, verify_enabled: bool) -> Optio
         "dev_verify_state"
         | "dev_verify_open_in_normal"
         | "dev_verify_toggle_overview"
-        | "dev_verify_set_space_access"
-        | "dev_verify_answer_ask"
         | "dev_verify_resume_handoff"
             if verify_enabled =>
         {
@@ -174,12 +172,6 @@ fn handle_request(request: Request, replies: Replies, cx: &mut App) {
         }
         "dev_verify_toggle_overview" if dev_verify_enabled() => {
             send_reply(&replies, handle_dev_verify_toggle_overview(&request, cx))
-        }
-        "dev_verify_set_space_access" if dev_verify_enabled() => {
-            send_reply(&replies, handle_dev_verify_set_space_access(&request, cx))
-        }
-        "dev_verify_answer_ask" if dev_verify_enabled() => {
-            send_reply(&replies, handle_dev_verify_answer_ask(&request, cx))
         }
         "dev_verify_resume_handoff" if dev_verify_enabled() => {
             send_reply(&replies, handle_dev_verify_resume_handoff(&request, cx))
@@ -365,62 +357,6 @@ fn handle_dev_verify_resume_handoff(request: &Request, cx: &mut App) -> Reply {
             "space_id": Value::Null,
         }),
     )
-}
-
-fn handle_dev_verify_set_space_access(request: &Request, cx: &mut App) -> Reply {
-    match crate::agent::set_space_level(&request.params, cx) {
-        Ok(()) => Reply::ok(request.id, json!({ "ok": true })),
-        Err(err) => Reply::error(request.id, Error::new(code::BAD_REQUEST, err)),
-    }
-}
-
-fn handle_dev_verify_answer_ask(request: &Request, cx: &mut App) -> Reply {
-    let grant = match request.params["grant"].as_str() {
-        Some("once") => Grant::Once,
-        Some("always") => Grant::Always,
-        Some("no") => Grant::No,
-        _ => {
-            return Reply::error(
-                request.id,
-                Error::new(code::BAD_REQUEST, "`grant` must be once, always, or no."),
-            );
-        }
-    };
-    let space_id = match request.params.get("space_id") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => match n.as_u64() {
-            Some(id) => Some(id),
-            None => {
-                return Reply::error(
-                    request.id,
-                    Error::new(code::BAD_REQUEST, "`space_id` must be an unsigned integer."),
-                );
-            }
-        },
-        Some(Value::String(s)) => match s.parse::<u64>() {
-            Ok(id) => Some(id),
-            Err(_) => {
-                return Reply::error(
-                    request.id,
-                    Error::new(code::BAD_REQUEST, "`space_id` must be an unsigned integer."),
-                );
-            }
-        },
-        Some(_) => {
-            return Reply::error(
-                request.id,
-                Error::new(code::BAD_REQUEST, "`space_id` must be an unsigned integer."),
-            );
-        }
-    };
-    if crate::agent::dev_answer_any_agent_ask(space_id, grant, cx) {
-        Reply::ok(request.id, json!({ "answered": true }))
-    } else {
-        Reply::error(
-            request.id,
-            Error::new(code::FAILED, "No pending space access prompt"),
-        )
-    }
 }
 
 fn handle_import_list(request: Request, replies: Replies, cx: &mut App) {
@@ -802,8 +738,6 @@ mod tests {
             "dev_verify_state",
             "dev_verify_open_in_normal",
             "dev_verify_toggle_overview",
-            "dev_verify_set_space_access",
-            "dev_verify_answer_ask",
             "dev_verify_resume_handoff",
         ];
         for method in methods {

@@ -473,7 +473,7 @@ wrap_resource_request_handler! {
             let method = text(&request.method());
             let method = if method.is_empty() { "GET" } else { method.as_str() };
             let rtype = super::adblock::map_resource_type(resource_type);
-            if super::adblock::should_block_url(&url, &source_url, rtype, method) {
+            if super::adblock::should_block_checked(&url, &source_url, rtype, method) {
                 self.adblock.increment_blocked();
                 return ReturnValue::CANCEL;
             }
@@ -486,6 +486,7 @@ wrap_request_handler! {
     struct InnerRequestHandler {
         page: Rc<PageState>,
         adblock: Arc<super::adblock::AdblockControl>,
+        resource_handler: ResourceRequestHandler,
     }
 
     impl RequestHandler {
@@ -692,11 +693,8 @@ wrap_request_handler! {
                 if request.resource_type() == ResourceType::MAIN_FRAME {
                     return None;
                 }
-                if super::adblock::should_bypass(&text(&request.url())) {
-                    return None;
-                }
             }
-            Some(GpuiCefResourceRequestHandler::new(Arc::clone(&self.adblock)))
+            Some(self.resource_handler.clone())
         }
 
         fn on_render_process_terminated(
@@ -724,7 +722,8 @@ impl GpuiCefRequestHandler {
     #[allow(clippy::new_ret_no_self)]
     pub(crate) fn new(page: Rc<PageState>) -> RequestHandler {
         let adblock = page.shared.adblock();
-        InnerRequestHandler::new(page, adblock)
+        let resource_handler = GpuiCefResourceRequestHandler::new(Arc::clone(&adblock));
+        InnerRequestHandler::new(page, adblock, resource_handler)
     }
 }
 

@@ -68,21 +68,13 @@ impl BrowserWindow {
     /// The welcome page, in a first run's one tab.
     pub(super) fn show_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let page = self.active_webview().filter(|_| self.is_waiting(cx));
-        // Dev tool: ORBIT_DEV_WELCOME=<step> opens it at that step (`import`,
-        // `default`, `extras`, `usage` or `done`), for a look at one with no
-        // pointer to press the buttons before it.
-        let step = crate::dev::var("ORBIT_DEV_WELCOME").ok();
-        let step = step.filter(|step| step.bytes().all(|byte| byte.is_ascii_lowercase()));
-        let base = crate::extensions::page_url("welcome");
-        let url = base
-            .clone()
-            .map(|url| step.map_or(url.clone(), |step| format!("{url}#{step}")));
+        let url = crate::extensions::page_url("welcome");
         match (page, url) {
             (Some(page), Some(url)) => {
                 // The welcome page is all there is: nothing takes it
                 // elsewhere, reloads it or goes back from it to the empty
                 // page before, until the run is done. See `let_go`.
-                page.read(cx).hold_in_place(base);
+                page.read(cx).hold_in_place(Some(url.clone()));
                 page.read(cx).load_url(&url);
             }
             _ => self.open_own_page("welcome", window, cx),

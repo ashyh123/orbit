@@ -155,19 +155,33 @@ pub fn check_minimum_os(app: &Path, promised: &str) -> anyhow::Result<()> {
     let promised = Version::parse(promised)?;
     let mut files = Vec::new();
     mach_o_files(app, &mut files)?;
-    for file in files {
-        let output = Command::new("xcrun")
-            .args(["vtool", "-show-build"])
-            .arg(&file)
-            .output()
-            .context("could not run vtool")?;
-        anyhow::ensure!(
-            output.status.success(),
-            "vtool could not read {}: {}",
-            file.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        match minimum_os(&String::from_utf8_lossy(&output.stdout)) {
+    let results: Vec<(PathBuf, anyhow::Result<Option<Version>>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = files
+            .iter()
+            .map(|file| {
+                s.spawn(move || {
+                    let res = (|| -> anyhow::Result<Option<Version>> {
+                        let output = Command::new("xcrun")
+                            .args(["vtool", "-show-build"])
+                            .arg(file)
+                            .output()
+                            .context("could not run vtool")?;
+                        anyhow::ensure!(
+                            output.status.success(),
+                            "vtool could not read {}: {}",
+                            file.display(),
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        );
+                        Ok(minimum_os(&String::from_utf8_lossy(&output.stdout)))
+                    })();
+                    (file.clone(), res)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (file, res) in results {
+        match res? {
             Some(minimum) if minimum > promised => bail!(
                 "{} needs macOS {minimum}, but the app says it runs on {promised} \
                  (MINIMUM_SYSTEM_VERSION in xtask/src/info_plist.rs)",
@@ -342,19 +356,46 @@ fn codesign_args(
     args
 }
 
+fn sign_waves(steps: Vec<Step>) -> Vec<Vec<Step>> {
+    let mut waves: Vec<Vec<Step>> = Vec::new();
+    for step in steps {
+        let can_join = waves.last().is_some_and(|wave| {
+            !wave.iter().any(|other| {
+                step.path.starts_with(&other.path) || other.path.starts_with(&step.path)
+            })
+        });
+        if can_join {
+            waves.last_mut().unwrap().push(step);
+        } else {
+            waves.push(vec![step]);
+        }
+    }
+    waves
+}
+
 pub fn sign(app: &Path, signer: &Signer, app_entitlements: Option<&Path>) -> anyhow::Result<()> {
     let entitlements = entitlements_dir();
-    for step in plan(app)? {
-        let status = Command::new("codesign")
-            .args(codesign_args(
-                &step,
-                signer,
-                &entitlements,
-                app_entitlements,
-            ))
-            .status()
-            .context("could not run codesign")?;
-        anyhow::ensure!(status.success(), "could not sign {}", step.path.display());
+    for wave in sign_waves(plan(app)?) {
+        let results: Vec<anyhow::Result<()>> = std::thread::scope(|s| {
+            let handles: Vec<_> = wave
+                .iter()
+                .map(|step| {
+                    let entitlements = &entitlements;
+                    s.spawn(move || {
+                        let status = Command::new("codesign")
+                            .args(codesign_args(step, signer, entitlements, app_entitlements))
+                            .status()
+                            .context("could not run codesign")?;
+                        anyhow::ensure!(status.success(), "could not sign {}", step.path.display());
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for result in results {
+            result?;
+        }
     }
     let status = Command::new("codesign")
         .args(["--verify", "--deep", "--strict", "--verbose=2"])
@@ -720,6 +761,51 @@ Load command 8
             "personal-information.location",
         ] {
             assert!(app.contains(&format!("com.apple.security.{key}")), "{key}");
+        }
+    }
+
+    #[test]
+    fn sign_waves_groups_siblings_and_orders_nested_before_parents() {
+        let app = fake_app("sign_waves");
+        let waves = sign_waves(plan(&app).unwrap());
+
+        assert_eq!(waves.last().unwrap().len(), 1);
+        assert_eq!(waves.last().unwrap()[0].role, Role::App);
+        assert_eq!(waves.last().unwrap()[0].path, app);
+
+        let wave_of = |suffix: &str| {
+            waves
+                .iter()
+                .position(|wave| {
+                    wave.iter()
+                        .any(|step| step.path.to_string_lossy().ends_with(suffix))
+                })
+                .unwrap_or_else(|| panic!("{suffix} not found in waves"))
+        };
+
+        assert!(wave_of("libEGL.dylib") < wave_of("Chromium Embedded Framework.framework"));
+        assert!(wave_of("Versions/B/Autoupdate") < wave_of("Sparkle.framework"));
+        assert!(wave_of("Updater.app") < wave_of("Sparkle.framework"));
+
+        let helper_wave = wave_of("orbit-browser Helper.app");
+        for name in ["GPU", "Renderer", "Plugin", "Alerts"] {
+            assert_eq!(
+                wave_of(&format!("orbit-browser Helper ({name}).app")),
+                helper_wave
+            );
+        }
+
+        for wave in &waves {
+            for (i, a) in wave.iter().enumerate() {
+                for b in &wave[i + 1..] {
+                    assert!(
+                        !a.path.starts_with(&b.path) && !b.path.starts_with(&a.path),
+                        "conflicting paths in same wave: {} vs {}",
+                        a.path.display(),
+                        b.path.display()
+                    );
+                }
+            }
         }
     }
 }

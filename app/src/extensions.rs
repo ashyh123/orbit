@@ -307,6 +307,7 @@ pub fn write_core() -> Result<(), String> {
 /// Installed extensions hold a copy of the bridge from whichever Orbit added
 /// it, and it has to match the browser it now runs in.
 fn refresh_bridges() {
+    let stamp = worker_stamp();
     for dir in installed_dirs().iter().filter(|dir| !is_core(dir)) {
         // The bridge first, and whatever the renaming comes to: an extension
         // whose pages name a bridge that is not there does not start.
@@ -314,7 +315,7 @@ fn refresh_bridges() {
             if let Err(error) = rename_old_bridge(dir) {
                 log::warn!("could not rename the bridge in {}: {error}", dir.display());
             }
-            restamp_worker(dir)
+            restamp_worker_with_stamp(dir, &stamp)
         });
         if let Err(error) = updated {
             log::warn!("could not update the bridge in {}: {error}", dir.display());
@@ -398,7 +399,12 @@ fn worker_stamp() -> String {
 }
 
 /// Puts [`worker_stamp`] in an installed extension's worker wrapper.
+#[cfg_attr(not(test), allow(dead_code))]
 fn restamp_worker(dir: &Path) -> Result<(), String> {
+    restamp_worker_with_stamp(dir, &worker_stamp())
+}
+
+fn restamp_worker_with_stamp(dir: &Path, stamp: &str) -> Result<(), String> {
     let manifest = read_manifest(dir)?;
     // `get`: indexing a map by a key it lacks panics, and an extension need
     // not have a background at all.
@@ -416,7 +422,7 @@ fn restamp_worker(dir: &Path) -> Result<(), String> {
         Some(rest) => rest.split_once('\n').map_or("", |(_, body)| body),
         None => &text,
     };
-    let stamped = format!("{}{body}", worker_stamp());
+    let stamped = format!("{stamp}{body}");
     if stamped != text {
         fs::write(&path, stamped).map_err(|error| error.to_string())?;
     }
@@ -431,7 +437,11 @@ fn write_bridge(dir: &Path) -> Result<(), String> {
         ("host.js", HOST_SCRIPT),
         ("host.html", HOST_PAGE),
     ] {
-        fs::write(bridge.join(name), content).map_err(|error| error.to_string())?;
+        let path = bridge.join(name);
+        if fs::read(&path).is_ok_and(|on_disk| on_disk == content.as_bytes()) {
+            continue;
+        }
+        fs::write(path, content).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -551,7 +561,11 @@ pub fn is_core(dir: &Path) -> bool {
 /// stays where it is.
 pub fn enabled_dirs() -> Vec<PathBuf> {
     let mut dirs = installed_dirs();
-    dirs.retain(|dir| is_core(dir) || members(dir).values().any(|on| *on));
+    let all = dirs
+        .first()
+        .map(|dir| read_members(dir))
+        .unwrap_or_default();
+    dirs.retain(|dir| is_core(dir) || members_from(&all, dir).values().any(|on| *on));
     dirs
 }
 
@@ -594,9 +608,19 @@ fn members_from(all: &BTreeMap<String, Members>, dir: &Path) -> Members {
         .unwrap_or_else(|| Members::from([(MAIN_PROFILE.to_string(), !has_disabled_marker(dir))]))
 }
 
+/// Every extension's [`Members`] in the folder `dir` is in, by folder.
+pub fn all_members(dir: &Path) -> BTreeMap<String, Members> {
+    read_members(dir)
+}
+
 /// The profiles an extension is in, and whether it is on in each.
 pub fn members(dir: &Path) -> Members {
     members_from(&read_members(dir), dir)
+}
+
+/// Whether a profile has an extension in a pre-loaded [`all_members`] map.
+pub fn state_from(all: &BTreeMap<String, Members>, dir: &Path, profile: &str) -> Option<bool> {
+    members_from(all, dir).get(profile).copied()
 }
 
 /// Whether a profile has an extension: on, off, or `None` if not at all.

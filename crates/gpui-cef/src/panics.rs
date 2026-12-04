@@ -48,7 +48,6 @@ pub fn guard<R>(what: &str, part: impl FnOnce() -> R) -> Option<R> {
 }
 
 /// Whether a panic was caught since this was last asked, on this thread.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn take_caught() -> bool {
     CAUGHT.with(|caught| caught.replace(false))
 }

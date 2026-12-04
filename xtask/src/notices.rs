@@ -359,19 +359,48 @@ fn metadata(root: &Path) -> anyhow::Result<Value> {
     serde_json::from_slice(&output.stdout).context("cargo metadata wrote something else than JSON")
 }
 
+fn notices_fresh(resources: &Path, lockfile: &Path, cef_dir: Option<&Path>) -> bool {
+    let Ok(notices_meta) = fs::metadata(resources.join(NOTICES)) else {
+        return false;
+    };
+    let Ok(lock_meta) = fs::metadata(lockfile) else {
+        return false;
+    };
+    let (Ok(notices_mtime), Ok(lock_mtime)) = (notices_meta.modified(), lock_meta.modified())
+    else {
+        return false;
+    };
+    if notices_mtime < lock_mtime {
+        return false;
+    }
+    let cef_has_credits = cef_dir.is_some_and(|dir| dir.join(CREDITS).is_file());
+    if cef_has_credits && !resources.join(CREDITS).is_file() {
+        return false;
+    }
+    true
+}
+
 /// Writes `THIRD_PARTY_NOTICES.txt` into the bundle's Resources, and copies
 /// `CREDITS.html` from `cef_dir` beside it. A signed release fails without
-/// the credits; anything else says it went without.
+/// the credits; anything else says it went without. When `cache_by_lockfile`
+/// is true (and `!signed`), skips regenerating if `THIRD_PARTY_NOTICES.txt`
+/// is at least as new as `Cargo.lock` and `CREDITS.html` is already present.
 pub fn write(
     app: &Path,
     framework: &Path,
     cef_dir: Option<&Path>,
     sparkle: Option<&Path>,
     signed: bool,
+    cache_by_lockfile: bool,
 ) -> anyhow::Result<()> {
     let root = crate::workspace_root();
     let resources = app.join("Contents/Resources");
     fs::create_dir_all(&resources)?;
+
+    if cache_by_lockfile && !signed && notices_fresh(&resources, &root.join("Cargo.lock"), cef_dir)
+    {
+        return Ok(());
+    }
 
     let crates = shipped(&metadata(&root)?, EXECUTABLE)?
         .iter()

@@ -156,6 +156,7 @@ impl BrowserWindow {
     ) {
         self.overview_opening = false;
         self.spaces_overview = true;
+        self.load_saved_space_previews(cx);
         if let Some(webview) = self.active_webview() {
             webview.read(cx).set_hidden(true);
         }
@@ -167,9 +168,11 @@ impl BrowserWindow {
     pub(super) fn close_spaces_overview(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.overview_opening = false;
         if !self.spaces_overview {
+            self.clear_space_previews_if_not_overview(cx);
             return;
         }
         self.spaces_overview = false;
+        self.clear_space_previews_in_memory(cx);
         if let Some(tab) = self.active_tab() {
             if tab.crashed.is_none() {
                 if let Some(webview) = tab.webview.as_ref() {

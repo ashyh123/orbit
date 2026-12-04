@@ -10,7 +10,7 @@
 //! (see `browser::profile_key`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -340,10 +340,19 @@ impl History {
 
     /// Up to `limit` most recently visited entries for `profile`, newest first.
     pub fn recent(&self, profile: &str, limit: usize) -> Vec<Entry> {
-        let mut entries = self.entries(profile).to_vec();
-        entries.sort_by(|a, b| b.last_visit.total_cmp(&a.last_visit));
-        entries.truncate(limit);
-        entries
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut refs: Vec<&Entry> = self.entries(profile).iter().collect();
+        if refs.is_empty() {
+            return Vec::new();
+        }
+        if refs.len() > limit {
+            refs.select_nth_unstable_by(limit, |a, b| b.last_visit.total_cmp(&a.last_visit));
+            refs.truncate(limit);
+        }
+        refs.sort_by(|a, b| b.last_visit.total_cmp(&a.last_visit));
+        refs.into_iter().cloned().collect()
     }
 
     pub fn add(&mut self, profile: &str, found: Vec<Entry>, cx: &mut Context<Self>) {
@@ -356,9 +365,10 @@ impl History {
     /// not said: its own word on a page is newer.
     pub fn add_imported(&mut self, profile: &str, found: Vec<Entry>, cx: &mut Context<Self>) {
         let copy = self.copies.entry(profile.to_string()).or_default();
+        let known: HashSet<&str> = copy.entries.iter().map(|e| e.url.as_str()).collect();
         let found: Vec<Entry> = found
             .into_iter()
-            .filter(|entry| !copy.entries.iter().any(|known| known.url == entry.url))
+            .filter(|entry| !known.contains(entry.url.as_str()))
             .collect();
         if !found.is_empty() {
             merge(&mut copy.entries, found);

@@ -17,13 +17,16 @@
 
 use std::{
     collections::HashMap,
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Arc, Mutex},
 };
 
 use serde_json::Value;
 
 /// What a command came back with: its `result`, or the reason it failed.
 pub type Answer = Result<Value, String>;
+
+/// Callback invoked when a pending command receives its answer or fails.
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Something that happened in a page, as DevTools reported it.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,13 +41,13 @@ pub const SESSION_ENDED: &str = "the page went away";
 
 /// Key used for root-session events (messages carrying no top-level `sessionId`),
 /// such as events delivered directly on a per-tab CEF DevTools observer.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const ROOT_SESSION: &str = "";
 
 struct Waiting {
     sender: mpsc::Sender<Answer>,
     /// The session the command was sent in, if any.
     session: Option<String>,
+    wake: Option<WakeCallback>,
 }
 
 #[derive(Default)]
@@ -65,12 +68,25 @@ impl Router {
     /// Notes that command `id` is about to be sent, in `session` if given, and
     /// gives the receiver its answer will arrive on.
     pub fn expect(&self, id: u64, session: Option<&str>) -> mpsc::Receiver<Answer> {
+        self.expect_with_wake(id, session, None)
+    }
+
+    /// Notes that command `id` is about to be sent, in `session` if given, and
+    /// gives the receiver its answer will arrive on. Invokes `wake` (if `Some`)
+    /// right after sending the answer or failure.
+    pub fn expect_with_wake(
+        &self,
+        id: u64,
+        session: Option<&str>,
+        wake: Option<WakeCallback>,
+    ) -> mpsc::Receiver<Answer> {
         let (sender, receiver) = mpsc::channel();
         self.lock().waiting.insert(
             id,
             Waiting {
                 sender,
                 session: session.map(str::to_string),
+                wake,
             },
         );
         receiver
@@ -82,10 +98,12 @@ impl Router {
     }
 
     /// Fails a single waiting command `id` with `reason`, if it is still waiting.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn fail(&self, id: u64, reason: String) {
         if let Some(waiting) = self.lock().waiting.remove(&id) {
             waiting.sender.send(Err(reason)).ok();
+            if let Some(wake) = waiting.wake {
+                wake();
+            }
         }
     }
 
@@ -105,29 +123,41 @@ impl Router {
     /// and its streams end. For a detach this client asked for itself, which
     /// Chromium may not report as an event.
     pub fn end_session(&self, session: &str) {
-        let mut state = self.lock();
-        state.listeners.remove(session);
-        let ended: Vec<u64> = state
-            .waiting
-            .iter()
-            .filter(|(_, waiting)| waiting.session.as_deref() == Some(session))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ended {
-            if let Some(waiting) = state.waiting.remove(&id) {
-                waiting.sender.send(Err(SESSION_ENDED.to_string())).ok();
+        let ended: Vec<Waiting> = {
+            let mut state = self.lock();
+            state.listeners.remove(session);
+            let ended_ids: Vec<u64> = state
+                .waiting
+                .iter()
+                .filter(|(_, waiting)| waiting.session.as_deref() == Some(session))
+                .map(|(id, _)| *id)
+                .collect();
+            ended_ids
+                .into_iter()
+                .filter_map(|id| state.waiting.remove(&id))
+                .collect()
+        };
+        for waiting in ended {
+            waiting.sender.send(Err(SESSION_ENDED.to_string())).ok();
+            if let Some(wake) = waiting.wake {
+                wake();
             }
         }
     }
 
     /// Ends every session (root and child): fails all pending calls with
     /// [`SESSION_ENDED`] and closes all event streams.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn end_all(&self) {
-        let mut state = self.lock();
-        state.listeners.clear();
-        for (_, waiting) in state.waiting.drain() {
+        let ended: Vec<Waiting> = {
+            let mut state = self.lock();
+            state.listeners.clear();
+            state.waiting.drain().map(|(_, waiting)| waiting).collect()
+        };
+        for waiting in ended {
             waiting.sender.send(Err(SESSION_ENDED.to_string())).ok();
+            if let Some(wake) = waiting.wake {
+                wake();
+            }
         }
     }
 
@@ -174,6 +204,9 @@ impl Router {
             None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
         };
         waiting.sender.send(answer).ok();
+        if let Some(wake) = waiting.wake {
+            wake();
+        }
     }
 
     fn tell(&self, session: &str, event: Event) {
@@ -312,5 +345,44 @@ mod tests {
         let router = Router::default();
         router.handle(&json!({ "something": "else" }));
         router.handle(&json!("not even an object"));
+    }
+
+    #[test]
+    fn expect_with_wake_fires_on_answer_fail_end_session_and_end_all() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let router = Router::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let make_wake = |counter: Arc<AtomicUsize>| -> WakeCallback {
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+
+        let rx_ok = router.expect_with_wake(1, None, Some(make_wake(wakes.clone())));
+        router.handle(&json!({ "id": 1, "result": { "ok": true } }));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(rx_ok.recv_timeout(SOON).unwrap(), Ok(json!({ "ok": true })));
+
+        let rx_fail = router.expect_with_wake(2, None, Some(make_wake(wakes.clone())));
+        router.fail(2, "boom".to_string());
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(rx_fail.recv_timeout(SOON).unwrap(), Err("boom".to_string()));
+
+        let rx_sess = router.expect_with_wake(3, Some("S1"), Some(make_wake(wakes.clone())));
+        router.end_session("S1");
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            rx_sess.recv_timeout(SOON).unwrap(),
+            Err(SESSION_ENDED.to_string())
+        );
+
+        let rx_all = router.expect_with_wake(4, None, Some(make_wake(wakes.clone())));
+        router.end_all();
+        assert_eq!(wakes.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            rx_all.recv_timeout(SOON).unwrap(),
+            Err(SESSION_ENDED.to_string())
+        );
     }
 }

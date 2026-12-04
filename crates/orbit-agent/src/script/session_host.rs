@@ -21,7 +21,9 @@ use serde_json::{json, Value};
 
 use crate::{
     client::Client,
-    protocol::{code, Error, LOCK_SUFFIX, MAX_LINE, MAX_SOCKET_PATH, SOCKET_OVERRIDE},
+    protocol::{
+        code, fnv1a64, short_folder, Error, LOCK_SUFFIX, MAX_LINE, MAX_SOCKET_PATH, SOCKET_OVERRIDE,
+    },
     socket::{self, check_private_folder, connect, Listener},
 };
 
@@ -65,33 +67,6 @@ pub fn session_socket_path(orbit_socket: &Path, session_id: &str) -> PathBuf {
     own
 }
 
-#[cfg(target_os = "macos")]
-fn short_folder() -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-
-    let mut buffer = vec![0u8; 1024];
-    // SAFETY: confstr writes at most `buffer.len()` bytes into the buffer.
-    let length = unsafe {
-        libc::confstr(
-            libc::_CS_DARWIN_USER_CACHE_DIR,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-        )
-    };
-    if length < 2 || length > buffer.len() {
-        return None;
-    }
-    buffer.truncate(length - 1);
-    Some(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn short_folder() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|folder| !folder.is_empty())
-        .map(PathBuf::from)
-}
-
 /// Returns the stderr log file path corresponding to a session socket path.
 pub fn log_path_for(sock_path: &Path) -> PathBuf {
     sock_path.with_extension("log")
@@ -105,15 +80,6 @@ fn lock_path_for(sock_path: &Path) -> PathBuf {
     let mut os = sock_path.as_os_str().to_os_string();
     os.push(LOCK_SUFFIX);
     PathBuf::from(os)
-}
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 /// Runs `req` in the persistent session `session_id`, spawning the background
@@ -533,15 +499,6 @@ fn handle_connection(
 
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     match op {
-        "ping" => {
-            let _ = write_reply(&mut writer, &json!({ "ok": true }));
-            false
-        }
-        "reset" => {
-            sessions.reset(session_id);
-            let _ = write_reply(&mut writer, &json!({ "ok": true }));
-            false
-        }
         "close" => {
             let _ = write_reply(&mut writer, &json!({ "ok": true }));
             true

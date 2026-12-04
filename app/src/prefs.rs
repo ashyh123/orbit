@@ -99,11 +99,15 @@ fn is_json(bytes: &[u8]) -> bool {
 /// file's `.bak`. A JSON file that no longer parses is not the last good copy,
 /// and it does not get written over either: it is moved aside first.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_checked(path, bytes, false)
+}
+
+fn write_atomic_checked(path: &Path, bytes: &[u8], known_json: bool) -> io::Result<()> {
     let _one_at_a_time = SAVES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     match fs::read(path) {
-        Ok(old) if is_json(bytes) && !is_json(&old) => {
+        Ok(old) if !is_json(&old) && (known_json || is_json(bytes)) => {
             move_aside(path)?;
         }
         Ok(_) => {
@@ -216,7 +220,8 @@ pub fn set_aside(path: &Path) -> Option<PathBuf> {
 
 /// Saves a JSON object, saying so in the log if it cannot.
 pub fn save_object(path: &Path, map: Map<String, Value>, what: &str) {
-    if let Err(error) = write_atomic(path, Value::Object(map).to_string().as_bytes()) {
+    if let Err(error) = write_atomic_checked(path, Value::Object(map).to_string().as_bytes(), true)
+    {
         log::warn!("could not save {what}: {error}");
     }
 }
@@ -239,30 +244,40 @@ pub fn version_of(map: &Map<String, Value>) -> u64 {
 /// instead. The file then says this build's version, which is true of what is
 /// in it. If the copy cannot be made, nothing is written.
 pub fn write_versioned(path: &Path, mut map: Map<String, Value>, version: u64) -> io::Result<()> {
-    keep_newer_aside(path, version)?;
-    map.insert("version".into(), Value::from(version));
-    write_atomic(path, Value::Object(map).to_string().as_bytes())
-}
-
-/// Copies the file at `path` aside if a build newer than one that knows
-/// `known` wrote it. See [`write_versioned`].
-fn keep_newer_aside(path: &Path, known: u64) -> io::Result<()> {
-    let Some(on_disk) = fs::read(path).ok().and_then(|bytes| parse_object(&bytes)) else {
-        return Ok(());
-    };
-    let found = version_of(&on_disk);
-    if found <= known {
-        return Ok(());
+    let _one_at_a_time = SAVES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match fs::read(path) {
+        Ok(old) => {
+            if let Some(on_disk) = parse_object(&old) {
+                let found = version_of(&on_disk);
+                if found > version {
+                    let aside = sibling(path, &format!(".v{found}"));
+                    fs::copy(path, &aside)?;
+                    log::warn!(
+                        "{} is from a newer version ({found}; this build knows {version}); \
+                         a copy is kept at {} before it is saved over",
+                        path.display(),
+                        aside.display()
+                    );
+                }
+                if let Err(error) = keep_last_good(path) {
+                    log::warn!("could not keep a copy of {}: {error}", path.display());
+                }
+            } else if !is_json(&old) {
+                move_aside(path)?;
+            } else if let Err(error) = keep_last_good(path) {
+                log::warn!("could not keep a copy of {}: {error}", path.display());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            move_aside(path)?;
+        }
     }
-    let aside = sibling(path, &format!(".v{found}"));
-    fs::copy(path, &aside)?;
-    log::warn!(
-        "{} is from a newer version ({found}; this build knows {known}); \
-         a copy is kept at {} before it is saved over",
-        path.display(),
-        aside.display()
-    );
-    Ok(())
+    map.insert("version".into(), Value::from(version));
+    let bytes = Value::Object(map).to_string();
+    replace_file(path, bytes.as_bytes())
 }
 
 /// The browser's folder in Application Support, which is also Chromium's
@@ -299,7 +314,7 @@ pub fn keep_main_profile_default() {
         return;
     }
     log::warn!("Chromium had another profile as the main one; it is Default again");
-    if let Err(error) = write_atomic(&path, state.to_string().as_bytes()) {
+    if let Err(error) = write_atomic_checked(&path, state.to_string().as_bytes(), true) {
         log::error!("could not make Default the main profile: {error}");
     }
 }

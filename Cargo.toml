@@ -31,7 +31,6 @@ gpui_platform = { path = "vendor/zed/crates/gpui_platform", features = ["font-ki
 cef = "158"
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 log = "0.4"
-parking_lot = "0.12"
 sha2 = { version = "0.10", features = ["oid"] }
 
 # The bundler (cef build_util) always builds the dev profile, and unoptimized

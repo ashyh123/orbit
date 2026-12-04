@@ -31,7 +31,6 @@ fn ensure_connected(
 ) -> Result<(), Error> {
     check_cancel(cancel)?;
     cx.update(|cx| {
-        super::check_space(connection, cx)?;
         let agents = cx.global::<Agents>();
         let agent = agents
             .agents

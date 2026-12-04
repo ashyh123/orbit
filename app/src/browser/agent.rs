@@ -94,8 +94,6 @@ pub(super) struct AgentMark {
     /// True when the agent explicitly handed off for user intervention
     /// (as opposed to the user manually pressing Esc / Take over).
     needs_user: bool,
-    /// What the agent has asked the person, if it is waiting on an answer.
-    asking: Option<Asking>,
     /// The color of its arrow: each agent's window has its own, so two at
     /// work are told apart at a glance.
     color: u32,
@@ -118,7 +116,6 @@ impl AgentMark {
             doing: SharedString::default(),
             state: AgentState::Working,
             needs_user: false,
-            asking: None,
             color,
             cursor: None,
             borrowed,
@@ -305,7 +302,7 @@ impl SpaceControl {
     }
 
     pub(super) fn needs_attention(&self) -> bool {
-        self.mark.needs_user || self.mark.asking.is_some()
+        self.mark.needs_user
     }
 
     /// The agent as the idle-tab watcher sees it. `calling`: a call of its
@@ -321,28 +318,6 @@ impl SpaceControl {
             },
         }
     }
-}
-
-/// The agent wants into one of the person's spaces that asks first.
-struct Asking {
-    /// Which space, by id, to take the question back if the space closes.
-    space_id: u64,
-    /// The space's name, and why the agent wants in, in its own words.
-    space: SharedString,
-    reason: SharedString,
-    answer: Option<futures::channel::oneshot::Sender<Grant>>,
-    /// When the card came up. Until it has been up a moment, a press on a
-    /// button that lets the agent in is taken for one meant for whatever
-    /// was there before, and does nothing (`meeting::allow_is_ready`).
-    seen: Instant,
-}
-
-/// What the person says to an agent that wants into a space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Grant {
-    Once,
-    Always,
-    No,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -722,24 +697,6 @@ impl BrowserWindow {
         }
     }
 
-    /// Any pending space-access prompt in this window, across all controlled
-    /// Spaces and `links.agent`. Returns `(owning_space_id, mark, asking)`.
-    fn any_agent_asking(&self) -> Option<(Option<u64>, &AgentMark, &Asking)> {
-        if let Some(mark) = self.links.agent.as_ref() {
-            if let Some(asking) = mark.asking.as_ref() {
-                return Some((None, mark, asking));
-            }
-        }
-        for space in &self.spaces {
-            if let Some(control) = space.control.as_ref() {
-                if let Some(asking) = control.mark.asking.as_ref() {
-                    return Some((Some(space.id), &control.mark, asking));
-                }
-            }
-        }
-        None
-    }
-
     /// Creates a new task `Space` inside this `BrowserWindow` without switching
     /// the user's currently viewed Space. Defaults to `AgentProfileMode::Ephemeral`
     /// (fresh per-space `EphemeralStore` so sessions never leak cookies/storage)
@@ -911,16 +868,19 @@ impl BrowserWindow {
             control.connection = 0;
             control.mark.cursor = None;
             control.mark.driving.set(false);
-            if let Some(answer) = control
-                .mark
-                .asking
-                .take()
-                .and_then(|mut asking| asking.answer.take())
-            {
-                answer.send(Grant::No).ok();
-            }
             cx.notify();
         }
+        if !self.has_active_agent_space() {
+            self.evict_spare_agent_tab(cx);
+        }
+    }
+
+    /// Whether the window still has at least one Space with an active agent
+    /// connection (`connection != 0`).
+    pub(super) fn has_active_agent_space(&self) -> bool {
+        self.spaces
+            .iter()
+            .any(|space| space.control.as_ref().is_some_and(|c| c.connection != 0))
     }
 
     /// Reclaims an existing agent-controlled task space for a new connection,
@@ -1013,63 +973,6 @@ impl BrowserWindow {
         true
     }
 
-    /// Prompts the user inline to allow `agent_name` to claim `space_id`.
-    /// Attaches a pending `SpaceControl` in `TakenOver` state with `asking: Some(...)`;
-    /// if declined via `agent_is_told_for`, `space.control` is cleared back to `None`.
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) fn ask_claim_space(
-        &mut self,
-        space_id: u64,
-        connection: u64,
-        agent_name: String,
-        space_name: String,
-        reason: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<futures::channel::oneshot::Receiver<Grant>> {
-        let idx = self.spaces.iter().position(|space| space.id == space_id)?;
-        if self.spaces[idx].control.is_some() {
-            return None;
-        }
-        if !crate::settings::current().agents_quiet {
-            crate::window_chrome::show_in_front_quietly(window, cx);
-        }
-        let (tx, rx) = futures::channel::oneshot::channel();
-        let active_tab = if self.space().id == space_id {
-            self.active
-        } else {
-            self.spaces[idx].last_active
-        };
-        let default_profile = self.spaces[idx].profile.clone();
-        self.spaces[idx].control = Some(SpaceControl {
-            connection,
-            last_call: Instant::now(),
-            created_for_task: false,
-            mark: AgentMark {
-                state: AgentState::TakenOver,
-                asking: Some(Asking {
-                    space_id,
-                    space: space_name.into(),
-                    reason: reason.into(),
-                    answer: Some(tx),
-                    seen: Instant::now(),
-                }),
-                driving: Rc::new(Cell::new(false)),
-                ..AgentMark::new(agent_name, true, next_arrow_color())
-            },
-            active_tab,
-            bound_space: None,
-            stashed_tabs: HashMap::new(),
-            profile_mode: AgentProfileMode::Persistent,
-            ephemeral_store: None,
-            temp_profile_dir: None,
-            default_profile,
-            allowed_domains: None,
-        });
-        cx.notify();
-        Some(rx)
-    }
-
     /// Finishes agent control over `space_id` with default delivery options.
     pub(crate) fn finish_agent_space(
         &mut self,
@@ -1123,14 +1026,6 @@ impl BrowserWindow {
 
         if let Some(mut overlay) = control.mark.overlay.take() {
             overlay.detach();
-        }
-        if let Some(answer) = control
-            .mark
-            .asking
-            .take()
-            .and_then(|mut asking| asking.answer.take())
-        {
-            answer.send(Grant::No).ok();
         }
 
         let mut tabs_to_drop: Vec<Tab> = Vec::new();
@@ -1214,6 +1109,9 @@ impl BrowserWindow {
             if notify_agent_closed {
                 cx.defer(move |cx| crate::agent::on_agent_space_closed(connection, cx));
             }
+            if !self.has_active_agent_space() {
+                self.evict_spare_agent_tab(cx);
+            }
             cx.notify();
             return FinishOutcome {
                 destroyed: true,
@@ -1284,6 +1182,9 @@ impl BrowserWindow {
         self.save_spaces(cx);
         if notify_agent_closed {
             cx.defer(move |cx| crate::agent::on_agent_space_closed(connection, cx));
+        }
+        if !self.has_active_agent_space() {
+            self.evict_spare_agent_tab(cx);
         }
         cx.notify();
         FinishOutcome {
@@ -1416,13 +1317,114 @@ impl BrowserWindow {
             control.mark.cursor = None;
         }
         self.spaces[idx].last_active = Some(id);
-        self.load_osr_tab_when_ready(id, window, cx);
+        let tab_profile = self
+            .all_tabs()
+            .find(|t| t.id == id)
+            .and_then(|t| t.profile.clone());
+        let eligible = !self.is_private()
+            && self.spaces[idx].control.as_ref().is_some_and(|control| {
+                profiles::is_spare_tab_eligible(
+                    false,
+                    &control.profile_mode,
+                    tab_profile.as_deref(),
+                )
+            });
+        let target_profile = profiles::spare_profile_key(tab_profile.as_deref());
+        let claimed = if eligible
+            && self
+                .idle
+                .spare_agent_tab
+                .as_ref()
+                .is_some_and(|spare| spare.profile == target_profile)
+        {
+            self.idle.spare_agent_tab.take()
+        } else {
+            None
+        };
+        if let Some(spare) = claimed {
+            let webview = spare.webview;
+            webview
+                .read(cx)
+                .set_adblock_enabled(self.effective_space_adblock(sid));
+            let filter = self.agent_nav_filter_for_tab(id);
+            webview.read(cx).set_navigation_filter(filter);
+            Self::watch_webview(id, &webview, window, cx);
+            if let Some(tab) = self.tab_mut(id) {
+                tab.webview = Some(webview.clone());
+            }
+            webview.read(cx).load_url(url);
+        } else {
+            self.load_osr_tab_when_ready(id, window, cx);
+        }
         if self.should_follow_agent_tab(idx, window) {
             self.activate(id, window, cx);
         } else {
             cx.notify();
         }
+        // Spare tab pre-warming is disabled: spawning an extra `about:blank` CEF
+        // renderer per `agent_open` accumulates renderer RSS across cycles.
+        let _ = eligible;
         Some(id)
+    }
+
+    /// Schedules a debounced (500ms) async task to pre-warm one `about:blank`
+    /// OSR `Webview` for `profile` if the window still has an active agent
+    /// Space and no spare tab is currently cached.
+    #[allow(dead_code)]
+    fn schedule_spare_agent_tab_warmup(
+        &mut self,
+        profile: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_private()
+            || !self.has_active_agent_space()
+            || self.idle.spare_agent_tab.is_some()
+        {
+            return;
+        }
+        let target_profile = profiles::spare_profile_key(profile.as_deref());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.idle.spare_warm_task = None;
+                if this.is_private()
+                    || !this.has_active_agent_space()
+                    || this.idle.spare_agent_tab.is_some()
+                {
+                    return;
+                }
+                this.start_extensions_for(profile.as_deref(), cx);
+                let profile_path = profile.as_deref().and_then(profiles::folder);
+                if let Some(path) = &profile_path {
+                    if !gpui_cef::profile_ready(path) {
+                        return;
+                    }
+                }
+                let options = gpui_cef::WebviewOptions {
+                    hidden: false,
+                    windowed: false,
+                    engine: gpui_cef::Engine::Chromium,
+                    ephemeral: false,
+                    ephemeral_store: None,
+                    profile: profile_path,
+                    context_menu: Some(super::page_ui::context_menu),
+                    initial_bounds: Some(this.agent_osr_bounds(window)),
+                    eager_agent_bridge: true,
+                    ..Self::page_options("about:blank")
+                };
+                let webview = cx.new(|cx| Webview::new(window, cx, options));
+                this.idle.spare_agent_tab = Some(super::idle::SpareAgentTab {
+                    profile: target_profile,
+                    webview,
+                    created_at: Instant::now(),
+                });
+            })
+            .ok();
+        });
+        self.idle.spare_warm_task = Some(task);
     }
 
     /// Holds the agent's own tabs in `space_id` to `allowed` (`None` lets
@@ -1673,6 +1675,7 @@ impl BrowserWindow {
             return self.page_of(tab);
         }
         if let Some(page) = self.page_of(tab) {
+            page.read(cx).unfreeze();
             return Some(page);
         }
         self.load_osr_tab_when_ready(tab, window, cx)
@@ -1690,6 +1693,7 @@ impl BrowserWindow {
         let Some(sid) = space_id else {
             self.index_of(tab)?;
             if let Some(page) = self.page_of(tab) {
+                page.read(cx).unfreeze();
                 return Some(page);
             }
             self.activate(tab, window, cx);
@@ -1708,6 +1712,7 @@ impl BrowserWindow {
             return None;
         }
         if let Some(page) = self.page_of(tab) {
+            page.read(cx).unfreeze();
             return Some(page);
         }
         self.load_osr_tab_when_ready(tab, window, cx)
@@ -1807,7 +1812,6 @@ impl BrowserWindow {
         }
         if let Some(agent) = &mut self.links.agent {
             agent.cursor = None;
-            agent.asking = None;
             agent.set_state(AgentState::Finished);
             if let Some(mut overlay) = agent.overlay.take() {
                 overlay.detach();
@@ -1839,36 +1843,6 @@ impl BrowserWindow {
         }
     }
 
-    /// The space ID of a pending space-access prompt for this agent, if any.
-    pub(crate) fn agent_asking_space_id(&self, space_id: Option<u64>) -> Option<u64> {
-        self.agent_mark_for(space_id)?
-            .asking
-            .as_ref()
-            .map(|asking| asking.space_id)
-    }
-
-    /// Dev-only helper: resolves a pending space-access prompt by sending
-    /// `grant` directly through its `oneshot::Sender`.
-    pub(crate) fn dev_answer_agent_ask(
-        &mut self,
-        space_id: Option<u64>,
-        grant: Grant,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(mut asking) = self
-            .agent_mark_for_mut(space_id)
-            .and_then(|agent| agent.asking.take())
-        else {
-            return false;
-        };
-        let sent = asking
-            .answer
-            .take()
-            .is_some_and(|answer| answer.send(grant).is_ok());
-        cx.notify();
-        sent
-    }
-
     // The person's spaces
 
     /// Which of the person's spaces the agent is in: `None` in the Agents space.
@@ -1896,18 +1870,11 @@ impl BrowserWindow {
     }
 
     /// Detaches an agent from this borrowed human window without closing the
-    /// window or any of its tabs. Any pending consent prompt is declined.
+    /// window or any of its tabs.
     pub(crate) fn agent_detach_borrowed(&mut self, cx: &mut Context<Self>) {
         if let Some(mut agent) = self.links.agent.take() {
             if let Some(mut overlay) = agent.overlay.take() {
                 overlay.detach();
-            }
-            if let Some(answer) = agent
-                .asking
-                .take()
-                .and_then(|mut asking| asking.answer.take())
-            {
-                answer.send(Grant::No).ok();
             }
         }
         cx.notify();
@@ -2054,317 +2021,6 @@ impl BrowserWindow {
         cx.notify();
     }
 
-    /// One of the person's spaces is closed to this agent now: its tabs in
-    /// it close, and the agent goes back to the Agents space if it was in it.
-    pub(crate) fn agent_leaves_space(
-        &mut self,
-        space_id: Option<u64>,
-        space: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if let Some(sid) = space_id {
-            let Some(idx) = self.space_index_of(sid) else {
-                return false;
-            };
-            let was_in = self.spaces[idx]
-                .control
-                .as_ref()
-                .and_then(|c| c.bound_space.as_ref())
-                .is_some_and(|b| b.id == space);
-            let mut closing_tabs: Vec<Tab> = Vec::new();
-            if let Some(control) = self.spaces[idx].control.as_mut() {
-                if let Some((mut stashed, _)) = control.stashed_tabs.remove(&Some(space)) {
-                    closing_tabs.append(&mut stashed);
-                }
-            }
-            if was_in {
-                closing_tabs.append(&mut self.spaces[idx].tabs);
-                let (agents_tabs, agents_active) = self.spaces[idx]
-                    .control
-                    .as_mut()
-                    .and_then(|c| c.stashed_tabs.remove(&None))
-                    .unwrap_or_else(|| (Vec::new(), None));
-                let default_profile = self.spaces[idx]
-                    .control
-                    .as_ref()
-                    .and_then(|c| c.default_profile.clone());
-                self.spaces[idx].tabs = agents_tabs;
-                self.spaces[idx].profile = default_profile;
-                self.spaces[idx].last_active = agents_active;
-                if let Some(control) = self.spaces[idx].control.as_mut() {
-                    control.bound_space = None;
-                    control.active_tab = agents_active;
-                    control.mark.cursor = None;
-                }
-            }
-            let had_tabs = !closing_tabs.is_empty();
-            self.discard_agent_tabs(closing_tabs, cx);
-            if was_in && self.current == idx {
-                self.close_find(window, cx);
-                if let Some(tab_id) = self.spaces[idx].last_active {
-                    self.activate(tab_id, window, cx);
-                }
-                self.sync_current_takeover_overlay(window, cx);
-            }
-            if was_in || had_tabs {
-                cx.notify();
-            }
-            return was_in;
-        }
-        // Never the Agents space, which is the first.
-        let Some(index) = self
-            .spaces
-            .iter()
-            .skip(1)
-            .position(|kept| kept.id == space)
-            .map(|index| index + 1)
-        else {
-            return false;
-        };
-        let was_in = self.current == index;
-        if was_in {
-            self.agent_cursor_goes(None);
-            self.enter_space(0, None, window, cx);
-        }
-        let closing: Vec<u64> = self.spaces[index]
-            .tabs
-            .iter()
-            .chain(&self.spaces[index].favorites)
-            .map(|tab| {
-                release_agent_hold(tab, false, cx);
-                tab.id
-            })
-            .collect();
-        for tab in closing {
-            self.remove_tab(tab, window, cx);
-        }
-        // Gone from the list too, so that nothing, not even a shortcut
-        // pressed in the window, takes it back there.
-        if self.current != index {
-            self.spaces.remove(index);
-            if self.current > index {
-                self.current -= 1;
-            }
-        }
-        cx.notify();
-        was_in
-    }
-
-    /// Asks the person whether the agent may go into a space. What they press
-    /// comes back on the channel; a question that is replaced or dropped
-    /// answers nothing, which is a no.
-    #[allow(dead_code)]
-    pub(crate) fn agent_asks(
-        &mut self,
-        owner_space_id: Option<u64>,
-        space_id: u64,
-        space: String,
-        reason: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<futures::channel::oneshot::Receiver<Grant>> {
-        // A question for the person is the one thing an agent's window
-        // comes forward for: behind theirs, it would wait unseen. But it
-        // does not take the keyboard or bring Orbit forward, so what the
-        // person was typing elsewhere goes on going there.
-        if !crate::settings::current().agents_quiet {
-            crate::window_chrome::show_in_front_quietly(window, cx);
-        }
-        let agent = self.agent_mark_for_mut(owner_space_id)?;
-        let (answer, heard) = futures::channel::oneshot::channel();
-        agent.asking = Some(Asking {
-            space_id,
-            space: space.into(),
-            reason: reason.into(),
-            answer: Some(answer),
-            seen: Instant::now(),
-        });
-        cx.notify();
-        Some(heard)
-    }
-
-    /// Tells the agent whether it may go into a space.
-    fn agent_is_told_for(
-        &mut self,
-        owner_space_id: Option<u64>,
-        grant: Grant,
-        cx: &mut Context<Self>,
-    ) {
-        // A yes only once the card has been up long enough to have been
-        // read: a click meant for the page under it lands on nothing.
-        let ready = self
-            .agent_mark_for(owner_space_id)
-            .and_then(|agent| agent.asking.as_ref())
-            .is_some_and(|asking| {
-                super::meeting::allow_is_ready(Some(asking.seen), Instant::now())
-            });
-        if grant != Grant::No && !ready {
-            return;
-        }
-        let asking = self
-            .agent_mark_for_mut(owner_space_id)
-            .and_then(|agent| agent.asking.take());
-        if let Some(answer) = asking.and_then(|mut asking| asking.answer.take()) {
-            answer.send(grant).ok();
-        }
-        if grant == Grant::No {
-            if let Some(sid) = owner_space_id {
-                if let Some(idx) = self.space_index_of(sid) {
-                    if self.spaces[idx].control.as_ref().is_some_and(|c| {
-                        !c.created_for_task && c.mark.state == AgentState::TakenOver
-                    }) {
-                        self.spaces[idx].control = None;
-                    }
-                }
-            } else if self.is_borrowed_by_agent()
-                && self
-                    .links
-                    .agent
-                    .as_ref()
-                    .is_some_and(|a| a.state == AgentState::TakenOver)
-            {
-                self.links.agent = None;
-            }
-        }
-        cx.notify();
-    }
-
-    fn render_agent_question_card(
-        &self,
-        owner_space_id: Option<u64>,
-        agent: &AgentMark,
-        asking: &Asking,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let answer = |id: &'static str, label: &'static str, grant: Grant, strong: bool| {
-            let button = match strong {
-                true => div()
-                    .bg(rgba(colors().accent))
-                    .text_color(rgba(colors().on_accent)),
-                false => glass(div()).text_color(rgba(colors().text)),
-            };
-            button
-                .id(id)
-                .flex_none()
-                .flex()
-                .items_center()
-                .h(px(30.))
-                .px(px(12.))
-                .rounded(px(10.))
-                .text_sm()
-                .cursor_pointer()
-                .hover(|button| button.opacity(0.85))
-                .child(label)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.agent_is_told_for(owner_space_id, grant, cx)
-                    }),
-                )
-        };
-        // Solid, where glass would let the page's own words through under
-        // a question that has to be read.
-        crate::style::floating_glass()
-            .bg(rgba(colors().menu))
-            .w(px(440.))
-            .p_4()
-            .rounded(px(14.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .occlude()
-            .child(div().font_weight(FontWeight::MEDIUM).child(format!(
-                "{} wants to use your {} space",
-                agent.name, asking.space
-            )))
-            .when(!asking.reason.is_empty(), |card| {
-                card.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgba(colors().text_dim))
-                        .child(format!("It says: \u{201c}{}\u{201d}", asking.reason)),
-                )
-            })
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgba(colors().text_dim))
-                    .child("There it is signed in as you are, on every site you are signed in to."),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .pt_2()
-                    // Always allow, which lasts, is the plainest of the
-                    // three, and the furthest from where the eye lands.
-                    .child(answer(
-                        "agent-grant-always",
-                        "Always allow",
-                        Grant::Always,
-                        false,
-                    ))
-                    .child(answer(
-                        "agent-grant-no",
-                        "Don\u{2019}t allow",
-                        Grant::No,
-                        false,
-                    ))
-                    .child(answer("agent-grant-once", "Allow once", Grant::Once, true)),
-            )
-    }
-
-    /// Inline consent card in the top flex column for normal windows (both
-    /// borrowed `take_over` and in-window ephemeral Agent Spaces), so native
-    /// `NSView` webviews never occlude the prompt regardless of which space
-    /// the user is currently viewing.
-    pub(super) fn render_agent_question_inline(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.is_agent() {
-            return None;
-        }
-        let (owner_space_id, agent, asking) = self.any_agent_asking()?;
-        let card = self.render_agent_question_card(owner_space_id, agent, asking, cx);
-        Some(
-            div()
-                .flex_none()
-                .w_full()
-                .px(px(12.))
-                .py(px(8.))
-                .flex()
-                .justify_center()
-                .child(card)
-                .into_any_element(),
-        )
-    }
-
-    /// Floating consent card for fallback standalone agent windows only.
-    pub(super) fn render_agent_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.is_agent() {
-            return None;
-        }
-        let agent = self.links.agent.as_ref()?;
-        let asking = agent.asking.as_ref()?;
-        let card = self.render_agent_question_card(None, agent, asking, cx);
-        Some(
-            div()
-                .absolute()
-                // Under the strip, over the page.
-                .top(px(TITLEBAR_HEIGHT + 16.))
-                .left_0()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(card)
-                .into_any_element(),
-        )
-    }
-
     // What the person sees of the agent
 
     /// Says in the strip what the agent is doing.
@@ -2380,27 +2036,6 @@ impl BrowserWindow {
                 cx.notify();
             }
         }
-    }
-
-    /// No-op hook retained for `crate::agent::tools` call accounting now that
-    /// the distracting side console panel has been removed.
-    pub(crate) fn agent_asked(
-        &mut self,
-        space_id: Option<u64>,
-        _asked: impl Into<SharedString>,
-        _cx: &mut Context<Self>,
-    ) -> Option<u64> {
-        self.agent_mark_for(space_id).map(|_| 0)
-    }
-
-    /// No-op hook retained for `crate::agent::tools` call accounting.
-    pub(crate) fn agent_answered(
-        &mut self,
-        _number: u64,
-        _answer: Result<SharedString, SharedString>,
-        _took: Duration,
-        _cx: &mut Context<Self>,
-    ) {
     }
 
     /// The dot color and calm status label shown in the bottom control dock.
@@ -2838,9 +2473,6 @@ impl BrowserWindow {
         let Some(agent) = self.active_space_agent() else {
             return content;
         };
-        if agent.asking.is_some() {
-            return content;
-        }
         let inner = div()
             .size_full()
             .rounded(px(9.))
@@ -2934,9 +2566,6 @@ impl BrowserWindow {
     /// native CEF views never occlude it.
     pub(super) fn render_agent_dock(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let agent = self.active_space_agent()?;
-        if agent.asking.is_some() {
-            return None;
-        }
         let current_control_close = self.spaces.get(self.current).and_then(|space| {
             let control = space.control.as_ref()?;
             if control.created_for_task {
@@ -3814,7 +3443,6 @@ mod tests {
             doing: SharedString::default(),
             state,
             needs_user,
-            asking: None,
             color: ARROW_COLORS[0],
             cursor: None,
             borrowed,
@@ -4136,5 +3764,12 @@ mod tests {
         assert!(!space_is_persisted(true, false, true));
         assert!(!space_is_persisted(false, true, true));
         assert!(!space_is_persisted(true, true, true));
+    }
+
+    #[test]
+    fn idle_tabs_starts_with_zero_spare_tabs() {
+        let idle = super::super::idle::IdleTabs::default();
+        assert!(idle.spare_agent_tab.is_none());
+        assert!(idle.spare_warm_task.is_none());
     }
 }

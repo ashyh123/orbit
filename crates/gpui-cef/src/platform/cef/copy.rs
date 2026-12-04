@@ -26,10 +26,12 @@ use foreign_types::ForeignTypeRef;
 pub(crate) struct SurfaceCopier {
     queue: metal::CommandQueue,
     texture_cache: CVMetalTextureCache,
-    /// Our buffers, for one frame size at a time. Replaced when the size
+    /// Our buffers, for one frame size at a time (split between main view and
+    /// popup so a popup never clobbers the view pool). Replaced when the size
     /// changes; buffers still on screen keep their surfaces alive until gpui
     /// lets go of them.
-    pool: Option<((usize, usize), CVPixelBufferPool)>,
+    view_pool: Option<((usize, usize), CVPixelBufferPool)>,
+    popup_pool: Option<((usize, usize), CVPixelBufferPool)>,
 }
 
 impl SurfaceCopier {
@@ -41,16 +43,21 @@ impl SurfaceCopier {
         Ok(Self {
             queue,
             texture_cache,
-            pool: None,
+            view_pool: None,
+            popup_pool: None,
         })
     }
 
     /// Copies a BGRA frame into a buffer of our own. Blocks until the GPU has
     /// finished, so CEF can reuse `source` as soon as this returns.
-    pub(crate) fn copy(&mut self, source: &CVPixelBuffer) -> Result<CVPixelBuffer, String> {
+    pub(crate) fn copy(
+        &mut self,
+        source: &CVPixelBuffer,
+        is_popup: bool,
+    ) -> Result<CVPixelBuffer, String> {
         let (width, height) = (source.get_width(), source.get_height());
         let target = self
-            .pool_for(width, height)?
+            .pool_for(width, height, is_popup)?
             .create_pixel_buffer()
             .map_err(|status| format!("CVPixelBufferPoolCreatePixelBuffer failed: {status}"))?;
 
@@ -103,8 +110,18 @@ impl SurfaceCopier {
         Ok(target)
     }
 
-    fn pool_for(&mut self, width: usize, height: usize) -> Result<&CVPixelBufferPool, String> {
-        if self.pool.as_ref().map(|(size, _)| *size) != Some((width, height)) {
+    fn pool_for(
+        &mut self,
+        width: usize,
+        height: usize,
+        is_popup: bool,
+    ) -> Result<&CVPixelBufferPool, String> {
+        let slot = if is_popup {
+            &mut self.popup_pool
+        } else {
+            &mut self.view_pool
+        };
+        if slot.as_ref().map(|(size, _)| *size) != Some((width, height)) {
             let number = |value: i64| CFNumber::from(value).as_CFType();
             let attributes: CFDictionary<CFString, CFType> = CFDictionary::from_CFType_pairs(&[
                 (
@@ -125,8 +142,8 @@ impl SurfaceCopier {
             ]);
             let pool = CVPixelBufferPool::new(None, Some(&attributes))
                 .map_err(|status| format!("CVPixelBufferPoolCreate failed: {status}"))?;
-            self.pool = Some(((width, height), pool));
+            *slot = Some(((width, height), pool));
         }
-        Ok(&self.pool.as_ref().expect("set above").1)
+        Ok(&slot.as_ref().expect("set above").1)
     }
 }

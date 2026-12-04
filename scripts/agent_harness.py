@@ -8,10 +8,11 @@ persistent `orbit mcp` (newline-delimited JSON-RPC 2.0) against local
 deterministic fixtures from `scripts/agent_fixtures.py`.
 
 Usage:
-    python3 scripts/agent_harness.py --mode verify --profile quick
-    python3 scripts/agent_harness.py --mode verify --live
-    python3 scripts/agent_harness.py --mode verify --list
-    python3 scripts/agent_harness.py --mode verify --compare baseline.json
+    python3 scripts/agent_harness.py
+    python3 scripts/agent_harness.py --live
+    python3 scripts/agent_harness.py --leak
+    python3 scripts/agent_harness.py --list
+    python3 scripts/agent_harness.py --compare baseline.json
 """
 
 from __future__ import annotations
@@ -25,8 +26,9 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from agent_harness_pkg import (  # noqa: E402
+    CHECKS,
     DEFAULT_BUNDLE,
-    VERIFY_SUITES,
+    LEAK_CHECKS,
     CheckFailed,
     CliClient,
     CliError,
@@ -40,7 +42,6 @@ from agent_harness_pkg import (  # noqa: E402
     ensure_tab,
     find_ref,
     format_compare_table,
-    parse_suite_selection,
     parse_tab_id,
     percentile,
     run_verify,
@@ -51,40 +52,38 @@ from agent_harness_pkg import (  # noqa: E402
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Orbit Agent E2E verification harness")
-    parser.add_argument("--mode", choices=["verify"], default="verify")
     parser.add_argument("--bundle", type=pathlib.Path, default=DEFAULT_BUNDLE)
     parser.add_argument("--out", type=str, default=None)
     parser.add_argument("--keep-scratch", action="store_true")
     parser.add_argument("--verbose", action="store_true")
-    # Verify selection flags
+    # Check selection flags
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--only", action="append", default=[])
     parser.add_argument("--skip", action="append", default=[])
+    # Run mode flags
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--leak", action="store_true")
+    parser.add_argument("--max-rss-growth-mb", type=float, default=150.0)
     # Baseline comparison flags
     parser.add_argument("--compare", type=str, default=None)
     parser.add_argument("--regression-pct", type=float, default=20.0)
-    # Verify mode flags
-    parser.add_argument("--profile", choices=["quick", "full"], default="quick")
-    parser.add_argument("--live", action="store_true")
-    parser.add_argument("--suite", type=str, default=None)
-    parser.add_argument("--max-rss-growth-mb", type=float, default=150.0)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    return run_verify(args)
+    return run_verify(parse_args(argv))
 
 
 __all__ = [
+    "CHECKS",
     "CheckFailed",
     "CliClient",
     "CliError",
     "DEFAULT_BUNDLE",
     "HarnessError",
+    "LEAK_CHECKS",
     "McpClient",
     "OrbitAppRunner",
-    "VERIFY_SUITES",
     "analyze_jpeg_header",
     "analyze_png_rgb",
     "compare_benchmarks",
@@ -94,7 +93,6 @@ __all__ = [
     "format_compare_table",
     "main",
     "parse_args",
-    "parse_suite_selection",
     "parse_tab_id",
     "percentile",
     "run_verify",

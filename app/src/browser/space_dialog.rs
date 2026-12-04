@@ -2296,22 +2296,6 @@ impl BrowserWindow {
         self.open_tab(home_url(), window, cx);
     }
 
-    /// Dev tool: has a popover out, to look at. ORBIT_DEV_NEW_SPACE=icons
-    /// or =colors, and ORBIT_DEV_SPACE_EDITOR the same.
-    pub(super) fn dev_open_space_popover(&mut self, back: Option<Back>, cx: &mut Context<Self>) {
-        if let Some(open) = &self.space_dialog {
-            open.window
-                .update(cx, |dialog, _, cx| match back {
-                    Some(back) => dialog.turn_to(back, cx),
-                    None => {
-                        dialog.popover = Some(Popover::Icons);
-                        cx.notify();
-                    }
-                })
-                .ok();
-        }
-    }
-
     /// Dev tool: fills the dialog in and confirms it immediately without
     /// the demo sleep. Idempotent when the dialog is already answered.
     pub(super) fn dev_answer_space_dialog_now(&mut self, cx: &mut Context<Self>) {
@@ -2327,34 +2311,6 @@ impl BrowserWindow {
                 dialog.confirm(cx);
             })
             .ok();
-    }
-
-    /// Dev tool: fills the dialog in and answers it, as someone would, to
-    /// check that a space comes of it. ORBIT_DEV_NEW_SPACE=create.
-    pub(super) fn dev_answer_space_dialog(&mut self, cx: &mut Context<Self>) {
-        let Some(window) = self.space_dialog.as_ref().map(|open| open.window) else {
-            return;
-        };
-        cx.spawn(async move |_, cx| {
-            let pause = Duration::from_millis(1500);
-            cx.background_executor().timer(pause).await;
-            window
-                .update(cx, |dialog, _, cx| {
-                    if !dialog.done {
-                        dialog.fill_dev_defaults(cx);
-                    }
-                })
-                .ok();
-            cx.background_executor().timer(pause).await;
-            window
-                .update(cx, |dialog, _, cx| {
-                    if !dialog.done {
-                        dialog.confirm(cx);
-                    }
-                })
-                .ok();
-        })
-        .detach();
     }
 }
 

@@ -147,6 +147,20 @@
     return __orbit_cwd();
   };
 
+  function _skill(op, args) {
+    const raw = __orbit_skill(op, JSON.stringify(args ?? {}));
+    let res;
+    try {
+      res = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`skill.${op} returned invalid JSON: ${err}`);
+    }
+    if (!res || !res.ok) {
+      throw new Error((res && res.error) ? String(res.error) : `skill.${op} failed`);
+    }
+    return res.value;
+  }
+
   // --- Base64 polyfills (atob / btoa) ---
   const _B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const _B64_LOOKUP = new Uint8Array(128);
@@ -703,6 +717,10 @@
     );
   }
 
+  function _targetArg(key) {
+    return _isLocator(key) ? { locator: key } : { ref: _normRef(key) };
+  }
+
   function _tryJson(text) {
     try {
       return JSON.parse(text);
@@ -774,8 +792,56 @@
       return _call("type", { tab: this.id, ...opts, ref: _normRef(target), text: String(text) });
     }
 
-    fill(target, text, opts = {}) {
-      return this.type(target, text, { clear: true, ...opts });
+    fill(targetOrFields, textOrOpts, opts = {}) {
+      if (typeof targetOrFields === "object" && targetOrFields !== null && !Array.isArray(targetOrFields)) {
+        const callOpts = textOrOpts ?? {};
+        const steps = [];
+        for (const [key, val] of Object.entries(targetOrFields)) {
+          if (Array.isArray(val)) {
+            steps.push({ tool: "select", args: { tab: this.id, ..._targetArg(key), values: val.map(String) } });
+          } else {
+            steps.push({
+              tool: "type",
+              args: {
+                tab: this.id,
+                ..._targetArg(key),
+                text: String(val),
+                clear: true,
+                ...(callOpts.mode ? { mode: callOpts.mode } : {}),
+              },
+            });
+          }
+        }
+        if (callOpts.submit !== undefined && callOpts.submit !== null) {
+          steps.push({
+            tool: "click",
+            args: {
+              tab: this.id,
+              ..._targetArg(callOpts.submit),
+              ...(callOpts.submitMode || callOpts.mode ? { mode: callOpts.submitMode ?? callOpts.mode } : {}),
+            },
+          });
+        }
+        return _call("batch", {
+          steps,
+          ...(callOpts.stop_on_error !== undefined ? { stop_on_error: callOpts.stop_on_error } : {}),
+          ...(callOpts.then_snapshot !== undefined ? { then_snapshot: callOpts.then_snapshot } : {}),
+          ...(callOpts.mode ? { mode: callOpts.mode } : {}),
+        });
+      }
+      return this.type(targetOrFields, textOrOpts, { clear: true, ...opts });
+    }
+
+    batch(steps, opts = {}) {
+      const list = Array.isArray(steps) ? steps : [];
+      const normalized = list.map((step) => {
+        if (!step || typeof step !== "object") return step;
+        const args = (step.args && typeof step.args === "object")
+          ? (step.args.tab === undefined ? { tab: this.id, ...step.args } : step.args)
+          : { tab: this.id };
+        return { ...step, args };
+      });
+      return _call("batch", { steps: normalized, ...opts });
     }
 
     select(target, values, opts = {}) {
@@ -980,6 +1046,12 @@
       return this.wait(params);
     }
 
+    watch(conditions, opts = {}) {
+      const list = Array.isArray(conditions) ? conditions : [conditions];
+      const extra = typeof opts === "number" ? { timeout_ms: opts } : (opts ?? {});
+      return _call("wait", { tab: this.id, for: "watch", conditions: list, ...extra });
+    }
+
     async eval(fnOrExpr, arg, timeoutMs) {
       let expression;
       if (typeof fnOrExpr === "function") {
@@ -1004,6 +1076,11 @@
       return _call("fetch", { tab: this.id, url: String(url), ...opts });
     }
 
+    fetchAll(requests, opts = {}) {
+      const list = Array.isArray(requests) ? requests : [requests];
+      return _call("fetch", { tab: this.id, requests: list, ...opts });
+    }
+
     screenshot(opts = {}) {
       const params = { tab: this.id, ...opts };
       if (params.ref !== undefined) params.ref = _normRef(params.ref);
@@ -1016,6 +1093,11 @@
 
     network(opts = {}) {
       return _call("network", { tab: this.id, ...opts });
+    }
+
+    apis(opts = {}) {
+      const params = typeof opts === "string" ? { filter: opts } : (opts ?? {});
+      return _call("network", { tab: this.id, action: "apis", ...params });
     }
 
     networkBody(requestId) {
@@ -1110,6 +1192,21 @@
 
     findRefs(snap, query) {
       return globalThis.findRefs(snap, query);
+    }
+
+    get webmcp() {
+      const page = this;
+      return {
+        list() {
+          return page.eval(
+            "(()=>{const mc=navigator.modelContext||document.modelContext;if(!mc)return{available:false,tools:[]};const t=typeof mc.getTools==='function'?mc.getTools():(mc.tools||[]);return{available:true,tools:Array.from(t,x=>({name:x.name,description:x.description||'',inputSchema:x.inputSchema||null}))}})()"
+          );
+        },
+        call(name, args = {}) {
+          const expr = `((n,a)=>{const mc=navigator.modelContext||document.modelContext;if(!mc)throw new Error('WebMCP modelContext not available');if(typeof mc.callTool==='function')return mc.callTool(n,a);const t=(typeof mc.getTools==='function'?mc.getTools():(mc.tools||[])).find(x=>x.name===n);if(!t||typeof t.execute!=='function')throw new Error('WebMCP tool not found: '+n);return t.execute(a)})(${JSON.stringify(String(name))},${JSON.stringify(args ?? {})})`;
+          return page.eval(expr);
+        },
+      };
     }
   }
   globalThis.Page = Page;
@@ -1254,6 +1351,31 @@
         params.summary = String(summaryOrOpts);
       }
       return _call("release", params);
+    },
+
+    async skill(name, params = {}) {
+      const loaded = _skill("load", { name: String(name) });
+      const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+      const fn = new AsyncFunction("params", "orbit", loaded.code);
+      return await fn(params ?? {}, globalThis.orbit);
+    },
+
+    skills: {
+      list() {
+        return _skill("list", {});
+      },
+      save(name, code, opts = {}) {
+        const o = typeof opts === "string" ? { description: opts } : (opts ?? {});
+        return _skill("save", {
+          name: String(name),
+          code: String(code),
+          description: o.description ? String(o.description) : "",
+          domains: Array.isArray(o.domains) ? o.domains.map(String) : [],
+        });
+      },
+      remove(name) {
+        return _skill("remove", { name: String(name) });
+      },
     },
 
     call(tool, args = {}) {

@@ -1,8 +1,10 @@
-//! Host helpers exposed to the embedded QuickJS-NG script runtime (`fs`, `env`, `cwd`).
+//! Host helpers exposed to the embedded QuickJS-NG script runtime (`fs`, `skill`, `env`, `cwd`).
 
 use std::{fs, path::Path};
 
 use serde_json::{json, Value};
+
+use crate::skills_store;
 
 /// Dispatches filesystem operations requested by JavaScript (`__orbit_fs`).
 ///
@@ -112,6 +114,70 @@ pub fn get_cwd() -> String {
     std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Dispatches skill store operations requested by JavaScript (`__orbit_skill`).
+///
+/// Always returns a JSON string of the form:
+/// - `{"ok": true, "value": ...}` on success
+/// - `{"ok": false, "error": "..."}` on failure
+pub fn handle_skill(op: &str, args_json: &str) -> String {
+    match handle_skill_inner(op, args_json) {
+        Ok(value) => json!({ "ok": true, "value": value }).to_string(),
+        Err(error) => json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+fn handle_skill_inner(op: &str, args_json: &str) -> Result<Value, String> {
+    let args: Value = serde_json::from_str(args_json)
+        .map_err(|e| format!("Invalid JSON arguments for skill.{op}: {e}"))?;
+
+    let req_name = || -> Result<&str, String> {
+        args.get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("skill.{op} requires a string \"name\" argument"))
+    };
+
+    match op {
+        "load" => {
+            let name = req_name()?;
+            let loaded = skills_store::load_skill(name)?;
+            Ok(loaded.to_json())
+        }
+        "save" => {
+            let name = req_name()?;
+            let code = args
+                .get("code")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "skill.save requires a string \"code\" argument".to_string())?;
+            let description = args
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let domains: Vec<String> = args
+                .get("domains")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let entry = skills_store::save_skill(name, code, description, &domains)?;
+            Ok(entry.to_json())
+        }
+        "list" => {
+            let list = skills_store::list_skills()?;
+            Ok(Value::Array(list.iter().map(|e| e.to_json()).collect()))
+        }
+        "remove" => {
+            let name = req_name()?;
+            let removed = skills_store::remove_skill(name)?;
+            Ok(json!({ "name": name, "removed": removed }))
+        }
+        other => Err(format!("Unknown skill operation: {other}")),
+    }
 }
 
 #[cfg(test)]
@@ -228,5 +294,55 @@ mod tests {
     fn env_and_cwd_work() {
         assert!(!get_cwd().is_empty());
         assert_eq!(get_env("ORBIT_NONEXISTENT_ENV_VAR_XYZ_999"), None);
+    }
+
+    #[test]
+    fn skill_ops_round_trip() {
+        let tmp = TempDir::new("skills");
+        let prev = std::env::var_os("ORBIT_SKILLS_DIR");
+        unsafe {
+            std::env::set_var("ORBIT_SKILLS_DIR", &tmp.0);
+        }
+
+        let res = parse_res(&handle_skill(
+            "save",
+            &json!({
+                "name": "host-test",
+                "code": "return params.x + 1;",
+                "description": "Adds one",
+                "domains": ["example.com"]
+            })
+            .to_string(),
+        ));
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["value"]["name"], json!("host-test"));
+
+        let res = parse_res(&handle_skill(
+            "load",
+            &json!({ "name": "host-test" }).to_string(),
+        ));
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["value"]["code"], json!("return params.x + 1;"));
+
+        let res = parse_res(&handle_skill("list", "{}"));
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["value"].as_array().unwrap().len(), 1);
+
+        let res = parse_res(&handle_skill(
+            "remove",
+            &json!({ "name": "host-test" }).to_string(),
+        ));
+        assert_eq!(
+            res,
+            json!({ "ok": true, "value": { "name": "host-test", "removed": true } })
+        );
+
+        let res = parse_res(&handle_skill("bogus", "{}"));
+        assert_eq!(res["ok"], json!(false));
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("ORBIT_SKILLS_DIR", v) },
+            None => unsafe { std::env::remove_var("ORBIT_SKILLS_DIR") },
+        }
     }
 }

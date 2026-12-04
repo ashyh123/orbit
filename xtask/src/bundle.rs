@@ -168,24 +168,63 @@ pub fn assemble(
     };
 
     let out_dir = profile.bundle_dir(target);
-    for stale in [
-        out_dir.join(format!("{EXECUTABLE}.app")),
-        profile.app_path(target),
-    ] {
+    let cef_dir_path = cef_dir();
+    let embedded = updates::for_build(updates::configured()?, &signing);
+    let dev_incremental = profile == Profile::Dev && !signed && embedded.is_none();
+    let stamp =
+        dev_incremental.then(|| dev_bundle_stamp(cef_dir_path.as_deref(), resources.as_deref()));
+    let app_candidate = out_dir.join(format!("{EXECUTABLE}.app"));
+    let can_in_place = stamp.as_deref().is_some_and(|expected| {
+        app_candidate
+            .join("Contents/Frameworks")
+            .join(CEF_FRAMEWORK)
+            .exists()
+            && app_candidate
+                .join("Contents/MacOS")
+                .join(EXECUTABLE)
+                .is_file()
+            && fs::read_to_string(app_candidate.join("Contents/.dev-bundle-stamp"))
+                .ok()
+                .as_deref()
+                == Some(expected)
+    });
+
+    if can_in_place {
+        let app = app_candidate;
+        let binaries = profile.binaries(target);
+        let main_from = binaries.join(EXECUTABLE);
+        let main_to = app.join("Contents/MacOS").join(EXECUTABLE);
+        fs::copy(&main_from, &main_to)
+            .with_context(|| format!("could not copy {} into the bundle", main_from.display()))?;
+        add_agent_cli(&app, &binaries)?;
+        update_helper_executables(&app, &binaries.join(HELPER))?;
+        info_plist::apply(&app, signed, embedded.as_ref())?;
+        info_plist::name_helpers(&app)?;
+        let framework = app.join("Contents/Frameworks").join(CEF_FRAMEWORK);
+        notices::write(
+            &app,
+            &framework,
+            cef_dir_path.as_deref(),
+            None,
+            signed,
+            true,
+        )?;
+        let kind = cef_kind::read(&framework)?;
+        println!("CEF: {kind}");
+        return Ok(app);
+    }
+
+    for stale in [app_candidate, profile.app_path(target)] {
         remove_dir_if_present(&stale)?;
     }
     fs::create_dir_all(&out_dir)?;
     let app = lay_out(&out_dir, &profile.binaries(target), resources)?;
     add_agent_cli(&app, &profile.binaries(target))?;
 
-    let embedded = updates::for_build(updates::configured()?, &signing);
     info_plist::apply(&app, signed, embedded.as_ref())?;
     info_plist::name_helpers(&app)?;
     let sparkle_license = match embedded {
-        Some(_) => {
-            sparkle::embed(&app, target)?;
-            Some(sparkle::fetch(target)?.join("LICENSE"))
-        }
+        Some(_) => Some(sparkle::embed(&app, target)?.join("LICENSE")),
         None => None,
     };
 
@@ -193,13 +232,17 @@ pub fn assemble(
     notices::write(
         &app,
         &framework,
-        cef_dir().as_deref(),
+        cef_dir_path.as_deref(),
         sparkle_license.as_deref(),
         signed,
+        false,
     )?;
     let kind = cef_kind::read(&framework)?;
     println!("CEF: {kind}");
     if profile == Profile::Dev {
+        if let Some(stamp) = stamp {
+            fs::write(app.join("Contents/.dev-bundle-stamp"), stamp)?;
+        }
         return Ok(app);
     }
     if let Some(warning) = cef_kind::check_release(&kind, signed, allow_stock_cef)? {
@@ -218,6 +261,71 @@ fn add_agent_cli(app: &Path, binaries: &Path) -> anyhow::Result<()> {
     let to = app.join("Contents/MacOS").join(AGENT_CLI);
     fs::copy(&from, &to)
         .with_context(|| format!("could not copy {} into the bundle", from.display()))?;
+    Ok(())
+}
+
+fn dev_bundle_stamp(cef_dir: Option<&Path>, resources: Option<&Path>) -> String {
+    let cef = cef_dir.map(|p| p.display().to_string()).unwrap_or_default();
+    let icon_mtime = resources
+        .and_then(|res| fs::metadata(res.join(format!("mac/{EXECUTABLE}.icns"))).ok())
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
+        .unwrap_or_else(|| "none".to_string());
+    format!("v={}\ncef={cef}\nicon={icon_mtime}\n", crate::VERSION)
+}
+
+fn helper_executable_name(helper_app: &Path) -> Option<String> {
+    let plist = helper_app.join("Contents/Info.plist");
+    plist::Value::from_file(plist)
+        .ok()?
+        .as_dictionary()?
+        .get("CFBundleExecutable")?
+        .as_string()
+        .map(str::to_string)
+}
+
+fn update_helper_executables(app: &Path, helper_bin: &Path) -> anyhow::Result<()> {
+    let frameworks = app.join("Contents/Frameworks");
+    for entry in fs::read_dir(&frameworks)
+        .with_context(|| format!("could not read {}", frameworks.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !path.is_dir() || !name.ends_with(".app") || !name.contains("Helper") {
+            continue;
+        }
+        let macos = path.join("Contents/MacOS");
+        if !macos.is_dir() {
+            continue;
+        }
+        if let Some(exe) = helper_executable_name(&path) {
+            let dest = macos.join(&exe);
+            fs::copy(helper_bin, &dest).with_context(|| {
+                format!(
+                    "could not copy {} to {}",
+                    helper_bin.display(),
+                    dest.display()
+                )
+            })?;
+        } else {
+            for file_entry in fs::read_dir(&macos)? {
+                let file_entry = file_entry?;
+                let dest = file_entry.path();
+                if file_entry.file_type()?.is_file() {
+                    fs::copy(helper_bin, &dest).with_context(|| {
+                        format!(
+                            "could not copy {} to {}",
+                            helper_bin.display(),
+                            dest.display()
+                        )
+                    })?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -439,5 +547,73 @@ mod tests {
 
         fs::write(dir.join(AGENT_CLI), "").unwrap();
         ensure_binaries_exist(&dir).unwrap();
+    }
+
+    #[test]
+    fn in_place_helper_update_replaces_every_helper_executable() {
+        let dir = crate::test_dir("in_place_helper_update");
+        let app = dir.join(format!("{EXECUTABLE}.app"));
+        let frameworks = app.join("Contents/Frameworks");
+
+        let cef_sentinel = frameworks.join(CEF_FRAMEWORK).join("sentinel");
+        fs::create_dir_all(cef_sentinel.parent().unwrap()).unwrap();
+        fs::write(&cef_sentinel, b"cef-data").unwrap();
+
+        for (bundle_name, exe_name, write_plist) in [
+            ("orbit-browser Helper.app", "orbit-browser Helper", true),
+            (
+                "orbit-browser Helper (GPU).app",
+                "orbit-browser Helper (GPU)",
+                true,
+            ),
+            (
+                "orbit-browser Helper (Renderer).app",
+                "orbit-browser Helper (Renderer)",
+                false,
+            ),
+        ] {
+            let bundle = frameworks.join(bundle_name);
+            fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+            fs::write(bundle.join("Contents/MacOS").join(exe_name), b"old").unwrap();
+            if write_plist {
+                let mut info = plist::Dictionary::new();
+                info.insert("CFBundleExecutable".into(), exe_name.into());
+                plist::Value::Dictionary(info)
+                    .to_file_xml(bundle.join("Contents/Info.plist"))
+                    .unwrap();
+            }
+        }
+
+        let other = frameworks.join("Other.app/Contents/MacOS/Other");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, b"keep").unwrap();
+
+        let new_helper = dir.join(HELPER);
+        fs::write(&new_helper, b"new-helper-binary").unwrap();
+
+        update_helper_executables(&app, &new_helper).unwrap();
+
+        for (bundle_name, exe_name) in [
+            ("orbit-browser Helper.app", "orbit-browser Helper"),
+            (
+                "orbit-browser Helper (GPU).app",
+                "orbit-browser Helper (GPU)",
+            ),
+            (
+                "orbit-browser Helper (Renderer).app",
+                "orbit-browser Helper (Renderer)",
+            ),
+        ] {
+            let actual = fs::read(
+                frameworks
+                    .join(bundle_name)
+                    .join("Contents/MacOS")
+                    .join(exe_name),
+            )
+            .unwrap();
+            assert_eq!(actual, b"new-helper-binary", "{bundle_name}");
+        }
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        assert_eq!(fs::read(&cef_sentinel).unwrap(), b"cef-data");
     }
 }

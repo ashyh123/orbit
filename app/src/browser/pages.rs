@@ -297,10 +297,6 @@ fn on_page_request(request: &Value, cx: &mut App) {
     match (page, action) {
         ("settings", "load") => send_settings(None, cx),
         ("settings", "set") => change_setting(request, cx),
-        ("settings", "agent-access") => {
-            let error = crate::agent::set_space_level(request, cx).err();
-            send_settings(error, cx);
-        }
         ("settings", "agent-cli-install") => {
             let error = orbit_agent::install::install_cli(None, None).err();
             send_settings(error, cx);
@@ -347,16 +343,6 @@ fn on_page_request(request: &Value, cx: &mut App) {
                         .update(cx, |this, _, cx| this.dev_answer_space_dialog_now(cx))
                         .ok();
                 });
-            }
-        }
-        ("dev", "password-answer") if crate::dev::var_os("ORBIT_DEV_PASSWORD_ANSWER").is_some() => {
-            let answer = request["answer"].as_str().unwrap_or_default().to_string();
-            if let Some(handle) = front_window(cx) {
-                handle
-                    .update(cx, |this, _, cx| {
-                        this.dev_answer_password_prompt(&answer, cx)
-                    })
-                    .ok();
             }
         }
         ("settings", "export") => export(cx),

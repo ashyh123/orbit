@@ -435,7 +435,10 @@ extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info:
         // Off-screen pages draw only when the pump sends a begin-frame. Keep
         // the pump at 60Hz while an off-screen page is active; once quiescent,
         // let the pump slow down too.
-        frames_wanted |= view.accelerated && !view.shared.is_windowed() && view.shared.osr_active();
+        frames_wanted |= view.accelerated
+            && !view.shared.is_windowed()
+            && !view.shared.osr_hidden()
+            && view.shared.osr_active();
     }
 
     if !frames_wanted {
@@ -608,6 +611,11 @@ fn tick_off_screen(view: &View) {
         }
     }
 
+    let input_waiting = view.shared.agent_input_waiting();
+    if view.shared.osr_hidden() && !input_waiting {
+        return;
+    }
+
     // See `Shared::take_capture_refresh`: without this, a resize can leave CEF
     // waiting forever for a frame its capturer never produces.
     if view.shared.take_capture_refresh() {
@@ -623,7 +631,6 @@ fn tick_off_screen(view: &View) {
     // frames are paced to the regular interval, except that a resize or an
     // agent's input waiting on the page has them come at the catch-up pace:
     // Chromium holds pointer moves for the next frame.
-    let input_waiting = view.shared.agent_input_waiting();
     if input_waiting {
         view.shared.note_activity();
     }

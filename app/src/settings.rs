@@ -23,7 +23,7 @@ const TODAY_ARCHIVE_CHOICES: &[u64] = &[12, 24, 24 * 7, 24 * 30];
 const DEFAULT_TODAY_ARCHIVE: u64 = 12;
 /// How long a tab may sit idle before it sleeps, in minutes.
 const TAB_SLEEP_CHOICES: &[u64] = &[15, 30, 60, 120, 360];
-const DEFAULT_TAB_SLEEP: u64 = 60;
+const DEFAULT_TAB_SLEEP: u64 = 30;
 /// How long a Space may go unused, with no agent at work in it, before all
 /// its tabs sleep, in minutes.
 const SPACE_SLEEP_CHOICES: &[u64] = &[5, 10, 15, 30, 60];
@@ -34,12 +34,6 @@ const MAX_NAME: usize = 64;
 const MAX_TEMPLATE: usize = 2048;
 /// The engine id that means the user's own.
 const CUSTOM_ENGINE: &str = "custom";
-/// Settings that stay local to this Mac: an imported file never overwrites them
-/// ([`Settings::keep_experimental`]).
-/// Only the tests read it, to hold `keep_experimental` to the list.
-/// Experimental setting keys (none currently gated here).
-#[allow(dead_code)]
-pub const EXPERIMENTAL: &[&str] = &[];
 /// The schema version of `settings.json` this build writes. See
 /// [`crate::prefs::write_versioned`] for a file from a newer one.
 const VERSION: u64 = 1;
@@ -360,7 +354,6 @@ impl Settings {
     /// experimental is turned on by the person on this Mac, never by a file
     /// from somewhere else.
     pub fn keep_experimental(&mut self, here: &Settings) {
-        // One line for each of `EXPERIMENTAL`.
         self.agents = here.agents;
     }
 

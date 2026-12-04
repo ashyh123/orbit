@@ -134,9 +134,13 @@ fn named_socket_for(
 
 /// A number that stands for a path, the same in every build: FNV-1a.
 fn name_of(path: &Path) -> u64 {
+    fnv1a64(path.as_os_str().as_encoded_bytes())
+}
+
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in path.as_os_str().as_encoded_bytes() {
-        hash ^= u64::from(*byte);
+    for &byte in bytes {
+        hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
@@ -151,7 +155,7 @@ fn name_of(path: &Path) -> u64 {
 /// been touched for three days. Asked of the system, not of `TMPDIR`, which
 /// an agent's shell may have set to something else.
 #[cfg(target_os = "macos")]
-fn short_folder() -> Option<PathBuf> {
+pub(crate) fn short_folder() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
 
     let mut buffer = vec![0u8; 1024];
@@ -174,7 +178,7 @@ fn short_folder() -> Option<PathBuf> {
 
 /// Elsewhere, the folder for a session's own sockets, where there is one.
 #[cfg(not(target_os = "macos"))]
-fn short_folder() -> Option<PathBuf> {
+pub(crate) fn short_folder() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|folder| !folder.is_empty())
         .map(PathBuf::from)

@@ -21,22 +21,34 @@
 //! DevTools session holds what a reload would lose (interception or blocking
 //! rules, a file chooser or dialog waiting), stays awake.
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
-use gpui::{App, Context};
+use gpui::{App, Context, Entity, Task};
+use gpui_cef::Webview;
 
 use super::{BrowserWindow, Tab};
 use crate::{notifications::Permission, page_channel::origin_of, session::unix_now};
 
 /// How often a window looks over its tabs.
-const TICK: Duration = Duration::from_secs(60);
+const TICK: Duration = Duration::from_secs(30);
 /// How many Today tabs stay loaded however recently the rest were used. Each
 /// loaded page holds its own process and memory, and few people come back to
 /// more than this many tabs at once, so the least recently used beyond it
 /// sleep early, with the same care as any other. Pinned tabs and favorites
 /// are the apps people keep open for their messages, so only the time limit
 /// puts them to sleep, and not even that once their site may notify.
-const MOST_AWAKE: usize = 10;
+const MOST_AWAKE: usize = 6;
+/// How long a background tab in the active Space waits before freezing.
+const TAB_FREEZE_DELAY: Duration = Duration::from_secs(120);
+/// How long a background tab in another Space waits before freezing.
+const SPACE_FREEZE_DELAY: Duration = Duration::from_secs(30);
+/// How often a notifying background tab purges JS memory without unloading.
+const NOTIFY_PURGE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Maximum Today tabs kept loaded under `Warning` memory pressure.
+const WARN_PRESSURE_CAP: usize = 3;
 /// How long an agent still connected must go without a call before its
 /// Space may go cold: long enough for it to think between steps.
 const AGENT_QUIET: Duration = Duration::from_secs(5 * 60);
@@ -51,6 +63,17 @@ const HAS_WORK_IN_IT: &str = r#"(() => {
     || [...document.querySelectorAll('textarea, input')].some(typed);
 })()"#;
 
+/// At most one pre-warmed `about:blank` OSR webview held on behalf of an active
+/// agent session so sequential `agent_open(..., new_tab: true)` calls skip cold
+/// CEF browser creation. Dropped immediately on memory pressure or when the
+/// window has zero active agent Spaces.
+pub(super) struct SpareAgentTab {
+    pub(super) profile: String,
+    pub(super) webview: Entity<Webview>,
+    #[allow(dead_code)]
+    pub(super) created_at: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct IdleTabs {
     /// Tabs asked at the last look, and not answered yet.
@@ -58,6 +81,12 @@ pub(super) struct IdleTabs {
     /// Tabs put to sleep since an agent last reached their page, so the next
     /// agent call that does is told, once, that the page was reloaded.
     slept: HashSet<u64>,
+    /// When each notifying background tab last had `purge_js_memory()` run.
+    last_notify_purge: HashMap<u64, u64>,
+    /// Pre-warmed spare OSR webview for active agent sessions (0 when idle).
+    pub(super) spare_agent_tab: Option<SpareAgentTab>,
+    /// Debounced timer task that allocates a replacement `spare_agent_tab`.
+    pub(super) spare_warm_task: Option<Task<()>>,
 }
 
 /// An agent in a Space, as far as the Space going cold goes.
@@ -128,6 +157,9 @@ struct TabUse {
     /// An agent call is acting on it, or its DevTools session holds what a
     /// reload would lose (`crate::agent::page::Page::has_live_state`).
     held: bool,
+    frozen: bool,
+    playing_audio: bool,
+    in_active_space: bool,
     last_used: u64,
 }
 
@@ -164,11 +196,33 @@ fn to_sleep(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
         .collect()
 }
 
-/// The loaded Today tabs past the `MOST_AWAKE` most recently used, which may
-/// sleep before their time. Tabs in use count among the most recent, as they
-/// are. Pinned tabs and favorites neither count nor sleep early, and nor do
-/// tabs that show notifications, which never sleep.
-fn over_the_cap(tabs: &[TabUse]) -> Vec<u64> {
+/// Whether a tab can be frozen without losing user-visible playback or state.
+fn can_freeze(tab: &TabUse) -> bool {
+    tab.loaded && !tab.frozen && !tab.stays_awake() && !tab.playing_audio
+}
+
+/// The loaded background tabs that are ready to freeze. Tabs in the active
+/// Space use `tab_limit`, while tabs in other Spaces use `space_limit`.
+fn to_freeze(tabs: &[TabUse], tab_limit: Duration, space_limit: Duration, now: u64) -> Vec<u64> {
+    tabs.iter()
+        .filter(|tab| can_freeze(tab))
+        .filter(|tab| {
+            let limit = if tab.in_active_space {
+                tab_limit
+            } else {
+                space_limit
+            };
+            tab.unused_for(limit, now)
+        })
+        .map(|tab| tab.id)
+        .collect()
+}
+
+/// The loaded Today tabs past `cap` most recently used, which may sleep early.
+/// Tabs in use count among the most recent, as they are. Pinned tabs and
+/// favorites neither count nor sleep early, and nor do tabs that show
+/// notifications, which never sleep.
+fn over_the_cap_with_limit(tabs: &[TabUse], cap: usize) -> Vec<u64> {
     let mut loaded: Vec<&TabUse> = tabs
         .iter()
         .filter(|tab| tab.loaded && !tab.pinned && !tab.notifies)
@@ -176,10 +230,15 @@ fn over_the_cap(tabs: &[TabUse]) -> Vec<u64> {
     loaded.sort_by_key(|tab| (!tab.in_use, std::cmp::Reverse(tab.last_used)));
     loaded
         .into_iter()
-        .skip(MOST_AWAKE)
+        .skip(cap)
         .filter(|tab| !tab.stays_awake())
         .map(|tab| tab.id)
         .collect()
+}
+
+/// The loaded Today tabs past `MOST_AWAKE` most recently used.
+fn over_the_cap(tabs: &[TabUse]) -> Vec<u64> {
+    over_the_cap_with_limit(tabs, MOST_AWAKE)
 }
 
 impl BrowserWindow {
@@ -199,13 +258,20 @@ impl BrowserWindow {
     fn tab_uses(&self, cx: &App) -> Vec<TabUse> {
         self.spaces
             .iter()
-            .filter(|space| !space.is_agent_controlled())
-            .flat_map(|space| space.favorites.iter().chain(&space.tabs))
-            .map(|tab| self.tab_use(tab, cx))
+            .enumerate()
+            .filter(|(_, space)| !space.is_agent_controlled())
+            .flat_map(|(index, space)| {
+                let in_active_space = index == self.current;
+                space
+                    .favorites
+                    .iter()
+                    .chain(&space.tabs)
+                    .map(move |tab| self.tab_use(tab, in_active_space, cx))
+            })
             .collect()
     }
 
-    fn tab_use(&self, tab: &Tab, cx: &App) -> TabUse {
+    fn tab_use(&self, tab: &Tab, in_active_space: bool, cx: &App) -> TabUse {
         TabUse {
             id: tab.id,
             pinned: tab.pinned,
@@ -226,6 +292,12 @@ impl BrowserWindow {
             }),
             crashed: tab.crashed.is_some(),
             held: Self::agent_holds(tab, cx),
+            frozen: tab
+                .webview
+                .as_ref()
+                .is_some_and(|webview| webview.read(cx).is_frozen()),
+            playing_audio: self.page_ui.audio.is_audible(tab.id),
+            in_active_space,
             last_used: tab.last_used,
         }
     }
@@ -264,11 +336,12 @@ impl BrowserWindow {
             .filter(|&index| is_cold(&self.space_use(index, cx), limit, now))
             .flat_map(|index| {
                 let space = &self.spaces[index];
+                let in_active_space = index == self.current;
                 let tabs: Vec<TabUse> = space
                     .favorites
                     .iter()
                     .chain(&space.tabs)
-                    .map(|tab| self.tab_use(tab, cx))
+                    .map(|tab| self.tab_use(tab, in_active_space, cx))
                     .collect();
                 to_sleep_cold(&tabs)
             })
@@ -325,11 +398,45 @@ impl BrowserWindow {
         }
         let existing: HashSet<u64> = self.all_tabs().map(|tab| tab.id).collect();
         self.idle.slept.retain(|id| existing.contains(id));
+        self.idle
+            .last_notify_purge
+            .retain(|id, _| existing.contains(id));
+        let uses = self.tab_uses(cx);
+        for id in to_freeze(&uses, TAB_FREEZE_DELAY, SPACE_FREEZE_DELAY, now) {
+            self.freeze_tab(id, cx);
+        }
+        for tab in &uses {
+            if tab.loaded && tab.notifies && !tab.in_use {
+                let last = self
+                    .idle
+                    .last_notify_purge
+                    .get(&tab.id)
+                    .copied()
+                    .unwrap_or(tab.last_used);
+                if now.saturating_sub(last) >= NOTIFY_PURGE_INTERVAL.as_secs()
+                    && !self.shows_tab(tab.id)
+                    && !self.agent_needs(tab.id, cx)
+                {
+                    let purged = if let Some(webview) = self
+                        .all_tabs()
+                        .find(|t| t.id == tab.id)
+                        .and_then(|t| t.webview.as_ref())
+                    {
+                        webview.read(cx).purge_js_memory();
+                        true
+                    } else {
+                        false
+                    };
+                    if purged {
+                        self.idle.last_notify_purge.insert(tab.id, now);
+                    }
+                }
+            }
+        }
         let settings = crate::settings::current();
         let minutes = |minutes: u64| Duration::from_secs(minutes.saturating_mul(60));
         let mut sleepy = Vec::new();
         if let Some(limit) = settings.tab_sleep_minutes.map(minutes) {
-            let uses = self.tab_uses(cx);
             sleepy = to_sleep(&uses, limit, now);
             sleepy.extend(over_the_cap(&uses));
         }
@@ -445,6 +552,89 @@ impl BrowserWindow {
         log::debug!(target: "tabs", "tab {id} went to sleep");
         cx.notify();
     }
+
+    /// Freezes a background tab via `Page.setWebLifecycleState("frozen")` after
+    /// purging JS memory, keeping its page and scroll/DOM state intact.
+    fn freeze_tab(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.shows_tab(id) || self.agent_needs(id, cx) {
+            return;
+        }
+        let Some(webview) = self
+            .all_tabs()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.webview.as_ref())
+        else {
+            return;
+        };
+        if webview.read(cx).freeze() {
+            log::debug!(target: "tabs", "tab {id} froze");
+        }
+    }
+
+    /// Drops any pre-warmed spare agent tab and cancels any pending warm-up task.
+    pub(crate) fn evict_spare_agent_tab(&mut self, cx: &mut Context<Self>) {
+        let _ = cx;
+        self.idle.spare_warm_task = None;
+        self.idle.spare_agent_tab = None;
+    }
+
+    /// Responds to a macOS memory-pressure notification by freezing/purging
+    /// background tabs on `Warning` or immediately sleeping them on `Critical`.
+    pub(crate) fn on_memory_pressure(
+        &mut self,
+        level: crate::memory_pressure::Level,
+        cx: &mut Context<Self>,
+    ) {
+        self.evict_spare_agent_tab(cx);
+        match level {
+            crate::memory_pressure::Level::Warning => {
+                let uses = self.tab_uses(cx);
+                for tab in &uses {
+                    if can_freeze(tab) {
+                        self.freeze_tab(tab.id, cx);
+                    } else if tab.loaded
+                        && !tab.in_use
+                        && !self.shows_tab(tab.id)
+                        && !self.agent_needs(tab.id, cx)
+                    {
+                        if let Some(webview) = self
+                            .all_tabs()
+                            .find(|t| t.id == tab.id)
+                            .and_then(|t| t.webview.as_ref())
+                        {
+                            webview.read(cx).purge_js_memory();
+                        }
+                    }
+                }
+                for id in over_the_cap_with_limit(&uses, WARN_PRESSURE_CAP) {
+                    self.sleep_tab(id, cx);
+                }
+                self.clear_space_previews_if_not_overview(cx);
+            }
+            crate::memory_pressure::Level::Critical => {
+                let mut ids = Vec::new();
+                for (index, space) in self.spaces.iter().enumerate() {
+                    let in_active_space = index == self.current;
+                    for tab in space.favorites.iter().chain(&space.tabs) {
+                        let use_info = self.tab_use(tab, in_active_space, cx);
+                        if use_info.loaded
+                            && !use_info.in_use
+                            && !use_info.in_call
+                            && !use_info.crashed
+                            && !use_info.held
+                            && !self.agent_needs(use_info.id, cx)
+                        {
+                            ids.push(use_info.id);
+                        }
+                    }
+                }
+                for id in ids {
+                    self.sleep_tab(id, cx);
+                }
+                self.clear_space_previews_if_not_overview(cx);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -454,7 +644,7 @@ mod tests {
     const HOUR: Duration = Duration::from_secs(3600);
     const NOW: u64 = 1_800_000_000;
 
-    /// A loaded Today tab in the background, last used `hours` ago.
+    /// A loaded Today tab in the background of the active Space, last used `hours` ago.
     fn tab(id: u64, hours: u64) -> TabUse {
         TabUse {
             id,
@@ -465,6 +655,9 @@ mod tests {
             notifies: false,
             crashed: false,
             held: false,
+            frozen: false,
+            playing_audio: false,
+            in_active_space: true,
             last_used: NOW - hours * 3600,
         }
     }
@@ -695,13 +888,13 @@ mod tests {
 
     #[test]
     fn tabs_that_show_notifications_are_left_out_of_the_cap() {
-        let mut tabs: Vec<TabUse> = (0..13).map(|id| tab(id, id)).collect();
-        for notifying in &mut tabs[10..] {
+        let mut tabs: Vec<TabUse> = (0..9).map(|id| tab(id, id)).collect();
+        for notifying in &mut tabs[MOST_AWAKE..] {
             notifying.notifies = true;
         }
         assert!(over_the_cap(&tabs).is_empty());
         tabs[0].notifies = true;
-        tabs.push(tab(13, 13));
+        tabs.push(tab(9, 9));
         assert!(over_the_cap(&tabs).is_empty());
     }
 
@@ -740,40 +933,126 @@ mod tests {
 
     #[test]
     fn past_the_cap_the_least_recently_used_sleep_early() {
-        let tabs: Vec<TabUse> = (0..13).map(|id| tab(id, id)).collect();
-        assert_eq!(over_the_cap(&tabs), [10, 11, 12]);
-        assert!(over_the_cap(&tabs[..10]).is_empty());
+        let tabs: Vec<TabUse> = (0..9).map(|id| tab(id, id)).collect();
+        assert_eq!(over_the_cap(&tabs), [6, 7, 8]);
+        assert!(over_the_cap(&tabs[..MOST_AWAKE]).is_empty());
     }
 
     #[test]
     fn sleeping_tabs_do_not_count_toward_the_cap() {
-        let mut tabs: Vec<TabUse> = (0..11).map(|id| tab(id, id)).collect();
+        let mut tabs: Vec<TabUse> = (0..7).map(|id| tab(id, id)).collect();
         tabs[0].loaded = false;
         assert!(over_the_cap(&tabs).is_empty());
     }
 
     #[test]
     fn pinned_tabs_are_left_out_of_the_cap() {
-        let mut tabs: Vec<TabUse> = (0..13).map(|id| tab(id, id)).collect();
-        for pinned in &mut tabs[10..] {
+        let mut tabs: Vec<TabUse> = (0..9).map(|id| tab(id, id)).collect();
+        for pinned in &mut tabs[MOST_AWAKE..] {
             pinned.pinned = true;
         }
         assert!(over_the_cap(&tabs).is_empty());
         tabs[0].pinned = true;
-        tabs.push(tab(13, 13));
+        tabs.push(tab(9, 9));
         assert!(over_the_cap(&tabs).is_empty());
-        tabs.push(tab(14, 14));
-        assert_eq!(over_the_cap(&tabs), [14]);
+        tabs.push(tab(10, 10));
+        assert_eq!(over_the_cap(&tabs), [10]);
     }
 
     #[test]
     fn past_the_cap_tabs_in_use_calls_and_crashes_stay() {
-        let mut tabs: Vec<TabUse> = (0..14).map(|id| tab(id, id)).collect();
-        tabs[13].in_use = true;
-        tabs[12].in_call = true;
-        tabs[11].crashed = true;
-        // The tab in use takes a place among the ten, pushing 9 out.
-        assert_eq!(over_the_cap(&tabs), [9, 10]);
+        let mut tabs: Vec<TabUse> = (0..10).map(|id| tab(id, id)).collect();
+        tabs[9].in_use = true;
+        tabs[8].in_call = true;
+        tabs[7].crashed = true;
+        // The tab in use takes a place among the six, pushing 5 out.
+        assert_eq!(over_the_cap(&tabs), [5, 6]);
+    }
+
+    #[test]
+    fn can_freeze_excludes_unloaded_frozen_audio_and_awake_tabs() {
+        assert!(can_freeze(&tab(1, 1)));
+
+        assert!(!can_freeze(&TabUse {
+            loaded: false,
+            ..tab(2, 1)
+        }));
+        assert!(!can_freeze(&TabUse {
+            frozen: true,
+            ..tab(3, 1)
+        }));
+        assert!(!can_freeze(&TabUse {
+            playing_audio: true,
+            ..tab(4, 1)
+        }));
+        assert!(!can_freeze(&TabUse {
+            in_use: true,
+            ..tab(5, 1)
+        }));
+        assert!(!can_freeze(&TabUse {
+            in_call: true,
+            ..tab(6, 1)
+        }));
+        assert!(!can_freeze(&TabUse {
+            notifies: true,
+            ..tab(7, 1)
+        }));
+        assert!(!can_freeze(&TabUse {
+            crashed: true,
+            ..tab(8, 1)
+        }));
+        assert!(!can_freeze(&TabUse {
+            held: true,
+            ..tab(9, 1)
+        }));
+        assert!(can_freeze(&TabUse {
+            pinned: true,
+            ..tab(10, 1)
+        }));
+    }
+
+    #[test]
+    fn to_freeze_uses_tab_delay_for_active_space_and_space_delay_for_other_spaces() {
+        let mut active_fresh = tab(1, 0);
+        active_fresh.last_used = NOW - 60;
+        active_fresh.in_active_space = true;
+
+        let mut active_due = tab(2, 0);
+        active_due.last_used = NOW - 120;
+        active_due.in_active_space = true;
+
+        let mut other_fresh = tab(3, 0);
+        other_fresh.last_used = NOW - 29;
+        other_fresh.in_active_space = false;
+
+        let mut other_due = tab(4, 0);
+        other_due.last_used = NOW - 30;
+        other_due.in_active_space = false;
+
+        let mut other_audio = tab(5, 0);
+        other_audio.last_used = NOW - 300;
+        other_audio.in_active_space = false;
+        other_audio.playing_audio = true;
+
+        let tabs = [
+            active_fresh,
+            active_due,
+            other_fresh,
+            other_due,
+            other_audio,
+        ];
+        assert_eq!(
+            to_freeze(&tabs, TAB_FREEZE_DELAY, SPACE_FREEZE_DELAY, NOW),
+            [2, 4]
+        );
+    }
+
+    #[test]
+    fn over_the_cap_with_limit_enforces_arbitrary_cap() {
+        let mut tabs: Vec<TabUse> = (0..6).map(|id| tab(id, id)).collect();
+        tabs[5].in_use = true;
+        // With cap = WARN_PRESSURE_CAP (3), tab 5 (in_use), 0, 1 stay; 2, 3, 4 sleep.
+        assert_eq!(over_the_cap_with_limit(&tabs, WARN_PRESSURE_CAP), [2, 3, 4]);
     }
 
     #[test]

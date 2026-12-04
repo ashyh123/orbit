@@ -626,9 +626,13 @@ impl Hub {
         // Orbit's own first: it turns the others off, and tells tab ids.
         let mut dirs = extensions::installed_dirs();
         dirs.sort_by_key(|dir| !extensions::is_core(dir));
+        let all_members = dirs
+            .first()
+            .map(|dir| extensions::all_members(dir))
+            .unwrap_or_default();
         for dir in dirs {
             let id = id_of(&dir);
-            let info = match extensions::info(&dir) {
+            let mut info = match extensions::info(&dir) {
                 Ok(info) => info,
                 Err(error) => {
                     log::warn!("{}: {error}", dir.display());
@@ -642,14 +646,15 @@ impl Hub {
                 }
                 continue;
             }
-            let state = extensions::state_in(&dir, &self.key);
+            let state = extensions::state_from(&all_members, &dir, &self.key);
             match (state, id) {
                 // Turned on as well: Chromium can keep a profile's "off" from
                 // before, from a copy of its own installer's or a launch
                 // that did not finish.
                 (Some(true), Some(id)) => {
                     self.pending.push((id.clone(), true));
-                    self.add(id, self.as_here(info), cx)
+                    info.enabled = true;
+                    self.add(id, info, cx)
                 }
                 (Some(true), None) if self.is_main() => {
                     log::warn!("Chromium did not load {}", dir.display())
@@ -657,14 +662,14 @@ impl Hub {
                 // Added here while Orbit ran: it starts with the next launch.
                 (Some(true), None) => {
                     self.needs_restart.push(info.name.clone());
-                    let info = self.as_here(info);
+                    info.enabled = true;
                     self.disabled.push(Disabled { id: None, info });
                 }
                 (Some(false), id) => {
                     if let Some(id) = &id {
                         self.pending.push((id.clone(), false));
                     }
-                    let info = self.as_here(info);
+                    info.enabled = false;
                     self.disabled.push(Disabled { id, info });
                 }
                 (None, Some(id)) => self.pending.push((id, false)),
@@ -814,6 +819,11 @@ impl Hub {
                     cx,
                     WebviewOptions {
                         frame_rate: 1,
+                        hidden: true,
+                        initial_bounds: Some(gpui::Bounds {
+                            origin: gpui::point(px(0.), px(0.)),
+                            size: gpui::size(px(1.), px(1.)),
+                        }),
                         // Any extension can send a page it knows the id of
                         // elsewhere with Chromium's own `tabs.update`, and
                         // what loads there could then say anything. Orbit's

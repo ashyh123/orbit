@@ -144,7 +144,6 @@ fn first_utf16(text: &str) -> u16 {
     text.encode_utf16().next().unwrap_or_default()
 }
 
-#[cfg(target_os = "macos")]
 fn native_key_code(key: &str, _windows_key_code: i32) -> i32 {
     match key {
         "a" => 0,
@@ -232,11 +231,6 @@ fn native_key_code(key: &str, _windows_key_code: i32) -> i32 {
         "up" => 126,
         _ => 0,
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn native_key_code(_key: &str, windows_key_code: i32) -> i32 {
-    windows_key_code
 }
 
 /// gpui key name to Windows virtual key code.
@@ -568,7 +562,6 @@ mod tests {
         assert_eq!(events[1].character, '本' as u16);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_uses_native_hardware_key_codes() {
         let event = key_down_event(&keystroke("x", Some("x"), Modifiers::default()));

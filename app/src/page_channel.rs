@@ -78,25 +78,12 @@ pub fn is_secure(origin: &str) -> bool {
     matches!(name, "localhost" | "127.0.0.1" | "[::1]") || name.ends_with(".localhost")
 }
 
-/// JavaScript that hands `reply` to the script listening at `receiver`. JSON
-/// is a valid JavaScript expression, so nothing in `reply` can break out.
-///
-/// Every object in it is made with no prototype (`"__proto__":null` in an
-/// object literal sets the prototype, and is not a property). The script
-/// runs in the page's world, where a plain literal would inherit from the
-/// page's `Object.prototype`: a getter the page put there for a name the
-/// reply does not have would run on the reply itself, and could change what
-/// the app said, a picked screen for one.
-#[allow(dead_code)]
-pub fn reply_script(receiver: &str, reply: &Value) -> String {
-    let mut literal = String::new();
-    write_literal(reply, &mut literal);
-    format!("window.{receiver}?.({literal})")
-}
-
 /// JavaScript that hands `reply` to the script listening at
 /// `window[Symbol.for(symbol_key)]`. Using a `Symbol` key instead of a string
 /// property hides internal bridges from `Object.getOwnPropertyNames(window)`.
+///
+/// Every object in `reply` is made with no prototype (`"__proto__":null` in an
+/// object literal sets the prototype, and is not a property).
 pub fn symbol_reply_script(symbol_key: &str, reply: &Value) -> String {
     let mut literal = String::new();
     write_literal(reply, &mut literal);
@@ -259,24 +246,6 @@ mod tests {
         assert!(!is_page_id("a'b"));
         assert!(!is_page_id("a b"));
         assert!(!is_page_id(&"a".repeat(65)));
-    }
-
-    #[test]
-    fn a_reply_cannot_break_out_of_its_string() {
-        let reply = serde_json::json!({ "id": "');alert(1);//\"" });
-        assert_eq!(
-            reply_script("__orbit", &reply),
-            r#"window.__orbit?.({"__proto__":null,"id":"');alert(1);//\""})"#
-        );
-    }
-
-    #[test]
-    fn a_reply_s_objects_inherit_nothing_from_the_page() {
-        let reply = serde_json::json!({ "a": [{ "b": 1 }], "__proto__": { "stop": true } });
-        assert_eq!(
-            reply_script("__orbit", &reply),
-            r#"window.__orbit?.({"__proto__":null,"a":[{"__proto__":null,"b":1}]})"#
-        );
     }
 
     #[test]

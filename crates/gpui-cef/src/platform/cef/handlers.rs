@@ -133,6 +133,14 @@ wrap_app! {
                 // (NotSupportedError), so a site has to use its other way in,
                 // such as Google's own popup or redirect.
                 super::devtools_pipe::disable_feature(command_line, "FedCm");
+
+                let enable_skia_graphite = super::dev_switch("GPUI_CEF_SKIA_GRAPHITE");
+                for feature in memory_diet_disabled_features(enable_skia_graphite) {
+                    super::devtools_pipe::disable_feature(command_line, feature);
+                }
+                command_line.append_switch(Some(
+                    &"disable-component-extensions-with-background-pages".into(),
+                ));
             }
             if let Some(port) = self.config.remote_debugging_port {
                 command_line.append_switch_with_value(
@@ -146,6 +154,27 @@ wrap_app! {
             Some(GpuiCefBrowserProcessHandler::new())
         }
     }
+}
+
+/// Chromium features disabled in the browser process to trim idle renderer,
+/// component extension, and GPU memory.
+fn memory_diet_disabled_features(enable_skia_graphite: bool) -> Vec<&'static str> {
+    let mut features = vec![
+        "Glic",
+        "GlicRollout",
+        "GlicDetached",
+        "GlicTransition",
+        "SpareRendererForSitePerProcess",
+        "OptimizationHints",
+        "OptimizationGuideModelDownloading",
+        "MediaRouter",
+        "DialMediaRouteProvider",
+        "BackForwardCache",
+    ];
+    if !enable_skia_graphite {
+        features.push("SkiaGraphite");
+    }
+    features
 }
 
 wrap_browser_process_handler! {
@@ -328,7 +357,11 @@ wrap_render_handler! {
             );
             let copied = CVPixelBuffer::from_io_surface(&surface, None)
                 .map_err(|status| format!("CVPixelBufferCreateWithIOSurface failed: {status}"))
-                .and_then(|source| self.state.shared.copy_accelerated_frame(&source));
+                .and_then(|source| {
+                    self.state
+                        .shared
+                        .copy_accelerated_frame(&source, type_ == PaintElementType::POPUP)
+                });
             match copied {
                 Ok(buffer) => {
                     if type_ != PaintElementType::POPUP {
@@ -358,7 +391,7 @@ wrap_render_handler! {
             width: ::std::os::raw::c_int,
             height: ::std::os::raw::c_int,
         ) {
-            if buffer.is_null() || width <= 0 || height <= 0 {
+            if self.state.shared.osr_hidden() || buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
 
@@ -952,12 +985,9 @@ wrap_life_span_handler! {
             window_info: Option<&mut WindowInfo>,
             client: Option<&mut Option<Client>>,
             _settings: Option<&mut BrowserSettings>,
-            _extra_info: Option<&mut Option<DictionaryValue>>,
+            extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            // Counted whatever becomes of it, so an agent's click knows a
-            // popup was asked for and waits to see where it lands.
-            self.shared.renderer_bridge().note_popup_request();
             let url = target_url.map(|url| url.to_string()).unwrap_or_default();
             // An empty address is a blank window the opener fills in; the
             // popup takes the opener's filter, which holds it from then on.
@@ -977,6 +1007,10 @@ wrap_life_span_handler! {
                 });
                 return 1;
             }
+            // Only count browser popups (not blocked popups or external-app
+            // URLs like `mailto:`), so `collect_action_receipt` does not stall
+            // 300ms waiting for a tab that will never open.
+            self.shared.renderer_bridge().note_popup_request();
             let disposition = super::page::popup_disposition(target_disposition);
             let size = popup_features
                 .filter(|features| features.width_set != 0 && features.height_set != 0)
@@ -992,6 +1026,12 @@ wrap_life_span_handler! {
                 self.shared
                     .push_event(crate::WebviewEvent::OpenUrl { url, disposition });
                 return 1;
+            }
+            if let Some(extra_info) = extra_info.filter(|_| template.as_ref().is_some_and(|t| t.eager_agent_bridge)) {
+                *extra_info = cef::dictionary_value_create().inspect(|dict| {
+                    use cef::ImplDictionaryValue as _;
+                    dict.set_bool(Some(&"orbit_eager_agent".into()), 1);
+                });
             }
             let popup = super::PopupSeed::prepare(&self.shared, popup_id, url, disposition, size);
             *client = Some(popup.client());
@@ -1250,6 +1290,7 @@ mod tests {
             answers_requests: false,
             osr,
             accelerated,
+            eager_agent_bridge: false,
         }
     }
 
@@ -1314,5 +1355,36 @@ mod tests {
             Some(&non_osr)
         ));
         assert_eq!(info.windowless_rendering_enabled, 0);
+    }
+
+    #[test]
+    fn memory_diet_disabled_features_disables_skia_graphite_by_default() {
+        let features = memory_diet_disabled_features(false);
+        for expected in [
+            "Glic",
+            "GlicRollout",
+            "GlicDetached",
+            "GlicTransition",
+            "SpareRendererForSitePerProcess",
+            "OptimizationHints",
+            "OptimizationGuideModelDownloading",
+            "MediaRouter",
+            "DialMediaRouteProvider",
+            "BackForwardCache",
+            "SkiaGraphite",
+        ] {
+            assert!(
+                features.contains(&expected),
+                "missing {expected} in {features:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_diet_disabled_features_keeps_skia_graphite_when_opted_in() {
+        let features = memory_diet_disabled_features(true);
+        assert!(!features.contains(&"SkiaGraphite"));
+        assert!(features.contains(&"Glic"));
+        assert!(features.contains(&"SpareRendererForSitePerProcess"));
     }
 }

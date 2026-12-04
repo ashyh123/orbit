@@ -71,251 +71,85 @@ pub struct Browser {
     pub is_firefox: bool,
 }
 
+const fn browser(
+    key: &'static str,
+    name: &'static str,
+    dir: &'static str,
+    is_arc: bool,
+    is_firefox: bool,
+) -> Browser {
+    Browser {
+        key,
+        name,
+        dir,
+        is_arc,
+        is_firefox,
+    }
+}
+
+const fn chromium(key: &'static str, name: &'static str, dir: &'static str) -> Browser {
+    browser(key, name, dir, false, false)
+}
+
+const fn firefox_browser(key: &'static str, name: &'static str, dir: &'static str) -> Browser {
+    browser(key, name, dir, false, true)
+}
+
 /// The browsers looked for, in the order they are offered.
 pub const BROWSERS: &[Browser] = &[
-    Browser {
-        key: "arc",
-        name: "Arc",
-        dir: "Arc/User Data",
-        is_arc: true,
-        is_firefox: false,
-    },
-    Browser {
-        key: "chrome",
-        name: "Google Chrome",
-        dir: "Google/Chrome",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "dia",
-        name: "Dia",
-        dir: "Dia/User Data",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "ego-lite",
-        name: "ego lite",
-        dir: "Citro Labs/ego lite",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "brave",
-        name: "Brave",
-        dir: "BraveSoftware/Brave-Browser",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "edge",
-        name: "Microsoft Edge",
-        dir: "Microsoft Edge",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "vivaldi",
-        name: "Vivaldi",
-        dir: "Vivaldi",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "helium",
-        name: "Helium",
-        dir: "net.imput.helium",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "chromium",
-        name: "Chromium",
-        dir: "Chromium",
-        is_arc: false,
-        is_firefox: false,
-    },
+    browser("arc", "Arc", "Arc/User Data", true, false),
+    chromium("chrome", "Google Chrome", "Google/Chrome"),
+    chromium("dia", "Dia", "Dia/User Data"),
+    chromium("ego-lite", "ego lite", "Citro Labs/ego lite"),
+    chromium("brave", "Brave", "BraveSoftware/Brave-Browser"),
+    chromium("edge", "Microsoft Edge", "Microsoft Edge"),
+    chromium("vivaldi", "Vivaldi", "Vivaldi"),
+    chromium("helium", "Helium", "net.imput.helium"),
+    chromium("chromium", "Chromium", "Chromium"),
     // Opera keeps its one profile in the user data folder itself.
-    Browser {
-        key: "opera",
-        name: "Opera",
-        dir: "com.operasoftware.Opera",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "opera-gx",
-        name: "Opera GX",
-        dir: "com.operasoftware.OperaGX",
-        is_arc: false,
-        is_firefox: false,
-    },
+    chromium("opera", "Opera", "com.operasoftware.Opera"),
+    chromium("opera-gx", "Opera GX", "com.operasoftware.OperaGX"),
     // The less common of Chromium's family, and the early releases of the
     // common ones. Where each keeps its data is from what is known of it, not
     // from a copy on a Mac here: one that is somewhere else is never found,
     // and so never offered.
-    Browser {
-        key: "chrome-beta",
-        name: "Chrome Beta",
-        dir: "Google/Chrome Beta",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "chrome-dev",
-        name: "Chrome Dev",
-        dir: "Google/Chrome Dev",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "chrome-canary",
-        name: "Chrome Canary",
-        dir: "Google/Chrome Canary",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "comet",
-        name: "Comet",
-        dir: "Comet",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "brave-beta",
-        name: "Brave Beta",
-        dir: "BraveSoftware/Brave-Browser-Beta",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "brave-nightly",
-        name: "Brave Nightly",
-        dir: "BraveSoftware/Brave-Browser-Nightly",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "edge-beta",
-        name: "Edge Beta",
-        dir: "Microsoft Edge Beta",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "edge-dev",
-        name: "Edge Dev",
-        dir: "Microsoft Edge Dev",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "edge-canary",
-        name: "Edge Canary",
-        dir: "Microsoft Edge Canary",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "sidekick",
-        name: "Sidekick",
-        dir: "Sidekick",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "thorium",
-        name: "Thorium",
-        dir: "Thorium",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "yandex",
-        name: "Yandex",
-        dir: "Yandex/YandexBrowser",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "whale",
-        name: "Whale",
-        dir: "Naver/Whale",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "wavebox",
-        name: "Wavebox",
-        dir: "WaveboxApp",
-        is_arc: false,
-        is_firefox: false,
-    },
-    Browser {
-        key: "firefox",
-        name: "Firefox",
-        dir: "Firefox",
-        is_arc: false,
-        is_firefox: true,
-    },
-    Browser {
-        key: "zen",
-        name: "Zen",
-        dir: "zen",
-        is_arc: false,
-        is_firefox: true,
-    },
+    chromium("chrome-beta", "Chrome Beta", "Google/Chrome Beta"),
+    chromium("chrome-dev", "Chrome Dev", "Google/Chrome Dev"),
+    chromium("chrome-canary", "Chrome Canary", "Google/Chrome Canary"),
+    chromium("comet", "Comet", "Comet"),
+    chromium(
+        "brave-beta",
+        "Brave Beta",
+        "BraveSoftware/Brave-Browser-Beta",
+    ),
+    chromium(
+        "brave-nightly",
+        "Brave Nightly",
+        "BraveSoftware/Brave-Browser-Nightly",
+    ),
+    chromium("edge-beta", "Edge Beta", "Microsoft Edge Beta"),
+    chromium("edge-dev", "Edge Dev", "Microsoft Edge Dev"),
+    chromium("edge-canary", "Edge Canary", "Microsoft Edge Canary"),
+    chromium("sidekick", "Sidekick", "Sidekick"),
+    chromium("thorium", "Thorium", "Thorium"),
+    chromium("yandex", "Yandex", "Yandex/YandexBrowser"),
+    chromium("whale", "Whale", "Naver/Whale"),
+    chromium("wavebox", "Wavebox", "WaveboxApp"),
+    firefox_browser("firefox", "Firefox", "Firefox"),
+    firefox_browser("zen", "Zen", "zen"),
     // And of Firefox's.
-    Browser {
-        key: "librewolf",
-        name: "LibreWolf",
-        dir: "librewolf",
-        is_arc: false,
-        is_firefox: true,
-    },
-    Browser {
-        key: "waterfox",
-        name: "Waterfox",
-        dir: "Waterfox",
-        is_arc: false,
-        is_firefox: true,
-    },
-    Browser {
-        key: "floorp",
-        name: "Floorp",
-        dir: "Floorp",
-        is_arc: false,
-        is_firefox: true,
-    },
-    Browser {
-        key: "mullvad",
-        name: "Mullvad Browser",
-        dir: "MullvadBrowser",
-        is_arc: false,
-        is_firefox: true,
-    },
+    firefox_browser("librewolf", "LibreWolf", "librewolf"),
+    firefox_browser("waterfox", "Waterfox", "Waterfox"),
+    firefox_browser("floorp", "Floorp", "Floorp"),
+    firefox_browser("mullvad", "Mullvad Browser", "MullvadBrowser"),
 ];
 
 /// Safari, which is not looked for: it is on every Mac, and its own folder
 /// cannot be read, so it is offered as a step of its own ([`safari`]).
-pub const SAFARI: Browser = Browser {
-    key: "safari",
-    name: "Safari",
-    dir: "",
-    is_arc: false,
-    is_firefox: false,
-};
+pub const SAFARI: Browser = chromium("safari", "Safari", "");
 
 /// A custom Chromium user-data folder picked by the user or passed via `--data-path`.
-pub const CUSTOM_CHROMIUM: Browser = Browser {
-    key: "custom",
-    name: "Custom Chromium",
-    dir: "",
-    is_arc: false,
-    is_firefox: false,
-};
+pub const CUSTOM_CHROMIUM: Browser = chromium("custom", "Custom Chromium", "");
 
 impl Browser {
     /// macOS Login Keychain `(service, account)` used by this Chromium-family
@@ -645,64 +479,12 @@ pub fn scan_in(support: &Path) -> Vec<Source> {
             sources.extend(scan_firefox(browser, &user_data));
             continue;
         }
-        let names = read_small(&user_data.join("Local State"))
-            .map(|text| profile_names(&text))
-            .unwrap_or_default();
-        let sidebar = browser
-            .is_arc
-            .then(|| arc::read_sidebar(&user_data).ok())
-            .flatten();
-        let mut dirs = profile_dirs(&user_data, &names);
-        // Opera has no profile folders: its one profile is the folder itself.
-        let flat = dirs.is_empty() && user_data.join("Preferences").is_file();
-        if flat {
-            dirs.push(String::new());
-        }
-        for dir in dirs {
-            let path = if flat {
-                user_data.clone()
-            } else {
-                user_data.join(&dir)
-            };
-            let id_dir = if flat { "Default" } else { dir.as_str() };
-            let profile = names.get(&dir).cloned().unwrap_or_else(|| match id_dir {
-                "Default" => "Default".to_string(),
-                other => other.to_string(),
-            });
-            let (bookmarks, spaces) = match &sidebar {
-                Some(sidebar) => {
-                    let profile = arc::ArcProfile::from_dir(id_dir);
-                    (sidebar.count_pins(&profile), sidebar.count_spaces(&profile))
-                }
-                None if browser.is_arc => (0, 0),
-                None => (
-                    bookmarks::read_profile(&path)
-                        .and_then(Result::ok)
-                        .map_or(0, |found| found.count),
-                    0,
-                ),
-            };
-            let source = Source {
-                id: format!("{}:{id_dir}", browser.key),
-                browser: *browser,
-                profile,
-                history: path.join("History").is_file(),
-                cookies: cookies::chromium_db_path(&path).is_some(),
-                extensions: extensions::read_profile(&path).ids.len(),
-                dir: path,
-                bookmarks,
-                spaces,
-                permission_denied: false,
-            };
-            if source.bookmarks > 0
-                || source.history
-                || source.cookies
-                || source.extensions > 0
-                || source.spaces > 0
-            {
-                sources.push(source);
-            }
-        }
+        sources.extend(scan_chromium_dir(
+            browser,
+            &user_data,
+            browser.key,
+            browser.is_arc,
+        ));
     }
     sources
 }
@@ -716,10 +498,24 @@ pub fn scan_custom_chromium(user_data: &Path, browser: Option<Browser>) -> Vec<S
         return Vec::new();
     }
     let browser = browser.unwrap_or(CUSTOM_CHROMIUM);
+    let prefix = format!("custom:{}", user_data.to_string_lossy());
+    scan_chromium_dir(&browser, user_data, &prefix, false)
+}
+
+fn scan_chromium_dir(
+    browser: &Browser,
+    user_data: &Path,
+    id_prefix: &str,
+    read_arc: bool,
+) -> Vec<Source> {
     let names = read_small(&user_data.join("Local State"))
         .map(|text| profile_names(&text))
         .unwrap_or_default();
+    let sidebar = read_arc
+        .then(|| arc::read_sidebar(user_data).ok())
+        .flatten();
     let mut dirs = profile_dirs(user_data, &names);
+    // Opera has no profile folders: its one profile is the folder itself.
     let flat = dirs.is_empty() && user_data.join("Preferences").is_file();
     if flat {
         dirs.push(String::new());
@@ -736,22 +532,37 @@ pub fn scan_custom_chromium(user_data: &Path, browser: Option<Browser>) -> Vec<S
             "Default" => "Default".to_string(),
             other => other.to_string(),
         });
-        let bookmarks = bookmarks::read_profile(&path)
-            .and_then(Result::ok)
-            .map_or(0, |found| found.count);
+        let (bookmarks, spaces) = match &sidebar {
+            Some(sidebar) => {
+                let profile = arc::ArcProfile::from_dir(id_dir);
+                (sidebar.count_pins(&profile), sidebar.count_spaces(&profile))
+            }
+            None if read_arc => (0, 0),
+            None => (
+                bookmarks::read_profile(&path)
+                    .and_then(Result::ok)
+                    .map_or(0, |found| found.count),
+                0,
+            ),
+        };
         let source = Source {
-            id: format!("custom:{}:{id_dir}", user_data.to_string_lossy()),
-            browser,
+            id: format!("{id_prefix}:{id_dir}"),
+            browser: *browser,
             profile,
             history: path.join("History").is_file(),
             cookies: cookies::chromium_db_path(&path).is_some(),
             extensions: extensions::read_profile(&path).ids.len(),
             dir: path,
             bookmarks,
-            spaces: 0,
+            spaces,
             permission_denied: false,
         };
-        if source.bookmarks > 0 || source.history || source.cookies || source.extensions > 0 {
+        if source.bookmarks > 0
+            || source.history
+            || source.cookies
+            || source.extensions > 0
+            || source.spaces > 0
+        {
             sources.push(source);
         }
     }

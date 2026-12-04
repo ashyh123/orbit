@@ -25,7 +25,8 @@ use crate::{
     socket,
 };
 
-type Waiting = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, Error>>>>>;
+type ReplyCallback = Box<dyn FnOnce(Result<Value, Error>) + Send>;
+type Waiting = Arc<Mutex<HashMap<u64, ReplyCallback>>>;
 
 /// See the module documentation.
 pub struct Client {
@@ -53,7 +54,7 @@ impl Client {
             {
                 if let Some(app) = find_orbit_app_bundle() {
                     if launch_orbit_in_background(&app).is_ok() {
-                        wait_for_socket(path, Duration::from_secs(10))
+                        wait_for_socket(path, AUTO_LAUNCH_TIMEOUT)
                             .map_err(|err| not_reachable(path, &err))?
                     } else {
                         return Err(not_reachable(path, &error));
@@ -92,20 +93,19 @@ impl Client {
         Ok(client)
     }
 
-    /// Sends `method` and waits for Orbit's answer, for up to `timeout` if
-    /// one is given.
-    pub fn call(
+    /// Sends `method` with `params` and invokes `on_reply` once Orbit answers
+    /// or the connection drops, returning the allocated request id.
+    pub fn start_call(
         &self,
         method: &str,
         params: Value,
-        timeout: Option<Duration>,
-    ) -> Result<Value, Error> {
+        on_reply: ReplyCallback,
+    ) -> Result<u64, Error> {
         if !self.is_open() {
             return Err(Error::new(code::FAILED, ORBIT_LEFT));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (sender, answer) = mpsc::channel();
-        self.lock_waiting().insert(id, sender);
+        self.lock_waiting().insert(id, on_reply);
         let request = Request {
             id,
             method: method.to_string(),
@@ -125,6 +125,31 @@ impl Client {
                 format!("Couldn't reach Orbit: {error}"),
             ));
         }
+        Ok(id)
+    }
+
+    /// Drops the pending callback for `id` and sends a `cancel` request to Orbit.
+    pub fn cancel_pending(&self, id: u64) {
+        self.lock_waiting().remove(&id);
+        self.send_cancel(id);
+    }
+
+    /// Sends `method` and waits for Orbit's answer, for up to `timeout` if
+    /// one is given.
+    pub fn call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, Error> {
+        let (sender, answer) = mpsc::channel();
+        let id = self.start_call(
+            method,
+            params,
+            Box::new(move |outcome| {
+                let _ = sender.send(outcome);
+            }),
+        )?;
         let received = match timeout {
             Some(timeout) => answer.recv_timeout(timeout).map_err(|error| match error {
                 mpsc::RecvTimeoutError::Timeout => Error::new(
@@ -177,38 +202,20 @@ impl Client {
         if cancel.load(Ordering::SeqCst) {
             return Err(Error::new(code::REFUSED, "Cancelled."));
         }
-        if !self.is_open() {
-            return Err(Error::new(code::FAILED, ORBIT_LEFT));
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, answer) = mpsc::channel();
-        self.lock_waiting().insert(id, sender);
-        let request = Request {
-            id,
-            method: method.to_string(),
+        let id = self.start_call(
+            method,
             params,
-        };
-        let mut line = request.to_line();
-        line.push('\n');
-        let sent = self
-            .writer
-            .lock()
-            .map_err(|_| io::Error::other("the connection broke"))
-            .and_then(|mut writer| writer.write_all(line.as_bytes()));
-        if let Err(error) = sent {
-            self.lock_waiting().remove(&id);
-            return Err(Error::new(
-                code::FAILED,
-                format!("Couldn't reach Orbit: {error}"),
-            ));
-        }
+            Box::new(move |outcome| {
+                let _ = sender.send(outcome);
+            }),
+        )?;
 
         const POLL_STEP: Duration = Duration::from_millis(25);
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             if cancel.load(Ordering::SeqCst) {
-                self.send_cancel(id);
-                self.lock_waiting().remove(&id);
+                self.cancel_pending(id);
                 return Err(Error::new(code::REFUSED, "Cancelled."));
             }
             let wait_for = match deadline {
@@ -252,9 +259,7 @@ impl Client {
         self.open.load(Ordering::Relaxed)
     }
 
-    fn lock_waiting(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<u64, mpsc::Sender<Result<Value, Error>>>> {
+    fn lock_waiting(&self) -> std::sync::MutexGuard<'_, HashMap<u64, ReplyCallback>> {
         self.waiting
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -281,19 +286,25 @@ fn read_replies(stream: UnixStream, waiting: &Waiting, open: &AtomicBool) {
         let Some(reply) = Reply::from_line(line.trim_end()) else {
             continue;
         };
-        let sender = waiting
+        let callback = waiting
             .lock()
             .ok()
             .and_then(|mut waiting| waiting.remove(&reply.id));
-        if let Some(sender) = sender {
-            sender.send(reply.outcome).ok();
+        if let Some(callback) = callback {
+            callback(reply.outcome);
         }
     }
     open.store(false, Ordering::Relaxed);
-    // Everyone still waiting hears that Orbit is gone: dropping their
-    // senders ends their waits.
-    if let Ok(mut waiting) = waiting.lock() {
-        waiting.clear();
+    fail_all_waiting(waiting);
+}
+
+fn fail_all_waiting(waiting: &Waiting) {
+    let callbacks: Vec<_> = waiting
+        .lock()
+        .map(|mut map| map.drain().map(|(_, cb)| cb).collect())
+        .unwrap_or_default();
+    for callback in callbacks {
+        callback(Err(Error::new(code::FAILED, ORBIT_LEFT)));
     }
 }
 
@@ -376,7 +387,6 @@ fn find_orbit_app_bundle() -> Option<PathBuf> {
 }
 
 fn launch_orbit_in_background(app: &Path) -> io::Result<()> {
-    let _ = AUTO_LAUNCH_TIMEOUT;
     std::process::Command::new("/usr/bin/open")
         .args(["-g", "-j", "-a"])
         .arg(app)

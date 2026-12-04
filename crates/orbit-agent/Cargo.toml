@@ -14,8 +14,9 @@ name = "orbit"
 path = "src/bin/orbit.rs"
 
 [features]
-default = ["script"]
-script = ["dep:rquickjs"]
+default = ["cli", "script"]
+cli = []
+script = ["cli", "dep:rquickjs"]
 
 [dependencies]
 serde_json = "1"

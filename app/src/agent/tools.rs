@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -25,8 +25,8 @@ use serde_json::{json, Value};
 
 use super::{
     page::{
-        describe_key_combo, parse_key_combo, MockRule, Page, ScreenshotOptions, SelectorState,
-        Trouble, Wait,
+        describe_key_combo, parse_key_combo, FetchRequest, InputMode, MockRule, Page,
+        ScreenshotOptions, SelectorState, Trouble, Wait, WatchCondition,
     },
     replies,
     snapshot::{self, Scope},
@@ -37,8 +37,8 @@ use crate::browser::{
 };
 
 /// How long a page that was just opened gets to give its DevTools target.
-const TARGET_TRIES: u32 = 80;
-const TARGET_WAIT: Duration = Duration::from_millis(100);
+const TARGET_TRIES: u32 = 530;
+const TARGET_WAIT: Duration = Duration::from_millis(15);
 /// How long `open` and `navigate` wait for the page to load before
 /// answering. Past it they answer anyway, and say it is still loading.
 const LOAD: Duration = Duration::from_secs(15);
@@ -115,6 +115,13 @@ pub struct TabRefs {
     cached_ref_count: usize,
     /// Folded item count of the last snapshot, reported again on a cache hit when > 0.
     cached_folded: usize,
+}
+
+fn lock_refs(
+    refs: &Mutex<HashMap<u64, TabRefs>>,
+) -> std::sync::MutexGuard<'_, HashMap<u64, TabRefs>> {
+    refs.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Folds a fresh snapshot's table into the tab's previous one.
@@ -210,8 +217,6 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
         .insert((connection, request.id), Arc::clone(&cancel));
     says(connection, doing(&request.method), cx);
     note_call(connection, cx);
-    let asked = asked(&request.method, &request.params);
-    let listed = lists(connection, &asked, cx);
     let began = std::time::Instant::now();
     cx.spawn(async move |cx| {
         let outcome = run(
@@ -222,18 +227,14 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
             cx,
         )
         .await;
-        cx.update(|cx| {
+        let (outcome, audit_rec) = cx.update(|cx| {
             cx.global_mut::<Agents>()
                 .in_flight
                 .remove(&(connection, request.id));
             says(connection, "Idle", cx);
             note_call(connection, cx);
             let outcome = outcome.map(|value| tell_woken(connection, value, cx));
-            // The first call is what opens the window, so it is listed
-            // only now.
-            let listed = listed.or_else(|| lists(connection, &asked, cx));
-            answers(connection, listed, &outcome, began.elapsed(), cx);
-            super::audit::record(
+            let audit_rec = super::audit::prepare(
                 connection,
                 &request.method,
                 &request.params,
@@ -241,8 +242,16 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
                 began.elapsed(),
                 cx,
             );
-            super::reply(connection, request.id, outcome, cx)
+            (outcome, audit_rec)
         });
+        if let Some(rec) = audit_rec {
+            let _ = off_main(cx, move || {
+                super::audit::write_prepared(rec);
+                Ok(())
+            })
+            .await;
+        }
+        cx.update(|cx| super::reply(connection, request.id, outcome, cx));
     })
     .detach();
 }
@@ -257,12 +266,36 @@ fn note_call(connection: u64, cx: &mut App) {
     }
 }
 
+/// Handles [`super::server::Inbound::TouchCall`] from [`super::fast_router::FastRouter`],
+/// refreshing `last_call` and syncing `paused` state without blocking the fast reply.
+pub(super) fn touch_call_from_fast_router(connection: u64, cx: &mut App) {
+    if let Some(agents) = cx.try_global::<Agents>() {
+        agents.fast_router.clear_touch_pending(connection);
+    }
+    note_call(connection, cx);
+    let (window, space_id) = cx
+        .try_global::<Agents>()
+        .and_then(|agents| agents.agents.get(&connection))
+        .map(|agent| (agent.window, agent.space_id))
+        .unwrap_or((None, None));
+    if let Some(window) = window {
+        if let Ok(Some((_, paused))) =
+            window.update(cx, |this, _, _| this.agent_status_for(space_id))
+        {
+            if let Some(agents) = cx.try_global::<Agents>() {
+                agents.fast_router.set_paused(connection, paused);
+            }
+        }
+    }
+}
+
 /// Tells the agent, once, of the tabs its call found asleep and loaded
 /// afresh: its refs there are stale, and whatever the page held in memory
 /// (JS state, typed text, scroll) is gone.
 fn tell_woken(connection: u64, mut value: Value, cx: &mut App) -> Value {
-    let woke = cx
-        .global_mut::<Agents>()
+    let agents = cx.global_mut::<Agents>();
+    agents.fast_router.set_woke_pending(connection, false);
+    let woke = agents
         .agents
         .get_mut(&connection)
         .map(|agent| std::mem::take(&mut agent.woke))
@@ -287,132 +320,6 @@ fn tell_woken(connection: u64, mut value: Value, cx: &mut App) -> Value {
     value
 }
 
-/// A call as the console in the agent's window shows it: the tool, and what
-/// it was given.
-fn asked(method: &str, params: &Value) -> String {
-    let given = |key: &str| params.get(key).and_then(Value::as_str);
-    let short = |text: &str| {
-        let line: String = text.chars().take(70).collect();
-        match line.len() < text.len() {
-            true => format!("{line}…"),
-            false => line,
-        }
-    };
-    let mut parts = vec![method.to_string()];
-    if let Some(url) = given("url") {
-        // An address without what everyone's has.
-        let bare = url
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
-        parts.push(short(bare.trim_end_matches('/')));
-    }
-    for key in [
-        "action",
-        "space",
-        "tab",
-        "ref",
-        "locator",
-        "source_ref",
-        "target_ref",
-        "root",
-        "scope",
-        "key",
-        "direction",
-        "for",
-        "selector",
-        "method",
-        "reason",
-        "save_as",
-        "path",
-        "task_id",
-        "request_id",
-        "name",
-        "layout",
-        "query",
-        "id",
-    ] {
-        if let Some(value) = given(key) {
-            parts.push(short(value));
-        }
-    }
-    for key in ["text", "value", "expression"] {
-        if let Some(text) = given(key) {
-            parts.push(format!("\"{}\"", short(text)));
-        }
-    }
-    if let Some(files) = params.get("files").and_then(Value::as_array) {
-        parts.push(format!(
-            "({} file{})",
-            files.len(),
-            if files.len() == 1 { "" } else { "s" }
-        ));
-    }
-    if let Some(steps) = params.get("steps").and_then(Value::as_array) {
-        parts.push(format!("({} steps)", steps.len()));
-    }
-    if let Some(values) = params.get("values").and_then(Value::as_array) {
-        let values: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
-        parts.push(short(&values.join(", ")));
-    }
-    parts.join(" ")
-}
-
-/// Puts a call in the list in the agent's window, if it has one yet.
-fn lists(connection: u64, asked: &str, cx: &mut App) -> Option<u64> {
-    let agent = cx.global::<Agents>().agents.get(&connection)?;
-    let (window, space_id) = (agent.window?, agent.space_id);
-    window
-        .update(cx, |this, _, cx| {
-            this.agent_asked(space_id, asked.to_string(), cx)
-        })
-        .ok()
-        .flatten()
-}
-
-/// Says in the list how a call came out: the first lines of the answer.
-fn answers(
-    connection: u64,
-    listed: Option<u64>,
-    outcome: &Result<Value, Error>,
-    took: Duration,
-    cx: &mut App,
-) {
-    let Some(listed) = listed else {
-        return;
-    };
-    let window = cx
-        .global::<Agents>()
-        .agents
-        .get(&connection)
-        .and_then(|agent| agent.window);
-    let Some(window) = window else {
-        return;
-    };
-    let gist = |text: &str| -> gpui::SharedString {
-        let lines: Vec<&str> = text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        let mut shown: String = lines.iter().take(2).copied().collect::<Vec<_>>().join("\n");
-        shown = shown.chars().take(160).collect();
-        if lines.len() > 2 {
-            shown.push_str(&format!("\n… {} more lines", lines.len() - 2));
-        }
-        shown.into()
-    };
-    let answer = match outcome {
-        Ok(value) => Ok(gist(
-            value.get("text").and_then(Value::as_str).unwrap_or("Done."),
-        )),
-        Err(error) => Err(gist(&error.message)),
-    };
-    window
-        .update(cx, |this, _, cx| {
-            this.agent_answered(listed, answer, took, cx)
-        })
-        .ok();
-}
-
 /// What an agent is told that is no longer on the list: it disconnected, or
 /// the person turned agents off, which hangs up on every agent.
 pub(super) fn gone() -> Error {
@@ -430,7 +337,6 @@ pub(super) fn gone() -> Error {
 /// way to the page.
 fn may_act(connection: u64, cx: &mut App) -> Result<Live, Error> {
     refuse_if_stopped(connection, cx)?;
-    super::check_space(connection, cx)?;
     let agent = cx.global::<Agents>().agents.get(&connection);
     agent.map(|agent| agent.live.clone()).ok_or_else(gone)
 }
@@ -503,13 +409,12 @@ fn adopt_guardrails(
     requested: Option<Guardrails>,
     cx: &mut App,
 ) -> Result<Guardrails, Error> {
-    let agent = cx
-        .global_mut::<Agents>()
-        .agents
-        .get_mut(&connection)
-        .ok_or_else(gone)?;
+    let agents = cx.global_mut::<Agents>();
+    let agent = agents.agents.get_mut(&connection).ok_or_else(gone)?;
     agent.scope = agent.scope.adopt(requested)?;
-    Ok(agent.scope.clone())
+    let scope = agent.scope.clone();
+    agents.fast_router.set_scope(connection, scope.clone());
+    Ok(scope)
 }
 
 /// Takes on the guardrails of persistent task `task_id`, if it has any, so
@@ -570,10 +475,27 @@ fn check_guardrails(guardrails: &Guardrails, method: &str, params: &Value) -> Re
         "navigate" if params.get("action").and_then(Value::as_str).is_none() => {
             web_address(params).ok()
         }
-        "fetch" => params
-            .get("url")
-            .and_then(Value::as_str)
-            .and_then(absolute_fetch_address),
+        "fetch" => {
+            if let Some(url) = params
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(absolute_fetch_address)
+            {
+                guardrails.check_address(&url, "`fetch`")?;
+            }
+            if let Some(requests) = params.get("requests").and_then(Value::as_array) {
+                for req in requests {
+                    if let Some(url) = req
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .and_then(absolute_fetch_address)
+                    {
+                        guardrails.check_address(&url, "`fetch`")?;
+                    }
+                }
+            }
+            return Ok(());
+        }
         "cdp" => params
             .pointer("/params/url")
             .and_then(Value::as_str)
@@ -630,7 +552,10 @@ fn refuse_if_stopped_or_closed(
     let claimed = agent.claimed_user_space;
     match window.update(cx, |this, _, _| this.agent_status_for(space_id)) {
         Ok(Some((false, _))) | Ok(None) | Err(_) if claimed => {
-            if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+            let agents = cx.global_mut::<Agents>();
+            agents.fast_router.set_stopped(connection, true);
+            agents.fast_router.clear_tabs(connection);
+            if let Some(agent) = agents.agents.get_mut(&connection) {
                 agent.stopped = true;
                 agent.window = None;
                 agent.space_id = None;
@@ -641,16 +566,34 @@ fn refuse_if_stopped_or_closed(
                 "The person disconnected you from their space, which stops you.",
             ))
         }
-        Ok(Some((_, false))) => Ok(()),
-        Ok(Some((_, true))) if allow_paused => Ok(()),
-        Ok(Some((_, true))) => Err(Error::new(
-            code::PAUSED,
-            "The person has taken over your workspace and is using it. Tell them what you were \
-             doing, and wait until they hand it back. Then take a new snapshot before you go \
-             on: they may have changed the page.",
-        )),
+        Ok(Some((_, false))) => {
+            cx.global::<Agents>()
+                .fast_router
+                .set_paused(connection, false);
+            Ok(())
+        }
+        Ok(Some((_, true))) if allow_paused => {
+            cx.global::<Agents>()
+                .fast_router
+                .set_paused(connection, true);
+            Ok(())
+        }
+        Ok(Some((_, true))) => {
+            cx.global::<Agents>()
+                .fast_router
+                .set_paused(connection, true);
+            Err(Error::new(
+                code::PAUSED,
+                "The person has taken over your workspace and is using it. Tell them what you were \
+                 doing, and wait until they hand it back. Then take a new snapshot before you go \
+                 on: they may have changed the page.",
+            ))
+        }
         Ok(None) | Err(_) => {
-            if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+            let agents = cx.global_mut::<Agents>();
+            agents.fast_router.set_stopped(connection, true);
+            agents.fast_router.clear_tabs(connection);
+            if let Some(agent) = agents.agents.get_mut(&connection) {
                 agent.stopped = true;
                 agent.window = None;
                 agent.space_id = None;
@@ -838,13 +781,10 @@ async fn run(
             let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
             refuse_while_dialog_open(&ph.target)?;
             let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
-            let text = off_main(cx, move || {
-                attach_to_act(&ph.target, ph.ffi, &live)?
-                    .read()
-                    .map_err(failed)
+            off_main(cx, move || {
+                run_read_blocking(ph.tab, &ph.target, ph.ffi, &live)
             })
-            .await?;
-            Ok(json!({ "text": text, "tab": tab_name(ph.tab) }))
+            .await
         }
         "click" => click(connection, params, cancel, cx).await,
         "type" => type_text(connection, params, cancel, cx).await,
@@ -940,11 +880,13 @@ fn workspace_or_new(
                 cx,
             )
         }) {
-            if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+            let agents = cx.global_mut::<Agents>();
+            agents.fast_router.clear_tabs(connection);
+            if let Some(agent) = agents.agents.get_mut(&connection) {
                 agent.window = Some(host);
                 agent.space_id = Some(space_id);
                 agent.claimed_user_space = false;
-                agent.refs.clear();
+                lock_refs(&agent.refs).clear();
             }
             return Ok((host, Some(space_id)));
         }
@@ -953,11 +895,13 @@ fn workspace_or_new(
         if let Ok(space_id) = host.update(cx, |this, _, cx| {
             this.create_task_space(connection, name.clone(), space_name, profile, cx)
         }) {
-            if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+            let agents = cx.global_mut::<Agents>();
+            agents.fast_router.clear_tabs(connection);
+            if let Some(agent) = agents.agents.get_mut(&connection) {
                 agent.window = Some(host);
                 agent.space_id = Some(space_id);
                 agent.claimed_user_space = false;
-                agent.refs.clear();
+                lock_refs(&agent.refs).clear();
             }
             return Ok((host, Some(space_id)));
         }
@@ -979,11 +923,13 @@ fn workspace_or_new(
             })
             .ok();
     }
-    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+    let agents = cx.global_mut::<Agents>();
+    agents.fast_router.clear_tabs(connection);
+    if let Some(agent) = agents.agents.get_mut(&connection) {
         agent.window = Some(window);
         agent.space_id = None;
         agent.claimed_user_space = false;
-        agent.refs.clear();
+        lock_refs(&agent.refs).clear();
     }
     Ok((window, None))
 }
@@ -1146,18 +1092,21 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
         }
         cx.update(|cx| {
             let agents = cx.global_mut::<Agents>();
-            let removed_tid = if let Some(agent) = agents.agents.get_mut(&connection) {
+            agents.fast_router.clear_tabs(connection);
+            let (removed_tid, new_live) = if let Some(agent) = agents.agents.get_mut(&connection) {
                 agent.window = None;
                 agent.space_id = None;
                 agent.claimed_user_space = false;
-                agent.in_space = None;
-                agent.refs.clear();
+                lock_refs(&agent.refs).clear();
                 agent.live.end();
                 agent.live = Live::new();
-                agent.task_id.take()
+                (agent.task_id.take(), Some(agent.live.clone()))
             } else {
-                None
+                (None, None)
             };
+            if let Some(live) = new_live {
+                agents.fast_router.set_live(connection, live);
+            }
             if let Some(tid) = removed_tid {
                 agents.tasks.remove(&tid);
             }
@@ -1230,14 +1179,17 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
         ));
     }
     cx.update(|cx| {
-        if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+        let agents = cx.global_mut::<Agents>();
+        agents.fast_router.clear_tabs(connection);
+        if let Some(agent) = agents.agents.get_mut(&connection) {
             agent.window = None;
             agent.space_id = None;
             agent.claimed_user_space = false;
-            agent.in_space = None;
-            agent.refs.clear();
+            lock_refs(&agent.refs).clear();
             agent.live.end();
             agent.live = Live::new();
+            let live = agent.live.clone();
+            agents.fast_router.set_live(connection, live);
         }
     });
     window
@@ -1364,6 +1316,7 @@ fn find_human_window(
 fn detach_current_workspace(connection: u64, cx: &mut App) {
     let snapshot = {
         let agents = cx.global_mut::<Agents>();
+        agents.fast_router.clear_tabs(connection);
         let Some(agent) = agents.agents.get_mut(&connection) else {
             return;
         };
@@ -1376,10 +1329,11 @@ fn detach_current_workspace(connection: u64, cx: &mut App) {
         agent.window = None;
         agent.space_id = None;
         agent.claimed_user_space = false;
-        agent.in_space = None;
-        agent.refs.clear();
+        lock_refs(&agent.refs).clear();
         agent.live.end();
         agent.live = Live::new();
+        let new_live = agent.live.clone();
+        agents.fast_router.set_live(connection, new_live);
         state
     };
 
@@ -1509,8 +1463,6 @@ async fn take_over(
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
-    use super::Entry;
-
     let parsed = parse_take_over_params(params)?;
     let _ = parsed.reason;
     let space_filter = parsed.space_filter;
@@ -1572,12 +1524,13 @@ async fn take_over(
             ));
         }
         cx.update(|cx| {
-            if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+            let agents = cx.global_mut::<Agents>();
+            agents.fast_router.clear_tabs(connection);
+            if let Some(agent) = agents.agents.get_mut(&connection) {
                 agent.window = Some(window);
                 agent.space_id = Some(space_id);
                 agent.claimed_user_space = true;
-                agent.in_space = Some((space_id, Entry::Allowed));
-                agent.refs.clear();
+                lock_refs(&agent.refs).clear();
             }
         });
     }
@@ -1704,8 +1657,6 @@ fn attach_space_for_connection(
     cancel: Option<&Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<SwitchOutcome, Error> {
-    use super::Entry;
-
     let wanted = wanted.trim();
     if wanted.is_empty() {
         return Err(Error::new(
@@ -1738,7 +1689,6 @@ fn attach_space_for_connection(
                 this.agent_enters(space_id, None, window, cx)
             })
             .map_err(|_| no_window())?;
-        cx.update(|cx| super::note_space(connection, None, cx));
         return Ok(SwitchOutcome::Agents { window, space_id });
     }
 
@@ -1788,12 +1738,13 @@ fn attach_space_for_connection(
                     ));
                 }
                 cx.update(|cx| {
-                    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+                    let agents = cx.global_mut::<Agents>();
+                    agents.fast_router.clear_tabs(connection);
+                    if let Some(agent) = agents.agents.get_mut(&connection) {
                         agent.window = Some(window);
                         agent.space_id = Some(space_id);
                         agent.claimed_user_space = true;
-                        agent.in_space = Some((space_id, Entry::Allowed));
-                        agent.refs.clear();
+                        lock_refs(&agent.refs).clear();
                     }
                     hold_to_guardrails(connection, cx);
                 });
@@ -1840,7 +1791,6 @@ fn attach_space_for_connection(
             this.agent_enters(space_id, Some(&saved), window, cx)
         })
         .map_err(|_| no_window())?;
-    cx.update(|cx| super::note_space(connection, Some((saved.id, Entry::Allowed)), cx));
     Ok(SwitchOutcome::UserSpace {
         window,
         window_space_id: space_id,
@@ -1883,7 +1833,7 @@ async fn switch_space(
 
 // Tabs
 
-fn tab_name(tab: u64) -> String {
+pub(super) fn tab_name(tab: u64) -> String {
     format!("t{tab}")
 }
 
@@ -1904,7 +1854,7 @@ fn parse_tab_id(name: &str) -> Result<u64, Error> {
 
 /// The tab a call names, as a number: `t14`, or `w1-t14` as the plan first
 /// had it.
-fn named_tab(params: &Value) -> Result<Option<u64>, Error> {
+pub(super) fn named_tab(params: &Value) -> Result<Option<u64>, Error> {
     let Some(name) = params.get("tab").and_then(Value::as_str) else {
         return Ok(None);
     };
@@ -2044,12 +1994,14 @@ fn attach_or_create_persistent_task(
                 t.state = TaskState::Active;
                 t.hand_off_reason = None;
             }
+            let agents = cx.global_mut::<Agents>();
+            agents.fast_router.clear_tabs(connection);
             if let Some(agent) = agents.agents.get_mut(&connection) {
                 agent.window = Some(task.window);
                 agent.space_id = Some(task.space_id);
                 agent.claimed_user_space = false;
                 agent.task_id = Some(task_id.to_string());
-                agent.refs.clear();
+                lock_refs(&agent.refs).clear();
             }
             return Ok((task.window, Some(task.space_id)));
         }
@@ -2338,18 +2290,19 @@ async fn arrive(
         let until = std::time::Instant::now() + LOAD;
         // Going back within a page changes no document, so this only waits
         // a little for one.
-        let change_by = std::time::Instant::now() + Duration::from_secs(3);
-        while let Some(before) = &before {
-            check_cancel(cancel_bg.as_ref())?;
-            let moved = page.document().is_ok_and(|now| &now != before);
-            if moved || std::time::Instant::now() >= change_by {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if let Some(before) = before.as_deref() {
+            page.wait_for_loader_change(before, Duration::from_secs(3), cancel_bg.as_ref())
+                .map_err(wait_error)?;
         }
         let left = until.saturating_duration_since(std::time::Instant::now());
         let loaded = page
-            .wait_cancellable(Wait::Arrival, "", left, cancel_bg.as_ref())
+            .wait_cancellable_with_bridge(
+                Wait::Arrival,
+                "",
+                left,
+                cancel_bg.as_ref(),
+                Some(&ph.bridge),
+            )
             .map_err(wait_error)?;
         // Chromium shows a page of its own where one could not be had. That
         // is no page to act on: say why instead.
@@ -2515,7 +2468,9 @@ async fn page_of(
             .map_err(|_| no_window())?;
         if let Some(tab) = woke {
             cx.update(|cx| {
-                if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+                let agents = cx.global_mut::<Agents>();
+                agents.fast_router.set_woke_pending(connection, true);
+                if let Some(agent) = agents.agents.get_mut(&connection) {
                     agent.woke.push(tab);
                 }
             });
@@ -2523,7 +2478,32 @@ async fn page_of(
         match found {
             None => return Err(no_tab()),
             Some(Err(refused)) => return Err(refused),
-            Some(Ok(Some(handle))) => return Ok(handle),
+            Some(Ok(Some(handle))) => {
+                cx.update(|cx| {
+                    let agents = cx.global::<Agents>();
+                    if let Some(ref ffi) = handle.ffi {
+                        agents.fast_router.upsert_tab(
+                            connection,
+                            handle.tab,
+                            handle.target.clone(),
+                            Arc::clone(ffi),
+                            Arc::clone(&handle.bridge),
+                        );
+                    }
+                    agents.fast_router.set_active_tab(connection, handle.tab);
+                    if let Some(sid) = space_id {
+                        let label = crate::browser::space_names(cx)
+                            .into_iter()
+                            .find(|(id, _)| *id == sid)
+                            .map(|(_, l)| l)
+                            .unwrap_or_else(|| format!("space:{sid}"));
+                        agents.fast_router.set_space_name(connection, Some(label));
+                    } else {
+                        agents.fast_router.set_space_name(connection, None);
+                    }
+                });
+                return Ok(handle);
+            }
             Some(Ok(None)) => cx.background_executor().timer(TARGET_WAIT).await,
         }
     }
@@ -2571,7 +2551,7 @@ fn attach_to_act(target: &str, ffi: Option<Arc<DevToolsFfi>>, live: &Live) -> Re
     Ok(page)
 }
 
-fn failed(message: String) -> Error {
+pub(super) fn failed(message: String) -> Error {
     Error::new(code::FAILED, message)
 }
 
@@ -2601,8 +2581,10 @@ fn trouble(trouble: Trouble) -> Error {
 
 fn forget_refs(connection: u64, tab: u64, cx: &mut AsyncApp) {
     cx.update(|cx| {
-        if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
-            agent.refs.remove(&tab);
+        let agents = cx.global::<Agents>();
+        agents.fast_router.remove_tab(connection, tab);
+        if let Some(agent) = agents.agents.get(&connection) {
+            lock_refs(&agent.refs).remove(&tab);
         }
     });
 }
@@ -2646,18 +2628,22 @@ fn snapshot_space_tabs(connection: u64, cx: &mut AsyncApp) -> Vec<u64> {
 }
 
 /// How an action's receipt learns whether the action opened a popup.
+#[derive(Clone, Copy)]
 enum PopupWatch {
     /// The action cannot open one.
     Never,
     /// It might, and nothing says so as it happens: look again after a pause.
     Linger,
-    /// A plain left click. A page's `window.open` and `target=_blank` links
-    /// reach `on_before_popup` through a synchronous IPC, so the tab's popup
-    /// count has moved before the click is acknowledged, or not at all.
-    Counted {
-        bridge: Arc<RendererBridge>,
-        before: u64,
-    },
+    /// A counted popup request was observed; wait for its tab to appear.
+    Arriving,
+}
+
+fn popup_watch_counted(bridge: &RendererBridge, before: u64) -> PopupWatch {
+    if bridge.popup_requests() != before {
+        PopupWatch::Arriving
+    } else {
+        PopupWatch::Never
+    }
 }
 
 /// How long [`PopupWatch::Linger`] pauses before looking again.
@@ -2692,17 +2678,13 @@ async fn collect_action_receipt(
                 new_ids = new_tabs(cx);
                 dialog = Page::cached_pending_dialog(target);
             }
-            PopupWatch::Counted { bridge, before } => {
-                if bridge.popup_requests() != before {
-                    let deadline = std::time::Instant::now() + POPUP_ARRIVAL;
-                    while new_ids.is_empty()
-                        && dialog.is_none()
-                        && std::time::Instant::now() < deadline
-                    {
-                        cx.background_executor().timer(POPUP_POLL).await;
-                        new_ids = new_tabs(cx);
-                        dialog = Page::cached_pending_dialog(target);
-                    }
+            PopupWatch::Arriving => {
+                let deadline = std::time::Instant::now() + POPUP_ARRIVAL;
+                while new_ids.is_empty() && dialog.is_none() && std::time::Instant::now() < deadline
+                {
+                    cx.background_executor().timer(POPUP_POLL).await;
+                    new_ids = new_tabs(cx);
+                    dialog = Page::cached_pending_dialog(target);
                 }
             }
         }
@@ -2836,11 +2818,20 @@ struct ParsedSnapshotArgs {
     cache_key: SnapshotCacheKey,
 }
 
-fn parse_snapshot_args(
-    connection: u64,
+pub(super) fn run_read_blocking(
+    tab: u64,
+    target: &str,
+    ffi: Option<Arc<DevToolsFfi>>,
+    live: &Live,
+) -> Result<Value, Error> {
+    let text = attach_to_act(target, ffi, live)?.read().map_err(failed)?;
+    Ok(json!({ "text": text, "tab": tab_name(tab) }))
+}
+
+fn parse_snapshot_args_from_refs(
+    refs: &Mutex<HashMap<u64, TabRefs>>,
     tab: u64,
     params: &Value,
-    cx: &mut AsyncApp,
 ) -> Result<ParsedSnapshotArgs, Error> {
     let interactive = params
         .get("interactive")
@@ -2888,12 +2879,13 @@ fn parse_snapshot_args(
     };
     let root_lookup = match root_ref {
         Some(ref name) => {
-            let known = cx.update(|cx| {
-                let agent = cx.global::<Agents>().agents.get(&connection)?;
-                let refs = agent.refs.get(&tab)?;
-                let entry = refs.nodes.get(name)?;
-                Some((refs.document.clone(), entry.target.clone()))
-            });
+            let known = {
+                let map = lock_refs(refs);
+                map.get(&tab).and_then(|r| {
+                    let entry = r.nodes.get(name)?;
+                    Some((r.document.clone(), entry.target.clone()))
+                })
+            };
             let Some((doc, ref_target)) = known else {
                 return Err(Error::new(
                     code::STALE_REF,
@@ -2938,21 +2930,20 @@ fn parse_snapshot_args(
     })
 }
 
-fn try_snapshot_cache_hit(
-    connection: u64,
+fn try_snapshot_cache_hit_from_refs(
+    refs: &Mutex<HashMap<u64, TabRefs>>,
     tab: u64,
     target: &str,
     epoch: u64,
     cache_key: &SnapshotCacheKey,
     diff: bool,
-    cx: &mut AsyncApp,
 ) -> Option<Value> {
     if epoch == 0 || Page::cached_pending_dialog(target).is_some() {
         return None;
     }
-    let (heading, last_text, ref_count, folded) = cx.update(|cx| {
-        let agent = cx.global::<Agents>().agents.get(&connection)?;
-        let refs = agent.refs.get(&tab)?;
+    let (heading, last_text, ref_count, folded) = {
+        let map = lock_refs(refs);
+        let refs = map.get(&tab)?;
         if refs.cached_epoch == epoch && refs.cached_key.as_ref() == Some(cache_key) {
             Some((
                 refs.cached_heading.clone(),
@@ -2963,7 +2954,7 @@ fn try_snapshot_cache_hit(
         } else {
             None
         }
-    })?;
+    }?;
     let body = if diff {
         "(no changes since last snapshot)\n".to_string()
     } else {
@@ -3159,46 +3150,69 @@ async fn snapshot(
     let ffi = ph.ffi;
     let bridge = ph.bridge;
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-    let args = parse_snapshot_args(connection, tab, params, cx)?;
+    let refs = cx
+        .update(|cx| {
+            cx.global::<Agents>()
+                .agents
+                .get(&connection)
+                .map(|agent| Arc::clone(&agent.refs))
+        })
+        .ok_or_else(gone)?;
+    let params = params.clone();
+    off_main(cx, move || {
+        run_snapshot_with_refs(&refs, tab, &target, ffi, bridge, &live, &params)
+    })
+    .await
+}
+
+pub(super) fn run_snapshot_with_refs(
+    refs: &Mutex<HashMap<u64, TabRefs>>,
+    tab: u64,
+    target: &str,
+    ffi: Option<Arc<DevToolsFfi>>,
+    bridge: Arc<RendererBridge>,
+    live: &Live,
+    params: &Value,
+) -> Result<Value, Error> {
+    refuse_while_dialog_open(target)?;
+    let args = parse_snapshot_args_from_refs(refs, tab, params)?;
 
     let epoch = bridge.dirty_epoch();
-    if let Some(cached) = try_snapshot_cache_hit(
-        connection,
-        tab,
-        &target,
-        epoch,
-        &args.cache_key,
-        args.diff,
-        cx,
-    ) {
+    if let Some(cached) =
+        try_snapshot_cache_hit_from_refs(refs, tab, target, epoch, &args.cache_key, args.diff)
+    {
         return Ok(cached);
     }
 
-    let prev_state = cx.update(|cx| {
-        let agent = cx.global::<Agents>().agents.get(&connection)?;
-        let refs = agent.refs.get(&tab)?;
-        Some(PrevSnapshotState {
-            document: refs.document.clone(),
-            cdp_map: refs.node_to_ref.clone(),
-            renderer_map: refs.renderer_refs.clone(),
-            next_ref: refs.next_ref,
-            last_text: refs.last_texts.get(&args.cache_key).cloned(),
+    let prev_state = {
+        let map = lock_refs(refs);
+        map.get(&tab).map(|r| PrevSnapshotState {
+            document: r.document.clone(),
+            cdp_map: r.node_to_ref.clone(),
+            renderer_map: r.renderer_refs.clone(),
+            next_ref: r.next_ref,
+            last_text: r.last_texts.get(&args.cache_key).cloned(),
         })
-    });
+    };
 
     let job = SnapshotCaptureJob {
-        target,
+        target: target.to_string(),
         ffi,
         bridge,
-        live,
+        live: live.clone(),
         options: args.options,
         scope: args.scope,
         selector: args.selector,
         root_lookup: args.root_lookup,
         prev_state,
     };
-    let outcome = off_main(cx, move || capture_snapshot_off_main(job)).await;
-    let captured = forget_if_stale(connection, tab, outcome, cx)?;
+    let outcome = capture_snapshot_off_main(job);
+    if let Err(ref err) = outcome {
+        if err.code == code::STALE_REF {
+            lock_refs(refs).remove(&tab);
+        }
+    }
+    let captured = outcome?;
 
     let SnapshotRefTables {
         nodes,
@@ -3225,29 +3239,28 @@ async fn snapshot(
     let cached_epoch = captured.cached_epoch;
     let ref_count = captured.result.snapshot.refs.len();
     let folded = captured.result.snapshot.folded;
-    cx.update(|cx| {
-        if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
-            let fresh = TabRefs {
-                document: captured.result.document,
-                nodes,
-                node_to_ref,
-                renderer_refs,
-                next_ref: captured.result.next_ref,
-                last_texts: HashMap::from([(cache_key.clone(), full_text)]),
-                cached_epoch: if used_renderer { cached_epoch } else { 0 },
-                cached_key: if used_renderer && cached_epoch > 0 {
-                    Some(cache_key)
-                } else {
-                    None
-                },
-                cached_heading: heading.clone(),
-                cached_ref_count: ref_count,
-                cached_folded: folded,
-            };
-            let prev = agent.refs.remove(&tab);
-            agent.refs.insert(tab, merge_tab_refs(prev, fresh));
-        }
-    });
+    {
+        let fresh = TabRefs {
+            document: captured.result.document,
+            nodes,
+            node_to_ref,
+            renderer_refs,
+            next_ref: captured.result.next_ref,
+            last_texts: HashMap::from([(cache_key.clone(), full_text)]),
+            cached_epoch: if used_renderer { cached_epoch } else { 0 },
+            cached_key: if used_renderer && cached_epoch > 0 {
+                Some(cache_key)
+            } else {
+                None
+            },
+            cached_heading: heading.clone(),
+            cached_ref_count: ref_count,
+            cached_folded: folded,
+        };
+        let mut map = lock_refs(refs);
+        let prev = map.remove(&tab);
+        map.insert(tab, merge_tab_refs(prev, fresh));
+    }
     let mut text = format!("{heading}\n\n{body}");
     if let Some(ref dlg) = captured.result.dialog {
         let kind = dlg["type"].as_str().unwrap_or("dialog");
@@ -3306,7 +3319,8 @@ async fn element(
     let tab = ph.tab;
     let known = cx.update(|cx| {
         let agent = cx.global::<Agents>().agents.get(&connection)?;
-        let refs = agent.refs.get(&tab)?;
+        let refs = lock_refs(&agent.refs);
+        let refs = refs.get(&tab)?;
         let entry = refs.nodes.get(&name)?;
         Some((
             refs.document.clone(),
@@ -3530,12 +3544,32 @@ async fn resolve_element(
     })
 }
 
+fn parse_input_mode(params: &Value) -> Result<InputMode, Error> {
+    match params.get("mode") {
+        None | Some(Value::Null) => Ok(InputMode::Auto),
+        Some(Value::String(s)) => match s.as_str() {
+            "auto" => Ok(InputMode::Auto),
+            "trusted" => Ok(InputMode::Trusted),
+            "fast" => Ok(InputMode::Fast),
+            _ => Err(Error::new(
+                code::BAD_REQUEST,
+                format!("{s:?} is not valid for `mode`. Use \"auto\", \"trusted\", or \"fast\"."),
+            )),
+        },
+        Some(other) => Err(Error::new(
+            code::BAD_REQUEST,
+            format!("{other} is not valid for `mode`. Use \"auto\", \"trusted\", or \"fast\"."),
+        )),
+    }
+}
+
 async fn click(
     connection: u64,
     params: &Value,
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
+    let mode = parse_input_mode(params)?;
     let el = resolve_element(connection, params, cancel.as_ref(), cx).await?;
     let tab = el.tab;
     let tab_mutex = tab_lock(tab);
@@ -3557,16 +3591,7 @@ async fn click(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let before_tabs = snapshot_space_tabs(connection, cx);
-    // A middle or right click opens tabs through `on_open_url_from_tab`,
-    // which is not tied to the click's acknowledgement.
-    let popup_watch = if button == "left" {
-        PopupWatch::Counted {
-            bridge: Arc::clone(&bridge),
-            before: bridge.popup_requests(),
-        }
-    } else {
-        PopupWatch::Linger
-    };
+    let before_popups = bridge.popup_requests();
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let outcome = off_main(cx, move || {
         let page = attach_to_act(&el.target, el.ffi, &live)?;
@@ -3587,6 +3612,7 @@ async fn click(
                     button,
                     double,
                     force,
+                    mode,
                 )
                 .map_err(trouble),
             RefTarget::Cdp {
@@ -3601,6 +3627,13 @@ async fn click(
     let (x, y, went) = forget_if_stale(connection, tab, outcome, cx)?;
     bridge.bump_dirty();
     points(connection, (x, y), true, cx);
+    // A middle or right click opens tabs through `on_open_url_from_tab`,
+    // which is not tied to the click's acknowledgement.
+    let popup_watch = if button == "left" {
+        popup_watch_counted(&bridge, before_popups)
+    } else {
+        PopupWatch::Linger
+    };
     let receipt = collect_action_receipt(
         connection,
         &target_for_receipt,
@@ -3619,6 +3652,7 @@ async fn type_text(
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
+    let mode = parse_input_mode(params)?;
     let text = params
         .get("text")
         .and_then(Value::as_str)
@@ -3669,6 +3703,7 @@ async fn type_text(
     let target_for_receipt = target.clone();
     let text_typed = text.clone();
     let before_tabs = snapshot_space_tabs(connection, cx);
+    let before_popups = bridge_after.popup_requests();
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let outcome = off_main(cx, move || {
         let page = attach_to_act(&target, ffi, &live)?;
@@ -3689,6 +3724,7 @@ async fn type_text(
                     &text,
                     clear,
                     submit,
+                    mode,
                 )
                 .map_err(trouble),
             Some(RefTarget::Cdp {
@@ -3713,7 +3749,7 @@ async fn type_text(
         &target_for_receipt,
         &before_tabs,
         if submit {
-            PopupWatch::Linger
+            popup_watch_counted(&bridge_after, before_popups)
         } else {
             PopupWatch::Never
         },
@@ -3779,6 +3815,7 @@ async fn press(
     let bridge = ph.bridge;
     let target_for_receipt = ph.target.clone();
     let before_tabs = snapshot_space_tabs(connection, cx);
+    let before_popups = bridge.popup_requests();
     let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let pressed = describe_key_combo(&key, &modifiers);
     let action_label = action.clone();
@@ -3799,7 +3836,7 @@ async fn press(
         connection,
         &target_for_receipt,
         &before_tabs,
-        PopupWatch::Linger,
+        popup_watch_counted(&bridge, before_popups),
         cx,
     )
     .await;
@@ -4024,12 +4061,113 @@ async fn hover(
     Ok(json!({ "text": format!("The pointer is over {name}.") }))
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 struct WaitParams {
     what: Wait,
     value: String,
     arg: Value,
+    conditions: Option<Vec<WatchCondition>>,
     timeout: Duration,
+}
+
+fn parse_watch_conditions(params: &Value) -> Result<Vec<WatchCondition>, Error> {
+    let arr = params
+        .get("conditions")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                code::BAD_REQUEST,
+                "`conditions` must be a non-empty array when `for` is \"watch\".",
+            )
+        })?;
+    let mut conditions = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| matches!(*s, "selector" | "text" | "url" | "attribute" | "network"))
+            .ok_or_else(|| {
+                Error::new(
+                    code::BAD_REQUEST,
+                    format!(
+                        "Condition {} `kind` must be selector, text, url, attribute, or network.",
+                        idx + 1
+                    ),
+                )
+            })?
+            .to_string();
+        let value = item
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    code::BAD_REQUEST,
+                    format!("Condition {} is missing a non-empty `value`.", idx + 1),
+                )
+            })?
+            .to_string();
+        let state = match item.get("state") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s))
+                if matches!(s.as_str(), "attached" | "visible" | "hidden" | "detached") =>
+            {
+                Some(s.clone())
+            }
+            Some(_) => {
+                return Err(Error::new(
+                    code::BAD_REQUEST,
+                    format!(
+                        "Condition {} `state` must be attached, visible, hidden, or detached.",
+                        idx + 1
+                    ),
+                ));
+            }
+        };
+        let attribute = match item.get("attribute") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => {
+                return Err(Error::new(
+                    code::BAD_REQUEST,
+                    format!(
+                        "Condition {} `attribute` must be a non-empty string.",
+                        idx + 1
+                    ),
+                ));
+            }
+        };
+        if kind == "attribute" && attribute.is_none() {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                format!(
+                    "Condition {} with kind \"attribute\" requires `attribute`.",
+                    idx + 1
+                ),
+            ));
+        }
+        let expected = match item.get("expected") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(Error::new(
+                    code::BAD_REQUEST,
+                    format!("Condition {} `expected` must be a string.", idx + 1),
+                ));
+            }
+        };
+        conditions.push(WatchCondition {
+            kind,
+            value,
+            state,
+            attribute,
+            expected,
+        });
+    }
+    Ok(conditions)
 }
 
 fn parse_wait_params(params: &Value) -> Result<WaitParams, Error> {
@@ -4054,6 +4192,21 @@ fn parse_wait_params(params: &Value) -> Result<WaitParams, Error> {
             ));
         }
     };
+    let timeout = params
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(10_000);
+    let timeout = Duration::from_millis(timeout.min(60_000));
+    if params.get("for").and_then(Value::as_str) == Some("watch") {
+        let conditions = parse_watch_conditions(params)?;
+        return Ok(WaitParams {
+            what: Wait::Load,
+            value: String::new(),
+            arg: Value::Null,
+            conditions: Some(conditions),
+            timeout,
+        });
+    }
     let what = match params.get("for").and_then(Value::as_str) {
         Some("load") => Wait::Load,
         Some("text") => Wait::Text,
@@ -4067,7 +4220,7 @@ fn parse_wait_params(params: &Value) -> Result<WaitParams, Error> {
         _ => {
             return Err(Error::new(
                 code::BAD_REQUEST,
-                "`for` is load, text, url, selector, networkidle or function.",
+                "`for` is load, text, url, selector, networkidle, function, or watch.",
             ));
         }
     };
@@ -4083,15 +4236,11 @@ fn parse_wait_params(params: &Value) -> Result<WaitParams, Error> {
         ));
     }
     let arg = params.get("arg").cloned().unwrap_or(Value::Null);
-    let timeout = params
-        .get("timeout_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(10_000);
-    let timeout = Duration::from_millis(timeout.min(60_000));
     Ok(WaitParams {
         what,
         value,
         arg,
+        conditions: None,
         timeout,
     })
 }
@@ -4102,22 +4251,55 @@ async fn wait(
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
+    let _ = parse_wait_params(params)?;
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+    let params = params.clone();
+    off_main(cx, move || {
+        run_wait_blocking(&ph.target, ph.ffi, &ph.bridge, &live, &params)
+    })
+    .await
+}
+
+pub(super) fn run_wait_blocking(
+    target: &str,
+    ffi: Option<Arc<DevToolsFfi>>,
+    bridge: &RendererBridge,
+    live: &Live,
+    params: &Value,
+) -> Result<Value, Error> {
     let WaitParams {
         what,
         value,
         arg,
+        conditions,
         timeout,
     } = parse_wait_params(params)?;
-    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
-    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+    let cancel_flag = live.cancel_flag();
+    let page = attach_to_act(target, ffi, live)?;
+    if let Some(conditions) = conditions {
+        let hit = page
+            .wait_watch(&conditions, timeout, cancel_flag.as_ref(), Some(bridge))
+            .map_err(wait_error)?;
+        return match hit {
+            Some(h) => Ok(json!({
+                "text": format!("Matched condition {} ({}: {}).", h.matched_index, h.kind, h.value),
+                "happened": true,
+                "matched_index": h.matched_index,
+                "kind": h.kind,
+                "value": h.value,
+                "detail": h.detail,
+            })),
+            None => Ok(json!({
+                "text": "It did not happen in time.",
+                "happened": false,
+            })),
+        };
+    }
     if what == Wait::Function {
-        let (came, result_val) = off_main(cx, move || {
-            let cancel_flag = live.cancel_flag();
-            attach_to_act(&ph.target, ph.ffi, &live)?
-                .wait_for_function(&value, &arg, timeout, cancel_flag.as_ref())
-                .map_err(wait_error)
-        })
-        .await?;
+        let (came, result_val) = page
+            .wait_for_function(&value, &arg, timeout, cancel_flag.as_ref())
+            .map_err(wait_error)?;
         let text = if came {
             format!("It happened. Value: {result_val}")
         } else {
@@ -4125,13 +4307,9 @@ async fn wait(
         };
         return Ok(json!({ "text": text, "happened": came, "value": result_val }));
     }
-    let came = off_main(cx, move || {
-        let cancel_flag = live.cancel_flag();
-        attach_to_act(&ph.target, ph.ffi, &live)?
-            .wait_cancellable(what, &value, timeout, cancel_flag.as_ref())
-            .map_err(wait_error)
-    })
-    .await?;
+    let came = page
+        .wait_cancellable_with_bridge(what, &value, timeout, cancel_flag.as_ref(), Some(bridge))
+        .map_err(wait_error)?;
     let text = match came {
         true => "It happened.",
         false => "It did not happen in time.",
@@ -4233,7 +4411,7 @@ async fn screenshot(
             let (data, saved_path, mime, byte_len) = off_main(cx, move || {
                 live.check()?;
                 let captured = handle
-                    .encode(scale_css, format_jpeg, quality)
+                    .encode_cached(scale_css, format_jpeg, quality)
                     .map_err(failed)?;
                 let byte_len = captured.bytes.len();
                 if let Some(ref dest) = save_path {
@@ -4338,16 +4516,27 @@ async fn eval_js(
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
-    let (expression, timeout) = parse_eval_params(params)?;
+    let _ = parse_eval_params(params)?;
     let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
-    let bridge = ph.bridge;
     let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
-    let val = off_main(cx, move || {
-        attach_to_act(&ph.target, ph.ffi, &live)?
-            .eval(&expression, timeout)
-            .map_err(trouble)
+    let params = params.clone();
+    off_main(cx, move || {
+        run_eval_blocking(&ph.target, ph.ffi, &ph.bridge, &live, &params)
     })
-    .await?;
+    .await
+}
+
+pub(super) fn run_eval_blocking(
+    target: &str,
+    ffi: Option<Arc<DevToolsFfi>>,
+    bridge: &RendererBridge,
+    live: &Live,
+    params: &Value,
+) -> Result<Value, Error> {
+    let (expression, timeout) = parse_eval_params(params)?;
+    let val = attach_to_act(target, ffi, live)?
+        .eval(&expression, timeout)
+        .map_err(trouble)?;
     bridge.bump_dirty();
     let text = match &val {
         Value::Null => "null".to_string(),
@@ -4358,15 +4547,93 @@ async fn eval_js(
 }
 
 #[derive(Debug)]
-struct FetchParams {
-    url: String,
-    method: String,
-    headers: Value,
-    body: Option<String>,
-    save_as: Option<String>,
+enum FetchParams {
+    Single {
+        url: String,
+        method: String,
+        headers: Value,
+        body: Option<String>,
+        save_as: Option<String>,
+    },
+    Batch {
+        requests: Vec<FetchRequest>,
+        concurrency: usize,
+    },
 }
 
 fn parse_fetch_params(params: &Value) -> Result<FetchParams, Error> {
+    if let Some(raw_requests) = params.get("requests").filter(|v| !v.is_null()) {
+        let arr = raw_requests
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    code::BAD_REQUEST,
+                    "`requests` must be a non-empty array of request objects.",
+                )
+            })?;
+        let mut requests = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let url = item
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Error::new(
+                        code::BAD_REQUEST,
+                        format!("Request {} is missing a non-empty `url`.", idx + 1),
+                    )
+                })?
+                .to_string();
+            let method = match item.get("method") {
+                None | Some(Value::Null) => "GET".to_string(),
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                Some(_) => {
+                    return Err(Error::new(
+                        code::BAD_REQUEST,
+                        format!("Request {} `method` must be a non-empty string.", idx + 1),
+                    ));
+                }
+            };
+            let headers = match item.get("headers") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Err(Error::new(
+                        code::BAD_REQUEST,
+                        format!("Request {} `headers` must be an object.", idx + 1),
+                    ));
+                }
+            };
+            let body = match item.get("body") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    return Err(Error::new(
+                        code::BAD_REQUEST,
+                        format!("Request {} `body` must be a string.", idx + 1),
+                    ));
+                }
+            };
+            requests.push(FetchRequest {
+                url,
+                method,
+                headers,
+                body,
+            });
+        }
+        let concurrency = params
+            .get("concurrency")
+            .and_then(Value::as_u64)
+            .unwrap_or(6)
+            .clamp(1, 16) as usize;
+        return Ok(FetchParams::Batch {
+            requests,
+            concurrency,
+        });
+    }
+
     let url = params
         .get("url")
         .and_then(Value::as_str)
@@ -4395,7 +4662,7 @@ fn parse_fetch_params(params: &Value) -> Result<FetchParams, Error> {
             ));
         }
     };
-    Ok(FetchParams {
+    Ok(FetchParams::Single {
         url,
         method,
         headers,
@@ -4410,37 +4677,71 @@ async fn fetch_url(
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
-    let FetchParams {
-        url,
-        method,
-        headers,
-        body,
-        save_as,
-    } = parse_fetch_params(params)?;
+    match parse_fetch_params(params)? {
+        FetchParams::Single {
+            url,
+            method,
+            headers,
+            body,
+            save_as,
+        } => {
+            let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+            let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+            let mut result = off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .fetch(&url, &method, &headers, body.as_deref(), save_as.as_deref())
+                    .map_err(trouble)
+            })
+            .await?;
 
-    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
-    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
-    let mut result = off_main(cx, move || {
-        attach_to_act(&ph.target, ph.ffi, &live)?
-            .fetch(&url, &method, &headers, body.as_deref(), save_as.as_deref())
-            .map_err(trouble)
-    })
-    .await?;
-
-    let status = result["status"].as_u64().unwrap_or(0);
-    let res_url = result["url"].as_str().unwrap_or_default();
-    let text = if let Some(path) = result["path"].as_str() {
-        let bytes = result["bytes"].as_u64().unwrap_or(0);
-        format!("HTTP {status} {res_url} — saved {bytes} bytes to {path}.")
-    } else {
-        let body_str = result["body"].as_str().unwrap_or_default();
-        let preview: String = body_str.chars().take(60_000).collect();
-        format!("HTTP {status} {res_url}\n\n{preview}")
-    };
-    if let Some(obj) = result.as_object_mut() {
-        obj.insert("text".to_string(), Value::String(text));
+            let status = result["status"].as_u64().unwrap_or(0);
+            let res_url = result["url"].as_str().unwrap_or_default();
+            let text = if let Some(path) = result["path"].as_str() {
+                let bytes = result["bytes"].as_u64().unwrap_or(0);
+                format!("HTTP {status} {res_url} — saved {bytes} bytes to {path}.")
+            } else {
+                let body_str = result["body"].as_str().unwrap_or_default();
+                let preview: String = body_str.chars().take(60_000).collect();
+                format!("HTTP {status} {res_url}\n\n{preview}")
+            };
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("text".to_string(), Value::String(text));
+            }
+            Ok(result)
+        }
+        FetchParams::Batch {
+            requests,
+            concurrency,
+        } => {
+            let guardrails = cx.update(|cx| guardrails_of(connection, cx));
+            if !guardrails.is_unrestricted() {
+                for req in &requests {
+                    if let Some(addr) = absolute_fetch_address(&req.url) {
+                        guardrails.check_address(&addr, "`fetch`")?;
+                    }
+                }
+            }
+            let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+            let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+            let results = off_main(cx, move || {
+                attach_to_act(&ph.target, ph.ffi, &live)?
+                    .fetch_all(&requests, concurrency)
+                    .map_err(trouble)
+            })
+            .await?;
+            let count = results.len();
+            let ok_count = results
+                .iter()
+                .filter(|r| r["ok"].as_bool().unwrap_or(false))
+                .count();
+            let text = format!("Fetched {count} requests ({ok_count} ok).");
+            Ok(json!({
+                "text": text,
+                "results": results,
+                "count": count,
+            }))
+        }
     }
-    Ok(result)
 }
 
 fn parse_log_params(params: &Value) -> (bool, usize) {
@@ -4496,11 +4797,26 @@ async fn console_tool(
 
 #[derive(Debug, PartialEq)]
 enum NetworkAction {
-    List { clear: bool, limit: usize },
-    Body { request_id: String },
-    Har { save_as: Option<PathBuf> },
-    Block { urls: Vec<String> },
-    Mock { rules: Vec<MockRule> },
+    List {
+        clear: bool,
+        limit: usize,
+    },
+    Body {
+        request_id: String,
+    },
+    Apis {
+        filter: Option<String>,
+        limit: usize,
+    },
+    Har {
+        save_as: Option<PathBuf>,
+    },
+    Block {
+        urls: Vec<String>,
+    },
+    Mock {
+        rules: Vec<MockRule>,
+    },
     ClearRules,
 }
 
@@ -4528,6 +4844,20 @@ fn parse_network_params(params: &Value) -> Result<NetworkAction, Error> {
                 })?
                 .to_string();
             Ok(NetworkAction::Body { request_id })
+        }
+        "apis" => {
+            let filter = params
+                .get("filter")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 200) as usize;
+            Ok(NetworkAction::Apis { filter, limit })
         }
         "har" => {
             let save_as = match params.get("save_as") {
@@ -4642,10 +4972,109 @@ fn parse_network_params(params: &Value) -> Result<NetworkAction, Error> {
         other => Err(Error::new(
             code::BAD_REQUEST,
             format!(
-                "{other:?} is not valid for `action`. Use \"list\", \"body\", \"har\", \
+                "{other:?} is not valid for `action`. Use \"list\", \"body\", \"apis\", \"har\", \
                  \"block\", \"mock\", or \"clear_rules\"."
             ),
         )),
+    }
+}
+
+fn format_api_endpoints_reply(apis: Vec<Value>) -> Value {
+    let text = if apis.is_empty() {
+        "No API endpoints observed.".to_string()
+    } else {
+        apis.iter()
+            .map(|a| {
+                let method = a["method"].as_str().unwrap_or("GET");
+                let origin = a["origin"].as_str().unwrap_or_default();
+                let template = a["template"].as_str().unwrap_or_default();
+                let url = if !origin.is_empty() || !template.is_empty() {
+                    format!("{origin}{template}")
+                } else {
+                    a["sample_url"].as_str().unwrap_or_default().to_string()
+                };
+                let count = a["count"].as_u64().unwrap_or(1);
+                let mut extras = Vec::new();
+                if let Some(op) = a["graphql_op"].as_str().filter(|s| !s.is_empty()) {
+                    extras.push(format!("op={op}"));
+                }
+                if let Some(params) = a["pagination_params"].as_array().filter(|p| !p.is_empty()) {
+                    let list: Vec<&str> = params.iter().filter_map(Value::as_str).collect();
+                    if !list.is_empty() {
+                        extras.push(format!("pagination=[{}]", list.join(",")));
+                    }
+                }
+                if let Some(hdrs) = a["auth_headers"].as_array().filter(|h| !h.is_empty()) {
+                    let list: Vec<&str> = hdrs.iter().filter_map(Value::as_str).collect();
+                    if !list.is_empty() {
+                        extras.push(format!("auth=[{}]", list.join(",")));
+                    }
+                }
+                if extras.is_empty() {
+                    format!("{method} {url} ({count}x)")
+                } else {
+                    format!("{method} {url} ({count}x; {})", extras.join(", "))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    json!({ "text": text, "apis": apis })
+}
+
+pub(super) fn run_network_list_or_body_blocking(
+    target: &str,
+    ffi: Option<Arc<DevToolsFfi>>,
+    live: &Live,
+    params: &Value,
+) -> Result<Value, Error> {
+    match parse_network_params(params)? {
+        NetworkAction::List { clear, limit } => {
+            let entries = attach_to_act(target, ffi, live)?.network_logs(clear, limit);
+            let text = if entries.is_empty() {
+                "No network requests.".to_string()
+            } else {
+                entries
+                    .iter()
+                    .map(|e| {
+                        let method = e["method"].as_str().unwrap_or("GET");
+                        let url = e["url"].as_str().unwrap_or_default();
+                        let id_prefix = e["request_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|id| format!("id={id} "))
+                            .unwrap_or_default();
+                        if let Some(status) = e["status"].as_u64() {
+                            format!("{id_prefix}{method} {status} {url}")
+                        } else if let Some(err) = e["error"].as_str() {
+                            format!("{id_prefix}{method} ERR({err}) {url}")
+                        } else {
+                            format!("{id_prefix}{method} - {url}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(json!({ "text": text, "entries": entries, "requests": entries }))
+        }
+        NetworkAction::Body { request_id } => {
+            let res = attach_to_act(target, ffi, live)?
+                .network_response_body(&request_id)
+                .map_err(trouble)?;
+            let body_str = res["body"].as_str().unwrap_or_default();
+            let preview: String = body_str.chars().take(60_000).collect();
+            Ok(json!({
+                "text": preview,
+                "request_id": res["request_id"],
+                "body": res["body"],
+                "base64_encoded": res["base64_encoded"],
+            }))
+        }
+        NetworkAction::Apis { filter, limit } => {
+            let apis = attach_to_act(target, ffi, live)?.api_endpoints(filter.as_deref(), limit);
+            Ok(format_api_endpoints_reply(apis))
+        }
+        _ => Err(failed("Unsupported fast-path network action.".to_string())),
     }
 }
 
@@ -4705,6 +5134,14 @@ async fn network_tool(
                 "body": res["body"],
                 "base64_encoded": res["base64_encoded"],
             }))
+        }
+        NetworkAction::Apis { filter, limit } => {
+            let apis = off_main(cx, move || {
+                Ok(attach_to_act(&ph.target, ph.ffi, &live)?
+                    .api_endpoints(filter.as_deref(), limit))
+            })
+            .await?;
+            Ok(format_api_endpoints_reply(apis))
         }
         NetworkAction::Har { save_as } => {
             let har = off_main(cx, move || {
@@ -5172,6 +5609,8 @@ async fn mouse_tool(
         cx,
     );
     let may_popup = mp.action == "click" || mp.action == "up";
+    let before_popups = bridge.popup_requests();
+    let button = mp.button.clone();
     off_main(cx, move || {
         attach_to_act(&ph.target, ph.ffi, &live)?
             .mouse_action(
@@ -5190,10 +5629,12 @@ async fn mouse_tool(
         connection,
         &target_for_receipt,
         &before_tabs,
-        if may_popup {
-            PopupWatch::Linger
-        } else {
+        if !may_popup {
             PopupWatch::Never
+        } else if button == "left" {
+            popup_watch_counted(&bridge, before_popups)
+        } else {
+            PopupWatch::Linger
         },
         cx,
     )
@@ -5269,7 +5710,8 @@ fn lookup_ref_target(
 ) -> Result<(String, RefTarget), Error> {
     let known = cx.update(|cx| {
         let agent = cx.global::<Agents>().agents.get(&connection)?;
-        let refs = agent.refs.get(&tab)?;
+        let refs = lock_refs(&agent.refs);
+        let refs = refs.get(&tab)?;
         let entry = refs.nodes.get(ref_name)?;
         Some((refs.document.clone(), entry.target.clone()))
     });
@@ -5784,9 +6226,12 @@ fn write_har_file(dest: PathBuf, har: &Value) -> Result<(PathBuf, usize), Error>
 }
 
 fn is_valid_pdf_file(path: &Path) -> bool {
-    std::fs::read(path)
-        .map(|bytes| bytes.starts_with(b"%PDF"))
-        .unwrap_or(false)
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 4];
+    file.read_exact(&mut header).is_ok() && &header == b"%PDF"
 }
 
 fn write_pdf_file(dest: &Path, bytes: &[u8]) -> Result<(), Error> {
@@ -5853,7 +6298,7 @@ async fn pdf_tool(
                         break;
                     }
                     cx.background_executor()
-                        .timer(Duration::from_millis(50))
+                        .timer(Duration::from_millis(10))
                         .await;
                 }
                 Err(_) => break,
@@ -6121,6 +6566,7 @@ fn task_claim(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
             ));
         }
         let agents = cx.global_mut::<Agents>();
+        agents.fast_router.clear_tabs(connection);
         if let Some(t) = agents.tasks.get_mut(&task_id) {
             t.owner_connection = Some(connection);
             t.state = TaskState::Active;
@@ -6131,7 +6577,7 @@ fn task_claim(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
             agent.space_id = Some(task.space_id);
             agent.claimed_user_space = false;
             agent.task_id = Some(task_id.clone());
-            agent.refs.clear();
+            lock_refs(&agent.refs).clear();
         }
         sync_task_guardrails(connection, cx);
         hold_to_guardrails(connection, cx);
@@ -6161,6 +6607,7 @@ fn task_detach(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
     let new_state = cx.update(|cx| {
         let (window, space_id, new_state) = {
             let agents = cx.global_mut::<Agents>();
+            agents.fast_router.clear_tabs(connection);
             let task = agents.tasks.get_mut(&task_id).ok_or_else(|| {
                 Error::new(
                     code::FAILED,
@@ -6186,7 +6633,7 @@ fn task_detach(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
                 agent.window = None;
                 agent.space_id = None;
                 agent.task_id = None;
-                agent.refs.clear();
+                lock_refs(&agent.refs).clear();
             }
             info
         };
@@ -6217,6 +6664,7 @@ fn task_close(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
         let agents = cx.global_mut::<Agents>();
         let task = agents.tasks.remove(&task_id);
         if let Some(owner) = task.as_ref().and_then(|t| t.owner_connection) {
+            agents.fast_router.clear_tabs(owner);
             if let Some(agent) = agents
                 .agents
                 .get_mut(&owner)
@@ -6225,11 +6673,12 @@ fn task_close(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
                 agent.window = None;
                 agent.space_id = None;
                 agent.claimed_user_space = false;
-                agent.in_space = None;
                 agent.task_id = None;
-                agent.refs.clear();
+                lock_refs(&agent.refs).clear();
                 agent.live.end();
                 agent.live = Live::new();
+                let new_live = agent.live.clone();
+                agents.fast_router.set_live(owner, new_live);
             }
         }
         task
@@ -6299,9 +6748,22 @@ struct BatchParams {
     steps: Vec<(String, Value)>,
     stop_on_error: bool,
     then_snapshot: bool,
+    mode: InputMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BatchChunk {
+    Sequential(usize),
+    Tx {
+        step_indices: Vec<usize>,
+        tab: u64,
+        frame_id: String,
+        fuse_snapshot: bool,
+    },
 }
 
 fn parse_batch_params(params: &Value) -> Result<BatchParams, Error> {
+    let batch_mode = parse_input_mode(params)?;
     let steps = params
         .get("steps")
         .and_then(Value::as_array)
@@ -6340,7 +6802,7 @@ fn parse_batch_params(params: &Value) -> Result<BatchParams, Error> {
                 "Nested `batch` calls are not allowed.",
             ));
         }
-        let args = match step.get("args") {
+        let mut args = match step.get("args") {
             None | Some(Value::Null) => json!({}),
             Some(obj @ Value::Object(_)) => obj.clone(),
             Some(_) => {
@@ -6350,6 +6812,11 @@ fn parse_batch_params(params: &Value) -> Result<BatchParams, Error> {
                 ));
             }
         };
+        if let Some(batch_mode_val) = params.get("mode").filter(|v| !v.is_null()) {
+            if args.get("mode").is_none_or(Value::is_null) {
+                args["mode"] = batch_mode_val.clone();
+            }
+        }
         parsed_steps.push((tool.to_string(), args));
     }
 
@@ -6357,7 +6824,664 @@ fn parse_batch_params(params: &Value) -> Result<BatchParams, Error> {
         steps: parsed_steps,
         stop_on_error,
         then_snapshot,
+        mode: batch_mode,
     })
+}
+
+fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn tx_step_target(
+    tool: &str,
+    args: &Value,
+    tab: u64,
+    batch_mode: InputMode,
+    resolve_ref: &impl Fn(u64, &str) -> Option<String>,
+) -> Option<String> {
+    let effective_mode = match args.get("mode") {
+        None | Some(Value::Null) => batch_mode,
+        Some(_) => parse_input_mode(args).ok()?,
+    };
+    let eligible = match tool {
+        "type" => {
+            !args.get("submit").and_then(Value::as_bool).unwrap_or(false)
+                && effective_mode != InputMode::Trusted
+                && args.get("text").and_then(Value::as_str).is_some()
+        }
+        "select" => args
+            .get("values")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty() && arr.iter().any(Value::is_string)),
+        "scroll" => {
+            args.get("direction").is_none_or(Value::is_null)
+                && non_empty_trimmed(args.get("ref")).is_some()
+        }
+        "click" => {
+            effective_mode == InputMode::Fast
+                && matches!(
+                    args.get("button").and_then(Value::as_str),
+                    None | Some("left")
+                )
+                && !args.get("double").and_then(Value::as_bool).unwrap_or(false)
+        }
+        _ => false,
+    };
+    if !eligible {
+        return None;
+    }
+
+    if let Some(ref_raw) = non_empty_trimmed(args.get("ref")) {
+        let ref_name = ref_raw.trim_start_matches('@');
+        return resolve_ref(tab, ref_name);
+    }
+    if tool != "scroll" && non_empty_trimmed(args.get("locator")).is_some() {
+        let valid_nth = match args.get("nth") {
+            None | Some(Value::Null) => true,
+            Some(v) => v.is_u64(),
+        };
+        if valid_nth {
+            return Some(String::new());
+        }
+    }
+    None
+}
+
+fn partition_batch_steps(
+    steps: &[(String, Value)],
+    default_tab: Option<u64>,
+    batch_mode: InputMode,
+    then_snapshot: bool,
+    guardrails: &Guardrails,
+    resolve_ref: impl Fn(u64, &str) -> Option<String>,
+) -> Vec<BatchChunk> {
+    let mut chunks = Vec::new();
+    let mut current_default_tab = default_tab;
+    let mut run_indices: Vec<usize> = Vec::new();
+    let mut run_key: Option<(u64, String)> = None;
+
+    let flush_run = |chunks: &mut Vec<BatchChunk>,
+                     run_indices: &mut Vec<usize>,
+                     run_key: &mut Option<(u64, String)>,
+                     is_final: bool| {
+        let Some((tab, frame_id)) = run_key.take() else {
+            return;
+        };
+        let can_fuse = then_snapshot && is_final && (frame_id.is_empty() || frame_id == "main");
+        if run_indices.len() >= 2 || (run_indices.len() == 1 && can_fuse) {
+            chunks.push(BatchChunk::Tx {
+                step_indices: std::mem::take(run_indices),
+                tab,
+                frame_id,
+                fuse_snapshot: can_fuse,
+            });
+        } else {
+            for idx in run_indices.drain(..) {
+                chunks.push(BatchChunk::Sequential(idx));
+            }
+        }
+    };
+
+    for (idx, (tool, args)) in steps.iter().enumerate() {
+        if matches!(tool.as_str(), "open" | "switch_space" | "close_tab") {
+            current_default_tab = None;
+        }
+        let candidate = if check_guardrails(guardrails, tool, args).is_ok() {
+            match named_tab(args) {
+                Ok(Some(t)) => Some(t),
+                Ok(None) => current_default_tab,
+                Err(_) => None,
+            }
+            .and_then(|tab| {
+                tx_step_target(tool, args, tab, batch_mode, &resolve_ref)
+                    .map(|frame_id| (tab, frame_id))
+            })
+        } else {
+            None
+        };
+
+        match candidate {
+            Some((tab, frame_id)) => {
+                if run_key.as_ref() == Some(&(tab, frame_id.clone())) {
+                    run_indices.push(idx);
+                } else {
+                    flush_run(&mut chunks, &mut run_indices, &mut run_key, false);
+                    run_key = Some((tab, frame_id));
+                    run_indices.push(idx);
+                }
+            }
+            None => {
+                flush_run(&mut chunks, &mut run_indices, &mut run_key, false);
+                chunks.push(BatchChunk::Sequential(idx));
+            }
+        }
+    }
+    flush_run(&mut chunks, &mut run_indices, &mut run_key, true);
+    chunks
+}
+
+fn renderer_step_error(step_resp: &Value, locator: Option<&str>) -> (String, String) {
+    if step_resp["gone"].as_bool() == Some(true) {
+        return (
+            code::STALE_REF.to_string(),
+            "That element is no longer on the page.".to_string(),
+        );
+    }
+    if let Some(covered) = step_resp["covered"].as_str() {
+        return (
+            code::FAILED.to_string(),
+            format!("Blocked by another element ({covered})."),
+        );
+    }
+    if let Some(loc) = locator {
+        let err = match classify_locate_failure(loc, step_resp) {
+            LocateFailure::NotFound(e) | LocateFailure::Fatal(e) => e,
+        };
+        return (err.code, err.message);
+    }
+    let msg = step_resp["message"]
+        .as_str()
+        .or_else(|| step_resp["error"].as_str())
+        .unwrap_or("Renderer step failed.")
+        .to_string();
+    let err_code = match step_resp["code"].as_str() {
+        Some("invalid_locator" | "invalid_selector") => code::BAD_REQUEST,
+        _ => code::FAILED,
+    };
+    (err_code.to_string(), msg)
+}
+
+enum TxChunkOutcome {
+    FallbackAll,
+    Executed {
+        completed_count: usize,
+        stopped_early: bool,
+        fused_snapshot: Option<String>,
+    },
+}
+
+struct TxStepPrepared {
+    tool: String,
+    payload: Value,
+    label: String,
+    locator: Option<String>,
+    frame_offset: (f64, f64),
+    is_click: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_tx_chunk(
+    connection: u64,
+    tab: u64,
+    frame_id: &str,
+    fuse_snapshot: bool,
+    stop_on_error: bool,
+    chunk_steps: &[(usize, &(String, Value))],
+    results: &mut Vec<Value>,
+    lines: &mut Vec<String>,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<TxChunkOutcome, Error> {
+    let guardrails = cx.update(|cx| guardrails_of(connection, cx));
+    for (_, (tool, args)) in chunk_steps {
+        check_guardrails(&guardrails, tool, args)?;
+    }
+
+    let ph = page_of(
+        connection,
+        &json!({ "tab": tab_name(tab) }),
+        cancel.as_ref(),
+        cx,
+    )
+    .await?;
+    refuse_while_dialog_open(&ph.target)?;
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
+
+    let mut prepared = Vec::with_capacity(chunk_steps.len());
+    let mut doc_checks: Vec<(String, String)> = Vec::new();
+    let mut seen_docs: HashSet<String> = HashSet::new();
+
+    for (_, (tool, args)) in chunk_steps {
+        let mut step_obj = serde_json::Map::new();
+        step_obj.insert("op".into(), json!(tool));
+
+        let (label, locator, frame_offset) =
+            if let Some(ref_raw) = non_empty_trimmed(args.get("ref")) {
+                let ref_name = ref_raw.trim_start_matches('@').to_string();
+                let found = cx.update(|cx| {
+                    let agent = cx.global::<Agents>().agents.get(&connection)?;
+                    let refs = lock_refs(&agent.refs);
+                    let refs = refs.get(&tab)?;
+                    let entry = refs.nodes.get(&ref_name)?;
+                    match &entry.target {
+                        RefTarget::Renderer {
+                            frame_id: f,
+                            node_id,
+                            frame_offset,
+                        } if f == frame_id => Some((
+                            refs.document.clone(),
+                            *node_id,
+                            *frame_offset,
+                            entry.called.clone(),
+                        )),
+                        _ => None,
+                    }
+                });
+                let Some((doc, node_id, frame_offset, called)) = found else {
+                    return Ok(TxChunkOutcome::FallbackAll);
+                };
+                if seen_docs.insert(doc.clone()) {
+                    doc_checks.push((doc, ref_name));
+                }
+                step_obj.insert("node_id".into(), json!(node_id));
+                (called, None, frame_offset)
+            } else if let Some(loc) = non_empty_trimmed(args.get("locator")) {
+                step_obj.insert("locator".into(), json!(loc));
+                if let Some(nth) = args.get("nth").and_then(Value::as_u64) {
+                    step_obj.insert("nth".into(), json!(nth));
+                }
+                let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(true);
+                step_obj.insert("strict".into(), json!(strict));
+                (
+                    format!("the element matching {loc:?}"),
+                    Some(loc.to_string()),
+                    (0.0, 0.0),
+                )
+            } else {
+                return Ok(TxChunkOutcome::FallbackAll);
+            };
+
+        match tool.as_str() {
+            "type" => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+                let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+                step_obj.insert("text".into(), json!(text));
+                step_obj.insert("clear".into(), json!(clear));
+            }
+            "select" => {
+                let wanted: Vec<String> = args
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                step_obj.insert("wanted".into(), json!(wanted));
+            }
+            "click" => {
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                step_obj.insert("force".into(), json!(force));
+                step_obj.insert("watch".into(), json!(true));
+            }
+            "scroll" => {}
+            _ => return Ok(TxChunkOutcome::FallbackAll),
+        }
+
+        prepared.push(TxStepPrepared {
+            tool: tool.clone(),
+            payload: Value::Object(step_obj),
+            label,
+            locator,
+            frame_offset,
+            is_click: tool == "click",
+        });
+    }
+
+    let snap_opts = snapshot::Options::default();
+    let mut tx_params = json!({
+        "steps": prepared.iter().map(|s| s.payload.clone()).collect::<Vec<_>>(),
+        "stop_on_error": stop_on_error,
+    });
+    if fuse_snapshot {
+        tx_params["then_extract"] = json!({
+            "interactive": snap_opts.interactive,
+            "scope": "viewport",
+            "max_refs": snap_opts.max_refs,
+        });
+    }
+
+    let prev_state = if fuse_snapshot {
+        cx.update(|cx| {
+            let agent = cx.global::<Agents>().agents.get(&connection)?;
+            let refs = lock_refs(&agent.refs);
+            let refs = refs.get(&tab)?;
+            Some(PrevSnapshotState {
+                document: refs.document.clone(),
+                cdp_map: refs.node_to_ref.clone(),
+                renderer_map: refs.renderer_refs.clone(),
+                next_ref: refs.next_ref,
+                last_text: None,
+            })
+        })
+    } else {
+        None
+    };
+
+    let has_click = prepared.iter().any(|s| s.is_click);
+    let before_tabs = snapshot_space_tabs(connection, cx);
+    let before_popups = ph.bridge.popup_requests();
+    let target_for_receipt = ph.target.clone();
+    let bridge = Arc::clone(&ph.bridge);
+    let bridge_bg = Arc::clone(&ph.bridge);
+    let frame_id_owned = frame_id.to_string();
+    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
+
+    let outcome = off_main(cx, move || {
+        let page = attach_to_act(&ph.target, ph.ffi, &live)?;
+        for (doc, rname) in &doc_checks {
+            check_document(&page, doc, rname)?;
+        }
+        let before_loader = page
+            .cached_loader_id()
+            .or_else(|| page.document().ok())
+            .unwrap_or_default();
+        let before_nav_seq = page.nav_seq();
+        let resp = page
+            .run_renderer_tx(&bridge_bg, &frame_id_owned, &tx_params)
+            .map_err(trouble)?;
+        let navigated = resp["navigated"].as_bool() == Some(true);
+        let went = if navigated {
+            page.settle_after_action(&before_loader, before_nav_seq, Duration::from_secs(10))
+        } else {
+            None
+        };
+        let stopped_early = resp["stopped_early"].as_bool() == Some(true);
+        let fallback_from = resp["fallback_from"].as_u64();
+        let extract_doc_dialog = if !stopped_early
+            && fallback_from.is_none()
+            && !navigated
+            && resp
+                .get("extract")
+                .is_some_and(|e| e["ok"].as_bool() == Some(true))
+        {
+            let doc = page
+                .cached_loader_id()
+                .or_else(|| page.document().ok())
+                .unwrap_or_default();
+            let dlg = page.pending_dialog();
+            Some((doc, dlg))
+        } else {
+            None
+        };
+        Ok((resp, went, extract_doc_dialog))
+    })
+    .await;
+
+    let (resp, went, extract_doc_dialog) = forget_if_stale(connection, tab, outcome, cx)?;
+    bridge.bump_dirty();
+
+    let navigated = resp["navigated"].as_bool() == Some(true);
+    let tx_results = resp["results"].as_array().cloned().unwrap_or_default();
+    let completed_count = tx_results.len().min(prepared.len());
+    let stopped_early = resp["stopped_early"].as_bool() == Some(true);
+    let fallback_from = resp["fallback_from"].as_u64();
+
+    if let (Some(lx), Some(ly)) = (
+        resp["last_point"]["x"].as_f64(),
+        resp["last_point"]["y"].as_f64(),
+    ) {
+        let offset = completed_count
+            .checked_sub(1)
+            .and_then(|i| prepared.get(i))
+            .map_or((0.0, 0.0), |s| s.frame_offset);
+        let last_was_click = completed_count
+            .checked_sub(1)
+            .and_then(|i| prepared.get(i))
+            .is_some_and(|s| s.is_click);
+        points(
+            connection,
+            (lx + offset.0, ly + offset.1),
+            last_was_click,
+            cx,
+        );
+    }
+
+    let receipt = if has_click || navigated {
+        collect_action_receipt(
+            connection,
+            &target_for_receipt,
+            &before_tabs,
+            if navigated {
+                popup_watch_counted(&bridge, before_popups)
+            } else {
+                PopupWatch::Never
+            },
+            cx,
+        )
+        .await
+    } else {
+        None
+    };
+
+    for (local_idx, step_resp) in tx_results.iter().take(completed_count).enumerate() {
+        let (global_idx, _) = chunk_steps[local_idx];
+        let prep = &prepared[local_idx];
+        if step_resp["ok"].as_bool() == Some(true) {
+            let label = match (step_resp["role"].as_str(), step_resp["name"].as_str()) {
+                (Some(role), Some(name)) if !name.is_empty() && prep.locator.is_some() => {
+                    format!("the {role} \"{name}\"")
+                }
+                _ => prep.label.clone(),
+            };
+            let is_last_completed = local_idx + 1 == completed_count;
+            let mut step_text = match prep.tool.as_str() {
+                "type" => format!("Typed into {label}."),
+                "select" => {
+                    let chosen: Vec<&str> = step_resp["chosen"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    format!("Chose {} in {label}.", chosen.join(", "))
+                }
+                "scroll" => format!("Scrolled to {label}."),
+                "click" => click_reply(
+                    &label,
+                    if is_last_completed {
+                        went.as_deref()
+                    } else {
+                        None
+                    },
+                    false,
+                ),
+                _ => "Done.".to_string(),
+            };
+            let mut step_val = json!({ "text": step_text });
+            if is_last_completed {
+                if let Some((ref rval, ref note)) = receipt {
+                    if !note.is_empty() {
+                        step_text.push_str(note);
+                        step_val["text"] = Value::String(step_text.clone());
+                    }
+                    step_val["receipt"] = rval.clone();
+                }
+            }
+            let first_line = step_text.lines().next().unwrap_or("Done.");
+            lines.push(format!("{}. {}: {}", global_idx + 1, prep.tool, first_line));
+            results.push(json!({
+                "tool": prep.tool,
+                "ok": true,
+                "result": step_val,
+            }));
+        } else {
+            let (err_code, err_msg) = renderer_step_error(step_resp, prep.locator.as_deref());
+            lines.push(format!(
+                "{}. {} FAILED ({}): {}",
+                global_idx + 1,
+                prep.tool,
+                err_code,
+                err_msg
+            ));
+            results.push(json!({
+                "tool": prep.tool,
+                "ok": false,
+                "error": {
+                    "code": err_code,
+                    "message": err_msg,
+                },
+            }));
+        }
+    }
+
+    let fused_snapshot = if let (Some(extract_val), Some((doc, dialog))) =
+        (resp.get("extract"), extract_doc_dialog)
+    {
+        let extract = snapshot::RendererExtract::from_value(extract_val);
+        if extract.ok {
+            let url = extract.url.clone();
+            let title = extract.title.clone();
+            let frames = vec![snapshot::RendererFrameInput {
+                frame_id: frame_id.to_string(),
+                is_main: true,
+                url: url.clone(),
+                data: extract,
+            }];
+            let (prev_cdp_map, prev_renderer_map, next_ref_start) = match prev_state {
+                Some(prev) if prev.document == doc => {
+                    (Some(prev.cdp_map), Some(prev.renderer_map), prev.next_ref)
+                }
+                _ => (None, None, 1),
+            };
+            let (mut built, next_ref) = snapshot::build_from_renderer_with_options(
+                &frames,
+                snap_opts,
+                prev_renderer_map.as_ref(),
+                next_ref_start,
+            );
+            if built.refs.is_empty() {
+                snapshot::note_load_state(&mut built, false);
+            }
+            let SnapshotRefTables {
+                nodes,
+                node_to_ref,
+                renderer_refs,
+            } = build_snapshot_ref_tables(
+                &built.refs,
+                prev_cdp_map.unwrap_or_default(),
+                prev_renderer_map.unwrap_or_default(),
+            );
+            let full_text = built.text;
+            let heading = format!("{title}\n{url}");
+            let ref_count = built.refs.len();
+            let folded = built.folded;
+            let cache_key: SnapshotCacheKey = (
+                snap_opts.interactive,
+                Scope::Viewport,
+                None,
+                None,
+                snap_opts.compact,
+                snap_opts.fold_lists,
+                snap_opts.max_bytes,
+            );
+            let cached_epoch = bridge.dirty_epoch();
+            cx.update(|cx| {
+                if let Some(agent) = cx.global::<Agents>().agents.get(&connection) {
+                    let fresh = TabRefs {
+                        document: doc,
+                        nodes,
+                        node_to_ref,
+                        renderer_refs,
+                        next_ref,
+                        last_texts: HashMap::from([(cache_key.clone(), full_text.clone())]),
+                        cached_epoch,
+                        cached_key: if cached_epoch > 0 {
+                            Some(cache_key)
+                        } else {
+                            None
+                        },
+                        cached_heading: heading.clone(),
+                        cached_ref_count: ref_count,
+                        cached_folded: folded,
+                    };
+                    let mut map = lock_refs(&agent.refs);
+                    let prev = map.remove(&tab);
+                    map.insert(tab, merge_tab_refs(prev, fresh));
+                }
+            });
+            let mut snap_text = format!("{heading}\n\n{full_text}");
+            if let Some(ref dlg) = dialog {
+                let kind = dlg["type"].as_str().unwrap_or("dialog");
+                let msg = dlg["message"].as_str().unwrap_or_default();
+                snap_text.push_str(&format!(
+                    "\n\n[Open {kind} dialog: {msg:?} — call `dialog` to accept or dismiss it.]"
+                ));
+            }
+            Some(snap_text)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let _ = fallback_from;
+    Ok(TxChunkOutcome::Executed {
+        completed_count,
+        stopped_early,
+        fused_snapshot,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sequential_step(
+    connection: u64,
+    idx: usize,
+    step_tool: &str,
+    step_args: &Value,
+    stop_on_error: bool,
+    results: &mut Vec<Value>,
+    lines: &mut Vec<String>,
+    cancel: &Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<bool, Error> {
+    acting(connection, cancel.as_ref(), cx)?;
+    match Box::pin(run(connection, step_tool, step_args, cancel.clone(), cx)).await {
+        Ok(val) => {
+            let step_text = val
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("Done.")
+                .lines()
+                .next()
+                .unwrap_or("Done.");
+            lines.push(format!("{}. {}: {}", idx + 1, step_tool, step_text));
+            results.push(json!({
+                "tool": step_tool,
+                "ok": true,
+                "result": val,
+            }));
+            Ok(false)
+        }
+        Err(err) => {
+            if err.code == code::STOPPED
+                || err.code == code::PAUSED
+                || (err.code == code::REFUSED && err.message == "Cancelled.")
+            {
+                return Err(err);
+            }
+            lines.push(format!(
+                "{}. {} FAILED ({}): {}",
+                idx + 1,
+                step_tool,
+                err.code,
+                err.message
+            ));
+            results.push(json!({
+                "tool": step_tool,
+                "ok": false,
+                "error": {
+                    "code": err.code,
+                    "message": err.message,
+                },
+            }));
+            Ok(stop_on_error)
+        }
+    }
 }
 
 async fn batch(
@@ -6370,55 +7494,145 @@ async fn batch(
         steps: parsed_steps,
         stop_on_error,
         then_snapshot,
+        mode: batch_mode,
     } = parse_batch_params(params)?;
+
+    let (default_tab, guardrails) = cx.update(|cx| {
+        let guardrails = guardrails_of(connection, cx);
+        let default_tab = workspace_of(connection, cx)
+            .and_then(|(window, space_id)| window.read(cx).ok()?.agent_tab(space_id, None));
+        (default_tab, guardrails)
+    });
+
+    let chunks = cx.update(|cx| {
+        let agent = cx.global::<Agents>().agents.get(&connection);
+        partition_batch_steps(
+            &parsed_steps,
+            default_tab,
+            batch_mode,
+            then_snapshot,
+            &guardrails,
+            |tab, ref_name| {
+                let refs = lock_refs(&agent?.refs);
+                let refs = refs.get(&tab)?;
+                match &refs.nodes.get(ref_name)?.target {
+                    RefTarget::Renderer { frame_id, .. } => Some(frame_id.clone()),
+                    RefTarget::Cdp { .. } => None,
+                }
+            },
+        )
+    });
 
     let mut results: Vec<Value> = Vec::with_capacity(parsed_steps.len());
     let mut lines: Vec<String> = Vec::with_capacity(parsed_steps.len());
     let mut stopped_early = false;
+    let mut fused_snapshot: Option<String> = None;
 
-    for (idx, (step_tool, step_args)) in parsed_steps.into_iter().enumerate() {
-        acting(connection, cancel.as_ref(), cx)?;
-        match Box::pin(run(connection, &step_tool, &step_args, cancel.clone(), cx)).await {
-            Ok(val) => {
-                let step_text = val
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Done.")
-                    .lines()
-                    .next()
-                    .unwrap_or("Done.");
-                lines.push(format!("{}. {}: {}", idx + 1, step_tool, step_text));
-                results.push(json!({
-                    "tool": step_tool,
-                    "ok": true,
-                    "result": val,
-                }));
-            }
-            Err(err) => {
-                if err.code == code::STOPPED
-                    || err.code == code::PAUSED
-                    || (err.code == code::REFUSED && err.message == "Cancelled.")
-                {
-                    return Err(err);
-                }
-                lines.push(format!(
-                    "{}. {} FAILED ({}): {}",
-                    idx + 1,
+    for chunk in chunks {
+        match chunk {
+            BatchChunk::Sequential(idx) => {
+                let (ref step_tool, ref step_args) = parsed_steps[idx];
+                if run_sequential_step(
+                    connection,
+                    idx,
                     step_tool,
-                    err.code,
-                    err.message
-                ));
-                results.push(json!({
-                    "tool": step_tool,
-                    "ok": false,
-                    "error": {
-                        "code": err.code,
-                        "message": err.message,
-                    },
-                }));
-                if stop_on_error {
+                    step_args,
+                    stop_on_error,
+                    &mut results,
+                    &mut lines,
+                    &cancel,
+                    cx,
+                )
+                .await?
+                {
                     stopped_early = true;
                     break;
+                }
+            }
+            BatchChunk::Tx {
+                step_indices,
+                tab,
+                frame_id,
+                fuse_snapshot,
+            } => {
+                let chunk_steps: Vec<(usize, &(String, Value))> = step_indices
+                    .iter()
+                    .map(|&idx| (idx, &parsed_steps[idx]))
+                    .collect();
+                acting(connection, cancel.as_ref(), cx)?;
+                match execute_tx_chunk(
+                    connection,
+                    tab,
+                    &frame_id,
+                    fuse_snapshot,
+                    stop_on_error,
+                    &chunk_steps,
+                    &mut results,
+                    &mut lines,
+                    cancel.clone(),
+                    cx,
+                )
+                .await?
+                {
+                    TxChunkOutcome::FallbackAll => {
+                        for &idx in &step_indices {
+                            let (ref step_tool, ref step_args) = parsed_steps[idx];
+                            if run_sequential_step(
+                                connection,
+                                idx,
+                                step_tool,
+                                step_args,
+                                stop_on_error,
+                                &mut results,
+                                &mut lines,
+                                &cancel,
+                                cx,
+                            )
+                            .await?
+                            {
+                                stopped_early = true;
+                                break;
+                            }
+                        }
+                        if stopped_early {
+                            break;
+                        }
+                    }
+                    TxChunkOutcome::Executed {
+                        completed_count,
+                        stopped_early: tx_stopped,
+                        fused_snapshot: snap,
+                    } => {
+                        if snap.is_some() {
+                            fused_snapshot = snap;
+                        }
+                        if tx_stopped {
+                            stopped_early = true;
+                            break;
+                        }
+                        for &idx in step_indices.iter().skip(completed_count) {
+                            let (ref step_tool, ref step_args) = parsed_steps[idx];
+                            if run_sequential_step(
+                                connection,
+                                idx,
+                                step_tool,
+                                step_args,
+                                stop_on_error,
+                                &mut results,
+                                &mut lines,
+                                &cancel,
+                                cx,
+                            )
+                            .await?
+                            {
+                                stopped_early = true;
+                                break;
+                            }
+                        }
+                        if stopped_early {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -6431,12 +7645,17 @@ async fn batch(
     });
 
     if then_snapshot && !stopped_early {
-        let snap = snapshot(connection, &json!({}), cancel, cx).await?;
-        if let Some(snap_text) = snap["text"].as_str() {
+        let snap_text = if let Some(text) = fused_snapshot {
+            Some(text)
+        } else {
+            let snap = snapshot(connection, &json!({}), cancel, cx).await?;
+            snap["text"].as_str().map(str::to_string)
+        };
+        if let Some(snap_text) = snap_text {
             summary.push_str("\n\n");
-            summary.push_str(snap_text);
+            summary.push_str(&snap_text);
             out["text"] = Value::String(summary);
-            out["snapshot"] = Value::String(snap_text.to_string());
+            out["snapshot"] = Value::String(snap_text);
         }
     }
 
@@ -6696,13 +7915,6 @@ mod tests {
             assert!(does(tool), "missing tool {tool}");
             assert_ne!(doing(tool), "Working", "missing doing() label for {tool}");
         }
-        assert!(asked("eval", &json!({ "expression": "1 + 2" })).contains("1 + 2"));
-        assert!(asked(
-            "batch",
-            &json!({ "steps": [{"tool": "click"}, {"tool": "type"}] })
-        )
-        .contains("(2 steps)"));
-        assert!(asked("hand_off", &json!({ "reason": "Complete 2FA" })).contains("Complete 2FA"));
     }
 
     #[test]
@@ -6792,16 +8004,27 @@ mod tests {
                 .code,
             code::BAD_REQUEST
         );
-        let f = parse_fetch_params(&json!({
+        match parse_fetch_params(&json!({
             "url": "  https://api.example.com/v1  ",
             "save_as": "",
         }))
-        .unwrap();
-        assert_eq!(f.url, "https://api.example.com/v1");
-        assert_eq!(f.method, "GET");
-        assert_eq!(f.headers, json!({}));
-        assert_eq!(f.body, None);
-        assert_eq!(f.save_as, None);
+        .unwrap()
+        {
+            FetchParams::Single {
+                url,
+                method,
+                headers,
+                body,
+                save_as,
+            } => {
+                assert_eq!(url, "https://api.example.com/v1");
+                assert_eq!(method, "GET");
+                assert_eq!(headers, json!({}));
+                assert_eq!(body, None);
+                assert_eq!(save_as, None);
+            }
+            other => panic!("expected Single, got {other:?}"),
+        }
 
         // console & network log params
         assert_eq!(parse_log_params(&json!({})), (false, 50));
@@ -6859,13 +8082,6 @@ mod tests {
     fn take_over_is_registered_and_validates_params() {
         assert!(does("take_over"));
         assert_eq!(doing("take_over"), "Taking over window");
-        let described = asked(
-            "take_over",
-            &json!({ "reason": "Inspect open tab", "space": "Work" }),
-        );
-        assert!(described.contains("take_over"));
-        assert!(described.contains("Work"));
-        assert!(described.contains("Inspect open tab"));
 
         assert_eq!(
             parse_take_over_params(&json!({})).unwrap_err().code,
@@ -7034,18 +8250,6 @@ mod tests {
             assert!(does(tool), "missing tool {tool}");
             assert_ne!(doing(tool), "Working", "missing doing() label for {tool}");
         }
-        assert!(
-            asked("upload", &json!({ "ref": "e3", "files": ["/a", "/b"] })).contains("(2 files)")
-        );
-        assert!(asked(
-            "drag_and_drop",
-            &json!({ "source_ref": "e1", "target_ref": "e2" })
-        )
-        .contains("e1 e2"));
-        assert!(
-            asked("wait_for_download", &json!({ "save_as": "/tmp/out.pdf" }))
-                .contains("/tmp/out.pdf")
-        );
     }
 
     #[test]
@@ -7223,13 +8427,6 @@ mod tests {
             assert!(does(tool), "missing tool {tool}");
             assert_ne!(doing(tool), "Working", "missing doing() label for {tool}");
         }
-        assert!(
-            asked("cdp", &json!({ "method": "Page.getNavigationHistory" }))
-                .contains("Page.getNavigationHistory")
-        );
-        assert!(asked("pdf", &json!({ "path": "/tmp/out.pdf" })).contains("/tmp/out.pdf"));
-        assert!(asked("task", &json!({ "action": "claim", "task_id": "t-1" })).contains("t-1"));
-        assert!(asked("click", &json!({ "locator": "text=Submit" })).contains("text=Submit"));
     }
 
     #[test]
@@ -7811,5 +9008,361 @@ mod tests {
             format_release_text(true, false, &[7]),
             "Done. Detached from space (kept t7)."
         );
+    }
+
+    #[test]
+    fn parse_input_mode_accepts_known_values_and_rejects_others() {
+        assert_eq!(parse_input_mode(&json!({})).unwrap(), InputMode::Auto);
+        assert_eq!(
+            parse_input_mode(&json!({ "mode": null })).unwrap(),
+            InputMode::Auto
+        );
+        assert_eq!(
+            parse_input_mode(&json!({ "mode": "auto" })).unwrap(),
+            InputMode::Auto
+        );
+        assert_eq!(
+            parse_input_mode(&json!({ "mode": "trusted" })).unwrap(),
+            InputMode::Trusted
+        );
+        assert_eq!(
+            parse_input_mode(&json!({ "mode": "fast" })).unwrap(),
+            InputMode::Fast
+        );
+        assert_eq!(
+            parse_input_mode(&json!({ "mode": "bogus" }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_input_mode(&json!({ "mode": 42 })).unwrap_err().code,
+            code::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn partition_batch_steps_coalesces_tx_and_preserves_trusted_clicks() {
+        let open = Guardrails::default();
+        let steps = vec![
+            (
+                "type".to_string(),
+                json!({ "ref": "e1", "text": "Alice", "clear": true }),
+            ),
+            (
+                "select".to_string(),
+                json!({ "locator": "css:#role", "values": ["admin"] }),
+            ),
+            ("scroll".to_string(), json!({ "ref": "e2" })),
+            ("click".to_string(), json!({ "ref": "e3" })),
+            (
+                "click".to_string(),
+                json!({ "locator": "css:#fast", "mode": "fast" }),
+            ),
+            (
+                "type".to_string(),
+                json!({ "locator": "css:#note", "text": "hi" }),
+            ),
+        ];
+        let chunks = partition_batch_steps(
+            &steps,
+            Some(1),
+            InputMode::Auto,
+            false,
+            &open,
+            |_tab, _r| Some(String::new()),
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                BatchChunk::Tx {
+                    step_indices: vec![0, 1, 2],
+                    tab: 1,
+                    frame_id: String::new(),
+                    fuse_snapshot: false,
+                },
+                BatchChunk::Sequential(3),
+                BatchChunk::Tx {
+                    step_indices: vec![4, 5],
+                    tab: 1,
+                    frame_id: String::new(),
+                    fuse_snapshot: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn partition_batch_steps_splits_tabs_and_cdp_refs() {
+        let open = Guardrails::default();
+        let steps = vec![
+            (
+                "type".to_string(),
+                json!({ "tab": "t1", "ref": "e1", "text": "a" }),
+            ),
+            (
+                "type".to_string(),
+                json!({ "tab": "t1", "ref": "e2", "text": "b" }),
+            ),
+            (
+                "type".to_string(),
+                json!({ "tab": "t2", "ref": "e3", "text": "c" }),
+            ),
+            (
+                "type".to_string(),
+                json!({ "tab": "t2", "ref": "cdp1", "text": "d" }),
+            ),
+            (
+                "type".to_string(),
+                json!({ "tab": "t2", "ref": "e4", "text": "e" }),
+            ),
+        ];
+        let chunks =
+            partition_batch_steps(&steps, Some(1), InputMode::Auto, false, &open, |_, r| {
+                if r == "cdp1" {
+                    None
+                } else {
+                    Some("main".to_string())
+                }
+            });
+        assert_eq!(
+            chunks,
+            vec![
+                BatchChunk::Tx {
+                    step_indices: vec![0, 1],
+                    tab: 1,
+                    frame_id: "main".to_string(),
+                    fuse_snapshot: false,
+                },
+                BatchChunk::Sequential(2),
+                BatchChunk::Sequential(3),
+                BatchChunk::Sequential(4),
+            ]
+        );
+    }
+
+    #[test]
+    fn partition_batch_steps_fuses_then_snapshot_only_on_final_main_chunk() {
+        let open = Guardrails::default();
+        let single_main = vec![(
+            "type".to_string(),
+            json!({ "locator": "css:#name", "text": "Ada" }),
+        )];
+        assert_eq!(
+            partition_batch_steps(
+                &single_main,
+                Some(1),
+                InputMode::Auto,
+                true,
+                &open,
+                |_, _| Some("main".to_string()),
+            ),
+            vec![BatchChunk::Tx {
+                step_indices: vec![0],
+                tab: 1,
+                frame_id: String::new(),
+                fuse_snapshot: true,
+            }]
+        );
+
+        let single_subframe = vec![("type".to_string(), json!({ "ref": "e1", "text": "Ada" }))];
+        assert_eq!(
+            partition_batch_steps(
+                &single_subframe,
+                Some(1),
+                InputMode::Auto,
+                true,
+                &open,
+                |_, _| Some("subframe-1".to_string()),
+            ),
+            vec![BatchChunk::Sequential(0)]
+        );
+    }
+
+    #[test]
+    fn partition_batch_steps_respects_read_only_guardrails() {
+        let read_only = guarded(None, true);
+        let steps = vec![
+            (
+                "type".to_string(),
+                json!({ "locator": "css:#name", "text": "Ada" }),
+            ),
+            (
+                "select".to_string(),
+                json!({ "locator": "css:#role", "values": ["user"] }),
+            ),
+            (
+                "click".to_string(),
+                json!({ "locator": "css:#fast", "mode": "fast" }),
+            ),
+        ];
+        assert_eq!(
+            partition_batch_steps(
+                &steps,
+                Some(1),
+                InputMode::Fast,
+                true,
+                &read_only,
+                |_, _| Some("main".to_string()),
+            ),
+            vec![
+                BatchChunk::Sequential(0),
+                BatchChunk::Sequential(1),
+                BatchChunk::Sequential(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_network_apis_parses_filter_and_clamps_limit() {
+        assert_eq!(
+            parse_network_params(&json!({ "action": "apis" })).unwrap(),
+            NetworkAction::Apis {
+                filter: None,
+                limit: 50,
+            }
+        );
+        assert_eq!(
+            parse_network_params(&json!({
+                "action": "apis",
+                "filter": "  /api/items  ",
+                "limit": 999,
+            }))
+            .unwrap(),
+            NetworkAction::Apis {
+                filter: Some("/api/items".into()),
+                limit: 200,
+            }
+        );
+        assert_eq!(
+            parse_network_params(&json!({
+                "action": "apis",
+                "filter": "   ",
+                "limit": 0,
+            }))
+            .unwrap(),
+            NetworkAction::Apis {
+                filter: None,
+                limit: 1,
+            }
+        );
+
+        let reply = format_api_endpoints_reply(vec![json!({
+            "method": "GET",
+            "origin": "http://127.0.0.1:8000",
+            "template": "/api/items",
+            "count": 2,
+            "pagination_params": ["page", "limit"],
+            "auth_headers": ["x-csrf-token"],
+            "graphql_op": "ListItems",
+        })]);
+        let text = reply["text"].as_str().unwrap();
+        assert!(text.contains("GET http://127.0.0.1:8000/api/items (2x;"));
+        assert!(text.contains("op=ListItems"));
+        assert!(text.contains("pagination=[page,limit]"));
+        assert!(text.contains("auth=[x-csrf-token]"));
+        assert_eq!(reply["apis"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parse_fetch_requests_validates_and_enforces_allowed_domains() {
+        assert_eq!(
+            parse_fetch_params(&json!({ "requests": [] }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            parse_fetch_params(&json!({ "requests": [{ "method": "GET" }] }))
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+
+        match parse_fetch_params(&json!({
+            "requests": [
+                { "url": "/api/items?page=1" },
+                { "url": "https://api.example.com/v2", "method": "POST", "headers": { "x-a": "1" }, "body": "{}" }
+            ],
+            "concurrency": 99
+        }))
+        .unwrap()
+        {
+            FetchParams::Batch {
+                requests,
+                concurrency,
+            } => {
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[0].url, "/api/items?page=1");
+                assert_eq!(requests[0].method, "GET");
+                assert_eq!(requests[1].method, "POST");
+                assert_eq!(requests[1].body.as_deref(), Some("{}"));
+                assert_eq!(concurrency, 16);
+            }
+            other => panic!("expected Batch, got {other:?}"),
+        }
+
+        let scoped = guarded(Some(&["example.com"]), false);
+        assert!(check_guardrails(
+            &scoped,
+            "fetch",
+            &json!({
+                "requests": [
+                    { "url": "/api/items?page=1" },
+                    { "url": "https://api.example.com/v2" }
+                ]
+            })
+        )
+        .is_ok());
+        let refused = check_guardrails(
+            &scoped,
+            "fetch",
+            &json!({
+                "requests": [
+                    { "url": "https://api.example.com/v2" },
+                    { "url": "https://evil.net/steal" }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, code::REFUSED);
+        assert!(refused.message.contains("evil.net"));
+    }
+
+    #[test]
+    fn parse_wait_watch_validates_conditions() {
+        let w = parse_wait_params(&json!({
+            "for": "watch",
+            "conditions": [
+                { "kind": "network", "value": "page=2" },
+                { "kind": "selector", "value": "#ready", "state": "visible" },
+                { "kind": "attribute", "value": "#btn", "attribute": "disabled", "expected": "false" }
+            ],
+            "timeout_ms": 2500
+        }))
+        .unwrap();
+        let conditions = w.conditions.unwrap();
+        assert_eq!(conditions.len(), 3);
+        assert_eq!(conditions[0].kind, "network");
+        assert_eq!(conditions[0].value, "page=2");
+        assert_eq!(conditions[1].state.as_deref(), Some("visible"));
+        assert_eq!(conditions[2].attribute.as_deref(), Some("disabled"));
+        assert_eq!(conditions[2].expected.as_deref(), Some("false"));
+        assert_eq!(w.timeout, Duration::from_millis(2500));
+
+        for bad in [
+            json!({ "for": "watch" }),
+            json!({ "for": "watch", "conditions": [] }),
+            json!({ "for": "watch", "conditions": [{ "kind": "bogus", "value": "x" }] }),
+            json!({ "for": "watch", "conditions": [{ "kind": "network", "value": "  " }] }),
+            json!({ "for": "watch", "conditions": [{ "kind": "selector", "value": "#a", "state": "bogus" }] }),
+            json!({ "for": "watch", "conditions": [{ "kind": "attribute", "value": "#a" }] }),
+        ] {
+            assert_eq!(
+                parse_wait_params(&bad).unwrap_err().code,
+                code::BAD_REQUEST,
+                "expected BAD_REQUEST for {bad}"
+            );
+        }
     }
 }

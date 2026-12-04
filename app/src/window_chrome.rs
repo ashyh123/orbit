@@ -6,15 +6,51 @@ use objc2::{msg_send, runtime::AnyObject, runtime::Bool};
 #[cfg(target_os = "macos")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+#[cfg(target_os = "macos")]
+fn ns_view_ptr(window: &Window) -> Option<*mut AnyObject> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    Some(handle.ns_view.as_ptr() as *mut AnyObject)
+}
+
+#[cfg(target_os = "macos")]
+fn ns_window_ptr(window: &Window) -> Option<*mut AnyObject> {
+    let view = ns_view_ptr(window)?;
+    // SAFETY: AppKit messages to gpui's own view on the main thread.
+    let ns_window: *mut AnyObject = unsafe { msg_send![&*view, window] };
+    (!ns_window.is_null()).then_some(ns_window)
+}
+
+#[cfg(target_os = "macos")]
+fn on_next_turn(
+    window: &Window,
+    cx: &gpui::App,
+    now: impl FnOnce(&AnyObject),
+    later: impl FnOnce(&AnyObject) + 'static,
+) {
+    let Some(ns_window) = ns_window_ptr(window) else {
+        return;
+    };
+    // SAFETY: as in `ns_window_ptr`. The window is retained until the task runs on
+    // this thread, and gpui does not free a window when it closes one, so one
+    // closed in between only ignores what it is told.
+    let Some(ns_window) = (unsafe { objc2::rc::Retained::retain(ns_window) }) else {
+        return;
+    };
+    now(&ns_window);
+    cx.foreground_executor()
+        .spawn(async move { later(&ns_window) })
+        .detach();
+}
+
 /// Shows or hides the traffic lights. They live in the sidebar's top strip,
 /// so with the sidebar hidden they go too, as in Arc, instead of pushing the
 /// page down to make room for them.
 #[cfg(target_os = "macos")]
 pub fn set_traffic_lights_hidden(window: &Window, hidden: bool) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+    let Some(ns_window) = ns_window_ptr(window) else {
         return;
     };
     // NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton.
@@ -22,11 +58,7 @@ pub fn set_traffic_lights_hidden(window: &Window, hidden: bool) {
     // SAFETY: AppKit messages to gpui's own view and window, on the main
     // thread; nothing here calls back into gpui.
     unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = ns_window.as_ref() else {
-            return;
-        };
+        let ns_window = &*ns_window;
         for kind in BUTTONS {
             let button: *mut AnyObject = msg_send![ns_window, standardWindowButton: kind];
             if let Some(button) = button.as_ref() {
@@ -71,19 +103,12 @@ unsafe impl objc2::Encode for CGAffineTransform {
 /// AppKit puts the buttons themselves straight back when they are moved.
 #[cfg(target_os = "macos")]
 pub fn place_traffic_lights(window: &Window, offset: f32, alpha: f32) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+    let Some(ns_window) = ns_window_ptr(window) else {
         return;
     };
     // SAFETY: as in `set_traffic_lights_hidden`.
     unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = ns_window.as_ref() else {
-            return;
-        };
+        let ns_window = &*ns_window;
         let transaction = objc2::runtime::AnyClass::get(c"CATransaction");
         // Layer changes animate by default; these have to follow the sidebar
         // frame by frame.
@@ -120,20 +145,13 @@ pub fn place_traffic_lights(_window: &Window, _offset: f32, _alpha: f32) {}
 /// leaves at a fixed size whatever `is_resizable` says.
 #[cfg(target_os = "macos")]
 pub fn make_resizable(window: &Window) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+    let Some(ns_window) = ns_window_ptr(window) else {
         return;
     };
     const NS_WINDOW_STYLE_MASK_RESIZABLE: u64 = 1 << 3;
     // SAFETY: as in `set_traffic_lights_hidden`.
     unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = ns_window.as_ref() else {
-            return;
-        };
+        let ns_window = &*ns_window;
         let mask: u64 = msg_send![ns_window, styleMask];
         let _: () = msg_send![ns_window, setStyleMask: mask | NS_WINDOW_STYLE_MASK_RESIZABLE];
     }
@@ -145,10 +163,7 @@ pub fn make_resizable(window: &Window) {
 #[cfg(target_os = "macos")]
 pub fn hold_size(window: &Window, size: Option<(f64, f64)>) {
     use objc2_foundation::NSSize;
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+    let Some(ns_window) = ns_window_ptr(window) else {
         return;
     };
     // The smallest a browser window gets (`window_min_size` in main.rs), and
@@ -159,11 +174,7 @@ pub fn hold_size(window: &Window, size: Option<(f64, f64)>) {
     };
     // SAFETY: as in `set_traffic_lights_hidden`.
     unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = ns_window.as_ref() else {
-            return;
-        };
+        let ns_window = &*ns_window;
         let _: () = msg_send![ns_window, setContentMinSize: least];
         let _: () = msg_send![ns_window, setContentMaxSize: most];
     }
@@ -178,20 +189,13 @@ pub fn hold_size(_window: &Window, _size: Option<(f64, f64)>) {}
 #[cfg(target_os = "macos")]
 pub fn grow_to(window: &Window, width: f64, height: f64) {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+    let Some(ns_window) = ns_window_ptr(window) else {
         return;
     };
     // SAFETY: as in `set_traffic_lights_hidden`. The animator proxy only
     // changes the window's frame over time.
     unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = ns_window.as_ref() else {
-            return;
-        };
+        let ns_window = &*ns_window;
         let frame: NSRect = msg_send![ns_window, frame];
         let screen: *mut AnyObject = msg_send![ns_window, screen];
         let room: NSRect = match screen.as_ref() {
@@ -230,20 +234,13 @@ pub fn grow_to(_window: &Window, _width: f64, _height: f64) {}
 /// a transparent window has none of its own.
 #[cfg(target_os = "macos")]
 pub fn set_shown(window: &Window, shown: bool) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+    let Some(ns_window) = ns_window_ptr(window) else {
         return;
     };
     // SAFETY: as in `set_traffic_lights_hidden`. The animator proxy only
     // changes the window's alpha over time.
     unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = ns_window.as_ref() else {
-            return;
-        };
+        let ns_window = &*ns_window;
         let _: () = msg_send![ns_window, setHasShadow: Bool::new(true)];
         let alpha = if shown { 1.0f64 } else { 0.0f64 };
         let animator: *mut AnyObject = match shown {
@@ -278,17 +275,9 @@ pub struct ScreenFrame(#[cfg(target_os = "macos")] objc2_foundation::NSRect);
 /// Where `window` is now, for [`lay_over`].
 #[cfg(target_os = "macos")]
 pub fn screen_frame(window: &Window) -> Option<ScreenFrame> {
-    let handle = HasWindowHandle::window_handle(window).ok()?;
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return None;
-    };
+    let ns_window = ns_window_ptr(window)?;
     // SAFETY: as in `set_traffic_lights_hidden`.
-    unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let ns_window = ns_window.as_ref()?;
-        Some(ScreenFrame(msg_send![ns_window, frame]))
-    }
+    unsafe { Some(ScreenFrame(msg_send![&*ns_window, frame])) }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -306,42 +295,24 @@ pub fn screen_frame(_window: &Window) -> Option<ScreenFrame> {
 /// it while it is still opening the window.
 #[cfg(target_os = "macos")]
 pub fn lay_over(panel: &Window, over: Option<ScreenFrame>, cx: &gpui::App) {
-    use objc2::rc::Retained;
-
     let Some(ScreenFrame(frame)) = over else {
         return;
     };
-    let Ok(handle) = HasWindowHandle::window_handle(panel) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    // SAFETY: as in `set_traffic_lights_hidden`. The window is held until
-    // the task has run, on this thread, and gpui does not free a window when
-    // it closes one, so one closed in between only ignores what it is told.
-    let ns_window = unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = Retained::retain(ns_window) else {
-            return;
-        };
-        let _: () = msg_send![&*ns_window, setAlphaValue: 0.0f64];
-        // macOS gives a window a shadow in the shape of what is drawn in it,
-        // with a hairline around it. Around a bar that draws a soft shadow
-        // of its own, that is a line some way out from the bar.
-        let _: () = msg_send![&*ns_window, setHasShadow: Bool::new(false)];
-        ns_window
-    };
-    cx.foreground_executor()
-        .spawn(async move {
-            // SAFETY: as above.
-            unsafe {
-                let _: () = msg_send![&*ns_window, setFrame: frame, display: Bool::new(true)];
-                let _: () = msg_send![&*ns_window, setAlphaValue: 1.0f64];
-            }
-        })
-        .detach();
+    on_next_turn(
+        panel,
+        cx,
+        |ns_window| unsafe {
+            let _: () = msg_send![ns_window, setAlphaValue: 0.0f64];
+            // macOS gives a window a shadow in the shape of what is drawn in it,
+            // with a hairline around it. Around a bar that draws a soft shadow
+            // of its own, that is a line some way out from the bar.
+            let _: () = msg_send![ns_window, setHasShadow: Bool::new(false)];
+        },
+        move |ns_window| unsafe {
+            let _: () = msg_send![ns_window, setFrame: frame, display: Bool::new(true)];
+            let _: () = msg_send![ns_window, setAlphaValue: 1.0f64];
+        },
+    );
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -350,17 +321,9 @@ pub fn lay_over(_panel: &Window, _over: Option<ScreenFrame>, _cx: &gpui::App) {}
 /// The number macOS knows a window by, for [`show_behind`].
 #[cfg(target_os = "macos")]
 pub fn window_number(window: &Window) -> Option<isize> {
-    let handle = HasWindowHandle::window_handle(window).ok()?;
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return None;
-    };
+    let ns_window = ns_window_ptr(window)?;
     // SAFETY: as in `set_traffic_lights_hidden`.
-    unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let ns_window = ns_window.as_ref()?;
-        Some(msg_send![ns_window, windowNumber])
-    }
+    unsafe { Some(msg_send![&*ns_window, windowNumber]) }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -378,44 +341,27 @@ pub fn window_number(_window: &Window) -> Option<isize> {
 /// in the middle of something.
 #[cfg(target_os = "macos")]
 pub fn show_behind(window: &Window, front: Option<isize>, cx: &gpui::App) {
-    use objc2::rc::Retained;
-
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
     /// `NSWindowBelow`.
     const BELOW: isize = -1;
-    // SAFETY: as in `lay_over`.
-    let ns_window = unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = Retained::retain(ns_window) else {
-            return;
-        };
-        ns_window
-    };
-    cx.foreground_executor()
-        .spawn(async move {
-            // SAFETY: as above.
-            unsafe {
-                let was_showing: Bool = msg_send![&*ns_window, isVisible];
-                let _: () = msg_send![
-                    &*ns_window,
-                    orderWindow: BELOW,
-                    relativeTo: front.unwrap_or(0)
-                ];
-                let number: isize = msg_send![&*ns_window, windowNumber];
-                log::debug!(
-                    target: "input",
-                    "window {number} shown behind {front:?}; it was showing already: {}",
-                    was_showing.as_bool()
-                );
-            }
-        })
-        .detach();
+    on_next_turn(
+        window,
+        cx,
+        |_| {},
+        move |ns_window| unsafe {
+            let was_showing: Bool = msg_send![ns_window, isVisible];
+            let _: () = msg_send![
+                ns_window,
+                orderWindow: BELOW,
+                relativeTo: front.unwrap_or(0)
+            ];
+            let number: isize = msg_send![ns_window, windowNumber];
+            log::debug!(
+                target: "input",
+                "window {number} shown behind {front:?}; it was showing already: {}",
+                was_showing.as_bool()
+            );
+        },
+    );
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -427,34 +373,18 @@ pub fn show_behind(_window: &Window, _front: Option<isize>, _cx: &gpui::App) {}
 /// not answer. A turn of the run loop later, as [`show_behind`] is.
 #[cfg(target_os = "macos")]
 pub fn show_in_front_quietly(window: &Window, cx: &gpui::App) {
-    use objc2::rc::Retained;
-
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
     /// `NSWindowAbove`.
     const ABOVE: isize = 1;
-    // SAFETY: as in `lay_over`.
-    let ns_window = unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = Retained::retain(ns_window) else {
-            return;
-        };
-        ns_window
-    };
-    cx.foreground_executor()
-        .spawn(async move {
+    on_next_turn(
+        window,
+        cx,
+        |_| {},
+        move |ns_window| unsafe {
             // SAFETY: as above. Ordering a window changes neither the key
             // window nor the active app.
-            unsafe {
-                let _: () = msg_send![&*ns_window, orderWindow: ABOVE, relativeTo: 0isize];
-            }
-        })
-        .detach();
+            let _: () = msg_send![ns_window, orderWindow: ABOVE, relativeTo: 0isize];
+        },
+    );
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -465,21 +395,14 @@ pub fn show_in_front_quietly(_window: &Window, _cx: &gpui::App) {}
 /// a panel left above them covers it.
 #[cfg(target_os = "macos")]
 pub fn float_over_everything(window: &Window, over: bool) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+    let Some(ns_window) = ns_window_ptr(window) else {
         return;
     };
     /// `NSNormalWindowLevel` and `NSPopUpMenuWindowLevel`.
     const LEVELS: (isize, isize) = (0, 101);
     // SAFETY: as in `set_traffic_lights_hidden`.
     unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = ns_window.as_ref() else {
-            return;
-        };
+        let ns_window = &*ns_window;
         let level = if over { LEVELS.1 } else { LEVELS.0 };
         let _: () = msg_send![ns_window, setLevel: level];
         if over {
@@ -538,13 +461,9 @@ pub fn set_ground(window: &Window, color: Option<u32>) {
             objc2::Encoding::Pointer(&objc2::Encoding::Struct("CGColor", &[]));
     }
 
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+    let Some(view) = ns_view_ptr(window) else {
         return;
     };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    let view = handle.ns_view.as_ptr() as *mut AnyObject;
     let before = COVERS.with(|covers| covers.borrow_mut().remove(&(view as usize)));
     // SAFETY: as in `set_traffic_lights_hidden`. A cover is kept alive by the
     // view it is in, and is only ever taken out of it here, on this thread.

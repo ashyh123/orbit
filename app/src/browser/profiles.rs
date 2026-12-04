@@ -209,6 +209,26 @@ pub fn same(a: Option<&str>, b: Option<&str>) -> bool {
     a.map(folder_name) == b.map(folder_name)
 }
 
+/// Canonical key for matching a `SpareAgentTab`'s profile.
+/// Main/Default (`None`) maps to `""`; named profiles map to `folder_name(name)`
+/// so case/punctuation variants that share a folder also share a spare tab.
+pub(super) fn spare_profile_key(profile: Option<&str>) -> String {
+    profile.map(folder_name).unwrap_or_default()
+}
+
+/// Whether a tab in an agent-controlled space is eligible to claim or pre-warm
+/// a `SpareAgentTab` (persistent/Main profile only; never private windows,
+/// `Ephemeral`, or `CloneSpace` temporary stores).
+pub(super) fn is_spare_tab_eligible(
+    is_private_window: bool,
+    profile_mode: &AgentProfileMode,
+    tab_profile: Option<&str>,
+) -> bool {
+    !is_private_window
+        && *profile_mode == AgentProfileMode::Persistent
+        && !tab_profile.is_some_and(is_agent_clone)
+}
+
 /// The profile a new tab with this address loads in: its space's, except that
 /// Orbit's own pages stay in the main profile, where Orbit listens to them.
 /// They are the only pages of an extension under the bridge's folder.
@@ -697,5 +717,58 @@ mod tests {
         assert!(!dst.join("SingletonLock").exists());
 
         fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn spare_profile_key_matches_equivalent_profiles_and_distinguishes_main() {
+        assert_eq!(spare_profile_key(None), "");
+        assert_eq!(spare_profile_key(Some(AGENTS)), "agents-profile");
+        assert_eq!(
+            spare_profile_key(Some("Client Work")),
+            spare_profile_key(Some("client-work"))
+        );
+        assert_ne!(spare_profile_key(None), spare_profile_key(Some("Work")));
+    }
+
+    #[test]
+    fn spare_tab_eligibility_excludes_private_ephemeral_and_clone_profiles() {
+        assert!(is_spare_tab_eligible(
+            false,
+            &AgentProfileMode::Persistent,
+            None
+        ));
+        assert!(is_spare_tab_eligible(
+            false,
+            &AgentProfileMode::Persistent,
+            Some("Work")
+        ));
+        assert!(is_spare_tab_eligible(
+            false,
+            &AgentProfileMode::Persistent,
+            Some(AGENTS)
+        ));
+        // Private windows never use spare tabs.
+        assert!(!is_spare_tab_eligible(
+            true,
+            &AgentProfileMode::Persistent,
+            None
+        ));
+        // Ephemeral and CloneSpace stores never share or pre-warm spare tabs.
+        assert!(!is_spare_tab_eligible(
+            false,
+            &AgentProfileMode::Ephemeral,
+            None
+        ));
+        assert!(!is_spare_tab_eligible(
+            false,
+            &AgentProfileMode::CloneSpace(42),
+            None
+        ));
+        let clone_name = new_clone_profile_name(42);
+        assert!(!is_spare_tab_eligible(
+            false,
+            &AgentProfileMode::Persistent,
+            Some(&clone_name)
+        ));
     }
 }

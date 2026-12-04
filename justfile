@@ -54,19 +54,15 @@ run: bundle
 smoke *ARGS:
     python3 scripts/smoke_test.py "$@"
 
-# Local macOS gate: lightweight Agent E2E & Space verification suite (alias for `just verify --profile quick`).
+# Local macOS gate: lightweight Agent E2E & Space verification suite.
 # (Not run in GitHub Actions CI.)
 test-agent *ARGS:
-    python3 scripts/agent_harness.py --mode verify --profile quick "$@"
+    python3 scripts/agent_harness.py "$@"
 
 # Local macOS gate: lightweight Space-style verification suite (isolated or --live).
 # (Not run in GitHub Actions CI.)
 verify *ARGS:
-    python3 scripts/agent_harness.py --mode verify "$@"
-
-# Run the local BYO-Agent eval pack (`--driver scripted` or `--driver cmd --agent-cmd ...`).
-eval *ARGS:
-    python3 scripts/agent_eval.py "$@"
+    python3 scripts/agent_harness.py "$@"
 
 test:
     cargo test --workspace

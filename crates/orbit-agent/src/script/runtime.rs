@@ -2,7 +2,7 @@
 //!
 //! Each persistent script session owns a dedicated OS thread (`orbit-js-<name>`)
 //! because `rquickjs::Runtime` and `rquickjs::Context` are `!Send`. Ephemeral
-//! runs (`session: None`) execute on a short-lived thread that tears down
+//! runs (`session: None`) execute directly on the caller thread and tear down
 //! immediately upon completion.
 
 use std::{
@@ -53,9 +53,6 @@ enum SessionCommand {
         req: ScriptRequest,
         reply: mpsc::Sender<Result<ScriptOutput, Error>>,
     },
-    Reset {
-        reply: mpsc::Sender<()>,
-    },
     Close,
 }
 
@@ -67,6 +64,13 @@ enum Completion {
     },
 }
 
+struct InFlightCall {
+    req_id: u64,
+    deadline: Option<Instant>,
+    method: String,
+    timeout_secs: u64,
+}
+
 struct RunState {
     run_gen: u64,
     /// The file name this run's script is evaluated under, so its frames can
@@ -74,6 +78,7 @@ struct RunState {
     script_file: String,
     /// The Orbit calls this run made, oldest first.
     calls: Vec<CallRecord>,
+    in_flight_calls: HashMap<u64, InFlightCall>,
     client: Option<Arc<Client>>,
     deadline: Instant,
     cancel: Option<Arc<AtomicBool>>,
@@ -190,20 +195,6 @@ impl SessionManager {
         })?
     }
 
-    /// Resets a persistent session's JavaScript runtime and context, if active.
-    pub fn reset(&self, session: &str) {
-        let tx = {
-            let map = self.lock_sessions();
-            map.get(session).map(|h| h.tx.clone())
-        };
-        if let Some(tx) = tx {
-            let (reply_tx, reply_rx) = mpsc::channel();
-            if tx.send(SessionCommand::Reset { reply: reply_tx }).is_ok() {
-                let _ = reply_rx.recv();
-            }
-        }
-    }
-
     /// Closes all active persistent sessions and joins their threads.
     pub fn close_all(&self) {
         let handles: Vec<SessionHandle> = {
@@ -233,27 +224,9 @@ impl Drop for SessionManager {
 }
 
 fn run_ephemeral(client: Arc<Client>, req: ScriptRequest) -> Result<ScriptOutput, Error> {
-    let (reply_tx, reply_rx) = mpsc::channel();
-    let jh = thread::Builder::new()
-        .name("orbit-js-oneshot".into())
-        .spawn(move || {
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let res = match JsEngine::new(cancelled) {
-                Ok(mut engine) => engine.execute(client, &req),
-                Err(err) => Err(err),
-            };
-            let _ = reply_tx.send(res);
-        })
-        .map_err(|e| Error::new(code::FAILED, format!("Failed to spawn script thread: {e}")))?;
-
-    let outcome = reply_rx.recv().map_err(|_| {
-        Error::new(
-            code::FAILED,
-            "Ephemeral script thread exited without replying.",
-        )
-    })?;
-    let _ = jh.join();
-    outcome
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut engine = JsEngine::new(cancelled)?;
+    engine.execute(client, &req)
 }
 
 fn spawn_session_thread(name: &str) -> Result<SessionHandle, Error> {
@@ -296,15 +269,10 @@ fn session_thread_main(rx: mpsc::Receiver<SessionCommand>, cancelled: Arc<Atomic
                     Err(Error::new(code::FAILED, "Script engine unavailable."))
                 };
                 if engine.as_ref().is_some_and(|e| e.tainted) {
-                    // Rebuild fresh engine immediately after a timeout/taint so the
-                    // next run starts clean.
-                    engine = JsEngine::new(cancelled.clone()).ok();
+                    // Drop the tainted engine immediately; the next run will rebuild it lazily.
+                    engine = None;
                 }
                 let _ = reply.send(result);
-            }
-            SessionCommand::Reset { reply } => {
-                engine = JsEngine::new(cancelled.clone()).ok();
-                let _ = reply.send(());
             }
             SessionCommand::Close => {
                 drop(engine);
@@ -354,6 +322,7 @@ impl JsEngine {
             run_gen: 0,
             script_file: String::new(),
             calls: Vec::new(),
+            in_flight_calls: HashMap::new(),
             client: None,
             deadline: Instant::now(),
             cancel: None,
@@ -419,6 +388,7 @@ impl JsEngine {
             st.run_gen = st.run_gen.wrapping_add(1);
             st.script_file = located::script_file_for_gen(st.run_gen);
             st.calls.clear();
+            st.in_flight_calls.clear();
             st.client = Some(client);
             st.deadline = deadline;
             st.cancel = req.cancel.clone();
@@ -443,16 +413,29 @@ impl JsEngine {
             req.cancel.as_deref(),
         );
 
-        // Always disarm the interrupt deadline and detach the client/timers.
+        // Always disarm the interrupt deadline, cancel any remaining in-flight
+        // calls, and detach the client/timers.
         self.deadline_ms.store(0, Ordering::Relaxed);
         self.set_interrupt_handler(None);
-        let (logs, calls) = {
+        let (client_opt, remaining_calls, logs, calls) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.client = None;
+            let client_opt = st.client.take();
             st.cancel = None;
             st.timers.clear();
-            (std::mem::take(&mut st.logs), std::mem::take(&mut st.calls))
+            let remaining_calls: Vec<InFlightCall> =
+                st.in_flight_calls.drain().map(|(_, c)| c).collect();
+            (
+                client_opt,
+                remaining_calls,
+                std::mem::take(&mut st.logs),
+                std::mem::take(&mut st.calls),
+            )
         };
+        if let Some(client) = client_opt {
+            for call in remaining_calls {
+                client.cancel_pending(call.req_id);
+            }
+        }
 
         let duration_ms = start.elapsed().as_millis() as u64;
         match run_result {
@@ -553,10 +536,39 @@ impl JsEngine {
                 continue;
             }
 
-            // 5. Sleep on completion channel until next timer or deadline.
-            let next_wake = next_timer_instant(&self.state)
-                .map(|t| t.min(deadline))
-                .unwrap_or(deadline);
+            // 4b. Timeout any expired in-flight Orbit calls.
+            let expired_calls = take_expired_calls(&self.state, now);
+            if !expired_calls.is_empty() {
+                let client = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .client
+                    .clone();
+                for (id, call) in expired_calls {
+                    if let Some(ref client) = client {
+                        client.cancel_pending(call.req_id);
+                    }
+                    self.record_outcome(id, CallOutcome::Failed);
+                    let msg = format!(
+                        "Orbit didn't answer {} within {} s.",
+                        call.method, call.timeout_secs
+                    );
+                    call_orbit_reject(&self.ctx, id, code::FAILED, &msg)?;
+                }
+                continue;
+            }
+
+            // 5. Sleep on completion channel until next timer, call deadline, or run deadline.
+            let next_wake = [
+                Some(deadline),
+                next_timer_instant(&self.state),
+                next_call_deadline(&self.state),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(deadline);
             let mut wait_dur = next_wake.saturating_duration_since(Instant::now());
             if ext_cancel.is_some() {
                 wait_dur = wait_dur.min(Duration::from_millis(25));
@@ -570,6 +582,19 @@ impl JsEngine {
                 }) => {
                     if msg_gen != current_gen {
                         // Stale reply from a previous timed-out run; ignore.
+                        continue;
+                    }
+                    let still_pending = {
+                        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        st.in_flight_calls.remove(&id);
+                        st.calls
+                            .iter()
+                            .rev()
+                            .find(|c| c.id == id)
+                            .is_some_and(|c| c.outcome == CallOutcome::Pending)
+                    };
+                    if !still_pending {
+                        // Already timed out or settled; ignore late reply.
                         continue;
                     }
                     self.record_outcome(
@@ -688,6 +713,14 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
                             return;
                         }
                     };
+                    if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        let _ = tx.send(Completion::Call {
+                            run_gen,
+                            id,
+                            outcome: Err(Error::new(code::REFUSED, "Cancelled.")),
+                        });
+                        return;
+                    }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     let call_timeout = match crate::tools::find(&method) {
                         Some(tool) if tool.asks_the_person => Some(remaining),
@@ -700,31 +733,44 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
                     };
 
                     let call_tx = tx.clone();
-                    let spawn_res =
-                        thread::Builder::new()
-                            .name("orbit-js-call".into())
-                            .spawn(move || {
-                                let outcome = match cancel {
-                                    Some(ref flag) => {
-                                        client.call_cancellable(&method, params, call_timeout, flag)
-                                    }
-                                    None => client.call(&method, params, call_timeout),
-                                };
-                                let _ = call_tx.send(Completion::Call {
-                                    run_gen,
-                                    id,
-                                    outcome,
-                                });
+                    let method_for_call = method.clone();
+                    match client.start_call(
+                        &method,
+                        params,
+                        Box::new(move |outcome| {
+                            let _ = call_tx.send(Completion::Call {
+                                run_gen,
+                                id,
+                                outcome,
                             });
-                    if let Err(e) = spawn_res {
-                        let _ = tx.send(Completion::Call {
-                            run_gen,
-                            id,
-                            outcome: Err(Error::new(
-                                code::FAILED,
-                                format!("Failed to spawn call thread: {e}"),
-                            )),
-                        });
+                        }),
+                    ) {
+                        Ok(req_id) => {
+                            let call_deadline = call_timeout.map(|t| Instant::now() + t);
+                            let timeout_secs = call_timeout.unwrap_or_default().as_secs();
+                            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                            if st.run_gen == run_gen {
+                                st.in_flight_calls.insert(
+                                    id,
+                                    InFlightCall {
+                                        req_id,
+                                        deadline: call_deadline,
+                                        method: method_for_call,
+                                        timeout_secs,
+                                    },
+                                );
+                            } else {
+                                drop(st);
+                                client.cancel_pending(req_id);
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Completion::Call {
+                                run_gen,
+                                id,
+                                outcome: Err(err),
+                            });
+                        }
                     }
                 },
             )?;
@@ -782,6 +828,14 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
         {
             let func = Function::new(ctx.clone(), || -> String { host::get_cwd() })?;
             globals.set("__orbit_cwd", func)?;
+        }
+
+        // __orbit_skill(op: String, args_json: String) -> String
+        {
+            let func = Function::new(ctx.clone(), |op: String, args_json: String| -> String {
+                host::handle_skill(&op, &args_json)
+            })?;
+            globals.set("__orbit_skill", func)?;
         }
 
         Ok(())
@@ -1021,6 +1075,24 @@ fn take_expired_timers(state: &Arc<Mutex<RunState>>, now: Instant) -> Vec<u64> {
 fn next_timer_instant(state: &Arc<Mutex<RunState>>) -> Option<Instant> {
     let st = state.lock().unwrap_or_else(|p| p.into_inner());
     st.timers.iter().map(|(at, _)| *at).min()
+}
+
+fn take_expired_calls(state: &Arc<Mutex<RunState>>, now: Instant) -> Vec<(u64, InFlightCall)> {
+    let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+    let expired_ids: Vec<u64> = st
+        .in_flight_calls
+        .iter()
+        .filter_map(|(&id, call)| call.deadline.filter(|&dl| dl <= now).map(|_| id))
+        .collect();
+    expired_ids
+        .into_iter()
+        .filter_map(|id| st.in_flight_calls.remove(&id).map(|c| (id, c)))
+        .collect()
+}
+
+fn next_call_deadline(state: &Arc<Mutex<RunState>>) -> Option<Instant> {
+    let st = state.lock().unwrap_or_else(|p| p.into_inner());
+    st.in_flight_calls.values().filter_map(|c| c.deadline).min()
 }
 
 fn extract_caught_error(ctx: &Ctx<'_>) -> JsException {

@@ -16,19 +16,22 @@
 #[cfg(target_os = "macos")]
 mod renderer {
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use cef::{rc::Rc as _, *};
 
-    /// Everything run in a page, in order. Each file is one function
-    /// expression's worth of script that keeps its names to itself.
-    const PAGE_SCRIPT: &str = concat!(
+    /// Core page scripts run in every web frame before any page script runs.
+    /// Each file is one function expression's worth of script that keeps its
+    /// names to itself.
+    const CORE_PAGE_SCRIPT: &str = concat!(
         include_str!("../page_scripts/first_paint.js"),
         include_str!("../page_scripts/notifications.js"),
         include_str!("../page_scripts/audio.js"),
         include_str!("../page_scripts/display_capture.js"),
-        include_str!("../page_scripts/web_store.js"),
     );
+
+    /// Chrome Web Store install helper, evaluated only on Web Store origins.
+    const WEB_STORE_SCRIPT: &str = include_str!("../page_scripts/web_store.js");
 
     /// Private tamper-proof agent fast-path factory evaluated in each web frame
     /// before any page script runs. Never attaches globals to `window`.
@@ -37,15 +40,42 @@ mod renderer {
     const MSG_AGENT_REQ: &str = "orbit.agent.req";
     const MSG_AGENT_RES: &str = "orbit.agent.res";
     const MSG_AGENT_DIRTY: &str = "orbit.agent.dirty";
+    const MSG_AGENT_NAV_HINT: &str = "orbit.agent.nav_hint";
+    const MSG_AGENT_WATCH_HIT: &str = "orbit.agent.watch_hit";
 
     thread_local! {
         static FRAMES: RefCell<HashMap<String, (V8Context, V8Value)>> = RefCell::new(HashMap::new());
+        static EAGER_BROWSERS: RefCell<HashSet<i32>> = RefCell::new(HashSet::new());
     }
 
     /// Whether a frame showing `url` is a web page. Extension pages and
     /// Chromium's own have their own APIs and nothing to gain.
     pub(super) fn is_web_page(url: &str) -> bool {
         url.starts_with("http://") || url.starts_with("https://") || url == "about:blank"
+    }
+
+    /// Whether `url` belongs to the Chrome Web Store, where `web_store.js`
+    /// should be injected.
+    pub(super) fn is_web_store_url(url: &str) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        let rest_no_frag = rest.split('#').next().unwrap_or(rest);
+        let authority = rest_no_frag
+            .split(['/', '?'])
+            .next()
+            .unwrap_or(rest_no_frag);
+        let host = authority.split(':').next().unwrap_or(authority);
+        if host.eq_ignore_ascii_case("chromewebstore.google.com") {
+            return true;
+        }
+        if host.eq_ignore_ascii_case("chrome.google.com") {
+            let after_host = &rest_no_frag[authority.len()..];
+            return after_host == "/webstore"
+                || after_host.starts_with("/webstore/")
+                || after_host.starts_with("/webstore?");
+        }
+        false
     }
 
     wrap_v8_handler! {
@@ -58,12 +88,68 @@ mod renderer {
                 &self,
                 _name: Option<&CefString>,
                 _object: Option<&mut V8Value>,
-                _arguments: Option<&[Option<V8Value>]>,
+                arguments: Option<&[Option<V8Value>]>,
                 _retval: Option<&mut Option<V8Value>>,
                 _exception: Option<&mut CefString>,
             ) -> ::std::os::raw::c_int {
                 if self.frame.is_valid() != 0 {
-                    if let Some(mut msg) = process_message_create(Some(&MSG_AGENT_DIRTY.into())) {
+                    let is_nav = arguments
+                        .and_then(|args| args.first())
+                        .and_then(|arg| arg.as_ref())
+                        .is_some_and(|val| {
+                            val.is_string() != 0
+                                && CefStringUtf16::from(&val.string_value()).to_string() == "nav"
+                        });
+                    let msg_name = if is_nav {
+                        MSG_AGENT_NAV_HINT
+                    } else {
+                        MSG_AGENT_DIRTY
+                    };
+                    if let Some(mut msg) = process_message_create(Some(&msg_name.into())) {
+                        self.frame
+                            .send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                    }
+                }
+                1
+            }
+        }
+    }
+
+    wrap_v8_handler! {
+        struct WatchNotifyHandler {
+            frame: Frame,
+        }
+
+        impl V8Handler {
+            fn execute(
+                &self,
+                _name: Option<&CefString>,
+                _object: Option<&mut V8Value>,
+                arguments: Option<&[Option<V8Value>]>,
+                _retval: Option<&mut Option<V8Value>>,
+                _exception: Option<&mut CefString>,
+            ) -> ::std::os::raw::c_int {
+                if self.frame.is_valid() != 0 {
+                    let (Some(watch_id_str), Some(payload_json_str)) = (
+                        arguments
+                            .and_then(|args| args.first())
+                            .and_then(|arg| arg.as_ref())
+                            .filter(|val| val.is_string() != 0)
+                            .map(|val| CefStringUtf16::from(&val.string_value()).to_string()),
+                        arguments
+                            .and_then(|args| args.get(1))
+                            .and_then(|arg| arg.as_ref())
+                            .filter(|val| val.is_string() != 0)
+                            .map(|val| CefStringUtf16::from(&val.string_value()).to_string()),
+                    ) else {
+                        return 1;
+                    };
+                    if let Some(mut msg) = process_message_create(Some(&MSG_AGENT_WATCH_HIT.into()))
+                    {
+                        if let Some(args) = msg.argument_list() {
+                            args.set_string(0, Some(&watch_id_str.as_str().into()));
+                            args.set_string(1, Some(&payload_json_str.as_str().into()));
+                        }
                         self.frame
                             .send_process_message(ProcessId::BROWSER, Some(&mut msg));
                     }
@@ -123,13 +209,83 @@ mod renderer {
         }
     }
 
+    fn ensure_agent_handler(frame: &Frame, context: &V8Context) -> Option<(V8Context, V8Value)> {
+        let frame_id = CefStringUtf16::from(&frame.identifier()).to_string();
+        if let Some(existing) = FRAMES.with(|frames| frames.borrow().get(&frame_id).cloned()) {
+            return Some(existing);
+        }
+        if context.is_valid() == 0 {
+            return None;
+        }
+
+        let mut factory_val = None;
+        let mut factory_exc = None;
+        context.eval(
+            Some(&AGENT_RENDERER_FACTORY.into()),
+            None,
+            1,
+            Some(&mut factory_val),
+            Some(&mut factory_exc),
+        );
+
+        let factory = factory_val?;
+        if factory.is_function() == 0 || context.enter() == 0 {
+            return None;
+        }
+
+        let mut handler = DirtyNotifyHandler::new(frame.clone());
+        let notify_fn = v8_value_create_function(Some(&"notifyDirty".into()), Some(&mut handler));
+        let mut watch_handler = WatchNotifyHandler::new(frame.clone());
+        let watch_fn =
+            v8_value_create_function(Some(&"notifyWatch".into()), Some(&mut watch_handler));
+        let handle = factory.execute_function(None, Some(&[notify_fn, watch_fn]));
+        context.exit();
+
+        let handle_fn = handle?;
+        if handle_fn.is_function() == 0 {
+            return None;
+        }
+
+        let entry = (context.clone(), handle_fn);
+        FRAMES.with(|frames| {
+            frames.borrow_mut().insert(frame_id, entry.clone());
+        });
+        Some(entry)
+    }
+
     wrap_render_process_handler! {
         pub(super) struct OrbitRenderProcessHandler;
 
         impl RenderProcessHandler {
+            fn on_browser_created(
+                &self,
+                browser: Option<&mut Browser>,
+                extra_info: Option<&mut DictionaryValue>,
+            ) {
+                if let (Some(browser), Some(extra_info)) = (browser, extra_info) {
+                    if extra_info.has_key(Some(&"orbit_eager_agent".into())) != 0
+                        && extra_info.bool(Some(&"orbit_eager_agent".into())) != 0
+                    {
+                        let id = browser.identifier();
+                        EAGER_BROWSERS.with(|browsers| {
+                            browsers.borrow_mut().insert(id);
+                        });
+                    }
+                }
+            }
+
+            fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
+                if let Some(browser) = browser {
+                    let id = browser.identifier();
+                    EAGER_BROWSERS.with(|browsers| {
+                        browsers.borrow_mut().remove(&id);
+                    });
+                }
+            }
+
             fn on_context_created(
                 &self,
-                _browser: Option<&mut Browser>,
+                browser: Option<&mut Browser>,
                 frame: Option<&mut Frame>,
                 context: Option<&mut V8Context>,
             ) {
@@ -144,44 +300,31 @@ mod renderer {
                 let mut value = None;
                 let mut exception = None;
                 context.eval(
-                    Some(&PAGE_SCRIPT.into()),
+                    Some(&CORE_PAGE_SCRIPT.into()),
                     None,
                     1,
                     Some(&mut value),
                     Some(&mut exception),
                 );
 
-                let mut factory_val = None;
-                let mut factory_exc = None;
-                context.eval(
-                    Some(&AGENT_RENDERER_FACTORY.into()),
-                    None,
-                    1,
-                    Some(&mut factory_val),
-                    Some(&mut factory_exc),
-                );
+                if is_web_store_url(&url) {
+                    let mut store_val = None;
+                    let mut store_exc = None;
+                    context.eval(
+                        Some(&WEB_STORE_SCRIPT.into()),
+                        None,
+                        1,
+                        Some(&mut store_val),
+                        Some(&mut store_exc),
+                    );
+                }
 
-                if let Some(factory) = factory_val {
-                    if factory.is_function() != 0 && context.enter() != 0 {
-                        let mut handler = DirtyNotifyHandler::new(frame.clone());
-                        let notify_fn = v8_value_create_function(
-                            Some(&"notifyDirty".into()),
-                            Some(&mut handler),
-                        );
-                        let handle = factory.execute_function(None, Some(&[notify_fn]));
-                        context.exit();
-
-                        if let Some(handle_fn) = handle {
-                            if handle_fn.is_function() != 0 {
-                                let frame_id = CefStringUtf16::from(&frame.identifier()).to_string();
-                                FRAMES.with(|frames| {
-                                    frames
-                                        .borrow_mut()
-                                        .insert(frame_id, (context.clone(), handle_fn));
-                                });
-                            }
-                        }
-                    }
+                let eager = browser.is_some_and(|b| {
+                    let id = b.identifier();
+                    EAGER_BROWSERS.with(|browsers| browsers.borrow().contains(&id))
+                });
+                if eager {
+                    let _ = ensure_agent_handler(frame, context);
                 }
             }
 
@@ -224,7 +367,9 @@ mod renderer {
                 let params_json = CefStringUtf16::from(&args.string(2)).to_string();
 
                 let frame_id = CefStringUtf16::from(&frame.identifier()).to_string();
-                let entry = FRAMES.with(|frames| frames.borrow().get(&frame_id).cloned());
+                let entry = FRAMES
+                    .with(|frames| frames.borrow().get(&frame_id).cloned())
+                    .or_else(|| frame.v8_context().and_then(|ctx| ensure_agent_handler(frame, &ctx)));
 
                 let response_json = match entry {
                     Some((ctx, handle)) if ctx.is_valid() != 0 && ctx.enter() != 0 => {
@@ -283,6 +428,37 @@ mod renderer {
                 "HTTP://example.com",
             ] {
                 assert!(!is_web_page(blocked), "expected non-web page: {blocked}");
+            }
+        }
+
+        #[test]
+        fn is_web_store_url_matches_only_chrome_web_store_origins() {
+            for allowed in [
+                "https://chromewebstore.google.com",
+                "https://chromewebstore.google.com/",
+                "https://chromewebstore.google.com/detail/ublock-origin/cjpalhdlnbpafiamejdnhcphjbkeiagm",
+                "https://chromewebstore.google.com?hl=en",
+                "https://chrome.google.com/webstore",
+                "https://chrome.google.com/webstore/",
+                "https://chrome.google.com/webstore/category/extensions",
+                "https://chrome.google.com/webstore?hl=en",
+            ] {
+                assert!(is_web_store_url(allowed), "expected web store: {allowed}");
+            }
+            for blocked in [
+                "",
+                "http://chromewebstore.google.com/",
+                "https://evil-chromewebstore.google.com/",
+                "https://chromewebstore.google.com.evil.example/",
+                "https://chrome.google.com/",
+                "https://chrome.google.com/webstore-fake",
+                "https://example.com/webstore?chromewebstore.google.com",
+                "about:blank",
+            ] {
+                assert!(
+                    !is_web_store_url(blocked),
+                    "expected non-web store: {blocked}"
+                );
             }
         }
 

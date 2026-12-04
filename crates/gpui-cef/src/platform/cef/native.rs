@@ -530,7 +530,10 @@ impl NativeView {
             } else {
                 STRETCH_WITH_SUPERVIEW
             };
-            let _: () = msg_send![self.page(), setAutoresizingMask: mask];
+            let current_mask: usize = msg_send![self.page(), autoresizingMask];
+            if current_mask as u64 != mask {
+                let _: () = msg_send![self.page(), setAutoresizingMask: mask];
+            }
             let current: NSRect = msg_send![self.clip(), frame];
             if current != clip_frame {
                 let _: () = msg_send![self.clip(), setFrame: clip_frame];
@@ -552,6 +555,17 @@ impl NativeView {
         parent_height: f64,
         holes: &[(Bounds<Pixels>, f32, f32)],
     ) {
+        if holes.is_empty() {
+            let clip_layer: *mut AnyObject = msg_send![self.clip(), layer];
+            let Some(clip_layer) = clip_layer.as_ref() else {
+                return;
+            };
+            let mask: *mut AnyObject = msg_send![clip_layer, mask];
+            let blocker_hidden: Bool = msg_send![&*self.hole_blocker, isHidden];
+            if mask.is_null() && blocker_hidden.as_bool() {
+                return;
+            }
+        }
         let overlaps = |frame: &NSRect| {
             frame.size.width > 0.
                 && frame.size.height > 0.
@@ -704,8 +718,18 @@ impl NativeView {
             let window: *mut AnyObject = msg_send![self.page(), window];
             let _: () = msg_send![self.page(), removeFromSuperview];
             self.reclaim_keyboard(window);
+            let clip_layer: *mut AnyObject = msg_send![self.clip(), layer];
+            if let Some(clip_layer) = clip_layer.as_ref() {
+                let current: *mut AnyObject = msg_send![clip_layer, mask];
+                if !current.is_null() {
+                    let _: () = msg_send![clip_layer, setMask: std::ptr::null_mut::<AnyObject>()];
+                }
+            }
             let _: () = msg_send![self.clip(), removeFromSuperview];
             let _: () = msg_send![&*self.hole_blocker, removeFromSuperview];
+            let _: () = msg_send![self.hole_inside, release];
+            let _: () = msg_send![self.hole_outside, release];
+            let _: () = msg_send![self.hole_mask, release];
             let _: () = msg_send![self.clip, release];
             let _: () = msg_send![self.hole_blocker, release];
         }

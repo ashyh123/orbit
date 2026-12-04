@@ -27,6 +27,7 @@ jobs:
       contents: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      python: ${{ steps.filter.outputs.python }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,10 +39,12 @@ jobs:
           set -euo pipefail
 
           rust=false
+          python=false
 
           if [ "${{ github.event_name }}" = "push" ]; then
             # Always run full Rust/macOS CI on push to main.
             rust=true
+            python=true
             base="${{ github.event.before }}"
             if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
               changed=$(git diff --name-only "$base" HEAD)
@@ -53,6 +56,7 @@ jobs:
           elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             # Manual dispatch on main warms caches and always runs Rust/macOS CI.
             rust=true
+            python=true
             changed=""
           else
             base="${{ github.event.pull_request.base.sha }}"
@@ -61,6 +65,7 @@ jobs:
             else
               # Fallback to running everything if base SHA is unavailable.
               rust=true
+              python=true
               changed=""
             fi
           fi
@@ -70,12 +75,14 @@ jobs:
               [ -z "$file" ] && continue
               case "$file" in
                 docs/*|*.md|.gitignore|LICENSE*|.agents/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE*) ;;
-                *) rust=true ;;
+                scripts/*.py|scripts/agent_harness_pkg/*|scripts/testdata/cef_watch/*) python=true ;;
+                *) rust=true; python=true ;;
               esac
             done <<< "$changed"
           fi
 
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "python=$python" >> "$GITHUB_OUTPUT"
 
   fmt:
     name: rustfmt
@@ -88,27 +95,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache vendored Zed
-        id: cache-zed
-        uses: actions/cache@v4
-        with:
-          path: vendor/zed
-          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
-
-      # Cargo reads every path dependency's manifest, and vendor/ is not in git.
-      - name: Vendor gpui
-        if: steps.cache-zed.outputs.cache-hit != 'true'
-        run: bash scripts/vendor-gpui.sh
-
       - run: rustup component add rustfmt
 
-      # Not --all: that takes in the vendored Zed, which is not ours to format.
-      - run: cargo fmt --check
+      - run: git ls-files '*.rs' | xargs rustfmt --edition 2021 --check
 
   python-tests:
     name: Python tests
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.python == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

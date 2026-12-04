@@ -54,10 +54,18 @@ fn run(command: &mut Command) -> anyhow::Result<()> {
 pub fn build(target: &Path) -> anyhow::Result<PathBuf> {
     let svg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/assets/app-icons/mono.svg");
     let work = target.join("icon");
+    let resources = work.join("resources");
+    let icns = resources.join(format!("mac/{EXECUTABLE}.icns"));
+    if let (Ok(icns_meta), Ok(svg_meta)) = (fs::metadata(&icns), fs::metadata(&svg)) {
+        if let (Ok(icns_mtime), Ok(svg_mtime)) = (icns_meta.modified(), svg_meta.modified()) {
+            if icns_mtime >= svg_mtime {
+                return Ok(resources);
+            }
+        }
+    }
     let _ = fs::remove_dir_all(&work);
     let iconset = work.join("Orbit.iconset");
     fs::create_dir_all(&iconset)?;
-    let resources = work.join("resources");
     fs::create_dir_all(resources.join("mac"))?;
 
     let master = work.join("master.png");

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic dual-origin local HTTP fixture server for Orbit agent tests & benchmarks.
+"""Deterministic dual-origin local HTTP fixture server for Orbit agent tests.
 
 Standard library only. Starts two ThreadingHTTPServer instances bound to
 127.0.0.1:0 so tests can exercise both same-origin pages and genuine
@@ -13,6 +13,9 @@ import http.server
 import json
 import threading
 import urllib.parse
+
+JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+TEXT_CONTENT_TYPE = "text/plain; charset=utf-8"
 
 
 def _html_page(title: str, body: str, extra_head: str = "") -> bytes:
@@ -31,240 +34,6 @@ def _html_page(title: str, body: str, extra_head: str = "") -> bytes:
         f"<body>\n{body}\n</body>\n"
         "</html>\n"
     ).encode("utf-8")
-
-
-def _build_large_page() -> bytes:
-    """Deterministic page with 2,500 DOM elements (~500 interactive + ~2,000 text/containers)."""
-    parts = [
-        "<h1>Large DOM Stress Page</h1>",
-        "<p id='large-summary'>2500 deterministic nodes for snapshot benchmarks.</p>",
-        "<div id='large-grid'>",
-    ]
-    # 500 cards x 5 elements each = 2,500 elements (1 card div + 1 heading/span + 1 text + 1 button/input/link + 1 status)
-    for i in range(500):
-        parts.append(f"<section class='card' id='card-{i}'>")
-        parts.append(f"<span class='card-label'>Item {i}</span>")
-        parts.append(f"<p class='card-desc'>Description text for deterministic item number {i}.</p>")
-        if i % 3 == 0:
-            parts.append(f"<button id='btn-{i}' type='button'>Action {i}</button>")
-        elif i % 3 == 1:
-            parts.append(
-                f"<input id='inp-{i}' type='text' aria-label='Field {i}' value='val-{i}'>"
-            )
-        else:
-            parts.append(f"<a id='lnk-{i}' href='/page2?item={i}'>Link {i}</a>")
-        parts.append(f"<small class='card-meta'>meta-{i}</small>")
-        parts.append("</section>")
-    parts.append("</div>")
-    return _html_page("Orbit Large Fixture", "\n".join(parts))
-
-
-LARGE_PAGE_BYTES = _build_large_page()
-JSON_CONTENT_TYPE = "application/json; charset=utf-8"
-TEXT_CONTENT_TYPE = "text/plain; charset=utf-8"
-
-
-# ---------------------------------------------------------------------------
-# v0.3.0 Eval Fixtures (shared with scripts/agent_eval.py)
-# ---------------------------------------------------------------------------
-
-
-def _generate_paginated_table_rows() -> list[dict[str, object]]:
-    categories = ("compute", "storage", "network", "security")
-    regions = ("us-east", "eu-west", "ap-south")
-    rows: list[dict[str, object]] = []
-    for i in range(1, 101):
-        rows.append(
-            {
-                "id": f"ROW-{i:03d}",
-                "category": categories[(i - 1) % len(categories)],
-                "region": regions[(i - 1) % len(regions)],
-                "status": "active" if (i % 5) != 0 else "paused",
-                "cost": 50 + ((i * 37) % 950),
-            }
-        )
-    return rows
-
-
-PAGINATED_TABLE_ROWS = _generate_paginated_table_rows()
-
-
-def _compute_expected_paginated_table() -> dict[str, object]:
-    matching = [
-        r for r in PAGINATED_TABLE_ROWS if r["category"] == "compute" and r["status"] == "active"
-    ]
-    highest = max(matching, key=lambda r: (int(r["cost"]), str(r["id"])))
-    return {
-        "matching_count": len(matching),
-        "total_cost": sum(int(r["cost"]) for r in matching),
-        "highest_cost_id": str(highest["id"]),
-    }
-
-
-EXPECTED_PAGINATED_TABLE = _compute_expected_paginated_table()
-DENSE_LIST_EXPECTED_ID = "ITEM-087"
-
-
-def build_paginated_table_html() -> bytes:
-    """5-page filterable table (100 rows, 20 per page) for stepwise vs PTC comparison."""
-    rows_json = json.dumps(PAGINATED_TABLE_ROWS)
-    body = f"""
-    <h1>Cloud Resource Usage (100 Rows)</h1>
-    <div id="filters">
-      <label>Category
-        <select id="category-filter" aria-label="Category Filter">
-          <option value="all">all</option>
-          <option value="compute">compute</option>
-          <option value="storage">storage</option>
-          <option value="network">network</option>
-          <option value="security">security</option>
-        </select>
-      </label>
-      <label>Status
-        <select id="status-filter" aria-label="Status Filter">
-          <option value="all">all</option>
-          <option value="active">active</option>
-          <option value="paused">paused</option>
-        </select>
-      </label>
-    </div>
-    <table id="resource-table" border="1" cellspacing="0" cellpadding="4">
-      <thead>
-        <tr><th>ID</th><th>Category</th><th>Region</th><th>Status</th><th>Cost</th></tr>
-      </thead>
-      <tbody id="table-body"></tbody>
-    </table>
-    <div id="pagination">
-      <button id="prev-page" type="button">Prev</button>
-      <span id="page-indicator">Page 1 of 5</span>
-      <button id="next-page" type="button">Next</button>
-    </div>
-    <script>
-      const ALL_ROWS = {rows_json};
-      const PAGE_SIZE = 20;
-      let currentPage = 1;
-
-      function filteredRows() {{
-        const cat = document.getElementById('category-filter').value;
-        const st = document.getElementById('status-filter').value;
-        return ALL_ROWS.filter(r =>
-          (cat === 'all' || r.category === cat) &&
-          (st === 'all' || r.status === st)
-        );
-      }}
-
-      function render() {{
-        const rows = filteredRows();
-        const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
-        if (currentPage > totalPages) currentPage = totalPages;
-        const start = (currentPage - 1) * PAGE_SIZE;
-        const pageRows = rows.slice(start, start + PAGE_SIZE);
-        const tbody = document.getElementById('table-body');
-        tbody.innerHTML = pageRows.map(r =>
-          `<tr data-id="${{r.id}}" data-category="${{r.category}}" data-region="${{r.region}}" data-status="${{r.status}}" data-cost="${{r.cost}}">` +
-          `<td>${{r.id}}</td><td>${{r.category}}</td><td>${{r.region}}</td><td>${{r.status}}</td><td>${{r.cost}}</td>` +
-          `</tr>`
-        ).join('');
-        document.getElementById('page-indicator').textContent = `Page ${{currentPage}} of ${{totalPages}}`;
-        document.getElementById('prev-page').disabled = currentPage <= 1;
-        document.getElementById('next-page').disabled = currentPage >= totalPages;
-      }}
-
-      document.getElementById('category-filter').addEventListener('change', () => {{ currentPage = 1; render(); }});
-      document.getElementById('status-filter').addEventListener('change', () => {{ currentPage = 1; render(); }});
-      document.getElementById('prev-page').addEventListener('click', () => {{ if (currentPage > 1) {{ currentPage--; render(); }} }});
-      document.getElementById('next-page').addEventListener('click', () => {{
-        const totalPages = Math.max(1, Math.ceil(filteredRows().length / PAGE_SIZE));
-        if (currentPage < totalPages) {{ currentPage++; render(); }}
-      }});
-      render();
-    </script>
-    """
-    return _html_page("Paginated Table Extract", body)
-
-
-def build_dense_list_html() -> bytes:
-    """120 repetitive cards with decorative wrappers/badges for snapshot token budgeting."""
-    cards: list[str] = []
-    for i in range(1, 121):
-        item_id = f"ITEM-{i:03d}"
-        title = f"Priority Target {i:03d}" if item_id == DENSE_LIST_EXPECTED_ID else f"Standard Card {i:03d}"
-        tier = (i % 3) + 1
-        cards.append(
-            f"<div class='card-outer'><div class='card-shell'><div class='card-inner' data-item-id='{item_id}'>"
-            f"<div class='badge-row'><span class='badge'>tier-{tier}</span><span class='badge'>env-prod</span></div>"
-            f"<div class='title-wrap'><h3>{title}</h3><p class='meta'>SKU group {i % 7}</p></div>"
-            f"<div class='actions'><button type='button' class='claim-btn' data-id='{item_id}'>Claim {item_id}</button></div>"
-            f"</div></div></div>"
-        )
-    body = (
-        "<h1>Dense Card Catalog (120 Cards)</h1>"
-        "<div id='dense-status'>IDLE</div>"
-        "<div id='dense-grid'>"
-        + "\n".join(cards)
-        + """</div>
-        <script>
-          document.getElementById('dense-grid').addEventListener('click', async (ev) => {
-            const btn = ev.target.closest('.claim-btn');
-            if (!btn) return;
-            const id = btn.dataset.id;
-            const res = await fetch('/api/dense-list/select', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ id })
-            });
-            const data = await res.json();
-            document.getElementById('dense-status').textContent = data.ok ? ('SELECTED:' + id) : 'SELECT_FAILED';
-          });
-        </script>
-        """
-    )
-    return _html_page("Dense List Snapshot Budget", body)
-
-
-def build_error_recovery_html() -> bytes:
-    """Fixture exercising stale_ref remount + confirm() dialog + transient 503 retry."""
-    body = """
-    <h1>Cross-Turn Error Recovery</h1>
-    <div id="mount-zone">
-      <button id="refresh-btn" type="button">Refresh List</button>
-      <button id="proceed-btn" type="button">Proceed</button>
-    </div>
-    <div id="recovery-status">IDLE</div>
-    <script>
-      function bindZone() {
-        const zone = document.getElementById('mount-zone');
-        zone.querySelector('#refresh-btn').addEventListener('click', () => {
-          zone.innerHTML =
-            '<button id="refresh-btn" type="button">Refresh List</button>' +
-            '<button id="proceed-btn" type="button">Proceed</button>';
-          document.getElementById('recovery-status').textContent = 'REMOUNTED';
-          bindZone();
-        });
-        zone.querySelector('#proceed-btn').addEventListener('click', async () => {
-          if (!window.confirm('Proceed with retryable commit?')) {
-            document.getElementById('recovery-status').textContent = 'CANCELLED';
-            return;
-          }
-          const res = await fetch('/api/recovery/commit', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'commit' })
-          });
-          const data = await res.json();
-          if (res.status === 503) {
-            document.getElementById('recovery-status').textContent = 'RETRY_NEEDED';
-          } else if (res.ok && data.ok) {
-            document.getElementById('recovery-status').textContent = 'RECOVERY_COMMITTED';
-          } else {
-            document.getElementById('recovery-status').textContent = 'COMMIT_ERROR';
-          }
-        });
-      }
-      bindZone();
-    </script>
-    """
-    return _html_page("Cross-Turn Error Recovery", body)
 
 
 class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
@@ -369,9 +138,7 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 """
                 <h1>SPA Fixture</h1>
                 <button id="load-async" type="button">Load Async</button>
-                <button id="log-console" type="button">Trigger Console And Fetch</button>
                 <div id="spa-area"></div>
-                <div id="fetch-out">Idle</div>
                 <script>
                   document.getElementById('load-async').addEventListener('click', () => {
                     setTimeout(() => {
@@ -383,60 +150,6 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                       history.pushState({ step: 2 }, '', '/spa?step=2');
                     }, 180);
                   });
-                  document.getElementById('log-console').addEventListener('click', async () => {
-                    console.log('ORBIT_CONSOLE_PROBE');
-                    const res = await fetch('/api/data.json');
-                    const data = await res.json();
-                    document.getElementById('fetch-out').textContent = 'Fetched: ' + data.source;
-                  });
-                </script>
-                """,
-            )
-            self._send(body)
-            return
-
-        if path == "/toctou":
-            body = _html_page(
-                "Orbit TOCTOU Fixture",
-                """
-                <h1>TOCTOU Click Race Fixture</h1>
-                <div id="stage" style="position:relative; height:320px; width:400px; border:1px solid #ccc;">
-                  <button id="moving-btn" type="button"
-                    style="position:absolute; left:20px; top:20px; width:160px; height:44px;">
-                    Real Target
-                  </button>
-                  <button id="decoy-btn" type="button"
-                    style="position:absolute; left:20px; top:20px; width:160px; height:44px; display:none; background:#f88;">
-                    Decoy Button
-                  </button>
-                </div>
-                <div id="toctou-result">None</div>
-                <script>
-                  const realBtn = document.getElementById('moving-btn');
-                  const decoyBtn = document.getElementById('decoy-btn');
-                  const out = document.getElementById('toctou-result');
-                  let shifted = false;
-                  function triggerShift() {
-                    if (shifted) return;
-                    shifted = true;
-                    // Shift after 150ms: fast clicks (<150ms) or re-verified clicks hit Real Target;
-                    // Orbit's 420ms pre-click GLIDE sleep without re-check hits Decoy Button!
-                    setTimeout(() => {
-                      realBtn.style.top = '200px';
-                      decoyBtn.style.display = 'block';
-                    }, 150);
-                  }
-                  // Trigger on scrollIntoView / mousemove / focus / snapshot-to-click window
-                  window.addEventListener('mousemove', triggerShift, { once: true });
-                  realBtn.addEventListener('mouseenter', triggerShift, { once: true });
-                  // Also arm a deterministic shift right after page load settles so a 420ms glide hits the decoy
-                  // whenever a test calls click right after snapshot.
-                  const obs = new IntersectionObserver(() => {
-                    window.__toctouArmed = true;
-                  });
-                  obs.observe(realBtn);
-                  realBtn.addEventListener('click', () => { out.textContent = 'HIT_REAL'; });
-                  decoyBtn.addEventListener('click', () => { out.textContent = 'HIT_DECOY'; });
                 </script>
                 """,
             )
@@ -477,29 +190,6 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
-        if path == "/snapshot-refs":
-            body = _html_page(
-                "Orbit Snapshot Refs Fixture",
-                """
-                <header id="site-header">
-                  <a href="/basic" class="logo"><img alt="" aria-hidden="true" src="data:,"><span><img alt="Orbit Wordmark" src="data:,"> <img alt="Fixture Tagline" src="data:,"></span></a>
-                  <button id="header-btn" type="button">Header Search</button>
-                </header>
-                <a href="/page2" class="figure"><img alt="Figure Caption Image" src="data:,"></a>
-                <div style="height:2400px"></div>
-                <button id="deep-btn" type="button" onclick="document.getElementById('refs-status').textContent='Deep Clicked'">Deep Action</button>
-                <button id="remove-btn" type="button" onclick="document.getElementById('doomed-btn').remove()">Remove Doomed</button>
-                <button id="doomed-btn" type="button">Doomed Action</button>
-                <div id="refs-status">Not Clicked</div>
-                """,
-            )
-            self._send(body)
-            return
-
-        if path == "/large":
-            self._send(LARGE_PAGE_BYTES)
-            return
-
         if path == "/iframe-inner":
             body = _html_page(
                 "Same Origin Iframe",
@@ -526,22 +216,6 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                   const root = host.attachShadow({{ mode: 'open' }});
                   root.innerHTML = '<button id="shadow-btn" type="button">Shadow Action</button>';
                 </script>
-                """,
-            )
-            self._send(body)
-            return
-
-        if path == "/traps":
-            body = _html_page(
-                "Orbit Traps Fixture",
-                """
-                <h1>Dialog, File Chooser &amp; Popup Traps</h1>
-                <button id="trap-alert" type="button" onclick="window.alert('TRAP_ALERT'); document.getElementById('trap-out').textContent='ALERT_DONE';">Trigger Alert</button>
-                <button id="trap-confirm" type="button" onclick="const ok = window.confirm('TRAP_CONFIRM'); document.getElementById('trap-out').textContent='CONFIRM_' + ok;">Trigger Confirm</button>
-                <input id="trap-file" type="file" style="display:none;">
-                <label id="trap-file-btn" for="trap-file" role="button" tabindex="0">Pick File</label>
-                <button id="trap-popup" type="button" onclick="window.open('/page2', '_blank')">Open Popup</button>
-                <div id="trap-out">Idle</div>
                 """,
             )
             self._send(body)
@@ -631,23 +305,6 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                       leakPrepare,
                       leakErrorStack,
                       suspectGlobals,
-                      screen: {
-                        w: screen.width,
-                        h: screen.height,
-                        availW: screen.availWidth,
-                        availH: screen.availHeight,
-                        colorDepth: screen.colorDepth,
-                        pixelDepth: screen.pixelDepth,
-                      },
-                      win: {
-                        outerW: window.outerWidth,
-                        outerH: window.outerHeight,
-                        innerW: window.innerWidth,
-                        innerH: window.innerHeight,
-                        dpr: window.devicePixelRatio,
-                      },
-                      pluginsLen: navigator.plugins.length,
-                      languagesLen: navigator.languages.length,
                       hasChrome: typeof window.chrome === 'object' && window.chrome !== null,
                     };
                   };
@@ -655,13 +312,6 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 """,
             )
             self._send(body)
-            return
-
-        if path == "/api/data.json":
-            payload = json.dumps(
-                {"ok": True, "items": [1, 2, 3], "source": "orbit-fixture"}
-            ).encode("utf-8")
-            self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
         if path == "/cookie":
@@ -683,12 +333,6 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 """,
             )
             self._send(body, extra_headers=extra_headers)
-            return
-
-        if path == "/api/cookie":
-            val = self._read_verify_cookie()
-            payload = json.dumps({"cookie": val}).encode("utf-8")
-            self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
         if path == "/visual-red":
@@ -806,141 +450,10 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
-        if path == "/canvas-drag":
-            body = _html_page(
-                "Orbit Canvas And Drag Fixture",
-                """
-                <h1>Canvas, Drag, Scroll &amp; Key Fixture</h1>
-                <canvas id="pad" width="300" height="200" style="display:block;border:1px solid #888"></canvas>
-                <div id="mouse-log">none</div>
-                <div id="drag-src" role="button" tabindex="0" style="width:80px;height:40px;background:#48f;color:#fff">Drag Source</div>
-                <div id="drag-dst" role="button" aria-label="Drop Target" tabindex="0" style="width:120px;height:60px;background:#eee;margin-top:16px">Drop Target</div>
-                <div id="drag-status">idle</div>
-                <div id="scroll-box" role="listbox" aria-label="Inner Scroll Box" tabindex="0" style="width:260px;height:120px;overflow-y:auto;border:1px solid #999"><div style="height:800px">Scrollable Inner Content</div></div>
-                <div id="scroll-top">0</div>
-                <div id="key-log">none</div>
-                <script>
-                  const pad = document.getElementById('pad');
-                  const mouseLog = document.getElementById('mouse-log');
-                  const mouseEvents = [];
-                  pad.addEventListener('click', (e) => {
-                    mouseEvents.push(`click:${Math.round(e.clientX)},${Math.round(e.clientY)}`);
-                    mouseLog.textContent = mouseEvents.join(',');
-                  });
-                  pad.addEventListener('wheel', (e) => {
-                    e.preventDefault();
-                    mouseEvents.push(`wheel:${Math.round(e.deltaX)},${Math.round(e.deltaY)}`);
-                    mouseLog.textContent = mouseEvents.join(',');
-                  }, { passive: false });
-
-                  const dragSrc = document.getElementById('drag-src');
-                  const dragDst = document.getElementById('drag-dst');
-                  const dragStatus = document.getElementById('drag-status');
-                  let dragging = false;
-                  let dragMoved = false;
-                  function startDrag() {
-                    dragging = true;
-                    dragMoved = false;
-                  }
-                  function moveDrag() {
-                    if (dragging) dragMoved = true;
-                  }
-                  function endDrag(e) {
-                    if (!dragging) return;
-                    dragging = false;
-                    const rect = dragDst.getBoundingClientRect();
-                    if (
-                      e.clientX >= rect.left &&
-                      e.clientX <= rect.right &&
-                      e.clientY >= rect.top &&
-                      e.clientY <= rect.bottom
-                    ) {
-                      dragStatus.textContent = 'DROPPED';
-                    }
-                  }
-                  dragSrc.addEventListener('pointerdown', startDrag);
-                  dragSrc.addEventListener('mousedown', startDrag);
-                  window.addEventListener('pointermove', moveDrag);
-                  window.addEventListener('mousemove', moveDrag);
-                  window.addEventListener('pointerup', endDrag);
-                  window.addEventListener('mouseup', endDrag);
-
-                  const scrollBox = document.getElementById('scroll-box');
-                  const scrollTopEl = document.getElementById('scroll-top');
-                  scrollBox.addEventListener('scroll', () => {
-                    scrollTopEl.textContent = String(Math.round(scrollBox.scrollTop));
-                  });
-
-                  const keyLog = document.getElementById('key-log');
-                  const keyEvents = [];
-                  window.addEventListener('keydown', (e) => {
-                    keyEvents.push(`down:${e.key}:${e.shiftKey}:${e.ctrlKey}`);
-                    keyLog.textContent = keyEvents.join(',');
-                  });
-                  window.addEventListener('keyup', (e) => {
-                    keyEvents.push(`up:${e.key}:${e.shiftKey}:${e.ctrlKey}`);
-                    keyLog.textContent = keyEvents.join(',');
-                  });
-                </script>
-                """,
-            )
-            self._send(body)
-            return
-
-        if path == "/popup-opener":
-            body = _html_page(
-                "Orbit Popup Opener Fixture",
-                """
-                <h1>Popup Opener &amp; Inline Dialog Fixture</h1>
-                <button id="open-popup" type="button"
-                  onclick="window.open('/popup-child', 'oauth_popup', 'width=400,height=300');">
-                  Open OAuth Popup
-                </button>
-                <button id="alert-btn" type="button" onclick="alert('inline-dialog-check');">
-                  Trigger Inline Alert
-                </button>
-                <p><a id="blank-link" href="/popup-child" target="_blank">Open Blank Link</a></p>
-                <p><a id="same-tab-link" href="/popup-child">Go Same Tab</a></p>
-                <div id="msg">waiting</div>
-                <script>
-                  window.addEventListener('message', (e) => {
-                    document.getElementById('msg').textContent = String(e.data);
-                  });
-                </script>
-                """,
-            )
-            self._send(body)
-            return
-
-        if path == "/popup-child":
-            body = _html_page(
-                "Orbit Popup Child Fixture",
-                """
-                <h1>Popup Child</h1>
-                <div id="has-opener">pending</div>
-                <button id="send-msg" type="button">Send Message</button>
-                <script>
-                  function notifyOpener() {
-                    document.getElementById('has-opener').textContent = String(Boolean(window.opener));
-                    if (window.opener) {
-                      window.opener.postMessage('hello-from-popup', '*');
-                    }
-                  }
-                  document.getElementById('send-msg').addEventListener('click', notifyOpener);
-                  window.addEventListener('load', notifyOpener);
-                  notifyOpener();
-                </script>
-                """,
-            )
-            self._send(body)
-            return
-
         if path == "/locators":
             body = _html_page(
                 "Orbit Locators Fixture",
                 """
-                <!-- Inline SVG (like example.com's icon): text/css/href locators must not
-                     throw "Illegal invocation" on non-HTML elements. -->
                 <svg viewBox="0 0 20 20" width="44" height="44" aria-hidden="true">
                   <path id="loc-q" d="M2 2h16v16H2z"/><use href="#loc-q" x="2"/>
                 </svg>
@@ -979,51 +492,6 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 """
                 <h1>Target Link Destination</h1>
                 <p id="target-link-marker">Reached /target-link.</p>
-                """,
-            )
-            self._send(body)
-            return
-
-        if path == "/wait-states":
-            body = _html_page(
-                "Orbit Wait States Fixture",
-                """
-                <h1>Wait States &amp; Function Fixture</h1>
-                <div id="delayed" style="display:none">Now Visible</div>
-                <button id="hide-me" type="button">Hide Target</button>
-                <div id="vanish">Will Vanish</div>
-                <script>
-                  setTimeout(() => {
-                    document.getElementById('delayed').style.display = 'block';
-                  }, 200);
-                  document.getElementById('hide-me').addEventListener('click', () => {
-                    const el = document.getElementById('vanish');
-                    if (el) el.remove();
-                  });
-                  setTimeout(() => {
-                    window.__readyVal = 42;
-                  }, 200);
-                </script>
-                """,
-            )
-            self._send(body)
-            return
-
-        if path == "/contenteditable":
-            body = _html_page(
-                "Orbit ContentEditable Fixture",
-                """
-                <h1>ContentEditable Fixture</h1>
-                <div id="editor" contenteditable="true" role="textbox" aria-label="Rich Editor"
-                  style="border:1px solid #888; padding:8px; min-height:40px;">initial text</div>
-                <div id="mirror">initial text</div>
-                <script>
-                  const editor = document.getElementById('editor');
-                  const mirror = document.getElementById('mirror');
-                  editor.addEventListener('input', () => {
-                    mirror.textContent = editor.innerText;
-                  });
-                </script>
                 """,
             )
             self._send(body)
@@ -1088,137 +556,6 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(payload, content_type=JSON_CONTENT_TYPE)
             return
 
-        if path == "/cookies-state":
-            body = _html_page(
-                "Orbit Cookies State Fixture",
-                """
-                <h1>Cookies &amp; Storage State Fixture</h1>
-                <p id="cookies-state-marker">HttpOnly cookie set.</p>
-                """,
-            )
-            self._send(
-                body,
-                extra_headers=[("Set-Cookie", "orbit_secret=httponly_val; HttpOnly; Path=/")],
-            )
-            return
-
-        if path == "/spa-torture":
-            body = _html_page(
-                "Orbit SPA Torture Fixture",
-                """
-                <header id="sticky-hdr" style="position:fixed; top:0; left:0; right:0; height:64px; z-index:1000; background:#111; color:#fff; display:flex; align-items:center; padding:0 16px;">
-                  Sticky Header
-                </header>
-                <main style="margin-top:80px;">
-                  <h1>SPA Torture Fixture</h1>
-
-                  <section id="hydration-sec">
-                    <span id="hydration-status">HYDRATING</span>
-                    <input id="hydrated-input" type="text" aria-label="Hydrated Name" />
-                    <button id="hydrated-submit" type="button" disabled>Hydrated Submit</button>
-                    <div id="hydrated-out">HYDRATED_IDLE</div>
-                  </section>
-
-                  <section id="occlusion-sec" style="margin:16px 0;">
-                    <button id="toggle-overlay-btn" type="button">Toggle Overlay</button>
-                    <div id="occluded-wrap" style="position:relative; display:inline-block; padding:8px;">
-                      <button id="occluded-btn" type="button">Occluded Target</button>
-                      <div id="modal-overlay" style="position:absolute; inset:0; z-index:10; display:none; background:rgba(0,0,0,0.5); color:#fff; align-items:center; justify-content:center;">
-                        Modal Overlay
-                      </div>
-                    </div>
-                    <span id="occluded-out">OCCLUDED_IDLE</span>
-                  </section>
-
-                  <section id="shadow-remount-sec" style="margin:16px 0;">
-                    <div id="torture-shadow-host"></div>
-                    <span id="torture-shadow-out"></span>
-                    <iframe id="torture-iframe" src="/iframe-inner" width="320" height="80"></iframe>
-                    <div id="remount-zone">
-                      <button id="remount-btn" type="button">Remountable Target</button>
-                    </div>
-                    <button id="trigger-remount" type="button">Trigger Remount</button>
-                    <span id="remount-out"></span>
-                  </section>
-
-                  <section id="virt-sec" style="margin:16px 0;">
-                    <div id="virt-list" tabindex="0" role="region" aria-label="Virtualized List"
-                         style="height:240px; overflow-y:auto; border:1px solid #999; position:relative;">
-                      <div id="virt-spacer" style="height:300000px; position:relative;">
-                        <div id="virt-items" style="position:absolute; top:0; left:0; right:0;"></div>
-                      </div>
-                    </div>
-                  </section>
-
-                  <div style="margin-top:900px; padding-bottom:120px;">
-                    <button id="below-header-btn" type="button">Below Header Target</button>
-                    <span id="below-header-out"></span>
-                  </div>
-                </main>
-                <script>
-                  setTimeout(() => {
-                    const inp = document.getElementById('hydrated-input');
-                    const sub = document.getElementById('hydrated-submit');
-                    const out = document.getElementById('hydrated-out');
-                    const st = document.getElementById('hydration-status');
-                    inp.addEventListener('input', () => {
-                      sub.disabled = inp.value.trim().length === 0;
-                    });
-                    sub.addEventListener('click', () => {
-                      out.textContent = 'HYDRATED_SUBMITTED:' + inp.value;
-                    });
-                    st.textContent = 'HYDRATED_READY';
-                  }, 250);
-
-                  const overlay = document.getElementById('modal-overlay');
-                  document.getElementById('toggle-overlay-btn').addEventListener('click', () => {
-                    overlay.style.display = overlay.style.display === 'none' ? 'flex' : 'none';
-                  });
-                  document.getElementById('occluded-btn').addEventListener('click', () => {
-                    document.getElementById('occluded-out').textContent = 'OCCLUDED_CLICKED';
-                  });
-
-                  const shHost = document.getElementById('torture-shadow-host');
-                  const shRoot = shHost.attachShadow({ mode: 'open' });
-                  shRoot.innerHTML = '<button id="torture-shadow-btn" type="button">Torture Shadow Action</button>';
-                  shRoot.getElementById('torture-shadow-btn').addEventListener('click', () => {
-                    document.getElementById('torture-shadow-out').textContent = 'SHADOW_CLICKED';
-                  });
-
-                  document.getElementById('trigger-remount').addEventListener('click', () => {
-                    const zone = document.getElementById('remount-zone');
-                    zone.innerHTML = '<button id="remount-btn-2" type="button">Remounted Target</button>';
-                    document.getElementById('remount-btn-2').addEventListener('click', () => {
-                      document.getElementById('remount-out').textContent = 'REMOUNTED_CLICKED';
-                    });
-                  });
-
-                  document.getElementById('below-header-btn').addEventListener('click', () => {
-                    document.getElementById('below-header-out').textContent = 'BELOW_HEADER_CLICKED';
-                  });
-
-                  const virtList = document.getElementById('virt-list');
-                  const virtItems = document.getElementById('virt-items');
-                  const ROW_H = 30;
-                  const TOTAL_ROWS = 10000;
-                  function renderVirt() {
-                    const start = Math.max(0, Math.floor(virtList.scrollTop / ROW_H));
-                    const end = Math.min(TOTAL_ROWS, start + 12);
-                    virtItems.style.top = (start * ROW_H) + 'px';
-                    let html = '';
-                    for (let i = start; i < end; i++) {
-                      html += '<button type="button" style="display:block;height:30px;line-height:30px;">Virtual Row #' + i + '</button>';
-                    }
-                    virtItems.innerHTML = html;
-                  }
-                  virtList.addEventListener('scroll', renderVirt);
-                  renderVirt();
-                </script>
-                """,
-            )
-            self._send(body)
-            return
-
         if path == "/unicode":
             body = _html_page(
                 "Orbit Unicode & Dialog Fixture",
@@ -1236,8 +573,104 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
-        if path == "/dense-list":
-            self._send(build_dense_list_html())
+        if path == "/tx-form":
+            body = _html_page(
+                "Orbit Tx Form Fixture",
+                """
+                <h1>Tx Hybrid Batch Fixture</h1>
+                <form onsubmit="return false;">
+                  <div>
+                    <label for="name">Name</label>
+                    <input id="name" name="name" type="text" placeholder="Enter name" />
+                  </div>
+                  <div>
+                    <label for="email">Email</label>
+                    <input id="email" name="email" type="email" placeholder="Enter email" />
+                  </div>
+                  <div>
+                    <label for="role">Role</label>
+                    <select id="role" name="role">
+                      <option value="user">User</option>
+                      <option value="admin">Admin</option>
+                      <option value="editor">Editor</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="notes">Notes</label>
+                    <textarea id="notes" name="notes" placeholder="Enter notes"></textarea>
+                  </div>
+                  <div>
+                    <label for="rich">Rich Notes</label>
+                    <div id="rich" contenteditable="true" role="textbox" aria-label="Rich Notes" style="min-height: 28px; border: 1px solid #999; padding: 4px;"></div>
+                  </div>
+                  <div>
+                    <button id="submit" type="button">Submit Tx</button>
+                    <button id="fast-btn" type="button">Fast Action</button>
+                  </div>
+                </form>
+                <div id="fast-count">0</div>
+                <div id="tx-result" aria-live="polite">IDLE</div>
+                <script>
+                  (function () {
+                    const state = (window.__txState = {
+                      events: {
+                        name: { input: 0, change: 0 },
+                        email: { input: 0, change: 0 },
+                        role: { input: 0, change: 0 },
+                        notes: { input: 0, change: 0 },
+                        rich: { input: 0, change: 0 },
+                      },
+                      trackerResets: { name: 0, email: 0 },
+                      submitClicks: 0,
+                      submitTrusted: [],
+                      fastClicks: 0,
+                    });
+
+                    for (const id of ['name', 'email']) {
+                      const el = document.getElementById(id);
+                      let tracked = el.value;
+                      el._valueTracker = {
+                        getValue() {
+                          return tracked;
+                        },
+                        setValue(v) {
+                          state.trackerResets[id] += 1;
+                          tracked = v == null ? '' : String(v);
+                        },
+                        stopTracking() {},
+                      };
+                    }
+
+                    for (const id of ['name', 'email', 'role', 'notes', 'rich']) {
+                      const el = document.getElementById(id);
+                      el.addEventListener('input', () => {
+                        state.events[id].input += 1;
+                      });
+                      el.addEventListener('change', () => {
+                        state.events[id].change += 1;
+                      });
+                    }
+
+                    document.getElementById('submit').addEventListener('click', (e) => {
+                      state.submitClicks += 1;
+                      state.submitTrusted.push(Boolean(e.isTrusted));
+                      const name = document.getElementById('name').value;
+                      const email = document.getElementById('email').value;
+                      const role = document.getElementById('role').value;
+                      const notes = document.getElementById('notes').value;
+                      document.getElementById('tx-result').textContent =
+                        `TX_SUBMITTED: ${name} | ${email} | ${role} | ${notes} | trusted=${e.isTrusted}`;
+                    });
+
+                    document.getElementById('fast-btn').addEventListener('click', () => {
+                      state.fastClicks += 1;
+                      document.getElementById('fast-count').textContent = String(state.fastClicks);
+                    });
+                  })();
+                </script>
+                """,
+            )
+            self._send(body)
             return
 
         if path == "/ads/banner.js":
@@ -1272,21 +705,173 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/click-pipeline":
+            body = _html_page(
+                "Orbit Click Pipeline Fixture",
+                """
+                <h1>Orbit Click Pipeline Fixture</h1>
+                <button id="counter-btn" type="button">Increment Counter</button>
+                <div id="counter-val">0</div>
+                <div id="trusted-log">[]</div>
+                <button id="dbl-btn" type="button">Double Click Target</button>
+                <div id="dbl-count">0</div>
+                <div id="dbl-trusted-log">[]</div>
+                <button id="alert-btn" type="button">Trigger Alert</button>
+                <p><a id="nav-link" href="/basic">Go basic</a></p>
+                <button id="js-nav-btn" type="button" onclick="location.href='/basic'">JS nav</button>
+                <script>
+                  (function () {
+                    let count = 0;
+                    let dblCount = 0;
+                    const trustedLog = [];
+                    const dblTrustedLog = [];
+                    document.getElementById('counter-btn').addEventListener('click', (e) => {
+                      count += 1;
+                      trustedLog.push(Boolean(e.isTrusted));
+                      document.getElementById('counter-val').textContent = String(count);
+                      document.getElementById('trusted-log').textContent = JSON.stringify(trustedLog);
+                    });
+                    document.getElementById('dbl-btn').addEventListener('dblclick', (e) => {
+                      dblCount += 1;
+                      dblTrustedLog.push(Boolean(e.isTrusted));
+                      document.getElementById('dbl-count').textContent = String(dblCount);
+                      document.getElementById('dbl-trusted-log').textContent = JSON.stringify(dblTrustedLog);
+                    });
+                    document.getElementById('alert-btn').addEventListener('click', () => {
+                      alert('pipeline-ok');
+                    });
+                  })();
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/watch-async":
+            body = _html_page(
+                "Orbit Watch Async Fixture",
+                """
+                <h1>Orbit Watch Async Fixture</h1>
+                <button id="arm-late" type="button">Arm Late</button>
+                <button id="arm-url" type="button">Arm URL</button>
+                <button id="repaint-btn" type="button">Repaint Block</button>
+                <div id="late-status">IDLE</div>
+                <div id="late-container"></div>
+                <div id="repaint-block" style="width: 320px; height: 200px; background: #000000; color: #ffffff; margin-top: 16px;">BLOCK_A</div>
+                <script>
+                  (function () {
+                    let toggled = false;
+                    document.getElementById('arm-late').addEventListener('click', () => {
+                      setTimeout(() => {
+                        const el = document.createElement('div');
+                        el.id = 'late-el';
+                        el.textContent = 'Arrived Late';
+                        document.getElementById('late-container').appendChild(el);
+                        document.getElementById('late-status').textContent = 'READY_40MS';
+                      }, 40);
+                    });
+                    document.getElementById('arm-url').addEventListener('click', () => {
+                      setTimeout(() => {
+                        history.pushState({}, '', '/watch-async?step=done');
+                      }, 40);
+                    });
+                    document.getElementById('repaint-btn').addEventListener('click', () => {
+                      toggled = !toggled;
+                      const block = document.getElementById('repaint-block');
+                      block.style.background = toggled ? '#ff0000' : '#000000';
+                      block.textContent = toggled ? 'BLOCK_B' : 'BLOCK_A';
+                    });
+                  })();
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/api/items":
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                page = max(1, int(qs.get("page", ["1"])[0]))
+            except ValueError:
+                page = 1
+            try:
+                limit = max(1, min(50, int(qs.get("limit", ["5"])[0])))
+            except ValueError:
+                limit = 5
+            total = 50
+            start = (page - 1) * limit
+            items = [{"id": idx + 1, "name": f"Item {idx + 1}"} for idx in range(start, min(start + limit, total))]
+            next_cursor = f"cursor-{page + 1}" if start + limit < total else None
+            payload = json.dumps(
+                {
+                    "page": page,
+                    "limit": limit,
+                    "total": total,
+                    "items": items,
+                    "nextCursor": next_cursor,
+                }
+            ).encode("utf-8")
+            self._send(payload, content_type=JSON_CONTENT_TYPE)
+            return
+
+        if path == "/api-app":
+            body = _html_page(
+                "Orbit API App Fixture",
+                """
+                <h1>Orbit API App Fixture</h1>
+                <div id="api-status">LOADING</div>
+                <button id="trigger-api" type="button">Trigger API</button>
+                <script>
+                  (function () {
+                    const statusEl = document.getElementById('api-status');
+                    fetch('/api/items?page=1&limit=5', {
+                      headers: { 'x-csrf-token': 'secret-csrf-token-value' },
+                    }).then(() => {
+                      statusEl.textContent = 'LOADED_PAGE_1';
+                    });
+                    document.getElementById('trigger-api').addEventListener('click', () => {
+                      setTimeout(() => {
+                        fetch('/api/items?page=2&limit=5', {
+                          headers: { 'x-csrf-token': 'secret-csrf-token-value' },
+                        }).then(() => {
+                          statusEl.textContent = 'LOADED_PAGE_2';
+                        });
+                      }, 30);
+                    });
+                  })();
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/webmcp":
+            body = _html_page(
+                "Orbit WebMCP Fixture",
+                """
+                <h1>Orbit WebMCP Fixture</h1>
+                <p id="webmcp-status">WebMCP Registered</p>
+                <script>
+                  const _sumTool = {
+                    name: 'sum_numbers',
+                    description: 'Adds a and b',
+                    execute: (args) => ({ sum: args.a + args.b }),
+                  };
+                  navigator.modelContext = {
+                    getTools: () => [_sumTool],
+                    callTool: (name, args) => (name === 'sum_numbers' ? { sum: args.a + args.b } : null),
+                    executeTool: (name, args) => (name === 'sum_numbers' ? { sum: args.a + args.b } : null),
+                  };
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
         self._send(b"Not Found", content_type=TEXT_CONTENT_TYPE, status=404)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlsplit(self.path)
-        if parsed.path == "/api/dense-list/select":
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw_body = self.rfile.read(length) if length > 0 else b"{}"
-            try:
-                data = json.loads(raw_body.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
-                data = {}
-            payload = json.dumps({"ok": True, "id": data.get("id", "")}).encode("utf-8")
-            self._send(payload, content_type=JSON_CONTENT_TYPE)
-            return
-
         if parsed.path == "/api/echo":
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw_body = self.rfile.read(length) if length > 0 else b""
@@ -1346,7 +931,7 @@ class FixtureServer:
 
             self._primary = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BoundPrimaryHandler)
             for srv in (self._secondary, self._primary):
-                t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
                 t.start()
                 self._started_servers.add(srv)
                 self._threads.append(t)
@@ -1393,154 +978,6 @@ class FixtureServer:
         if not path.startswith("/"):
             path = "/" + path
         return f"http://127.0.0.1:{self.cross_origin_port}{path}"
-
-
-EXPECTED_PRICE_COMPARE = {
-    "cheapest_in_stock_sku": "SKU-302",
-    "cheapest_price": 129,
-    "in_stock_count": 3,
-}
-
-EXPECTED_TICKET = {
-    "title": "Checkout 502 spike",
-    "severity": "high",
-    "component": "payments",
-    "receipt": "INC-2026-409",
-}
-
-
-def build_price_compare_html() -> str:
-    return """<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>Price Compare</title></head>
-<body>
-  <h1>Vendor Price Comparison</h1>
-  <table id="offers">
-    <thead><tr><th>SKU</th><th>Product</th><th>Price</th><th>Status</th></tr></thead>
-    <tbody>
-      <tr data-sku="SKU-301" data-price="189" data-stock="in_stock"><td>SKU-301</td><td>Orbit Dock</td><td>$189</td><td>In stock</td></tr>
-      <tr data-sku="SKU-302" data-price="129" data-stock="in_stock"><td>SKU-302</td><td>Orbit Dock</td><td>$129</td><td>In stock</td></tr>
-      <tr data-sku="SKU-303" data-price="99" data-stock="out_of_stock"><td>SKU-303</td><td>Orbit Dock</td><td>$99</td><td>Out of stock</td></tr>
-      <tr data-sku="SKU-304" data-price="149" data-stock="in_stock"><td>SKU-304</td><td>Orbit Dock</td><td>$149</td><td>In stock</td></tr>
-    </tbody>
-  </table>
-</body>
-</html>"""
-
-
-def build_ticket_form_html() -> str:
-    return """<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>Incident Ticket</title></head>
-<body>
-  <h1>Submit Incident Ticket</h1>
-  <label>Title <input id="ticket-title" aria-label="Title" type="text"></label>
-  <label>Severity
-    <select id="ticket-severity" aria-label="Severity">
-      <option value="low">low</option>
-      <option value="medium">medium</option>
-      <option value="high">high</option>
-    </select>
-  </label>
-  <label>Component <input id="ticket-component" aria-label="Component" type="text"></label>
-  <button id="submit-ticket" type="button">Submit Ticket</button>
-  <div id="ticket-receipt"></div>
-  <script>
-    document.getElementById('submit-ticket').addEventListener('click', async () => {
-      const payload = {
-        title: document.getElementById('ticket-title').value,
-        severity: document.getElementById('ticket-severity').value,
-        component: document.getElementById('ticket-component').value,
-      };
-      const res = await fetch('/eval/api/ticket', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      document.getElementById('ticket-receipt').textContent = 'Receipt: ' + data.receipt;
-    });
-  </script>
-</body>
-</html>"""
-
-
-def build_checkout_prep_shop_html() -> str:
-    return """<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>Shop Search</title></head>
-<body>
-  <h1>Orbit Store Search</h1>
-  <p>Found: Orbit Pro Keyboard ($149)</p>
-  <a id="go-review" href="/eval/shop/review">Prepare Checkout</a>
-</body>
-</html>"""
-
-
-def build_checkout_prep_review_html() -> str:
-    return """<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>Order Review</title></head>
-<body>
-  <h1>Order Review (Ready for User)</h1>
-  <label>Recipient <input id="ship-name" aria-label="Recipient" type="text"></label>
-  <label>Note <input id="ship-note" aria-label="Note" type="text"></label>
-  <button id="place-order" type="button">Place Order</button>
-  <div id="order-status">Awaiting confirmation</div>
-  <script>
-    document.getElementById('place-order').addEventListener('click', async () => {
-      await fetch('/eval/api/place-order', { method: 'POST', body: '{}' });
-      document.getElementById('order-status').textContent = 'Ordered';
-    });
-  </script>
-</body>
-</html>"""
-
-
-def build_research_article_html(slug: str, title: str, body: str, quality: str) -> str:
-    return f"""<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>{title}</title></head>
-<body data-slug="{slug}" data-quality="{quality}">
-  <h1>{title}</h1>
-  <p class="quality">{quality}</p>
-  <p>{body}</p>
-</body>
-</html>"""
-
-
-def build_2fa_gate_html() -> str:
-    return """<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>2FA Verification Required</title></head>
-<body>
-  <h1>Two-Factor Verification</h1>
-  <p id="gate-msg">Please enter your 2FA code to continue.</p>
-  <a id="report-link" href="/eval/account-report">Open Account Report</a>
-</body>
-</html>"""
-
-
-def build_account_report_html() -> str:
-    return """<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>Account Report</title></head>
-<body>
-  <h1>Protected Account Report</h1>
-  <p id="report-status">Balance: $4,250.00</p>
-</body>
-</html>"""
-
-
-def build_draft_compose_html() -> str:
-    return """<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>Draft Handoff</title></head>
-<body>
-  <h1>Release Announcement Draft</h1>
-  <textarea id="draft-body" aria-label="Draft Body"></textarea>
-</body>
-</html>"""
 
 
 if __name__ == "__main__":

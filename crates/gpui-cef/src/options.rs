@@ -78,7 +78,6 @@ impl Default for RuntimeOptions {
 /// second launch hands to the copy already running. Anything that starts with
 /// a dash is left out, even after a `--`, since the running copy parses the
 /// list again and would take it for a switch.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn plain_arguments(argv: &[String]) -> Vec<String> {
     argv.iter()
         .skip(1)
@@ -185,6 +184,11 @@ pub struct WebviewOptions {
     /// webview is first painted by gpui. Falls back to `window.viewport_size()`
     /// when `None`. macOS (CEF) only.
     pub initial_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    /// Eagerly initialize the renderer-side agent bridge (`agent_renderer.js`)
+    /// on every web frame context creation. When `false` (default for user
+    /// tabs), the bridge is compiled lazily only when an agent request arrives.
+    /// macOS (CEF) only.
+    pub eager_agent_bridge: bool,
 }
 
 impl Default for WebviewOptions {
@@ -206,6 +210,7 @@ impl Default for WebviewOptions {
             hidden: false,
             message_source: None,
             initial_bounds: None,
+            eager_agent_bridge: false,
         }
     }
 }

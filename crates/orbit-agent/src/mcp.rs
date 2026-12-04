@@ -23,7 +23,7 @@ use std::{
 use serde_json::{json, Value};
 
 #[cfg(feature = "script")]
-use crate::script::{ScriptRequest, SessionManager, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
+use crate::script::{ScriptRequest, SessionManager};
 use crate::{
     client::Client,
     protocol::{code, Error},
@@ -260,54 +260,10 @@ impl<W: Write + Send + 'static> Server<W> {
 
     #[cfg(feature = "script")]
     fn call_script(&self, arguments: &Value, cancel: Arc<AtomicBool>) -> Result<Value, Error> {
-        let code = arguments
-            .get("code")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::new(
-                    code::BAD_REQUEST,
-                    "script requires a string `code` argument.",
-                )
-            })?
-            .to_string();
-        let session = match arguments.get("session") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-            Some(Value::String(_)) => None,
-            Some(_) => {
-                return Err(Error::new(code::BAD_REQUEST, "`session` must be a string."));
-            }
-        };
-        let reset = match arguments.get("reset") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => {
-                return Err(Error::new(code::BAD_REQUEST, "`reset` must be a boolean."));
-            }
-        };
-        let timeout_ms = match arguments.get("timeout_ms") {
-            None | Some(Value::Null) => DEFAULT_TIMEOUT_MS,
-            Some(v) => v
-                .as_u64()
-                .ok_or_else(|| {
-                    Error::new(
-                        code::BAD_REQUEST,
-                        "`timeout_ms` must be a positive integer.",
-                    )
-                })?
-                .clamp(100, MAX_TIMEOUT_MS),
-        };
+        let mut req = ScriptRequest::from_args(arguments)?;
+        req.cancel = Some(cancel);
         let client = self.orbit()?;
-        let out = self.sessions.run(
-            client,
-            ScriptRequest {
-                code,
-                session,
-                reset,
-                timeout_ms,
-                cancel: Some(cancel),
-            },
-        )?;
+        let out = self.sessions.run(client, req)?;
         Ok(out.to_tool_value())
     }
 

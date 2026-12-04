@@ -12,7 +12,4 @@ license.workspace = true
 publish = false
 
 [dependencies]
-# Already in the graph through gpui; `Level` and `field` are tracing's own
-# types, so code written against the real crate keeps type-checking.
-tracing = "0.1"
 ztracing-stub-macro = { path = "macro" }

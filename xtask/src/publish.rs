@@ -222,9 +222,8 @@ fn check_vendored_zed(root: &Path) -> anyhow::Result<String> {
     Ok(head.to_string())
 }
 
-/// Fails if Cargo.lock would have to change for this build. The build
-/// itself runs without `--locked`, so this is checked first, for the
-/// platform being built, and Cargo.lock is checked again after it.
+/// Fails if Cargo.lock would have to change for this build. Checked first
+/// for the platform being built; `Profile::Release` runs with `--locked`.
 fn check_lock_file(root: &Path) -> anyhow::Result<()> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
@@ -376,9 +375,6 @@ pub fn publish(
 
     step(3, "Building and signing the release");
     let app = crate::release(true, false, env, target)?;
-    // The build runs without `--locked`; it must not have changed the lock.
-    releases::check_clean(&git(&root, &["status", "--porcelain", "--", "Cargo.lock"])?)
-        .context("the build changed Cargo.lock, so it is not what was checked")?;
     sign::check_minimum_os(&app, info_plist::MINIMUM_SYSTEM_VERSION)?;
     let provenance = provenance(&root, &app, zed_revision)?;
 

@@ -24,6 +24,8 @@ use orbit_agent::{
     socket::{stop_pair, Listener, Stop, Stopped},
 };
 
+use super::fast_router::FastRouter;
+
 /// Where a connection's replies go, one line each, without the newline.
 pub type Replies = mpsc::Sender<String>;
 
@@ -55,6 +57,16 @@ pub struct Serving {
 
 /// Serves the socket at `path`, telling `inbound` what happens on it.
 pub fn serve(path: &Path, inbound: UnboundedSender<Inbound>) -> io::Result<Serving> {
+    serve_with_router(path, inbound, None)
+}
+
+/// Serves the socket at `path`, routing eligible hot-path requests through
+/// `fast_router` when present before falling back to `inbound`.
+pub(crate) fn serve_with_router(
+    path: &Path,
+    inbound: UnboundedSender<Inbound>,
+    fast_router: Option<Arc<FastRouter>>,
+) -> io::Result<Serving> {
     let listener = Listener::bind(path)?;
     let (stop, stopped) = stop_pair()?;
     let open: Arc<Mutex<HashMap<u64, UnixStream>>> = Arc::default();
@@ -62,7 +74,7 @@ pub fn serve(path: &Path, inbound: UnboundedSender<Inbound>) -> io::Result<Servi
         let open = open.clone();
         std::thread::Builder::new()
             .name("agent-socket".into())
-            .spawn(move || accept(listener, &stopped, &open, &inbound))?
+            .spawn(move || accept(listener, &stopped, &open, &inbound, fast_router.as_ref()))?
     };
     Ok(Serving {
         stop,
@@ -93,6 +105,7 @@ fn accept(
     stopped: &Stopped,
     open: &Arc<Mutex<HashMap<u64, UnixStream>>>,
     inbound: &UnboundedSender<Inbound>,
+    fast_router: Option<&Arc<FastRouter>>,
 ) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     loop {
@@ -110,7 +123,9 @@ fn accept(
             }
         };
         let connection = NEXT.fetch_add(1, Ordering::Relaxed);
-        if let Err(error) = start_connection(connection, stream, open, inbound) {
+        if let Err(error) =
+            start_connection(connection, stream, open, inbound, fast_router.cloned())
+        {
             log::warn!("agent socket: could not take a connection: {error}");
         }
     }
@@ -121,6 +136,7 @@ fn start_connection(
     stream: UnixStream,
     open: &Arc<Mutex<HashMap<u64, UnixStream>>>,
     inbound: &UnboundedSender<Inbound>,
+    fast_router: Option<Arc<FastRouter>>,
 ) -> io::Result<()> {
     let reader = stream.try_clone()?;
     let writer = stream.try_clone()?;
@@ -140,7 +156,13 @@ fn start_connection(
     std::thread::Builder::new()
         .name("agent-requests".into())
         .spawn(move || {
-            read_requests(connection, reader, &replies, &inbound);
+            read_requests(
+                connection,
+                reader,
+                &replies,
+                &inbound,
+                fast_router.as_deref(),
+            );
             if let Some(stream) = lock(&open).remove(&connection) {
                 stream.shutdown(std::net::Shutdown::Both).ok();
             }
@@ -154,6 +176,7 @@ fn read_requests(
     stream: UnixStream,
     replies: &Replies,
     inbound: &UnboundedSender<Inbound>,
+    fast_router: Option<&FastRouter>,
 ) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -176,6 +199,13 @@ fn read_requests(
         }
         match Request::from_line(line.trim_end()) {
             Ok(request) => {
+                if let Some(router) = fast_router {
+                    if router.try_cancel(connection, &request)
+                        || router.try_dispatch(connection, &request)
+                    {
+                        continue;
+                    }
+                }
                 let sent = inbound.unbounded_send(Inbound::Request {
                     connection,
                     request,

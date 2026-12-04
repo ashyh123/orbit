@@ -78,7 +78,7 @@ mod split;
 mod tabdrag;
 mod unread;
 
-pub(crate) use agent::{DeliverOptions, DeliverPresent, FinishOutcome, Go, Grant, Keep};
+pub(crate) use agent::{DeliverOptions, DeliverPresent, FinishOutcome, Go, Keep};
 pub(crate) use extensions::{eval_in_core_of, profile_key};
 pub(crate) use links::frontmost_window;
 pub use links::{open_urls, Arrivals, WindowStart};
@@ -808,10 +808,6 @@ pub struct BrowserWindow {
     find: Option<LineEdit>,
     find_focus: FocusHandle,
     root_focus: FocusHandle,
-    #[allow(dead_code)]
-    space_menu: Option<usize>,
-    #[allow(dead_code)]
-    space_tip: Option<usize>,
     /// The tab whose right-click menu is open, and where it was clicked.
     tab_menu: Option<(u64, gpui::Point<Pixels>)>,
     /// The tab row under the pointer.
@@ -908,12 +904,12 @@ pub struct BrowserWindow {
     sidebar_search_open: bool,
     sidebar_filter: LineEdit,
     sidebar_filter_focus: FocusHandle,
-    /// Cached real-page thumbnails per Space ID, persisted across restarts.
+    /// Cached real-page thumbnails per Space ID, only populated while Spaces Overview is open.
     space_previews: HashMap<u64, Arc<RenderImage>>,
+    /// Compressed JPEG previews for ephemeral (private / non-persisted Agent) Spaces.
+    ephemeral_space_preview_jpegs: HashMap<u64, Vec<u8>>,
     /// Last captured (url, timestamp) per Space ID to rate-limit background captures.
     preview_captured_at: HashMap<u64, (String, Instant)>,
-    /// Debounced settle timer before capturing the active Space's preview.
-    preview_capture_task: Option<Task<()>>,
     /// True while awaiting the brief pre-hide capture before opening Spaces Overview.
     overview_opening: bool,
     /// Whether the bottom-anchored Recent footer in the sidebar is expanded.
@@ -974,8 +970,6 @@ impl BrowserWindow {
             find: None,
             find_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
-            space_menu: None,
-            space_tip: None,
             space_switch: None,
             swipe: None,
             swipe_release: None,
@@ -1024,8 +1018,8 @@ impl BrowserWindow {
             sidebar_filter: LineEdit::default(),
             sidebar_filter_focus: cx.focus_handle(),
             space_previews: HashMap::new(),
+            ephemeral_space_preview_jpegs: HashMap::new(),
             preview_captured_at: HashMap::new(),
-            preview_capture_task: None,
             overview_opening: false,
             recent_open: false,
             recent_cleared_urls: HashSet::new(),
@@ -1053,7 +1047,6 @@ impl BrowserWindow {
         // Spaces and their pins, not loaded until opened, then whatever the
         // window was opened for.
         this.load_spaces(cx);
-        this.load_saved_space_previews(cx);
         this.begin(start, window, cx);
         this.watch_tab_rename(window, cx);
         // The History menu lists what the window in front closed. Looked at
@@ -1071,267 +1064,7 @@ impl BrowserWindow {
         }
         Self::watch_idle_tabs(cx);
         Self::watch_downloads(window, cx);
-        // Dev tool: ORBIT_DEV_RESIZE_SWEEP=1 grows and shrinks the window for a
-        // few seconds, through the same resize path a drag takes, so resize
-        // smoothness can be checked (with RUST_LOG=perf=debug) without a mouse.
-        // Dev tool: ORBIT_DEV_COMMAND_BAR=<text> opens the command bar with that
-        // text typed, to check its look and suggestions without a keyboard.
-        if let Ok(text) = crate::dev::var("ORBIT_DEV_COMMAND_BAR") {
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                this.update_in(cx, |this, window, cx| {
-                    // ORBIT_DEV_COMMAND_BAR_IN_PLACE=1 opens it as Cmd-L does.
-                    let new_tab = crate::dev::var("ORBIT_DEV_COMMAND_BAR_IN_PLACE").is_err();
-                    this.open_command_bar(new_tab, window, cx);
-                    if let Some((handle, _)) = &this.command_bar {
-                        handle
-                            .update(cx, |bar, _, cx| bar.type_text(&text, cx))
-                            .ok();
-                    }
-                })
-                .ok();
-                // ORBIT_DEV_COMMAND_BAR_DISMISS=<seconds> closes it again
-                // after that long, as Escape does.
-                let Some(wait) = crate::dev::var("ORBIT_DEV_COMMAND_BAR_DISMISS")
-                    .ok()
-                    .and_then(|wait| wait.parse::<f32>().ok())
-                else {
-                    return;
-                };
-                cx.background_executor()
-                    .timer(Duration::from_secs_f32(wait))
-                    .await;
-                this.update_in(cx, |this, _, cx| {
-                    if let Some((handle, _)) = &this.command_bar {
-                        handle.update(cx, |bar, _, cx| bar.dismiss_now(cx)).ok();
-                    }
-                })
-                .ok();
-            })
-            .detach();
-        }
-        // Dev tool: ORBIT_DEV_CLOSE_TAB=1 opens a second tab and closes it again,
-        // to check that closing a tab leaves the window open.
-        if crate::dev::var("ORBIT_DEV_CLOSE_TAB").is_ok() {
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                this.update_in(cx, |this, window, cx| {
-                    this.open_tab("https://example.com/".into(), window, cx)
-                })
-                .ok();
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                this.update_in(cx, |this, window, cx| {
-                    if let Some(id) = this.active {
-                        this.close_tab(id, window, cx);
-                    }
-                })
-                .ok();
-            })
-            .detach();
-        }
         Self::dev_call(window, cx);
-        // Dev tool: ORBIT_DEV_SETTINGS=<tab> opens the settings window a
-        // while after the window is up, on that tab ("1" for the first):
-        // late enough for ORBIT_DEV_NEW_SPACE=create to have made its space,
-        // so they can be seen in a color.
-        if crate::dev::var("ORBIT_DEV_SETTINGS").is_ok() {
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(9)).await;
-                this.update_in(cx, |this, window, cx| this.open_settings(window, cx))
-                    .ok();
-            })
-            .detach();
-        }
-        // Dev tool: ORBIT_DEV_OPEN=<address> opens a tab on it a little after
-        // the window is up, and ORBIT_DEV_OPEN_THEN=<address> sends that tab
-        // on to another a while later: for a look at a page with no pointer,
-        // and at a tab going from one engine to the other.
-        if let Ok(url) = crate::dev::var("ORBIT_DEV_OPEN") {
-            let then = crate::dev::var("ORBIT_DEV_OPEN_THEN").ok();
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                this.update_in(cx, |this, window, cx| this.open_tab(url, window, cx))
-                    .ok();
-                cx.background_executor().timer(Duration::from_secs(7)).await;
-                this.update_in(cx, |this, window, cx| {
-                    if let Some(page) = this.active_webview() {
-                        // ORBIT_DEV_EVAL=<script> runs in the page first: a
-                        // script that sets document.title says what it found
-                        // where a window's title can be read.
-                        if let Ok(script) = crate::dev::var("ORBIT_DEV_EVAL") {
-                            page.read(cx).eval(&script);
-                        }
-                        if let Some(then) = &then {
-                            page.read(cx).load_url(then);
-                        }
-                    }
-                    // ORBIT_DEV_SPLIT_DROP=left or =right lights that side
-                    // of the page up as a dragged tab would.
-                    if let Ok(side) = crate::dev::var("ORBIT_DEV_SPLIT_DROP") {
-                        this.dev_split_drop(&side, cx);
-                    }
-                    // ORBIT_DEV_SPLIT_TOGGLE splits the tab just opened with
-                    // the one before it, or ends its split: for a look at
-                    // the slide.
-                    if crate::dev::var("ORBIT_DEV_SPLIT_TOGGLE").is_ok() {
-                        this.toggle_split(window, cx);
-                    }
-                    // ORBIT_DEV_TEAR_OFF takes the tab just opened out of
-                    // the window, as letting go of it outside would.
-                    if let (Ok(_), Some(id)) = (crate::dev::var("ORBIT_DEV_TEAR_OFF"), this.active)
-                    {
-                        let at = gpui::point(px(360.), px(140.));
-                        this.tear_off(id, at, window, cx);
-                    }
-                })
-                .ok();
-            })
-            .detach();
-        }
-        // Dev tools: ORBIT_DEV_NEW_SPACE=1 opens with the dialog for a new
-        // space out, to look at, and ORBIT_DEV_SPACE_EDITOR=1 with the one
-        // for the current space. Neither takes the keyboard.
-        // With `create` for a value, either is filled in and answered; with
-        // `icons`, `colors` or `emoji`, that part is out.
-        let new_space = crate::dev::var("ORBIT_DEV_NEW_SPACE").ok();
-        let edit_space = crate::dev::var("ORBIT_DEV_SPACE_EDITOR").ok();
-        if new_space.is_some() || edit_space.is_some() {
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                this.update_in(cx, |this, window, cx| {
-                    this.open_space_dialog(new_space.is_none(), false, window, cx);
-                    match new_space.or(edit_space).as_deref() {
-                        Some("create") => this.dev_answer_space_dialog(cx),
-                        Some("icons") => this.dev_open_space_popover(None, cx),
-                        Some("colors") => {
-                            this.dev_open_space_popover(Some(space_dialog::Back::Colors), cx)
-                        }
-                        Some("emoji") => {
-                            this.dev_open_space_popover(Some(space_dialog::Back::Emoji), cx)
-                        }
-                        _ => {}
-                    }
-                })
-                .ok();
-            })
-            .detach();
-        }
-        // Dev tool: ORBIT_DEV_SPACE_MENU=1 opens with the current space's
-        // right-click menu out.
-        if crate::dev::var("ORBIT_DEV_SPACE_MENU").is_ok() {
-            this.space_menu = Some(this.current);
-        }
-        // Dev tool: ORBIT_DEV_TAB_MENU=<x,y> opens with the first pin's (or else
-        // first favorite's) right-click menu out at that point.
-        if let Ok(at) = crate::dev::var("ORBIT_DEV_TAB_MENU") {
-            let at: Vec<f32> = at.split(',').filter_map(|n| n.parse().ok()).collect();
-            let id = this.space().favorites.first().map(|tab| tab.id);
-            let id = this
-                .tabs()
-                .first()
-                .filter(|tab| tab.pinned)
-                .map(|tab| tab.id)
-                .or(id);
-            if let (Some(id), [x, y]) = (id, at.as_slice()) {
-                this.tab_menu = Some((id, point(px(*x), px(*y))));
-            }
-        }
-        // Dev tool: ORBIT_DEV_INSTALL_PROMPT=1 shows the store's install prompt
-        // after 9 seconds, once the other dev tools have had their turn, for
-        // a made-up extension.
-        if crate::dev::var("ORBIT_DEV_INSTALL_PROMPT").is_ok() {
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(9)).await;
-                this.update_in(cx, |this, window, cx| this.dev_install_prompt(window, cx))
-                    .ok();
-            })
-            .detach();
-        }
-        // Dev tool: ORBIT_DEV_MINIMIZE=1 minimizes the window after 3 seconds.
-        if crate::dev::var("ORBIT_DEV_MINIMIZE").is_ok() {
-            cx.spawn_in(window, async move |_, cx| {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                cx.update(|window, _| window.minimize_window()).ok();
-            })
-            .detach();
-        }
-        // Dev tool: ORBIT_DEV_TOGGLE_SIDEBAR=1 hides the sidebar after 3 seconds.
-        if crate::dev::var("ORBIT_DEV_TOGGLE_SIDEBAR").is_ok() {
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                this.update(cx, |this, cx| this.toggle_sidebar(cx)).ok();
-                // ORBIT_DEV_PEEK=1 then peeks it out as if the pointer rested on
-                // the left edge.
-                if crate::dev::var("ORBIT_DEV_PEEK").is_ok() {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                    this.update(cx, |this, cx| this.set_peeking(true, cx)).ok();
-                    // ORBIT_DEV_PEEK_SPACE=1 then goes to the next space, as a
-                    // click on its icon in the peeking sidebar does.
-                    if crate::dev::var("ORBIT_DEV_PEEK_SPACE").is_ok() {
-                        cx.background_executor().timer(Duration::from_secs(3)).await;
-                        this.update_in(cx, |this, window, cx| {
-                            let next = (this.current + 1) % this.spaces.len();
-                            this.enter_space(next, None, window, cx)
-                        })
-                        .ok();
-                    }
-                }
-            })
-            .detach();
-        }
-        // Dev tool: ORBIT_DEV_SPACE_TIP=<index> shows that space's name above
-        // its icon, as resting the pointer there does.
-        if let Some(index) = crate::dev::var("ORBIT_DEV_SPACE_TIP")
-            .ok()
-            .and_then(|index| index.parse().ok())
-        {
-            this.space_tip = Some(index);
-        }
-        // Dev tool: ORBIT_DEV_SWIPE=1 swipes to the next space and back a few
-        // times, the way two fingers on the sidebar do, so the switch can be
-        // timed (with RUST_LOG=perf=debug) without a trackpad.
-        if crate::dev::var("ORBIT_DEV_SWIPE").is_ok() {
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(8)).await;
-                for round in 0..6u32 {
-                    let direction = if round % 2 == 0 { -1. } else { 1. };
-                    for step in 1..=30u32 {
-                        this.update(cx, |this, cx| {
-                            this.swipe = Some(Swipe::Sideways(direction * 4. * step as f32));
-                            cx.notify();
-                        })
-                        .ok();
-                        cx.background_executor()
-                            .timer(Duration::from_millis(8))
-                            .await;
-                    }
-                    this.update_in(cx, |this, window, cx| {
-                        if let Some(Swipe::Sideways(offset)) = this.swipe.take() {
-                            this.finish_swipe(this.rubber_band(offset), window, cx);
-                        }
-                    })
-                    .ok();
-                    cx.background_executor()
-                        .timer(Duration::from_millis(1500))
-                        .await;
-                }
-            })
-            .detach();
-        }
-        if crate::dev::var("ORBIT_DEV_RESIZE_SWEEP").is_ok() {
-            cx.spawn_in(window, async move |_, cx| {
-                cx.background_executor().timer(Duration::from_secs(4)).await;
-                for step in 0..90u32 {
-                    let t = (step as f32 / 90. * std::f32::consts::TAU).sin();
-                    let size = gpui::size(px(1280. + 300. * t), px(860. + 120. * t));
-                    cx.update(|window, _| window.resize(size)).ok();
-                    cx.background_executor()
-                        .timer(Duration::from_millis(33))
-                        .await;
-                }
-            })
-            .detach();
-        }
         cx.notify();
     }
 
@@ -1499,14 +1232,7 @@ impl BrowserWindow {
         let Some(slide) = slide else {
             return (target, false);
         };
-        // Dev tool: ORBIT_DEV_SLOW_SLIDE=1 slows the slide tenfold, to watch it.
-        let duration = duration.as_secs_f32()
-            * if crate::dev::var_os("ORBIT_DEV_SLOW_SLIDE").is_some() {
-                10.
-            } else {
-                1.
-            };
-        let elapsed = slide.start.elapsed().as_secs_f32() / duration;
+        let elapsed = slide.start.elapsed().as_secs_f32() / duration.as_secs_f32();
         if elapsed >= 1. {
             return (target, false);
         }
@@ -1779,6 +1505,7 @@ impl BrowserWindow {
                 page_ui::context_menu
             }),
             initial_bounds: agent_tab.then(|| self.agent_osr_bounds(window)),
+            eager_agent_bridge: agent_tab,
             ..Self::page_options(url)
         };
         let webview = cx.new(|cx| Webview::new(window, cx, options));
@@ -1821,19 +1548,16 @@ impl BrowserWindow {
                         .favicon
                         .as_ref()
                         .is_none_or(|old| !Arc::ptr_eq(old, &icon));
-                    tab.favicon = Some(icon);
-                    // A pinned site's icon is kept for the next launch.
-                    if changed && tab.pinned {
-                        this.save_spaces(cx);
+                    if changed {
+                        if let Some(old) = tab.favicon.replace(icon) {
+                            cx.drop_image(old, None);
+                        }
+                        // A pinned site's icon is kept for the next launch.
+                        if tab.pinned {
+                            this.save_spaces(cx);
+                        }
                     }
                 }
-            }
-            if this.active == Some(tab_id)
-                && !webview.read(cx).is_loading()
-                && !this.spaces_overview
-            {
-                let space_id = this.space().id;
-                this.schedule_space_preview_capture(space_id, cx);
             }
             cx.notify()
         })
@@ -1893,6 +1617,7 @@ impl BrowserWindow {
             tab.last_used = crate::session::unix_now();
             tab.crashed.is_some()
         });
+        webview.read(cx).unfreeze();
         webview.read(cx).set_hidden(crashed);
         self.active = Some(id);
         if let Some(control) = self.spaces[self.current].control.as_mut() {
@@ -2032,6 +1757,14 @@ impl BrowserWindow {
         self.sync_current_takeover_overlay(window, cx);
     }
 
+    fn drop_closed_batch_favicons(batch: Vec<ClosedTab>, cx: &mut App) {
+        for closed in batch {
+            if let Some(old) = closed.tab.favicon {
+                cx.drop_image(old, None);
+            }
+        }
+    }
+
     /// Keeps what one act closed, for Cmd-Z, and takes Cmd-Z from the pages
     /// for it: until the user types into one, where it is theirs to undo
     /// what they wrote.
@@ -2041,7 +1774,9 @@ impl BrowserWindow {
         }
         self.undo_closed.push(closed);
         let over = self.undo_closed.len().saturating_sub(UNDO_CLOSED_KEPT);
-        self.undo_closed.drain(..over);
+        for batch in self.undo_closed.drain(..over) {
+            Self::drop_closed_batch_favicons(batch, cx);
+        }
         self.hold_undo_key(cx);
     }
 
@@ -2074,7 +1809,9 @@ impl BrowserWindow {
                 return;
             }
             // Typed in a page since: those closes are behind the user now.
-            self.undo_closed.clear();
+            for batch in self.undo_closed.drain(..) {
+                Self::drop_closed_batch_favicons(batch, cx);
+            }
         }
         self.edit(EditCommand::Undo, window, cx);
     }
@@ -2095,6 +1832,9 @@ impl BrowserWindow {
                 .iter()
                 .position(|space| space.id == closed.space)
             else {
+                if let Some(old) = closed.tab.favicon {
+                    cx.drop_image(old, None);
+                }
                 continue;
             };
             let id = self.next_tab_id();
@@ -2483,14 +2223,6 @@ impl BrowserWindow {
         self.show_toast("Added to Favorites", cx);
     }
 
-    #[allow(dead_code)]
-    fn toggle_pins_collapsed(&mut self, cx: &mut Context<Self>) {
-        let space = &mut self.spaces[self.current];
-        space.pins_collapsed = !space.pins_collapsed;
-        self.save_spaces(cx);
-        cx.notify();
-    }
-
     /// Closes the unpinned tabs of this space, all but the one showing.
     fn clear_unpinned(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let showing = self.active;
@@ -2647,7 +2379,6 @@ impl BrowserWindow {
     /// Asks before deleting a space, saying what goes with it. The last
     /// persisted space cannot go; an ephemeral task space closes immediately.
     fn confirm_delete_space(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.space_menu = None;
         let Some(space) = self.spaces.get(index) else {
             return;
         };
@@ -2708,7 +2439,7 @@ impl BrowserWindow {
             let neighbor = if index > 0 { index - 1 } else { 1 };
             self.enter_space(neighbor, None, window, cx);
         }
-        let removed = self.spaces.remove(index);
+        let mut removed = self.spaces.remove(index);
         self.remove_space_preview(removed.id, cx);
         if self.current > index {
             self.current -= 1;
@@ -2718,6 +2449,11 @@ impl BrowserWindow {
             self.recent_cleared_urls.remove(&url);
             self.closed.push((url, tab.title(cx)));
             self.recent.retain(|recent| *recent != tab.id);
+        }
+        for tab in removed.tabs.drain(..).chain(removed.favorites.drain(..)) {
+            if let Some(old) = tab.favicon {
+                cx.drop_image(old, None);
+            }
         }
         self.save_spaces(cx);
         self.show_toast(format!("Deleted {}", removed.name), cx);
@@ -2807,21 +2543,9 @@ impl BrowserWindow {
         }
     }
 
-    /// The window's background: the space's theme, cross-faded from the last
-    /// one while switching.
+    /// The window's background.
     fn render_backdrop(&self, window: &Window) -> Div {
-        let size = window.viewport_size();
-        let current = space_backdrop(&self.space().theme, size);
-        match self.space_switch_progress() {
-            Some((switch, t)) => div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .child(space_backdrop(&switch.from_theme, size))
-                .child(current.opacity(t)),
-            None => current,
-        }
+        space_backdrop(&self.space().theme, window.viewport_size())
     }
 
     /// How far sideways the space's tabs are drawn: following a swipe,
@@ -4577,7 +4301,9 @@ impl BrowserWindow {
         cx: &App,
     ) -> Vec<(String, String)> {
         let mut seen_urls: HashSet<String> = self.all_tabs().map(|tab| tab.url(cx)).collect();
-        seen_urls.extend(self.recent_cleared_urls.iter().cloned());
+        let filter_query = apply_filter
+            .then(|| self.sidebar_filter.text.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
         let profile = profile_key(self.space().profile.as_deref());
         let history_entries = crate::history::History::global(cx)
             .read(cx)
@@ -4589,7 +4315,7 @@ impl BrowserWindow {
             if records.len() >= limit || url.is_empty() {
                 return;
             }
-            if !seen_urls.insert(url.clone()) {
+            if self.recent_cleared_urls.contains(&url) || !seen_urls.insert(url.clone()) {
                 return;
             }
             let display_title = if title.trim().is_empty() {
@@ -4597,7 +4323,14 @@ impl BrowserWindow {
             } else {
                 title
             };
-            if !apply_filter || self.matches_sidebar_filter(&display_title, &url) {
+            let matches = match &filter_query {
+                Some(query) => {
+                    display_title.to_lowercase().contains(query)
+                        || url.to_lowercase().contains(query)
+                }
+                None => true,
+            };
+            if matches {
                 records.push((url, display_title));
             }
         };
@@ -5537,29 +5270,28 @@ impl BrowserWindow {
         // Flush page area under the top toolbar; only agent windows keep a card
         // margin and corner radius.
         let page_radius = if self.is_agent() { PAGE_RADIUS } else { 0. };
-        // What the page or the browser has to say, as cards over the page.
-        let notices: Vec<AnyElement> = [
-            self.render_fullscreen_notice(),
-            self.render_crash_notice(cx),
-            self.render_usage_question(cx),
-            self.render_move_offer(cx),
-            self.render_extension_offer(cx),
-            self.render_permission_prompt(cx),
-            self.render_password_prompt(cx),
-            self.render_app_prompt(cx),
-            self.render_page_requests(window, cx),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
         // The side of the page a dragged tab would take lights up, and the
         // cards wait under the page meanwhile: a hole of theirs across its
         // edge would cut into it.
         let drop_spot = self.split_drop_spot(page_radius);
-        let notices = if drop_spot.is_some() {
+        // What the page or the browser has to say, as cards over the page.
+        let notices: Vec<AnyElement> = if drop_spot.is_some() {
             Vec::new()
         } else {
-            notices
+            [
+                self.render_fullscreen_notice(),
+                self.render_crash_notice(cx),
+                self.render_usage_question(cx),
+                self.render_move_offer(cx),
+                self.render_extension_offer(cx),
+                self.render_permission_prompt(cx),
+                self.render_password_prompt(cx),
+                self.render_app_prompt(cx),
+                self.render_page_requests(window, cx),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
         };
         let notice_holes = self.notice_places(notices.len(), window);
         // A round hole in the page under each extension bubble out over it,
@@ -5919,7 +5651,6 @@ impl BrowserWindow {
                         )
                         // Minimal draggable titlebar for dedicated agent windows only.
                         .children(self.render_agent_titlebar(cx))
-                        .children(self.render_agent_question_inline(cx))
                         .children(find_strip)
                         .child(
                             div()
@@ -5946,11 +5677,7 @@ impl BrowserWindow {
                                 ),
                         )
                         // Single centered bottom dock while an agent is attached.
-                        .children(self.render_agent_dock(cx))
-                        // A question the agent has for the person: over the
-                        // page, or over where one would be, since the agent may
-                        // ask before it has opened anything.
-                        .children(self.render_agent_question(cx)),
+                        .children(self.render_agent_dock(cx)),
                 )
                 .children(self.render_extension_panel(window, cx))
                 // After the page, so it is on top of it while floating.

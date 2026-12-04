@@ -10,6 +10,8 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 use serde_json::{json, Value};
 
+use crate::protocol::{code, Error};
+
 pub use runtime::SessionManager;
 
 /// High-level Orbit JavaScript SDK loaded once per QuickJS context.
@@ -55,6 +57,56 @@ pub struct ScriptRequest {
     pub reset: bool,
     pub timeout_ms: u64,
     pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl ScriptRequest {
+    /// Parses a `run` tool argument object into a validated `ScriptRequest`.
+    pub fn from_args(params: &Value) -> Result<Self, Error> {
+        let script_code = params
+            .get("code")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::new(
+                    code::BAD_REQUEST,
+                    "script requires a string `code` argument.",
+                )
+            })?
+            .to_string();
+        let session = match params.get("session") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::String(_)) => None,
+            Some(_) => {
+                return Err(Error::new(code::BAD_REQUEST, "`session` must be a string."));
+            }
+        };
+        let reset = match params.get("reset") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(Error::new(code::BAD_REQUEST, "`reset` must be a boolean."));
+            }
+        };
+        let timeout_ms = match params.get("timeout_ms") {
+            None | Some(Value::Null) => DEFAULT_TIMEOUT_MS,
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| {
+                    Error::new(
+                        code::BAD_REQUEST,
+                        "`timeout_ms` must be a positive integer.",
+                    )
+                })?
+                .clamp(100, MAX_TIMEOUT_MS),
+        };
+        Ok(Self {
+            code: script_code,
+            session,
+            reset,
+            timeout_ms,
+            cancel: None,
+        })
+    }
 }
 
 /// The result of executing a JavaScript snippet.

@@ -345,7 +345,6 @@ impl BrowserWindow {
 
         let alive: HashSet<u64> = self.all_tabs().map(|tab| tab.id).collect();
         self.recent.retain(|id| alive.contains(id));
-        self.space_menu = None;
         self.settle_active_tab(window, cx);
         cx.notify();
     }

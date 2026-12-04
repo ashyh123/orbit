@@ -334,6 +334,7 @@ pub static TOOLS: &[Tool] = &[
                     "double": { "type": "boolean", "default": false },
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
                     "force": { "type": "boolean", "default": false, "description": "Click even if another element covers it." },
+                    "mode": { "type": "string", "enum": ["auto", "trusted", "fast"], "default": "auto", "description": "Input dispatch mode: auto (fast form tx + trusted clicks), trusted (native browser input), or fast (renderer-direct)." },
                     "then_snapshot": then_snapshot(),
                 }),
                 &[],
@@ -358,6 +359,7 @@ pub static TOOLS: &[Tool] = &[
                     "text": { "type": "string" },
                     "clear": { "type": "boolean", "default": false, "description": "Empty the field first." },
                     "submit": { "type": "boolean", "default": false, "description": "Press Enter afterwards." },
+                    "mode": { "type": "string", "enum": ["auto", "trusted", "fast"], "default": "auto", "description": "Input dispatch mode: auto (fast form tx + trusted clicks), trusted (native browser input), or fast (renderer-direct)." },
                     "then_snapshot": then_snapshot(),
                 }),
                 &["text"],
@@ -460,10 +462,15 @@ pub static TOOLS: &[Tool] = &[
             object(
                 json!({
                     "tab": tab(),
-                    "for": { "type": "string", "enum": ["load", "text", "url", "selector", "networkidle", "function"] },
+                    "for": { "type": "string", "enum": ["load", "text", "url", "selector", "networkidle", "function", "watch"] },
                     "value": { "type": "string", "description": "The text, part of the address, CSS selector, or JS predicate function to wait for." },
                     "state": { "type": "string", "enum": ["attached", "visible", "hidden", "detached"], "description": "Optional element state to wait for when `for` is \"selector\"." },
                     "arg": { "description": "Optional JSON argument passed to the predicate when `for` is \"function\"." },
+                    "conditions": {
+                        "type": "array",
+                        "description": "Conditions to race when `for` is \"watch\" ({ for, value?, state?, arg? }).",
+                        "items": { "type": "object" }
+                    },
                     "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 10000 },
                 }),
                 &["for"],
@@ -473,7 +480,7 @@ pub static TOOLS: &[Tool] = &[
         effect: Effect::ReadsWhen {
             param: "for",
             default: None,
-            reads: &["load", "text", "url", "selector", "networkidle"],
+            reads: &["load", "text", "url", "selector", "networkidle", "watch"],
         },
         asks_the_person: false,
     },
@@ -520,6 +527,7 @@ pub static TOOLS: &[Tool] = &[
                         "minItems": 1,
                     },
                     "stop_on_error": { "type": "boolean", "default": true },
+                    "mode": { "type": "string", "enum": ["auto", "trusted", "fast"], "default": "auto", "description": "Input dispatch mode: auto (fast form tx + trusted clicks), trusted (native browser input), or fast (renderer-direct)." },
                     "then_snapshot": then_snapshot(),
                 }),
                 &["steps"],
@@ -560,8 +568,24 @@ pub static TOOLS: &[Tool] = &[
                     "headers": { "type": "object" },
                     "body": { "type": "string" },
                     "save_as": { "type": "string", "description": "Optional file path to save the response body." },
+                    "requests": {
+                        "type": "array",
+                        "description": "Batch of requests [{ url, method?, headers?, body? }] to run concurrently.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "url": { "type": "string" },
+                                "method": { "type": "string" },
+                                "headers": { "type": "object" },
+                                "body": { "type": "string" }
+                            },
+                            "required": ["url"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "concurrency": { "type": "integer", "minimum": 1, "maximum": 16, "default": 6, "description": "Max concurrent requests when `requests` is provided." },
                 }),
-                &["url"],
+                &[],
             )
         },
         read_only: false,
@@ -589,19 +613,20 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "network",
         title: "Inspect or intercept network requests",
-        description: "Inspects recent network requests (default action \"list\"), fetches a response body (\"body\"), exports HAR (\"har\"), blocks URL patterns (\"block\"), mocks responses (\"mock\"), or clears interception rules (\"clear_rules\").",
+        description: "Inspects recent network requests (default \"list\"), fetches a response body (\"body\"), exports HAR (\"har\"), discovers API endpoints (\"apis\"), blocks URLs (\"block\"), mocks responses (\"mock\"), or clears rules (\"clear_rules\").",
         input: || {
             object(
                 json!({
                     "tab": tab(),
                     "action": {
                         "type": "string",
-                        "enum": ["list", "body", "har", "block", "mock", "clear_rules"],
+                        "enum": ["list", "body", "har", "apis", "block", "mock", "clear_rules"],
                         "default": "list",
                         "description": "Network operation to perform (defaults to \"list\")."
                     },
                     "clear": { "type": "boolean", "default": false },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+                    "filter": { "type": "string", "description": "Optional URL substring filter when action is \"apis\"." },
                     "request_id": { "type": "string", "description": "Request id when action is \"body\"." },
                     "save_as": { "type": "string", "description": "Optional file path to save HAR output when action is \"har\"." },
                     "urls": {
@@ -632,7 +657,7 @@ pub static TOOLS: &[Tool] = &[
         effect: Effect::ReadsWhen {
             param: "action",
             default: Some("list"),
-            reads: &["list", "body", "har"],
+            reads: &["list", "body", "har", "apis"],
         },
         asks_the_person: false,
     },
@@ -1295,6 +1320,7 @@ mod tests {
             assert!(!acts(name, json!({})), "{name}");
         }
         assert!(!acts("network", json!({ "action": "har" })));
+        assert!(!acts("network", json!({ "action": "apis" })));
         assert!(acts("network", json!({ "action": "mock" })));
         assert!(acts("network", json!({ "action": "block" })));
         assert!(acts("network", json!({ "action": "clear_rules" })));
@@ -1306,6 +1332,7 @@ mod tests {
         // Left out, a required action is judged as acting.
         assert!(acts("cookies", json!({})));
         assert!(!acts("wait", json!({ "for": "load" })));
+        assert!(!acts("wait", json!({ "for": "watch" })));
         // A predicate is JavaScript the page runs.
         assert!(acts("wait", json!({ "for": "function" })));
 
@@ -1481,7 +1508,15 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             wait_for,
-            vec!["load", "text", "url", "selector", "networkidle", "function"]
+            vec![
+                "load",
+                "text",
+                "url",
+                "selector",
+                "networkidle",
+                "function",
+                "watch"
+            ]
         );
 
         assert!(find("console").unwrap().read_only);
@@ -1762,10 +1797,29 @@ mod tests {
 
         let wait_schema = (find("wait").unwrap().input)();
         assert_eq!(
+            wait_schema["properties"]["for"]["enum"],
+            json!([
+                "load",
+                "text",
+                "url",
+                "selector",
+                "networkidle",
+                "function",
+                "watch"
+            ])
+        );
+        assert_eq!(
             wait_schema["properties"]["state"]["enum"],
             json!(["attached", "visible", "hidden", "detached"])
         );
         assert!(wait_schema["properties"].get("arg").is_some());
+        assert_eq!(wait_schema["properties"]["conditions"]["type"], "array");
+
+        let fetch_schema = (find("fetch").unwrap().input)();
+        assert_eq!(fetch_schema["properties"]["requests"]["type"], "array");
+        assert_eq!(fetch_schema["properties"]["concurrency"]["type"], "integer");
+        assert_eq!(fetch_schema["properties"]["concurrency"]["default"], 6);
+        assert!(fetch_schema["required"].as_array().unwrap().is_empty());
 
         for name in ["click", "type", "select", "hover"] {
             let schema = (find(name).unwrap().input)();
@@ -1783,8 +1837,17 @@ mod tests {
         let net_schema = (find("network").unwrap().input)();
         assert_eq!(
             net_schema["properties"]["action"]["enum"],
-            json!(["list", "body", "har", "block", "mock", "clear_rules"])
+            json!([
+                "list",
+                "body",
+                "har",
+                "apis",
+                "block",
+                "mock",
+                "clear_rules"
+            ])
         );
+        assert_eq!(net_schema["properties"]["filter"]["type"], "string");
         assert_eq!(net_schema["properties"]["request_id"]["type"], "string");
         assert_eq!(net_schema["properties"]["save_as"]["type"], "string");
         assert_eq!(net_schema["properties"]["urls"]["type"], "array");
@@ -1908,6 +1971,22 @@ mod tests {
     }
 
     #[test]
+    fn slim_tools_list_stays_under_15kb() {
+        let slim = slim_tools();
+        let envelope = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "tools": slim.iter().map(|t| t.to_mcp()).collect::<Vec<_>>() }
+        }))
+        .unwrap();
+        assert!(
+            envelope.len() < 14_800,
+            "slim tools/list JSON-RPC envelope is {} bytes, must stay < 14800",
+            envelope.len()
+        );
+    }
+
+    #[test]
     fn slim_tools_exposes_seven_core_tools_and_stays_compact() {
         let slim = slim_tools();
         assert_eq!(slim.len(), SLIM_TOOL_NAMES.len());
@@ -1938,6 +2017,108 @@ mod tests {
         assert!(
             !required.iter().any(|v| v.as_str() == Some("space")),
             "space should be optional"
+        );
+    }
+
+    #[test]
+    fn click_type_batch_schemas_include_mode_enum() {
+        for name in ["click", "type", "batch"] {
+            let tool = find(name).unwrap_or_else(|| panic!("missing tool {name}"));
+            let schema = (tool.input)();
+            let mode = &schema["properties"]["mode"];
+            assert_eq!(mode["type"], "string", "{name} mode type");
+            assert_eq!(
+                mode["enum"],
+                json!(["auto", "trusted", "fast"]),
+                "{name} mode enum"
+            );
+            assert_eq!(mode["default"], "auto", "{name} mode default");
+            let required = schema["required"].as_array().unwrap();
+            assert!(
+                !required.iter().any(|v| v.as_str() == Some("mode")),
+                "{name} mode must be optional"
+            );
+        }
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn sdk_fill_object_and_batch_compile_and_dispatch_expected_payloads() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let calls_json: String = ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                const __calls = [];
+                globalThis.__orbit_start = function(id, method, argsJson) {
+                    __calls.push({ method, args: JSON.parse(argsJson) });
+                    __orbit_resolve(id, JSON.stringify({ ok: true }));
+                };
+                globalThis.__orbit_sleep = function() {};
+                globalThis.__orbit_log = function() {};
+                globalThis.__orbit_fs = function() { return '{"ok":true}'; };
+                globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
+                globalThis.__orbit_env = function() { return undefined; };
+                globalThis.__orbit_cwd = function() { return "/"; };
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(include_str!("script/sdk.js")).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                const page = orbit.page("t1");
+                page.fill(
+                    { e1: "alice", "@e2": ["us", "ca"], "css:#bio": "hi" },
+                    { submit: "text=Save", mode: "fast", submitMode: "trusted", then_snapshot: true }
+                );
+                page.fill("e3", "bob");
+                page.batch(
+                    [
+                        { tool: "click", args: { ref: "e4" } },
+                        { tool: "read" },
+                        { tool: "click", args: { tab: "t9", ref: "e5" } }
+                    ],
+                    { mode: "trusted" }
+                );
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<String, _>("JSON.stringify(__calls)").unwrap()
+        });
+
+        let calls: Value = serde_json::from_str(&calls_json).unwrap();
+        assert_eq!(
+            calls,
+            json!([
+                {
+                    "method": "batch",
+                    "args": {
+                        "steps": [
+                            { "tool": "type", "args": { "tab": "t1", "ref": "e1", "text": "alice", "clear": true, "mode": "fast" } },
+                            { "tool": "select", "args": { "tab": "t1", "ref": "e2", "values": ["us", "ca"] } },
+                            { "tool": "type", "args": { "tab": "t1", "locator": "css:#bio", "text": "hi", "clear": true, "mode": "fast" } },
+                            { "tool": "click", "args": { "tab": "t1", "locator": "text=Save", "mode": "trusted" } }
+                        ],
+                        "then_snapshot": true,
+                        "mode": "fast"
+                    }
+                },
+                {
+                    "method": "type",
+                    "args": { "tab": "t1", "clear": true, "ref": "e3", "text": "bob" }
+                },
+                {
+                    "method": "batch",
+                    "args": {
+                        "steps": [
+                            { "tool": "click", "args": { "tab": "t1", "ref": "e4" } },
+                            { "tool": "read", "args": { "tab": "t1" } },
+                            { "tool": "click", "args": { "tab": "t9", "ref": "e5" } }
+                        ],
+                        "mode": "trusted"
+                    }
+                }
+            ])
         );
     }
 }

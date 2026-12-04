@@ -552,30 +552,6 @@ impl BrowserWindow {
         })
     }
 
-    /// Dev tool: ORBIT_DEV_INSTALL_PROMPT=1 shows the prompt for a made-up
-    /// extension that asks for a lot, to look at. Its answer goes nowhere.
-    pub(in crate::browser) fn dev_install_prompt(&mut self, window: &mut Window, cx: &mut App) {
-        let asked = Asked {
-            name: "Tab Tidy".into(),
-            version: "2.4.1".into(),
-            description: "Groups, sorts and puts away the tabs you are not using, so the ones \
-                you are stay easy to find."
-                .into(),
-            icon: None,
-            abilities: vec![
-                "read and change everything on every site",
-                "see your open tabs",
-                "read your history",
-                "manage your downloads",
-            ],
-            glow: self.space().theme.glow(),
-            theme: self.space().theme.clone(),
-        };
-        if let Err(error) = Self::open_prompt_window(asked, false, window, cx) {
-            log::error!("could not open the install prompt: {error}");
-        }
-    }
-
     fn close_install_prompt(&mut self, cx: &mut App) {
         if let Some(open) = self.store_pages.prompt.take() {
             // Not while this window may be being drawn.

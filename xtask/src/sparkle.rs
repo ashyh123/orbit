@@ -52,6 +52,12 @@ pub fn fetch(target: &Path) -> anyhow::Result<PathBuf> {
     }
 
     let unpacked = root.join(VERSION);
+    let verified = unpacked.join(".verified");
+    if fs::read_to_string(&verified).ok().as_deref() == Some(SHA256)
+        && unpacked.join("Sparkle.framework").exists()
+    {
+        return Ok(unpacked);
+    }
     let _ = fs::remove_dir_all(&unpacked);
     fs::create_dir_all(&unpacked)?;
     let status = Command::new("tar")
@@ -62,6 +68,7 @@ pub fn fetch(target: &Path) -> anyhow::Result<PathBuf> {
         .status()
         .context("could not run tar")?;
     anyhow::ensure!(status.success(), "could not unpack Sparkle");
+    fs::write(&verified, SHA256).context("could not write Sparkle verification stamp")?;
     Ok(unpacked)
 }
 
@@ -74,7 +81,7 @@ fn remove_xpc_services(framework: &Path) -> io::Result<()> {
 
 /// Copies the framework into the bundle. `ditto` keeps its symlinks, which
 /// its signature depends on.
-pub fn embed(app: &Path, target: &Path) -> anyhow::Result<()> {
+pub fn embed(app: &Path, target: &Path) -> anyhow::Result<PathBuf> {
     let unpacked = fetch(target)?;
     let framework = app.join("Contents/Frameworks/Sparkle.framework");
     let status = Command::new("ditto")
@@ -83,7 +90,8 @@ pub fn embed(app: &Path, target: &Path) -> anyhow::Result<()> {
         .status()
         .context("could not run ditto")?;
     anyhow::ensure!(status.success(), "could not copy Sparkle into the bundle");
-    remove_xpc_services(&framework).context("could not trim Sparkle")
+    remove_xpc_services(&framework).context("could not trim Sparkle")?;
+    Ok(unpacked)
 }
 
 /// The EdDSA public key of the private key in the login Keychain, which is

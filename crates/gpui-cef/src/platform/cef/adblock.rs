@@ -176,7 +176,24 @@ pub(crate) fn map_resource_type(resource_type: ResourceType) -> &'static str {
     }
 }
 
+/// Evaluates whether `url` should be blocked by the bundled ruleset,
+/// assuming the caller has already checked [`should_bypass`].
+pub(crate) fn should_block_checked(
+    url: &str,
+    source_url: &str,
+    resource_type: &str,
+    method: &str,
+) -> bool {
+    let Ok(request) = Request::new(url, source_url, resource_type, method) else {
+        return false;
+    };
+    global_engine()
+        .check_network_request(&request)
+        .should_block()
+}
+
 /// Evaluates whether `url` should be blocked by the bundled ruleset.
+#[cfg(test)]
 pub(crate) fn should_block_url(
     url: &str,
     source_url: &str,
@@ -186,12 +203,7 @@ pub(crate) fn should_block_url(
     if should_bypass(url) {
         return false;
     }
-    let Ok(request) = Request::new(url, source_url, resource_type, method) else {
-        return false;
-    };
-    global_engine()
-        .check_network_request(&request)
-        .should_block()
+    should_block_checked(url, source_url, resource_type, method)
 }
 
 #[cfg(test)]
@@ -261,6 +273,171 @@ mod tests {
             "xmlhttprequest",
             "GET",
         ));
+    }
+
+    #[test]
+    fn blocks_expanded_ad_exchanges_trackers_and_cmp_domains() {
+        let source = "https://news.example.com/story";
+        let cases = [
+            ("https://ib.adnxs.com/ut/v3/prebid", "xmlhttprequest"),
+            (
+                "https://fastlane.rubiconproject.com/a/api/fastlane.json",
+                "xmlhttprequest",
+            ),
+            (
+                "https://hbopenbid.pubmatic.com/translator?source=prebid-client",
+                "xmlhttprequest",
+            ),
+            (
+                "https://bidder.criteo.com/cdb?profileId=230",
+                "xmlhttprequest",
+            ),
+            ("https://cdn.taboola.com/libtrc/impl.js", "script"),
+            ("https://widgets.outbrain.com/outbrain.js", "script"),
+            ("https://cdn-sic.33across.com/1/sic.js", "script"),
+            ("https://cdn.adpushup.com/42/adpushup.js", "script"),
+            ("https://cdn.doubleverify.com/dvtp_src.js", "script"),
+            ("https://pixel.adsafeprotected.com/jload", "script"),
+            ("https://z.moatads.com/wrapper.js", "script"),
+            (
+                "https://cdn.mxpnl.com/libs/mixpanel-2-latest.min.js",
+                "script",
+            ),
+            (
+                "https://cdn.amplitude.com/libs/amplitude-8.0.0-min.gz.js",
+                "script",
+            ),
+            ("https://static.hotjar.com/c/hotjar-12345.js", "script"),
+            ("https://edge.fullstory.com/s/fs.js", "script"),
+            ("https://us-assets.i.posthog.com/static/array.js", "script"),
+            (
+                "https://cdn.cookielaw.org/scripttemplates/otSDKStub.js",
+                "script",
+            ),
+            ("https://consent.cookiebot.com/uc.js", "script"),
+            ("https://bat.bing.com/bat.js", "script"),
+            (
+                "https://analytics.tiktok.com/i18n/pixel/events.js",
+                "script",
+            ),
+            ("https://sc-static.net/scevent.min.js", "script"),
+            ("https://px.ads.linkedin.com/collect/?pid=123", "image"),
+            ("https://alb.reddit.com/rp.gif", "image"),
+            (
+                "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+                "script",
+            ),
+        ];
+        for (url, rtype) in cases {
+            assert!(
+                should_block_url(url, source, rtype, "GET"),
+                "expected expanded ruleset to block {url} ({rtype})"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_legitimate_sites_cdns_apis_and_auth_flows() {
+        let cases = [
+            (
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "https://en.wikipedia.org/",
+                "document",
+            ),
+            (
+                "https://upload.wikimedia.org/wikipedia/commons/d/d5/Rust_logo.svg",
+                "https://en.wikipedia.org/",
+                "image",
+            ),
+            (
+                "https://doc.rust-lang.org/std/vec/struct.Vec.html",
+                "https://doc.rust-lang.org/",
+                "document",
+            ),
+            (
+                "https://docs.rs/tokio/latest/tokio/",
+                "https://docs.rs/",
+                "document",
+            ),
+            (
+                "https://crates.io/api/v1/crates/serde",
+                "https://crates.io/",
+                "xmlhttprequest",
+            ),
+            (
+                "https://github.com/zed-industries/zed",
+                "https://github.com/",
+                "document",
+            ),
+            (
+                "https://raw.githubusercontent.com/rust-lang/rust/master/README.md",
+                "https://github.com/",
+                "xmlhttprequest",
+            ),
+            (
+                "https://js.stripe.com/v3/",
+                "https://shop.example.com/",
+                "script",
+            ),
+            (
+                "https://api.stripe.com/v1/payment_intents",
+                "https://shop.example.com/",
+                "xmlhttprequest",
+            ),
+            ("https://vite.dev/guide/", "https://vite.dev/", "document"),
+            ("https://astro.build/", "https://astro.build/", "document"),
+            (
+                "https://accounts.google.com/o/oauth2/v2/auth",
+                "https://app.example.com/",
+                "document",
+            ),
+            (
+                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+                "https://app.example.com/",
+                "document",
+            ),
+            (
+                "https://appleid.apple.com/auth/authorize",
+                "https://app.example.com/",
+                "document",
+            ),
+            (
+                "https://cdn.jsdelivr.net/npm/react@18/umd/react.production.min.js",
+                "https://app.example.com/",
+                "script",
+            ),
+            (
+                "https://cdnjs.cloudflare.com/ajax/libs/lodash.js/4.17.21/lodash.min.js",
+                "https://app.example.com/",
+                "script",
+            ),
+            (
+                "https://fonts.googleapis.com/css2?family=Inter",
+                "https://app.example.com/",
+                "stylesheet",
+            ),
+            (
+                "https://fonts.gstatic.com/s/inter/v13/font.woff2",
+                "https://app.example.com/",
+                "font",
+            ),
+            (
+                "http://localhost:5173/@vite/client",
+                "http://localhost:5173/",
+                "script",
+            ),
+            (
+                "http://127.0.0.1:4321/_astro/client.js",
+                "http://127.0.0.1:4321/",
+                "script",
+            ),
+        ];
+        for (url, source, rtype) in cases {
+            assert!(
+                !should_block_url(url, source, rtype, "GET"),
+                "expected legitimate URL to be allowed: {url} (from {source})"
+            );
+        }
     }
 
     #[test]

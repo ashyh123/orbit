@@ -273,16 +273,8 @@ impl Spring {
     }
 }
 
-/// Dev tool: ORBIT_DEV_SLOW_SLIDE=1 slows the bar tenfold, to watch it.
 fn time_stretch() -> f32 {
-    static STRETCH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *STRETCH.get_or_init(|| {
-        if crate::dev::var_os("ORBIT_DEV_SLOW_SLIDE").is_some() {
-            10.
-        } else {
-            1.
-        }
-    })
+    1.
 }
 
 fn smoothstep(t: f32) -> f32 {
@@ -389,12 +381,6 @@ impl CommandBar {
             }
         });
         self._subscriptions.push(activation);
-    }
-
-    /// Replaces the text as if typed. For the ORBIT_DEV_COMMAND_BAR dev tool.
-    pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |input, cx| input.set_text(text.to_string(), false, cx));
     }
 
     fn query(&self, cx: &App) -> String {
@@ -584,11 +570,6 @@ impl CommandBar {
             }
             cx.notify();
         }
-    }
-
-    /// Closes the bar as Escape does. For the ORBIT_DEV_COMMAND_BAR dev tool.
-    pub fn dismiss_now(&mut self, cx: &mut Context<Self>) {
-        self.finish(CommandBarEvent::Dismissed, cx);
     }
 
     fn choose(&mut self, index: usize, cx: &mut Context<Self>) {

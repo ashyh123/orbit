@@ -270,6 +270,7 @@ pub struct RendererExtract {
     pub below_count: usize,
     pub nodes: Vec<RendererNode>,
     pub iframes: Vec<RendererIframe>,
+    pub webmcp: Vec<String>,
 }
 
 impl RendererExtract {
@@ -292,6 +293,15 @@ impl RendererExtract {
             .and_then(Value::as_array)
             .map(|arr| arr.iter().map(RendererIframe::from_value).collect())
             .unwrap_or_default();
+        let webmcp = v
+            .get("webmcp")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             ok: v.get("ok").and_then(Value::as_bool).unwrap_or(false),
             gone: v.get("gone").and_then(Value::as_bool).unwrap_or(false),
@@ -313,6 +323,7 @@ impl RendererExtract {
             below_count: v.get("below_count").and_then(Value::as_u64).unwrap_or(0) as usize,
             nodes,
             iframes,
+            webmcp,
         }
     }
 }
@@ -764,8 +775,24 @@ pub fn build_from_renderer_with_options(
     };
 
     let (mut text, mut refs, mut left_out, mut folded) = if let Some(main) = frames.get(main_idx) {
+        let webmcp_prefix = if main.data.webmcp.is_empty() {
+            String::new()
+        } else {
+            format!("[webmcp: {}]\n", main.data.webmcp.join(", "))
+        };
+        let main_options = if webmcp_prefix.is_empty() {
+            options
+        } else {
+            Options {
+                max_bytes: options.max_bytes.saturating_sub(webmcp_prefix.len()),
+                ..options
+            }
+        };
         let (mut main_text, main_refs, main_left_out, main_folded) =
-            render_frame(main, (0.0, 0.0), options, &mut next_id);
+            render_frame(main, (0.0, 0.0), main_options, &mut next_id);
+        if !webmcp_prefix.is_empty() && webmcp_prefix.len() + main_text.len() <= options.max_bytes {
+            main_text.insert_str(0, &webmcp_prefix);
+        }
         if main_left_out > 0 {
             let note = format!(
                 "… and {main_left_out} more elements, left out for space. Snapshot part of the page with `selector`.\n"
@@ -2383,5 +2410,56 @@ mod tests {
             snap.text.len()
         );
         assert!(snap.left_out > 0);
+    }
+
+    #[test]
+    fn webmcp_header_prepended_when_present_and_omitted_when_absent() {
+        let raw_with = serde_json::json!({
+            "ok": true,
+            "nodes": [
+                { "id": 1, "role": "button", "name": "Submit", "interactive": true }
+            ],
+            "webmcp": ["search_docs", "create_issue"]
+        });
+        let extract_with = RendererExtract::from_value(&raw_with);
+        assert_eq!(
+            extract_with.webmcp,
+            vec!["search_docs".to_string(), "create_issue".to_string()]
+        );
+
+        let frames_with = vec![RendererFrameInput {
+            frame_id: "main".to_string(),
+            is_main: true,
+            url: "https://example.com".to_string(),
+            data: extract_with,
+        }];
+        let (snap_with, _) = build_from_renderer(&frames_with, true, None, 1);
+        assert!(
+            snap_with
+                .text
+                .starts_with("[webmcp: search_docs, create_issue]\n"),
+            "expected [webmcp: ...] prefix, got: {}",
+            snap_with.text
+        );
+        assert!(snap_with.text.contains("- button \"Submit\" [ref=e1]"));
+
+        let raw_without = serde_json::json!({
+            "ok": true,
+            "nodes": [
+                { "id": 1, "role": "button", "name": "Submit", "interactive": true }
+            ]
+        });
+        let extract_without = RendererExtract::from_value(&raw_without);
+        assert!(extract_without.webmcp.is_empty());
+
+        let frames_without = vec![RendererFrameInput {
+            frame_id: "main".to_string(),
+            is_main: true,
+            url: "https://example.com".to_string(),
+            data: extract_without,
+        }];
+        let (snap_without, _) = build_from_renderer(&frames_without, true, None, 1);
+        assert!(!snap_without.text.contains("webmcp"));
+        assert_eq!(snap_without.text, "- button \"Submit\" [ref=e1]\n");
     }
 }

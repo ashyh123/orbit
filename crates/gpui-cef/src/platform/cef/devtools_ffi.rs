@@ -13,7 +13,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -25,7 +25,7 @@ use cef::{
 };
 use serde_json::{json, Value};
 
-use crate::devtools_router::{Event, Router, ROOT_SESSION, SESSION_ENDED};
+use crate::devtools_router::{Answer, Event, Router, WakeCallback, ROOT_SESSION, SESSION_ENDED};
 
 /// How long input in flight keeps the pump sending catch-up begin-frames. A
 /// page held by a dialog never answers its input; this stops the pump
@@ -46,9 +46,8 @@ pub(crate) struct InputInFlight {
 
 impl InputInFlight {
     fn begin(&self) -> InputGuard<'_> {
-        if self.pending.fetch_add(1, Ordering::AcqRel) == 0 {
-            *self.since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        }
+        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.pending.fetch_add(1, Ordering::AcqRel);
         InputGuard(self)
     }
 
@@ -131,6 +130,95 @@ wrap_task! {
             if sent == 0 {
                 self.router
                     .fail(self.id, "CEF refused to send DevTools message".to_string());
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct SendDevToolsBatchTask {
+        browser: Browser,
+        messages: Vec<(u64, Arc<Vec<u8>>)>,
+        router: Arc<Router>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let host = self.browser.host();
+            for (id, bytes) in &self.messages {
+                let sent = host
+                    .as_ref()
+                    .map(|h| h.send_dev_tools_message(Some(bytes.as_slice())))
+                    .unwrap_or(0);
+                if sent == 0 {
+                    self.router
+                        .fail(*id, "CEF refused to send DevTools message".to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Handle to an in-flight batch of pipelined CDP commands.
+///
+/// Dropping this handle cancels interest in any unanswered commands via
+/// [`Router::forget`] and releases any held [`InputGuard`].
+pub struct PendingPipeline<'a> {
+    _input: Option<InputGuard<'a>>,
+    router: Arc<Router>,
+    ids: Vec<u64>,
+    receivers: Vec<Option<mpsc::Receiver<Answer>>>,
+    results: Vec<Option<Value>>,
+}
+
+impl PendingPipeline<'_> {
+    /// Non-blocking drain of remaining receivers.
+    ///
+    /// Returns `Some(Err(e))` immediately on any error or disconnect,
+    /// `Some(Ok(results))` once all commands have answered (in submission
+    /// order), or `None` if at least one command is still pending.
+    pub fn try_poll(&mut self) -> Option<Result<Vec<Value>, String>> {
+        let mut all_done = true;
+        for i in 0..self.receivers.len() {
+            let Some(rx) = self.receivers[i].as_ref() else {
+                continue;
+            };
+            match rx.try_recv() {
+                Ok(Ok(val)) => {
+                    self.results[i] = Some(val);
+                    self.receivers[i] = None;
+                }
+                Ok(Err(err)) => {
+                    self.receivers[i] = None;
+                    return Some(Err(err));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    all_done = false;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.receivers[i] = None;
+                    return Some(Err(SESSION_ENDED.to_string()));
+                }
+            }
+        }
+        if all_done {
+            let values = self
+                .results
+                .iter_mut()
+                .map(|slot| slot.take().unwrap_or(Value::Null))
+                .collect();
+            Some(Ok(values))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for PendingPipeline<'_> {
+    fn drop(&mut self) {
+        for (id, rx) in self.ids.iter().zip(self.receivers.iter()) {
+            if rx.is_some() {
+                self.router.forget(*id);
             }
         }
     }
@@ -254,6 +342,139 @@ impl DevToolsFfi {
             self.router.forget(id);
         }
         answer?
+    }
+
+    /// Sends a batch of CDP commands in a single UI-thread task and returns a
+    /// [`PendingPipeline`] handle for non-blocking polling.
+    ///
+    /// If `wake` is `Some`, it is invoked whenever any command in the pipeline
+    /// receives its answer or fails.
+    pub fn start_pipeline(
+        &self,
+        session_id: Option<&str>,
+        commands: &[(&str, Value)],
+        wake: Option<WakeCallback>,
+    ) -> Result<PendingPipeline<'_>, String> {
+        if !self.is_alive() {
+            return Err(SESSION_ENDED.to_string());
+        }
+        let browser = self
+            .browser
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| SESSION_ENDED.to_string())?;
+
+        if commands.is_empty() {
+            return Ok(PendingPipeline {
+                _input: None,
+                router: self.router.clone(),
+                ids: Vec::new(),
+                receivers: Vec::new(),
+                results: Vec::new(),
+            });
+        }
+
+        let mut ids = Vec::with_capacity(commands.len());
+        let mut receivers = Vec::with_capacity(commands.len());
+        let mut messages = Vec::with_capacity(commands.len());
+        let mut has_input = false;
+
+        for (method, params) in commands {
+            if method.starts_with("Input.") {
+                has_input = true;
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut command = json!({ "id": id, "method": method, "params": params });
+            if let Some(sid) = session_id {
+                command["sessionId"] = Value::String(sid.to_string());
+            }
+            let bytes = match serde_json::to_vec(&command) {
+                Ok(bytes) => Arc::new(bytes),
+                Err(err) => {
+                    for prev_id in ids {
+                        self.router.forget(prev_id);
+                    }
+                    return Err(err.to_string());
+                }
+            };
+            let rx = self.router.expect_with_wake(id, session_id, wake.clone());
+            ids.push(id);
+            receivers.push(Some(rx));
+            messages.push((id, bytes));
+        }
+
+        // Held until the pipeline completes or drops, so the pump keeps frames
+        // coming for background/hidden OSR tabs when any command is `Input.*`.
+        let input_guard = has_input.then(|| self.input.begin());
+        let mut task = SendDevToolsBatchTask::new(browser, messages, self.router.clone());
+        if cef::post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            for id in ids {
+                self.router.forget(id);
+            }
+            return Err("failed to post DevTools batch to CEF UI thread".to_string());
+        }
+        super::pump::schedule(0.);
+
+        let results = vec![None; receivers.len()];
+        Ok(PendingPipeline {
+            _input: input_guard,
+            router: self.router.clone(),
+            ids,
+            receivers,
+            results,
+        })
+    }
+
+    /// Sends a batch of CDP commands in a single UI-thread task and blocks
+    /// until all commands answer, any command fails, or `timeout` elapses.
+    ///
+    /// Must be called off the GPUI/CEF main thread.
+    pub fn call_pipeline(
+        &self,
+        session_id: Option<&str>,
+        commands: &[(&str, Value)],
+        timeout: Duration,
+    ) -> Result<Vec<Value>, String> {
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+        let notify = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake_notify = notify.clone();
+        let wake: WakeCallback = Arc::new(move || {
+            let (lock, cvar) = &*wake_notify;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        });
+
+        let mut pending = self.start_pipeline(session_id, commands, Some(wake))?;
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            if let Some(res) = pending.try_poll() {
+                return res;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("DevTools pipeline timed out".to_string());
+            }
+            let (lock, cvar) = &*notify;
+            let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*ready {
+                let wait_for = deadline.saturating_duration_since(Instant::now());
+                if wait_for.is_zero() {
+                    return Err("DevTools pipeline timed out".to_string());
+                }
+                let (guard, timeout_res) = cvar
+                    .wait_timeout(ready, wait_for)
+                    .unwrap_or_else(|e| e.into_inner());
+                ready = guard;
+                if timeout_res.timed_out() && !*ready {
+                    return Err("DevTools pipeline timed out".to_string());
+                }
+            }
+            *ready = false;
+        }
     }
 
     /// Subscribes to CDP events for this tab (`session_id = None`) or a
@@ -429,5 +650,116 @@ mod tests {
             rx.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn overlapping_input_begin_refreshes_urgent_window() {
+        let input = InputInFlight::default();
+        let _held = input.begin();
+        assert!(input.urgent());
+
+        std::thread::sleep(INPUT_URGENT + Duration::from_millis(15));
+        assert!(!input.urgent());
+
+        let _next = input.begin();
+        assert!(input.urgent());
+    }
+
+    #[test]
+    fn pending_pipeline_collects_out_of_order_answers_in_submission_order() {
+        let router = Arc::new(Router::default());
+        let ids = vec![10, 11, 12];
+        let receivers = ids
+            .iter()
+            .map(|&id| Some(router.expect_with_wake(id, None, None)))
+            .collect();
+        let mut pipeline = PendingPipeline {
+            _input: None,
+            router: router.clone(),
+            ids,
+            receivers,
+            results: vec![None; 3],
+        };
+
+        assert_eq!(pipeline.try_poll(), None);
+
+        // Answer out of order: 12, then 10, then 11.
+        router.handle(&json!({ "id": 12, "result": { "step": 3 } }));
+        assert_eq!(pipeline.try_poll(), None);
+
+        router.handle(&json!({ "id": 10, "result": { "step": 1 } }));
+        assert_eq!(pipeline.try_poll(), None);
+
+        router.handle(&json!({ "id": 11, "result": { "step": 2 } }));
+        assert_eq!(
+            pipeline.try_poll(),
+            Some(Ok(vec![
+                json!({ "step": 1 }),
+                json!({ "step": 2 }),
+                json!({ "step": 3 }),
+            ]))
+        );
+    }
+
+    #[test]
+    fn pending_pipeline_returns_fast_error_and_forgets_remaining_on_drop() {
+        let router = Arc::new(Router::default());
+        let ids = vec![20, 21, 22];
+        let receivers = ids
+            .iter()
+            .map(|&id| Some(router.expect_with_wake(id, None, None)))
+            .collect();
+        let mut pipeline = PendingPipeline {
+            _input: None,
+            router: router.clone(),
+            ids,
+            receivers,
+            results: vec![None; 3],
+        };
+
+        // Command 21 errors while 20 and 22 are still pending.
+        router.handle(&json!({
+            "id": 21,
+            "error": { "code": -32000, "message": "target closed" }
+        }));
+        assert_eq!(pipeline.try_poll(), Some(Err("target closed".to_string())));
+
+        // Dropping pipeline must forget unanswered commands 20 and 22.
+        drop(pipeline);
+        // Subsequent answers for 20 and 22 are ignored without panicking.
+        router.handle(&json!({ "id": 20, "result": {} }));
+        router.handle(&json!({ "id": 22, "result": {} }));
+    }
+
+    #[test]
+    fn pending_pipeline_forget_on_drop_and_input_urgent() {
+        let router = Arc::new(Router::default());
+        let input = Arc::new(InputInFlight::default());
+        assert!(!input.urgent());
+
+        let ids = vec![30, 31];
+        let receivers = ids
+            .iter()
+            .map(|&id| Some(router.expect_with_wake(id, None, None)))
+            .collect();
+        let pipeline = PendingPipeline {
+            _input: Some(input.begin()),
+            router: router.clone(),
+            ids,
+            receivers,
+            results: vec![None; 2],
+        };
+        assert!(input.urgent());
+
+        drop(pipeline);
+        assert!(!input.urgent());
+
+        // Verify router entries were forgotten by re-expecting the same IDs cleanly.
+        let rx = router.expect(30, None);
+        router.handle(&json!({ "id": 30, "result": { "reused": true } }));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(50)).unwrap(),
+            Ok(json!({ "reused": true }))
+        );
     }
 }
