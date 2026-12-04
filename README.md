@@ -254,8 +254,8 @@ taking focus. Pointing `HOME` at a scratch folder gives a throwaway profile.
 ```sh
 just fmt-check && just clippy && just test  # Rust workspace tests + focused Python contract tests
 just bundle && just smoke                  # builds the app and runs 23 browser smoke E2E checks (local macOS gate)
-just verify --profile full                 # runs all 29 Agent/Space/OSR E2E checks (--profile quick, --leak, --live)
-just eval --driver scripted --trials 1     # runs all 13 hermetic BYO-Agent eval scenarios (local macOS gate)
+just verify                                # runs all 12 Agent/Space/OSR E2E checks (incl. cycle-leak-probe)
+just verify --leak                         # runs the leak probe (--only, --live also supported)
 ```
 
 The unit tests cover the pure logic: input translation, URL handling, profile
@@ -336,8 +336,7 @@ set up, and what to do about your cookies first, is in [docs/release.md](docs/re
   there is no Chrome UI to fall back on, and `chrome://history`, `settings` and
   friends are refused.
 - **macOS only.** The app is macOS-specific and the Windows job has been removed
-  from CI. `crates/gpui-cef/src/platform/wry` is unmaintained and no longer built.
-  Treat it as history.
+  from CI.
 - **Partly unproven.** The smoke test, the release bundle, signing, notarizing and
   the updater were written away from a Mac: they are typechecked and their logic
   is tested. CI's macOS job runs the smoke test on dev and ad-hoc release bundles
@@ -408,7 +407,7 @@ app/                    the browser
   src/main.rs           startup: CEF around gpui, the Engine global
   src/browser.rs        the window
   src/browser/          the window's features, as further impl blocks (splits, spaces overview, agent window, …)
-  src/agent/            agent socket server, access cache, snapshot/page engine, 43 tool handlers
+  src/agent/            agent socket server, snapshot/page engine, 43 tool handlers
   src/browser_import/   multi-browser & cookie importers (Chrome, Arc, Dia, Edge, Brave, Firefox, Zen, Safari)
   src/cli.rs            local cli.sock control server for `orbit import`
   src/extensions/       the orbit-core extension and the extension bridge
@@ -428,7 +427,6 @@ crates/gpui-cef/        the engine layer
     nsapp.rs            retrofit CefAppProtocol onto NSApp
     pump.rs             drive CEF from a CFRunLoopTimer
   src/platform/unsupported.rs   the stub backend other platforms build against
-  src/platform/wry/     Windows, unmaintained
 xtask/                  bundling, release, signing, notarizing, installing
   entitlements/         one file per kind of process
   updates.json          the update feed and public key

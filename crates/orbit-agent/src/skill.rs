@@ -224,6 +224,33 @@ mod tests {
     }
 
     #[test]
+    fn embedded_skill_documents_v032_turbo_capabilities() {
+        let md = skill_markdown();
+        for needle in [
+            "page.fill",
+            "then_snapshot: true",
+            "page.batch",
+            "\"auto\" | \"trusted\" | \"fast\"",
+            "page.apis",
+            "network(action=\"apis\")",
+            "page.fetchAll",
+            "concurrency",
+            "page.watch",
+            "wait(for=\"watch\")",
+            "~/.orbit/skills/",
+            "orbit skill save|list|run|rm",
+            "orbit.skill(",
+            "orbit.skills",
+            "navigator.modelContext",
+            "[webmcp: ...]",
+            "page.webmcp.list()",
+            "page.webmcp.call(",
+        ] {
+            assert!(md.contains(needle), "SKILL.md missing {needle:?}");
+        }
+    }
+
+    #[test]
     fn gemini_and_antigravity_parse_detect_and_resolve_path() {
         assert_eq!(SkillClient::parse("gemini"), Ok(SkillClient::Gemini));
         assert_eq!(SkillClient::parse("antigravity"), Ok(SkillClient::Gemini));

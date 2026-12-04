@@ -47,16 +47,23 @@ const snap = await p.snapshot({ scope: "viewport" });
 await p.click("e4"); // string ref ("e4" / "@e4") or locator ("text=Sign in")
 await p.locator("role:button[name='Submit']", { strict: true }).click();
 
-// Forms, waits, and incremental diff
+// Forms, atomic multi-field fills, batching, and zero-poll reactive waits
 await p.fill("css:input[name='email']", "ada@example.com");
+await p.fill({ "css:#email": "ada@example.com", "css:#role": ["admin"] }, { submit: "css:#submit", then_snapshot: true });
+await p.batch([{ tool: "click", args: { ref: "e4" } }], { mode: "auto" }); // mode: "auto" | "trusted" | "fast"
 await p.type("css:input[name='code']", "4242", { submit: true });
 await p.select("e7", ["pro"]);
 await p.hover("text=Details");
 await p.waitForSelector(".dashboard", { state: "visible", timeout_ms: 10000 });
 await p.waitForFunction(() => document.readyState === "complete", null, { timeout_ms: 5000 });
+await p.watch([{ kind: "network", value: "/api/save" }, { kind: "selector", value: ".done", state: "visible" }], { timeoutMs: 5000 });
 const delta = await p.diff();
 
-// Files, storage state, network interception, PDF, and raw CDP
+// Passive API discovery, turbo fetch, WebMCP, files, storage, network, PDF, and raw CDP
+const apis = await p.apis(); // discovered endpoints (headers redacted)
+const pages = await p.fetchAll([{ url: "/api/items?page=1" }, { url: "/api/items?page=2" }], { concurrency: 5 });
+const mcpTools = await p.webmcp.list();
+await p.webmcp.call("search", { q: "orbit" }); // when snapshot header shows [webmcp: ...]
 await p.upload("e9", ["/path/to/report.pdf"]);
 const dl = await p.waitForDownload({ save_as: "report.pdf" });
 const cookies = await p.cookies();
@@ -69,18 +76,27 @@ await p.exportHar({ save_as: "trace.har" });
 await p.pdf({ path: "page.pdf", print_background: true });
 await p.cdp("Emulation.setTimezoneOverride", { timezoneId: "UTC" });
 
-// Tasks, handoff, and release (keep specific tab IDs or "all" with optional name & present)
+// Local compiled skills, tasks, handoff, and release (keep specific tab IDs or "all" with optional name & present)
+const out = await orbit.skill("checkout", { id: 42 }); // or orbit.skills.{list,save,remove}
 await orbit.task({ action: "create", label: "checkout" });
 await orbit.release({ summary: "Completed checkout", keep: [p.id], name: "Order Review", present: "notify" });
 ```
+
+## Turbo Capabilities & Local Skills (v0.3.2)
+
+- **Multi-field atomic form fills & batching**: `page.fill({ "css:#email": "...", "css:#role": ["admin"] }, { submit: "css:#submit", then_snapshot: true })` and `page.batch(steps, opts)` run atomically with `mode: "auto" | "trusted" | "fast"` (`click`/`type`/`fill`/`batch`).
+- **Passive API discovery + parallel turbo fetch**: `page.apis()` / `network(action="apis")` surfaces observed endpoints (headers redacted); pass URLs to `page.fetchAll(requests, { concurrency })` to bypass UI pagination while staying in the real authenticated session.
+- **Multi-condition zero-poll reactive waits**: `page.watch([{ kind: "network", value: "..." }, { kind: "selector", value: "...", state: "visible" }], { timeoutMs })` / `wait(for="watch")` races conditions without polling.
+- **Zero-LLM local compiled skills (`~/.orbit/skills/`)**: manage saved JS skills with `orbit skill save|list|run|rm`, and invoke or manage them in-process via `await orbit.skill(name, params)` and `orbit.skills`.
+- **WebMCP (`navigator.modelContext`)**: watch for `[webmcp: ...]` in the `snapshot` header and call `page.webmcp.list()` / `page.webmcp.call(name, args)`.
 
 ## Complete 43-Tool Reference (`orbit mcp` / `orbit call`)
 
 | Group | Tools & Key Parameters |
 | :--- | :--- |
 | **Navigation & Tabs** | `open(url, new_tab?, name?, profile?, space?, profile_mode?, source_space_id?, task_id?)` · `tabs()` · `navigate(tab?, url?, action?: "back"\|"forward"\|"reload")` · `close_tab(tab)` |
-| **Observation** | `snapshot(tab?, interactive?, selector?, scope?: "viewport"\|"full"\|"subtree", root?, diff?, compact?, fold_lists?, max_bytes?)` · `read(tab?)` · `screenshot(tab?, ref?, full_page?, format?, quality?, scale?, path?)` · `console(tab?, clear?, limit?)` · `network(tab?, action?: "list"\|"body"\|"har"\|"block"\|"mock"\|"clear_rules", clear?, limit?, request_id?, save_as?, urls?, rules?)` · `pdf(path, landscape?, print_background?, scale?, tab?)` |
-| **Interaction** | `click(tab?, ref?, locator?, nth?, strict?, double?, button?, force?, then_snapshot?)` · `type(text, tab?, ref?, locator?, nth?, strict?, clear?, submit?, then_snapshot?)` · `paste(text, html?, tab?)` · `press(key, tab?, modifiers?, action?, then_snapshot?)` · `select(values, tab?, ref?, locator?, nth?, strict?, then_snapshot?)` · `hover(tab?, ref?, locator?, nth?, strict?)` · `scroll(tab?, ref?, direction?, amount?, then_snapshot?)` · `mouse(action, x, y, tab?, button?, double?, delta_x?, delta_y?, modifiers?, then_snapshot?)` · `drag_and_drop(tab?, source_ref?, target_ref?, source_x?, source_y?, target_x?, target_y?, steps?, then_snapshot?)` · `upload(files, tab?, ref?, then_snapshot?)` · `dialog(tab?, accept?, prompt_text?)` · `wait(for: "load"\|"text"\|"url"\|"selector"\|"networkidle"\|"function", tab?, value?, state?, arg?, timeout_ms?)` · `batch(steps, stop_on_error?, then_snapshot?)` |
+| **Observation** | `snapshot(tab?, interactive?, selector?, scope?: "viewport"\|"full"\|"subtree", root?, diff?, compact?, fold_lists?, max_bytes?)` · `read(tab?)` · `screenshot(tab?, ref?, full_page?, format?, quality?, scale?, path?)` · `console(tab?, clear?, limit?)` · `network(tab?, action?: "list"\|"apis"\|"body"\|"har"\|"block"\|"mock"\|"clear_rules", clear?, limit?, request_id?, save_as?, urls?, rules?)` · `pdf(path, landscape?, print_background?, scale?, tab?)` |
+| **Interaction** | `click(tab?, ref?, locator?, nth?, strict?, double?, button?, force?, then_snapshot?)` · `type(text, tab?, ref?, locator?, nth?, strict?, clear?, submit?, then_snapshot?)` · `paste(text, html?, tab?)` · `press(key, tab?, modifiers?, action?, then_snapshot?)` · `select(values, tab?, ref?, locator?, nth?, strict?, then_snapshot?)` · `hover(tab?, ref?, locator?, nth?, strict?)` · `scroll(tab?, ref?, direction?, amount?, then_snapshot?)` · `mouse(action, x, y, tab?, button?, double?, delta_x?, delta_y?, modifiers?, then_snapshot?)` · `drag_and_drop(tab?, source_ref?, target_ref?, source_x?, source_y?, target_x?, target_y?, steps?, then_snapshot?)` · `upload(files, tab?, ref?, then_snapshot?)` · `dialog(tab?, accept?, prompt_text?)` · `wait(for: "load"\|"text"\|"url"\|"selector"\|"networkidle"\|"function"\|"watch", tab?, value?, state?, arg?, timeout_ms?)` · `batch(steps, stop_on_error?, then_snapshot?)` |
 | **Page & State** | `eval(expression, tab?, timeout_ms?)` · `fetch(url, tab?, method?, headers?, body?, save_as?)` · `cookies(action: "get"\|"set"\|"delete"\|"clear"\|"export_state"\|"import_state", urls?, cookies?, name?, url?, domain?, path?, state?, tab?)` · `downloads(action?: "list"\|"pause"\|"resume"\|"cancel"\|"reveal"\|"forget", id?, limit?, active_only?)` · `wait_for_download(tab?, save_as?, timeout_ms?, since_key?)` · `set_audio_muted(muted, tab?)` · `cdp(method, params?, tab?)` · `history(action?: "recent"\|"search"\|"forget", query?, url?, limit?)` · `extensions(action?: "list"\|"info"\|"set_enabled"\|"pin", id?, enabled?, pinned?)` |
 | **Spaces, Splits & Pins** | `spaces()` · `space(action?: "info"\|"list_tabs"\|"create"\|"rename"\|"delete"\|"set_theme"\|"suspend"\|"wake"\|"set_adblock", space?, name?, profile?, theme?, enabled?)` · `split(action?: "status"\|"join"\|"add"\|"remove"\|"set_layout"\|"separate", tab?, other_tab?, layout?, side?)` · `pins(action?: "list"\|"pin"\|"unpin"\|"favorite"\|"unfavorite"\|"folder_create"\|"folder_move"\|"folder_delete", tab?, folder_id?, name?, space?)` · `switch_space(space, reason)` · `take_over(reason, space?, window_id?, space_id?, tab_id?)` · `hand_off(reason, non_blocking?)` · `wait_for_control(timeout_ms?)` · `task(action: "list"\|"create"\|"claim"\|"detach"\|"close", task_id?, label?, keep?)` · `release(summary?, keep?, name?, present?: "notify"\|"switch"\|"silent", close?)` |
 | **Scripting** | `script(code, session?, reset?, timeout_ms?)` |

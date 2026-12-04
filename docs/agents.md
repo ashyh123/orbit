@@ -55,9 +55,7 @@ and can be toggled off in Settings).
   - the `agents` setting (`true` by default, local-only across sync via
     `keep_experimental`) that starts and stops `agent.sock`;
   - unrestricted Space access by default: all Spaces (including private windows)
-    are open to agents without `No access` or `Ask` gates (`agent-access.json`
-    and `AccessCache` remain compatible with legacy files while resolving to
-    `Allowed`);
+    are open to agents without `No access` or `Ask` gates;
   - unified **Space model** (`SpaceOwnership`, `TabOrigin`) and persistent
     **TaskSpaces** (`task`): one Space type shared by the user and agents. On
     the first `open` or `switch_space`, Orbit creates a normal Space inside the
@@ -130,10 +128,9 @@ an agent is active in.
 4. Run `orbit call open '{"url": "https://example.com"}'` or run a workflow via
    `orbit run -e 'const p = await orbit.open("https://example.com"); return await p.snapshot();'`.
    For multi-step MCP sessions, connect a client to `orbit mcp`.
-5. Run the automated Agent/Space/OSR E2E suite with `just verify --profile full`
-   (29 checks including `agent-quiet-lifecycle-matrix`; `--profile quick`,
-   `--leak`, `--live`) and the 13-scenario BYO-Agent eval pack via
-   `just eval --driver scripted --trials 1` (see
+5. Run the automated Agent/Space/OSR E2E suite with `just verify`
+   (12 checks including `cycle-leak-probe`; `--only`, `--leak`, `--live`,
+   or `just verify --leak` — see
    [docs/benchmarks/README.md](benchmarks/README.md)).
 
 ## What the person sees
@@ -205,11 +202,11 @@ an agent is active in.
 MCP Client (Claude Code / Codex / Cursor)
   └── stdio (JSON-RPC) ──▶ orbit mcp ──┐
                                        ├── Unix socket (agent.sock) ──▶ Orbit (app/src/agent/)
-CLI Script (`orbit run` / `session`)   │                                  ├─ AccessCache (agent-access.json)
-  └── QuickJS-NG (rquickjs) ───────────┘                                  ├─ Unified Spaces (SpaceOwnership, TabOrigin, BrowserWindow)
-                                                                          ├─ RendererBridge (CEF SHM + agent_renderer.js + dirty_epoch)
-CLI Import (`orbit import`)                                               ├─ DevToolsFfi (per-tab BrowserHost FFI)
-  └── Unix socket (cli.sock) ─────────▶ Orbit (app/src/cli.rs)            └─ capture.rs (OSR IOSurface readback)
+CLI Script (`orbit run` / `session`)   │                                  ├─ Unified Spaces (SpaceOwnership, TabOrigin, BrowserWindow)
+  └── QuickJS-NG (rquickjs) ───────────┘                                  ├─ RendererBridge (CEF SHM + agent_renderer.js + dirty_epoch)
+                                                                          ├─ DevToolsFfi (per-tab BrowserHost FFI)
+CLI Import (`orbit import`)                                               └─ capture.rs (OSR IOSurface readback)
+  └── Unix socket (cli.sock) ─────────▶ Orbit (app/src/cli.rs)
 ```
 
 ### Socket boundary (`agent.sock` vs `cli.sock`)
@@ -258,10 +255,6 @@ CLI Import (`orbit import`)                                               ├─
   agent attaches to a user's native `NSView` window via `take_over`,
   `RendererBridge` (CEF SHM) continues to serve fast snapshots and `screenshot`
   falls back automatically to CDP `Page.captureScreenshot`.
-- **`AccessCache`** (`app/src/agent/access.rs`):
-  Caches `agent-access.json` in memory keyed by file `mtime`, so hot-path checks
-  like `check_space()` avoid re-reading and parsing JSON on every tool call
-  while still picking up changes on disk immediately.
 - **Non-activating `agent_page_bg`** (`app/src/browser/agent.rs`,
   `app/src/agent/tools.rs`):
   Resolves target tabs by id without activating or switching the visible tab in

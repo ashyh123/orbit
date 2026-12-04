@@ -6,11 +6,11 @@ Core product rule: **Orbit has no AI in it.** No model, no chat UI, no API key, 
 ## Repository Map
 
 - `app/` (`orbit-browser`) — Main macOS app: startup (`src/main.rs`), window & spaces (`src/browser.rs`, `src/browser/`), agent server & 43 tool handlers (`src/agent/`), multi-browser importer (`src/browser_import/`), extensions (`src/extensions/`), `cli.sock` handler (`src/cli.rs`), dev env gates (`src/dev.rs`).
-- `crates/gpui-cef/` — GPUI + CEF 158 bridge: `DevToolsFfi`, `RendererBridge` (SHM), OSR `IOSurface` capture (`capture.rs`), macOS `NSApp`/pump integration (`src/platform/cef/`). Treat `src/platform/wry/` as unmaintained history; do not extend it.
+- `crates/gpui-cef/` — GPUI + CEF 158 bridge: `DevToolsFfi`, `RendererBridge` (SHM), OSR `IOSurface` capture (`capture.rs`), macOS `NSApp`/pump integration (`src/platform/cef/`).
 - `crates/orbit-agent/` — `orbit` CLI binary & MCP stdio server (tool list in `src/tools.rs`, QuickJS-NG script runtime in `src/script/`, Unix socket security in `src/socket.rs`).
 - `crates/ztracing-stub/` — No-op replacement for Zed's `ztracing` crate.
 - `xtask/` — macOS `.app` bundling, code signing, notarization, DMG, Sparkle release pipeline.
-- `scripts/` — E2E smoke harness (`smoke_test.py`), media codec verifier (`codec_check.py`), Agent E2E/verify harness (`agent_harness.py`, `agent_harness_pkg/`, `agent_fixtures.py`), local BYO-Agent eval pack (`agent_eval.py`, 13 hermetic scenarios), launch/memory bench (`bench.py`), CEF watcher (`cef_watch.py`), GPUI vendoring (`vendor-gpui.sh`).
+- `scripts/` — E2E smoke harness (`smoke_test.py`), media codec verifier (`codec_check.py`), Agent E2E/verify harness (`agent_harness.py`), launch/memory bench (`bench.py`), CEF watcher (`cef_watch.py`), GPUI vendoring (`vendor-gpui.sh`).
 - `vendor/zed/` — Excluded from Cargo workspace, recreated by `bash scripts/vendor-gpui.sh` from a pinned Zed commit + `patches/gpui-*.patch`. Never edit `vendor/zed/` directly without updating `patches/`.
 - Deeper docs: [README.md](README.md), [docs/agents.md](docs/agents.md), [docs/agent-roadmap.md](docs/agent-roadmap.md), [docs/release.md](docs/release.md), [docs/codecs.md](docs/codecs.md), [docs/benchmarks/README.md](docs/benchmarks/README.md).
 
@@ -39,8 +39,7 @@ Run `just doctor` once on a fresh macOS setup.
    - `just fmt-check && just clippy && just test` — Rust formatting (`cargo fmt --check`, excluding `vendor/zed`), Clippy, Rust workspace tests, and focused Python contract tests under `scripts/`. (Do not run `cargo fmt --all`, which would touch `vendor/zed`.)
 2. **Browser smoke E2E (local macOS; CI runs check, unit tests, doc, and bundle build only)**:
    - `just bundle && just smoke` — builds `orbit-browser.app` and runs the 23-check CDP smoke suite.
-3. **Agent/Space/OSR E2E & Eval (local macOS; requires bundle)**:
-   - `just verify` — runs Agent/Space/OSR E2E checks (`--profile full` runs all 29 checks including `agent-quiet-lifecycle-matrix`; `--profile quick`, `--only`, `--leak`, `--live`).
-   - `just eval --driver scripted --trials 1` — runs all 13 hermetic BYO-Agent eval scenarios (7 core web tasks + 6 quiet TaskSpace dispose/deliver lifecycle cases).
+3. **Agent/Space/OSR E2E (local macOS; requires bundle)**:
+   - `just verify` — runs all 12 Agent/Space/OSR E2E checks (including `cycle-leak-probe`; `--only`, `--leak`, `--live`; `just verify --leak` runs the leak check).
 
 - **Testing & harness authoring rules**: Follow `.agents/rules/testing-and-harness.md` whenever adding or modifying tests, harnesses, fixtures, benchmarks, or CI workflows.

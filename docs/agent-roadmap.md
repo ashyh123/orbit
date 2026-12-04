@@ -8,7 +8,7 @@
 
 ### Phases 0–6 核心里程碑
 
-- [x] **Phase 0 — 测试与基准基建**：落地三层验证工作流（`just fmt-check && just clippy && just test`、`just bundle && just smoke` 23 项检查、`just verify --profile full` 已扩展至 29 项 Agent/Space/OSR E2E 检查与 `just eval` 13 项 hermetic 场景，支持 `--leak` 与 `--live`）。
+- [x] **Phase 0 — 测试与基准基建**：落地三层验证工作流（`just fmt-check && just clippy && just test`、`just bundle && just smoke` 23 项检查、`just verify` 12 项 Agent/Space/OSR E2E 检查含 `cycle-leak-probe`，支持 `--only`、`--leak` 与 `--live`）。
 - [x] **Phase 1 — 视口快照、极速点击与批处理**：支持 `snapshot(scope="viewport")`、快速点击、TOCTOU 几何复检与 `batch` 多步合并执行。
 - [x] **Phase 2 — `RendererBridge` CEF 共享内存（SHM）与防篡改快照**：在渲染进程隔离环境下直接计算语义快照与遮挡状态（`snapshot_basic` / `snapshot_large` p50 `0.13ms`）。
 - [x] **Phase 3 — `dirty_epoch` 亚毫秒缓存与增量快照**：实现未变更页面亚毫秒命中（`snapshot_cached` p50 `0.11ms`）与 `snapshot(diff=true)` 增量输出。
@@ -27,7 +27,7 @@
 - [x] 修复 `take_over` 借用人类窗口在 `release` 或断连时未关闭 `Page.setInterceptFileChooserDialog(false)`，导致用户原有标签页文件选择器失效的回归。
 - [x] 修复 `take_over` 借用窗口中 `window.open` 弹窗路由与 `agent_owned_tabs` 归属问题：弹窗在 `tabs` 中可见且允许 `close_tab`，同时继续保护原有用户标签页。
 - [x] 修正 `crates/orbit-agent/src/client.rs` 未连接引导文案：由 `Settings › Agents › Let agents use Orbit` 改为正确的 `Settings › Experimental › Let agents use Orbit`。
-- [x] 在 `scripts/agent_harness_pkg/checks.py` 补齐对应 E2E 回归断言（元素裁剪 PNG 尺寸校验、`<input type="file">` 角色校验、`take_over` 弹窗可见性与关闭权限校验）。
+- [x] 在 `scripts/agent_harness.py` 补齐对应 E2E 回归断言（元素裁剪 PNG 尺寸校验、`<input type="file">` 角色校验、`take_over` 弹窗可见性与关闭权限校验）。
 
 ---
 
@@ -78,17 +78,18 @@
 
 目标：发挥 Orbit 自研 Rust + GPUI + CEF SHM + QuickJS-NG 架构的独特护城河，打造竞品无法复制的零 Token、亚毫秒级 Agent 原生能力。
 
-- [ ] **Show-Once `orbit record`（"Teach Orbit"）→ 5ms QuickJS Skill**：
-  - 人类在任意 Space 点击录制并演示一次重复性网页工作流，Orbit 基于 `agent_renderer.js` 的语义 role/name 锚点生成干净、可参数化的 QuickJS Skill（`~/.orbit/skills/<name>.js`）。
-  - 支持在 ~5ms、零 LLM Token 消耗下通过 `Cmd+K`、`orbit run` 复用，或自动注册为单次调用的 MCP 工具（`skill:<name>`）。
-- [ ] **Sub-ms Reactive `orbit.watch`（DOM / Network 响应式监听）**：
+- [ ] **Show-Once `orbit record`（"Teach Orbit"）GUI 录制器**：
+  - 人类在任意 Space 点击录制并演示一次重复性网页工作流，自动生成可参数化的 QuickJS Skill。
+- [x] **Local Compiled QuickJS Skills（`~/.orbit/skills/`）**：
+  - 支持将可复用网页工作流沉淀为本地 QuickJS Skill（`~/.orbit/skills/<name>.js`），在 ~5ms、零 LLM Token 消耗下通过 `orbit run` / QuickJS SDK 直接复用。
+- [x] **Sub-ms Reactive `orbit.watch` / `page.watch`（DOM / Network 响应式监听）**：
   - 依托 `agent_renderer.js` 的 `dirty_epoch` 变更推送与后台线程 `DevToolsFfi` 事件流，支持声明式订阅（`selector`、`textMatches`、`networkUrl`、`attributeChanged`）。
   - 后台标签页命中条件毫秒级唤醒，彻底告别轮询循环与无效 CPU/Token 消耗。
-- [ ] **Auto API-Discovery → `orbit.fetch` Turbo Mode**：
-  - 在人类或 Agent 浏览应用时自动观测 JSON XHR / GraphQL / Fetch 接口、CSRF/Header 模式与响应结构，合成站点端点映射与 `page.fetch(...)` 辅助调用。
+- [x] **Auto API-Discovery → `fetch` Turbo Mode**：
+  - 在人类或 Agent 浏览应用时自动观测 JSON XHR / GraphQL / Fetch 接口（`ApiIndex`）、CSRF/Header 模式与响应结构，合成站点端点映射与 `page.fetch(...)` / `fetchAll` 辅助调用（10 页实测 `42ms`）。
   - 在真实 Cookie/TLS 会话与 9/9 Stealth 隐蔽性下，以 50x UI 操作速度直接查询与分页。
-- [ ] **First-Class WebMCP（`document.modelContext`）Bridge**：
-  - 自动探测支持 Chrome/W3C 新兴 WebMCP 标准（`document.modelContext` / `navigator.modelContext`）的站点，通过 `orbit mcp`（`tools/list_changed`）动态透传为结构化 MCP 工具。
+- [x] **First-Class WebMCP（`document.modelContext`）Bridge**：
+  - 自动探测支持 Chrome/W3C 新兴 WebMCP 标准（`document.modelContext` / `navigator.modelContext`）的站点，通过 `orbit mcp` 动态透传为结构化 MCP 工具。
   - 在地址栏展示 **"Agent-Ready"** 徽标，支持人类在 `Cmd+K` 中直接调用站点原生工具。
 - [ ] **Zero-Copy Time-Travel Agent Replay & Diff Scrubber**：
   - 将现有 500 条内存调用控制台升级为 GPUI 120fps 时间轴回放器：每次工具调用零拷贝记录缩略 `IOSurface` 关键帧 + ~300B `snapshot(diff=true)` 增量 + 延迟指标。
@@ -120,7 +121,7 @@
 
 ---
 
-## v0.3.0 – v0.3.1 已落地与后续版本聚焦（v0.4.0 → v0.5.0）
+## v0.3.0 – v0.3.2 已落地与后续版本聚焦（v0.4.0 → v0.5.0）
 
 - **v0.3.0 已落地能力**：
   - [x] 统一无限制 Space 模型 + opt-in `allowed_domains` / `read_only` 护栏（43 工具 `Effect` 分类）
@@ -132,8 +133,11 @@
 - **v0.3.1 已落地能力**：
   - [x] 无感冷启动后台拉起（`/usr/bin/open -g -j -a <app> --args --background`，可用 `ORBIT_NO_AUTO_LAUNCH=1` 关闭）+ 零窗口 `WindowStart::quiet_home()` 标准后台窗口托底
   - [x] 显式「销毁 vs 交付」语义（`release({ keep, name, present: "notify"|"switch"|"silent" })`）+ 侧边栏 `delivered_unread` 未读角标 + 已交付 Space 休眠保活（用户不动绝不主动销毁）
-  - [x] 4 层生命周期验证矩阵（`agent-quiet-lifecycle-matrix`，全量 `just verify --profile full` 29 项）+ 6 个真实业务场景案例（`scripts/agent_eval.py` 共 13 个 hermetic 场景）
+  - [x] 精简重构 Agent E2E 验证集（`just verify` 12 项核心检查 + `just verify --leak` / `cycle-leak-probe` 内存泄漏探针）
   - [x] 仓库清理（移除未使用的 `website/` 目录并内联 `xtask/dmg/assets/`）
+- **v0.3.2 已落地能力**：
+  - [x] **Memory Diet（内存瘦身）**：引入 `memory_pressure.rs` 内存压力响应、`osr_hidden()` 隐藏标签页帧率/渲染门控、`agent_renderer.js` 按需懒注入，并彻底清理废弃的 `wry` 与 `access.rs` 模块
+  - [x] **100x Agent Control Engine**：`tx`/混合 `batch` 事务批处理、`1.74–1.90ms` 流水线化可信点击（pipelined trusted clicks）、事件推送 `wait`、`0.23ms` p95 `FastRouter` 路由、`IOSurfaceGetSeed`/`ImageIO` 零拷贝截帧、`ApiIndex` + `fetchAll`（10 页 `42ms`）、`page.watch()` 响应式监听、`~/.orbit/skills/` 本地 QuickJS Skill 库、WebMCP 桥接
 - **v0.4.0（主力日用闭环）**：Adblock v2（EasyList/EasyPrivacy 本地规则包、侧边栏/地址栏计数与 Cosmetic 隐藏）、侧边栏 Space 活跃 Agent 徽标 + 轻量审计抽屉、H.264/AAC/HEVC CEF 构建 + Apple Developer ID 签名/公证与 Sparkle 自动更新、1Password/Bitwarden 密码扩展零 glitch 打磨。
-- **v0.5.0（原生 Agent 护城河）**：`orbit.watch` 事件驱动唤醒、`orbit record` → 5ms QuickJS Skill、WebMCP（`document.modelContext`）桥接、`Cmd+K` Clean Markdown + `orbit://context/pinned`、Arc 风格 URL 自动路由与 24h 自动归档。
+- **v0.5.0（原生 Agent 护城河）**：`orbit record` GUI 录制器、`Cmd+K` Clean Markdown + `orbit://context/pinned`、Arc 风格 URL 自动路由与 24h 自动归档、时间轴回放器。
 - **明确反目标（不做）**：不内置任何 AI 模型/聊天/订阅；不继续平铺膨胀 MCP 工具；现阶段不做 Windows/Linux 移植；不做云账号同步服务端；不卷无头云爬虫赛道。
