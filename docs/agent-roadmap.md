@@ -8,7 +8,7 @@
 
 ### Phases 0–6 核心里程碑
 
-- [x] **Phase 0 — 测试与基准基建**：落地 `scripts/agent_harness.py`、`just test-agent`、`just bench-agent`、`just verify` 全链路 E2E 与性能回归体系。
+- [x] **Phase 0 — 测试与基准基建**：落地三层验证工作流（`just fmt-check && just clippy && just test`、`just bundle && just smoke` 23 项检查、`just verify --profile full` 已扩展至 29 项 Agent/Space/OSR E2E 检查与 `just eval` 13 项 hermetic 场景，支持 `--leak` 与 `--live`）。
 - [x] **Phase 1 — 视口快照、极速点击与批处理**：支持 `snapshot(scope="viewport")`、快速点击、TOCTOU 几何复检与 `batch` 多步合并执行。
 - [x] **Phase 2 — `RendererBridge` CEF 共享内存（SHM）与防篡改快照**：在渲染进程隔离环境下直接计算语义快照与遮挡状态（`snapshot_basic` / `snapshot_large` p50 `0.13ms`）。
 - [x] **Phase 3 — `dirty_epoch` 亚毫秒缓存与增量快照**：实现未变更页面亚毫秒命中（`snapshot_cached` p50 `0.11ms`）与 `snapshot(diff=true)` 增量输出。
@@ -120,7 +120,7 @@
 
 ---
 
-## v0.3.0 已落地与后续版本聚焦（v0.4.0 → v0.5.0）
+## v0.3.0 – v0.3.1 已落地与后续版本聚焦（v0.4.0 → v0.5.0）
 
 - **v0.3.0 已落地能力**：
   - [x] 统一无限制 Space 模型 + opt-in `allowed_domains` / `read_only` 护栏（43 工具 `Effect` 分类）
@@ -129,6 +129,11 @@
   - [x] 5 个原生控制工具（`space`、`split`、`pins`、`history`、`extensions`）+ 扩展 `downloads`
   - [x] CEF IO 线程原生 `adblock-rust` + `orbit://settings` 开关 + `<profile>/adblock-rules.txt` 离线自定义规则
   - [x] `orbit mcp --slim`（7 工具 Script-First 模式，`orbit setup-mcp` 默认启用，首轮 Schema 开销降低 >70%）
+- **v0.3.1 已落地能力**：
+  - [x] 无感冷启动后台拉起（`/usr/bin/open -g -j -a <app> --args --background`，可用 `ORBIT_NO_AUTO_LAUNCH=1` 关闭）+ 零窗口 `WindowStart::quiet_home()` 标准后台窗口托底
+  - [x] 显式「销毁 vs 交付」语义（`release({ keep, name, present: "notify"|"switch"|"silent" })`）+ 侧边栏 `delivered_unread` 未读角标 + 已交付 Space 休眠保活（用户不动绝不主动销毁）
+  - [x] 4 层生命周期验证矩阵（`agent-quiet-lifecycle-matrix`，全量 `just verify --profile full` 29 项）+ 6 个真实业务场景案例（`scripts/agent_eval.py` 共 13 个 hermetic 场景）
+  - [x] 仓库清理（移除未使用的 `website/` 目录并内联 `xtask/dmg/assets/`）
 - **v0.4.0（主力日用闭环）**：Adblock v2（EasyList/EasyPrivacy 本地规则包、侧边栏/地址栏计数与 Cosmetic 隐藏）、侧边栏 Space 活跃 Agent 徽标 + 轻量审计抽屉、H.264/AAC/HEVC CEF 构建 + Apple Developer ID 签名/公证与 Sparkle 自动更新、1Password/Bitwarden 密码扩展零 glitch 打磨。
 - **v0.5.0（原生 Agent 护城河）**：`orbit.watch` 事件驱动唤醒、`orbit record` → 5ms QuickJS Skill、WebMCP（`document.modelContext`）桥接、`Cmd+K` Clean Markdown + `orbit://context/pinned`、Arc 风格 URL 自动路由与 24h 自动归档。
 - **明确反目标（不做）**：不内置任何 AI 模型/聊天/订阅；不继续平铺膨胀 MCP 工具；现阶段不做 Windows/Linux 移植；不做云账号同步服务端；不卷无头云爬虫赛道。

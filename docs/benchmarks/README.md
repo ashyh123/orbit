@@ -97,14 +97,15 @@ open, energy at rest, and page speed.
 a real bundled app using a local test server and a throwaway `HOME`.
 
 ```sh
-just verify                                                        # lightweight Agent + Space + Defect verification suite (alias: `just test-agent`)
+just verify --profile full                                         # 29 Agent/Space/OSR E2E checks (--profile quick, --only)
+just verify --leak                                                 # run the cycle leak probe
 just verify --live                                                 # non-destructive verification against a running Orbit
 just verify --compare docs/benchmarks/agent/baseline-570a0ca.json  # diff against a baseline (default --regression-pct 20)
+just eval --driver scripted --trials 1                             # 13 hermetic BYO-Agent scenarios (incl. 6 quiet TaskSpace lifecycle cases)
 ```
 
-Useful flags forwarded by `just verify`: `--bundle <path>`, `--profile quick|full`
-(default `quick`), `--suite agent,space,defect`, `--live`, `--only <name>`,
-`--skip <name>`, `--max-rss-growth-mb <mb>` (default `150.0`),
+Useful flags forwarded by `just verify`: `--bundle <path>`, `--leak`, `--live`,
+`--only <name>`, `--skip <name>`, `--max-rss-growth-mb <mb>` (default `150.0`),
 `--out <report.json>`, `--compare <baseline.json>`, and `--regression-pct <pct>`.
 
 ### Recorded milestones

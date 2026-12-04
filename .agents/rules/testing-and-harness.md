@@ -32,10 +32,10 @@ description: "在 Orbit 仓库中编写、修改、重构或运行单元测试�
 - **结构化产物**：E2E Harness 应输出机器可读结果（JSON，并逐步补齐 JUnit XML 以接入 CI 趋势/抖动追踪）。
 - **清理过期 xfail**：`EXPECTED_FAILURES` 命中 `FIXED` 时应显式告警或支持严格模式失败，避免过时豁免长期堆积。
 
-## 5. 本地快速门禁 vs. CI 确定性门禁 / 本地 E2E 与性能基准分层
-- **本地开发与 Coding Agent 默认门禁**：默认只跑快速无头检查（`just fmt-check`、`just clippy`、`just test`）。
+## 5. 三层验证工作流：本地快速门禁 vs. CI 确定性门禁 / 本地 E2E
+- **Tier 1 — 本地开发与 Coding Agent 默认门禁**：`just fmt-check && just clippy && just test`（Rust workspace 测试 + `scripts/` 精简 Python 契约测试）。
 - **CI 确定性门禁（仅编译、单测、文档与打包，不跑 E2E）**：Draft PR 仅运行快速 Linux 检查（`fmt`、`python-tests`、`orbit-agent-linux`），待 Ready for Review 后再触发 macOS 检查（`clippy`、`cargo test --workspace`、`cargo doc --workspace --no-deps`、统一 `--workspace --bins` + `xtask bundle --no-build` 打包）。
-- **本地 E2E、Release 构建与随机/性能基准**：实时 GUI E2E（`just smoke`、`just verify`）、真实模型参与的 Agent 评测（按 `pass@k` + `pass^k` 统计并保存 transcript）以及 wall-clock 性能基准（`bench.py`）均在本地 macOS 机器上运行；Release Thin-LTO 打包验证在 `nightly.yml` 中运行，避免每次 `main` push 触发双倍 macOS runner 竞争。
+- **Tier 2 & Tier 3 — 本地 E2E、Release 构建与性能基准**：浏览器 Smoke E2E（`just bundle && just smoke`，23 项检查）、Agent/Space/OSR E2E（`just verify --profile full`，覆盖 29 项检查含 `agent-quiet-lifecycle-matrix`，支持 `--profile quick`、`--leak` 循环泄漏探测与 `--live` 连接运行中的 Orbit）、本地 BYO-Agent 场景评测（`just eval --driver scripted --trials 1`，13 项 hermetic 场景含 6 项静默 TaskSpace 销毁/交付案例）以及 wall-clock 性能基准（`bench.py`）均在本地 macOS 机器上运行；Release Thin-LTO 打包验证在 `nightly.yml` 中运行，避免每次 `main` push 触发双倍 macOS runner 竞争。
 
 ## 6. GitHub Actions CI 规范
 - 所有 Workflow / Job 必须显式声明最小 `permissions:` 与 `timeout-minutes:`。

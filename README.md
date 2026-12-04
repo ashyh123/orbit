@@ -57,33 +57,41 @@ Peek. Pinned tabs show the unread count a web app puts in its title, the command
 bar answers sums, and copied links leave their tracking parameters behind.
 
 A built-in **Agent MCP & QuickJS Script Runtime** (enabled by default under
-Settings › Experimental › Let agents use Orbit) lets external agents drive Orbit
-through a 43-tool MCP server (`orbit mcp`) and an embedded QuickJS-NG
-(`rquickjs`) script engine (`orbit run`, `orbit session`, and the MCP `script`
-tool) — including direct semantic locators, unrestricted `cdp`, `cookies` /
-`storageState`, `pdf`, `set_audio_muted`, persistent `task` spaces, network
-mocking/HAR, `wait` visibility states and `waitForFunction`, cancellation
-propagation, Main profile default for `open` with optional `ephemeral` /
-`isolated` profile isolation, unrestricted Space access by default, and
-opt-in agent-declared guardrails (`open` with `allowed_domains` / `read_only`);
-see [docs/agents.md](docs/agents.md).
+Settings › Experimental › Let agents use Orbit, with `agents_quiet: true`) lets
+external agents drive Orbit silently in the background through a 43-tool MCP
+server (`orbit mcp`, or `orbit mcp --slim` for the 7-tool Script-First surface
+defaulted by `orbit setup-mcp`) and an embedded QuickJS-NG (`rquickjs`) script
+engine (`orbit run`, `orbit session`, and the MCP `script` tool) — including
+silent macOS cold-start (`--background`, opt-out `ORBIT_NO_AUTO_LAUNCH=1`),
+explicit Dispose vs. Deliver TaskSpace lifecycle (`release({ keep, name, present })`
+where delivered Spaces sleep when idle and never auto-destroy), `snapshot`
+compression (`compact`, `fold_lists`, `max_bytes`), native CEF IO-thread
+`adblock-rust` (`orbit://settings` toggle + `<profile>/adblock-rules.txt`),
+`0600` JSONL audit logging (`orbit audit`), direct semantic locators,
+unrestricted `cdp`, `cookies` / `storageState`, `pdf`, `set_audio_muted`,
+persistent `task` spaces, network mocking/HAR, `wait` visibility states and
+`waitForFunction`, cancellation propagation, Main profile default for `open` with
+optional `ephemeral` / `isolated` profile isolation, unrestricted Space access
+by default, and opt-in agent-declared guardrails (`open` with
+`allowed_domains` / `read_only`); see [docs/agents.md](docs/agents.md).
 
 ### The `orbit` CLI
 
 Bundled at `Contents/MacOS/orbit`:
 
 ```sh
-orbit mcp                                  # MCP server on stdin/stdout (43 tools)
+orbit mcp [--slim]                         # MCP server on stdin/stdout (43 tools full; --slim exposes 7-tool Script-First surface)
 orbit run [-e <code> | <file>] [options]   # run a JavaScript workflow (--session, --reset, --timeout-ms, --json)
 orbit session <list | close <id>>          # manage persistent script sessions
 orbit call <tool> [json]                   # single agent tool call
 orbit tools                                # list MCP agent tools
 orbit install-cli [--path <dest>] [--uninstall] [--json]   # symlink `orbit` into PATH
-orbit setup-mcp [--client <name>] [--dry-run] [--json]     # configure Claude Code, Cursor, Antigravity, Codex, Gemini CLI, Windsurf
+orbit setup-mcp [--client <name>] [--slim | --full] [--dry-run] [--json]  # configure MCP clients (defaults to --slim)
 orbit skill [--json]                       # print the built-in Orbit Browser SKILL.md
-orbit install-skill [--dir <path>] [--client <name>]       # install SKILL.md for agent clients
+orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>]  # install SKILL.md for agent clients
 orbit doctor [--json]                      # check CLI, sockets, sessions, and MCP setup
 orbit status [--json]                      # show live Orbit Browser & agent status
+orbit audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--json]    # inspect local 0600 JSONL agent audit log
 orbit import list [--data-path <dir>]      # list detected browsers and profiles (uses cli.sock; no Agents switch needed)
 orbit import --browser <name> [...]        # import cookies, bookmarks, history, extensions
 ```
@@ -244,12 +252,10 @@ taking focus. Pointing `HOME` at a scratch folder gives a throwaway profile.
 ## Testing and typechecking
 
 ```sh
-just test          # cargo test --workspace, and the Python tests
-just fmt-check     # cargo fmt --check (matches CI; excludes vendor/)
-just clippy        # cargo clippy --workspace --all-targets -- -D warnings
-just smoke         # runs the bundled app and checks it (local macOS gate; needs a bundle)
-just verify        # lightweight Agent E2E, Space & defect verification harness (local macOS gate; needs a bundle; alias: `just test-agent`)
-just eval          # local BYO-Agent eval pack (`scripts/agent_eval.py`; needs a bundle)
+just fmt-check && just clippy && just test  # Rust workspace tests + focused Python contract tests
+just bundle && just smoke                  # builds the app and runs 23 browser smoke E2E checks (local macOS gate)
+just verify --profile full                 # runs all 29 Agent/Space/OSR E2E checks (--profile quick, --leak, --live)
+just eval --driver scripted --trials 1     # runs all 13 hermetic BYO-Agent eval scenarios (local macOS gate)
 ```
 
 The unit tests cover the pure logic: input translation, URL handling, profile

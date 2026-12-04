@@ -34,8 +34,12 @@ and can be toggled off in Settings).
     `--full` for all 43 tools);
   - `orbit audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]`:
     inspects `<profile>/agent-audit.jsonl` (`0600`, size-rotated, redacted);
-  - `orbit skill [--json]` and `orbit install-skill [--dir <path>] [--client <claude|agents|codex|all>] [--uninstall] [--json]`:
+  - `orbit skill [--json]` and `orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]`:
     outputs or installs the built-in `orbit-browser` `SKILL.md`;
+  - quiet macOS cold-start (`crates/orbit-agent/src/client.rs`): when the default
+    `agent.sock` is unreachable, `orbit` silently launches `Orbit Browser.app`
+    in the background (`/usr/bin/open -g -j -a <app> --args --background`,
+    opt-out via `ORBIT_NO_AUTO_LAUNCH=1`) and waits up to 10s for readiness;
   - `orbit doctor [--json]` and `orbit status [--json]`: checks CLI/PATH,
     `cli.sock` `status` RPC, `agent.sock` `0600` permissions, active script
     sessions, and MCP client configs;
@@ -69,11 +73,17 @@ and can be toggled off in Settings).
     connection so stateless or multi-turn agents can `create`, `list`, `claim`,
     `detach`, and `close` workspaces across reconnects. Calling `release` with
     default `keep: []` closes agent-opened tabs and auto-destroys the Space when
-    no user tabs remain; passing `keep: ["t4"]` or `keep: "all"` retains those
-    tabs and smoothly hands the Space to the user as a permanent Space
-    (disconnecting or disabling Agents also cleans up ephemeral agent-owned
-    Spaces; Orbit falls back to a standalone window only when no normal Orbit
-    window is open);
+    no user tabs remain (leaving zero residue in `ui-preferences.json` /
+    `session.json`); passing `keep: ["t4"]` or `keep: "all"` (with optional
+    `name` and `present: "notify" | "switch" | "silent"`, defaulting to
+    `"notify"`) retains those tabs and delivers the Space to the user as a
+    permanent `user` Space (marking a subtle unread indicator under `"notify"`
+    that clears when entering the Space; delivered Spaces follow normal user
+    Space sleep and are never auto-destroyed). Disconnecting or disabling
+    Agents cleans up only undelivered temporary Spaces; when no normal Orbit
+    window is open, Orbit opens a quiet background normal `BrowserWindow`
+    (`WindowStart::quiet_home()`) so delivered Spaces retain full sidebar
+    controls;
   - live agent UI: a subtle indicator on the **Spaces Overview** toolbar button
     when agents are active, Spaces Overview cards showing Space ownership and
     active agent status, ambient aurora border, animated per-agent cursor, and
@@ -120,17 +130,19 @@ an agent is active in.
 4. Run `orbit call open '{"url": "https://example.com"}'` or run a workflow via
    `orbit run -e 'const p = await orbit.open("https://example.com"); return await p.snapshot();'`.
    For multi-step MCP sessions, connect a client to `orbit mcp`.
-5. Run the automated suite with the lightweight Space/Agent verifier `just verify`
-   (alias `just test-agent`, or `just verify --live` against a running Orbit;
-   see [docs/benchmarks/README.md](benchmarks/README.md)).
+5. Run the automated Agent/Space/OSR E2E suite with `just verify --profile full`
+   (29 checks including `agent-quiet-lifecycle-matrix`; `--profile quick`,
+   `--leak`, `--live`) and the 13-scenario BYO-Agent eval pack via
+   `just eval --driver scripted --trials 1` (see
+   [docs/benchmarks/README.md](benchmarks/README.md)).
 
 ## What the person sees
 
 - **Settings › Agents** (shown while **Settings › Experimental › Let agents use Orbit**
   is on, which it is by default) provides:
   - the MCP setup snippet (e.g.
-    `claude mcp add orbit -- "/Applications/Orbit Browser.app/Contents/MacOS/orbit" mcp`)
-    with a copy button;
+    `claude mcp add orbit -- "/Applications/Orbit Browser.app/Contents/MacOS/orbit" mcp --slim`,
+    or omit `--slim` for all 43 tools) with a copy button;
   - **Run agents silently in the background** (`agents_quiet`, on by default):
     never switches your active Space or tab, raises windows, or steals focus
     while an agent works; instead, Orbit highlights the amber toolbar indicator
@@ -181,9 +193,11 @@ an agent is active in.
   agent finishes and calls `release`:
   - with `keep` omitted or `[]` (the default), Orbit closes agent-opened tabs
     and automatically destroys the Space if no user tabs remain;
-  - with `keep: ["t4"]` or `keep: "all"`, Orbit retains those result tabs and
-    smoothly hands the Space to you as a permanent user Space (so you can keep
-    browsing right where the agent left off).
+  - with `keep: ["t4"]` or `keep: "all"` (plus optional `name` and
+    `present: "notify" | "switch" | "silent"`, default `"notify"`), Orbit
+    retains those result tabs and delivers the Space to you as a permanent user
+    Space (with a subtle unread badge under `"notify"` until you open it;
+    delivered Spaces sleep when idle rather than auto-destroying).
 
 ## Architecture
 
