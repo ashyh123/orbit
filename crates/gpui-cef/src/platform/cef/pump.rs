@@ -620,9 +620,14 @@ fn tick_off_screen(view: &View) {
 
     // With external_begin_frame_enabled, this is what makes CEF draw a frame.
     // The pump can tick more often than 60Hz (whenever CEF has work), so
-    // frames are paced to the regular interval, except that a resize asks for
-    // one immediately.
-    let catching_up = view.accelerated && view.shared.resize_in_flight();
+    // frames are paced to the regular interval, except that a resize or an
+    // agent's input waiting on the page has them come at the catch-up pace:
+    // Chromium holds pointer moves for the next frame.
+    let input_waiting = view.shared.agent_input_waiting();
+    if input_waiting {
+        view.shared.note_activity();
+    }
+    let catching_up = view.accelerated && (view.shared.resize_in_flight() || input_waiting);
     let pace = if catching_up {
         CATCH_UP_INTERVAL
     } else if view.shared.osr_active() {

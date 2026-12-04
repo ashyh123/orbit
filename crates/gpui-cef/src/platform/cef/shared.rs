@@ -207,6 +207,9 @@ pub(crate) struct Shared {
     /// Per-tab in-process FFI DevTools transport and the registration keeping
     /// its persistent observer alive.
     devtools_ffi: RefCell<Option<(Arc<super::devtools_ffi::DevToolsFfi>, cef::Registration)>>,
+    /// Agent input sent through [`Self::devtools_ffi`] and still waiting on
+    /// the page; outlives any one attachment of it.
+    input_in_flight: Arc<super::devtools_ffi::InputInFlight>,
     /// Per-tab browser-to-renderer IPC bridge.
     renderer_bridge: Arc<super::renderer_bridge::RendererBridge>,
     /// Off-screen mode: whether `BrowserHost::was_hidden(1)` is currently active.
@@ -313,6 +316,7 @@ impl Shared {
             target_id: RefCell::new(None),
             target_observer: RefCell::new(None),
             devtools_ffi: RefCell::new(None),
+            input_in_flight: Arc::default(),
             renderer_bridge: super::renderer_bridge::RendererBridge::new(),
             osr_hidden: Cell::new(false),
             favicon: RefCell::new(None),
@@ -393,7 +397,8 @@ impl Shared {
         }
         let browser = self.browser.borrow().clone()?;
         let host = browser.host()?;
-        let (ffi, registration) = super::devtools_ffi::DevToolsFfi::attach(browser, &host)?;
+        let (ffi, registration) =
+            super::devtools_ffi::DevToolsFfi::attach(browser, &host, self.input_in_flight.clone())?;
         *self.devtools_ffi.borrow_mut() = Some((ffi.clone(), registration));
         Some(ffi)
     }
@@ -403,6 +408,12 @@ impl Shared {
         if let Some((ffi, _registration)) = self.devtools_ffi.borrow_mut().take() {
             ffi.mark_dead();
         }
+    }
+
+    /// Whether agent input is waiting on the page for a frame (see
+    /// [`super::devtools_ffi::InputInFlight`]).
+    pub(crate) fn agent_input_waiting(&self) -> bool {
+        self.input_in_flight.urgent()
     }
 
     /// Returns this tab's direct browser-to-renderer IPC bridge.
