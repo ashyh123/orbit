@@ -48,6 +48,7 @@ mod extensions;
 mod external;
 mod folders;
 mod fullscreen;
+mod hub;
 mod idle;
 mod import;
 mod links;
@@ -1390,6 +1391,26 @@ impl BrowserWindow {
             .find(|tab| tab.id == id)
     }
 
+    pub(crate) fn tab_context_snapshot(
+        &self,
+        id: u64,
+        cx: &App,
+    ) -> Option<(u64, String, String, Option<Entity<Webview>>)> {
+        let (space_idx, tab) = if let Some((s, i)) = self.find_favorite(id) {
+            (s, &self.spaces[s].favorites[i])
+        } else if let Some((s, i)) = self.find_tab(id) {
+            (s, &self.spaces[s].tabs[i])
+        } else {
+            return None;
+        };
+        Some((
+            self.spaces[space_idx].id,
+            tab.title(cx),
+            tab.url(cx),
+            tab.webview.clone(),
+        ))
+    }
+
     fn active_tab(&self) -> Option<&Tab> {
         self.active
             .and_then(|id| self.tabs_in_view().find(|tab| tab.id == id))
@@ -1703,6 +1724,7 @@ impl BrowserWindow {
         if self.ask_page_to_close(id, window, cx) {
             return;
         }
+        crate::agent::pinned_context::unpin(id, cx);
         let Some(tab) = self.tab_mut(id) else {
             return;
         };
@@ -1723,6 +1745,7 @@ impl BrowserWindow {
     /// Takes a tab out of the sidebar for good, pinned or not. Cmd-Shift-T
     /// brings it back, as a Today tab.
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        crate::agent::pinned_context::unpin(id, cx);
         let (tab, space, favorite, index) = if let Some((space, index)) = self.find_favorite(id) {
             (
                 self.spaces[space].favorites.remove(index),
@@ -3039,6 +3062,98 @@ impl BrowserWindow {
         );
     }
 
+    fn copy_page_as_markdown(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let tab_title = tab.title(cx);
+        let tab_url = tab.url(cx);
+        let Some(webview) = tab.webview.clone() else {
+            self.show_toast("Open a web page first", cx);
+            return;
+        };
+        let (target_id, ffi, wv_url) = {
+            let wv = webview.read(cx);
+            (wv.target_id(), wv.devtools_ffi(), wv.url())
+        };
+        let Some(target_id) = target_id else {
+            self.show_toast("Page is not ready yet", cx);
+            return;
+        };
+        let effective_url = if wv_url.is_empty() { tab_url } else { wv_url };
+        let expr = crate::markdown::build_extract_expression(true);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let page = crate::agent::page::Page::attach_with_ffi(&target_id, ffi)
+                        .map_err(|_| ())?;
+                    page.eval(&expr, Duration::from_secs(5)).map_err(|_| ())
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(payload) => {
+                    let md = crate::markdown::extract_payload_to_markdown(
+                        &payload,
+                        &tab_title,
+                        &effective_url,
+                        true,
+                    );
+                    let bytes = md.len();
+                    cx.write_to_clipboard(ClipboardItem::new_string(md));
+                    let msg = if bytes < 1024 {
+                        format!("Copied Markdown ({bytes} B)")
+                    } else {
+                        format!("Copied Markdown ({:.1} KB)", bytes as f64 / 1024.0)
+                    };
+                    this.show_toast(msg, cx);
+                }
+                Err(()) => this.show_toast("Could not copy page as Markdown", cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_pin_context_for_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let title = tab.title(cx);
+        let url = tab.url(cx);
+        let space_id = self.current_space_id();
+        let Some(win_handle) = window.window_handle().downcast::<BrowserWindow>() else {
+            return;
+        };
+        let pinned =
+            crate::agent::pinned_context::toggle_pin(tab_id, win_handle, space_id, title, url, cx);
+        self.show_toast(
+            if pinned {
+                "Pinned for Agents (MCP)"
+            } else {
+                "Unpinned from Agents (MCP)"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn render_pinned_context_indicator(tab: &Tab, cx: &App) -> Option<AnyElement> {
+        crate::agent::pinned_context::is_pinned(tab.id, cx).then(|| {
+            div()
+                .flex_shrink_0()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded_full()
+                .bg(rgba(colors().glass_active))
+                .text_xs()
+                .text_color(rgba(colors().text_dim))
+                .child("MCP")
+                .into_any_element()
+        })
+    }
+
     /// Opens the clipboard's text in this tab: as an address if it is one,
     /// otherwise as a search, the way the command bar does on Enter.
     fn paste_and_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3657,7 +3772,8 @@ impl BrowserWindow {
                     .items_center()
                     .gap(px(6.))
                     .child(self.render_extensions_button(cx))
-                    .child(spaces_overview_button),
+                    .child(spaces_overview_button)
+                    .child(self.render_hub_button(cx)),
             )
     }
 
@@ -3803,6 +3919,7 @@ impl BrowserWindow {
             .child(self.render_tab_label(tab, cx))
             .children(self.render_request_mark(tab, cx))
             .children(Self::render_call_indicator(tab, cx))
+            .children(Self::render_pinned_context_indicator(tab, cx))
             .children(self.render_crash_mark(tab, cx))
             .children(self.render_unread_badge(tab, cx))
             .children(self.render_audio_button(tab, cx))
@@ -5553,6 +5670,14 @@ impl BrowserWindow {
             )
             .on_action(cx.listener(|this, _: &CopyUrl, _, cx| this.copy_url(false, cx)))
             .on_action(cx.listener(|this, _: &CopyUrlAsMarkdown, _, cx| this.copy_url(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &CopyPageAsMarkdown, _, cx| this.copy_page_as_markdown(cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PinContextForAgent, w, cx| {
+                    this.toggle_pin_context_for_agent(w, cx)
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &PasteAndGo, window, cx| this.paste_and_go(window, cx)),
             )
