@@ -30,6 +30,7 @@ const SPACE_SLEEP_CHOICES: &[u64] = &[5, 10, 15, 30, 60];
 const DEFAULT_SPACE_SLEEP: u64 = 10;
 const MAX_KEYWORDS: usize = 64;
 const MAX_LANGUAGES: usize = 8;
+const MAX_ADBLOCK_ALLOWLIST: usize = 512;
 const MAX_NAME: usize = 64;
 const MAX_TEMPLATE: usize = 2048;
 /// The engine id that means the user's own.
@@ -57,6 +58,8 @@ pub struct Settings {
     pub do_not_track: bool,
     /// Whether the built-in network adblocker is enabled by default.
     pub adblock: bool,
+    /// Normalized hostnames where adblock is paused.
+    pub adblock_allowlist: Vec<String>,
     /// Hours until an idle Today tab is archived. `None` keeps them.
     pub today_archive_hours: Option<u64>,
     /// Minutes until an idle tab sleeps. `None` keeps them awake.
@@ -101,6 +104,7 @@ impl Default for Settings {
             block_third_party_cookies: false,
             do_not_track: false,
             adblock: true,
+            adblock_allowlist: Vec::new(),
             today_archive_hours: Some(DEFAULT_TODAY_ARCHIVE),
             tab_sleep_minutes: Some(DEFAULT_TAB_SLEEP),
             space_sleep_minutes: Some(DEFAULT_SPACE_SLEEP),
@@ -161,6 +165,28 @@ fn languages_from(value: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
+fn normalize_allowlist(hosts: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut normalized: Vec<String> = hosts
+        .into_iter()
+        .filter_map(|host| gpui_cef::normalize_adblock_host(&host))
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized.truncate(MAX_ADBLOCK_ALLOWLIST);
+    normalized
+}
+
+fn allowlist_from(value: &Value) -> Option<Vec<String>> {
+    let list = value
+        .as_array()
+        .filter(|list| list.len() <= MAX_ADBLOCK_ALLOWLIST)?;
+    let raw: Option<Vec<String>> = list
+        .iter()
+        .map(|item| item.as_str().and_then(gpui_cef::normalize_adblock_host))
+        .collect();
+    raw.map(normalize_allowlist)
+}
+
 /// A choice from a short list, or null for never. `None` when it is neither.
 fn choice_from(value: &Value, choices: &[u64]) -> Option<Option<u64>> {
     match value {
@@ -211,6 +237,12 @@ impl Settings {
         );
         settings.do_not_track = boolean("do_not_track", settings.do_not_track);
         settings.adblock = boolean("adblock", settings.adblock);
+        if let Some(list) = value["adblock_allowlist"].as_array() {
+            settings.adblock_allowlist = normalize_allowlist(
+                list.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string)),
+            );
+        }
         if value.get("today_archive_hours").is_some() {
             if let Some(hours) = choice_from(&value["today_archive_hours"], TODAY_ARCHIVE_CHOICES) {
                 settings.today_archive_hours = hours;
@@ -263,6 +295,7 @@ impl Settings {
             "block_third_party_cookies": self.block_third_party_cookies,
             "do_not_track": self.do_not_track,
             "adblock": self.adblock,
+            "adblock_allowlist": self.adblock_allowlist,
             "today_archive_hours": self.today_archive_hours,
             "tab_sleep_minutes": self.tab_sleep_minutes,
             "space_sleep_minutes": self.space_sleep_minutes,
@@ -321,6 +354,10 @@ impl Settings {
             "block_third_party_cookies" => next.block_third_party_cookies = flag()?,
             "do_not_track" => next.do_not_track = flag()?,
             "adblock" => next.adblock = flag()?,
+            "adblock_allowlist" => {
+                next.adblock_allowlist = allowlist_from(value)
+                    .ok_or("Allowlisted sites must be hostnames like example.com")?;
+            }
             "today_archive_hours" => {
                 next.today_archive_hours =
                     choice_from(value, TODAY_ARCHIVE_CHOICES).ok_or_else(invalid)?;
@@ -436,6 +473,7 @@ pub fn current() -> Arc<Settings> {
 
 /// Puts settings in force and saves them.
 pub fn set(settings: Settings) {
+    gpui_cef::set_adblock_allowlist(settings.adblock_allowlist.iter().cloned());
     if let Some(path) = path() {
         if let Err(error) = write_to(&path, &settings) {
             log::warn!("could not save settings: {error}");
@@ -444,6 +482,27 @@ pub fn set(settings: Settings) {
     if let Ok(mut current) = CURRENT.write() {
         *current = Some(Arc::new(settings));
     }
+}
+
+/// Toggles `url_or_host` in the persistent adblock allowlist and syncs it to
+/// `gpui_cef`. Returns `(normalized_host, now_paused)`.
+pub fn toggle_adblock_site(url_or_host: &str) -> Option<(String, bool)> {
+    let host = gpui_cef::normalize_adblock_host(url_or_host)?;
+    let mut next = (*current()).clone();
+    let paused = if let Some(pos) = next.adblock_allowlist.iter().position(|h| h == &host) {
+        next.adblock_allowlist.remove(pos);
+        false
+    } else {
+        if next.adblock_allowlist.len() >= MAX_ADBLOCK_ALLOWLIST {
+            return None;
+        }
+        next.adblock_allowlist.push(host.clone());
+        next.adblock_allowlist.sort();
+        next.adblock_allowlist.dedup();
+        true
+    };
+    set(next);
+    Some((host, paused))
 }
 
 #[cfg(test)]
@@ -491,6 +550,7 @@ mod tests {
             block_third_party_cookies: true,
             do_not_track: true,
             adblock: true,
+            adblock_allowlist: vec!["example.com".into()],
             today_archive_hours: None,
             tab_sleep_minutes: Some(60),
             space_sleep_minutes: Some(30),
@@ -782,5 +842,35 @@ mod tests {
         assert!(!roundtrip.adblock);
 
         assert!(defaults.with_change("adblock", &json!("yes")).is_err());
+    }
+
+    #[test]
+    fn adblock_allowlist_normalizes_dedups_and_roundtrips() {
+        let defaults = Settings::default();
+        assert!(defaults.adblock_allowlist.is_empty());
+
+        let updated = defaults
+            .with_change(
+                "adblock_allowlist",
+                &json!([
+                    "https://www.Example.com/page",
+                    "example.com",
+                    "sub.alpha.org:8080"
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            updated.adblock_allowlist,
+            vec!["example.com".to_string(), "sub.alpha.org".to_string()]
+        );
+        let roundtrip = Settings::from_json(&updated.to_json());
+        assert_eq!(roundtrip.adblock_allowlist, updated.adblock_allowlist);
+
+        assert!(defaults
+            .with_change("adblock_allowlist", &json!(["bad host"]))
+            .is_err());
+        assert!(defaults
+            .with_change("adblock_allowlist", &json!("example.com"))
+            .is_err());
     }
 }

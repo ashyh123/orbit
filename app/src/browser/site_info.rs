@@ -23,16 +23,20 @@ const WIDTH: f32 = 320.;
 const ANCHOR_TOP: f32 = TITLEBAR_HEIGHT + 42.;
 const SECONDS_PER_DAY: i64 = 86_400;
 
-/// The popover is done with. `deactivated`: because something else was clicked,
-/// which keeps the keyboard.
-pub(super) struct Dismissed {
-    deactivated: bool,
+/// Events emitted by the site info popover.
+pub(super) enum SiteInfoEvent {
+    Dismissed { deactivated: bool },
+    ToggleSiteAdblock { host: String },
 }
 
 pub(super) struct SiteInfo {
     /// The site, if decisions can be kept for it.
     origin: Option<String>,
     host: String,
+    is_web: bool,
+    adblock_space_enabled: bool,
+    adblock_site_paused: bool,
+    adblock_page_blocked: u64,
     connection: Connection,
     certificate: Option<SiteCertificate>,
     permissions: Vec<SitePermission>,
@@ -42,7 +46,7 @@ pub(super) struct SiteInfo {
     _activation: Option<Subscription>,
 }
 
-impl EventEmitter<Dismissed> for SiteInfo {}
+impl EventEmitter<SiteInfoEvent> for SiteInfo {}
 
 /// How a page got here, as the user is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,13 +140,45 @@ fn format_date(seconds: i64) -> String {
     format!("{day} {} {year}", MONTHS[(month - 1) as usize])
 }
 
+fn is_web_url(url: &str) -> bool {
+    let (scheme, _) = url.split_once(':').unwrap_or_default();
+    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+        && gpui_cef::normalize_adblock_host(url).is_some()
+}
+
+fn adblock_status_text(
+    space_enabled: bool,
+    site_paused: bool,
+    page_blocked: u64,
+    host: &str,
+) -> String {
+    if !space_enabled {
+        "Off in this Space".to_string()
+    } else if site_paused {
+        format!("Paused on {host}")
+    } else {
+        format!("Adblock On · {page_blocked} blocked")
+    }
+}
+
 impl SiteInfo {
-    fn new(url: &str, security: Option<PageSecurity>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        url: &str,
+        security: Option<PageSecurity>,
+        adblock_space_enabled: bool,
+        adblock_site_paused: bool,
+        adblock_page_blocked: u64,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let origin = site_settings::origin_of(url);
         Self {
             permissions: site_settings::permissions(url),
             origin,
             host: display_host(url),
+            is_web: is_web_url(url),
+            adblock_space_enabled,
+            adblock_site_paused,
+            adblock_page_blocked,
             connection: connection(url, security.as_ref()),
             certificate: security.and_then(|security| security.certificate),
             anchor: point(px(10.), px(ANCHOR_TOP)),
@@ -165,7 +201,15 @@ impl SiteInfo {
 
     fn finish(&mut self, deactivated: bool, cx: &mut Context<Self>) {
         if !std::mem::replace(&mut self.done, true) {
-            cx.emit(Dismissed { deactivated });
+            cx.emit(SiteInfoEvent::Dismissed { deactivated });
+        }
+    }
+
+    fn toggle_site_adblock(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.done, true) {
+            cx.emit(SiteInfoEvent::ToggleSiteAdblock {
+                host: self.host.clone(),
+            });
         }
     }
 
@@ -327,6 +371,39 @@ impl Render for SiteInfo {
                     .child(divider())
                     .child(Self::render_certificate(certificate))
             })
+            .when(self.is_web, |panel| {
+                let status = adblock_status_text(
+                    self.adblock_space_enabled,
+                    self.adblock_site_paused,
+                    self.adblock_page_blocked,
+                    &self.host,
+                );
+                let action_label = if self.adblock_site_paused {
+                    "Resume on this site"
+                } else {
+                    "Pause on this site"
+                };
+                panel.child(divider()).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgba(colors().text_dim))
+                                .child(SharedString::from(status)),
+                        )
+                        .child(
+                            revoke_button("toggle-site-adblock", action_label).on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_site_adblock(cx)),
+                            ),
+                        ),
+                )
+            })
             .when(self.origin.is_some(), |panel| {
                 let empty = permissions.is_empty();
                 let several = permissions.len() > 1;
@@ -382,36 +459,69 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let url = self.active_tab().map(|tab| tab.url(cx));
+        let url_str = url.as_deref().unwrap_or_default();
         let security = self
             .active_webview()
             .and_then(|page| page.read(cx).page_security());
-        let icon_name = connection(&url.clone().unwrap_or_default(), security.as_ref()).icon;
-        if icon_name != "alert-triangle" {
+        let is_insecure = connection(url_str, security.as_ref()).icon == "alert-triangle";
+        let is_web = is_web_url(url_str);
+        if !is_insecure && !is_web {
             return None;
         }
-        // Part of the address pill: no tile of its own until the pointer is on
-        // it. Not `icon_button`: gpui panics when `hover` is set twice on one
-        // element.
         let enabled = url.is_some();
-        let tile = div()
-            .id("site-info")
-            .role(Role::Button)
-            .aria_label("Connection Not Secure")
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(26.))
-            .rounded(px(7.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(icon(
-                icon_name,
+        let paused = is_web && gpui_cef::is_adblock_host_allowlisted(url_str);
+        let space_enabled = self.effective_space_adblock(self.space().id);
+        let page_blocked = self
+            .active_webview()
+            .map(|page| page.read(cx).adblock_page_blocked_count())
+            .unwrap_or(0);
+        let show_count = !is_insecure && is_web && page_blocked > 0 && !paused && space_enabled;
+        let (icon_name, aria_label, icon_color) = if is_insecure {
+            (
+                "alert-triangle",
+                "Connection Not Secure",
                 if enabled {
                     rgba(colors().text_dim)
                 } else {
                     rgba(colors().text_faint)
                 },
-            ));
+            )
+        } else {
+            (
+                "adjustments-horizontal",
+                "Site Info",
+                if !enabled || paused || !space_enabled {
+                    rgba(colors().text_faint)
+                } else {
+                    rgba(colors().text_dim)
+                },
+            )
+        };
+        // Part of the address pill: no tile of its own until the pointer is on
+        // it. Not `icon_button`: gpui panics when `hover` is set twice on one
+        // element.
+        let tile = div()
+            .id("site-info")
+            .role(Role::Button)
+            .aria_label(aria_label)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .h(px(26.))
+            .when(show_count, |d| d.px_1p5().gap_1())
+            .when(!show_count, |d| d.w(px(26.)))
+            .rounded(px(7.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(icon(icon_name, icon_color))
+            .when(show_count, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(colors().text_dim))
+                        .child(SharedString::from(page_blocked.to_string())),
+                )
+            });
         Some(if enabled {
             tile.cursor_pointer()
                 .hover(|style| style.bg(rgba(colors().glass_active)))
@@ -425,6 +535,7 @@ impl BrowserWindow {
     }
 
     pub(super) fn open_site_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_hub(cx);
         self.close_site_info(cx);
         let Some(url) = self.active_tab().map(|tab| tab.url(cx)) else {
             return;
@@ -432,7 +543,22 @@ impl BrowserWindow {
         let security = self
             .active_webview()
             .and_then(|page| page.read(cx).page_security());
-        let info = cx.new(|cx| SiteInfo::new(&url, security, cx));
+        let adblock_space_enabled = self.effective_space_adblock(self.space().id);
+        let adblock_site_paused = gpui_cef::is_adblock_host_allowlisted(&url);
+        let adblock_page_blocked = self
+            .active_webview()
+            .map(|page| page.read(cx).adblock_page_blocked_count())
+            .unwrap_or(0);
+        let info = cx.new(|cx| {
+            SiteInfo::new(
+                &url,
+                security,
+                adblock_space_enabled,
+                adblock_site_paused,
+                adblock_page_blocked,
+                cx,
+            )
+        });
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(window.bounds())),
             titlebar: None,
@@ -457,21 +583,44 @@ impl BrowserWindow {
         });
         match opened {
             Ok(handle) => {
-                let dismissed = cx.subscribe_in(&info, window, |this, _, event, window, cx| {
-                    let Dismissed { deactivated } = event;
-                    this.close_site_info(cx);
-                    if !deactivated {
-                        window.activate_window();
-                        this.focus_page(window, cx);
-                    }
-                });
+                let dismissed =
+                    cx.subscribe_in(&info, window, |this, _, event, window, cx| match event {
+                        SiteInfoEvent::Dismissed { deactivated } => {
+                            this.close_site_info(cx);
+                            if !*deactivated {
+                                window.activate_window();
+                                this.focus_page(window, cx);
+                            }
+                        }
+                        SiteInfoEvent::ToggleSiteAdblock { host } => {
+                            this.close_site_info(cx);
+                            if let Some((normalized, paused)) =
+                                crate::settings::toggle_adblock_site(host)
+                            {
+                                if let Some(webview) = this.active_webview() {
+                                    webview.update(cx, |page, _| {
+                                        page.apply_adblock_cosmetic(!paused);
+                                        page.reload();
+                                    });
+                                }
+                                let msg = if paused {
+                                    format!("Adblock paused on {normalized}")
+                                } else {
+                                    format!("Adblock resumed on {normalized}")
+                                };
+                                this.show_toast(msg, cx);
+                            }
+                            window.activate_window();
+                            this.focus_page(window, cx);
+                        }
+                    });
                 self.page_ui.site_info = Some((handle, dismissed));
             }
             Err(error) => log::error!("could not open site info: {error}"),
         }
     }
 
-    fn close_site_info(&mut self, cx: &mut App) {
+    pub(super) fn close_site_info(&mut self, cx: &mut App) {
         if let Some((handle, _)) = self.page_ui.site_info.take() {
             close_overlay(handle.into(), cx);
         }
@@ -549,5 +698,28 @@ mod tests {
         assert_eq!(format_date(1_709_251_200), "1 Mar 2024");
         assert_eq!(format_date(4_102_444_800), "1 Jan 2100");
         assert_eq!(format_date(-86_400), "31 Dec 1969");
+    }
+
+    #[test]
+    fn web_url_and_adblock_status_text() {
+        assert!(is_web_url("https://example.com/path"));
+        assert!(is_web_url("http://news.example.org"));
+        assert!(!is_web_url("orbit://settings"));
+        assert!(!is_web_url("file:///tmp/index.html"));
+        assert!(!is_web_url("about:blank"));
+        assert!(!is_web_url(""));
+
+        assert_eq!(
+            adblock_status_text(false, false, 3, "example.com"),
+            "Off in this Space"
+        );
+        assert_eq!(
+            adblock_status_text(true, true, 3, "example.com"),
+            "Paused on example.com"
+        );
+        assert_eq!(
+            adblock_status_text(true, false, 5, "example.com"),
+            "Adblock On · 5 blocked"
+        );
     }
 }

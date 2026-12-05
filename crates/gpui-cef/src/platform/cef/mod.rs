@@ -13,7 +13,12 @@
 //!    run loop; see [`pump`] for why it cannot live on gpui's executor.
 
 mod adblock;
-pub use adblock::set_adblock_custom_rules_path;
+pub use adblock::{
+    cosmetic_css_for_url as adblock_cosmetic_css,
+    is_host_allowlisted as is_adblock_host_allowlisted,
+    normalize_allowlist_host as normalize_adblock_host, set_adblock_allowlist,
+    set_adblock_custom_rules_path,
+};
 pub mod capture;
 mod copy;
 pub mod devtools_ffi;
@@ -1554,6 +1559,27 @@ impl Webview {
     /// Number of network requests blocked by native adblocking for this webview.
     pub fn adblock_blocked_count(&self) -> u64 {
         self.shared.adblock_blocked_count()
+    }
+
+    /// Number of network requests blocked on the current main-frame page.
+    pub fn adblock_page_blocked_count(&self) -> u64 {
+        self.shared.adblock().page_blocked_count()
+    }
+
+    /// Injects or removes adblock cosmetic CSS on the active main frame.
+    pub fn apply_adblock_cosmetic(&self, enable: bool) {
+        let Some(frame) = self.browser.as_ref().and_then(|b| b.main_frame()) else {
+            return;
+        };
+        if enable {
+            let url = cef::CefStringUtf16::from(&frame.url()).to_string();
+            if let Some(css) = adblock::cosmetic_css_for_url(&url) {
+                let js = adblock::cosmetic_injection_js(&css);
+                frame.execute_java_script(Some(&js.as_str().into()), None, 0);
+                return;
+            }
+        }
+        frame.execute_java_script(Some(&adblock::COSMETIC_REMOVE_JS.into()), None, 0);
     }
 
     /// Runs an editing command (copy, paste, ...) on the focused frame.

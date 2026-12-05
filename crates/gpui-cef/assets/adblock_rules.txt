@@ -2287,3 +2287,14 @@
 /pcs/click*$third-party
 /aclk?sa=*$third-party
 /pagead/aclk*$third-party
+
+! === Cosmetic Element Hiding ===
+##ins.adsbygoogle
+##.adsbygoogle
+##div[id^="div-gpt-ad-"]
+##[data-google-query-id]
+##[data-ad-slot]
+##.gpt-ad
+##.ad-slot
+##.sponsored-ad
+##[id^="google_ads_iframe_"]

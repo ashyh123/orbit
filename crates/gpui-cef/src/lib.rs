@@ -50,7 +50,8 @@ pub use page::{
 };
 pub use panics::guard;
 pub use platform::{
-    engine_version, floats_videos, init, profile_ready, saves_passwords,
+    adblock_cosmetic_css, engine_version, floats_videos, init, is_adblock_host_allowlisted,
+    normalize_adblock_host, profile_ready, saves_passwords, set_adblock_allowlist,
     set_adblock_custom_rules_path, EphemeralStore, OsrFrameHandle, RendererBridge, Runtime,
     TakeOverOverlay, Webview,
 };

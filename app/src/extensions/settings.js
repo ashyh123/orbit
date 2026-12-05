@@ -42,6 +42,17 @@ const showKeywords = ({ keywords }) => {
   }));
 };
 
+const showAdblockAllowlist = ({ adblock_allowlist: allowlist = [] }) => {
+  element('adblock-allowlist-row').hidden = allowlist.length === 0;
+  element('adblock-allowlist').replaceChildren(...allowlist.map((host) => {
+    const row = orbit.node('p', 'note', `${host} `);
+    const remove = orbit.node('button', '', 'Remove');
+    remove.onclick = () => set('adblock_allowlist', allowlist.filter((other) => other !== host));
+    row.append(remove);
+    return row;
+  }));
+};
+
 // Links from other apps: which site opens in which space.
 const showRoutes = ({ link_routes: routes }, spaces) => {
   const names = new Map(spaces.map(({ id, name }) => [id, name || 'Untitled']));
@@ -183,6 +194,7 @@ orbit.listen((message) => {
   current = settings;
   showEngines(settings, choices.engines);
   showKeywords(settings);
+  showAdblockAllowlist(settings);
   showRoutes(settings, spaces ?? []);
   updateImportSpaces(spaces ?? []);
   showChoices(settings, choices);

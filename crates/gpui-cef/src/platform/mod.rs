@@ -4,9 +4,10 @@
 mod imp;
 
 pub use imp::{
-    capture::OsrFrameHandle, init, overlay::TakeOverOverlay, profile_ready,
-    renderer_bridge::RendererBridge, set_adblock_custom_rules_path, EphemeralStore, Runtime,
-    Webview,
+    adblock_cosmetic_css, capture::OsrFrameHandle, init, is_adblock_host_allowlisted,
+    normalize_adblock_host, overlay::TakeOverOverlay, profile_ready,
+    renderer_bridge::RendererBridge, set_adblock_allowlist, set_adblock_custom_rules_path,
+    EphemeralStore, Runtime, Webview,
 };
 
 pub mod devtools {

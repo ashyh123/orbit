@@ -451,18 +451,19 @@ wrap_resource_request_handler! {
             request: Option<&mut Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
-            if !self.adblock.is_enabled() {
-                return ReturnValue::CONTINUE;
-            }
             let Some(request) = request else {
                 return ReturnValue::CONTINUE;
             };
-            let url = text(&request.url());
-            if super::adblock::should_bypass(&url) {
-                return ReturnValue::CONTINUE;
-            }
             let resource_type = request.resource_type();
             if resource_type == ResourceType::MAIN_FRAME {
+                self.adblock.reset_page_blocked();
+                return ReturnValue::CONTINUE;
+            }
+            if !self.adblock.is_enabled() {
+                return ReturnValue::CONTINUE;
+            }
+            let url = text(&request.url());
+            if super::adblock::should_bypass(&url) {
                 return ReturnValue::CONTINUE;
             }
             let source_url = frame
@@ -470,6 +471,9 @@ wrap_resource_request_handler! {
                 .map(|f| text(&f.url()))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| text(&request.referrer_url()));
+            if super::adblock::is_host_allowlisted(&source_url) {
+                return ReturnValue::CONTINUE;
+            }
             let method = text(&request.method());
             let method = if method.is_empty() { "GET" } else { method.as_str() };
             let rtype = super::adblock::map_resource_type(resource_type);

@@ -1,10 +1,11 @@
 //! Native `adblock-rust` network request filtering for CEF's IO thread.
 
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, OnceLock,
+        Arc, OnceLock, RwLock,
     },
 };
 
@@ -30,6 +31,7 @@ const _: fn() = || {
 pub struct AdblockControl {
     enabled: AtomicBool,
     blocked_count: AtomicU64,
+    page_blocked_count: AtomicU64,
 }
 
 impl AdblockControl {
@@ -37,6 +39,7 @@ impl AdblockControl {
         Self {
             enabled: AtomicBool::new(enabled),
             blocked_count: AtomicU64::new(0),
+            page_blocked_count: AtomicU64::new(0),
         }
     }
 
@@ -52,12 +55,128 @@ impl AdblockControl {
         self.blocked_count.load(Ordering::Relaxed)
     }
 
+    pub fn page_blocked_count(&self) -> u64 {
+        self.page_blocked_count.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_page_blocked(&self) {
+        self.page_blocked_count.store(0, Ordering::Relaxed);
+    }
+
     pub fn increment_blocked(&self) {
         self.blocked_count.fetch_add(1, Ordering::Relaxed);
+        self.page_blocked_count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
+const MAX_COSMETIC_SELECTORS: usize = 512;
+
 static CUSTOM_RULES_PATH: OnceLock<PathBuf> = OnceLock::new();
+static ADBLOCK_ALLOWLIST: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+static GENERIC_COSMETIC_SELECTORS: OnceLock<Vec<String>> = OnceLock::new();
+
+pub const COSMETIC_REMOVE_JS: &str =
+    "(function(){var s=document.getElementById('__orbit_adblock_cosmetic');if(s)s.remove();})();";
+
+fn allowlist() -> &'static RwLock<HashSet<String>> {
+    ADBLOCK_ALLOWLIST.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+/// Normalizes a URL or bare host into a canonical lowercase host without
+/// scheme, userinfo, port, or leading `www.`.
+pub fn normalize_allowlist_host(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map_or(host_port, |end| &host_port[..=end])
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split(':').next().unwrap_or(host_port)
+    } else {
+        host_port
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let normalized = lower.strip_prefix("www.").unwrap_or(&lower);
+    if normalized.is_empty() || normalized.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(normalized.to_string())
+}
+
+/// Replaces the process-wide adblock per-site allowlist.
+pub fn set_adblock_allowlist(hosts: impl IntoIterator<Item = String>) {
+    let normalized: HashSet<String> = hosts
+        .into_iter()
+        .filter_map(|h| normalize_allowlist_host(&h))
+        .collect();
+    if let Ok(mut guard) = allowlist().write() {
+        *guard = normalized;
+    }
+}
+
+/// Returns `true` if `url_or_host` matches an allowlisted host or any of its
+/// parent domains (e.g. `sub.example.com` matches `example.com`).
+pub fn is_host_allowlisted(url_or_host: &str) -> bool {
+    let Some(host) = normalize_allowlist_host(url_or_host) else {
+        return false;
+    };
+    let Ok(guard) = allowlist().read() else {
+        return false;
+    };
+    if guard.is_empty() {
+        return false;
+    }
+    if guard.contains(&host) {
+        return true;
+    }
+    let mut rest = host.as_str();
+    while let Some((_, parent)) = rest.split_once('.') {
+        if guard.contains(parent) {
+            return true;
+        }
+        rest = parent;
+    }
+    false
+}
+
+fn sanitize_cosmetic_selector(selector: &str) -> Option<String> {
+    if selector.contains(['{', '}', '\0', '\r', '\n'])
+        || selector.to_ascii_lowercase().contains("</style>")
+    {
+        return None;
+    }
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_generic_cosmetic_selectors(
+    rules: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    for raw_line in rules.lines() {
+        let line = raw_line.trim();
+        if let Some(selector) = line.strip_prefix("##") {
+            if let Some(clean) = sanitize_cosmetic_selector(selector) {
+                if seen.insert(clean.clone()) {
+                    out.push(clean);
+                }
+            }
+        }
+    }
+}
 
 /// Registers an optional local filter-list file (e.g. `<profile>/adblock-rules.txt`)
 /// to merge with the bundled ruleset when the global adblock engine initializes.
@@ -84,9 +203,81 @@ fn global_engine() -> &'static Arc<Engine> {
         let custom = CUSTOM_RULES_PATH
             .get()
             .and_then(|path| std::fs::read_to_string(path).ok());
+        let _ = GENERIC_COSMETIC_SELECTORS.get_or_init(|| {
+            let mut seen = HashSet::new();
+            let mut selectors = Vec::new();
+            parse_generic_cosmetic_selectors(BUNDLED_RULES, &mut seen, &mut selectors);
+            if let Some(extra) = custom.as_deref() {
+                parse_generic_cosmetic_selectors(extra, &mut seen, &mut selectors);
+            }
+            selectors
+        });
         let set = build_filter_set(BUNDLED_RULES, custom.as_deref());
         Arc::new(Engine::new_with_filter_set(set))
     })
+}
+
+fn generic_cosmetic_selectors() -> &'static [String] {
+    let _ = global_engine();
+    GENERIC_COSMETIC_SELECTORS
+        .get()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Returns cosmetic element-hiding CSS for `url`, or `None` when bypassed,
+/// allowlisted, or no selectors apply.
+pub fn cosmetic_css_for_url(url: &str) -> Option<String> {
+    if should_bypass(url) || is_host_allowlisted(url) {
+        return None;
+    }
+    let res = global_engine().url_cosmetic_resources(url);
+    let mut seen = HashSet::new();
+    let mut selectors = Vec::new();
+
+    for raw in &res.hide_selectors {
+        if res.exceptions.contains(raw) {
+            continue;
+        }
+        if let Some(clean) = sanitize_cosmetic_selector(raw) {
+            if seen.insert(clean.clone()) {
+                selectors.push(clean);
+                if selectors.len() >= MAX_COSMETIC_SELECTORS {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !res.generichide && selectors.len() < MAX_COSMETIC_SELECTORS {
+        for generic in generic_cosmetic_selectors() {
+            if res.exceptions.contains(generic) {
+                continue;
+            }
+            if seen.insert(generic.clone()) {
+                selectors.push(generic.clone());
+                if selectors.len() >= MAX_COSMETIC_SELECTORS {
+                    break;
+                }
+            }
+        }
+    }
+
+    if selectors.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} {{ display: none !important; }}",
+        selectors.join(", ")
+    ))
+}
+
+/// Builds an idempotent JS snippet that injects `css` into `<style id="__orbit_adblock_cosmetic">`.
+pub fn cosmetic_injection_js(css: &str) -> String {
+    let css_literal = serde_json::to_string(css).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "(function(){{var id='__orbit_adblock_cosmetic';var s=document.getElementById(id);if(!s){{s=document.createElement('style');s.id=id;var p=document.head||document.documentElement;if(p)p.appendChild(s);}}s.textContent={css_literal};}})();"
+    )
 }
 
 /// Returns `true` for internal schemes and loopback hosts that must never be
@@ -541,5 +732,85 @@ mod tests {
         )
         .unwrap();
         assert!(engine.check_network_request(&bundled_req).should_block());
+    }
+
+    static ALLOWLIST_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn adblock_control_tracks_and_resets_page_blocked_count() {
+        let control = AdblockControl::new(true);
+        assert_eq!(control.page_blocked_count(), 0);
+        control.increment_blocked();
+        control.increment_blocked();
+        assert_eq!(control.blocked_count(), 2);
+        assert_eq!(control.page_blocked_count(), 2);
+        control.reset_page_blocked();
+        assert_eq!(control.page_blocked_count(), 0);
+        assert_eq!(control.blocked_count(), 2);
+    }
+
+    #[test]
+    fn normalize_allowlist_host_strips_url_parts_and_rejects_invalid() {
+        assert_eq!(
+            normalize_allowlist_host("https://user:pass@www.Example.COM:8443/path?a=1#h"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            normalize_allowlist_host("www.sub.example.com"),
+            Some("sub.example.com".to_string())
+        );
+        assert_eq!(normalize_allowlist_host(""), None);
+        assert_eq!(normalize_allowlist_host("   "), None);
+        assert_eq!(normalize_allowlist_host("bad host.com"), None);
+        assert_eq!(normalize_allowlist_host("https://"), None);
+    }
+
+    #[test]
+    fn allowlist_matches_exact_and_parent_domains() {
+        let _guard = ALLOWLIST_TEST_LOCK.lock().unwrap();
+        set_adblock_allowlist(["https://www.Example.com/foo".to_string()]);
+        assert!(is_host_allowlisted("example.com"));
+        assert!(is_host_allowlisted("https://sub.example.com/article"));
+        assert!(!is_host_allowlisted("notexample.com"));
+        set_adblock_allowlist(std::iter::empty());
+    }
+
+    #[test]
+    fn cosmetic_css_respects_bypass_allowlist_and_sanitization() {
+        let _guard = ALLOWLIST_TEST_LOCK.lock().unwrap();
+        set_adblock_allowlist(std::iter::empty());
+
+        assert_eq!(cosmetic_css_for_url("orbit://settings"), None);
+        assert_eq!(cosmetic_css_for_url("http://localhost:3000/"), None);
+
+        let css = cosmetic_css_for_url("https://news.example.com/story")
+            .expect("expected cosmetic CSS for normal https page");
+        assert!(css.contains(".adsbygoogle"));
+        assert!(css.ends_with(" { display: none !important; }"));
+
+        set_adblock_allowlist(["example.com".to_string()]);
+        assert_eq!(cosmetic_css_for_url("https://news.example.com/story"), None);
+        set_adblock_allowlist(std::iter::empty());
+
+        assert_eq!(
+            sanitize_cosmetic_selector(".ok[data-ad]"),
+            Some(".ok[data-ad]".to_string())
+        );
+        assert_eq!(sanitize_cosmetic_selector(".bad{color:red}"), None);
+        assert_eq!(sanitize_cosmetic_selector(".bad</STYLE>"), None);
+        assert_eq!(sanitize_cosmetic_selector(".bad\0"), None);
+        assert_eq!(sanitize_cosmetic_selector(".bad\n"), None);
+        assert_eq!(sanitize_cosmetic_selector(".bad\r"), None);
+    }
+
+    #[test]
+    fn cosmetic_injection_and_removal_js_are_safe() {
+        let js = cosmetic_injection_js(".adsbygoogle { display: none !important; }");
+        assert!(js.contains("__orbit_adblock_cosmetic"));
+        assert!(js.contains("createElement('style')"));
+        assert!(js.contains("s.textContent="));
+        assert!(!js.contains("innerHTML"));
+        assert!(COSMETIC_REMOVE_JS.contains("__orbit_adblock_cosmetic"));
+        assert!(COSMETIC_REMOVE_JS.contains("remove()"));
     }
 }

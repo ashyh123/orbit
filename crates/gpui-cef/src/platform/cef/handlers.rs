@@ -759,10 +759,19 @@ wrap_load_handler! {
         fn on_load_end(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut cef::Frame>,
+            frame: Option<&mut cef::Frame>,
             _http_status_code: ::std::os::raw::c_int,
         ) {
             self.state.shared.renderer_bridge().bump_dirty();
+            if let Some(frame) = frame {
+                if frame.is_main() != 0 && self.state.shared.adblock().is_enabled() {
+                    let url = cef::CefStringUtf16::from(&frame.url()).to_string();
+                    if let Some(css) = super::adblock::cosmetic_css_for_url(&url) {
+                        let js = super::adblock::cosmetic_injection_js(&css);
+                        frame.execute_java_script(Some(&js.as_str().into()), None, 0);
+                    }
+                }
+            }
         }
 
         fn on_load_error(
