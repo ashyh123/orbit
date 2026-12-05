@@ -8,17 +8,12 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    io::Write,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex, RwLock,
+        mpsc, Arc, Mutex, OnceLock, RwLock,
     },
-    time::{Instant, SystemTime},
+    time::Instant,
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use futures::channel::mpsc::UnboundedSender;
 use gpui_cef::{devtools::DevToolsFfi, RendererBridge};
@@ -119,37 +114,43 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Persistent worker pool and connection table for zero-GPUI-hop tool dispatch.
+/// Lazy worker pool and connection table for zero-GPUI-hop tool dispatch.
 pub(crate) struct FastRouter {
-    tx: Mutex<mpsc::Sender<FastJob>>,
+    pool: OnceLock<Mutex<mpsc::Sender<FastJob>>>,
     conns: RwLock<HashMap<u64, Arc<FastConn>>>,
     touch_tx: Option<UnboundedSender<u64>>,
 }
 
 impl FastRouter {
-    /// Creates a `FastRouter` with a persistent 4-thread worker pool.
+    /// Creates a `FastRouter` whose 4-thread worker pool is spawned lazily on first dispatch.
     pub(crate) fn new(touch_tx: Option<UnboundedSender<u64>>) -> Arc<Self> {
-        let (tx, rx) = mpsc::channel::<FastJob>();
-        let rx = Arc::new(Mutex::new(rx));
-        for idx in 0..WORKER_COUNT {
-            let rx = Arc::clone(&rx);
-            let _ = std::thread::Builder::new()
-                .name(format!("agent-fast-{idx}"))
-                .spawn(move || loop {
-                    let job = {
-                        let guard = lock_mutex(&rx);
-                        guard.recv()
-                    };
-                    match job {
-                        Ok(job) => job(),
-                        Err(_) => return,
-                    }
-                });
-        }
         Arc::new(Self {
-            tx: Mutex::new(tx),
+            pool: OnceLock::new(),
             conns: RwLock::new(HashMap::new()),
             touch_tx,
+        })
+    }
+
+    fn sender(&self) -> &Mutex<mpsc::Sender<FastJob>> {
+        self.pool.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<FastJob>();
+            let rx = Arc::new(Mutex::new(rx));
+            for idx in 0..WORKER_COUNT {
+                let rx = Arc::clone(&rx);
+                let _ = std::thread::Builder::new()
+                    .name(format!("agent-fast-{idx}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let guard = lock_mutex(&rx);
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => return,
+                        }
+                    });
+            }
+            Mutex::new(tx)
         })
     }
 
@@ -397,7 +398,7 @@ impl FastRouter {
             );
         });
 
-        let send_res = lock_mutex(&self.tx).send(job);
+        let send_res = lock_mutex(self.sender()).send(job);
         if send_res.is_err() {
             return false;
         }
@@ -509,40 +510,17 @@ fn write_audit_off_main(
     };
     let agent = read_rwlock(&conn.agent_name).clone();
     let space = read_rwlock(&conn.space_name).clone();
-    let (ts, ts_ms) = audit::format_utc_rfc3339(SystemTime::now());
-    let entry = json!({
-        "ts": ts,
-        "ts_ms": ts_ms,
-        "conn": connection,
-        "agent": agent,
-        "tool": tool,
-        "space": space,
-        "ok": outcome.is_ok(),
-        "error_code": outcome.as_ref().err().map(|e| e.code.to_string()),
-        "ms": u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "params": audit::redact_params(tool, params),
-    });
-    let Ok(line) = serde_json::to_string(&entry) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        if fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    let existed = path.exists();
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let Ok(mut file) = options.open(&path) else {
-        return;
-    };
-    #[cfg(unix)]
-    if !existed {
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    let _ = writeln!(file, "{line}");
+    audit::record_entry(
+        Some(path),
+        connection,
+        agent,
+        tool.to_string(),
+        space,
+        outcome.is_ok(),
+        outcome.as_ref().err().map(|e| e.code.to_string()),
+        u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+        params,
+    );
 }
 
 fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -698,5 +676,35 @@ mod tests {
             &json!({ "for": "watch", "conditions": [{ "kind": "network", "value": "/api" }] })
         ));
         assert!(!is_hot_path_request("network", &json!({ "action": "har" })));
+    }
+
+    #[test]
+    fn fast_router_starts_without_spawning_workers() {
+        let router = FastRouter::new(None);
+        assert!(router.pool.get().is_none());
+    }
+
+    #[test]
+    fn fast_router_spawns_workers_lazily_on_first_job() {
+        let router = FastRouter::new(None);
+        assert!(router.pool.get().is_none());
+
+        let (done_tx, done_rx) = mpsc::channel();
+        lock_mutex(router.sender())
+            .send(Box::new(move || {
+                let name = std::thread::current()
+                    .name()
+                    .unwrap_or_default()
+                    .to_string();
+                let _ = done_tx.send(name);
+            }))
+            .unwrap();
+
+        assert!(router.pool.get().is_some());
+        let thread_name = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            thread_name.starts_with("agent-fast-"),
+            "expected agent-fast-* thread, got {thread_name}"
+        );
     }
 }

@@ -48,6 +48,7 @@ mod extensions;
 mod external;
 mod folders;
 mod fullscreen;
+mod hub;
 mod idle;
 mod import;
 mod links;
@@ -3657,7 +3658,8 @@ impl BrowserWindow {
                     .items_center()
                     .gap(px(6.))
                     .child(self.render_extensions_button(cx))
-                    .child(spaces_overview_button),
+                    .child(spaces_overview_button)
+                    .child(self.render_hub_button(cx)),
             )
     }
 
@@ -5607,6 +5609,9 @@ impl BrowserWindow {
             .on_action(
                 cx.listener(|this, _: &InstallUblockLite, _, cx| this.install_ublock_lite(cx)),
             )
+            .on_action(cx.listener(|this, _: &ShowAgentActivity, window, cx| {
+                this.open_hub_tab(hub::HubTab::Agents, window, cx);
+            }))
             .map(|root| Self::on_chrome_actions(root, cx))
             .map(|root| Self::on_page_actions(root, cx))
             })

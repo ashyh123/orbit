@@ -1,11 +1,15 @@
 //! Local append-only JSONL audit log for agent tool calls.
 
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,6 +26,10 @@ use super::Agents;
 pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_PARAMS_BYTES: usize = 2048;
 const REDACTED: &str = "[redacted]";
+const RECENT_ACTIVITY_CAP: usize = 200;
+const TARGET_SUMMARY_MAX_CHARS: usize = 64;
+const TAIL_WARM_MAX_BYTES: u64 = 32 * 1024;
+const TAIL_WARM_MAX_LINES: usize = 30;
 
 const SENSITIVE_KEY_PARTS: &[&str] = &[
     "password",
@@ -39,6 +47,24 @@ const SENSITIVE_KEY_PARTS: &[&str] = &[
 
 static AUDIT_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static AUDIT_WRITER: Mutex<Option<CachedAuditFile>> = Mutex::new(None);
+static RECENT_ACTIVITY: Mutex<VecDeque<ActivityEntry>> = Mutex::new(VecDeque::new());
+static ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(0);
+static WARMED_FROM_DISK: AtomicBool = AtomicBool::new(false);
+
+/// One recent agent tool call stored in the in-memory activity ring buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityEntry {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub conn: u64,
+    pub agent: String,
+    pub tool: String,
+    pub space: Option<String>,
+    pub target: Option<String>,
+    pub ok: bool,
+    pub error_code: Option<String>,
+    pub ms: u64,
+}
 
 struct CachedAuditFile {
     path: PathBuf,
@@ -105,26 +131,277 @@ pub(crate) fn prepare(
     })
 }
 
-/// Redacts, serializes, and appends a prepared audit record using a cached file handle.
-pub(crate) fn write_prepared(rec: PreparedAudit) {
+/// Extracts a compact, safe target summary from already-redacted tool params.
+pub fn summarize_target(_tool: &str, redacted_params: &Value) -> Option<String> {
+    let obj = redacted_params.as_object()?;
+    if let Some(url) = obj.get("url").and_then(Value::as_str).map(str::trim) {
+        if !url.is_empty() {
+            let summary = if let Some((_, rest)) = url.split_once("://") {
+                let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
+                without_query.trim_end_matches('/')
+            } else {
+                url.split(['?', '#']).next().unwrap_or(url)
+            };
+            if !summary.is_empty() {
+                return Some(truncate_chars(summary, TARGET_SUMMARY_MAX_CHARS));
+            }
+        }
+    }
+
+    for key in ["ref", "locator", "selector", "action", "task_id"] {
+        if let Some(val) = obj.get(key) {
+            let raw = match val {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            if let Some(text) = raw {
+                return Some(truncate_chars(&text, TARGET_SUMMARY_MAX_CHARS));
+            }
+        }
+    }
+
+    None
+}
+
+/// Returns the monotonic sequence number of the latest recorded activity change.
+pub fn activity_seq() -> u64 {
+    ACTIVITY_SEQ.load(Ordering::Relaxed)
+}
+
+/// Clears the in-memory recent activity ring buffer and bumps the sequence counter.
+pub fn clear_recent_activity() {
+    WARMED_FROM_DISK.store(true, Ordering::Relaxed);
+    {
+        let mut ring = RECENT_ACTIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ring.clear();
+    }
+    ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns up to `limit` most recent activity entries (newest first), optionally filtered by space label.
+pub fn recent_activity(limit: usize, space_filter: Option<&str>) -> Vec<ActivityEntry> {
+    maybe_warm_from_disk();
+    if limit == 0 {
+        return Vec::new();
+    }
+    let ring = RECENT_ACTIVITY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ring.iter()
+        .rev()
+        .filter(|entry| space_filter.is_none_or(|space| entry.space.as_deref() == Some(space)))
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
+/// Returns the most recent activity entry for `space`, if any.
+pub fn latest_for_space(space: &str) -> Option<ActivityEntry> {
+    maybe_warm_from_disk();
+    let ring = RECENT_ACTIVITY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ring.iter()
+        .rev()
+        .find(|entry| entry.space.as_deref() == Some(space))
+        .cloned()
+}
+
+fn push_activity_entry(ring: &mut VecDeque<ActivityEntry>, entry: ActivityEntry) {
+    if ring.len() >= RECENT_ACTIVITY_CAP {
+        ring.pop_front();
+    }
+    ring.push_back(entry);
+}
+
+fn maybe_warm_from_disk() {
+    if WARMED_FROM_DISK
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    {
+        let ring = RECENT_ACTIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !ring.is_empty() {
+            return;
+        }
+    }
+    let Some(path) = log_path() else {
+        return;
+    };
+    let entries = parse_tail_entries_from_path(&path, TAIL_WARM_MAX_BYTES, TAIL_WARM_MAX_LINES);
+    if entries.is_empty() {
+        return;
+    }
+    let mut ring = RECENT_ACTIVITY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if ring.is_empty() {
+        for mut entry in entries {
+            entry.seq = ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            push_activity_entry(&mut ring, entry);
+        }
+    }
+}
+
+fn parse_tail_entries_from_path(
+    path: &Path,
+    max_bytes: u64,
+    max_lines: usize,
+) -> Vec<ActivityEntry> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    if len == 0 || max_bytes == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let start = len.saturating_sub(max_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0 {
+        if let Some(pos) = text.find('\n') {
+            text.drain(..=pos);
+        } else {
+            return Vec::new();
+        }
+    }
+    let mut selected: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(max_lines)
+        .collect();
+    selected.reverse();
+
+    selected
+        .into_iter()
+        .filter_map(|line| {
+            let val: Value = serde_json::from_str(line).ok()?;
+            let obj = val.as_object()?;
+            let tool = obj.get("tool")?.as_str()?.to_string();
+            let ts_ms = obj.get("ts_ms").and_then(Value::as_u64).unwrap_or(0);
+            let conn = obj.get("conn").and_then(Value::as_u64).unwrap_or(0);
+            let agent = obj
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let space = obj
+                .get("space")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let ok = obj.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let error_code = obj
+                .get("error_code")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let ms = obj.get("ms").and_then(Value::as_u64).unwrap_or(0);
+            let target = obj
+                .get("params")
+                .and_then(|params| summarize_target(&tool, params));
+            Some(ActivityEntry {
+                seq: 0,
+                ts_ms,
+                conn,
+                agent,
+                tool,
+                space,
+                target,
+                ok,
+                error_code,
+                ms,
+            })
+        })
+        .collect()
+}
+
+/// Redacts, records in the in-memory activity ring buffer, and appends a JSONL entry to `path`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_entry(
+    path: Option<PathBuf>,
+    connection: u64,
+    agent: Option<String>,
+    tool: String,
+    space: Option<String>,
+    ok: bool,
+    error_code: Option<String>,
+    ms: u64,
+    params: &Value,
+) {
     let (ts, ts_ms) = format_utc_rfc3339(SystemTime::now());
+    let redacted = redact_params(&tool, params);
+    let target = summarize_target(&tool, &redacted);
+    let seq = ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+
+    {
+        let mut ring = RECENT_ACTIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        push_activity_entry(
+            &mut ring,
+            ActivityEntry {
+                seq,
+                ts_ms,
+                conn: connection,
+                agent: agent.clone().unwrap_or_default(),
+                tool: tool.clone(),
+                space: space.clone(),
+                target,
+                ok,
+                error_code: error_code.clone(),
+                ms,
+            },
+        );
+    }
+
+    let Some(path) = path else {
+        return;
+    };
+
     let entry = json!({
         "ts": ts,
         "ts_ms": ts_ms,
-        "conn": rec.connection,
-        "agent": rec.agent,
-        "tool": rec.tool,
-        "space": rec.space,
-        "ok": rec.ok,
-        "error_code": rec.error_code,
-        "ms": rec.ms,
-        "params": redact_params(&rec.tool, &rec.params),
+        "conn": connection,
+        "agent": agent,
+        "tool": tool,
+        "space": space,
+        "ok": ok,
+        "error_code": error_code,
+        "ms": ms,
+        "params": redacted,
     });
 
     let Ok(line) = serde_json::to_string(&entry) else {
         return;
     };
 
+    append_jsonl_line(path, &line);
+}
+
+fn append_jsonl_line(path: PathBuf, line: &str) {
     let _guard = AUDIT_WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -133,7 +410,7 @@ pub(crate) fn write_prepared(rec: PreparedAudit) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     if let Some(cached) = writer.as_mut() {
-        if cached.path == rec.path
+        if cached.path == path
             && cached.bytes < DEFAULT_MAX_BYTES
             && writeln!(cached.file, "{line}").is_ok()
         {
@@ -143,38 +420,49 @@ pub(crate) fn write_prepared(rec: PreparedAudit) {
         *writer = None;
     }
 
-    if let Some(parent) = rec.path.parent() {
+    if let Some(parent) = path.parent() {
         if fs::create_dir_all(parent).is_err() {
             return;
         }
     }
-    if rotate_if_needed(&rec.path, DEFAULT_MAX_BYTES).is_err() {
+    if rotate_if_needed(&path, DEFAULT_MAX_BYTES).is_err() {
         return;
     }
 
-    let existed = rec.path.exists();
+    let existed = path.exists();
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     options.mode(0o600);
 
-    let Ok(mut file) = options.open(&rec.path) else {
+    let Ok(mut file) = options.open(&path) else {
         return;
     };
     #[cfg(unix)]
     if !existed {
-        let _ = fs::set_permissions(&rec.path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     }
 
     if writeln!(file, "{line}").is_err() {
         return;
     }
     let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-    *writer = Some(CachedAuditFile {
-        path: rec.path,
-        file,
-        bytes,
-    });
+    *writer = Some(CachedAuditFile { path, file, bytes });
+}
+
+/// Redacts, serializes, and appends a prepared audit record using a cached file handle.
+pub(crate) fn write_prepared(rec: PreparedAudit) {
+    record_entry(
+        Some(rec.path),
+        rec.connection,
+        rec.agent,
+        rec.tool,
+        rec.space,
+        rec.ok,
+        rec.error_code,
+        rec.ms,
+        &rec.params,
+    );
 }
 
 /// Formats `time` as UTC RFC3339 with millisecond precision and returns `(iso, epoch_ms)`.
@@ -530,5 +818,138 @@ mod tests {
         assert!(active.contains("\"seq\":3"));
         assert!(r1.contains("\"seq\":2"));
         assert!(r2.contains("\"seq\":1"));
+    }
+
+    #[test]
+    fn summarize_target_extracts_url_host_path_and_handles_redacted_params() {
+        let redacted_nav = redact_params(
+            "navigate",
+            &json!({
+                "url": "https://example.com/docs/intro?token=secret#top",
+                "password": "hunter2"
+            }),
+        );
+        assert_eq!(
+            summarize_target("navigate", &redacted_nav).as_deref(),
+            Some("example.com/docs/intro")
+        );
+
+        let redacted_click = redact_params("click", &json!({ "ref": "e14", "secret": "s" }));
+        assert_eq!(
+            summarize_target("click", &redacted_click).as_deref(),
+            Some("e14")
+        );
+
+        let redacted_secret_only = redact_params("fill", &json!({ "password": "secret" }));
+        assert_eq!(summarize_target("fill", &redacted_secret_only), None);
+
+        let long_locator = "x".repeat(80);
+        let redacted_long = redact_params("click", &json!({ "locator": long_locator }));
+        let summary = summarize_target("click", &redacted_long).expect("truncated summary");
+        assert_eq!(summary.chars().count(), TARGET_SUMMARY_MAX_CHARS + 1);
+        assert!(summary.ends_with('…'));
+    }
+
+    #[test]
+    fn ring_buffer_caps_at_200_entries() {
+        let mut ring = VecDeque::new();
+        for i in 1..=250u64 {
+            push_activity_entry(
+                &mut ring,
+                ActivityEntry {
+                    seq: i,
+                    ts_ms: i * 10,
+                    conn: 1,
+                    agent: "a".to_string(),
+                    tool: "click".to_string(),
+                    space: Some("Work".to_string()),
+                    target: Some(format!("e{i}")),
+                    ok: true,
+                    error_code: None,
+                    ms: 2,
+                },
+            );
+        }
+        assert_eq!(ring.len(), RECENT_ACTIVITY_CAP);
+        assert_eq!(ring.front().map(|e| e.seq), Some(51));
+        assert_eq!(ring.back().map(|e| e.seq), Some(250));
+    }
+
+    #[test]
+    fn recent_activity_filters_by_space_and_clears() {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_recent_activity();
+
+        let seq_before = activity_seq();
+        record_entry(
+            None,
+            1,
+            Some("bot".to_string()),
+            "navigate".to_string(),
+            Some("SpaceA".to_string()),
+            true,
+            None,
+            12,
+            &json!({ "url": "https://a.test/home" }),
+        );
+        record_entry(
+            None,
+            2,
+            Some("bot".to_string()),
+            "click".to_string(),
+            Some("SpaceB".to_string()),
+            false,
+            Some("NOT_FOUND".to_string()),
+            4,
+            &json!({ "ref": "e9" }),
+        );
+        assert!(activity_seq() >= seq_before + 2);
+
+        let a_only = recent_activity(10, Some("SpaceA"));
+        assert_eq!(a_only.len(), 1);
+        assert_eq!(a_only[0].tool, "navigate");
+        assert_eq!(a_only[0].target.as_deref(), Some("a.test/home"));
+
+        let latest_b = latest_for_space("SpaceB").expect("latest SpaceB");
+        assert_eq!(latest_b.tool, "click");
+        assert!(!latest_b.ok);
+        assert_eq!(latest_b.error_code.as_deref(), Some("NOT_FOUND"));
+
+        clear_recent_activity();
+        assert!(recent_activity(10, None).is_empty());
+    }
+
+    #[test]
+    fn lazy_tail_parse_reads_last_32k_and_up_to_30_lines() {
+        let dir = TempDir::new("orbit-audit-tail-test");
+        let log_path = dir.path.join("agent-audit.jsonl");
+
+        let mut content = String::new();
+        for i in 1..=50u64 {
+            let line = serde_json::to_string(&json!({
+                "ts": "2026-01-01T00:00:00.000Z",
+                "ts_ms": 1_000 + i,
+                "conn": 7,
+                "agent": "runner",
+                "tool": "click",
+                "space": "Task",
+                "ok": i % 2 == 0,
+                "error_code": if i % 2 == 0 { Value::Null } else { Value::String("ERR".into()) },
+                "ms": i,
+                "params": { "ref": format!("e{i}"), "pad": "p".repeat(1200) }
+            }))
+            .unwrap();
+            content.push_str(&line);
+            content.push('\n');
+        }
+        fs::write(&log_path, content).unwrap();
+
+        let parsed =
+            parse_tail_entries_from_path(&log_path, TAIL_WARM_MAX_BYTES, TAIL_WARM_MAX_LINES);
+        assert!(!parsed.is_empty());
+        assert!(parsed.len() <= TAIL_WARM_MAX_LINES);
+        assert_eq!(parsed.last().and_then(|e| e.target.as_deref()), Some("e50"));
+        assert_eq!(parsed.last().map(|e| e.ms), Some(50));
     }
 }
