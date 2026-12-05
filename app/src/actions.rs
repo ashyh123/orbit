@@ -86,6 +86,7 @@ actions!(
         ShowImport,
         ShowHistory,
         ShowDownloads,
+        ShowAgentActivity,
         ShowPasswords,
         ShowSiteInfo,
         ManageExtensions,
@@ -336,6 +337,12 @@ commands![
     ),
     ("History", "visited", "history", ShowHistory),
     ("Downloads", "files", "download", ShowDownloads),
+    (
+        "Agent Activity",
+        "audit log calls",
+        "code",
+        ShowAgentActivity
+    ),
     (
         "Passwords",
         "saved logins sign-ins password manager",

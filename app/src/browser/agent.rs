@@ -134,8 +134,29 @@ impl AgentMark {
         !self.borrowed
     }
 
-    fn is_borrowed(&self) -> bool {
+    pub(super) fn is_borrowed(&self) -> bool {
         self.borrowed
+    }
+
+    pub(super) fn hub_summary(&self) -> (String, &'static str, u32, bool, bool) {
+        let agent_name = if self.name.trim().is_empty() {
+            "Agent".to_string()
+        } else {
+            self.name.to_string()
+        };
+        let (state_label, state_color) = match self.state {
+            AgentState::Working => ("Working", AGENT_AURORA_A),
+            AgentState::TakenOver if self.needs_user => ("Needs Input", AGENT_WAIT),
+            AgentState::TakenOver => ("Paused", AGENT_WAIT),
+            AgentState::Finished => ("Finished", crate::style::colors().text_faint),
+        };
+        (
+            agent_name,
+            state_label,
+            state_color,
+            self.state == AgentState::TakenOver,
+            self.needs_user,
+        )
     }
 }
 
@@ -321,7 +342,7 @@ impl SpaceControl {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AgentState {
+pub(super) enum AgentState {
     /// Connected, and free to act.
     Working,
     /// The person has taken the window over, with the button or Esc, and is
@@ -2214,6 +2235,70 @@ impl BrowserWindow {
         }
     }
 
+    /// Toggles pause (`Working` <-> `TakenOver`) for a specific agent-controlled `space_id`.
+    pub(super) fn toggle_agent_pause_for_space(&mut self, space_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.space_index_of(space_id) else {
+            return;
+        };
+        let is_working = self.spaces[idx]
+            .control
+            .as_ref()
+            .is_some_and(|c| c.mark.state == AgentState::Working);
+        if is_working {
+            if let Some(control) = self.spaces[idx].control.as_mut() {
+                control.mark.set_state(AgentState::TakenOver);
+                control.mark.needs_user = false;
+                control.mark.doing = SharedString::default();
+                control.mark.cursor = None;
+                if let Some(overlay) = control.mark.overlay.as_ref() {
+                    overlay.set_intent("", control.mark.color >> 8, true);
+                    overlay.set_input_shield(false);
+                }
+                cx.notify();
+            }
+        } else {
+            let guard_input = should_guard_agent_input_decision(
+                true,
+                crate::settings::current().agents_quiet,
+                self.active_tab_is_user_tab(),
+            );
+            if let Some(control) = self.spaces[idx].control.as_mut() {
+                if control.mark.state == AgentState::TakenOver {
+                    control.mark.set_state(AgentState::Working);
+                    control.mark.needs_user = false;
+                    control.mark.doing = SharedString::default();
+                    if let Some(overlay) = control.mark.overlay.as_ref() {
+                        overlay.set_intent("", control.mark.color >> 8, false);
+                        overlay.set_input_shield(guard_input);
+                    }
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Stops agent control over `space_id` from the Hub Agents tab.
+    pub(super) fn stop_agent_space_from_hub(
+        &mut self,
+        space_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.space_index_of(space_id) else {
+            return;
+        };
+        let created_for_task = self.spaces[idx]
+            .control
+            .as_ref()
+            .is_some_and(|c| c.created_for_task);
+        let keep = if created_for_task {
+            Keep::None
+        } else {
+            Keep::All
+        };
+        self.finish_agent_space(space_id, keep, true, window, cx);
+    }
+
     /// Dev-verify helper: resumes a handed-off agent Space (by `space_id` or the
     /// first `TakenOver` Space in this window) as if the person clicked `交给 Agent`.
     pub(crate) fn dev_verify_resume_handoff(
@@ -2560,6 +2645,18 @@ impl BrowserWindow {
         }
     }
 
+    fn format_dock_activity_summary(entry: &crate::agent::audit::ActivityEntry) -> String {
+        let detail = entry
+            .target
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!entry.ok).then_some(entry.error_code.as_deref()).flatten());
+        match detail {
+            Some(detail) => format!("{} · {} · {}ms", entry.tool, detail, entry.ms),
+            None => format!("{} · {}ms", entry.tool, entry.ms),
+        }
+    }
+
     /// Single bottom-centered rounded control dock showing low-cognitive-load
     /// status and Take over (`Esc`) while working, or `交给 Agent` handback on
     /// user intervention / manual takeover. Placed inline below the page so
@@ -2575,6 +2672,25 @@ impl BrowserWindow {
             } else {
                 None
             }
+        });
+        let current_space_id = self.spaces.get(self.current).map(|space| space.id);
+        let current_space_name = self
+            .spaces
+            .get(self.current)
+            .map(|space| space.name.trim().to_string())
+            .filter(|name| !name.is_empty());
+        let latest_activity_summary: Option<SharedString> = current_space_id.and_then(|sid| {
+            let space_label = crate::browser::space_names(cx)
+                .into_iter()
+                .find(|(id, _)| *id == sid)
+                .map(|(_, label)| label)
+                .unwrap_or_else(|| format!("space:{sid}"));
+            let entry = crate::agent::audit::latest_for_space(&space_label).or_else(|| {
+                current_space_name
+                    .as_deref()
+                    .and_then(crate::agent::audit::latest_for_space)
+            })?;
+            Some(Self::format_dock_activity_summary(&entry).into())
         });
         let current_space_is_controlled = self
             .spaces
@@ -2730,16 +2846,63 @@ impl BrowserWindow {
                 inset: false,
             }])
             .child(
-                div().flex().items_center().gap(px(8.)).child(dot).child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(colors().text))
-                        .child(label),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(dot)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba(colors().text))
+                            .child(label),
+                    )
+                    .when_some(latest_activity_summary, |row, summary| {
+                        row.child(
+                            div()
+                                .max_w(px(200.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgba(colors().text_faint))
+                                .child(summary),
+                        )
+                    }),
             )
             .child(div().w(px(1.)).h(px(14.)).bg(rgba(colors().stroke)))
             .child(primary_button)
+            .child(
+                div()
+                    .id("agent-dock-activity")
+                    .role(Role::Button)
+                    .aria_label("Activity")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_full()
+                    .bg(rgba(rail_bg()))
+                    .border_1()
+                    .border_color(rgba(colors().stroke))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(colors().text_dim))
+                    .cursor_pointer()
+                    .hover(|button| {
+                        button
+                            .bg(rgba(colors().glass_hover))
+                            .text_color(rgba(colors().text))
+                    })
+                    .child("Activity")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_hub_tab(super::hub::HubTab::Agents, window, cx);
+                        }),
+                    ),
+            )
             .when(working, |dock| {
                 dock.child(
                     div()
