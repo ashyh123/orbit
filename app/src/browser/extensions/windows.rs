@@ -33,6 +33,171 @@ const WINDOW_DEFAULT_WIDTH: f32 = 480.;
 const WINDOW_DEFAULT_HEIGHT: f32 = 640.;
 const WINDOW_MIN: f32 = 200.;
 const WINDOW_MAX: f32 = 4000.;
+const UPDATE_MIN_WIDTH: f32 = 200.;
+const UPDATE_MAX_WIDTH: f32 = 3840.;
+const UPDATE_MIN_HEIGHT: f32 = 160.;
+const UPDATE_MAX_HEIGHT: f32 = 2160.;
+const UPDATE_MIN_LEFT: f32 = -3840.;
+const UPDATE_MAX_LEFT: f32 = 3840.;
+const UPDATE_MIN_TOP: f32 = -2160.;
+const UPDATE_MAX_TOP: f32 = 2160.;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowStateUpdate {
+    Minimized,
+    Normal,
+    Fullscreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct WindowUpdateSpec {
+    pub(super) focus: bool,
+    pub(super) state: Option<WindowStateUpdate>,
+    pub(super) origin: Option<gpui::Point<Pixels>>,
+    pub(super) size: Option<gpui::Size<Pixels>>,
+}
+
+/// Parses and clamps `chrome.windows.update` bounds, focus, and state fields.
+pub(super) fn parse_window_update(info: &Value, current: Bounds<Pixels>) -> WindowUpdateSpec {
+    let focus = info["focused"] == true;
+    let state = match info["state"].as_str() {
+        Some("minimized") => Some(WindowStateUpdate::Minimized),
+        Some("normal") => Some(WindowStateUpdate::Normal),
+        Some("fullscreen") => Some(WindowStateUpdate::Fullscreen),
+        _ => None,
+    };
+    let finite = |key: &str| {
+        info[key]
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .map(|value| value as f32)
+    };
+    let width = finite("width").map(|w| w.clamp(UPDATE_MIN_WIDTH, UPDATE_MAX_WIDTH));
+    let height = finite("height").map(|h| h.clamp(UPDATE_MIN_HEIGHT, UPDATE_MAX_HEIGHT));
+    let resized = if width.is_some() || height.is_some() {
+        Some(size(
+            px(width
+                .unwrap_or(f32::from(current.size.width))
+                .clamp(UPDATE_MIN_WIDTH, UPDATE_MAX_WIDTH)),
+            px(height
+                .unwrap_or(f32::from(current.size.height))
+                .clamp(UPDATE_MIN_HEIGHT, UPDATE_MAX_HEIGHT)),
+        ))
+    } else {
+        None
+    };
+    let left = finite("left").map(|x| x.clamp(UPDATE_MIN_LEFT, UPDATE_MAX_LEFT));
+    let top = finite("top").map(|y| y.clamp(UPDATE_MIN_TOP, UPDATE_MAX_TOP));
+    let origin = if left.is_some() || top.is_some() {
+        Some(point(
+            px(left
+                .unwrap_or(f32::from(current.origin.x))
+                .clamp(UPDATE_MIN_LEFT, UPDATE_MAX_LEFT)),
+            px(top
+                .unwrap_or(f32::from(current.origin.y))
+                .clamp(UPDATE_MIN_TOP, UPDATE_MAX_TOP)),
+        ))
+    } else {
+        None
+    };
+    WindowUpdateSpec {
+        focus,
+        state,
+        origin,
+        size: resized,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ns_window_ptr(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
+    use objc2::msg_send;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    let view = handle.ns_view.as_ptr() as *mut objc2::runtime::AnyObject;
+    let ns_window: *mut objc2::runtime::AnyObject = unsafe { msg_send![&*view, window] };
+    (!ns_window.is_null()).then_some(ns_window)
+}
+
+#[cfg(target_os = "macos")]
+fn deminiaturize_window(window: &Window) {
+    use objc2::{msg_send, runtime::AnyObject};
+    let Some(ns_window) = ns_window_ptr(window) else {
+        return;
+    };
+    unsafe {
+        let minimized: bool = msg_send![&*ns_window, isMiniaturized];
+        if minimized {
+            let _: () = msg_send![&*ns_window, deminiaturize: std::ptr::null::<AnyObject>()];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn deminiaturize_window(_window: &Window) {}
+
+#[cfg(target_os = "macos")]
+fn move_window_to(window: &Window, origin: gpui::Point<Pixels>) {
+    use objc2::{class, msg_send, runtime::AnyObject};
+    use objc2_foundation::{NSPoint, NSRect};
+    let Some(ns_window) = ns_window_ptr(window) else {
+        return;
+    };
+    unsafe {
+        let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+        let count: usize = msg_send![screens, count];
+        if count == 0 {
+            return;
+        }
+        let primary: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
+        let screen_frame: NSRect = msg_send![primary, frame];
+        let top_left = NSPoint::new(
+            f32::from(origin.x) as f64,
+            screen_frame.size.height - f32::from(origin.y) as f64,
+        );
+        let _: () = msg_send![&*ns_window, setFrameTopLeftPoint: top_left];
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn move_window_to(_window: &Window, _origin: gpui::Point<Pixels>) {}
+
+fn apply_window_update(window: &mut Window, info: &Value, allow_focus: bool) {
+    let spec = parse_window_update(info, window.bounds());
+    match spec.state {
+        Some(WindowStateUpdate::Minimized) => window.minimize_window(),
+        Some(WindowStateUpdate::Fullscreen) => {
+            if !window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        }
+        Some(WindowStateUpdate::Normal) => {
+            deminiaturize_window(window);
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        }
+        None => {}
+    }
+    if spec.focus && allow_focus {
+        deminiaturize_window(window);
+        window.activate_window();
+    }
+    let floating = !matches!(
+        spec.state,
+        Some(WindowStateUpdate::Minimized | WindowStateUpdate::Fullscreen)
+    ) && !window.is_fullscreen();
+    if floating {
+        if let Some(resized) = spec.size {
+            window.resize(resized);
+        }
+        if let Some(origin) = spec.origin {
+            move_window_to(window, origin);
+        }
+    }
+}
 
 /// A sign-in in progress, answering a call once it reaches the redirect.
 pub(in crate::browser) struct AuthFlow {
@@ -300,40 +465,29 @@ impl Hub {
         Ok(id)
     }
 
-    /// `windows.update`. gpui can resize a window but not move one, so `left`
-    /// and `top` go unheard.
+    /// `windows.update`. Applies focus, state, and clamped bounds updates to
+    /// both `PageWindow` and `BrowserWindow`.
     pub(super) fn update_window(&mut self, id: i64, info: &Value, cx: &mut Context<Self>) {
-        let focus = info["focused"] == true;
-        let resize = info["width"]
-            .as_f64()
-            .zip(info["height"].as_f64())
-            .map(|(width, height)| {
-                let side = |length: f64| px((length as f32).clamp(WINDOW_MIN, WINDOW_MAX));
-                size(side(width), side(height))
-            });
         if self.is_sign_in_window(id) {
             return;
         }
         if let Some(window) = self.page_windows.iter().find(|window| window.id == id) {
+            let allow_focus = !crate::browser::onboarding_under_way();
             window
                 .handle
                 .update(cx, |_, window, _| {
-                    if focus && !crate::browser::onboarding_under_way() {
-                        window.activate_window();
-                    }
-                    if let Some(resize) = resize {
-                        window.resize(resize);
-                    }
+                    apply_window_update(window, info, allow_focus)
                 })
                 .ok();
         } else if let Some((_, handle)) = self.windows.iter().find(|(window, _)| *window == id) {
             // During a first run no other window comes in front of it.
             let first_run = handle.read(cx).is_ok_and(|this| this.is_onboarding());
-            if focus && (first_run || !crate::browser::onboarding_under_way()) {
-                handle
-                    .update(cx, |_, window, _| window.activate_window())
-                    .ok();
-            }
+            let allow_focus = first_run || !crate::browser::onboarding_under_way();
+            handle
+                .update(cx, |_, window, _| {
+                    apply_window_update(window, info, allow_focus)
+                })
+                .ok();
         }
     }
 

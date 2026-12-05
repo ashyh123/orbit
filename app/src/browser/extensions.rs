@@ -21,15 +21,18 @@ mod windows;
 
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    fs,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use base64::Engine as _;
 use gpui::{
     div, img, point, prelude::*, px, rgba, size, AnyElement, App, Bounds, Context, Entity,
-    Focusable, FontWeight, Global, Keystroke, MouseButton, Pixels, Point, Role, SharedString,
-    Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions,
+    Focusable, FontWeight, Global, Keystroke, MouseButton, Pixels, Point, RenderImage, Role,
+    SharedString, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions,
 };
 use gpui_cef::{Webview, WebviewEvent, WebviewOptions};
 use serde_json::{json, Value};
@@ -230,6 +233,8 @@ pub(crate) struct Hub {
     windows: Vec<(i64, WindowHandle<BrowserWindow>)>,
     seen: Snapshot,
     badges: HashMap<(String, Option<i64>), Badge>,
+    icons: HashMap<String, Arc<RenderImage>>,
+    tab_icons: HashMap<(String, u64), Arc<RenderImage>>,
     popup_pages: HashMap<(String, Option<i64>), String>,
     popup: Option<OpenPopup>,
     /// Which extension's popup last closed, and when.
@@ -1101,6 +1106,8 @@ impl Hub {
         update_menus(|menus| menus.remove_all(extension));
         self.active_tabs.remove(extension);
         self.badges.retain(|(owner, _), _| owner != extension);
+        self.icons.remove(extension);
+        self.tab_icons.retain(|(owner, _), _| owner != extension);
         self.popup_pages.retain(|(owner, _), _| owner != extension);
         self.panel_paths.retain(|(owner, _), _| owner != extension);
         self.panels_off.retain(|(owner, _)| owner != extension);
@@ -1290,6 +1297,11 @@ impl Hub {
         }
         let live = |tab: &Option<i64>| tab.is_none_or(|tab| url_of(tab).is_some());
         self.badges.retain(|(_, tab), _| live(tab));
+        self.tab_icons.retain(|(_, tab), _| {
+            i64::try_from(*tab)
+                .ok()
+                .is_some_and(|id| url_of(id).is_some())
+        });
         self.popup_pages.retain(|(_, tab), _| live(tab));
     }
 
@@ -1426,6 +1438,7 @@ impl Hub {
             "windows.update" => {
                 let id = first.as_i64().ok_or("no window id")?;
                 self.update_window(id, second, cx);
+                self.refresh_bounds(cx);
                 let snapshot = self.snapshot(cx);
                 done(
                     snapshot
@@ -1803,6 +1816,36 @@ impl Hub {
                 };
                 self.popup_pages.insert(key, page);
             }
+            "setIcon" => {
+                let image =
+                    if let Some(data_url) = details["dataUrl"].as_str().filter(|s| !s.is_empty()) {
+                        Some(
+                            decode_icon_data_url(data_url)
+                                .ok_or_else(|| "Invalid icon data URL".to_string())?,
+                        )
+                    } else if let Some(path) = details["path"].as_str().filter(|s| !s.is_empty()) {
+                        let ext_dir = self
+                            .extensions
+                            .iter()
+                            .find(|ext| ext.id == extension)
+                            .map(|ext| ext.info.dir.as_path())
+                            .ok_or_else(|| "Unknown extension".to_string())?;
+                        Some(
+                            decode_extension_icon_path(ext_dir, path)
+                                .ok_or_else(|| format!("Invalid icon path: {path}"))?,
+                        )
+                    } else {
+                        None
+                    };
+                if let Some(image) = image {
+                    if let Some(tab_id) = tab.and_then(|id| u64::try_from(id).ok()) {
+                        self.tab_icons
+                            .insert((extension.to_string(), tab_id), image);
+                    } else {
+                        self.icons.insert(extension.to_string(), image);
+                    }
+                }
+            }
             _ => {}
         }
         cx.notify();
@@ -1958,6 +2001,15 @@ impl Hub {
             .filter(|badge| !badge.text.is_empty())
             .or_else(|| self.badges.get(&key(None)))
             .filter(|badge| !badge.text.is_empty())
+    }
+
+    fn dynamic_icon(&self, extension: &str, tab: Option<i64>) -> Option<Arc<RenderImage>> {
+        if let Some(tab_id) = tab.and_then(|id| u64::try_from(id).ok()) {
+            if let Some(image) = self.tab_icons.get(&(extension.to_string(), tab_id)) {
+                return Some(image.clone());
+            }
+        }
+        self.icons.get(extension).cloned()
     }
 
     /// A click on an extension's button: its popup, or else its own handler.
@@ -2491,6 +2543,44 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+const MAX_ICON_DATA_BYTES: usize = 128 * 1024;
+
+/// Decodes a `data:image/png;base64,...` icon URL capped at 128 KiB.
+fn decode_icon_data_url(data_url: &str) -> Option<Arc<RenderImage>> {
+    let b64 = data_url.strip_prefix("data:image/png;base64,")?;
+    if b64.is_empty() || b64.len() > MAX_ICON_DATA_BYTES * 4 / 3 + 4 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_ICON_DATA_BYTES {
+        return None;
+    }
+    super::space_preview::decode_disk_preview(&bytes)
+}
+
+/// Resolves an in-extension relative icon path, rejecting `..` traversal or
+/// paths escaping `ext_dir`, and decodes the image.
+fn decode_extension_icon_path(ext_dir: &Path, raw_path: &str) -> Option<Arc<RenderImage>> {
+    let trimmed = raw_path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let canon_dir = ext_dir.canonicalize().ok()?;
+    let canon_target = ext_dir.join(rel).canonicalize().ok()?;
+    if !canon_target.starts_with(&canon_dir) || !canon_target.is_file() {
+        return None;
+    }
+    let bytes = fs::read(canon_target).ok()?;
+    super::space_preview::decode_disk_preview(&bytes)
+}
+
 /// A badge color: `[r, g, b, a]`, or `#rgb` / `#rrggbb` text. Color names are
 /// allowed too, and left at the default.
 fn badge_color(color: &Value) -> Option<u32> {
@@ -2935,13 +3025,17 @@ impl BrowserWindow {
         hub_entity: &Entity<Hub>,
         id: String,
         key: String,
+        dynamic_icon: Option<Arc<RenderImage>>,
         path: Option<PathBuf>,
         badge: Option<(SharedString, u32)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let symbol: AnyElement = match path {
-            Some(path) => img(path).size(px(16.)).into_any_element(),
-            None => icon("puzzle", rgba(colors().text_dim)).into_any_element(),
+        let symbol: AnyElement = match dynamic_icon {
+            Some(image) => img(image).size(px(16.)).into_any_element(),
+            None => match path {
+                Some(path) => img(path).size(px(16.)).into_any_element(),
+                None => icon("puzzle", rgba(colors().text_dim)).into_any_element(),
+            },
         };
         let element_id = SharedString::from(format!("pinned-{id}"));
         let name = hub_entity
@@ -3017,19 +3111,22 @@ impl BrowserWindow {
                     let badge = hub
                         .badge(&extension.id, tab)
                         .map(|badge| (SharedString::from(badge.text.clone()), badge.color));
+                    let dynamic_icon = hub.dynamic_icon(&extension.id, tab);
                     (
                         extension.id.clone(),
                         extensions::folder_key(&extension.info.dir),
+                        dynamic_icon,
                         extension.info.icon.clone(),
                         badge,
                     )
                 })
                 .collect();
-            for (id, key, path, badge) in shown {
+            for (id, key, dynamic_icon, path, badge) in shown {
                 buttons.push(Self::render_toolbar_extension(
                     &hub_entity,
                     id,
                     key,
+                    dynamic_icon,
                     path,
                     badge,
                     cx,
@@ -3577,5 +3674,93 @@ mod tests {
             select_toolbar_indices(6, |i| i == 2 || i == 4, 5),
             vec![2, 4]
         );
+    }
+
+    #[test]
+    fn set_icon_rejects_path_traversal_and_resolves_inside_extension_dir() {
+        const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(TINY_PNG_B64)
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("orbit-ext-icon-test-{}", std::process::id()));
+        let ext_dir = root.join("ext");
+        let icons_dir = ext_dir.join("icons");
+        fs::create_dir_all(&icons_dir).unwrap();
+        fs::write(icons_dir.join("active.png"), &png_bytes).unwrap();
+        fs::write(root.join("secret.png"), &png_bytes).unwrap();
+
+        assert!(decode_extension_icon_path(&ext_dir, "icons/active.png").is_some());
+        assert!(decode_extension_icon_path(&ext_dir, "/icons/active.png").is_some());
+        assert!(decode_extension_icon_path(&ext_dir, "../secret.png").is_none());
+        assert!(decode_extension_icon_path(&ext_dir, "icons/../../secret.png").is_none());
+        assert!(decode_extension_icon_path(&ext_dir, "..\\secret.png").is_none());
+        assert!(decode_extension_icon_path(&ext_dir, "icons/missing.png").is_none());
+        assert!(decode_extension_icon_path(&ext_dir, "").is_none());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn set_icon_decodes_png_data_url_and_caps_at_128_kib() {
+        const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let valid = format!("data:image/png;base64,{TINY_PNG_B64}");
+        assert!(decode_icon_data_url(&valid).is_some());
+
+        assert!(decode_icon_data_url("data:image/svg+xml;base64,PHN2Zz4=").is_none());
+        assert!(decode_icon_data_url("data:image/png;base64,not-valid-b64!").is_none());
+
+        let oversized =
+            base64::engine::general_purpose::STANDARD.encode(vec![0u8; MAX_ICON_DATA_BYTES + 1]);
+        assert!(decode_icon_data_url(&format!("data:image/png;base64,{oversized}")).is_none());
+    }
+
+    #[test]
+    fn windows_update_parses_and_clamps_bounds_focus_and_state() {
+        let current = Bounds {
+            origin: point(px(100.), px(200.)),
+            size: size(px(500.), px(600.)),
+        };
+        let clamped = windows::parse_window_update(
+            &json!({
+                "focused": true,
+                "state": "normal",
+                "left": -99999,
+                "top": 99999,
+                "width": 50,
+                "height": 99999
+            }),
+            current,
+        );
+        assert!(clamped.focus);
+        assert_eq!(clamped.state, Some(windows::WindowStateUpdate::Normal));
+        assert_eq!(clamped.origin, Some(point(px(-3840.), px(2160.))));
+        assert_eq!(clamped.size, Some(size(px(200.), px(2160.))));
+
+        let partial = windows::parse_window_update(
+            &json!({
+                "state": "fullscreen",
+                "width": 1280
+            }),
+            current,
+        );
+        assert!(!partial.focus);
+        assert_eq!(partial.state, Some(windows::WindowStateUpdate::Fullscreen));
+        assert_eq!(partial.origin, None);
+        assert_eq!(partial.size, Some(size(px(1280.), px(600.))));
+
+        let non_finite = windows::parse_window_update(
+            &json!({
+                "state": "minimized",
+                "width": "bad",
+                "left": null
+            }),
+            current,
+        );
+        assert_eq!(
+            non_finite.state,
+            Some(windows::WindowStateUpdate::Minimized)
+        );
+        assert_eq!(non_finite.origin, None);
+        assert_eq!(non_finite.size, None);
     }
 }

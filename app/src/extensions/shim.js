@@ -270,7 +270,7 @@
     return tab.id;
   };
 
-  const { tabs, windows, action, sidePanel, identity, contextMenus, commands } = chrome;
+  const { tabs, windows, action, sidePanel, identity, contextMenus, commands, permissions } = chrome;
 
   // The tab this page is in, if it is in one the browser lists. A popup, a
   // side panel and the service worker are not.
@@ -388,6 +388,48 @@
   }
 
   if (action) {
+    const pickSized = (value, match) => {
+      if (match(value)) return value;
+      if (!value || typeof value !== 'object') return null;
+      for (const size of ['32', '48', '64', '16']) {
+        if (match(value[size])) return value[size];
+      }
+      return Object.values(value).find(match) ?? null;
+    };
+    const isImageData = (value) =>
+      Boolean(value && typeof value.width === 'number' && typeof value.height === 'number' && value.data);
+    const encodeImageData = async (raw) => {
+      const imageData = pickSized(raw, isImageData);
+      if (!imageData) return null;
+      try {
+        if (typeof OffscreenCanvas !== 'undefined') {
+          const canvas = new OffscreenCanvas(imageData.width, imageData.height);
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.putImageData(imageData, 0, 0);
+          const blob = await canvas.convertToBlob({ type: 'image/png' });
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          let bin = '';
+          for (let i = 0; i < bytes.length; i += 0x8000) {
+            bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+          }
+          return `data:image/png;base64,${btoa(bin)}`;
+        }
+        if (typeof document !== 'undefined') {
+          const canvas = document.createElement('canvas');
+          canvas.width = imageData.width;
+          canvas.height = imageData.height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.putImageData(imageData, 0, 0);
+          return canvas.toDataURL('image/png');
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    };
+
     // Chromium keeps these, but only shows them in a toolbar Orbit does not
     // have, so the browser is told as well.
     for (const name of ['setBadgeText', 'setBadgeBackgroundColor', 'setPopup', 'setTitle']) {
@@ -397,9 +439,93 @@
         await call('action.set', [name, details]);
       });
     }
+    const nativeSetIcon = action.setIcon?.bind(action);
+    api(action, 'setIcon', async (details = {}) => {
+      await nativeSetIcon?.(details);
+      const path = pickSized(details?.path, (value) => typeof value === 'string');
+      const dataUrl = path ? null : await encodeImageData(details?.imageData);
+      await call('action.set', ['setIcon', { path, dataUrl, tabId: details?.tabId }]);
+    });
     api(action, 'getUserSettings', async () => ({ isOnToolbar: true }));
     api(action, 'openPopup', () => call('action.openPopup', []));
     event(action, 'onClicked', 'action.onClicked');
+  }
+
+  if (permissions) {
+    const requiredPerms = new Set(manifest.permissions ?? []);
+    const optionalPerms = new Set(manifest.optional_permissions ?? []);
+    const requiredOrigins = new Set([
+      ...(manifest.host_permissions ?? []),
+      ...(manifest.content_scripts ?? []).flatMap((script) => script.matches ?? []),
+    ]);
+    const optionalOrigins = new Set(manifest.optional_host_permissions ?? []);
+    const grantedPerms = new Set(requiredPerms);
+    const grantedOrigins = new Set(requiredOrigins);
+    const originCovered = (origin, allowed) => {
+      if (allowed.has(origin) || allowed.has('<all_urls>') || allowed.has('*://*/*')) return true;
+      for (const pattern of allowed) {
+        if (matches(pattern, origin)) return true;
+      }
+      return false;
+    };
+    const nativeContains = permissions.contains?.bind(permissions);
+    const nativeGetAll = permissions.getAll?.bind(permissions);
+    const nativeRequest = permissions.request?.bind(permissions);
+    const nativeRemove = permissions.remove?.bind(permissions);
+
+    api(permissions, 'contains', async (perms = {}) => {
+      if (nativeContains) {
+        const native = await nativeContains(perms).catch(() => null);
+        if (native === true) return true;
+      }
+      const wantedPerms = perms.permissions ?? [];
+      const wantedOrigins = perms.origins ?? [];
+      return (
+        wantedPerms.every((perm) => grantedPerms.has(perm)) &&
+        wantedOrigins.every((origin) => originCovered(origin, grantedOrigins))
+      );
+    });
+
+    api(permissions, 'getAll', async () => {
+      const native = nativeGetAll ? await nativeGetAll().catch(() => null) : null;
+      return {
+        permissions: [...new Set([...(native?.permissions ?? []), ...grantedPerms])],
+        origins: [...new Set([...(native?.origins ?? []), ...grantedOrigins])],
+      };
+    });
+
+    api(permissions, 'request', async (perms = {}) => {
+      const wantedPerms = perms.permissions ?? [];
+      const wantedOrigins = perms.origins ?? [];
+      const declared =
+        wantedPerms.every((perm) => requiredPerms.has(perm) || optionalPerms.has(perm)) &&
+        wantedOrigins.every(
+          (origin) => originCovered(origin, requiredOrigins) || originCovered(origin, optionalOrigins),
+        );
+      if (!declared) {
+        throw new Error('Only permissions specified in the manifest may be requested');
+      }
+      if (nativeRequest) {
+        await nativeRequest(perms).catch(() => true);
+      }
+      for (const perm of wantedPerms) grantedPerms.add(perm);
+      for (const origin of wantedOrigins) grantedOrigins.add(origin);
+      return true;
+    });
+
+    api(permissions, 'remove', async (perms = {}) => {
+      const wantedPerms = perms.permissions ?? [];
+      const wantedOrigins = perms.origins ?? [];
+      if (wantedPerms.some((perm) => requiredPerms.has(perm))) {
+        throw new Error('Cannot remove required permissions');
+      }
+      if (nativeRemove) {
+        await nativeRemove(perms).catch(() => false);
+      }
+      for (const perm of wantedPerms) grantedPerms.delete(perm);
+      for (const origin of wantedOrigins) grantedOrigins.delete(origin);
+      return true;
+    });
   }
 
   if (sidePanel) {
