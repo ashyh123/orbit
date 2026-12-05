@@ -926,6 +926,8 @@ pub struct BrowserWindow {
     last_user_space: Option<u64>,
     /// Per-Space adblock overrides (`None`/absent falls back to `Settings.adblock`).
     space_adblock: HashMap<u64, bool>,
+    /// WebMCP tools discovered per tab ID, surfaced as an "Agent-Ready" badge.
+    webmcp_tools: HashMap<u64, Vec<String>>,
 }
 
 impl BrowserWindow {
@@ -1027,6 +1029,7 @@ impl BrowserWindow {
             address_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             last_user_space: None,
             space_adblock: HashMap::new(),
+            webmcp_tools: HashMap::new(),
         }
     }
 
@@ -2930,6 +2933,9 @@ impl BrowserWindow {
                 self.focus_page(window, cx);
                 window.dispatch_action(action.boxed_clone(), cx);
             }
+            CommandBarEvent::RunSkill(name) => {
+                self.run_local_skill(name.clone(), window, cx);
+            }
             CommandBarEvent::Dismissed => self.focus_page(window, cx),
             CommandBarEvent::Closed => {}
         }
@@ -2941,6 +2947,57 @@ impl BrowserWindow {
             Some(webview) => window.focus(&webview.focus_handle(cx), cx),
             None => window.focus(&self.root_focus, cx),
         }
+    }
+
+    fn run_local_skill(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_page(window, cx);
+        self.show_toast(format!("Running skill '{name}'…"), cx);
+        cx.spawn(async move |this, cx| {
+            let skill_name = name.clone();
+            let output = cx
+                .background_executor()
+                .spawn(async move {
+                    let bin = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|dir| dir.join("orbit")))
+                        .filter(|p| p.is_file())
+                        .unwrap_or_else(|| std::path::PathBuf::from("orbit"));
+                    std::process::Command::new(bin)
+                        .args(["skill", "run", &skill_name, "--json"])
+                        .output()
+                })
+                .await;
+
+            let message = match output {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
+                        if let Some(ms) = val.get("duration_ms").and_then(|v| v.as_u64()) {
+                            format!("Skill '{name}' finished ({ms}ms)")
+                        } else {
+                            format!("Skill '{name}' finished")
+                        }
+                    } else {
+                        format!("Skill '{name}' finished")
+                    }
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if stderr.is_empty() {
+                        format!("Skill '{name}' failed (exit {})", out.status)
+                    } else {
+                        let first_line = stderr.lines().next().unwrap_or(&stderr);
+                        format!("Skill '{name}' failed: {first_line}")
+                    }
+                }
+                Err(err) => format!("Could not run skill '{name}': {err}"),
+            };
+            this.update(cx, |this, cx| {
+                this.show_toast(message, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // Find in page
@@ -3694,7 +3751,49 @@ impl BrowserWindow {
                 pill.child(icon("search", rgba(colors().text_faint)))
             })
             .child(div().flex_1().min_w_0().child(Self::render_url(&url)))
+            .children(self.render_webmcp_badge(cx))
             .children(self.render_site_info_button(cx).filter(|_| !empty))
+    }
+
+    /// Passive `"Agent-Ready"` pill shown in the address bar when the active tab
+    /// exposes WebMCP tools.
+    fn render_webmcp_badge(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let tab_id = self.active_tab().map(|tab| tab.id)?;
+        let tools = self.webmcp_tools.get(&tab_id).filter(|t| !t.is_empty())?;
+        let count = tools.len();
+        let label = if count == 1 {
+            "Agent-Ready · 1 tool".to_string()
+        } else {
+            format!("Agent-Ready · {count} tools")
+        };
+        let summary = format!("WebMCP tools: {}", tools.join(", "));
+        Some(
+            div()
+                .id("webmcp-badge")
+                .role(Role::Button)
+                .aria_label(SharedString::from(label.clone()))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(4.))
+                .h(px(22.))
+                .px(px(8.))
+                .rounded_full()
+                .bg(rgba(pill_active_bg()))
+                .border_1()
+                .border_color(rgba(colors().stroke))
+                .text_xs()
+                .text_color(rgba(colors().text_dim))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgba(colors().glass_hover)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.show_toast(summary.clone(), cx);
+                }))
+                .child(icon("code", rgba(colors().text_dim)))
+                .child(SharedString::from(label)),
+        )
     }
 
     /// Full-width 44px top toolbar above the page area: navigation, full-width

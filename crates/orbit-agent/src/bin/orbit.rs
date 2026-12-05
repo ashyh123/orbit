@@ -19,7 +19,8 @@ use std::{io::Read, sync::Arc};
 use orbit_agent::script::{session_host, ScriptRequest, SessionManager, MAX_TIMEOUT_MS};
 #[cfg(unix)]
 use orbit_agent::{
-    audit, client::Client, doctor, install, mcp, protocol, setup, skill, skills_store, tools,
+    audit, client::Client, doctor, install, mcp, protocol, record, setup, skill, skills_store,
+    tools,
 };
 #[cfg(unix)]
 use serde_json::{json, Value};
@@ -34,7 +35,8 @@ Usage:
   orbit import list [--data-path <dir>] [--json]
   orbit import --browser <browser> [--profile <dir> ...] [--data-path <dir>]
                [--only <items>] [--target <current|new-space|space:ID>] [--json]
-  orbit mcp [--slim]         Serve MCP on stdin and stdout (--slim exposes 7 core Script-First tools).
+  orbit mcp [--slim | --micro]
+                             Serve MCP on stdin and stdout (--slim: 7-tool; --micro: 1-tool Code Mode).
                              Add to Claude Code: claude mcp add orbit -- \"<path to this>\" mcp --slim
   orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]
                              Run a JavaScript workflow against Orbit (reads stdin if no -e or file)
@@ -45,11 +47,13 @@ Usage:
   orbit tools                List the agent tools
   orbit install-cli [--path <dest>] [--source <bin>] [--uninstall] [--json]
                              Install or remove the `orbit` symlink in PATH
-  orbit setup-mcp [--client <name>] [--command <path>] [--slim | --full] [--dry-run] [--uninstall] [--json]
+  orbit setup-mcp [--client <name>] [--command <path>] [--slim | --micro | --full] [--dry-run] [--uninstall] [--json]
                              Configure Claude Code, Cursor, Antigravity, Codex, Gemini CLI, or Windsurf (defaults to --slim)
   orbit skill [--json]       Print the built-in Orbit Browser SKILL.md
   orbit skill <save|list|run|rm> ...
                              Manage and run compiled local skills (~/.orbit/skills)
+  orbit record <name> [--url <url>] [--description <desc>] [--tab <id>] [--duration-ms <ms>] [--json]
+                             Record GUI interactions in Orbit into a reusable local skill
   orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]
                              Install or remove the built-in Orbit Browser skill
   orbit doctor [--json]      Check Orbit CLI, sockets, sessions, and MCP client setup
@@ -442,14 +446,15 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments.as_slice() {
-        ["mcp"] => serve(false),
-        ["mcp", "--slim"] => serve(true),
+        ["mcp"] => serve(mcp::McpMode::Full),
+        ["mcp", "--slim"] => serve(mcp::McpMode::Slim),
+        ["mcp", "--micro"] => serve(mcp::McpMode::Micro),
         ["mcp", "--help" | "-h"] => {
-            println!("Usage: orbit mcp [--slim]\n\nServe MCP on stdin and stdout. Pass --slim for the 7-tool Script-First surface.");
+            println!("Usage: orbit mcp [--slim | --micro]\n\nServe MCP on stdin and stdout.\nPass --slim for the 7-tool Script-First surface, or --micro for 1-tool Code Mode.");
             ExitCode::SUCCESS
         }
         ["mcp", other, ..] => {
-            eprintln!("orbit mcp: unknown option {other}\nUsage: orbit mcp [--slim]");
+            eprintln!("orbit mcp: unknown option {other}\nUsage: orbit mcp [--slim | --micro]");
             ExitCode::from(2)
         }
         ["run", rest @ ..] => run_script_cli(rest),
@@ -461,6 +466,7 @@ fn main() -> ExitCode {
         ["install-cli", rest @ ..] => run_install_cli(rest),
         ["setup-mcp", rest @ ..] => run_setup_mcp(rest),
         ["skill", rest @ ..] => run_skill_cli(rest),
+        ["record", rest @ ..] => run_record_cli(rest),
         ["install-skill", rest @ ..] => run_install_skill_cli(rest),
         ["doctor", rest @ ..] => run_doctor_cli(rest),
         ["status", rest @ ..] => run_status_cli(rest),
@@ -681,12 +687,12 @@ fn print_import_result(answer: &Value) {
 }
 
 #[cfg(unix)]
-fn serve(slim: bool) -> ExitCode {
+fn serve(mode: mcp::McpMode) -> ExitCode {
     let socket = match socket() {
         Ok(socket) => socket,
         Err(code) => return code,
     };
-    mcp::serve_with_options(socket, std::io::stdin().lock(), std::io::stdout(), slim);
+    mcp::serve_mode(socket, std::io::stdin().lock(), std::io::stdout(), mode);
     ExitCode::SUCCESS
 }
 
@@ -1040,7 +1046,7 @@ fn run_install_cli(args: &[&str]) -> ExitCode {
 struct SetupMcpArgs {
     clients: Vec<setup::McpClient>,
     command: Option<String>,
-    slim: bool,
+    mode: mcp::McpMode,
     dry_run: bool,
     uninstall: bool,
     json_out: bool,
@@ -1051,7 +1057,7 @@ fn parse_setup_mcp_args(args: &[&str]) -> Result<Option<SetupMcpArgs>, ExitCode>
     let mut opts = SetupMcpArgs {
         clients: Vec::new(),
         command: None,
-        slim: true,
+        mode: mcp::McpMode::Slim,
         dry_run: false,
         uninstall: false,
         json_out: false,
@@ -1062,16 +1068,20 @@ fn parse_setup_mcp_args(args: &[&str]) -> Result<Option<SetupMcpArgs>, ExitCode>
         match args[i] {
             "--help" | "-h" => {
                 println!(
-                    "Usage: orbit setup-mcp [--client <name>] [--command <path>] [--slim | --full] [--dry-run] [--uninstall] [--json]"
+                    "Usage: orbit setup-mcp [--client <name>] [--command <path>] [--slim | --micro | --full] [--dry-run] [--uninstall] [--json]"
                 );
                 return Ok(None);
             }
             "--slim" => {
-                opts.slim = true;
+                opts.mode = mcp::McpMode::Slim;
+                i += 1;
+            }
+            "--micro" => {
+                opts.mode = mcp::McpMode::Micro;
                 i += 1;
             }
             "--full" => {
-                opts.slim = false;
+                opts.mode = mcp::McpMode::Full;
                 i += 1;
             }
             "--dry-run" => {
@@ -1155,7 +1165,7 @@ fn run_setup_mcp(args: &[&str]) -> ExitCode {
                 }
             },
         };
-        setup::setup_clients_with_options(&home, &opts.clients, &cmd, opts.dry_run, opts.slim)
+        setup::setup_clients_with_mode(&home, &opts.clients, &cmd, opts.dry_run, opts.mode)
     };
 
     match outcome {
@@ -1589,6 +1599,312 @@ fn run_skill_rm_cli(args: &[&str]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+const RECORD_USAGE: &str = "\
+orbit record - Record GUI browser interactions into a local QuickJS skill
+
+Usage:
+  orbit record <name> [--url <url>] [--description <desc>] [--tab <id>] [--duration-ms <ms>] [--json]
+
+Options:
+  --url <url>                Open this URL before recording
+  --description <desc>       Skill description stored in metadata
+  --tab <id>                 Attach to an existing tab id (e.g. w1-t1 or t1)
+  --duration-ms <ms>         Record for a fixed duration instead of waiting for Enter
+  --json                     Print JSON summary after saving";
+
+struct RecordArgs {
+    name: String,
+    url: Option<String>,
+    description: String,
+    tab: Option<String>,
+    duration_ms: Option<u64>,
+    json_out: bool,
+}
+
+fn parse_record_args(args: &[&str]) -> Result<Option<RecordArgs>, ExitCode> {
+    let mut name: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut description = String::new();
+    let mut tab: Option<String> = None;
+    let mut duration_ms: Option<u64> = None;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => {
+                println!("{RECORD_USAGE}");
+                return Ok(None);
+            }
+            "--url" => {
+                let val = next_flag_value("record", args, &mut i, "--url", "a URL")?;
+                url = Some(val.to_string());
+            }
+            "--description" => {
+                let val =
+                    next_flag_value("record", args, &mut i, "--description", "a description")?;
+                description = val.to_string();
+            }
+            "--tab" => {
+                let val = next_flag_value("record", args, &mut i, "--tab", "a tab id")?;
+                tab = Some(val.to_string());
+            }
+            "--duration-ms" => {
+                let raw = next_flag_value("record", args, &mut i, "--duration-ms", "milliseconds")?;
+                let parsed = raw.parse::<u64>().map_err(|_| {
+                    eprintln!("orbit record: invalid --duration-ms {raw:?}");
+                    ExitCode::from(2)
+                })?;
+                duration_ms = Some(parsed);
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("orbit record: unknown option {other}");
+                return Err(ExitCode::from(2));
+            }
+            pos => {
+                if name.is_none() {
+                    name = Some(pos.to_string());
+                    i += 1;
+                } else {
+                    eprintln!("orbit record: unexpected argument {pos}");
+                    return Err(ExitCode::from(2));
+                }
+            }
+        }
+    }
+
+    let Some(name) = name else {
+        eprintln!("orbit record: missing <name>\n\n{RECORD_USAGE}");
+        return Err(ExitCode::from(2));
+    };
+    if let Err(err) = skills_store::validate_skill_name(&name) {
+        eprintln!("orbit record: {err}");
+        return Err(ExitCode::from(2));
+    }
+    Ok(Some(RecordArgs {
+        name,
+        url,
+        description,
+        tab,
+        duration_ms,
+        json_out,
+    }))
+}
+
+fn extract_tab_id_from_value(res: &Value) -> Option<String> {
+    if let Some(tab) = res.get("tab").and_then(Value::as_str) {
+        return Some(tab.to_string());
+    }
+    if let Some(id) = res.get("id").and_then(Value::as_str) {
+        return Some(id.to_string());
+    }
+    if let Some(text) = res.get("text").and_then(Value::as_str) {
+        for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+            if let Some((w, t)) = word.split_once('-') {
+                if w.starts_with('w')
+                    && w[1..].chars().all(|c| c.is_ascii_digit())
+                    && t.starts_with('t')
+                    && !t[1..].is_empty()
+                    && t[1..].chars().all(|c| c.is_ascii_digit())
+                {
+                    return Some(word.to_string());
+                }
+            } else if word.starts_with('t')
+                && word.len() > 1
+                && word[1..].chars().all(|c| c.is_ascii_digit())
+            {
+                return Some(word.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_active_tab_and_url(res: &Value) -> (Option<String>, Option<String>) {
+    if let Some(tabs) = res.get("tabs").and_then(Value::as_array) {
+        let chosen = tabs
+            .iter()
+            .find(|t| t.get("active").and_then(Value::as_bool) == Some(true))
+            .or_else(|| tabs.first());
+        if let Some(t) = chosen {
+            let id = t
+                .get("tab")
+                .or_else(|| t.get("id"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let url = t
+                .get("url")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            return (id, url);
+        }
+    }
+    (extract_tab_id_from_value(res), None)
+}
+
+fn extract_eval_value(res: &Value) -> Value {
+    if let Some(v) = res.get("value") {
+        return v.clone();
+    }
+    if let Some(text) = res.get("text").and_then(Value::as_str) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+            return parsed;
+        }
+    }
+    res.clone()
+}
+
+#[cfg(unix)]
+fn run_record_cli(args: &[&str]) -> ExitCode {
+    let opts = match parse_record_args(args) {
+        Ok(Some(opts)) => opts,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(code) => return code,
+    };
+
+    let socket = match socket() {
+        Ok(socket) => socket,
+        Err(code) => return code,
+    };
+    let client = match Client::connect(&socket, "orbit record", env!("CARGO_PKG_VERSION")) {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("orbit record: could not connect to Orbit: {}", err.message);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let timeout = Some(std::time::Duration::from_millis(DEFAULT_CLI_TIMEOUT_MS));
+    let mut initial_url = opts.url.clone();
+
+    let tab_id = if let Some(ref tab) = opts.tab {
+        tab.clone()
+    } else if let Some(ref url) = opts.url {
+        let open_res = match client.call("open", json!({ "url": url }), timeout) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("orbit record: failed to open {url}: {}", err.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        match extract_tab_id_from_value(&open_res) {
+            Some(id) => id,
+            None => {
+                eprintln!("orbit record: open did not return a tab id");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let tabs_res = match client.call("tabs", json!({}), timeout) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("orbit record: failed to list tabs: {}", err.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        let (id_opt, active_url) = extract_active_tab_and_url(&tabs_res);
+        if initial_url.is_none() {
+            initial_url = active_url;
+        }
+        match id_opt {
+            Some(id) => id,
+            None => {
+                eprintln!("orbit record: no open tab found (pass --url <url> or --tab <id>)");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    if let Err(err) = client.call(
+        "eval",
+        json!({ "tab": tab_id, "expression": record::RECORDER_INJECT_JS }),
+        timeout,
+    ) {
+        eprintln!(
+            "orbit record: failed to inject recorder into tab {tab_id}: {}",
+            err.message
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if !opts.json_out {
+        eprintln!(
+            "Recording on tab {tab_id}. Interact in Orbit, then press Enter to stop and save '{}'...",
+            opts.name
+        );
+    }
+
+    if let Some(ms) = opts.duration_ms {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    } else {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+
+    let raw_steps = match client.call(
+        "eval",
+        json!({ "tab": tab_id, "expression": record::RECORDER_CLEANUP_JS }),
+        timeout,
+    ) {
+        Ok(res) => extract_eval_value(&res),
+        Err(err) => {
+            eprintln!(
+                "orbit record: failed to collect recorded steps: {}",
+                err.message
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut steps = Vec::new();
+    if let Some(url) = initial_url {
+        if !url.trim().is_empty() && !url.starts_with("about:") {
+            steps.push(record::RecordedStep::Navigate { url });
+        }
+    }
+    steps.extend(record::parse_recorded_steps(&raw_steps));
+
+    let (code, domains) =
+        record::compile_recorded_steps_to_skill(&opts.name, &opts.description, &steps);
+    let entry = match skills_store::save_skill(&opts.name, &code, &opts.description, &domains) {
+        Ok(entry) => entry,
+        Err(err) => {
+            eprintln!("orbit record: failed to save skill: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let saved_path = skills_store::skills_dir()
+        .map(|d| d.join(format!("{}.js", entry.name)).display().to_string())
+        .unwrap_or_else(|_| format!("~/.orbit/skills/{}.js", entry.name));
+
+    if opts.json_out {
+        print_json_pretty(&json!({
+            "name": entry.name,
+            "path": saved_path,
+            "description": entry.description,
+            "domains": entry.domains,
+            "step_count": steps.len(),
+        }));
+    } else {
+        println!(
+            "Saved recorded skill '{}' ({} steps, domains: {}) -> {}",
+            entry.name,
+            steps.len(),
+            if entry.domains.is_empty() {
+                "-".to_string()
+            } else {
+                entry.domains.join(",")
+            },
+            saved_path
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 struct InstallSkillArgs {

@@ -84,6 +84,8 @@ pub enum CommandBarEvent {
     CopyAnswer(String),
     /// A browser action, from the table in `actions.rs`.
     Run(Box<dyn Action>),
+    /// Run a local QuickJS skill by name (`~/.orbit/skills/<name>.js`).
+    RunSkill(String),
     Dismissed,
     /// The bar has finished going away, after any of the above: its window
     /// can close.
@@ -129,12 +131,16 @@ enum Suggestion {
     Archived(crate::archive::Archived),
     /// Something to do rather than somewhere to go.
     Command(&'static Command),
+    /// A local compiled QuickJS skill.
+    Skill(orbit_agent::skills_store::SkillEntry),
 }
 
 pub struct CommandBar {
     input: Entity<TextInput>,
     new_tab: bool,
     tabs: Vec<TabEntry>,
+    skills: Vec<orbit_agent::skills_store::SkillEntry>,
+    current_host: String,
     suggestions: Vec<Suggestion>,
     selected: usize,
     /// Where the suggestions are scrolled to, when there are more than the
@@ -317,7 +323,7 @@ impl CommandBar {
         let likeness = if initial_query.is_empty() {
             None
         } else if web && !host.is_empty() {
-            Some((host, true))
+            Some((host.clone(), true))
         } else {
             Some((initial_query.clone(), false))
         };
@@ -340,10 +346,20 @@ impl CommandBar {
             cx.notify();
         });
         history.update(cx, |history, cx| history.refresh(&profile, cx));
+        let skills = orbit_agent::skills_store::list_skills().unwrap_or_default();
+        let current_host = if !host.is_empty() {
+            host
+        } else {
+            tabs.first()
+                .map(|t| display_host(&t.url))
+                .unwrap_or_default()
+        };
         let mut this = Self {
             input,
             new_tab,
             tabs,
+            skills,
+            current_host,
             suggestions: Vec::new(),
             selected: 0,
             list_scroll: ScrollHandle::new(),
@@ -422,6 +438,11 @@ impl CommandBar {
             .update(cx, |input, cx| input.set_completion(suffix, cx));
         if query.is_empty() {
             suggestions.extend(self.tabs.iter().take(6).cloned().map(Suggestion::Tab));
+            suggestions.extend(
+                match_skills("", &self.current_host, &self.skills)
+                    .into_iter()
+                    .map(Suggestion::Skill),
+            );
         } else {
             // A sum's answer comes first, so Enter copies it, unless the sum
             // may be a date or a phone number; then it comes second.
@@ -457,6 +478,11 @@ impl CommandBar {
                     .into_iter()
                     .take(MAX_COMMANDS)
                     .map(Suggestion::Command),
+            );
+            suggestions.extend(
+                match_skills(query, &self.current_host, &self.skills)
+                    .into_iter()
+                    .map(Suggestion::Skill),
             );
             let needle = query.to_lowercase();
             let tabs: Vec<_> = self
@@ -594,6 +620,7 @@ impl CommandBar {
                 new_tab: true,
             },
             Suggestion::Command(command) => CommandBarEvent::Run((command.action)()),
+            Suggestion::Skill(skill) => CommandBarEvent::RunSkill(skill.name),
         };
         self.finish(event, cx);
     }
@@ -716,6 +743,16 @@ impl CommandBar {
                     command.name.to_string(),
                     None,
                     String::new(),
+                ),
+                Suggestion::Skill(skill) => (
+                    icon("code", rgba(colors().text_dim)).into_any_element(),
+                    skill.name.clone(),
+                    if skill.description.is_empty() {
+                        (!skill.domains.is_empty()).then(|| skill.domains.join(", "))
+                    } else {
+                        Some(skill.description.clone())
+                    },
+                    "Skill".to_string(),
                 ),
                 Suggestion::Tab(tab) => (
                     match &tab.favicon {
@@ -1214,6 +1251,102 @@ fn fetch_suggestions(url: &str) -> Result<Vec<String>, String> {
     parse_suggestions(&body)
 }
 
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let d = domain.trim().to_ascii_lowercase();
+    if h.is_empty() || d.is_empty() {
+        return false;
+    }
+    h == d || h.ends_with(&format!(".{d}"))
+}
+
+fn match_skills(
+    query: &str,
+    current_host: &str,
+    skills: &[orbit_agent::skills_store::SkillEntry],
+) -> Vec<orbit_agent::skills_store::SkillEntry> {
+    const MAX_SKILLS: usize = 4;
+    let trimmed = query.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        let mut matched: Vec<_> = skills
+            .iter()
+            .filter(|skill| {
+                skill
+                    .domains
+                    .iter()
+                    .any(|domain| host_matches_domain(current_host, domain))
+            })
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| a.name.cmp(&b.name));
+        matched.truncate(MAX_SKILLS);
+        return matched;
+    }
+
+    let skill_prefix = trimmed == "skill" || trimmed.starts_with("skill ");
+    let needle = if let Some(rest) = trimmed.strip_prefix("skill ") {
+        rest.trim()
+    } else if trimmed == "skill" {
+        ""
+    } else {
+        trimmed.as_str()
+    };
+
+    let mut scored: Vec<(i32, &orbit_agent::skills_store::SkillEntry)> = skills
+        .iter()
+        .filter_map(|skill| {
+            let name = skill.name.to_ascii_lowercase();
+            let desc = skill.description.to_ascii_lowercase();
+            let domain_boost = if skill
+                .domains
+                .iter()
+                .any(|d| host_matches_domain(current_host, d))
+            {
+                50
+            } else {
+                0
+            };
+
+            let mut score = if needle.is_empty() {
+                if skill_prefix {
+                    10
+                } else {
+                    0
+                }
+            } else if name == needle {
+                100
+            } else if name.starts_with(needle) {
+                60
+            } else if name.contains(needle) {
+                40
+            } else if desc.contains(needle) {
+                20
+            } else if skill
+                .domains
+                .iter()
+                .any(|d| d.to_ascii_lowercase().contains(needle))
+            {
+                15
+            } else {
+                0
+            };
+
+            if score == 0 {
+                return None;
+            }
+            score += domain_boost;
+            Some((score, skill))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored
+        .into_iter()
+        .take(MAX_SKILLS)
+        .map(|(_, skill)| skill.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,5 +1391,47 @@ mod tests {
         // Very tight viewport clamps to the right margin (12px) and never shrinks below field.
         assert_eq!(anchored_bar_width(240., 340., 700., 1.), 348.);
         assert_eq!(anchored_bar_width(240., 340., 500., 1.), 240.);
+    }
+
+    #[test]
+    fn skill_matching_and_domain_boost() {
+        use orbit_agent::skills_store::SkillEntry;
+
+        let skills = vec![
+            SkillEntry {
+                name: "deploy".to_string(),
+                description: "Deploy preview".to_string(),
+                domains: vec!["vercel.com".to_string()],
+                created_at: 1,
+            },
+            SkillEntry {
+                name: "deploy-prod".to_string(),
+                description: "Deploy to production".to_string(),
+                domains: vec!["github.com".to_string()],
+                created_at: 2,
+            },
+            SkillEntry {
+                name: "triage".to_string(),
+                description: "Triage issues".to_string(),
+                domains: vec!["github.com".to_string()],
+                created_at: 3,
+            },
+        ];
+
+        // Empty query surfaces only domain-matching skills.
+        let empty_gh = match_skills("", "github.com", &skills);
+        assert_eq!(empty_gh.len(), 2);
+        assert!(empty_gh
+            .iter()
+            .all(|s| s.domains.contains(&"github.com".to_string())));
+
+        // "skill " prefix matches all or filters after prefix, boosting current host.
+        let pref = match_skills("skill deploy", "github.com", &skills);
+        assert_eq!(pref[0].name, "deploy-prod");
+
+        // Direct query matches name/description and boosts domain match.
+        let direct = match_skills("deploy", "github.com", &skills);
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[0].name, "deploy-prod");
     }
 }
