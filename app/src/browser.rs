@@ -23,13 +23,13 @@ use std::{
 
 use gpui::Pixels;
 use gpui::{
-    canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba,
-    size, Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle,
-    Div, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Div,
+    DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
     ImageSource, InteractiveElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, RenderImage, Role, ScrollWheelEvent, SharedString, Stateful, StyledText,
     Subscription, Task, TouchPhase, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions,
+    WindowKind, WindowOptions, canvas, div, linear_color_stop, linear_gradient, point, prelude::*,
+    px, relative, rgb, rgba, size,
 };
 use gpui_cef::{CrashKind, EditCommand, Webview, WebviewOptions, Zoom};
 
@@ -41,6 +41,7 @@ use crate::{
 };
 
 mod agent;
+mod agent_pip;
 mod audio;
 mod downloads_ui;
 mod engines;
@@ -82,11 +83,11 @@ mod unread;
 pub(crate) use agent::{DeliverOptions, DeliverPresent, FinishOutcome, Go, Keep};
 pub(crate) use extensions::{eval_in_core_of, profile_key};
 pub(crate) use links::frontmost_window;
-pub use links::{open_urls, Arrivals, WindowStart};
+pub use links::{Arrivals, WindowStart, open_urls};
 pub use little::restore as restore_little;
 pub use notifications::start as start_notifications;
 pub use onboarding::{
-    is_next as onboarding_is_next, under_way as onboarding_under_way, WINDOW as ONBOARDING_WINDOW,
+    WINDOW as ONBOARDING_WINDOW, is_next as onboarding_is_next, under_way as onboarding_under_way,
 };
 pub use page_events::on_runtime_event;
 pub(crate) use pages::send_downloads_to_page;
@@ -746,7 +747,7 @@ impl LineEdit {
             "enter" => {
                 return EditOutcome::Submit {
                     reverse: keystroke.modifiers.shift,
-                }
+                };
             }
             "escape" => return EditOutcome::Cancel,
             "backspace" => {
@@ -851,6 +852,8 @@ pub struct BrowserWindow {
     toast_generation: u64,
     /// Calls in progress, and the one shown in the sidebar.
     calls: meeting::Calls,
+    /// Floating Agent PiP monitor window, and the space id it tracks.
+    agent_pip: Option<(u64, WindowHandle<agent_pip::AgentPipWindow>)>,
     /// Who page scripts have said hello from.
     /// Sites waiting on the strip about notifications.
     asking: notifications::Asking,
@@ -991,6 +994,7 @@ impl BrowserWindow {
             toast: None,
             toast_generation: 0,
             calls: Default::default(),
+            agent_pip: None,
             asking: Default::default(),
             sharing: Default::default(),
             store_pages: Default::default(),
@@ -4433,6 +4437,7 @@ impl BrowserWindow {
             .children(self.render_sharing(cx))
             .children(self.render_media_controls(cx))
             .children(toast_line)
+            .children(self.render_space_switcher_strip(cx))
             .children(self.render_tab_menu(cx))
             .children(self.render_folder_menu(cx))
     }
@@ -4778,6 +4783,126 @@ impl BrowserWindow {
             .min_h_0()
             .on_scroll_wheel(cx.listener(Self::on_sidebar_scroll))
             .child(tabs)
+    }
+
+    /// Compact bottom Space Switcher strip with live Agent & Unread badges.
+    fn render_space_switcher_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.is_private()
+            || (self.spaces.len() <= 1 && !self.spaces.iter().any(|s| s.control.is_some()))
+        {
+            return None;
+        }
+        let pills = self.spaces.iter().enumerate().map(|(index, space)| {
+            let is_active = index == self.current;
+            let has_agent = space.control.is_some();
+            let needs_attention = space
+                .control
+                .as_ref()
+                .is_some_and(|c| c.mark.hub_summary().4);
+            let badge =
+                agent_pip::space_badge_color(has_agent, needs_attention, space.delivered_unread);
+            let label: SharedString = if space.name.trim().is_empty() {
+                format!("Space {}", index + 1).into()
+            } else {
+                space.name.clone().into()
+            };
+
+            div()
+                .id(("sidebar-space-pill", space.id))
+                .role(Role::Button)
+                .aria_label(label)
+                .relative()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .when(is_active, |pill| {
+                    pill.bg(rgba(colors().glass_active))
+                        .border_1()
+                        .border_color(rgba(colors().stroke))
+                })
+                .when(!is_active, |pill| {
+                    pill.hover(|style| style.bg(rgba(colors().glass_hover)))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.enter_space(index, None, window, cx);
+                }))
+                .child(Self::render_space_icon(
+                    space,
+                    is_active || has_agent || space.delivered_unread,
+                ))
+                .when_some(badge, |pill, badge_color| {
+                    let dot = div()
+                        .absolute()
+                        .top(px(2.))
+                        .right(px(2.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgba(badge_color));
+                    if has_agent || needs_attention || space.delivered_unread {
+                        pill.child(
+                            dot.with_animation(
+                                ("sidebar-space-badge", space.id),
+                                Animation::new(Duration::from_millis(1600))
+                                    .repeat()
+                                    .with_easing(gpui::ease_in_out),
+                                |dot, delta| {
+                                    let pulse = 1. - (2. * delta - 1.).abs();
+                                    dot.opacity(0.4 + 0.6 * pulse)
+                                },
+                            ),
+                        )
+                    } else {
+                        pill.child(dot)
+                    }
+                })
+        });
+
+        Some(
+            div()
+                .id("sidebar-space-switcher")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .mt(px(4.))
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(rgba(colors().stroke))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(3.))
+                        .overflow_hidden()
+                        .children(pills),
+                )
+                .child(
+                    div()
+                        .id("sidebar-space-add")
+                        .role(Role::Button)
+                        .aria_label("Spaces Overview")
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(colors().glass_hover)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_spaces_overview(window, cx);
+                        }))
+                        .child(icon("plus", rgba(colors().text_dim))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// A space's icon or emoji, or a dot in its color when it has neither.
@@ -5772,6 +5897,9 @@ impl BrowserWindow {
             )
             .on_action(cx.listener(|this, _: &ShowAgentActivity, window, cx| {
                 this.open_hub_tab(hub::HubTab::Agents, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAgentPip, window, cx| {
+                this.toggle_agent_pip(window, cx);
             }))
             .map(|root| Self::on_chrome_actions(root, cx))
             .map(|root| Self::on_page_actions(root, cx))

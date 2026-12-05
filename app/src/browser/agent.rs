@@ -18,17 +18,17 @@ use std::{
 };
 
 use gpui::{
-    div, point, prelude::*, px, rgba, size, svg, Animation, AnimationExt, AnyElement, App,
-    BoxShadow, Context, Entity, FontWeight, KeyDownEvent, MouseButton, Role, SharedString,
-    Transformation, Window,
+    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, Entity, FontWeight, KeyDownEvent,
+    MouseButton, Role, SharedString, Transformation, Window, div, point, prelude::*, px, rgba,
+    size, svg,
 };
 use gpui_cef::{NavigationFilter, Webview};
 use orbit_agent::scope::DomainAllowlist;
 
 pub(crate) use super::profiles::AgentProfileMode;
-use super::{profiles, BrowserWindow, Space, SpaceTheme, Tab, TabOrigin, ThemeColor};
+use super::{BrowserWindow, Space, SpaceTheme, Tab, TabOrigin, ThemeColor, profiles};
 use crate::style::{
-    colors, glass, icon, rail_bg, window_drag_handle, TITLEBAR_HEIGHT, TRAFFIC_LIGHTS_WIDTH,
+    TITLEBAR_HEIGHT, TRAFFIC_LIGHTS_WIDTH, colors, glass, icon, rail_bg, window_drag_handle,
 };
 
 /// Style A ambient aura endpoints while the agent is actively driving the page.
@@ -2903,6 +2903,49 @@ impl BrowserWindow {
                         }),
                     ),
             )
+            .when_some(current_space_id, |dock, space_id| {
+                let pip_open = self.is_agent_pip_open_for(space_id);
+                dock.child(
+                    div()
+                        .id("agent-dock-pip")
+                        .role(Role::Button)
+                        .aria_label("Toggle Agent PiP Monitor")
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded_full()
+                        .bg(rgba(if pip_open { colors().accent } else { rail_bg() }))
+                        .border_1()
+                        .border_color(rgba(colors().stroke))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(if pip_open {
+                            colors().on_accent
+                        } else {
+                            colors().text_dim
+                        }))
+                        .cursor_pointer()
+                        .hover(|button| {
+                            if pip_open {
+                                button.opacity(0.9)
+                            } else {
+                                button
+                                    .bg(rgba(colors().glass_hover))
+                                    .text_color(rgba(colors().text))
+                            }
+                        })
+                        .child("PiP")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_agent_pip_for_space(space_id, window, cx);
+                            }),
+                        ),
+                )
+            })
             .when(working, |dock| {
                 dock.child(
                     div()
@@ -3590,7 +3633,7 @@ fn parse_space_theme(theme: &str) -> Result<SpaceTheme, String> {
         _ => {
             return Err(format!(
                 "Unknown theme {trimmed:?}. Use a preset name (graphite, indigo, violet, rose, sunset, amber, forest, ocean, dusk, aurora) or index 0-9."
-            ))
+            ));
         }
     };
     Ok(crate::style::theme_preset(idx))
