@@ -2123,6 +2123,25 @@ try {{
         if any(isinstance(s, dict) and s.get("name") == "sum-skill" for s in (after_entries or [])):
             raise CheckFailed(f"sum-skill still present after orbit skill rm: {list_after!r}")
 
+    # 5. MCP Resources protocol (`resources/list` & `resources/read` for `orbit://context/pinned`)
+    res_list_msg, _, _ = ctx.mcp.request("resources/list", {})
+    res_list = (res_list_msg.get("result") or {}).get("resources")
+    if not isinstance(res_list, list) or not any(
+        isinstance(item, dict) and item.get("uri") == "orbit://context/pinned" for item in res_list
+    ):
+        raise CheckFailed(f"MCP resources/list missing orbit://context/pinned: {res_list_msg!r}")
+
+    res_read_msg, _, _ = ctx.mcp.request("resources/read", {"uri": "orbit://context/pinned"})
+    contents = (res_read_msg.get("result") or {}).get("contents")
+    if (
+        not isinstance(contents, list)
+        or not contents
+        or contents[0].get("uri") != "orbit://context/pinned"
+        or contents[0].get("mimeType") != "text/markdown"
+        or not str(contents[0].get("text") or "").strip()
+    ):
+        raise CheckFailed(f"MCP resources/read returned unexpected payload: {res_read_msg!r}")
+
 
 VerifyCheckFn = Callable[[VerifyContext], None]
 

@@ -3115,14 +3115,34 @@ impl BrowserWindow {
         .detach();
     }
 
-    fn toggle_pin_context_for_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_pin_context_for_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.active_tab() else {
             return;
         };
         let tab_id = tab.id;
-        let title = tab.title(cx);
-        let url = tab.url(cx);
-        let space_id = self.current_space_id();
+        self.toggle_pin_context_for_tab(tab_id, window, cx);
+    }
+
+    fn toggle_pin_context_for_tab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((title, url, space_id)) = self.spaces.iter().find_map(|space| {
+            space
+                .favorites
+                .iter()
+                .chain(space.tabs.iter())
+                .find(|tab| tab.id == tab_id)
+                .map(|tab| (tab.title(cx), tab.url(cx), space.id))
+        }) else {
+            return;
+        };
         let Some(win_handle) = window.window_handle().downcast::<BrowserWindow>() else {
             return;
         };
@@ -4279,6 +4299,24 @@ impl BrowserWindow {
                 )
                 .on_click(action(|this, id, _, cx| this.toggle_pin(id, cx))),
             )
+            .when(!self.is_private(), |menu| {
+                let agent_pinned = crate::agent::pinned_context::is_pinned(id, cx);
+                menu.child(
+                    menu_item(
+                        "tab-menu-agent-pin",
+                        "map-pin",
+                        if agent_pinned {
+                            "Unpin from Agents"
+                        } else {
+                            "Pin for Agents"
+                        },
+                        false,
+                    )
+                    .on_click(action(|this, id, window, cx| {
+                        this.toggle_pin_context_for_tab(id, window, cx)
+                    })),
+                )
+            })
             .when(!move_targets.is_empty(), |menu| {
                 menu.child(menu_separator())
                     .child(

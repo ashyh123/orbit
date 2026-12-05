@@ -106,8 +106,8 @@
   - 补齐 `docs/agents.md` 中规划的侧边栏 Space 活跃 Agent 徽标，多 Agent 并行状态一目了然。
 - [ ] **Live Swarm-of-Tabs Mosaic（"Agent Wall"）**：
   - 当 Agent 通过 `Promise.all` 扇出 4–9 个后台标签页时，一键平铺为基于 GPUI Metal 的实时缩略网格，直观展示各标签页加载、滚动与提取状态，点击任意卡片即可放大查看或接管。
-- [ ] **`Cmd+K` Clean Markdown + Live MCP Pinned Resource（`orbit://context/pinned`）**：
-  - 零 AI 锁定的极速上下文工作流：从 `Cmd+K` 或右键菜单一键 **(a) 复制为精简 Markdown**、**(b) 将当前标签页或选中元素 Pin 为随 `dirty_epoch` 自动刷新的实时 MCP 资源（`orbit://context/pinned`）**、**(c) 在当前页直接运行 QuickJS Skill**。
+- [x] **`Cmd+K` Clean Markdown + Live MCP Pinned Resource（`orbit://context/pinned`）**：
+  - 零 AI 锁定的极速上下文工作流：从 `Cmd+K`（`Cmd+Shift+M`）、Hub 或标签右键菜单一键 **(a) 复制为精简 Markdown**、**(b) 将当前标签页 Pin 为随 `dirty_epoch` 自动刷新的实时 MCP 资源（`orbit://context/pinned` / `orbit://context/pinned/<tab_id>`）**。
 - [x] **Native `adblock-rust` in CEF**：
   - 在 `crates/gpui-cef` 的 `CefResourceRequestHandler::on_before_resource_load`（CEF IO 线程）中原生嵌入 Brave `adblock-rust` 引擎，绕过 `localhost` / `127.0.0.1` / `chrome-extension://` / `orbit://`，支持 `orbit://settings` 全局开关、`<profile>/adblock-rules.txt` 离线自定义规则及按 Space 开关（`space(action="set_adblock")`）。
   - 既填补 Chromium 158 下 MV2 uBlock Origin 退场的空白，也大幅降低 Agent 面对的 DOM 噪音与弹窗遮挡失败率。
@@ -138,6 +138,10 @@
 - **v0.3.2 已落地能力**：
   - [x] **Memory Diet（内存瘦身）**：引入 `memory_pressure.rs` 内存压力响应、`osr_hidden()` 隐藏标签页帧率/渲染门控、`agent_renderer.js` 按需懒注入，并彻底清理废弃的 `wry` 与 `access.rs` 模块
   - [x] **100x Agent Control Engine**：`tx`/混合 `batch` 事务批处理、`1.74–1.90ms` 流水线化可信点击（pipelined trusted clicks）、事件推送 `wait`、`0.23ms` p95 `FastRouter` 路由、`IOSurfaceGetSeed`/`ImageIO` 零拷贝截帧、`ApiIndex` + `fetchAll`（10 页 `42ms`）、`page.watch()` 响应式监听、`~/.orbit/skills/` 本地 QuickJS Skill 库、WebMCP 桥接
-- **v0.4.0（主力日用闭环）**：Adblock v2（EasyList/EasyPrivacy 本地规则包、侧边栏/地址栏计数与 Cosmetic 隐藏）、侧边栏 Space 活跃 Agent 徽标 + 轻量审计抽屉、H.264/AAC/HEVC CEF 构建 + Apple Developer ID 签名/公证与 Sparkle 自动更新、1Password/Bitwarden 密码扩展零 glitch 打磨。
-- **v0.5.0（原生 Agent 护城河）**：`orbit record` GUI 录制器、`Cmd+K` Clean Markdown + `orbit://context/pinned`、Arc 风格 URL 自动路由与 24h 自动归档、时间轴回放器。
+- **v0.4.0（主力日用闭环，Wave 1 已落地）**：
+  - [x] **Adblock v2**：单站点白名单（`adblock_allowlist` + `orbit://settings` 管理）、地址栏 Site Info 弹窗本页拦截计数与一键暂停/恢复、基于 `adblock 0.13` 的 Cosmetic CSS 元素隐藏
+  - [x] **Agent 实时活动与审计抽屉**：主线程与 `FastRouter` 统一 200 条内存环形缓冲、Browser Hub `Agents` 实时调用流标签页（过滤/Pause/Resume/Stop）与 Agent Dock 单行摘要直达
+  - [x] **`Cmd+K` 精简 Markdown + Live MCP Resource**：`Cmd+Shift+M` 复制干净 Markdown + `orbit://context/pinned`（`dirty_epoch` 缓存 + `resources/list`/`read`/`subscribe`）
+  - [ ] **剩余项**：侧边栏 Space 活跃 Agent 徽标、H.264/AAC/HEVC CEF 构建 + Apple Developer ID 签名/公证与 Sparkle 自动更新、1Password/Bitwarden 密码扩展零 glitch 打磨。
+- **v0.5.0（原生 Agent 护城河）**：`orbit record` GUI 录制器、Arc 风格 URL 自动路由与 24h 自动归档、时间轴回放器。
 - **明确反目标（不做）**：不内置任何 AI 模型/聊天/订阅；不继续平铺膨胀 MCP 工具；现阶段不做 Windows/Linux 移植；不做云账号同步服务端；不卷无头云爬虫赛道。

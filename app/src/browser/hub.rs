@@ -64,6 +64,7 @@ pub(super) enum HubAction {
     ToggleSplitView,
     StartReaderMode,
     OpenSiteInfo,
+    PinContextForAgent,
     OpenHistory,
     OpenDownloadsPage,
     OpenPasswords,
@@ -227,6 +228,7 @@ struct HubSnapshot {
     adblock_blocked: u64,
     split_active: bool,
     sidebar_open: bool,
+    pinned_for_agents: bool,
     spaces: Vec<HubSpaceSummary>,
     active_agents: Vec<HubAgentSpaceSummary>,
     current_space_audit_label: String,
@@ -270,6 +272,9 @@ impl HubSnapshot {
 
         let (adblock_enabled, adblock_blocked) = browser.space_adblock_state(active_space.id, cx);
         let split_active = browser.active_pane_count() > 1;
+        let pinned_for_agents = browser
+            .active_tab()
+            .is_some_and(|tab| crate::agent::pinned_context::is_pinned(tab.id, cx));
 
         let mut agent_spaces_count = 0usize;
         let mut active_agents = Vec::new();
@@ -342,6 +347,7 @@ impl HubSnapshot {
             adblock_blocked,
             split_active,
             sidebar_open: browser.show_sidebar,
+            pinned_for_agents,
             spaces,
             active_agents,
             current_space_audit_label,
@@ -810,6 +816,38 @@ impl BrowserHub {
                             ))
                             .child("Site Info"),
                     ),
+            )
+            .child(
+                chip_button(
+                    "hub-pin-context",
+                    if snap.pinned_for_agents {
+                        "Unpin from Agents (MCP)"
+                    } else {
+                        "Pin for Agents (MCP)"
+                    },
+                    snap.pinned_for_agents,
+                    snap.has_page && !snap.is_private,
+                )
+                .w_full()
+                .justify_center()
+                .when(snap.has_page && !snap.is_private, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger(HubAction::PinContextForAgent, true, cx);
+                    }))
+                })
+                .child(icon(
+                    "map-pin",
+                    rgba(if snap.pinned_for_agents {
+                        colors().accent
+                    } else {
+                        colors().text_dim
+                    }),
+                ))
+                .child(if snap.pinned_for_agents {
+                    "Pinned for Agents (MCP)"
+                } else {
+                    "Pin for Agents (MCP)"
+                }),
             );
 
         let spaces_section = (!snap.is_private || snap.spaces.len() > 1).then(|| {
@@ -2264,6 +2302,7 @@ impl BrowserWindow {
             HubAction::ToggleSplitView => self.toggle_split(window, cx),
             HubAction::StartReaderMode => self.start_reader(cx),
             HubAction::OpenSiteInfo => self.open_site_info(window, cx),
+            HubAction::PinContextForAgent => self.toggle_pin_context_for_agent(window, cx),
             HubAction::OpenHistory => self.open_own_page("history", window, cx),
             HubAction::OpenDownloadsPage => self.open_own_page("downloads", window, cx),
             HubAction::OpenPasswords => self.open_passwords(window, cx),

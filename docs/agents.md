@@ -12,12 +12,14 @@ and can be toggled off in Settings).
 ## What is built
 
 - **The `orbit` CLI & MCP server** (`crates/orbit-agent/`):
-  - `orbit mcp [--slim]`: MCP server over stdio (`initialize`, `tools/list`,
+  - `orbit mcp [--slim | --micro]`: MCP server over stdio (`initialize`, `tools/list`,
     `tools/call`, `ping`, `notifications/cancelled` with end-to-end
     cancellation propagation into `agent.sock` and QuickJS-NG scripts) exposing
     43 tools plus server instructions (`--slim` exposes the 7-tool Script-First
-    surface to cut initial `tools/list` schema overhead by >70% while still
-    accepting all 43 tools in `tools/call` and `script`);
+    surface to cut initial `tools/list` schema overhead by >70%, and `--micro`
+    exposes a 1-tool `script` Code Mode surface for >100x handshake compression
+    with `orbit.help(topic?)` while both still accept all 43 tools in
+    `tools/call` and `script`);
   - `orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
     runs programmable JavaScript workflows in the embedded QuickJS-NG
     (`rquickjs`) runtime;
@@ -28,10 +30,10 @@ and can be toggled off in Settings).
   - `orbit install-cli [--path <dest>] [--uninstall] [--json]`: symlinks
     `orbit` into `/usr/local/bin` or `~/.local/bin` (also exposed in
     Settings › Agents);
-  - `orbit setup-mcp [--client <name>] [--command <path>] [--slim | --full] [--dry-run] [--uninstall] [--json]`:
+  - `orbit setup-mcp [--client <name>] [--command <path>] [--slim | --micro | --full] [--dry-run] [--uninstall] [--json]`:
     auto-detects and configures Claude Code, Cursor, Antigravity, Codex, Gemini
     CLI, and Windsurf with `.bak` backups (defaults to `["mcp", "--slim"]`; pass
-    `--full` for all 43 tools);
+    `--micro` for 1-tool Code Mode or `--full` for all 43 tools);
   - `orbit audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]`:
     inspects `<profile>/agent-audit.jsonl` (`0600`, size-rotated, redacted);
   - `orbit skill [--json]` and `orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]`:
@@ -445,3 +447,8 @@ Settled:
 - At most one agent per window; each agent gets its own window and cursor color.
 - It must always be obvious when an agent is working.
 - `cli.sock` (`orbit import`) stays strictly separated from `agent.sock` (MCP).
+
+## MCP Resources & Agent Activity Drawer
+
+- **Live Pinned Context (`orbit://context/pinned`)**: `orbit mcp` (Full, Slim, and Micro modes) advertises MCP `resources` (`resources/list`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`). Users can press `Cmd+Shift+M` (`Copy Page as Markdown`) or use `Cmd+K` (`Pin Page for Agents (MCP)`) / the Hub Overview toggle / tab context menu to pin tabs for agents. Reads are cached by `dirty_epoch` + `url` and refresh silently on page changes without stealing focus.
+- **UI Agent Activity Drawer**: Browser Hub includes an `Agents` tab (`Cmd+K` → `Agent Activity`, or the `Activity` pill in the Agent Dock) backed by an in-memory 200-entry ring buffer unified across main-thread and `FastRouter` tool calls, with `All` / `Errors` / `This Space` filters and inline Pause/Resume/Stop controls.
