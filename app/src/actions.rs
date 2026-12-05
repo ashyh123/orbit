@@ -5,7 +5,7 @@
 //! gpui matches key bindings before the focused element sees the key, so these
 //! work while a web page has focus and never reach the page.
 
-use gpui::{actions, Action, App, KeyBinding, Menu, MenuItem, OsAction};
+use gpui::{Action, App, KeyBinding, Menu, MenuItem, OsAction, actions};
 
 actions!(
     orbit_browser,
@@ -81,6 +81,7 @@ actions!(
         SaveAsPdf,
         ReaderMode,
         PictureInPicture,
+        ToggleAgentPip,
         ToggleLittleLinks,
         // Orbit's own pages
         ShowAbout,
@@ -299,6 +300,12 @@ commands![
         "pip float video",
         "device-tv",
         PictureInPicture
+    ),
+    (
+        "Toggle Agent PiP Monitor",
+        "agent pip floating monitor",
+        "device-tv",
+        ToggleAgentPip
     ),
     ("Developer Tools", "inspect devtools", "code", DevTools),
     ("Zoom In", "bigger", "plus", ZoomIn),

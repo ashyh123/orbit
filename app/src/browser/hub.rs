@@ -8,16 +8,17 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, prelude::*, px, relative, rgb, rgba, AnyElement, App, Context, Div, ElementId,
-    EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, SharedString, Stateful,
-    Subscription, Task, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions,
+    AnyElement, App, Context, Div, ElementId, EventEmitter, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, Role, SharedString, Stateful, Subscription, Task, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, prelude::*, px,
+    relative, rgb, rgba,
 };
 use gpui_cef::{DownloadAction, DownloadState, Zoom};
 
 use super::{
+    BrowserWindow, SIDEBAR_PAD_X,
     agent::{self, AGENT_AURORA_A, AGENT_WAIT},
-    close_overlay, BrowserWindow, SIDEBAR_PAD_X,
+    close_overlay,
 };
 use crate::{
     agent::audit::{self, ActivityEntry},
@@ -74,6 +75,7 @@ pub(super) enum HubAction {
     ToggleAgentsQuiet,
     OpenAgentsSettings,
     ToggleAgentPause(u64),
+    ToggleAgentPip(u64),
     StopAgentSpace(u64),
     ClearAgentActivity,
     ToggleSidebar,
@@ -403,26 +405,28 @@ impl BrowserHub {
             return;
         }
         self.last_activity_seq = audit::activity_seq();
-        let task = cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(HUB_ACTIVITY_POLL_INTERVAL)
-                .await;
-            let seq = audit::activity_seq();
-            let keep_going = this
-                .update(cx, |this, cx| {
-                    if this.active_tab != HubTab::Agents {
-                        this._poll_task = None;
-                        return false;
-                    }
-                    if seq != this.last_activity_seq {
-                        this.last_activity_seq = seq;
-                        cx.notify();
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !keep_going {
-                break;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(HUB_ACTIVITY_POLL_INTERVAL)
+                    .await;
+                let seq = audit::activity_seq();
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.active_tab != HubTab::Agents {
+                            this._poll_task = None;
+                            return false;
+                        }
+                        if seq != this.last_activity_seq {
+                            this.last_activity_seq = seq;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
             }
         });
         self._poll_task = Some(task);
@@ -1255,6 +1259,24 @@ impl BrowserHub {
                                             }))
                                             .child("View"),
                                     )
+                                    .child(
+                                        chip_button(
+                                            "hub-agent-pip",
+                                            "Toggle Agent PiP",
+                                            false,
+                                            true,
+                                        )
+                                        .id(("hub-agent-pip", space_id))
+                                        .h(px(22.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trigger(
+                                                HubAction::ToggleAgentPip(space_id),
+                                                true,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("PiP"),
+                                    )
                                     .when(!agent.finished, |row| {
                                         row.child(
                                             chip_button(
@@ -1670,17 +1692,19 @@ impl BrowserHub {
                 .into_any_element(),
             ]
         } else {
-            vec![small_action(
-                ElementId::NamedInteger("hub-dl-reveal".into(), key),
-                "Show in Finder",
-                true,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.trigger(HubAction::RevealDownload(key), false, cx);
-            }))
-            .child(icon("folder", rgba(colors().text_dim)))
-            .into_any_element()]
+            vec![
+                small_action(
+                    ElementId::NamedInteger("hub-dl-reveal".into(), key),
+                    "Show in Finder",
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.trigger(HubAction::RevealDownload(key), false, cx);
+                }))
+                .child(icon("folder", rgba(colors().text_dim)))
+                .into_any_element(),
+            ]
         };
 
         div()
@@ -2320,6 +2344,9 @@ impl BrowserWindow {
             }
             HubAction::ToggleAgentPause(space_id) => {
                 self.toggle_agent_pause_for_space(space_id, cx);
+            }
+            HubAction::ToggleAgentPip(space_id) => {
+                self.toggle_agent_pip_for_space(space_id, window, cx);
             }
             HubAction::StopAgentSpace(space_id) => {
                 self.stop_agent_space_from_hub(space_id, window, cx);
