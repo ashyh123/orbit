@@ -48,6 +48,7 @@ mod extensions;
 mod external;
 mod folders;
 mod fullscreen;
+mod hint_mode;
 mod hub;
 mod idle;
 mod import;
@@ -5749,6 +5750,7 @@ impl BrowserWindow {
             .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(window, cx)))
             .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_step(true, cx)))
             .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.find_step(false, cx)))
+            .on_action(cx.listener(|this, _: &ToggleHintMode, _, cx| this.toggle_hint_mode(cx)))
             .on_action(cx.listener(|this, _: &DevTools, _, cx| {
                 this.with_page(cx, |page| page.show_dev_tools())
             }))

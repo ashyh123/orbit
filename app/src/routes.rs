@@ -142,6 +142,21 @@ pub fn space_for(routes: &[LinkRoute], url: &str) -> Option<u64> {
         .map(|route| route.space)
 }
 
+/// Returns the target space id for an in-app new-tab link when auto-routing is
+/// enabled, a route matches `url`, and the target differs from
+/// `current_space_id`.
+pub fn should_route_in_app(
+    route_in_app_links: bool,
+    routes: &[LinkRoute],
+    current_space_id: u64,
+    url: &str,
+) -> Option<u64> {
+    if !route_in_app_links {
+        return None;
+    }
+    space_for(routes, url).filter(|&target| target != current_space_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +309,26 @@ mod tests {
     fn routes_come_back_from_json_unchanged() {
         let routes = routes(&[("github.com/acme", 1_730_000_000_000), ("a.example", 2)]);
         assert_eq!(routes_from(&routes_json(&routes)), Some(routes));
+    }
+
+    #[test]
+    fn in_app_routing_requires_enabled_flag_match_and_different_space() {
+        let routes = routes(&[("github.com", 2), ("linear.app", 3)]);
+        assert_eq!(
+            should_route_in_app(false, &routes, 1, "https://github.com/org/repo"),
+            None
+        );
+        assert_eq!(
+            should_route_in_app(true, &routes, 1, "https://github.com/org/repo"),
+            Some(2)
+        );
+        assert_eq!(
+            should_route_in_app(true, &routes, 2, "https://github.com/org/repo"),
+            None
+        );
+        assert_eq!(
+            should_route_in_app(true, &routes, 1, "https://example.com"),
+            None
+        );
     }
 }

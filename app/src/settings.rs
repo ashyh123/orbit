@@ -78,6 +78,8 @@ pub struct Settings {
     pub agents_quiet: bool,
     /// Sites whose links from other apps open in a space of their own.
     pub link_routes: Vec<LinkRoute>,
+    /// Whether links opened in a new tab inside a page also follow `link_routes`.
+    pub route_in_app_links: bool,
     /// The welcome page has been shown.
     pub onboarded: bool,
     /// Which of [`crate::app_icon::ICONS`] the Dock shows.
@@ -112,6 +114,7 @@ impl Default for Settings {
             agents: true,
             agents_quiet: true,
             link_routes: Vec::new(),
+            route_in_app_links: false,
             onboarded: false,
             app_icon: crate::app_icon::DEFAULT.into(),
             usage_counts: None,
@@ -264,6 +267,7 @@ impl Settings {
         if let Some(routes) = routes_from(&value["link_routes"]) {
             settings.link_routes = routes;
         }
+        settings.route_in_app_links = boolean("route_in_app_links", settings.route_in_app_links);
         settings.onboarded = boolean("onboarded", settings.onboarded);
         if let Some(icon) = value["app_icon"].as_str().and_then(crate::app_icon::find) {
             settings.app_icon = icon.id.to_string();
@@ -303,6 +307,7 @@ impl Settings {
             "agents": self.agents,
             "agents_quiet": self.agents_quiet,
             "link_routes": routes_json(&self.link_routes),
+            "route_in_app_links": self.route_in_app_links,
             "onboarded": self.onboarded,
             "app_icon": self.app_icon,
             "usage_counts": self.usage_counts,
@@ -382,6 +387,7 @@ impl Settings {
                 next.link_routes = routes_from(value)
                     .ok_or("A site is an address like github.com or github.com/acme")?;
             }
+            "route_in_app_links" => next.route_in_app_links = flag()?,
             _ => return Err(format!("There is no setting called {key}")),
         }
         Ok(next)
@@ -561,6 +567,7 @@ mod tests {
                 site: "github.com/acme".into(),
                 space: 1_730_000_000_000,
             }],
+            route_in_app_links: true,
             onboarded: true,
             app_icon: "cyber".into(),
             usage_counts: Some(false),
@@ -871,6 +878,28 @@ mod tests {
             .is_err());
         assert!(defaults
             .with_change("adblock_allowlist", &json!("example.com"))
+            .is_err());
+    }
+
+    #[test]
+    fn route_in_app_links_defaults_false_and_roundtrips() {
+        let defaults = Settings::default();
+        assert!(!defaults.route_in_app_links);
+
+        let parsed_empty = Settings::from_json(&json!({}));
+        assert!(!parsed_empty.route_in_app_links);
+
+        let enabled = defaults
+            .with_change("route_in_app_links", &json!(true))
+            .unwrap();
+        assert!(enabled.route_in_app_links);
+        assert_eq!(enabled.to_json()["route_in_app_links"], json!(true));
+
+        let roundtrip = Settings::from_json(&enabled.to_json());
+        assert!(roundtrip.route_in_app_links);
+
+        assert!(defaults
+            .with_change("route_in_app_links", &json!("yes"))
             .is_err());
     }
 }
