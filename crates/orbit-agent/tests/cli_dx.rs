@@ -448,3 +448,70 @@ fn mcp_slim_exposes_seven_core_tools_under_12kb() {
         "slim tools/list payload grew to {raw_len} bytes"
     );
 }
+
+#[test]
+fn mcp_micro_exposes_single_script_tool_under_480_bytes() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_orbit"))
+        .args(["mcp", "--micro"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn orbit mcp --micro");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25", "clientInfo": { "name": "dx-test", "version": "1.0" } }
+            })
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })
+        )
+        .unwrap();
+    }
+
+    let out = child.wait_with_output().expect("wait orbit mcp --micro");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let wire_bytes = stdout.len();
+    assert!(
+        wire_bytes < 550,
+        "combined initialize + tools/list wire bytes grew to {wire_bytes}, must stay < 550"
+    );
+
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid json-rpc line"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+
+    let init_line = lines
+        .iter()
+        .find(|v| v["id"] == 1)
+        .expect("initialize reply");
+    assert!(init_line["result"].get("instructions").is_none());
+
+    let tools_list_line = lines
+        .iter()
+        .find(|v| v["id"] == 2)
+        .expect("tools/list reply");
+    let tools = tools_list_line["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "script");
+}

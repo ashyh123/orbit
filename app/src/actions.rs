@@ -44,6 +44,8 @@ actions!(
         ActivateLastTab,
         CopyUrl,
         CopyUrlAsMarkdown,
+        CopyPageAsMarkdown,
+        PinContextForAgent,
         PasteAndGo,
         ViewSource,
         // Spaces
@@ -143,6 +145,7 @@ shortcuts![
     ("cmd-d", TogglePin),
     ("cmd-shift-c", CopyUrl),
     ("cmd-shift-alt-c", CopyUrlAsMarkdown),
+    ("cmd-shift-m", CopyPageAsMarkdown),
     ("cmd-l", FocusAddressBar),
     ("cmd-s", ToggleSidebar),
     ("ctrl-shift-s", ToggleSplitView),
@@ -271,6 +274,18 @@ commands![
         "address link",
         "code",
         CopyUrlAsMarkdown
+    ),
+    (
+        "Copy Page as Markdown",
+        "markdown article text copy",
+        "copy",
+        CopyPageAsMarkdown
+    ),
+    (
+        "Pin Page for Agents (MCP)",
+        "agent context pin resource mcp",
+        "pin",
+        PinContextForAgent
     ),
     ("Paste and Go", "clipboard open", "clipboard", PasteAndGo),
     ("Reload", "refresh", "refresh", Reload),
@@ -610,6 +625,8 @@ pub fn menus(recently_closed: &[String]) -> Vec<Menu> {
                 MenuItem::action("Duplicate Tab", DuplicateTab),
                 MenuItem::action("Copy URL", CopyUrl),
                 MenuItem::action("Copy URL as Markdown", CopyUrlAsMarkdown),
+                MenuItem::action("Copy Page as Markdown", CopyPageAsMarkdown),
+                MenuItem::action("Pin Page for Agents (MCP)", PinContextForAgent),
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PreviousTab),

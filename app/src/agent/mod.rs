@@ -21,6 +21,7 @@ pub mod audit;
 pub(crate) mod fast_router;
 mod native_tools;
 pub mod page;
+pub mod pinned_context;
 pub mod replies;
 mod scroll_settle;
 pub mod server;
@@ -262,6 +263,7 @@ pub fn init(cx: &mut App) {
     })
     .detach();
     apply_setting(cx);
+    pinned_context::init(cx);
 }
 
 fn teardown_agent_space(
@@ -505,6 +507,22 @@ fn handle(connection: u64, request: Request, cx: &mut App) -> Option<Result<Valu
         tools::start(connection, request, cx);
         return None;
     }
+    if known && said_hello && request.method == "resources_read" {
+        let id = request.id;
+        let uri = request
+            .params
+            .get("uri")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let task = pinned_context::read_resource(&uri, cx);
+        cx.spawn(async move |cx| {
+            let outcome = task.await;
+            cx.update(|cx| reply(connection, id, outcome, cx));
+        })
+        .detach();
+        return None;
+    }
     Some(answer(connection, &request, cx))
 }
 
@@ -530,7 +548,9 @@ fn answer(connection: u64, request: &Request, cx: &mut App) -> Result<Value, Err
             Ok(json!({ "cancelled": found }))
         }
         "spaces" => Ok(spaces(connection, cx)),
-        method if orbit_agent::tools::find(method).is_some() => Err(Error::new(
+        "resources_list" => Ok(json!({ "resources": pinned_context::list_descriptors(cx) })),
+        "resources_read" => Err(Error::new(code::REFUSED, "Unknown connection.")),
+        method if orbit_agent::tools::find_meta(method).is_some() => Err(Error::new(
             code::NOT_YET,
             format!(
                 "This version of {} can't do `{method}` yet. Tell the person it is still \

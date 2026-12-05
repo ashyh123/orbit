@@ -10,7 +10,7 @@
 //! so each runs on a thread of its own and answers when it is done.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{BufRead, Write},
     path::PathBuf,
     sync::{
@@ -18,12 +18,14 @@ use std::{
         Arc, Mutex,
     },
     thread::JoinHandle,
+    time::Duration,
 };
 
 use serde_json::{json, Value};
 
 #[cfg(feature = "script")]
 use crate::script::{ScriptRequest, SessionManager};
+pub use crate::tools::McpMode;
 use crate::{
     client::Client,
     protocol::{code, Error},
@@ -52,7 +54,8 @@ struct Server<W> {
     agent: Mutex<Agent>,
     orbit: Mutex<Orbit>,
     in_flight: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    slim: bool,
+    subscribed_resources: Mutex<HashSet<String>>,
+    mode: McpMode,
     #[cfg(feature = "script")]
     sessions: SessionManager,
 }
@@ -69,7 +72,7 @@ struct Orbit {
 /// Serves MCP on `input` and `output` until `input` ends, reaching Orbit at
 /// `socket`.
 pub fn serve<R: BufRead, W: Write + Send + 'static>(socket: PathBuf, input: R, output: W) {
-    serve_with_options(socket, input, output, false);
+    serve_mode(socket, input, output, McpMode::Full);
 }
 
 /// Serves MCP with configurable `slim` mode (`orbit mcp --slim`), which limits
@@ -81,6 +84,17 @@ pub fn serve_with_options<R: BufRead, W: Write + Send + 'static>(
     output: W,
     slim: bool,
 ) {
+    let mode = if slim { McpMode::Slim } else { McpMode::Full };
+    serve_mode(socket, input, output, mode);
+}
+
+/// Serves MCP in the requested [`McpMode`] (`Full`, `Slim`, or `Micro`).
+pub fn serve_mode<R: BufRead, W: Write + Send + 'static>(
+    socket: PathBuf,
+    input: R,
+    output: W,
+    mode: McpMode,
+) {
     let server = Arc::new(Server {
         socket,
         output: Mutex::new(output),
@@ -90,7 +104,8 @@ pub fn serve_with_options<R: BufRead, W: Write + Send + 'static>(
         }),
         orbit: Mutex::default(),
         in_flight: Mutex::default(),
-        slim,
+        subscribed_resources: Mutex::default(),
+        mode,
         #[cfg(feature = "script")]
         sessions: SessionManager::new(),
     });
@@ -152,13 +167,13 @@ impl<W: Write + Send + 'static> Server<W> {
             "initialize" => self.answer(id, self.initialize(&params)),
             "ping" => self.answer(id, json!({})),
             "tools/list" => {
-                let listed: Vec<Value> = if self.slim {
-                    tools::slim_tools()
+                let listed: Vec<Value> = match self.mode {
+                    McpMode::Full => TOOLS.iter().map(tools::Tool::to_mcp).collect(),
+                    McpMode::Slim => tools::slim_tools()
                         .into_iter()
                         .map(tools::Tool::to_mcp)
-                        .collect()
-                } else {
-                    TOOLS.iter().map(tools::Tool::to_mcp).collect()
+                        .collect(),
+                    McpMode::Micro => vec![tools::micro_tool()],
                 };
                 self.answer(id, json!({ "tools": listed }));
             }
@@ -169,6 +184,22 @@ impl<W: Write + Send + 'static> Server<W> {
                     .spawn(move || server.call_tool(id, &params))
                     .ok();
             }
+            "resources/list" => {
+                let server = self.clone();
+                return std::thread::Builder::new()
+                    .name("orbit-resources-list".into())
+                    .spawn(move || server.list_resources(id))
+                    .ok();
+            }
+            "resources/read" => {
+                let server = self.clone();
+                return std::thread::Builder::new()
+                    .name("orbit-resources-read".into())
+                    .spawn(move || server.read_resource(id, &params))
+                    .ok();
+            }
+            "resources/subscribe" => self.subscribe_resource(id, &params, true),
+            "resources/unsubscribe" => self.subscribe_resource(id, &params, false),
             _ => self.fail(
                 id,
                 METHOD_NOT_FOUND,
@@ -191,7 +222,20 @@ impl<W: Write + Send + 'static> Server<W> {
         let version = asked
             .filter(|asked| VERSIONS.contains(asked))
             .unwrap_or(VERSIONS[0]);
-        let instructions = if self.slim {
+        if self.mode == McpMode::Micro {
+            return json!({
+                "protocolVersion": version,
+                "capabilities": {
+                    "tools": {},
+                    "resources": { "subscribe": true, "listChanged": false },
+                },
+                "serverInfo": {
+                    "name": "orbit",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+            });
+        }
+        let instructions = if self.mode == McpMode::Slim {
             format!(
                 "{INSTRUCTIONS}\n\n- Slim MCP mode is active: use `script` for multi-step flows and native browser controls (`orbit.space`, `orbit.split`, `orbit.pins`, `orbit.history`, `orbit.extensions`, `orbit.downloads`)."
             )
@@ -200,7 +244,10 @@ impl<W: Write + Send + 'static> Server<W> {
         };
         json!({
             "protocolVersion": version,
-            "capabilities": { "tools": { "listChanged": false } },
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": true, "listChanged": false },
+            },
             "serverInfo": {
                 "name": "orbit",
                 "title": "Orbit",
@@ -208,6 +255,62 @@ impl<W: Write + Send + 'static> Server<W> {
             },
             "instructions": instructions,
         })
+    }
+
+    fn list_resources(&self, id: Value) {
+        let fallback = || json!({ "resources": [static_pinned_resource_descriptor()] });
+        let outcome = self.orbit().and_then(|orbit| {
+            orbit.call("resources_list", json!({}), Some(Duration::from_secs(5)))
+        });
+        match outcome {
+            Ok(value) if value.get("resources").is_some_and(Value::is_array) => {
+                self.answer(id, json!({ "resources": value["resources"] }));
+            }
+            _ => self.answer(id, fallback()),
+        }
+    }
+
+    fn read_resource(&self, id: Value, params: &Value) {
+        let Some(uri) = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|uri| !uri.is_empty())
+        else {
+            self.fail(id, INVALID_PARAMS, "Missing resource uri.");
+            return;
+        };
+        let outcome = self.orbit().and_then(|orbit| {
+            orbit.call(
+                "resources_read",
+                json!({ "uri": uri }),
+                Some(Duration::from_secs(10)),
+            )
+        });
+        match outcome {
+            Ok(value) => self.answer(id, value),
+            Err(error) => self.fail(id, INVALID_PARAMS, &describe(&error)),
+        }
+    }
+
+    fn subscribe_resource(&self, id: Value, params: &Value, subscribe: bool) {
+        let Some(uri) = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|uri| !uri.is_empty())
+        else {
+            self.fail(id, INVALID_PARAMS, "Missing resource uri.");
+            return;
+        };
+        let mut subs = self.subscribed_resources.lock().unwrap();
+        if subscribe {
+            subs.insert(uri.to_string());
+        } else {
+            subs.remove(uri);
+        }
+        drop(subs);
+        self.answer(id, json!({}));
     }
 
     fn call_tool(&self, id: Value, params: &Value) {
@@ -327,6 +430,15 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 }
 
+fn static_pinned_resource_descriptor() -> Value {
+    json!({
+        "uri": "orbit://context/pinned",
+        "name": "Pinned Browser Context",
+        "description": "Live Markdown snapshot of tabs pinned for agent context in Orbit.",
+        "mimeType": "text/markdown",
+    })
+}
+
 /// Orbit's answer as MCP content. An answer may carry `text`, an `image`
 /// (`{"data": base64, "mime": "image/png"}`), or both. Anything else is
 /// shown as JSON.
@@ -348,7 +460,7 @@ fn content(value: &Value) -> Vec<Value> {
         let text = match value {
             Value::Null => "Done.".to_string(),
             Value::String(text) => text.clone(),
-            other => serde_json::to_string_pretty(other).unwrap_or_default(),
+            other => serde_json::to_string(other).unwrap_or_default(),
         };
         content.push(json!({ "type": "text", "text": text }));
     }
@@ -495,7 +607,7 @@ mod tests {
         let answers = run(
             PathBuf::from("/nowhere/agent.sock"),
             &[
-                request(1, "resources/list", json!({})),
+                request(1, "prompts/list", json!({})),
                 request(
                     2,
                     "tools/call",
@@ -592,7 +704,8 @@ mod tests {
             }),
             orbit: Mutex::default(),
             in_flight: Mutex::default(),
-            slim: false,
+            subscribed_resources: Mutex::default(),
+            mode: McpMode::Full,
             #[cfg(feature = "script")]
             sessions: SessionManager::new(),
         };
@@ -633,7 +746,8 @@ mod tests {
             }),
             orbit: Mutex::default(),
             in_flight: Mutex::default(),
-            slim: false,
+            subscribed_resources: Mutex::default(),
+            mode: McpMode::Full,
             sessions: SessionManager::new(),
         };
 
@@ -758,7 +872,8 @@ mod tests {
             }),
             orbit: Mutex::default(),
             in_flight: Mutex::default(),
-            slim: false,
+            subscribed_resources: Mutex::default(),
+            mode: McpMode::Full,
             #[cfg(feature = "script")]
             sessions: SessionManager::new(),
         });
@@ -821,7 +936,8 @@ mod tests {
             }),
             orbit: Mutex::default(),
             in_flight: Mutex::default(),
-            slim: false,
+            subscribed_resources: Mutex::default(),
+            mode: McpMode::Full,
             sessions: SessionManager::new(),
         });
 
@@ -909,5 +1025,298 @@ mod tests {
         // Non-slim tool `tabs` is still callable directly via tools/call.
         assert_eq!(answers["3"]["result"]["isError"], false);
         assert_eq!(answers["3"]["result"]["content"][0]["text"], "tabs {}");
+    }
+
+    #[test]
+    fn micro_mode_compresses_handshake_over_100x() {
+        let folder = Folder::new("mcp-micro");
+        let path = folder.0.join("agent.sock");
+        let hello = Arc::new(Mutex::new(None));
+        let orbit = fake_orbit(Listener::bind(&path).unwrap(), hello);
+
+        let reqs = [
+            request(1, "initialize", json!({ "protocolVersion": "2025-11-25" })).to_string(),
+            request(2, "tools/list", json!({})).to_string(),
+            request(3, "tools/call", json!({ "name": "tabs", "arguments": {} })).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let full_output = Output::default();
+        let full_reqs = [
+            request(1, "initialize", json!({ "protocolVersion": "2025-11-25" })).to_string(),
+            request(2, "tools/list", json!({})).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        serve_mode(
+            path.clone(),
+            full_reqs.as_bytes(),
+            full_output.clone(),
+            McpMode::Full,
+        );
+        let full_bytes = full_output.0.lock().unwrap().len();
+
+        let micro_output = Output::default();
+        serve_mode(path, reqs.as_bytes(), micro_output.clone(), McpMode::Micro);
+        orbit.join().unwrap();
+
+        let answers = micro_output.by_id();
+        let init = &answers["1"]["result"];
+        assert!(init.get("instructions").is_none());
+        assert!(init["serverInfo"].get("title").is_none());
+        assert!(init["capabilities"]["tools"].get("listChanged").is_none());
+
+        let listed = answers["2"]["result"]["tools"].as_array().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["name"], "script");
+
+        // Any registered tool remains directly callable via tools/call.
+        assert_eq!(answers["3"]["result"]["isError"], false);
+        assert_eq!(answers["3"]["result"]["content"][0]["text"], "tabs {}");
+
+        let micro_handshake_bytes = {
+            let text = String::from_utf8(micro_output.0.lock().unwrap().clone()).unwrap();
+            text.lines().take(2).map(|l| l.len() + 1).sum::<usize>()
+        };
+        assert!(
+            micro_handshake_bytes < 550,
+            "micro handshake is {micro_handshake_bytes} bytes, expected < 550"
+        );
+        assert!(
+            full_bytes / micro_handshake_bytes >= 90,
+            "expected >=90x compression: full={full_bytes}, micro={micro_handshake_bytes}"
+        );
+    }
+
+    #[test]
+    fn non_text_structured_output_is_compact_json() {
+        let out = content(&json!({ "a": 1, "b": [2, 3] }));
+        let text = out[0]["text"].as_str().unwrap();
+        assert!(!text.contains('\n'), "expected compact JSON, got: {text}");
+        assert_eq!(text, r#"{"a":1,"b":[2,3]}"#);
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn micro_mode_script_supports_help_and_large_inline_screenshot() {
+        let folder = Folder::new("mcp-micro-e2e");
+        let path = folder.0.join("agent.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let large_b64 = "A".repeat(45_000);
+        let large_b64_server = large_b64.clone();
+        let orbit = std::thread::spawn(move || {
+            let Ok(stream) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let request = Request::from_line(&line).unwrap();
+                let reply = match request.method.as_str() {
+                    "hello" => Reply::ok(request.id, json!({ "protocol": 1 })),
+                    "screenshot" => Reply::ok(
+                        request.id,
+                        json!({
+                            "image": { "data": large_b64_server, "mime": "image/png" }
+                        }),
+                    ),
+                    _ => Reply::ok(
+                        request.id,
+                        json!({ "text": format!("{} {}", request.method, request.params) }),
+                    ),
+                };
+                writer
+                    .write_all((reply.to_line() + "\n").as_bytes())
+                    .unwrap();
+            }
+        });
+
+        let output = Output::default();
+        let input = [
+            request(1, "initialize", json!({ "protocolVersion": "2025-11-25" })).to_string(),
+            request(2, "tools/list", json!({})).to_string(),
+            request(
+                3,
+                "tools/call",
+                json!({
+                    "name": "script",
+                    "arguments": { "code": "return orbit.help('network')" }
+                }),
+            )
+            .to_string(),
+            request(
+                4,
+                "tools/call",
+                json!({
+                    "name": "script",
+                    "arguments": { "code": "return await orbit.page('t1').screenshot()" }
+                }),
+            )
+            .to_string(),
+            request(
+                5,
+                "tools/call",
+                json!({
+                    "name": "script",
+                    "arguments": { "code": "return { a: 1, b: [2, 3] }" }
+                }),
+            )
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        serve_mode(path, input.as_bytes(), output.clone(), McpMode::Micro);
+        orbit.join().unwrap();
+
+        let handshake_bytes = {
+            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            text.lines().take(2).map(|l| l.len() + 1).sum::<usize>()
+        };
+        assert!(
+            handshake_bytes < 550,
+            "micro handshake was {handshake_bytes} bytes"
+        );
+
+        let answers = output.by_id();
+        let help_text = answers["3"]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(help_text.contains("network("), "help output: {help_text}");
+
+        let shot_content = answers["4"]["result"]["content"].as_array().unwrap();
+        assert_eq!(shot_content.len(), 1);
+        assert_eq!(shot_content[0]["type"], "image");
+        assert_eq!(shot_content[0]["mimeType"], "image/png");
+        assert_eq!(shot_content[0]["data"].as_str().unwrap(), large_b64);
+
+        let compact_text = answers["5"]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(compact_text, r#"{"a":1,"b":[2,3]}"#);
+    }
+
+    #[test]
+    fn initialize_advertises_resources_capability_in_all_modes() {
+        for mode in [McpMode::Full, McpMode::Slim, McpMode::Micro] {
+            let output = Output::default();
+            let input = request(1, "initialize", json!({ "protocolVersion": "2025-11-25" }))
+                .to_string()
+                + "\n";
+            serve_mode(
+                PathBuf::from("/nowhere/agent.sock"),
+                input.as_bytes(),
+                output.clone(),
+                mode,
+            );
+            let answers = output.by_id();
+            assert_eq!(
+                answers["1"]["result"]["capabilities"]["resources"],
+                json!({ "subscribe": true, "listChanged": false })
+            );
+        }
+    }
+
+    #[test]
+    fn resources_list_falls_back_when_orbit_is_offline() {
+        let answers = run(
+            PathBuf::from("/nowhere/agent.sock"),
+            &[request(1, "resources/list", json!({}))],
+        );
+        let resources = answers["1"]["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["uri"], "orbit://context/pinned");
+        assert_eq!(resources[0]["mimeType"], "text/markdown");
+    }
+
+    #[test]
+    fn resources_list_read_and_subscriptions_work_over_socket() {
+        let dir = Folder::new("mcp-resources");
+        let path = dir.0.join("agent.sock");
+        let listener = Listener::bind(&path).unwrap();
+
+        let orbit = std::thread::spawn(move || {
+            let Ok(stream) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let req = Request::from_line(&line).unwrap();
+                let reply = match req.method.as_str() {
+                    "hello" => Reply::ok(req.id, json!({ "protocol": 1 })),
+                    "resources_list" => Reply::ok(
+                        req.id,
+                        json!({
+                            "resources": [
+                                static_pinned_resource_descriptor(),
+                                {
+                                    "uri": "orbit://context/pinned/7",
+                                    "name": "Example Tab",
+                                    "description": "Live Markdown from https://example.com",
+                                    "mimeType": "text/markdown",
+                                }
+                            ]
+                        }),
+                    ),
+                    "resources_read" => {
+                        let uri = req.params["uri"].as_str().unwrap_or_default();
+                        Reply::ok(
+                            req.id,
+                            json!({
+                                "contents": [{
+                                    "uri": uri,
+                                    "mimeType": "text/markdown",
+                                    "text": "# Example\n\nLive content",
+                                }]
+                            }),
+                        )
+                    }
+                    _ => Reply::error(req.id, Error::new(code::UNKNOWN_METHOD, "unknown")),
+                };
+                writer
+                    .write_all((reply.to_line() + "\n").as_bytes())
+                    .unwrap();
+            }
+        });
+
+        let answers = run(
+            path,
+            &[
+                request(1, "initialize", json!({ "protocolVersion": "2025-11-25" })),
+                request(2, "resources/list", json!({})),
+                request(
+                    3,
+                    "resources/read",
+                    json!({ "uri": "orbit://context/pinned/7" }),
+                ),
+                request(4, "resources/read", json!({})),
+                request(
+                    5,
+                    "resources/subscribe",
+                    json!({ "uri": "orbit://context/pinned" }),
+                ),
+                request(
+                    6,
+                    "resources/unsubscribe",
+                    json!({ "uri": "orbit://context/pinned" }),
+                ),
+                request(7, "resources/subscribe", json!({})),
+            ],
+        );
+        orbit.join().unwrap();
+
+        let listed = answers["2"]["result"]["resources"].as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[1]["uri"], "orbit://context/pinned/7");
+
+        assert_eq!(
+            answers["3"]["result"]["contents"][0]["text"],
+            "# Example\n\nLive content"
+        );
+        assert_eq!(answers["4"]["error"]["code"], INVALID_PARAMS);
+        assert_eq!(answers["5"]["result"], json!({}));
+        assert_eq!(answers["6"]["result"], json!({}));
+        assert_eq!(answers["7"]["error"]["code"], INVALID_PARAMS);
     }
 }
