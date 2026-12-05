@@ -76,6 +76,7 @@ actions!(
         Find,
         FindNext,
         FindPrevious,
+        ToggleHintMode,
         DevTools,
         Print,
         SaveAsPdf,
@@ -192,6 +193,7 @@ shortcuts![
     ("cmd-f", Find),
     ("cmd-g", FindNext),
     ("cmd-shift-g", FindPrevious),
+    ("cmd-shift-f", ToggleHintMode),
     ("cmd-alt-i", DevTools),
     ("cmd-u", ViewSource),
     ("cmd-p", Print),
@@ -294,6 +296,12 @@ commands![
     ("Back", "", "arrow-left", Back),
     ("Forward", "", "arrow-right", Forward),
     ("Find in Page", "search", "search", Find),
+    (
+        "Keyboard Hints",
+        "vimium hint mode click links",
+        "pointer",
+        ToggleHintMode
+    ),
     ("Reader Mode", "article", "book", ReaderMode),
     (
         "Picture in Picture",

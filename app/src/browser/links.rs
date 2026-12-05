@@ -744,6 +744,43 @@ impl BrowserWindow {
             .is_some_and(|tab| tab.origin == super::TabOrigin::Agent);
         let is_agent_tab =
             opener_is_agent_origin || opener_controlled_space.is_some() || self.has_agent();
+        if !self.is_private()
+            && !is_agent_tab
+            && matches!(
+                disposition,
+                Disposition::ForegroundTab | Disposition::BackgroundTab
+            )
+        {
+            let settings = crate::settings::current();
+            let current_space_id = self
+                .find_tab(tab_id)
+                .map_or(self.space().id, |(space, _)| self.spaces[space].id);
+            if let Some(target_idx) = crate::routes::should_route_in_app(
+                settings.route_in_app_links,
+                &settings.link_routes,
+                current_space_id,
+                url,
+            )
+            .and_then(|target_id| self.spaces.iter().position(|space| space.id == target_id))
+            {
+                let id =
+                    self.add_tab_in(target_idx, url.to_string(), String::new(), "world", false);
+                let space_name = self.spaces[target_idx].name.clone();
+                let toast = if space_name.is_empty() {
+                    "Routed to Space".to_string()
+                } else {
+                    format!("Routed to {space_name}")
+                };
+                if disposition == Disposition::ForegroundTab {
+                    self.enter_space(target_idx, Some(id), window, cx);
+                } else {
+                    self.load_tab(id, true, window, cx);
+                    cx.notify();
+                }
+                self.show_toast(toast, cx);
+                return;
+            }
+        }
         // A scripted popup that came this way has no size to keep, so it
         // takes a tab as before.
         match place(disposition, window.is_fullscreen() || is_agent_tab) {
