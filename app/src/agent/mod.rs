@@ -33,7 +33,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
 };
 
@@ -174,6 +174,11 @@ pub(crate) struct PersistentTask<W = WindowHandle<crate::browser::BrowserWindow>
     pub(crate) scope: Scope,
 }
 
+/// Acquires a mutex guard, recovering the inner value if poisoned.
+pub(crate) fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Registry of persistent agent tasks keyed by `task_id`.
 pub(crate) struct TaskRegistry<W = WindowHandle<crate::browser::BrowserWindow>> {
     tasks: HashMap<String, PersistentTask<W>>,
@@ -187,6 +192,19 @@ impl<W> Default for TaskRegistry<W> {
     }
 }
 
+impl<W> std::ops::Deref for TaskRegistry<W> {
+    type Target = HashMap<String, PersistentTask<W>>;
+    fn deref(&self) -> &Self::Target {
+        &self.tasks
+    }
+}
+
+impl<W> std::ops::DerefMut for TaskRegistry<W> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tasks
+    }
+}
+
 impl<W> TaskRegistry<W> {
     pub(crate) fn insert(&mut self, task: PersistentTask<W>) -> Option<PersistentTask<W>> {
         self.tasks.insert(task.task_id.clone(), task)
@@ -194,35 +212,6 @@ impl<W> TaskRegistry<W> {
 
     pub(crate) fn contains(&self, task_id: &str) -> bool {
         self.tasks.contains_key(task_id)
-    }
-
-    pub(crate) fn get(&self, task_id: &str) -> Option<&PersistentTask<W>> {
-        self.tasks.get(task_id)
-    }
-
-    pub(crate) fn get_mut(&mut self, task_id: &str) -> Option<&mut PersistentTask<W>> {
-        self.tasks.get_mut(task_id)
-    }
-
-    pub(crate) fn remove(&mut self, task_id: &str) -> Option<PersistentTask<W>> {
-        self.tasks.remove(task_id)
-    }
-
-    pub(crate) fn retain(&mut self, f: impl FnMut(&String, &mut PersistentTask<W>) -> bool) {
-        self.tasks.retain(f);
-    }
-
-    pub(crate) fn values(&self) -> impl Iterator<Item = &PersistentTask<W>> {
-        self.tasks.values()
-    }
-
-    pub(crate) fn drain(&mut self) -> impl Iterator<Item = (String, PersistentTask<W>)> + '_ {
-        self.tasks.drain()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.tasks.len()
     }
 }
 

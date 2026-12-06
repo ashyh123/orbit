@@ -18,9 +18,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use gpui::App;
 use orbit_agent::protocol::{self, Error};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::Agents;
+use super::{lock_mutex, Agents};
 
 /// Rotate the active audit log when its size reaches 10 MiB.
 pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -180,10 +181,7 @@ pub fn activity_seq() -> u64 {
 pub fn clear_recent_activity() {
     WARMED_FROM_DISK.store(true, Ordering::Relaxed);
     {
-        let mut ring = RECENT_ACTIVITY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ring.clear();
+        lock_mutex(&RECENT_ACTIVITY).clear();
     }
     ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed);
 }
@@ -194,9 +192,7 @@ pub fn recent_activity(limit: usize, space_filter: Option<&str>) -> Vec<Activity
     if limit == 0 {
         return Vec::new();
     }
-    let ring = RECENT_ACTIVITY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ring = lock_mutex(&RECENT_ACTIVITY);
     ring.iter()
         .rev()
         .filter(|entry| space_filter.is_none_or(|space| entry.space.as_deref() == Some(space)))
@@ -208,9 +204,7 @@ pub fn recent_activity(limit: usize, space_filter: Option<&str>) -> Vec<Activity
 /// Returns the most recent activity entry for `space`, if any.
 pub fn latest_for_space(space: &str) -> Option<ActivityEntry> {
     maybe_warm_from_disk();
-    let ring = RECENT_ACTIVITY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ring = lock_mutex(&RECENT_ACTIVITY);
     ring.iter()
         .rev()
         .find(|entry| entry.space.as_deref() == Some(space))
@@ -232,10 +226,7 @@ fn maybe_warm_from_disk() {
         return;
     }
     {
-        let ring = RECENT_ACTIVITY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !ring.is_empty() {
+        if !lock_mutex(&RECENT_ACTIVITY).is_empty() {
             return;
         }
     }
@@ -246,9 +237,7 @@ fn maybe_warm_from_disk() {
     if entries.is_empty() {
         return;
     }
-    let mut ring = RECENT_ACTIVITY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut ring = lock_mutex(&RECENT_ACTIVITY);
     if ring.is_empty() {
         for mut entry in entries {
             entry.seq = ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -296,43 +285,38 @@ fn parse_tail_entries_from_path(
         .collect();
     selected.reverse();
 
+    #[derive(Deserialize)]
+    struct AuditLine {
+        tool: String,
+        ts_ms: Option<u64>,
+        conn: Option<u64>,
+        agent: Option<String>,
+        space: Option<String>,
+        ok: Option<bool>,
+        error_code: Option<String>,
+        ms: Option<u64>,
+        params: Option<Value>,
+    }
+
     selected
         .into_iter()
         .filter_map(|line| {
-            let val: Value = serde_json::from_str(line).ok()?;
-            let obj = val.as_object()?;
-            let tool = obj.get("tool")?.as_str()?.to_string();
-            let ts_ms = obj.get("ts_ms").and_then(Value::as_u64).unwrap_or(0);
-            let conn = obj.get("conn").and_then(Value::as_u64).unwrap_or(0);
-            let agent = obj
-                .get("agent")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let space = obj
-                .get("space")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let ok = obj.get("ok").and_then(Value::as_bool).unwrap_or(true);
-            let error_code = obj
-                .get("error_code")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let ms = obj.get("ms").and_then(Value::as_u64).unwrap_or(0);
-            let target = obj
-                .get("params")
-                .and_then(|params| summarize_target(&tool, params));
+            let rec: AuditLine = serde_json::from_str(line).ok()?;
+            let target = rec
+                .params
+                .as_ref()
+                .and_then(|params| summarize_target(&rec.tool, params));
             Some(ActivityEntry {
                 seq: 0,
-                ts_ms,
-                conn,
-                agent,
-                tool,
-                space,
+                ts_ms: rec.ts_ms.unwrap_or(0),
+                conn: rec.conn.unwrap_or(0),
+                agent: rec.agent.unwrap_or_default(),
+                tool: rec.tool,
+                space: rec.space,
                 target,
-                ok,
-                error_code,
-                ms,
+                ok: rec.ok.unwrap_or(true),
+                error_code: rec.error_code,
+                ms: rec.ms.unwrap_or(0),
             })
         })
         .collect()
@@ -357,9 +341,7 @@ pub(crate) fn record_entry(
     let seq = ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
 
     {
-        let mut ring = RECENT_ACTIVITY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ring = lock_mutex(&RECENT_ACTIVITY);
         push_activity_entry(
             &mut ring,
             ActivityEntry {
@@ -381,20 +363,32 @@ pub(crate) fn record_entry(
         return;
     };
 
-    let entry = json!({
-        "ts": ts,
-        "ts_ms": ts_ms,
-        "conn": connection,
-        "agent": agent,
-        "tool": tool,
-        "space": space,
-        "ok": ok,
-        "error_code": error_code,
-        "ms": ms,
-        "params": redacted,
-    });
+    #[derive(Serialize)]
+    struct AuditRecord<'a> {
+        ts: &'a str,
+        ts_ms: u64,
+        conn: u64,
+        agent: Option<String>,
+        tool: String,
+        space: Option<String>,
+        ok: bool,
+        error_code: Option<String>,
+        ms: u64,
+        params: Value,
+    }
 
-    let Ok(line) = serde_json::to_string(&entry) else {
+    let Ok(line) = serde_json::to_string(&AuditRecord {
+        ts: &ts,
+        ts_ms,
+        conn: connection,
+        agent,
+        tool,
+        space,
+        ok,
+        error_code,
+        ms,
+        params: redacted,
+    }) else {
         return;
     };
 
@@ -402,12 +396,8 @@ pub(crate) fn record_entry(
 }
 
 fn append_jsonl_line(path: PathBuf, line: &str) {
-    let _guard = AUDIT_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut writer = AUDIT_WRITER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock_mutex(&AUDIT_WRITE_LOCK);
+    let mut writer = lock_mutex(&AUDIT_WRITER);
 
     if let Some(cached) = writer.as_mut() {
         if cached.path == path
@@ -485,7 +475,7 @@ pub fn format_utc_rfc3339(time: SystemTime) -> (String, u64) {
 }
 
 /// Converts days since 1970-01-01 to proleptic Gregorian `(year, month, day)`.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -625,9 +615,7 @@ fn rotate_if_needed(path: &Path, max_bytes: u64) -> std::io::Result<()> {
 /// Appends one JSONL audit entry to `path`, rotating at `max_bytes` and enforcing `0o600`.
 #[cfg(test)]
 pub fn write_entry_to_path(path: &Path, entry: &Value, max_bytes: u64) -> std::io::Result<()> {
-    let _guard = AUDIT_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock_mutex(&AUDIT_WRITE_LOCK);
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

@@ -981,7 +981,52 @@ fn dispatch_devtools_event(
     }
 }
 
+fn renderer_call(
+    bridge: &gpui_cef::RendererBridge,
+    frame_id: &str,
+    op: &str,
+    params: &Value,
+    timeout: Duration,
+) -> Result<(gpui_cef::FramePayload, Value), Trouble> {
+    let payload = bridge
+        .request_frame(frame_id, op, &params.to_string(), timeout)
+        .map_err(Trouble::Failed)?;
+    let resp = parse_renderer_json(&payload.bytes)?;
+    if resp["ok"].as_bool() != Some(true) {
+        return Err(renderer_trouble(&resp, &format!("renderer {op} failed")));
+    }
+    Ok((payload, resp))
+}
+
+fn renderer_aim_xy(
+    bridge: &gpui_cef::RendererBridge,
+    frame_id: &str,
+    node_id: u32,
+    frame_offset: (f64, f64),
+    force: bool,
+    watch: bool,
+) -> Result<(gpui_cef::FramePayload, Value, (f64, f64)), Trouble> {
+    let params = if watch {
+        json!({ "node_id": node_id, "force": force, "watch": watch })
+    } else {
+        json!({ "node_id": node_id, "force": force })
+    };
+    let (payload, resp) = renderer_call(bridge, frame_id, "aim", &params, Duration::from_secs(3))?;
+    let x = resp["x"]
+        .as_f64()
+        .ok_or_else(|| Trouble::Failed("renderer aim missing x".into()))?
+        + frame_offset.0;
+    let y = resp["y"]
+        .as_f64()
+        .ok_or_else(|| Trouble::Failed("renderer aim missing y".into()))?
+        + frame_offset.1;
+    Ok((payload, resp, (x, y)))
+}
+
 impl Page {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, TabState> {
+        super::lock_mutex(&self.session.state.0)
+    }
     /// Returns a pooled, live DevTools session for `target`, preferring an
     /// in-process CEF FFI transport when `ffi` is provided and alive, and
     /// falling back to the DevTools pipe otherwise. If a cached Pipe session
@@ -1142,14 +1187,7 @@ impl Page {
     }
 
     fn with_state(&self, change: impl FnOnce(&mut TabState)) {
-        change(
-            &mut self
-                .session
-                .state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        change(&mut self.lock_state());
     }
 
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -1186,12 +1224,7 @@ impl Page {
             Err(err) => {
                 if let Some(cid) = child_session {
                     if is_session_dead_error(&err) {
-                        let mut st = self
-                            .session
-                            .state
-                            .0
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut st = self.lock_state();
                         st.child_frames.remove(cid);
                     }
                 } else if is_session_dead_error(&err) {
@@ -1206,34 +1239,18 @@ impl Page {
     /// Current navigation sequence counter incremented on main-frame
     /// navigations and same-document navigations.
     pub fn nav_seq(&self) -> u64 {
-        self.session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .nav_seq
+        self.lock_state().nav_seq
     }
 
     /// Cached main-frame loader id maintained by the DevTools event pump,
     /// avoiding a CDP round-trip when already known.
     pub fn cached_loader_id(&self) -> Option<String> {
-        self.session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .loader_id
-            .clone()
+        self.lock_state().loader_id.clone()
     }
 
     /// Whether the event pump currently sees the main frame as loading.
     pub fn is_loading(&self) -> bool {
-        self.session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .loading
+        self.lock_state().loading
     }
 
     /// Whether the page has not finished loading: the event pump sees the
@@ -1267,13 +1284,7 @@ impl Page {
 
     /// Returns the cached main-frame URL from `TabState` without any DevTools IPC.
     pub fn cached_main_url(&self) -> Option<String> {
-        self.session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .main_url
-            .clone()
+        self.lock_state().main_url.clone()
     }
 
     /// What names the document showing. It changes when the page goes
@@ -1284,12 +1295,7 @@ impl Page {
             .as_str()
             .map(str::to_string)
             .ok_or_else(|| "the page has no document".to_string())?;
-        let mut st = self
-            .session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut st = self.lock_state();
         if st.loader_id.is_none() {
             st.loader_id = Some(loader.clone());
         }
@@ -1420,41 +1426,6 @@ impl Page {
             dialog: self.pending_dialog(),
             next_ref,
         })
-    }
-
-    /// Fast, scoped snapshot: no `DOM.getFlattenedDocument`, no `page.read()`.
-    pub fn snapshot_scoped(
-        &self,
-        interactive: bool,
-        scope: Scope,
-        selector: Option<&str>,
-        root_node: Option<i64>,
-    ) -> Result<SnapshotResult, String> {
-        self.snapshot_scoped_with_refs(interactive, scope, selector, root_node, None, 1)
-    }
-
-    /// Fast, scoped snapshot with stable ref preservation across calls and
-    /// OOPIF cross-origin iframe stitching.
-    pub fn snapshot_scoped_with_refs(
-        &self,
-        interactive: bool,
-        scope: Scope,
-        selector: Option<&str>,
-        root_node: Option<i64>,
-        prev_node_to_ref: Option<&HashMap<i64, String>>,
-        next_ref_start: usize,
-    ) -> Result<SnapshotResult, String> {
-        self.snapshot_scoped_with_options(
-            Options {
-                interactive,
-                ..Options::default()
-            },
-            scope,
-            selector,
-            root_node,
-            prev_node_to_ref,
-            next_ref_start,
-        )
     }
 
     /// Fast, scoped snapshot with full [`Options`], stable ref preservation,
@@ -1597,12 +1568,7 @@ impl Page {
 
         let snapshot = if selector.is_none() && root_node.is_none() {
             let mut frames: Vec<(String, ChildFrame)> = {
-                let st = self
-                    .session
-                    .state
-                    .0
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let st = self.lock_state();
                 st.child_frames
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
@@ -1616,33 +1582,39 @@ impl Page {
                 let mut frame_snaps = Vec::new();
                 let mut covered_urls = HashSet::new();
 
+                let mut append_frame_ax =
+                    |session: Option<&str>, params: Value, label: String, store_cid: String| {
+                        let Ok(child_tree) =
+                            self.call_on(session, "Accessibility.getFullAXTree", params)
+                        else {
+                            return;
+                        };
+                        let child_nodes =
+                            child_tree["nodes"].as_array().cloned().unwrap_or_default();
+                        if child_nodes.is_empty() {
+                            return;
+                        }
+                        let (child_snap, updated_next_ref) = snapshot::build_with_refs(
+                            &child_nodes,
+                            &empty_secret,
+                            options,
+                            None,
+                            prev_node_to_ref,
+                            next_ref,
+                        );
+                        next_ref = updated_next_ref;
+                        frame_snaps.push((label, store_cid, child_snap));
+                    };
+
                 // 1. Cross-site OOPIF child sessions from Target.setAutoAttach.
                 for (cid, frame) in frames {
-                    let Ok(child_tree) =
-                        self.call_on(Some(&cid), "Accessibility.getFullAXTree", json!({}))
-                    else {
-                        continue;
-                    };
-                    let child_nodes = child_tree["nodes"].as_array().cloned().unwrap_or_default();
-                    if child_nodes.is_empty() {
-                        continue;
-                    }
-                    let (child_snap, updated_next_ref) = snapshot::build_with_refs(
-                        &child_nodes,
-                        &empty_secret,
-                        options,
-                        None,
-                        prev_node_to_ref,
-                        next_ref,
-                    );
-                    next_ref = updated_next_ref;
                     let label = if !frame.url.is_empty() {
                         covered_urls.insert(frame.url.clone());
                         frame.url
                     } else {
                         frame.title
                     };
-                    frame_snaps.push((label, cid, child_snap));
+                    append_frame_ax(Some(&cid), json!({}), label, cid.clone());
                 }
 
                 // 2. Same-process child iframes (including different-port localhost/127.0.0.1)
@@ -1667,27 +1639,13 @@ impl Page {
                             {
                                 continue;
                             }
-                            let Ok(child_tree) =
-                                self.call("Accessibility.getFullAXTree", json!({ "frameId": fid }))
-                            else {
-                                continue;
-                            };
-                            let child_nodes =
-                                child_tree["nodes"].as_array().cloned().unwrap_or_default();
-                            if child_nodes.is_empty() {
-                                continue;
-                            }
-                            let (child_snap, updated_next_ref) = snapshot::build_with_refs(
-                                &child_nodes,
-                                &empty_secret,
-                                options,
-                                None,
-                                prev_node_to_ref,
-                                next_ref,
-                            );
-                            next_ref = updated_next_ref;
                             covered_urls.insert(furl.to_string());
-                            frame_snaps.push((furl.to_string(), String::new(), child_snap));
+                            append_frame_ax(
+                                None,
+                                json!({ "frameId": fid }),
+                                furl.to_string(),
+                                String::new(),
+                            );
                         }
                     }
                 }
@@ -1710,14 +1668,6 @@ impl Page {
             dialog: self.pending_dialog(),
             next_ref,
         })
-    }
-
-    /// The page as an agent reads it: all of it, or the part under the first
-    /// element matching `selector`.
-    #[allow(dead_code)]
-    pub fn snapshot(&self, interactive: bool, selector: Option<&str>) -> Result<Snapshot, String> {
-        self.snapshot_scoped(interactive, Scope::Full, selector, None)
-            .map(|r| r.snapshot)
     }
 
     /// The first element matching a CSS selector.
@@ -1978,12 +1928,7 @@ impl Page {
     /// Returns whether the tab is still on `before_loader` / `before_nav_seq`
     /// with no dialog, close, or pending/active navigation.
     fn is_tab_quiet(&self, before_loader: &str, before_nav_seq: u64) -> bool {
-        let st = self
-            .session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let st = self.lock_state();
         !st.dead
             && st.pending_dialog.is_none()
             && !st.loading
@@ -2299,18 +2244,7 @@ impl Page {
         Ok(())
     }
 
-    /// Where to click an element: its middle, once it is in view. Fails if
-    /// something covers it there.
-    #[allow(dead_code)]
-    pub fn aim(&self, node: i64) -> Result<(f64, f64), Trouble> {
-        let at = self.middle_of(node)?;
-        match self.cover_at_in(None, node, at)? {
-            Some(cover) => Err(Trouble::Covered(cover)),
-            None => Ok(at),
-        }
-    }
-
-    /// Clicks at a point of the page's view, as [`Self::aim`] gave it.
+    /// Clicks at a point of the page's view.
     pub fn click_at(&self, at: (f64, f64), button: &str, double: bool) -> Result<(), Trouble> {
         self.click_at_in(None, at, button, double)
     }
@@ -2592,49 +2526,6 @@ impl Page {
         Ok(())
     }
 
-    /// Types into an element, or into whatever has the keyboard.
-    #[allow(dead_code)]
-    pub fn type_text(
-        &self,
-        node: Option<i64>,
-        text: &str,
-        clear: bool,
-        submit: bool,
-    ) -> Result<(), Trouble> {
-        if let Some(node) = node {
-            self.middle_of(node)?;
-            self.call("DOM.focus", json!({ "backendNodeId": node }))
-                .map_err(|_| {
-                    Trouble::Failed(
-                        "That element can't be typed in: it doesn't take the keyboard.".into(),
-                    )
-                })?;
-            if clear {
-                let object = self.object_of_in(None, node)?;
-                self.run_on_in(
-                    None,
-                    &object,
-                    "function() {
-                        if (typeof this.select === 'function') this.select();
-                        else document.execCommand('selectAll', false, null);
-                    }",
-                    &[],
-                )?;
-                self.press("Backspace", &[])?;
-            }
-        }
-        self.call("Input.insertText", json!({ "text": text }))?;
-        if submit {
-            self.press("Enter", &[])?;
-        }
-        Ok(())
-    }
-
-    /// Presses a key, with modifiers held.
-    pub fn press(&self, key: &str, modifiers: &[String]) -> Result<(), Trouble> {
-        self.press_action(key, modifiers, "press")
-    }
-
     /// Presses (`"press"`), holds (`"down"`), or releases (`"up"`) a key, with
     /// modifiers held.
     pub fn press_action(
@@ -2796,14 +2687,13 @@ impl Page {
         // navigation (see `click_changed_nothing`).
         let watch = button == "left";
         if mode == InputMode::Fast && watch && !double {
-            let params = json!({ "node_id": node_id, "force": force, "watch": watch }).to_string();
-            let payload = bridge
-                .request_frame(frame_id, "tx_click", &params, Duration::from_secs(3))
-                .map_err(Trouble::Failed)?;
-            let resp = parse_renderer_json(&payload.bytes)?;
-            if resp["ok"].as_bool() != Some(true) {
-                return Err(renderer_trouble(&resp, "renderer tx_click failed"));
-            }
+            let (payload, resp) = renderer_call(
+                bridge,
+                frame_id,
+                "tx_click",
+                &json!({ "node_id": node_id, "force": force, "watch": watch }),
+                Duration::from_secs(3),
+            )?;
             let x = resp["x"]
                 .as_f64()
                 .ok_or_else(|| Trouble::Failed("renderer tx_click missing x".into()))?
@@ -2824,23 +2714,9 @@ impl Page {
             return Ok((x, y, went));
         }
 
-        let params = json!({ "node_id": node_id, "force": force, "watch": watch }).to_string();
-        let payload = bridge
-            .request_frame(frame_id, "aim", &params, Duration::from_secs(3))
-            .map_err(Trouble::Failed)?;
-        let resp = parse_renderer_json(&payload.bytes)?;
-        if resp["ok"].as_bool() != Some(true) {
-            return Err(renderer_trouble(&resp, "renderer aim failed"));
-        }
-        let x = resp["x"]
-            .as_f64()
-            .ok_or_else(|| Trouble::Failed("renderer aim missing x".into()))?
-            + frame_offset.0;
-        let y = resp["y"]
-            .as_f64()
-            .ok_or_else(|| Trouble::Failed("renderer aim missing y".into()))?
-            + frame_offset.1;
-        let at = (x, y);
+        let (payload, resp, at) =
+            renderer_aim_xy(bridge, frame_id, node_id, frame_offset, force, watch)?;
+        let (x, y) = at;
         let aim_watched = resp["watched"].as_bool() == Some(true);
         let before_nav_hint = bridge.nav_hint_epoch();
 
@@ -2865,12 +2741,7 @@ impl Page {
     }
 
     fn resolve_oopif_session(&self, frame_id: &str, frame_url: &str) -> Option<String> {
-        let st = self
-            .session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let st = self.lock_state();
         st.resolve_oopif_session(frame_id, frame_url)
     }
 
@@ -2897,14 +2768,13 @@ impl Page {
         let before_nav_seq = self.nav_seq();
 
         if mode != InputMode::Trusted && !submit {
-            let tx_params = json!({ "node_id": node_id, "text": text, "clear": clear }).to_string();
-            let payload = bridge
-                .request_frame(frame_id, "tx_type", &tx_params, Duration::from_secs(3))
-                .map_err(Trouble::Failed)?;
-            let resp = parse_renderer_json(&payload.bytes)?;
-            if resp["ok"].as_bool() != Some(true) {
-                return Err(renderer_trouble(&resp, "renderer tx_type failed"));
-            }
+            let (_, resp) = renderer_call(
+                bridge,
+                frame_id,
+                "tx_type",
+                &json!({ "node_id": node_id, "text": text, "clear": clear }),
+                Duration::from_secs(3),
+            )?;
             if resp["fallback_cdp"].as_bool() != Some(true) {
                 let at = match (resp["x"].as_f64(), resp["y"].as_f64()) {
                     (Some(x), Some(y)) => Some((x + frame_offset.0, y + frame_offset.1)),
@@ -2915,14 +2785,13 @@ impl Page {
             }
         }
 
-        let params = json!({ "node_id": node_id, "clear": clear }).to_string();
-        let payload = bridge
-            .request_frame(frame_id, "focus_clear", &params, Duration::from_secs(3))
-            .map_err(Trouble::Failed)?;
-        let resp = parse_renderer_json(&payload.bytes)?;
-        if resp["ok"].as_bool() != Some(true) {
-            return Err(renderer_trouble(&resp, "renderer focus_clear failed"));
-        }
+        let (payload, resp) = renderer_call(
+            bridge,
+            frame_id,
+            "focus_clear",
+            &json!({ "node_id": node_id, "clear": clear }),
+            Duration::from_secs(3),
+        )?;
         let at = match (resp["x"].as_f64(), resp["y"].as_f64()) {
             (Some(x), Some(y)) => Some((x + frame_offset.0, y + frame_offset.1)),
             _ => None,
@@ -2946,21 +2815,19 @@ impl Page {
                 "node_id": node_id,
                 "expected": text,
                 "was_clear": clear,
-            })
-            .to_string();
+            });
             // The renderer falls back to the native setter once, then answers
             // with the value read back.
-            readback = bridge
-                .request_frame(
-                    frame_id,
-                    "verify_value",
-                    &verify_params,
-                    Duration::from_secs(2),
-                )
-                .ok()
-                .and_then(|payload| parse_renderer_json(&payload.bytes).ok())
-                .as_ref()
-                .and_then(field_readback);
+            readback = renderer_call(
+                bridge,
+                frame_id,
+                "verify_value",
+                &verify_params,
+                Duration::from_secs(2),
+            )
+            .ok()
+            .as_ref()
+            .and_then(|(_, r)| field_readback(r));
         }
 
         let went = if submit {
@@ -2981,19 +2848,14 @@ impl Page {
         tx_params: &Value,
     ) -> Result<Value, Trouble> {
         let target_frame = if frame_id == "main" { "" } else { frame_id };
-        let payload = bridge
-            .request_frame(
-                target_frame,
-                "tx",
-                &tx_params.to_string(),
-                Duration::from_secs(3),
-            )
-            .map_err(Trouble::Failed)?;
-        let resp = parse_renderer_json(&payload.bytes)?;
-        if resp["ok"].as_bool() != Some(true) {
-            return Err(renderer_trouble(&resp, "renderer tx failed"));
-        }
-        Ok(resp)
+        renderer_call(
+            bridge,
+            target_frame,
+            "tx",
+            tx_params,
+            Duration::from_secs(3),
+        )
+        .map(|(_, r)| r)
     }
 
     /// Renderer-backed fast `<select>` option selection.
@@ -3004,14 +2866,13 @@ impl Page {
         node_id: u32,
         wanted: &[String],
     ) -> Result<Vec<String>, Trouble> {
-        let params = json!({ "node_id": node_id, "wanted": wanted }).to_string();
-        let payload = bridge
-            .request_frame(frame_id, "select", &params, Duration::from_secs(3))
-            .map_err(Trouble::Failed)?;
-        let resp = parse_renderer_json(&payload.bytes)?;
-        if resp["ok"].as_bool() != Some(true) {
-            return Err(renderer_trouble(&resp, "renderer select failed"));
-        }
+        let (_, resp) = renderer_call(
+            bridge,
+            frame_id,
+            "select",
+            &json!({ "node_id": node_id, "wanted": wanted }),
+            Duration::from_secs(3),
+        )?;
         let chosen = resp["chosen"]
             .as_array()
             .map(|arr| {
@@ -3033,23 +2894,7 @@ impl Page {
         node_id: u32,
         frame_offset: (f64, f64),
     ) -> Result<(f64, f64), Trouble> {
-        let params = json!({ "node_id": node_id, "force": true }).to_string();
-        let payload = bridge
-            .request_frame(frame_id, "aim", &params, Duration::from_secs(3))
-            .map_err(Trouble::Failed)?;
-        let resp = parse_renderer_json(&payload.bytes)?;
-        if resp["ok"].as_bool() != Some(true) {
-            return Err(renderer_trouble(&resp, "renderer aim failed"));
-        }
-        let x = resp["x"]
-            .as_f64()
-            .ok_or_else(|| Trouble::Failed("renderer aim missing x".into()))?
-            + frame_offset.0;
-        let y = resp["y"]
-            .as_f64()
-            .ok_or_else(|| Trouble::Failed("renderer aim missing y".into()))?
-            + frame_offset.1;
-        let at = (x, y);
+        let (_, _, at) = renderer_aim_xy(bridge, frame_id, node_id, frame_offset, true, false)?;
         self.hover_at(at)?;
         Ok(at)
     }
@@ -3073,21 +2918,7 @@ impl Page {
         frame_id: &str,
         node_id: u32,
     ) -> Result<(f64, f64), Trouble> {
-        let params = json!({ "node_id": node_id, "force": true }).to_string();
-        let payload = bridge
-            .request_frame(frame_id, "aim", &params, Duration::from_secs(3))
-            .map_err(Trouble::Failed)?;
-        let resp = parse_renderer_json(&payload.bytes)?;
-        if resp["ok"].as_bool() != Some(true) {
-            return Err(renderer_trouble(&resp, "renderer aim failed"));
-        }
-        let x = resp["x"]
-            .as_f64()
-            .ok_or_else(|| Trouble::Failed("renderer aim missing x".into()))?;
-        let y = resp["y"]
-            .as_f64()
-            .ok_or_else(|| Trouble::Failed("renderer aim missing y".into()))?;
-        Ok((x, y))
+        renderer_aim_xy(bridge, frame_id, node_id, (0.0, 0.0), true, false).map(|(_, _, at)| at)
     }
 
     /// One of the fixed questions this file asks a page.
@@ -3163,30 +2994,36 @@ impl Page {
             return Err("Cancelled.".into());
         }
         let until = Instant::now() + timeout;
-        let (lock, cvar) = &*self.session.state;
-        {
-            let st = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let needs_doc_check = {
+            let st = self.lock_state();
             if st.dead {
                 return Ok(false);
             }
             if st.loader_id.as_deref().is_some_and(|id| id != before) {
                 return Ok(true);
             }
-            let needs_doc_check = st.loader_id.is_none();
-            drop(st);
-            if needs_doc_check {
-                if let Ok(now) = self.document() {
-                    if now != before {
-                        return Ok(true);
-                    }
-                }
-            }
+            st.loader_id.is_none()
+        };
+        if needs_doc_check && self.document().is_ok_and(|now| now != before) {
+            return Ok(true);
         }
-        let mut st = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.wait_state_loop(until, cancel, |st| {
+            if st.loader_id.as_deref().is_some_and(|id| id != before) {
+                std::ops::ControlFlow::Break(true)
+            } else {
+                std::ops::ControlFlow::Continue(Duration::from_millis(100))
+            }
+        })
+    }
+
+    fn wait_state_loop(
+        &self,
+        until: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+        mut step: impl FnMut(&TabState) -> std::ops::ControlFlow<bool, Duration>,
+    ) -> Result<bool, String> {
+        let (lock, cvar) = &*self.session.state;
+        let mut st = super::lock_mutex(lock);
         loop {
             if is_cancelled(cancel) {
                 return Err("Cancelled.".into());
@@ -3194,14 +3031,15 @@ impl Page {
             if st.dead {
                 return Ok(false);
             }
-            if st.loader_id.as_deref().is_some_and(|id| id != before) {
-                return Ok(true);
-            }
+            let cap = match step(&st) {
+                std::ops::ControlFlow::Break(done) => return Ok(done),
+                std::ops::ControlFlow::Continue(cap) => cap,
+            };
             let Some(rem) = remaining_before(until) else {
                 return Ok(false);
             };
             let (guard, _) = cvar
-                .wait_timeout(st, rem.min(Duration::from_millis(100)))
+                .wait_timeout(st, rem.min(cap))
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             st = guard;
         }
@@ -3213,33 +3051,18 @@ impl Page {
         cancel: Option<&Arc<AtomicBool>>,
         mut pred: impl FnMut(&TabState) -> bool,
     ) -> Result<bool, String> {
-        let (lock, cvar) = &*self.session.state;
-        let mut st = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if is_cancelled(cancel) {
-                return Err("Cancelled.".into());
-            }
-            if st.dead {
-                return Ok(false);
-            }
-            if pred(&st) {
-                return Ok(true);
-            }
-            let Some(rem) = remaining_before(until) else {
-                return Ok(false);
-            };
-            let wait_dur = if cancel.is_some() {
-                rem.min(Duration::from_millis(50))
+        let cap = if cancel.is_some() {
+            Duration::from_millis(50)
+        } else {
+            Duration::MAX
+        };
+        self.wait_state_loop(until, cancel, |st| {
+            if pred(st) {
+                std::ops::ControlFlow::Break(true)
             } else {
-                rem
-            };
-            let (guard, _) = cvar
-                .wait_timeout(st, wait_dur)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st = guard;
-        }
+                std::ops::ControlFlow::Continue(cap)
+            }
+        })
     }
 
     fn wait_load_event(
@@ -3248,12 +3071,7 @@ impl Page {
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<bool, String> {
         let (initial_seq, needs_initial_check) = {
-            let st = self
-                .session
-                .state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = self.lock_state();
             if st.dead {
                 return Ok(false);
             }
@@ -3280,12 +3098,7 @@ impl Page {
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<bool, String> {
         let needs_initial_check = {
-            let st = self
-                .session
-                .state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = self.lock_state();
             if st.dead {
                 return Ok(false);
             }
@@ -3314,12 +3127,7 @@ impl Page {
         bridge: Option<&gpui_cef::RendererBridge>,
     ) -> Result<bool, String> {
         let needs_href_check = {
-            let st = self
-                .session
-                .state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = self.lock_state();
             if st.dead {
                 return Ok(false);
             }
@@ -3485,34 +3293,19 @@ impl Page {
         until: Instant,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<bool, String> {
-        let (lock, cvar) = &*self.session.state;
-        let mut st = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if is_cancelled(cancel) {
-                return Err("Cancelled.".into());
-            }
-            if st.dead {
-                return Ok(false);
-            }
-            let wait_cap = if st.inflight.is_empty() {
+        self.wait_state_loop(until, cancel, |st| {
+            if st.inflight.is_empty() {
                 let elapsed = st.last_inflight_empty.elapsed();
                 if elapsed >= NETWORK_IDLE_QUIET {
-                    return Ok(true);
+                    return std::ops::ControlFlow::Break(true);
                 }
-                (NETWORK_IDLE_QUIET - elapsed).min(Duration::from_millis(50))
+                std::ops::ControlFlow::Continue(
+                    (NETWORK_IDLE_QUIET - elapsed).min(Duration::from_millis(50)),
+                )
             } else {
-                Duration::from_millis(50)
-            };
-            let Some(rem) = remaining_before(until) else {
-                return Ok(false);
-            };
-            let (guard, _) = cvar
-                .wait_timeout(st, rem.min(wait_cap))
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st = guard;
-        }
+                std::ops::ControlFlow::Continue(Duration::from_millis(50))
+            }
+        })
     }
 
     fn wait_dom_mutation(
@@ -3702,14 +3495,13 @@ impl Page {
         frame_offset: (f64, f64),
         opts: &ScreenshotOptions,
     ) -> Result<ScreenshotOutput, Trouble> {
-        let aim_params = json!({ "node_id": node_id, "force": true }).to_string();
-        let payload = bridge
-            .request_frame(frame_id, "aim", &aim_params, Duration::from_secs(3))
-            .map_err(Trouble::Failed)?;
-        let resp = parse_renderer_json(&payload.bytes)?;
-        if resp["ok"].as_bool() != Some(true) {
-            return Err(renderer_trouble(&resp, "renderer aim failed"));
-        }
+        let (_, resp) = renderer_call(
+            bridge,
+            frame_id,
+            "aim",
+            &json!({ "node_id": node_id, "force": true }),
+            Duration::from_secs(3),
+        )?;
         let (left, top, width, height) = parse_renderer_rect(&resp)?;
         let metrics = self.call("Page.getLayoutMetrics", json!({}))?;
         let view = &metrics["cssVisualViewport"];
@@ -3774,22 +3566,6 @@ impl Page {
         self.capture_screenshot_params(params, opts)
     }
 
-    /// A PNG of what the page shows, of the whole page, or of one element,
-    /// as base64.
-    #[allow(dead_code)]
-    pub fn screenshot(&self, node: Option<i64>, full_page: bool) -> Result<String, Trouble> {
-        let opts = ScreenshotOptions {
-            format: "png".to_string(),
-            quality: 100,
-            scale_css: false,
-            full_page,
-            path: None,
-        };
-        let out = self.screenshot_with(node, &opts)?;
-        out.data
-            .ok_or_else(|| Trouble::Failed("Chromium gave no picture".into()))
-    }
-
     /// Evaluates a JavaScript expression in the page, awaiting any returned
     /// Promise and returning its JSON value. Script still running past
     /// `timeout` is stopped so the tab stays usable.
@@ -3820,14 +3596,7 @@ impl Page {
     /// spinning, so it is left for the `dialog` tool. Says whether it
     /// terminated anything.
     fn stop_runaway_script(&self) -> bool {
-        let pending_dialog = self
-            .session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pending_dialog
-            .is_some();
+        let pending_dialog = self.lock_state().pending_dialog.is_some();
         decide_stop_runaway_script(
             pending_dialog,
             || {
@@ -4017,12 +3786,7 @@ impl Page {
     /// Returns up to `limit` most recent network log entries, optionally
     /// clearing the buffer.
     pub fn network_logs(&self, clear: bool, limit: usize) -> Vec<Value> {
-        let mut st = self
-            .session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.lock_state();
         let len = st.network_logs.len();
         let skip = len.saturating_sub(limit);
         let out: Vec<Value> = st.network_logs.iter().skip(skip).cloned().collect();
@@ -4034,12 +3798,7 @@ impl Page {
 
     /// Returns up to `limit` most recently observed JSON/GraphQL API endpoints.
     pub fn api_endpoints(&self, filter: Option<&str>, limit: usize) -> Vec<Value> {
-        let st = self
-            .session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = self.lock_state();
         st.api_index.list(filter, limit)
     }
 
@@ -4052,12 +3811,7 @@ impl Page {
         }
         self.call("Page.handleJavaScriptDialog", params)?;
         {
-            let mut st = self
-                .session
-                .state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = self.lock_state();
             st.pending_dialog = None;
             self.session.state.1.notify_all();
         }
@@ -4066,24 +3820,12 @@ impl Page {
 
     /// Returns metadata for the currently open JavaScript dialog, if any.
     pub fn pending_dialog(&self) -> Option<Value> {
-        self.session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending_dialog
-            .clone()
+        self.lock_state().pending_dialog.clone()
     }
 
     /// Takes the most recently intercepted file chooser metadata, if any.
     pub fn take_last_file_chooser(&self) -> Option<PendingFileChooser> {
-        self.session
-            .state
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .last_file_chooser
-            .take()
+        self.lock_state().last_file_chooser.take()
     }
 
     /// Attaches local files to a CDP backend `<input type="file">` node.
@@ -4117,19 +3859,13 @@ impl Page {
     ) -> Result<(), Trouble> {
         let seq = NEXT_UPLOAD_TOKEN.fetch_add(1, Ordering::Relaxed);
         let token = format!("orbit-upload-{node_id}-{seq}");
-        let mark_params = json!({ "node_id": node_id, "token": token }).to_string();
-        let payload = bridge
-            .request_frame(
-                frame_id,
-                "mark_file_input",
-                &mark_params,
-                Duration::from_secs(3),
-            )
-            .map_err(Trouble::Failed)?;
-        let resp = parse_renderer_json(&payload.bytes)?;
-        if resp["ok"].as_bool() != Some(true) {
-            return Err(renderer_trouble(&resp, "renderer mark_file_input failed"));
-        }
+        let (payload, _) = renderer_call(
+            bridge,
+            frame_id,
+            "mark_file_input",
+            &json!({ "node_id": node_id, "token": token }),
+            Duration::from_secs(3),
+        )?;
 
         let child_session = if frame_id != "main" && !frame_id.is_empty() && !payload.is_main {
             self.resolve_oopif_session(frame_id, &payload.url)
@@ -4443,12 +4179,7 @@ impl Page {
     /// Exports captured `network_logs` as a standard HAR 1.2 JSON object.
     pub fn export_har(&self) -> Value {
         let logs: Vec<Value> = {
-            let st = self
-                .session
-                .state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = self.lock_state();
             st.network_logs.iter().cloned().collect()
         };
         build_har_from_logs(&logs)
@@ -4467,12 +4198,7 @@ impl Page {
     pub fn set_mock_rules(&self, rules: Vec<MockRule>) -> Result<(), Trouble> {
         let empty = rules.is_empty();
         {
-            let mut st = self
-                .session
-                .state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = self.lock_state();
             st.mock_rules = rules;
         }
         if empty {
@@ -4490,12 +4216,7 @@ impl Page {
     /// CDP `Fetch` interception.
     pub fn clear_network_rules(&self) -> Result<(), Trouble> {
         {
-            let mut st = self
-                .session
-                .state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = self.lock_state();
             st.mock_rules.clear();
         }
         let _ = self.call("Fetch.disable", json!({}));
@@ -5153,35 +4874,21 @@ fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::SeqCst))
 }
 
-fn selector_state_wait_js(selector_json: &str, state: SelectorState, chunk_ms: u64) -> String {
-    let predicate = match state {
-        SelectorState::Attached => "Boolean(el)",
-        SelectorState::Detached => "!el",
-        SelectorState::Visible => "isVisible(el)",
-        SelectorState::Hidden => "!isVisible(el)",
+fn mutation_wait_js(
+    setup_js: &str,
+    check_body: &str,
+    observe_attrs: bool,
+    chunk_ms: u64,
+) -> String {
+    let attrs = if observe_attrs {
+        "attributes: true,"
+    } else {
+        ""
     };
     format!(
         "new Promise((resolve) => {{
-            const sel = {selector_json};
-            const isVisible = (el) => {{
-                if (!el || !el.isConnected) return false;
-                const rect = el.getBoundingClientRect();
-                if (!(rect.width > 0 && rect.height > 0)) return false;
-                const style = window.getComputedStyle(el);
-                if (!style) return false;
-                if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
-                const opacity = parseFloat(style.opacity);
-                if (!Number.isNaN(opacity) && opacity <= 0) return false;
-                return true;
-            }};
-            const check = () => {{
-                try {{
-                    const el = document.querySelector(sel);
-                    return {predicate};
-                }} catch (_) {{
-                    return false;
-                }}
-            }};
+            {setup_js}
+            const check = () => {{ {check_body} }};
             if (check()) {{ resolve(true); return; }}
             let done = false;
             const finish = (ok) => {{
@@ -5196,13 +4903,38 @@ fn selector_state_wait_js(selector_json: &str, state: SelectorState, chunk_ms: u
             observer.observe(document.documentElement || document, {{
                 childList: true,
                 subtree: true,
-                attributes: true,
+                {attrs}
                 characterData: true
             }});
             const poll = setInterval(() => {{ if (check()) finish(true); }}, 50);
             const timer = setTimeout(() => finish(false), {chunk_ms});
         }})"
     )
+}
+
+fn selector_state_wait_js(selector_json: &str, state: SelectorState, chunk_ms: u64) -> String {
+    let predicate = match state {
+        SelectorState::Attached => "Boolean(el)",
+        SelectorState::Detached => "!el",
+        SelectorState::Visible => "isVisible(el)",
+        SelectorState::Hidden => "!isVisible(el)",
+    };
+    let setup = format!(
+        "const sel = {selector_json};
+        const isVisible = (el) => {{
+            if (!el || !el.isConnected) return false;
+            const rect = el.getBoundingClientRect();
+            if (!(rect.width > 0 && rect.height > 0)) return false;
+            const style = window.getComputedStyle(el);
+            if (!style) return false;
+            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+            const opacity = parseFloat(style.opacity);
+            if (!Number.isNaN(opacity) && opacity <= 0) return false;
+            return true;
+        }};"
+    );
+    let check = format!("try {{ const el = document.querySelector(sel); return {predicate}; }} catch (_) {{ return false; }}");
+    mutation_wait_js(&setup, &check, true, chunk_ms)
 }
 
 /// Validates whether a raw CDP `Domain.method` name is well-formed
@@ -5314,17 +5046,7 @@ fn format_iso8601_utc(epoch_secs: f64) -> String {
     let minute = (sod % 3600) / 60;
     let second = sod % 60;
 
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
+    let (year, m, d) = super::audit::civil_from_days(days);
 
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
@@ -5660,29 +5382,11 @@ fn wait_network_watch(
 
 fn dom_wait_expression(what: Wait, needle: &str, chunk_ms: u64) -> String {
     match what {
-        Wait::Text => format!(
-            "new Promise((resolve) => {{
-                const needle = {needle};
-                const check = () => !!(document.body && document.body.innerText.includes(needle));
-                if (check()) {{ resolve(true); return; }}
-                let done = false;
-                const finish = (ok) => {{
-                    if (done) return;
-                    done = true;
-                    observer.disconnect();
-                    clearTimeout(timer);
-                    clearInterval(poll);
-                    resolve(ok);
-                }};
-                const observer = new MutationObserver(() => {{ if (check()) finish(true); }});
-                observer.observe(document.documentElement || document, {{
-                    childList: true,
-                    subtree: true,
-                    characterData: true
-                }});
-                const poll = setInterval(() => {{ if (check()) finish(true); }}, 50);
-                const timer = setTimeout(() => finish(false), {chunk_ms});
-            }})"
+        Wait::Text => mutation_wait_js(
+            &format!("const needle = {needle};"),
+            "return !!(document.body && document.body.innerText.includes(needle));",
+            false,
+            chunk_ms,
         ),
         Wait::Selector => selector_state_wait_js(needle, SelectorState::Attached, chunk_ms),
         Wait::SelectorState(state) => selector_state_wait_js(needle, state, chunk_ms),
