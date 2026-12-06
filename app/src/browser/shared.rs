@@ -146,7 +146,12 @@ impl BrowserWindow {
     }
 
     fn empty_space(saved: &SavedSpace) -> Space {
-        let mut s = Space::new(saved.id, saved.name.clone(), saved.icon.clone(), saved.theme.clone());
+        let mut s = Space::new(
+            saved.id,
+            saved.name.clone(),
+            saved.icon.clone(),
+            saved.theme.clone(),
+        );
         s.pins_collapsed = saved.pins_collapsed;
         s.folders = super::folders::saved_folders(&saved.folders);
         s.profile.clone_from(&saved.profile);

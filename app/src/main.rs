@@ -47,6 +47,7 @@ mod sync;
 mod system;
 mod telemetry;
 mod text_input;
+mod ui;
 mod updates;
 mod url;
 mod window_chrome;

@@ -286,7 +286,6 @@ mod native {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

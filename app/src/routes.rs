@@ -7,7 +7,9 @@
 //! what is under it. When several match, the longest one decides.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 
 const MAX_ROUTES: usize = 128;
 const MAX_SITE: usize = 512;

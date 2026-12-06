@@ -409,23 +409,17 @@ impl Render for AgentPipWindow {
                     ),
             )
             .child(
-                div()
-                    .id("agent-pip-header-close")
-                    .role(Role::Button)
-                    .aria_label("Close PiP")
-                    .flex_none()
-                    .size(px(22.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(colors().glass_hover)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_self(window, cx);
-                    }))
-                    .child(icon("x", rgba(colors().text_dim))),
+                crate::ui::stop_click_prop(crate::ui::icon_btn(
+                    "agent-pip-header-close",
+                    22.,
+                    11.,
+                    "Close PiP",
+                    true,
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_self(window, cx);
+                }))
+                .child(icon("x", rgba(colors().text_dim))),
             );
 
         let preview_image = if !snap.is_windowed {

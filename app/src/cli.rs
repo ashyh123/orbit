@@ -262,12 +262,9 @@ fn with_normal_window<R>(
             Error::new(code::FAILED, "No open Orbit browser window found."),
         ));
     };
-    handle.update(cx, f).map_err(|_| {
-        Reply::error(
-            id,
-            Error::new(code::FAILED, "The Orbit window closed."),
-        )
-    })
+    handle
+        .update(cx, f)
+        .map_err(|_| Reply::error(id, Error::new(code::FAILED, "The Orbit window closed.")))
 }
 
 fn handle_dev_verify_state(request: &Request, cx: &App) -> Reply {

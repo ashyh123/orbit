@@ -180,7 +180,10 @@ fn capture_target_to_preview(
     Some((img, jpeg_bytes))
 }
 
-fn encode_osr_handle(handle: gpui_cef::OsrFrameHandle, decode: bool) -> Option<(Option<Arc<RenderImage>>, Vec<u8>)> {
+fn encode_osr_handle(
+    handle: gpui_cef::OsrFrameHandle,
+    decode: bool,
+) -> Option<(Option<Arc<RenderImage>>, Vec<u8>)> {
     let encoded = handle.encode(true, true, JPEG_QUALITY).ok()?;
     if decode {
         let (img, jpeg) = decode_and_prepare_preview(&encoded.bytes)?;

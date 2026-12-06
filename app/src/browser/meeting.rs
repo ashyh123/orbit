@@ -24,8 +24,7 @@ use std::{
 
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, size, AnyElement, App, Bounds, Context, ElementId,
-    Entity, MouseButton, Role, SharedString, Subscription, Task, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    Entity, MouseButton, Role, SharedString, Subscription, Task, WeakEntity, Window, WindowHandle,
 };
 use gpui_cef::{MediaPermissions, PermissionRequest, Webview, WebviewEvent};
 use serde_json::{Map, Value};
@@ -330,29 +329,21 @@ impl BrowserWindow {
             screen.origin.x + screen.size.width - window_size.width - px(CALL_WINDOW_MARGIN),
             screen.origin.y + screen.size.height - window_size.height - px(CALL_WINDOW_MARGIN),
         );
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
+        // Above every app's windows, on every desktop, like Arc's.
+        let options = crate::ui::popup_window_options(
+            Bounds {
                 origin,
                 size: window_size,
-            })),
-            titlebar: None,
-            // Keeps the browser window key: the call should not take the
-            // keyboard from whatever the user moved on to.
-            focus: false,
-            show: true,
-            // Above every app's windows, on every desktop, like Arc's.
-            kind: WindowKind::PopUp,
-            is_movable: true,
-            is_resizable: true,
-            window_min_size: Some(size(
+            },
+            display.map(|display| display.id()),
+            false,
+            true,
+            true,
+            Some(size(
                 px(CALL_WINDOW_MIN_WIDTH),
                 px(CALL_WINDOW_MIN_WIDTH * 9. / 16. + CALL_ROW_HEIGHT + 3. * CALL_WINDOW_PADDING),
             )),
-            is_minimizable: false,
-            display_id: display.map(|display| display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+        );
         // Opening a window from inside this one's render is not allowed.
         cx.defer(move |cx| {
             let Some(observed) = browser.upgrade() else {

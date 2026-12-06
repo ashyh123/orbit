@@ -28,8 +28,7 @@ use gpui::{
     Div, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
     ImageSource, InteractiveElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, RenderImage, Role, ScrollWheelEvent, SharedString, Stateful, StyledText,
-    Subscription, Task, TouchPhase, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions,
+    Subscription, Task, TouchPhase, Window, WindowHandle,
 };
 use gpui_cef::{CrashKind, EditCommand, Webview, WebviewOptions, Zoom};
 
@@ -3023,29 +3022,8 @@ impl BrowserWindow {
         let bar =
             cx.new(|cx| CommandBar::new(text, new_tab, anchor, tabs, profile, private, theme, cx));
 
-        // A borderless, see-through window exactly over this one: the bar can
-        // then float above a windowed page, which this window cannot draw over.
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window.bounds())),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: window.display(cx).map(|display| display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
-        let over = crate::window_chrome::screen_frame(window);
-        let opened = cx.open_window(options, {
-            let bar = bar.clone();
-            move |window, cx| {
-                crate::window_chrome::lay_over(window, over, cx);
-                bar.update(cx, |bar, cx| bar.attach(window, cx));
-                bar
-            }
+        let opened = crate::ui::open_popup_overlay(window, cx, true, &bar, |bar, window, cx| {
+            bar.attach(window, cx)
         });
         match opened {
             Ok(handle) => {

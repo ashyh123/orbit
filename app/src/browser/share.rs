@@ -29,8 +29,7 @@ use std::{
 use gpui::{
     div, img, point, prelude::*, px, rgb, rgba, size, AnyElement, App, Bounds, Context, ElementId,
     Entity, FocusHandle, FontWeight, ImageSource, KeyDownEvent, MouseButton, ObjectFit,
-    RenderImage, SharedString, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions,
+    RenderImage, SharedString, Window, WindowHandle,
 };
 use gpui_cef::{MediaPermissions, Webview};
 use serde_json::{json, Value};
@@ -491,25 +490,20 @@ impl BrowserWindow {
         };
         let parent = window.bounds();
         let panel = size(px(PICKER_WIDTH), px(PICKER_HEIGHT));
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
+        let options = crate::ui::popup_window_options(
+            Bounds {
                 origin: point(
                     parent.origin.x + (parent.size.width - panel.width) / 2.,
                     parent.origin.y + (parent.size.height - panel.height) / 2.,
                 ),
                 size: panel,
-            })),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: true,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: window.display(cx).map(|display| display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+            },
+            window.display(cx).map(|display| display.id()),
+            true,
+            true,
+            false,
+            None,
+        );
         let host = SharedString::from(display_host(origin));
         let request = request.to_string();
         let asked = request.clone();

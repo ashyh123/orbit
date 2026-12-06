@@ -431,9 +431,9 @@ impl BrowserWindow {
                         .items_center()
                         .gap(px(3.))
                         .mb(px(4.))
-                        .child(div().size(px(4.)).rounded_full().bg(rgba(colors().stroke)))
-                        .child(div().size(px(4.)).rounded_full().bg(rgba(colors().stroke)))
-                        .child(div().size(px(4.)).rounded_full().bg(rgba(colors().stroke))),
+                        .child(crate::ui::status_dot(4., colors().stroke))
+                        .child(crate::ui::status_dot(4., colors().stroke))
+                        .child(crate::ui::status_dot(4., colors().stroke)),
                 )
                 .children(space.tabs.iter().take(5).map(|tab| {
                     let selected = active_tab_id == Some(tab.id);

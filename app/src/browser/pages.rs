@@ -68,7 +68,9 @@ pub(super) struct ReaderRequest {
     pieces: reader::Pieces,
 }
 
-pub(crate) fn browser_windows_front_first(cx: &App) -> impl Iterator<Item = WindowHandle<BrowserWindow>> {
+pub(crate) fn browser_windows_front_first(
+    cx: &App,
+) -> impl Iterator<Item = WindowHandle<BrowserWindow>> {
     cx.window_stack()
         .unwrap_or_else(|| cx.windows())
         .into_iter()

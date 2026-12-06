@@ -25,8 +25,7 @@ use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, Animation,
     AnimationExt, AnyElement, App, Bounds, BoxShadow, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, SharedString, Subscription, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions,
+    Pixels, SharedString, Subscription, Window, WindowHandle,
 };
 
 use super::{
@@ -397,15 +396,17 @@ impl SpaceDialog {
         // The dialog has the keyboard, for Enter and Escape, and not the
         // name: that is for whoever presses it, to type in.
         window.focus(&self.focus, cx);
-        let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active()
-                && !this.picking_file
-                && !crate::launch_in_background()
-                && !(this.mode == Mode::New && crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some())
-            {
-                this.close(true, cx);
-            }
-        });
+        let activation = crate::ui::dismiss_on_deactivate(
+            window,
+            cx,
+            |this| {
+                !this.picking_file
+                    && !crate::launch_in_background()
+                    && !(this.mode == Mode::New
+                        && crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some())
+            },
+            |this, cx| this.close(true, cx),
+        );
         self._subscriptions.push(activation);
     }
 
@@ -1754,14 +1755,27 @@ impl Render for SpaceDialog {
         // what else there is to a color, with the way back at both ends.
         let which = self.back;
         let back = (mixing || turn.is_some()).then(|| {
+            let back_header = |id: &'static str, title: &'static str, cx: &mut Context<Self>| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .ml(px(-5.))
+                    .child(Self::tool(id, "chevron-left", true, cx, |this, cx| {
+                        this.turn(false, cx)
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+            };
             if which == Back::Emoji {
                 let rows = self.emoji_rows.len();
                 let list = if rows == 0 {
-                    div()
+                    crate::ui::flex_center()
                         .h(px(EMOJI_LIST))
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .text_sm()
                         .text_color(rgba(colors().text_dim))
                         .child("No emoji by that name")
@@ -1779,26 +1793,7 @@ impl Render for SpaceDialog {
                     .into_any_element()
                 };
                 return side("space-emoji-side", true)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .ml(px(-5.))
-                            .child(Self::tool(
-                                "space-emoji-back",
-                                "chevron-left",
-                                true,
-                                cx,
-                                |this, cx| this.turn(false, cx),
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Emoji"),
-                            ),
-                    )
+                    .child(back_header("space-emoji-back", "Emoji", cx))
                     .child(
                         div()
                             .flex()
@@ -1825,26 +1820,7 @@ impl Render for SpaceDialog {
                 (rgb(0x111111), rgb(0xffffff))
             };
             side("space-mixing", true)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .ml(px(-5.))
-                        .child(Self::tool(
-                            "space-mixing-back",
-                            "chevron-left",
-                            true,
-                            cx,
-                            |this, cx| this.turn(false, cx),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("Color"),
-                        ),
-                )
+                .child(back_header("space-mixing-back", "Color", cx))
                 .child(color_row)
                 .child(color_mixer)
                 .child(
@@ -2105,30 +2081,18 @@ impl BrowserWindow {
             self.check_extensions_reach(window, cx);
         }
         let takes_keyboard = takes_keyboard && !crate::launch_in_background();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window.bounds())),
-            titlebar: None,
-            focus: takes_keyboard,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: window.display(cx).map(|display| display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
-        let over = crate::window_chrome::screen_frame(window);
-        let opened = cx.open_window(options, move |window, cx| {
-            crate::window_chrome::lay_over(window, over, cx);
-            cx.new(|cx| {
-                let mut dialog = SpaceDialog::new(opening, cx);
+        let dialog = cx.new(|cx| SpaceDialog::new(opening, cx));
+        let opened = crate::ui::open_popup_overlay(
+            window,
+            cx,
+            takes_keyboard,
+            &dialog,
+            move |dialog, window, cx| {
                 if takes_keyboard {
                     dialog.attach(window, cx);
                 }
-                dialog
-            })
-        });
+            },
+        );
         let handle = match opened {
             Ok(handle) => handle,
             Err(error) => {

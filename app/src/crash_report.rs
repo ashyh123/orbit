@@ -188,7 +188,6 @@ mod platform {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

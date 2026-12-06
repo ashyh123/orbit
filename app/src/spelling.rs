@@ -30,7 +30,6 @@ fn system_language() -> Option<String> {
     }
 }
 
-
 /// For `RuntimeOptions::spellcheck_languages`.
 pub fn languages() -> Vec<String> {
     system_language()
