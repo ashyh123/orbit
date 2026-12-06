@@ -14,20 +14,15 @@ pub enum Level {
     Critical,
 }
 
-#[cfg(any(target_os = "macos", test))]
 const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x2;
-#[cfg(any(target_os = "macos", test))]
 const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x4;
 
-#[cfg(any(target_os = "macos", test))]
 const WARNING_COOLDOWN: Duration = Duration::from_secs(15);
-#[cfg(any(target_os = "macos", test))]
 const CRITICAL_COOLDOWN: Duration = Duration::from_secs(2);
 
 impl Level {
     /// Maps a `DISPATCH_MEMORYPRESSURE_*` bitmask from `dispatch_source_get_data`
     /// to a pressure level, preferring `Critical` when both bits are set.
-    #[cfg(any(target_os = "macos", test))]
     pub fn from_dispatch_flags(mask: usize) -> Option<Self> {
         if (mask & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0 {
             Some(Self::Critical)
@@ -39,14 +34,12 @@ impl Level {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
 struct RateLimiter {
     last_warning: Option<Instant>,
     last_critical: Option<Instant>,
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl RateLimiter {
     /// Returns `true` if `level` should be forwarded at `now`.
     /// Duplicate `Warning` bursts within 15s are ignored; `Critical` is never
@@ -77,7 +70,6 @@ impl RateLimiter {
     }
 }
 
-#[cfg(target_os = "macos")]
 mod macos {
     use std::{ffi::c_void, ptr, sync::Mutex, time::Instant};
 
@@ -188,13 +180,9 @@ mod macos {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub fn start(cx: &mut App) {
     macos::start(cx);
 }
-
-#[cfg(not(target_os = "macos"))]
-pub fn start(_cx: &mut App) {}
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,5 @@
 //! Being the Mac's default browser.
 
-#[cfg(target_os = "macos")]
 mod native {
     use std::ffi::CString;
 
@@ -60,10 +59,4 @@ mod native {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub use native::is_default;
-
-#[cfg(not(target_os = "macos"))]
-pub fn is_default() -> bool {
-    false
-}

@@ -115,7 +115,6 @@ pub fn check_for_updates(_: &CheckForUpdates, cx: &mut App) {
     .detach();
 }
 
-#[cfg(target_os = "macos")]
 mod platform {
     use std::{cell::Cell, ffi::CStr, ptr};
 
@@ -205,18 +204,6 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    pub fn info_value(_key: &std::ffi::CStr) -> Option<String> {
-        None
-    }
-
-    pub fn start() -> Result<(), &'static str> {
-        Err("Updates only work on macOS.")
-    }
-
-    pub fn check_now() {}
-}
 
 #[cfg(test)]
 mod tests {

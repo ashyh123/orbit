@@ -16,7 +16,6 @@ fn spellcheck_language(preferred: &str) -> Option<String> {
     })
 }
 
-#[cfg(target_os = "macos")]
 fn system_language() -> Option<String> {
     use objc2::{class, msg_send, runtime::AnyObject};
     use std::ffi::{c_char, CStr};
@@ -31,10 +30,6 @@ fn system_language() -> Option<String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn system_language() -> Option<String> {
-    None
-}
 
 /// For `RuntimeOptions::spellcheck_languages`.
 pub fn languages() -> Vec<String> {

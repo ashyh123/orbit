@@ -5,7 +5,6 @@
 //! This only works from a signed app in /Applications. An unsigned or moved
 //! build is refused, and the error is shown to the user.
 
-#[cfg(target_os = "macos")]
 mod native {
     use objc2::{
         msg_send,
@@ -66,15 +65,4 @@ mod native {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub use native::{is_on, set};
-
-#[cfg(not(target_os = "macos"))]
-pub fn is_on() -> bool {
-    false
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn set(_on: bool) -> Result<(), String> {
-    Err("Only on a Mac.".into())
-}

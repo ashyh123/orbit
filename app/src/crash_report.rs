@@ -84,7 +84,6 @@ fn percent_encode(text: &str) -> String {
     out
 }
 
-#[cfg(target_os = "macos")]
 mod platform {
     use std::{
         ffi::{c_char, CStr, CString},
@@ -189,18 +188,6 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    use std::path::Path;
-
-    pub fn system_description() -> String {
-        std::env::consts::OS.to_string()
-    }
-
-    pub fn compose_in_mail(_: &str, _: &str, _: &str, _: Option<&Path>) -> bool {
-        false
-    }
-}
 
 #[cfg(test)]
 mod tests {

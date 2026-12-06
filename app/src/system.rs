@@ -21,7 +21,6 @@ pub fn app_for_url(url: &str) -> Option<String> {
     platform::app_for_url(url)
 }
 
-#[cfg(target_os = "macos")]
 mod platform {
     use std::{
         ffi::{c_char, c_void, CStr, CString},
@@ -103,15 +102,3 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    use std::ffi::CStr;
-
-    pub fn set_default_handler(_scheme: &CStr) -> Result<(), i32> {
-        Ok(())
-    }
-
-    pub fn app_for_url(_url: &str) -> Option<String> {
-        None
-    }
-}

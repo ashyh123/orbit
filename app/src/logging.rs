@@ -90,10 +90,7 @@ pub fn init() {
     builder.init();
     // In a pool of its own: nothing has made one this early, and asking
     // Foundation for the macOS version leaves objects to release.
-    #[cfg(target_os = "macos")]
     let system = objc2::rc::autoreleasepool(|_| system());
-    #[cfg(not(target_os = "macos"))]
-    let system = system();
     log::info!("{}", launch_line(&system));
     let waiting = EARLY
         .lock()
@@ -220,7 +217,6 @@ impl Write for LogFile {
     }
 }
 
-#[cfg(target_os = "macos")]
 mod platform {
     use std::ffi::{c_void, CStr};
 
@@ -259,16 +255,6 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    pub fn cpu() -> Option<String> {
-        None
-    }
-
-    pub fn under_rosetta() -> bool {
-        false
-    }
-}
 
 #[cfg(test)]
 mod tests {
