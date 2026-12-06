@@ -146,20 +146,11 @@ impl BrowserWindow {
     }
 
     fn empty_space(saved: &SavedSpace) -> Space {
-        Space {
-            id: saved.id,
-            name: saved.name.clone(),
-            icon: saved.icon.clone(),
-            theme: saved.theme.clone(),
-            tabs: Vec::new(),
-            favorites: Vec::new(),
-            last_active: None,
-            pins_collapsed: saved.pins_collapsed,
-            folders: super::folders::saved_folders(&saved.folders),
-            profile: saved.profile.clone(),
-            control: None,
-            delivered_unread: false,
-        }
+        let mut s = Space::new(saved.id, saved.name.clone(), saved.icon.clone(), saved.theme.clone());
+        s.pins_collapsed = saved.pins_collapsed;
+        s.folders = super::folders::saved_folders(&saved.folders);
+        s.profile.clone_from(&saved.profile);
+        s
     }
 
     /// Puts every space's pins in the order their folders give them.

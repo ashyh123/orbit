@@ -185,7 +185,7 @@ impl Render for SettingsWindow {
             .text_color(rgba(colors().text_dim))
             .on_mouse_down(MouseButton::Left, window_drag_handle)
             .child("Settings");
-        div()
+        let el = div()
             .id("settings-window")
             .size_full()
             .flex()
@@ -193,15 +193,8 @@ impl Render for SettingsWindow {
             .bg(rgb(surface))
             .text_color(rgba(colors().text))
             .on_action(cx.listener(|_, _: &CloseTab, window, cx| crate::close_window(window, cx)))
-            .on_action(cx.listener(|this, _: &Reload, _, cx| this.page.read(cx).reload()))
-            .on_action(cx.listener(|this, _: &Undo, _, cx| this.edit(EditCommand::Undo, cx)))
-            .on_action(cx.listener(|this, _: &Redo, _, cx| this.edit(EditCommand::Redo, cx)))
-            .on_action(cx.listener(|this, _: &Cut, _, cx| this.edit(EditCommand::Cut, cx)))
-            .on_action(cx.listener(|this, _: &Copy, _, cx| this.edit(EditCommand::Copy, cx)))
-            .on_action(cx.listener(|this, _: &Paste, _, cx| this.edit(EditCommand::Paste, cx)))
-            .on_action(
-                cx.listener(|this, _: &SelectAll, _, cx| this.edit(EditCommand::SelectAll, cx)),
-            )
+            .on_action(cx.listener(|this, _: &Reload, _, cx| this.page.read(cx).reload()));
+        crate::actions::on_edit_actions!(el, cx, |this: &mut Self, cmd, _, cx| this.edit(cmd, cx))
             .child(title)
             .child(div().flex_1().min_h_0().child(self.page.clone()))
     }

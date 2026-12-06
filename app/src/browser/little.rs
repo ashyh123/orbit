@@ -800,7 +800,7 @@ impl Render for LittleWindow {
                 },
             ))
         });
-        floating_glass()
+        let el = floating_glass()
             .id("little-window")
             .size_full()
             .flex()
@@ -809,15 +809,8 @@ impl Render for LittleWindow {
             .on_action(cx.listener(|_, _: &CloseTab, window, cx| crate::close_window(window, cx)))
             .on_action(cx.listener(|this, _: &Reload, _, cx| this.webview.read(cx).reload()))
             .on_action(cx.listener(|this, _: &Back, _, cx| this.webview.read(cx).go_back()))
-            .on_action(cx.listener(|this, _: &Forward, _, cx| this.webview.read(cx).go_forward()))
-            .on_action(cx.listener(|this, _: &Undo, _, cx| this.edit(EditCommand::Undo, cx)))
-            .on_action(cx.listener(|this, _: &Redo, _, cx| this.edit(EditCommand::Redo, cx)))
-            .on_action(cx.listener(|this, _: &Cut, _, cx| this.edit(EditCommand::Cut, cx)))
-            .on_action(cx.listener(|this, _: &Copy, _, cx| this.edit(EditCommand::Copy, cx)))
-            .on_action(cx.listener(|this, _: &Paste, _, cx| this.edit(EditCommand::Paste, cx)))
-            .on_action(
-                cx.listener(|this, _: &SelectAll, _, cx| this.edit(EditCommand::SelectAll, cx)),
-            )
+            .on_action(cx.listener(|this, _: &Forward, _, cx| this.webview.read(cx).go_forward()));
+        crate::actions::on_edit_actions!(el, cx, |this: &mut Self, cmd, _, cx| this.edit(cmd, cx))
             .child(bar)
             .children(ask)
             // Not while moving: laid out here it would move back in.

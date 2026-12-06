@@ -187,20 +187,12 @@ impl BrowserWindow {
     pub(super) fn create_quick_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new_idx = self.spaces.len();
         let presets_len = crate::style::theme_presets().len().max(1);
-        let space = Space {
-            id: crate::prefs::new_space_id(),
-            name: format!("Space {}", new_idx + 1),
-            icon: String::new(),
-            theme: crate::style::theme_preset(new_idx % presets_len),
-            tabs: Vec::new(),
-            favorites: Vec::new(),
-            folders: Vec::new(),
-            last_active: None,
-            pins_collapsed: false,
-            profile: None,
-            control: None,
-            delivered_unread: false,
-        };
+        let space = Space::new(
+            crate::prefs::new_space_id(),
+            format!("Space {}", new_idx + 1),
+            "",
+            crate::style::theme_preset(new_idx % presets_len),
+        );
         self.spaces.push(space);
         self.save_spaces(cx);
         self.close_spaces_overview(window, cx);

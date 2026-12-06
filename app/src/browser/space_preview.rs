@@ -164,11 +164,9 @@ fn persist_if_not_private(space_id: u64, private: bool, jpeg_bytes: &[u8]) {
     }
 }
 
-fn capture_target_to_jpeg(target_id: &str, space_id: u64, private: bool) -> Option<Vec<u8>> {
+fn capture_target_to_jpeg(target_id: &str) -> Option<Vec<u8>> {
     let raw = capture_target_raw(target_id)?;
-    let jpeg_bytes = prepare_preview_jpeg(&raw)?;
-    persist_if_not_private(space_id, private, &jpeg_bytes);
-    Some(jpeg_bytes)
+    prepare_preview_jpeg(&raw)
 }
 
 fn capture_target_to_preview(
@@ -180,6 +178,16 @@ fn capture_target_to_preview(
     let (img, jpeg_bytes) = decode_and_prepare_preview(&raw)?;
     persist_if_not_private(space_id, private, &jpeg_bytes);
     Some((img, jpeg_bytes))
+}
+
+fn encode_osr_handle(handle: gpui_cef::OsrFrameHandle, decode: bool) -> Option<(Option<Arc<RenderImage>>, Vec<u8>)> {
+    let encoded = handle.encode(true, true, JPEG_QUALITY).ok()?;
+    if decode {
+        let (img, jpeg) = decode_and_prepare_preview(&encoded.bytes)?;
+        Some((Some(img), jpeg))
+    } else {
+        Some((None, prepare_preview_jpeg(&encoded.bytes)?))
+    }
 }
 
 impl BrowserWindow {
@@ -273,6 +281,54 @@ impl BrowserWindow {
         .detach();
     }
 
+    fn apply_captured_preview(
+        &mut self,
+        space_id: u64,
+        private: bool,
+        jpeg_bytes: Vec<u8>,
+        img: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        if private {
+            self.ephemeral_space_preview_jpegs
+                .insert(space_id, jpeg_bytes.clone());
+        }
+        if self.spaces_overview || self.overview_opening {
+            if let Some(img) = img.or_else(|| decode_disk_preview(&jpeg_bytes)) {
+                self.set_space_preview(space_id, img, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn spawn_preview_capture<F>(
+        &self,
+        space_id: u64,
+        private: bool,
+        capture: F,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce() -> Option<(Option<Arc<RenderImage>>, Vec<u8>)> + Send + 'static,
+    {
+        cx.spawn(async move |this, cx| {
+            let captured = cx
+                .background_executor()
+                .spawn(async move {
+                    let (img, jpeg_bytes) = capture()?;
+                    persist_if_not_private(space_id, private, &jpeg_bytes);
+                    Some((img, jpeg_bytes))
+                })
+                .await;
+            if let Some((img, jpeg_bytes)) = captured {
+                this.update(cx, |this, cx| {
+                    this.apply_captured_preview(space_id, private, jpeg_bytes, img, cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// Captures the active tab's rendered page for `space_id` as a compressed
     /// JPEG (persisted to disk for persistent spaces, or stored in
     /// `ephemeral_space_preview_jpegs` for ephemeral spaces). Decodes into
@@ -312,60 +368,23 @@ impl BrowserWindow {
             osr_captured = true;
             self.preview_captured_at
                 .insert(space_id, (url, Instant::now()));
-            cx.spawn(async move |this, cx| {
-                let captured = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let encoded = handle.encode(true, true, JPEG_QUALITY).ok()?;
-                        let jpeg_bytes = prepare_preview_jpeg(&encoded.bytes)?;
-                        persist_if_not_private(space_id, private, &jpeg_bytes);
-                        Some(jpeg_bytes)
-                    })
-                    .await;
-                if let Some(jpeg_bytes) = captured {
-                    this.update(cx, |this, cx| {
-                        if private {
-                            this.ephemeral_space_preview_jpegs
-                                .insert(space_id, jpeg_bytes.clone());
-                        }
-                        if this.spaces_overview || this.overview_opening {
-                            if let Some(img) = decode_disk_preview(&jpeg_bytes) {
-                                this.set_space_preview(space_id, img, cx);
-                                cx.notify();
-                            }
-                        }
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+            self.spawn_preview_capture(
+                space_id,
+                private,
+                move || encode_osr_handle(handle, false),
+                cx,
+            );
         } else {
             osr_captured = false;
             if let Some(target_id) = webview.read(cx).target_id() {
                 self.preview_captured_at
                     .insert(space_id, (url, Instant::now()));
-                cx.spawn(async move |this, cx| {
-                    let captured = cx
-                        .background_executor()
-                        .spawn(async move { capture_target_to_jpeg(&target_id, space_id, private) })
-                        .await;
-                    if let Some(jpeg_bytes) = captured {
-                        this.update(cx, |this, cx| {
-                            if private {
-                                this.ephemeral_space_preview_jpegs
-                                    .insert(space_id, jpeg_bytes.clone());
-                            }
-                            if this.spaces_overview || this.overview_opening {
-                                if let Some(img) = decode_disk_preview(&jpeg_bytes) {
-                                    this.set_space_preview(space_id, img, cx);
-                                    cx.notify();
-                                }
-                            }
-                        })
-                        .ok();
-                    }
-                })
-                .detach();
+                self.spawn_preview_capture(
+                    space_id,
+                    private,
+                    move || Some((None, capture_target_to_jpeg(&target_id)?)),
+                    cx,
+                );
             }
         }
 
@@ -423,31 +442,12 @@ impl BrowserWindow {
             })
             .collect();
         for (agent_sid, bg_private, handle) in bg_agent_captures {
-            cx.spawn(async move |this, cx| {
-                let captured = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let encoded = handle.encode(true, true, JPEG_QUALITY).ok()?;
-                        let (img, jpeg_bytes) = decode_and_prepare_preview(&encoded.bytes)?;
-                        persist_if_not_private(agent_sid, bg_private, &jpeg_bytes);
-                        Some((img, jpeg_bytes))
-                    })
-                    .await;
-                if let Some((img, jpeg_bytes)) = captured {
-                    this.update(cx, |this, cx| {
-                        if bg_private {
-                            this.ephemeral_space_preview_jpegs
-                                .insert(agent_sid, jpeg_bytes);
-                        }
-                        if this.spaces_overview || this.overview_opening {
-                            this.set_space_preview(agent_sid, img, cx);
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+            self.spawn_preview_capture(
+                agent_sid,
+                bg_private,
+                move || encode_osr_handle(handle, true),
+                cx,
+            );
         }
 
         let active = self.active_tab().and_then(|tab| {
@@ -469,31 +469,12 @@ impl BrowserWindow {
             self.preview_captured_at
                 .insert(space_id, (url, Instant::now()));
             self.enter_spaces_overview_now(window, cx);
-            cx.spawn(async move |this, cx| {
-                let captured = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let encoded = handle.encode(true, true, JPEG_QUALITY).ok()?;
-                        let (img, jpeg_bytes) = decode_and_prepare_preview(&encoded.bytes)?;
-                        persist_if_not_private(space_id, private, &jpeg_bytes);
-                        Some((img, jpeg_bytes))
-                    })
-                    .await;
-                if let Some((img, jpeg_bytes)) = captured {
-                    this.update(cx, |this, cx| {
-                        if private {
-                            this.ephemeral_space_preview_jpegs
-                                .insert(space_id, jpeg_bytes);
-                        }
-                        if this.spaces_overview || this.overview_opening {
-                            this.set_space_preview(space_id, img, cx);
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+            self.spawn_preview_capture(
+                space_id,
+                private,
+                move || encode_osr_handle(handle, true),
+                cx,
+            );
             return;
         }
 
@@ -548,14 +529,13 @@ impl BrowserWindow {
                         .ok();
                         if let Some((img, jpeg_bytes)) = bg_capture.await {
                             this.update_in(cx, |this, _window, cx| {
-                                if private {
-                                    this.ephemeral_space_preview_jpegs
-                                        .insert(space_id, jpeg_bytes);
-                                }
-                                if this.spaces_overview || this.overview_opening {
-                                    this.set_space_preview(space_id, img, cx);
-                                    cx.notify();
-                                }
+                                this.apply_captured_preview(
+                                    space_id,
+                                    private,
+                                    jpeg_bytes,
+                                    Some(img),
+                                    cx,
+                                );
                             })
                             .ok();
                         }

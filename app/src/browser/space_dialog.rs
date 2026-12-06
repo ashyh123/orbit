@@ -321,20 +321,7 @@ impl EventEmitter<Answer> for SpaceDialog {}
 
 /// A space that is only its icon and color, to draw the icon with.
 fn icon_only(icon: &str, theme: &SpaceTheme) -> Space {
-    Space {
-        id: 0,
-        name: String::new(),
-        icon: icon.to_string(),
-        theme: theme.clone(),
-        tabs: Vec::new(),
-        favorites: Vec::new(),
-        last_active: None,
-        pins_collapsed: false,
-        folders: Vec::new(),
-        profile: None,
-        control: None,
-        delivered_unread: false,
-    }
+    Space::new(0, "", icon, theme.clone())
 }
 
 impl SpaceDialog {
@@ -2263,20 +2250,12 @@ impl BrowserWindow {
 
     /// Makes the space asked for, and shows it.
     fn create_space(&mut self, draft: &Draft, window: &mut Window, cx: &mut Context<Self>) {
-        self.spaces.push(Space {
-            id: crate::prefs::new_space_id(),
-            name: draft.name.clone(),
-            icon: draft.icon.clone(),
-            theme: draft.theme.clone(),
-            tabs: Vec::new(),
-            favorites: Vec::new(),
-            last_active: None,
-            pins_collapsed: false,
-            folders: Vec::new(),
-            profile: None,
-            control: None,
-            delivered_unread: false,
-        });
+        self.spaces.push(Space::new(
+            crate::prefs::new_space_id(),
+            draft.name.clone(),
+            draft.icon.clone(),
+            draft.theme.clone(),
+        ));
         self.enter_space(self.spaces.len() - 1, None, window, cx);
         // Saved once it is the one showing, so that it still is next time.
         self.save_spaces(cx);

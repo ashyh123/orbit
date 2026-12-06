@@ -237,11 +237,41 @@ fn status_payload(
     })
 }
 
+fn optional_bool(request: &Request, key: &str) -> Result<Option<bool>, Reply> {
+    match request.params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(val)) => Ok(Some(*val)),
+        Some(_) => Err(Reply::error(
+            request.id,
+            Error::new(
+                code::BAD_REQUEST,
+                format!("`{key}` must be a boolean if provided."),
+            ),
+        )),
+    }
+}
+
+fn with_normal_window<R>(
+    id: u64,
+    cx: &mut App,
+    f: impl FnOnce(&mut BrowserWindow, &mut gpui::Window, &mut gpui::Context<BrowserWindow>) -> R,
+) -> Result<R, Reply> {
+    let Some(handle) = normal_browser_window(cx) else {
+        return Err(Reply::error(
+            id,
+            Error::new(code::FAILED, "No open Orbit browser window found."),
+        ));
+    };
+    handle.update(cx, f).map_err(|_| {
+        Reply::error(
+            id,
+            Error::new(code::FAILED, "The Orbit window closed."),
+        )
+    })
+}
+
 fn handle_dev_verify_state(request: &Request, cx: &App) -> Reply {
-    let front_first = cx.window_stack().unwrap_or_else(|| cx.windows());
-    let normal_windows: Vec<Value> = front_first
-        .into_iter()
-        .filter_map(|window| window.downcast::<BrowserWindow>())
+    let normal_windows: Vec<Value> = crate::browser::browser_windows_front_first(cx)
         .filter_map(|window| {
             window
                 .read(cx)
@@ -273,41 +303,20 @@ fn handle_dev_verify_open_in_normal(request: &Request, cx: &mut App) -> Reply {
             Error::new(code::BAD_REQUEST, "`url` must be a non-empty string."),
         );
     }
-    let Some(handle) = normal_browser_window(cx) else {
-        return Reply::error(
-            request.id,
-            Error::new(code::FAILED, "No open Orbit browser window found."),
-        );
-    };
-    match handle.update(cx, |this, window, cx| {
+    match with_normal_window(request.id, cx, |this, window, cx| {
         this.dev_verify_open_tab(url.to_string(), window, cx)
     }) {
         Ok(()) => Reply::ok(request.id, json!({ "ok": true })),
-        Err(_) => Reply::error(
-            request.id,
-            Error::new(code::FAILED, "The Orbit window closed."),
-        ),
+        Err(reply) => reply,
     }
 }
 
 fn handle_dev_verify_toggle_overview(request: &Request, cx: &mut App) -> Reply {
-    let open = match request.params.get("open") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(open)) => Some(*open),
-        Some(_) => {
-            return Reply::error(
-                request.id,
-                Error::new(code::BAD_REQUEST, "`open` must be a boolean if provided."),
-            );
-        }
+    let open = match optional_bool(request, "open") {
+        Ok(open) => open,
+        Err(reply) => return reply,
     };
-    let Some(handle) = normal_browser_window(cx) else {
-        return Reply::error(
-            request.id,
-            Error::new(code::FAILED, "No open Orbit browser window found."),
-        );
-    };
-    match handle.update(cx, |this, window, cx| {
+    match with_normal_window(request.id, cx, |this, window, cx| {
         this.dev_verify_toggle_overview(open, window, cx)
     }) {
         Ok((spaces_overview, overview_opening)) => Reply::ok(
@@ -317,38 +326,20 @@ fn handle_dev_verify_toggle_overview(request: &Request, cx: &mut App) -> Reply {
                 "overview_opening": overview_opening,
             }),
         ),
-        Err(_) => Reply::error(
-            request.id,
-            Error::new(code::FAILED, "The Orbit window closed."),
-        ),
+        Err(reply) => reply,
     }
 }
 
 fn handle_dev_verify_toggle_hub(request: &Request, cx: &mut App) -> Reply {
-    let open = match request.params.get("open") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(open)) => Some(*open),
-        Some(_) => {
-            return Reply::error(
-                request.id,
-                Error::new(code::BAD_REQUEST, "`open` must be a boolean if provided."),
-            );
-        }
+    let open = match optional_bool(request, "open") {
+        Ok(open) => open,
+        Err(reply) => return reply,
     };
-    let Some(handle) = normal_browser_window(cx) else {
-        return Reply::error(
-            request.id,
-            Error::new(code::FAILED, "No open Orbit browser window found."),
-        );
-    };
-    match handle.update(cx, |this, window, cx| {
+    match with_normal_window(request.id, cx, |this, window, cx| {
         this.dev_verify_toggle_hub(open, window, cx)
     }) {
         Ok(hub_open) => Reply::ok(request.id, json!({ "hub_open": hub_open })),
-        Err(_) => Reply::error(
-            request.id,
-            Error::new(code::FAILED, "The Orbit window closed."),
-        ),
+        Err(reply) => reply,
     }
 }
 
