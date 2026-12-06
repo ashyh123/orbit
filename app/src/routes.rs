@@ -7,9 +7,7 @@
 //! what is under it. When several match, the longest one decides.
 
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use serde_json::json;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const MAX_ROUTES: usize = 128;
 const MAX_SITE: usize = 512;
@@ -102,9 +100,13 @@ pub fn routes_from(value: &Value) -> Option<Vec<LinkRoute>> {
     Some(routes)
 }
 
-#[cfg(test)]
 pub fn routes_json(routes: &[LinkRoute]) -> Value {
-    json!(routes)
+    Value::Array(
+        routes
+            .iter()
+            .map(|route| json!({ "site": route.site, "space": route.space }))
+            .collect(),
+    )
 }
 
 /// Whether a path goes where it reads. Chromium resolves `..`, spelled out

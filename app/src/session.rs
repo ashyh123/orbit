@@ -114,13 +114,23 @@ pub struct SavedTab {
 
 /// A tab that a window points at. Pins and favorites live in the preferences,
 /// so they are named by where they are pinned; tab ids do not outlast a run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TabRef {
     /// A place in the space's Today list.
     Today(usize),
     Pin(#[serde(deserialize_with = "deserialize_current_url")] String),
     Favorite(#[serde(deserialize_with = "deserialize_current_url")] String),
+}
+
+impl Serialize for TabRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Today(index) => json!({ "today": index }).serialize(serializer),
+            Self::Pin(url) => json!({ "pin": url }).serialize(serializer),
+            Self::Favorite(url) => json!({ "favorite": url }).serialize(serializer),
+        }
+    }
 }
 
 fn default_share() -> f32 {

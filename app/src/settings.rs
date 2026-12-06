@@ -278,7 +278,16 @@ impl Settings {
     }
 
     pub fn to_json(&self) -> Value {
-        json!(self)
+        let mut obj = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
+        let contract_fields = json!({
+            "suggestions": self.suggestions,
+            "onboarded": self.onboarded,
+            "link_routes": routes_json(&self.link_routes),
+        });
+        if let (Some(dst), Some(src)) = (obj.as_object_mut(), contract_fields.as_object()) {
+            dst.extend(src.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        obj
     }
 
     /// These settings with one change a page asked for, if it is a change a
