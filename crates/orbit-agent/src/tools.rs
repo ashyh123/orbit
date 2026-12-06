@@ -81,261 +81,6 @@ impl ToolMeta {
     }
 }
 
-/// Metadata for every tool, in the exact same order as `TOOLS`.
-pub static TOOL_METAS: &[ToolMeta] = &[
-    ToolMeta {
-        name: "open",
-        effect: Effect::Navigates,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "tabs",
-        effect: Effect::Reads,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "navigate",
-        effect: Effect::Navigates,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "close_tab",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "snapshot",
-        effect: Effect::Reads,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "read",
-        effect: Effect::Reads,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "click",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "type",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "press",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "scroll",
-        effect: Effect::Reads,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "select",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "hover",
-        effect: Effect::Reads,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "wait",
-        effect: Effect::ReadsWhen {
-            param: "for",
-            default: None,
-            reads: &["load", "text", "url", "selector", "networkidle", "watch"],
-        },
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "screenshot",
-        effect: Effect::Reads,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "batch",
-        effect: Effect::Manages,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "eval",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "fetch",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "console",
-        effect: Effect::Reads,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "network",
-        effect: Effect::ReadsWhen {
-            param: "action",
-            default: Some("list"),
-            reads: &["list", "body", "har", "apis"],
-        },
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "dialog",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "spaces",
-        effect: Effect::Reads,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "switch_space",
-        effect: Effect::Manages,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "take_over",
-        effect: Effect::Manages,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "paste",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "upload",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "downloads",
-        effect: Effect::ReadsWhen {
-            param: "action",
-            default: Some("list"),
-            reads: &["list"],
-        },
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "wait_for_download",
-        effect: Effect::Reads,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "mouse",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "drag_and_drop",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "hand_off",
-        effect: Effect::Manages,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "wait_for_control",
-        effect: Effect::Reads,
-        asks_the_person: true,
-    },
-    ToolMeta {
-        name: "script",
-        effect: Effect::Manages,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "cdp",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "cookies",
-        effect: Effect::ReadsWhen {
-            param: "action",
-            default: None,
-            reads: &["get", "export_state"],
-        },
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "pdf",
-        effect: Effect::Reads,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "set_audio_muted",
-        effect: Effect::Acts,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "task",
-        effect: Effect::Manages,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "release",
-        effect: Effect::Manages,
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "space",
-        effect: Effect::ReadsWhen {
-            param: "action",
-            default: Some("info"),
-            reads: &["info", "list_tabs"],
-        },
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "split",
-        effect: Effect::ReadsWhen {
-            param: "action",
-            default: Some("status"),
-            reads: &["status"],
-        },
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "pins",
-        effect: Effect::ReadsWhen {
-            param: "action",
-            default: Some("list"),
-            reads: &["list"],
-        },
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "history",
-        effect: Effect::ReadsWhen {
-            param: "action",
-            default: Some("recent"),
-            reads: &["recent", "search"],
-        },
-        asks_the_person: false,
-    },
-    ToolMeta {
-        name: "extensions",
-        effect: Effect::ReadsWhen {
-            param: "action",
-            default: Some("list"),
-            reads: &["list", "info"],
-        },
-        asks_the_person: false,
-    },
-];
-
 /// Metadata for the tool called `name`.
 pub fn find_meta(name: &str) -> Option<&'static ToolMeta> {
     TOOL_METAS.iter().find(|meta| meta.name == name)
@@ -551,48 +296,126 @@ Orbit is the person's web browser. These tools let you use it.
 - Call `release` when done: by default (keep omitted or []) it cleans up your tabs and auto-destroys the Space if no user tabs remain; pass keep: [\"t4\"] or keep: \"all\" to retain result pages and smoothly hand the Space to the user as a permanent Space.
 - Orbit leaves password and card fields out of snapshots. Don't ask the person for passwords; call `hand_off` and `wait_for_control` when they need to sign in, complete 2FA, or solve a CAPTCHA.";
 
-/// Every tool, in the order MCP lists them.
 #[cfg(feature = "cli")]
-pub static TOOLS: &[Tool] = &[
-    Tool {
+macro_rules! str_prop {
+    () => { json!({ "type": "string" }) };
+    (default: $def:expr) => { json!({ "type": "string", "default": $def }) };
+    ($desc:expr) => { json!({ "type": "string", "description": $desc }) };
+}
+
+#[cfg(feature = "cli")]
+macro_rules! bool_prop {
+    ($def:expr) => { json!({ "type": "boolean", "default": $def }) };
+    (desc: $desc:expr) => { json!({ "type": "boolean", "description": $desc }) };
+    ($def:expr, $desc:expr) => { json!({ "type": "boolean", "default": $def, "description": $desc }) };
+}
+
+#[cfg(feature = "cli")]
+macro_rules! int_prop {
+    ($min:expr, $max:expr) => { json!({ "type": "integer", "minimum": $min, "maximum": $max }) };
+    ($min:expr, $max:expr, $def:expr) => { json!({ "type": "integer", "minimum": $min, "maximum": $max, "default": $def }) };
+    ($min:expr, $max:expr, $def:expr, $desc:expr) => { json!({ "type": "integer", "minimum": $min, "maximum": $max, "default": $def, "description": $desc }) };
+    ($min:expr, $max:expr, desc: $desc:expr) => { json!({ "type": "integer", "minimum": $min, "maximum": $max, "description": $desc }) };
+    (min: $min:expr, $desc:expr) => { json!({ "type": "integer", "minimum": $min, "description": $desc }) };
+    (min: $min:expr, $def:expr, $desc:expr) => { json!({ "type": "integer", "minimum": $min, "default": $def, "description": $desc }) };
+}
+
+#[cfg(feature = "cli")]
+macro_rules! enum_prop {
+    ([$($v:expr),+ $(,)?]) => { json!({ "type": "string", "enum": [$($v),+] }) };
+    ([$($v:expr),+ $(,)?], default: $def:expr) => { json!({ "type": "string", "enum": [$($v),+], "default": $def }) };
+    ([$($v:expr),+ $(,)?], $desc:expr) => { json!({ "type": "string", "enum": [$($v),+], "description": $desc }) };
+    ([$($v:expr),+ $(,)?], default: $def:expr, $desc:expr) => { json!({ "type": "string", "enum": [$($v),+], "default": $def, "description": $desc }) };
+}
+
+#[cfg(feature = "cli")]
+fn mode_prop() -> Value {
+    enum_prop!(
+        ["auto", "trusted", "fast"],
+        default: "auto",
+        "Input dispatch mode: auto (fast form tx + trusted clicks), trusted (native browser input), or fast (renderer-direct)."
+    )
+}
+
+#[cfg(feature = "cli")]
+fn keep_prop(desc: &str) -> Value {
+    json!({
+        "description": desc,
+        "oneOf": [
+            { "type": "string", "enum": ["all"] },
+            { "type": "array", "items": { "type": "string" } }
+        ]
+    })
+}
+
+macro_rules! define_tools {
+    ($(
+        {
+            name: $name:expr,
+            title: $title:expr,
+            description: $desc:expr,
+            input: $input:expr,
+            read_only: $ro:expr,
+            effect: $effect:expr,
+            asks_the_person: $asks:expr $(,)?
+        }
+    ),* $(,)?) => {
+        /// Metadata for every tool, in the exact same order as `TOOLS`.
+        pub static TOOL_METAS: &[ToolMeta] = &[
+            $(
+                ToolMeta {
+                    name: $name,
+                    effect: $effect,
+                    asks_the_person: $asks,
+                },
+            )*
+        ];
+
+        /// Every tool, in the order MCP lists them.
+        #[cfg(feature = "cli")]
+        pub static TOOLS: &[Tool] = &[
+            $(
+                Tool {
+                    name: $name,
+                    title: $title,
+                    description: $desc,
+                    input: $input,
+                    read_only: $ro,
+                    effect: $effect,
+                    asks_the_person: $asks,
+                },
+            )*
+        ];
+    };
+}
+
+define_tools! {
+    {
         name: "open",
         title: "Open a page",
         description: "Opens an address (any URL scheme) in your space, in a new tab unless new_tab is false. By default the first call creates a Space in Orbit (using the user's Main profile, or profile \"ephemeral\" or \"isolated\" for a clean logged-out profile); pass `space` to attach directly to an existing user Space (or \"Agents\") without creating a new temporary space. Answers with the tab's id.",
-        input: || {
-            object(
-                json!({
-                    "url": { "type": "string", "description": "The address, such as https://example.com (any URL scheme accepted)." },
-                    "new_tab": { "type": "boolean", "default": true, "description": "Open in a new tab, or in the tab showing." },
-                    "name": { "type": "string", "description": "Optional human-readable name for the space when starting a new task (defaults to the first page's host)." },
-                    "profile": { "type": "string", "description": "Optional profile for a new space: omit for the user's Main profile, or pass \"ephemeral\" or \"isolated\" for a clean logged-out profile." },
-                    "space": { "type": "string", "description": "Optional existing space name or id (from `spaces`) to open this page in directly without creating a new temporary space." },
-                    "task_id": { "type": "string", "description": "Optional persistent task id to attach to or resume." },
-                    "profile_mode": {
-                        "type": "string",
-                        "enum": ["ephemeral", "persistent", "clone_space"],
-                        "description": "Profile isolation mode for the space."
-                    },
-                    "source_space_id": { "type": "string", "description": "Source space id to clone when `profile_mode` is \"clone_space\"." },
-                    "allowed_domains": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "minItems": 1,
-                        "description": "Optional opt-in guardrail: hosts your tabs may go to, such as [\"example.com\"] (subdomains included). Once set, it holds for the rest of this connection (and for its task_id), and navigation elsewhere is refused. Omit for no limit."
-                    },
-                    "read_only": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Optional opt-in guardrail: refuse every tool that acts on a page or the browser (click, type, eval, cookies set, ...) for the rest of this connection, leaving reading and navigating."
-                    },
-                }),
-                &["url"],
-            )
-        },
+        input: || object(json!({
+            "url": str_prop!("The address, such as https://example.com (any URL scheme accepted)."),
+            "new_tab": bool_prop!(true, "Open in a new tab, or in the tab showing."),
+            "name": str_prop!("Optional human-readable name for the space when starting a new task (defaults to the first page's host)."),
+            "profile": str_prop!("Optional profile for a new space: omit for the user's Main profile, or pass \"ephemeral\" or \"isolated\" for a clean logged-out profile."),
+            "space": str_prop!("Optional existing space name or id (from `spaces`) to open this page in directly without creating a new temporary space."),
+            "task_id": str_prop!("Optional persistent task id to attach to or resume."),
+            "profile_mode": enum_prop!(["ephemeral", "persistent", "clone_space"], "Profile isolation mode for the space."),
+            "source_space_id": str_prop!("Source space id to clone when `profile_mode` is \"clone_space\"."),
+            "allowed_domains": {
+                "type": "array",
+                "items": { "type": "string" },
+                "minItems": 1,
+                "description": "Optional opt-in guardrail: hosts your tabs may go to, such as [\"example.com\"] (subdomains included). Once set, it holds for the rest of this connection (and for its task_id), and navigation elsewhere is refused. Omit for no limit."
+            },
+            "read_only": bool_prop!(false, "Optional opt-in guardrail: refuse every tool that acts on a page or the browser (click, type, eval, cookies set, ...) for the rest of this connection, leaving reading and navigating."),
+        }), &["url"]),
         read_only: false,
         effect: Effect::Navigates,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "tabs",
         title: "List tabs",
         description: "The tabs in your window. Each has an id, a title, an address, whether it is loading, and which one shows.",
@@ -601,25 +424,20 @@ pub static TOOLS: &[Tool] = &[
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "navigate",
         title: "Go somewhere in a tab",
         description: "Goes to an address (any URL scheme) in a tab, or back, forward, or reloads. Answers with the address it got to.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "url": { "type": "string", "description": "Where to go. Give this or action." },
-                    "action": { "type": "string", "enum": ["back", "forward", "reload"] },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "url": str_prop!("Where to go. Give this or action."),
+            "action": enum_prop!(["back", "forward", "reload"]),
+        }), &[]),
         read_only: false,
         effect: Effect::Navigates,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "close_tab",
         title: "Close a tab",
         description: "Closes any tab in the active Space.",
@@ -628,31 +446,26 @@ pub static TOOLS: &[Tool] = &[
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "snapshot",
         title: "Snapshot a page",
         description: "The page as a list of its elements, each with a ref to act on, such as `- button \"Sign in\" [ref=e34]`. Interactive elements only, unless interactive is false.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "interactive": { "type": "boolean", "default": true, "description": "Only what can be clicked, typed in or chosen. False adds headings and text." },
-                    "selector": { "type": "string", "description": "Only the part of the page matching this CSS selector." },
-                    "scope": { "type": "string", "enum": ["viewport", "full", "subtree"], "default": "viewport", "description": "How much of the page to include: what is in view, the whole page, or under root." },
-                    "root": { "type": "string", "description": "A ref from a prior `snapshot` to scope to when scope is \"subtree\"." },
-                    "diff": { "type": "boolean", "default": false, "description": "Return only added/removed lines compared to the previous snapshot of this tab." },
-                    "compact": { "type": "boolean", "default": false, "description": "Compact output: truncates long names (120 chars) and enables list folding unless `fold_lists` is explicitly false." },
-                    "fold_lists": { "type": "boolean", "description": "Fold consecutive repeating homogeneous list/card items (keeping first 3 and last 1). Defaults to true when `compact` is true, false otherwise." },
-                    "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 65536, "description": "Maximum byte budget for the snapshot body (1024-65536, default 65536)." },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "interactive": bool_prop!(true, "Only what can be clicked, typed in or chosen. False adds headings and text."),
+            "selector": str_prop!("Only the part of the page matching this CSS selector."),
+            "scope": enum_prop!(["viewport", "full", "subtree"], default: "viewport", "How much of the page to include: what is in view, the whole page, or under root."),
+            "root": str_prop!("A ref from a prior `snapshot` to scope to when scope is \"subtree\"."),
+            "diff": bool_prop!(false, "Return only added/removed lines compared to the previous snapshot of this tab."),
+            "compact": bool_prop!(false, "Compact output: truncates long names (120 chars) and enables list folding unless `fold_lists` is explicitly false."),
+            "fold_lists": bool_prop!(desc: "Fold consecutive repeating homogeneous list/card items (keeping first 3 and last 1). Defaults to true when `compact` is true, false otherwise."),
+            "max_bytes": int_prop!(1024, 65536, desc: "Maximum byte budget for the snapshot body (1024-65536, default 65536)."),
+        }), &[]),
         read_only: true,
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "read",
         title: "Read a page",
         description: "The page's visible text, for reading.",
@@ -661,163 +474,125 @@ pub static TOOLS: &[Tool] = &[
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "click",
         title: "Click",
         description: "Clicks an element identified by either `ref` or `locator` (one of `ref` or `locator` is required). If something covers it, such as a cookie banner, nothing is clicked and the answer names the cover; deal with that first.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "ref": element(),
-                    "locator": locator(),
-                    "nth": nth(),
-                    "strict": strict(),
-                    "double": { "type": "boolean", "default": false },
-                    "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
-                    "force": { "type": "boolean", "default": false, "description": "Click even if another element covers it." },
-                    "mode": { "type": "string", "enum": ["auto", "trusted", "fast"], "default": "auto", "description": "Input dispatch mode: auto (fast form tx + trusted clicks), trusted (native browser input), or fast (renderer-direct)." },
-                    "then_snapshot": then_snapshot(),
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "ref": element(),
+            "locator": locator(),
+            "nth": nth(),
+            "strict": strict(),
+            "double": bool_prop!(false),
+            "button": enum_prop!(["left", "right", "middle"], default: "left"),
+            "force": bool_prop!(false, "Click even if another element covers it."),
+            "mode": mode_prop(),
+            "then_snapshot": then_snapshot(),
+        }), &[]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "type",
         title: "Type text",
         description: "Types text into a field identified by `ref` or `locator`, or into whatever has focus if neither is given.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "ref": element(),
-                    "locator": locator(),
-                    "nth": nth(),
-                    "strict": strict(),
-                    "text": { "type": "string" },
-                    "clear": { "type": "boolean", "default": false, "description": "Empty the field first." },
-                    "submit": { "type": "boolean", "default": false, "description": "Press Enter afterwards." },
-                    "mode": { "type": "string", "enum": ["auto", "trusted", "fast"], "default": "auto", "description": "Input dispatch mode: auto (fast form tx + trusted clicks), trusted (native browser input), or fast (renderer-direct)." },
-                    "then_snapshot": then_snapshot(),
-                }),
-                &["text"],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "ref": element(),
+            "locator": locator(),
+            "nth": nth(),
+            "strict": strict(),
+            "text": str_prop!(),
+            "clear": bool_prop!(false, "Empty the field first."),
+            "submit": bool_prop!(false, "Press Enter afterwards."),
+            "mode": mode_prop(),
+            "then_snapshot": then_snapshot(),
+        }), &["text"]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "press",
         title: "Press a key",
         description: "Presses, holds (action \"down\"), or releases (action \"up\") a key or shortcut combo in the page, such as Enter, Escape, Tab, ArrowDown, a letter, or a combo string like Shift+ArrowDown, Control+a, Meta+z, or ControlOrMeta+a (ControlOrMeta is Command on macOS), forwarding all key combos with modifiers if given. Editing shortcuts such as Meta+a, Meta+z, Meta+c and Alt+ArrowLeft act on the focused field.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "key": { "type": "string" },
-                    "modifiers": {
-                        "type": "array",
-                        "items": { "type": "string", "enum": ["shift", "control", "alt", "meta"] },
-                    },
-                    "action": { "type": "string", "enum": ["press", "down", "up"], "default": "press" },
-                    "then_snapshot": then_snapshot(),
-                }),
-                &["key"],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "key": str_prop!(),
+            "modifiers": { "type": "array", "items": enum_prop!(["shift", "control", "alt", "meta"]) },
+            "action": enum_prop!(["press", "down", "up"], default: "press"),
+            "then_snapshot": then_snapshot(),
+        }), &["key"]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "scroll",
         title: "Scroll",
         description: "Scrolls an element into view (ref alone), scrolls inside a scrollable container (when both ref and direction are given), or scrolls the page by a number of pixels in a direction.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "ref": element(),
-                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                    "amount": { "type": "integer", "minimum": 1, "default": 600, "description": "Pixels." },
-                    "then_snapshot": then_snapshot(),
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "ref": element(),
+            "direction": enum_prop!(["up", "down", "left", "right"]),
+            "amount": int_prop!(min: 1, 600, "Pixels."),
+            "then_snapshot": then_snapshot(),
+        }), &[]),
         read_only: false,
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "select",
         title: "Choose in a list",
         description: "Chooses options in a select element identified by either `ref` or `locator` (one of `ref` or `locator` is required), by their values or labels.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "ref": element(),
-                    "locator": locator(),
-                    "nth": nth(),
-                    "strict": strict(),
-                    "values": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
-                    "then_snapshot": then_snapshot(),
-                }),
-                &["values"],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "ref": element(),
+            "locator": locator(),
+            "nth": nth(),
+            "strict": strict(),
+            "values": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "then_snapshot": then_snapshot(),
+        }), &["values"]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "hover",
         title: "Hover",
         description: "Moves the pointer over an element identified by either `ref` or `locator` (one of `ref` or `locator` is required), for menus that open on hover.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "ref": element(),
-                    "locator": locator(),
-                    "nth": nth(),
-                    "strict": strict(),
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "ref": element(),
+            "locator": locator(),
+            "nth": nth(),
+            "strict": strict(),
+        }), &[]),
         read_only: false,
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "wait",
         title: "Wait",
         description: "Waits until a tab has loaded, some text shows on the page, the address contains something, a CSS selector matches a target state, network requests settle, or a JS predicate function returns truthy. Answers whether it happened in time.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "for": { "type": "string", "enum": ["load", "text", "url", "selector", "networkidle", "function", "watch"] },
-                    "value": { "type": "string", "description": "The text, part of the address, CSS selector, or JS predicate function to wait for." },
-                    "state": { "type": "string", "enum": ["attached", "visible", "hidden", "detached"], "description": "Optional element state to wait for when `for` is \"selector\"." },
-                    "arg": { "description": "Optional JSON argument passed to the predicate when `for` is \"function\"." },
-                    "conditions": {
-                        "type": "array",
-                        "description": "Conditions to race when `for` is \"watch\" ({ for, value?, state?, arg? }).",
-                        "items": { "type": "object" }
-                    },
-                    "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 10000 },
-                }),
-                &["for"],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "for": enum_prop!(["load", "text", "url", "selector", "networkidle", "function", "watch"]),
+            "value": str_prop!("The text, part of the address, CSS selector, or JS predicate function to wait for."),
+            "state": enum_prop!(["attached", "visible", "hidden", "detached"], "Optional element state to wait for when `for` is \"selector\"."),
+            "arg": { "description": "Optional JSON argument passed to the predicate when `for` is \"function\"." },
+            "conditions": {
+                "type": "array",
+                "description": "Conditions to race when `for` is \"watch\" ({ for, value?, state?, arg? }).",
+                "items": { "type": "object" }
+            },
+            "timeout_ms": int_prop!(0, 60000, 10000),
+        }), &["for"]),
         read_only: true,
         effect: Effect::ReadsWhen {
             param: "for",
@@ -826,175 +601,133 @@ pub static TOOLS: &[Tool] = &[
         },
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "screenshot",
         title: "Screenshot",
         description: "A picture of a tab as it looks now, of one element, or of the whole page.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "ref": element(),
-                    "full_page": { "type": "boolean", "default": false },
-                    "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg", "description": "Image format." },
-                    "quality": { "type": "integer", "minimum": 1, "maximum": 100, "default": 80, "description": "JPEG quality (1-100)." },
-                    "scale": { "type": "string", "enum": ["css", "device"], "default": "css", "description": "Resolution scale: CSS pixels or device pixels." },
-                    "path": { "type": "string", "description": "Optional file path to save the image." },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "ref": element(),
+            "full_page": bool_prop!(false),
+            "format": enum_prop!(["jpeg", "png"], default: "jpeg", "Image format."),
+            "quality": int_prop!(1, 100, 80, "JPEG quality (1-100)."),
+            "scale": enum_prop!(["css", "device"], default: "css", "Resolution scale: CSS pixels or device pixels."),
+            "path": str_prop!("Optional file path to save the image."),
+        }), &[]),
         read_only: true,
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "batch",
         title: "Run steps in batch",
         description: "Runs a sequence of tool calls in one round trip.",
-        input: || {
-            object(
-                json!({
-                    "steps": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "tool": { "type": "string" },
-                                "args": { "type": "object" },
-                            },
-                            "required": ["tool"],
-                            "additionalProperties": false,
-                        },
-                        "minItems": 1,
-                    },
-                    "stop_on_error": { "type": "boolean", "default": true },
-                    "mode": { "type": "string", "enum": ["auto", "trusted", "fast"], "default": "auto", "description": "Input dispatch mode: auto (fast form tx + trusted clicks), trusted (native browser input), or fast (renderer-direct)." },
-                    "then_snapshot": then_snapshot(),
-                }),
-                &["steps"],
-            )
-        },
+        input: || object(json!({
+            "steps": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": { "tool": { "type": "string" }, "args": { "type": "object" } },
+                    "required": ["tool"],
+                    "additionalProperties": false,
+                },
+                "minItems": 1,
+            },
+            "stop_on_error": bool_prop!(true),
+            "mode": mode_prop(),
+            "then_snapshot": then_snapshot(),
+        }), &["steps"]),
         read_only: false,
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "eval",
         title: "Evaluate JavaScript",
         description: "Evaluates a JavaScript expression in the page and returns its JSON result.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "expression": { "type": "string", "description": "The JavaScript expression to evaluate." },
-                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 10000 },
-                }),
-                &["expression"],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "expression": str_prop!("The JavaScript expression to evaluate."),
+            "timeout_ms": int_prop!(100, 60000, 10000),
+        }), &["expression"]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "fetch",
         title: "Fetch a URL",
         description: "Fetches a URL from the page's context using its cookies and session, optionally saving the response body to a file.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "url": { "type": "string", "description": "The URL to fetch." },
-                    "method": { "type": "string", "default": "GET" },
-                    "headers": { "type": "object" },
-                    "body": { "type": "string" },
-                    "save_as": { "type": "string", "description": "Optional file path to save the response body." },
-                    "requests": {
-                        "type": "array",
-                        "description": "Batch of requests [{ url, method?, headers?, body? }] to run concurrently.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "url": { "type": "string" },
-                                "method": { "type": "string" },
-                                "headers": { "type": "object" },
-                                "body": { "type": "string" }
-                            },
-                            "required": ["url"],
-                            "additionalProperties": false
-                        }
+        input: || object(json!({
+            "tab": tab(),
+            "url": str_prop!("The URL to fetch."),
+            "method": str_prop!(default: "GET"),
+            "headers": { "type": "object" },
+            "body": str_prop!(),
+            "save_as": str_prop!("Optional file path to save the response body."),
+            "requests": {
+                "type": "array",
+                "description": "Batch of requests [{ url, method?, headers?, body? }] to run concurrently.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "method": { "type": "string" },
+                        "headers": { "type": "object" },
+                        "body": { "type": "string" }
                     },
-                    "concurrency": { "type": "integer", "minimum": 1, "maximum": 16, "default": 6, "description": "Max concurrent requests when `requests` is provided." },
-                }),
-                &[],
-            )
-        },
+                    "required": ["url"],
+                    "additionalProperties": false
+                }
+            },
+            "concurrency": int_prop!(1, 16, 6, "Max concurrent requests when `requests` is provided."),
+        }), &[]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "console",
         title: "Read console messages",
         description: "Returns recent console messages from the page.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "clear": { "type": "boolean", "default": false },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "clear": bool_prop!(false),
+            "limit": int_prop!(1, 200, 50),
+        }), &[]),
         read_only: true,
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "network",
         title: "Inspect or intercept network requests",
         description: "Inspects recent network requests (default \"list\"), fetches a response body (\"body\"), exports HAR (\"har\"), discovers API endpoints (\"apis\"), blocks URLs (\"block\"), mocks responses (\"mock\"), or clears rules (\"clear_rules\").",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "body", "har", "apis", "block", "mock", "clear_rules"],
-                        "default": "list",
-                        "description": "Network operation to perform (defaults to \"list\")."
+        input: || object(json!({
+            "tab": tab(),
+            "action": enum_prop!(["list", "body", "har", "apis", "block", "mock", "clear_rules"], default: "list", "Network operation to perform (defaults to \"list\")."),
+            "clear": bool_prop!(false),
+            "limit": int_prop!(1, 200, 50),
+            "filter": str_prop!("Optional URL substring filter when action is \"apis\"."),
+            "request_id": str_prop!("Request id when action is \"body\"."),
+            "save_as": str_prop!("Optional file path to save HAR output when action is \"har\"."),
+            "urls": { "type": "array", "items": { "type": "string" }, "description": "URL patterns to block when action is \"block\"." },
+            "rules": {
+                "type": "array",
+                "description": "Mock response rules when action is \"mock\".",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "url_pattern": { "type": "string" },
+                        "status": { "type": "integer" },
+                        "headers": { "type": "object" },
+                        "body": { "type": "string" }
                     },
-                    "clear": { "type": "boolean", "default": false },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
-                    "filter": { "type": "string", "description": "Optional URL substring filter when action is \"apis\"." },
-                    "request_id": { "type": "string", "description": "Request id when action is \"body\"." },
-                    "save_as": { "type": "string", "description": "Optional file path to save HAR output when action is \"har\"." },
-                    "urls": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "URL patterns to block when action is \"block\"."
-                    },
-                    "rules": {
-                        "type": "array",
-                        "description": "Mock response rules when action is \"mock\".",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "url_pattern": { "type": "string" },
-                                "status": { "type": "integer" },
-                                "headers": { "type": "object" },
-                                "body": { "type": "string" }
-                            },
-                            "required": ["url_pattern", "status"],
-                            "additionalProperties": false
-                        }
-                    },
-                }),
-                &[],
-            )
-        },
+                    "required": ["url_pattern", "status"],
+                    "additionalProperties": false
+                }
+            },
+        }), &[]),
         read_only: false,
         effect: Effect::ReadsWhen {
             param: "action",
@@ -1003,25 +736,20 @@ pub static TOOLS: &[Tool] = &[
         },
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "dialog",
         title: "Handle a dialog",
         description: "Accepts or dismisses a JavaScript alert, confirm, or prompt dialog.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "accept": { "type": "boolean", "default": true },
-                    "prompt_text": { "type": "string" },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "accept": bool_prop!(true),
+            "prompt_text": str_prop!(),
+        }), &[]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "spaces",
         title: "List spaces",
         description: "Lists all of the person's spaces (including private windows), all open to agents by default, and which one your window is in.",
@@ -1030,95 +758,70 @@ pub static TOOLS: &[Tool] = &[
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "switch_space",
         title: "Switch space",
         description: "Attaches directly to an existing user Space (including private windows) without creating a duplicate temporary space, or switches to the isolated \"Agents\" space, auto-detaching any prior workspace without closing user tabs, where you are signed in as they are.",
-        input: || {
-            object(
-                json!({
-                    "space": { "type": "string", "description": "The space's name or id, from `spaces`." },
-                    "reason": { "type": "string", "description": "Why, in a sentence the person will read." },
-                }),
-                &["space", "reason"],
-            )
-        },
+        input: || object(json!({
+            "space": str_prop!("The space's name or id, from `spaces`."),
+            "reason": str_prop!("Why, in a sentence the person will read."),
+        }), &["space", "reason"]),
         read_only: false,
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "take_over",
         title: "Take over a browser window",
         description: "Attaches to any of the person's existing Orbit windows or Spaces (including private windows) so you can inspect and act on its open tabs, signed in as they are. Auto-detaches any prior workspace without closing user tabs; call release to detach without closing their window.",
-        input: || {
-            object(
-                json!({
-                    "reason": { "type": "string", "description": "Why you want to take over the window, in a sentence the person will read." },
-                    "space": { "type": "string", "description": "Optional space name or id to prefer when multiple windows are open." },
-                    "window_id": { "type": "string", "description": "Optional window id (for example \"w1\") from `spaces` to target a specific window." },
-                    "space_id": { "type": "string", "description": "Optional space id from `spaces` to target a specific space." },
-                    "tab_id": { "type": "string", "description": "Optional tab id (for example \"t3\") to focus when taking over the space." },
-                }),
-                &["reason"],
-            )
-        },
+        input: || object(json!({
+            "reason": str_prop!("Why you want to take over the window, in a sentence the person will read."),
+            "space": str_prop!("Optional space name or id to prefer when multiple windows are open."),
+            "window_id": str_prop!("Optional window id (for example \"w1\") from `spaces` to target a specific window."),
+            "space_id": str_prop!("Optional space id from `spaces` to target a specific space."),
+            "tab_id": str_prop!("Optional tab id (for example \"t3\") to focus when taking over the space."),
+        }), &["reason"]),
         read_only: false,
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "paste",
         title: "Paste text",
         description: "Pastes plain text (and optional HTML) into the focused element using the clipboard.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "text": { "type": "string", "description": "Plain text to paste." },
-                    "html": { "type": "string", "description": "Optional HTML representation to place on the clipboard alongside plain text." },
-                }),
-                &["text"],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "text": str_prop!("Plain text to paste."),
+            "html": str_prop!("Optional HTML representation to place on the clipboard alongside plain text."),
+        }), &["text"]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "upload",
         title: "Upload files",
         description: "Attaches local files to a file input (<input type=\"file\">) by ref, or supplies files to the last intercepted file chooser when ref is omitted. Pass [] to clear.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "ref": element(),
-                    "files": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths to local files to attach, or [] to clear." },
-                    "then_snapshot": then_snapshot(),
-                }),
-                &["files"],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "ref": element(),
+            "files": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths to local files to attach, or [] to clear." },
+            "then_snapshot": then_snapshot(),
+        }), &["files"]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "downloads",
         title: "Manage downloads",
         description: "Lists recent downloads tracked by Orbit or controls a download (pause, resume, cancel, reveal, forget).",
-        input: || {
-            object(
-                json!({
-                    "action": { "type": "string", "enum": ["list", "pause", "resume", "cancel", "reveal", "forget"], "default": "list" },
-                    "id": { "type": ["integer", "string"], "description": "Download key (integer or string) for pause, resume, cancel, reveal, or forget." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
-                    "active_only": { "type": "boolean", "default": false },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "action": enum_prop!(["list", "pause", "resume", "cancel", "reveal", "forget"], default: "list"),
+            "id": { "type": ["integer", "string"], "description": "Download key (integer or string) for pause, resume, cancel, reveal, or forget." },
+            "limit": int_prop!(1, 200, 20),
+            "active_only": bool_prop!(false),
+        }), &[]),
         read_only: false,
         effect: Effect::ReadsWhen {
             param: "action",
@@ -1127,179 +830,122 @@ pub static TOOLS: &[Tool] = &[
         },
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "wait_for_download",
         title: "Wait for a download",
         description: "Waits for the next download triggered from a tab to finish, optionally saving it to a specified file path or directory.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "save_as": { "type": "string", "description": "Optional file path or directory to save the next download triggered from this tab." },
-                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 110000, "default": 30000 },
-                    "since_key": { "type": "integer", "minimum": 0, "description": "Only match downloads with key greater than this value." },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "save_as": str_prop!("Optional file path or directory to save the next download triggered from this tab."),
+            "timeout_ms": int_prop!(100, 110000, 30000),
+            "since_key": int_prop!(min: 0, "Only match downloads with key greater than this value."),
+        }), &[]),
         read_only: false,
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "mouse",
         title: "Mouse input",
         description: "Dispatches low-level mouse input (click, move, down, up, or wheel) at viewport CSS coordinates (x, y).",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "action": { "type": "string", "enum": ["click", "move", "down", "up", "wheel"] },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
-                    "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
-                    "double": { "type": "boolean", "default": false },
-                    "delta_x": { "type": "number", "default": 0 },
-                    "delta_y": { "type": "number", "default": 0 },
-                    "modifiers": {
-                        "type": "array",
-                        "items": { "type": "string", "enum": ["shift", "control", "alt", "meta"] },
-                    },
-                    "then_snapshot": then_snapshot(),
-                }),
-                &["action", "x", "y"],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "action": enum_prop!(["click", "move", "down", "up", "wheel"]),
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+            "button": enum_prop!(["left", "right", "middle"], default: "left"),
+            "double": bool_prop!(false),
+            "delta_x": { "type": "number", "default": 0 },
+            "delta_y": { "type": "number", "default": 0 },
+            "modifiers": { "type": "array", "items": enum_prop!(["shift", "control", "alt", "meta"]) },
+            "then_snapshot": then_snapshot(),
+        }), &["action", "x", "y"]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "drag_and_drop",
         title: "Drag and drop",
         description: "Drags from a source element ref or coordinates (source_x, source_y) to a target element ref or coordinates (target_x, target_y) in interpolated steps.",
-        input: || {
-            object(
-                json!({
-                    "tab": tab(),
-                    "source_ref": element(),
-                    "target_ref": element(),
-                    "source_x": { "type": "number" },
-                    "source_y": { "type": "number" },
-                    "target_x": { "type": "number" },
-                    "target_y": { "type": "number" },
-                    "steps": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
-                    "then_snapshot": then_snapshot(),
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "tab": tab(),
+            "source_ref": element(),
+            "target_ref": element(),
+            "source_x": { "type": "number" },
+            "source_y": { "type": "number" },
+            "target_x": { "type": "number" },
+            "target_y": { "type": "number" },
+            "steps": int_prop!(1, 50, 10),
+            "then_snapshot": then_snapshot(),
+        }), &[]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "hand_off",
         title: "Hand off to the person",
         description: "Asks the person to take over your window (for example for login, 2FA, or CAPTCHA).",
-        input: || {
-            object(
-                json!({
-                    "reason": { "type": "string", "description": "Why the person should take over (for example login, 2FA, or CAPTCHA)." },
-                    "non_blocking": { "type": "boolean", "default": false, "description": "If true, return immediately after requesting hand-off without waiting for control." },
-                }),
-                &["reason"],
-            )
-        },
+        input: || object(json!({
+            "reason": str_prop!("Why the person should take over (for example login, 2FA, or CAPTCHA)."),
+            "non_blocking": bool_prop!(false, "If true, return immediately after requesting hand-off without waiting for control."),
+        }), &["reason"]),
         read_only: false,
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "wait_for_control",
         title: "Wait for control",
         description: "Waits until the person hands control of the window back to you.",
-        input: || {
-            object(
-                json!({
-                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 600000, "default": 300000 },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({ "timeout_ms": int_prop!(1000, 600000, 300000) }), &[]),
         read_only: true,
         effect: Effect::Reads,
         asks_the_person: true,
     },
-    Tool {
+    {
         name: "script",
         title: "Run JavaScript workflow",
         description: SCRIPT_DESCRIPTION,
-        input: || {
-            object(
-                json!({
-                    "code": { "type": "string", "description": "JavaScript code to execute." },
-                    "session": { "type": "string", "description": "Named session id to persist top-level variables and Page handles across calls." },
-                    "reset": { "type": "boolean", "default": false, "description": "Reset the named session before running." },
-                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "default": 60000, "description": "Execution timeout in milliseconds." },
-                }),
-                &["code"],
-            )
-        },
+        input: || object(json!({
+            "code": str_prop!("JavaScript code to execute."),
+            "session": str_prop!("Named session id to persist top-level variables and Page handles across calls."),
+            "reset": bool_prop!(false, "Reset the named session before running."),
+            "timeout_ms": int_prop!(100, 600000, 60000, "Execution timeout in milliseconds."),
+        }), &["code"]),
         read_only: false,
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "cdp",
         title: "Send raw CDP command",
         description: "Raw Chrome DevTools Protocol (CDP) escape hatch for a tab; accepts any well-formed Domain.method command.",
-        input: || {
-            object(
-                json!({
-                    "method": { "type": "string", "description": "CDP method name, such as \"Page.getLayoutMetrics\" or \"DOM.getDocument\"." },
-                    "params": { "type": "object", "description": "Optional CDP command parameters object." },
-                    "tab": tab(),
-                }),
-                &["method"],
-            )
-        },
+        input: || object(json!({
+            "method": str_prop!("CDP method name, such as \"Page.getLayoutMetrics\" or \"DOM.getDocument\"."),
+            "params": { "type": "object", "description": "Optional CDP command parameters object." },
+            "tab": tab(),
+        }), &["method"]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "cookies",
         title: "Manage cookies and storage state",
         description: "Gets, sets, deletes, or clears cookies, or exports/imports storage state for a tab.",
-        input: || {
-            object(
-                json!({
-                    "action": {
-                        "type": "string",
-                        "enum": ["get", "set", "delete", "clear", "export_state", "import_state"],
-                        "description": "Cookie or storage state action to perform."
-                    },
-                    "urls": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional URLs to filter cookies when action is \"get\"."
-                    },
-                    "cookies": {
-                        "type": "array",
-                        "items": { "type": "object" },
-                        "description": "Cookies to set when action is \"set\"."
-                    },
-                    "name": { "type": "string", "description": "Cookie name when action is \"delete\"." },
-                    "url": { "type": "string", "description": "URL scope when action is \"delete\"." },
-                    "domain": { "type": "string", "description": "Domain scope when action is \"delete\"." },
-                    "path": { "type": "string", "description": "Path scope when action is \"delete\"." },
-                    "state": { "type": "object", "description": "Storage state object to restore when action is \"import_state\"." },
-                    "tab": tab(),
-                }),
-                &["action"],
-            )
-        },
+        input: || object(json!({
+            "action": enum_prop!(["get", "set", "delete", "clear", "export_state", "import_state"], "Cookie or storage state action to perform."),
+            "urls": { "type": "array", "items": { "type": "string" }, "description": "Optional URLs to filter cookies when action is \"get\"." },
+            "cookies": { "type": "array", "items": { "type": "object" }, "description": "Cookies to set when action is \"set\"." },
+            "name": str_prop!("Cookie name when action is \"delete\"."),
+            "url": str_prop!("URL scope when action is \"delete\"."),
+            "domain": str_prop!("Domain scope when action is \"delete\"."),
+            "path": str_prop!("Path scope when action is \"delete\"."),
+            "state": { "type": "object", "description": "Storage state object to restore when action is \"import_state\"." },
+            "tab": tab(),
+        }), &["action"]),
         read_only: false,
         effect: Effect::ReadsWhen {
             param: "action",
@@ -1308,120 +954,74 @@ pub static TOOLS: &[Tool] = &[
         },
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "pdf",
         title: "Save page as PDF",
         description: "Renders a tab to a PDF file at the given path.",
-        input: || {
-            object(
-                json!({
-                    "path": { "type": "string", "description": "File path to save the PDF." },
-                    "landscape": { "type": "boolean", "default": false, "description": "Use landscape page orientation." },
-                    "print_background": { "type": "boolean", "default": false, "description": "Print background graphics." },
-                    "scale": { "type": "number", "minimum": 0.1, "maximum": 2.0, "default": 1.0, "description": "Scale of the webpage rendering." },
-                    "tab": tab(),
-                }),
-                &["path"],
-            )
-        },
+        input: || object(json!({
+            "path": str_prop!("File path to save the PDF."),
+            "landscape": bool_prop!(false, "Use landscape page orientation."),
+            "print_background": bool_prop!(false, "Print background graphics."),
+            "scale": { "type": "number", "minimum": 0.1, "maximum": 2.0, "default": 1.0, "description": "Scale of the webpage rendering." },
+            "tab": tab(),
+        }), &["path"]),
         read_only: false,
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "set_audio_muted",
         title: "Mute or unmute tab audio",
         description: "Mutes or unmutes audio playback for a tab.",
-        input: || {
-            object(
-                json!({
-                    "muted": { "type": "boolean", "description": "Whether the tab's audio should be muted." },
-                    "tab": tab(),
-                }),
-                &["muted"],
-            )
-        },
+        input: || object(json!({
+            "muted": bool_prop!(desc: "Whether the tab's audio should be muted."),
+            "tab": tab(),
+        }), &["muted"]),
         read_only: false,
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "task",
         title: "Manage agent tasks",
         description: "Lists, creates, claims, detaches, or closes persistent agent tasks.",
-        input: || {
-            object(
-                json!({
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "create", "claim", "detach", "close"],
-                        "description": "Task lifecycle action."
-                    },
-                    "task_id": { "type": "string", "description": "Task id to claim, detach, or close." },
-                    "label": { "type": "string", "description": "Optional human-readable label when creating a task." },
-                    "keep": {
-                        "description": "Which tabs to keep when closing a task: \"all\" or an array of tab ids.",
-                        "oneOf": [
-                            { "type": "string", "enum": ["all"] },
-                            { "type": "array", "items": { "type": "string" } }
-                        ]
-                    },
-                }),
-                &["action"],
-            )
-        },
+        input: || object(json!({
+            "action": enum_prop!(["list", "create", "claim", "detach", "close"], "Task lifecycle action."),
+            "task_id": str_prop!("Task id to claim, detach, or close."),
+            "label": str_prop!("Optional human-readable label when creating a task."),
+            "keep": keep_prop("Which tabs to keep when closing a task: \"all\" or an array of tab ids."),
+        }), &["action"]),
         read_only: false,
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "release",
         title: "Finish",
         description: "Tells Orbit you are done. Default (keep omitted or []) closes your tabs and auto-destroys the temporary Space with zero residue; pass keep: [\"t4\"] or keep: \"all\" (with optional name & present) to deliver a persistent Space to the user (delivered Spaces sleep when idle, never auto-destroy). On a taken-over user Space, detaches without closing user tabs.",
-        input: || {
-            object(
-                json!({
-                    "summary": { "type": "string", "description": "What you did, in a sentence the person will read." },
-                    "keep": {
-                        "description": "Tabs to keep: omit or [] to dispose the Space; tab id array [\"t4\"] or \"all\" to deliver to the user.",
-                        "oneOf": [
-                            { "type": "string", "enum": ["all"] },
-                            { "type": "array", "items": { "type": "string" } }
-                        ]
-                    },
-                    "name": { "type": "string", "description": "Optional Space name when delivering to the user." },
-                    "present": {
-                        "type": "string",
-                        "enum": ["notify", "switch", "silent"],
-                        "default": "notify",
-                        "description": "How to present a delivered Space: \"notify\" (sidebar badge, no focus steal), \"switch\", or \"silent\"."
-                    },
-                    "close": { "type": "boolean", "default": true, "description": "Legacy alias for keep; prefer keep." },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "summary": str_prop!("What you did, in a sentence the person will read."),
+            "keep": keep_prop("Tabs to keep: omit or [] to dispose the Space; tab id array [\"t4\"] or \"all\" to deliver to the user."),
+            "name": str_prop!("Optional Space name when delivering to the user."),
+            "present": enum_prop!(["notify", "switch", "silent"], default: "notify", "How to present a delivered Space: \"notify\" (sidebar badge, no focus steal), \"switch\", or \"silent\"."),
+            "close": bool_prop!(true, "Legacy alias for keep; prefer keep."),
+        }), &[]),
         read_only: false,
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "space",
         title: "Manage spaces",
         description: "Inspects or manages Orbit Spaces (info, list_tabs, create, rename, delete, set_theme, suspend, wake, set_adblock).",
-        input: || {
-            object(
-                json!({
-                    "action": { "type": "string", "enum": ["info", "list_tabs", "create", "rename", "delete", "set_theme", "suspend", "wake", "set_adblock"], "default": "info" },
-                    "space": { "type": "string", "description": "Target space name or id (defaults to active space)." },
-                    "name": { "type": "string", "description": "Space name for create or rename." },
-                    "profile": { "type": "string", "description": "Optional profile name or mode for create." },
-                    "theme": { "type": "string", "description": "Preset theme name or index (0-9) for set_theme." },
-                    "enabled": { "type": "boolean", "description": "Enable or disable adblock for set_adblock." },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "action": enum_prop!(["info", "list_tabs", "create", "rename", "delete", "set_theme", "suspend", "wake", "set_adblock"], default: "info"),
+            "space": str_prop!("Target space name or id (defaults to active space)."),
+            "name": str_prop!("Space name for create or rename."),
+            "profile": str_prop!("Optional profile name or mode for create."),
+            "theme": str_prop!("Preset theme name or index (0-9) for set_theme."),
+            "enabled": bool_prop!(desc: "Enable or disable adblock for set_adblock."),
+        }), &[]),
         read_only: false,
         effect: Effect::ReadsWhen {
             param: "action",
@@ -1430,22 +1030,17 @@ pub static TOOLS: &[Tool] = &[
         },
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "split",
         title: "Manage split view",
         description: "Inspects or controls split-pane layouts in the active Orbit window.",
-        input: || {
-            object(
-                json!({
-                    "action": { "type": "string", "enum": ["status", "join", "add", "remove", "set_layout", "separate"], "default": "status" },
-                    "tab": tab(),
-                    "other_tab": { "type": "string", "description": "Second tab id (e.g. \"t4\") for join." },
-                    "layout": { "type": "string", "enum": ["single", "cols2", "cols3", "main_stack", "grid2x2"], "description": "Layout mode for set_layout." },
-                    "side": { "type": "string", "enum": ["left", "right"], "description": "Side placement when joining." },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "action": enum_prop!(["status", "join", "add", "remove", "set_layout", "separate"], default: "status"),
+            "tab": tab(),
+            "other_tab": str_prop!("Second tab id (e.g. \"t4\") for join."),
+            "layout": enum_prop!(["single", "cols2", "cols3", "main_stack", "grid2x2"], "Layout mode for set_layout."),
+            "side": enum_prop!(["left", "right"], "Side placement when joining."),
+        }), &[]),
         read_only: false,
         effect: Effect::ReadsWhen {
             param: "action",
@@ -1454,22 +1049,17 @@ pub static TOOLS: &[Tool] = &[
         },
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "pins",
         title: "Manage pins and favorites",
         description: "Lists or manages pinned tabs, favorites, and pin folders in a Space.",
-        input: || {
-            object(
-                json!({
-                    "action": { "type": "string", "enum": ["list", "pin", "unpin", "favorite", "unfavorite", "folder_create", "folder_move", "folder_delete"], "default": "list" },
-                    "tab": tab(),
-                    "folder_id": { "type": ["integer", "string"], "description": "Target folder id for folder_move or folder_delete." },
-                    "name": { "type": "string", "description": "Folder name for folder_create." },
-                    "space": { "type": "string", "description": "Optional space name or id." },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "action": enum_prop!(["list", "pin", "unpin", "favorite", "unfavorite", "folder_create", "folder_move", "folder_delete"], default: "list"),
+            "tab": tab(),
+            "folder_id": { "type": ["integer", "string"], "description": "Target folder id for folder_move or folder_delete." },
+            "name": str_prop!("Folder name for folder_create."),
+            "space": str_prop!("Optional space name or id."),
+        }), &[]),
         read_only: false,
         effect: Effect::ReadsWhen {
             param: "action",
@@ -1478,21 +1068,16 @@ pub static TOOLS: &[Tool] = &[
         },
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "history",
         title: "Browse history",
         description: "Lists recent history, searches history entries, or forgets a URL from history.",
-        input: || {
-            object(
-                json!({
-                    "action": { "type": "string", "enum": ["recent", "search", "forget"], "default": "recent" },
-                    "query": { "type": "string", "description": "Search query for search." },
-                    "url": { "type": "string", "description": "URL to forget." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "action": enum_prop!(["recent", "search", "forget"], default: "recent"),
+            "query": str_prop!("Search query for search."),
+            "url": str_prop!("URL to forget."),
+            "limit": int_prop!(1, 200, 20),
+        }), &[]),
         read_only: false,
         effect: Effect::ReadsWhen {
             param: "action",
@@ -1501,21 +1086,16 @@ pub static TOOLS: &[Tool] = &[
         },
         asks_the_person: false,
     },
-    Tool {
+    {
         name: "extensions",
         title: "Manage extensions",
         description: "Lists installed extensions, inspects extension info, enables/disables, or pins extensions.",
-        input: || {
-            object(
-                json!({
-                    "action": { "type": "string", "enum": ["list", "info", "set_enabled", "pin"], "default": "list" },
-                    "id": { "type": "string", "description": "Extension key or id." },
-                    "enabled": { "type": "boolean", "description": "Enable or disable the extension for set_enabled." },
-                    "pinned": { "type": "boolean", "description": "Pin or unpin the extension for pin." },
-                }),
-                &[],
-            )
-        },
+        input: || object(json!({
+            "action": enum_prop!(["list", "info", "set_enabled", "pin"], default: "list"),
+            "id": str_prop!("Extension key or id."),
+            "enabled": bool_prop!(desc: "Enable or disable the extension for set_enabled."),
+            "pinned": bool_prop!(desc: "Pin or unpin the extension for pin."),
+        }), &[]),
         read_only: false,
         effect: Effect::ReadsWhen {
             param: "action",
@@ -1524,7 +1104,7 @@ pub static TOOLS: &[Tool] = &[
         },
         asks_the_person: false,
     },
-];
+}
 
 #[cfg(test)]
 mod meta_tests {

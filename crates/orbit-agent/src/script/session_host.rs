@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{
@@ -30,7 +31,7 @@ use crate::{
 use super::{ScriptOutput, ScriptRequest, SessionManager, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
 
 /// Metadata for an active CLI session host daemon.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionInfo {
     pub id: String,
     pub pid: u32,

@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
@@ -20,29 +21,20 @@ use crate::{
 use crate::script::session_host::{self, SessionInfo};
 
 /// Severity of one diagnostic check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CheckState {
     Ok,
     Warn,
     Fail,
 }
 
-impl CheckState {
-    /// Wire/JSON representation.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Warn => "warn",
-            Self::Fail => "fail",
-        }
-    }
-}
-
 /// One diagnostic check item produced by `doctor`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckItem {
     pub id: &'static str,
     pub label: &'static str,
+    #[serde(rename = "status")]
     pub state: CheckState,
     pub detail: String,
     pub hint: Option<String>,
@@ -51,22 +43,23 @@ pub struct CheckItem {
 impl CheckItem {
     /// Serializes this check item for JSON output.
     pub fn to_json(&self) -> Value {
-        json!({
-            "id": self.id,
-            "label": self.label,
-            "status": self.state.as_str(),
-            "detail": self.detail,
-            "hint": self.hint,
-        })
+        serde_json::to_value(self).unwrap_or(Value::Null)
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Live status snapshot from `cli.sock` (`status` RPC).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OrbitLiveStatus {
+    #[serde(rename = "orbit")]
     pub orbit_version: Option<String>,
     pub protocol: Option<u64>,
     pub agents_enabled: bool,
+    #[serde(default = "default_true")]
     pub agents_quiet: bool,
     pub agent_socket: Option<PathBuf>,
     pub cli_socket: Option<PathBuf>,
@@ -75,53 +68,31 @@ pub struct OrbitLiveStatus {
     pub active_tasks: u64,
 }
 
+impl Default for OrbitLiveStatus {
+    fn default() -> Self {
+        Self {
+            orbit_version: None,
+            protocol: None,
+            agents_enabled: false,
+            agents_quiet: true,
+            agent_socket: None,
+            cli_socket: None,
+            windows: 0,
+            active_agents: 0,
+            active_tasks: 0,
+        }
+    }
+}
+
 impl OrbitLiveStatus {
     /// Parses the JSON result returned by `cli.sock` `"status"`.
     pub fn from_rpc(val: &Value) -> Self {
-        Self {
-            orbit_version: val
-                .get("orbit")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            protocol: val.get("protocol").and_then(Value::as_u64),
-            agents_enabled: val
-                .get("agents_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            agents_quiet: val
-                .get("agents_quiet")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            agent_socket: val
-                .get("agent_socket")
-                .and_then(Value::as_str)
-                .map(PathBuf::from),
-            cli_socket: val
-                .get("cli_socket")
-                .and_then(Value::as_str)
-                .map(PathBuf::from),
-            windows: val.get("windows").and_then(Value::as_u64).unwrap_or(0),
-            active_agents: val
-                .get("active_agents")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            active_tasks: val.get("active_tasks").and_then(Value::as_u64).unwrap_or(0),
-        }
+        serde_json::from_value(val.clone()).unwrap_or_default()
     }
 
     /// Serializes the live status for JSON output.
     pub fn to_json(&self) -> Value {
-        json!({
-            "orbit": self.orbit_version,
-            "protocol": self.protocol,
-            "agents_enabled": self.agents_enabled,
-            "agents_quiet": self.agents_quiet,
-            "agent_socket": self.agent_socket.as_ref().map(|p| p.display().to_string()),
-            "cli_socket": self.cli_socket.as_ref().map(|p| p.display().to_string()),
-            "windows": self.windows,
-            "active_agents": self.active_agents,
-            "active_tasks": self.active_tasks,
-        })
+        serde_json::to_value(self).unwrap_or(Value::Null)
     }
 }
 

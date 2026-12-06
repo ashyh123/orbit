@@ -14,10 +14,12 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Metadata stored alongside `<name>.js` in `<name>.meta.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SkillMeta {
     pub description: String,
     pub domains: Vec<String>,
@@ -26,40 +28,16 @@ pub struct SkillMeta {
 
 impl SkillMeta {
     pub fn to_json(&self) -> Value {
-        json!({
-            "description": self.description,
-            "domains": self.domains,
-            "created_at": self.created_at,
-        })
+        serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
     fn from_json(value: &Value) -> Self {
-        let description = value
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let domains = value
-            .get("domains")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let created_at = value.get("created_at").and_then(Value::as_u64).unwrap_or(0);
-        Self {
-            description,
-            domains,
-            created_at,
-        }
+        serde_json::from_value(value.clone()).unwrap_or_default()
     }
 }
 
 /// Summary entry returned by [`list_skills`] and [`save_skill`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillEntry {
     pub name: String,
     pub description: String,
@@ -69,32 +47,22 @@ pub struct SkillEntry {
 
 impl SkillEntry {
     pub fn to_json(&self) -> Value {
-        json!({
-            "name": self.name,
-            "description": self.description,
-            "domains": self.domains,
-            "created_at": self.created_at,
-        })
+        serde_json::to_value(self).unwrap_or(Value::Null)
     }
 }
 
 /// Full skill payload returned by [`load_skill`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LoadedSkill {
     pub name: String,
     pub code: String,
+    #[serde(flatten)]
     pub meta: SkillMeta,
 }
 
 impl LoadedSkill {
     pub fn to_json(&self) -> Value {
-        json!({
-            "name": self.name,
-            "code": self.code,
-            "description": self.meta.description,
-            "domains": self.meta.domains,
-            "created_at": self.meta.created_at,
-        })
+        serde_json::to_value(self).unwrap_or(Value::Null)
     }
 }
 

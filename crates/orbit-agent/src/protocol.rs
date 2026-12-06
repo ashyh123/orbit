@@ -13,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 /// The protocol both ends speak. A change that an older end would misread
@@ -207,7 +208,7 @@ pub mod code {
 }
 
 /// A request, as one end sends it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Request {
     pub id: u64,
     pub method: String,
@@ -215,7 +216,7 @@ pub struct Request {
 }
 
 /// Why a request failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Error {
     pub code: String,
     pub message: String,
@@ -246,7 +247,7 @@ pub struct Reply {
 impl Request {
     /// The request as a line, without its newline.
     pub fn to_line(&self) -> String {
-        json!({ "id": self.id, "method": self.method, "params": self.params }).to_string()
+        serde_json::to_string(self).unwrap_or_default()
     }
 
     /// Reads a request. An id that can't be read means no answer can be

@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::{install, tools::McpMode};
@@ -114,8 +115,10 @@ impl McpClient {
 }
 
 /// Detection and configuration status for one MCP client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClientStatus {
+    #[serde(serialize_with = "serialize_client_id")]
     pub client: McpClient,
     pub detected: bool,
     pub configured: bool,
@@ -124,24 +127,26 @@ pub struct ClientStatus {
     pub error: Option<String>,
 }
 
+fn serialize_client_id<S: serde::Serializer>(client: &McpClient, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(client.id())
+}
+
 impl ClientStatus {
     /// Serializes the client status for JSON output.
     pub fn to_json(&self) -> Value {
-        json!({
-            "client": self.client.id(),
-            "label": self.client.label(),
-            "detected": self.detected,
-            "configured": self.configured,
-            "configPath": self.config_path.display().to_string(),
-            "command": self.command,
-            "error": self.error,
-        })
+        let mut val = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("label".into(), json!(self.client.label()));
+        }
+        val
     }
 }
 
 /// Result of applying (or dry-running) a setup or uninstall operation for one client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SetupOutcome {
+    #[serde(serialize_with = "serialize_client_id")]
     pub client: McpClient,
     pub config_path: PathBuf,
     pub action: &'static str,
@@ -152,14 +157,11 @@ pub struct SetupOutcome {
 impl SetupOutcome {
     /// Serializes the outcome for JSON output.
     pub fn to_json(&self) -> Value {
-        json!({
-            "client": self.client.id(),
-            "label": self.client.label(),
-            "configPath": self.config_path.display().to_string(),
-            "action": self.action,
-            "backupPath": self.backup_path.as_ref().map(|p| p.display().to_string()),
-            "dryRun": self.dry_run,
-        })
+        let mut val = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("label".into(), json!(self.client.label()));
+        }
+        val
     }
 }
 
@@ -263,19 +265,6 @@ pub fn setup_clients(
     dry_run: bool,
 ) -> Result<Vec<SetupOutcome>, String> {
     setup_clients_with_mode(home, clients, command, dry_run, McpMode::Slim)
-}
-
-/// Configures `clients` under `home` with either slim (`["mcp", "--slim"]`)
-/// or full (`["mcp"]`) MCP args.
-pub fn setup_clients_with_options(
-    home: &Path,
-    clients: &[McpClient],
-    command: &str,
-    dry_run: bool,
-    slim: bool,
-) -> Result<Vec<SetupOutcome>, String> {
-    let mode = if slim { McpMode::Slim } else { McpMode::Full };
-    setup_clients_with_mode(home, clients, command, dry_run, mode)
 }
 
 /// Configures `clients` under `home` with the requested [`McpMode`]
@@ -742,7 +731,8 @@ mod tests {
             );
 
             // --full switches to full 43-tool args.
-            let full = setup_clients_with_options(&home.0, &[client], cmd, false, false).unwrap();
+            let full =
+                setup_clients_with_mode(&home.0, &[client], cmd, false, McpMode::Full).unwrap();
             assert_eq!(full[0].action, "updated");
             let parsed_full: Value =
                 serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();

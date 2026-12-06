@@ -23,6 +23,13 @@
     });
   };
 
+  function _waitKind(page, kind, value, timeoutMs) {
+    const p = { for: kind };
+    if (value !== undefined) p.value = String(value);
+    if (timeoutMs !== undefined) p.timeout_ms = timeoutMs;
+    return page.wait(p);
+  }
+
   // --- Promise dispatch bridge ---
   let _nextId = 1;
   const _pending = new Map();
@@ -165,87 +172,12 @@
     return __orbit_help(topic === undefined || topic === null ? "" : String(topic));
   }
 
-  // --- Base64 polyfills (atob / btoa) ---
-  const _B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  const _B64_LOOKUP = new Uint8Array(128);
-  for (let i = 0; i < _B64_CHARS.length; i++) {
-    _B64_LOOKUP[_B64_CHARS.charCodeAt(i)] = i;
-  }
-
+  // --- Base64 & URL bindings (backed by Rust base64 / url crates) ---
   if (typeof globalThis.btoa !== "function") {
-    globalThis.btoa = function (input) {
-      const str = String(input);
-      let out = "";
-      let i = 0;
-      const len = str.length;
-      while (i < len) {
-        const c1 = str.charCodeAt(i++);
-        if (c1 > 0xff) throw new Error("btoa: character out of Latin1 range");
-        if (i >= len) {
-          out += _B64_CHARS[c1 >> 2] + _B64_CHARS[(c1 & 3) << 4] + "==";
-          break;
-        }
-        const c2 = str.charCodeAt(i++);
-        if (c2 > 0xff) throw new Error("btoa: character out of Latin1 range");
-        if (i >= len) {
-          out +=
-            _B64_CHARS[c1 >> 2] +
-            _B64_CHARS[((c1 & 3) << 4) | (c2 >> 4)] +
-            _B64_CHARS[(c2 & 0xf) << 2] +
-            "=";
-          break;
-        }
-        const c3 = str.charCodeAt(i++);
-        if (c3 > 0xff) throw new Error("btoa: character out of Latin1 range");
-        out +=
-          _B64_CHARS[c1 >> 2] +
-          _B64_CHARS[((c1 & 3) << 4) | (c2 >> 4)] +
-          _B64_CHARS[((c2 & 0xf) << 2) | (c3 >> 6)] +
-          _B64_CHARS[c3 & 0x3f];
-      }
-      return out;
-    };
+    globalThis.btoa = (input) => __orbit_btoa(String(input));
   }
-
   if (typeof globalThis.atob !== "function") {
-    globalThis.atob = function (input) {
-      const clean = String(input).replace(/[\t\n\f\r ]+/g, "");
-      if (clean.length % 4 === 1) {
-        throw new Error("atob: invalid base64 length");
-      }
-      let out = "";
-      let i = 0;
-      while (i < clean.length) {
-        const a = clean.charCodeAt(i++);
-        const b = clean.charCodeAt(i++);
-        const c = i < clean.length ? clean.charCodeAt(i++) : 61;
-        const d = i < clean.length ? clean.charCodeAt(i++) : 61;
-        const v1 = a < 128 ? _B64_LOOKUP[a] : 0;
-        const v2 = b < 128 ? _B64_LOOKUP[b] : 0;
-        const v3 = c === 61 ? 0 : (c < 128 ? _B64_LOOKUP[c] : 0);
-        const v4 = d === 61 ? 0 : (d < 128 ? _B64_LOOKUP[d] : 0);
-        const triple = (v1 << 18) | (v2 << 12) | (v3 << 6) | v4;
-        out += String.fromCharCode((triple >> 16) & 0xff);
-        if (c !== 61) out += String.fromCharCode((triple >> 8) & 0xff);
-        if (d !== 61) out += String.fromCharCode(triple & 0xff);
-      }
-      return out;
-    };
-  }
-
-  // --- URLSearchParams & URL polyfills ---
-  function _encodeQueryPart(str) {
-    return encodeURIComponent(String(str))
-      .replace(/[!'()~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase())
-      .replace(/%20/g, "+");
-  }
-
-  function _decodeQueryPart(str) {
-    try {
-      return decodeURIComponent(String(str).replace(/\+/g, " "));
-    } catch (_) {
-      return String(str).replace(/\+/g, " ");
-    }
+    globalThis.atob = (input) => __orbit_atob(String(input));
   }
 
   class URLSearchParams {
@@ -253,412 +185,107 @@
       this._entries = [];
       this._onChange = typeof _onChange === "function" ? _onChange : null;
       if (init == null) return;
-      if (typeof init === "string") {
-        this._parse(init);
-      } else if (init instanceof URLSearchParams) {
-        for (const [k, v] of init._entries) {
-          this._entries.push([k, v]);
-        }
-      } else if (Array.isArray(init)) {
-        for (const pair of init) {
-          if (!pair || pair.length !== 2) {
-            throw new TypeError("URLSearchParams sequence entry must have 2 elements");
-          }
-          this._entries.push([String(pair[0]), String(pair[1])]);
+      if (typeof init === "string") this._parse(init);
+      else if (init instanceof URLSearchParams) this._entries = init._entries.map(([k, v]) => [k, v]);
+      else if (Array.isArray(init)) {
+        for (const p of init) {
+          if (!p || p.length !== 2) throw new TypeError("URLSearchParams sequence entry must have 2 elements");
+          this._entries.push([String(p[0]), String(p[1])]);
         }
       } else if (typeof init === "object") {
-        for (const key of Object.keys(init)) {
-          this._entries.push([String(key), String(init[key])]);
-        }
+        for (const k of Object.keys(init)) this._entries.push([String(k), String(init[k])]);
       }
     }
-
-    _parse(query) {
-      this._entries.length = 0;
-      const q = query.startsWith("?") ? query.slice(1) : query;
-      if (!q) return;
-      for (const part of q.split("&")) {
-        if (part === "") continue;
-        const eq = part.indexOf("=");
-        if (eq === -1) {
-          this._entries.push([_decodeQueryPart(part), ""]);
-        } else {
-          this._entries.push([
-            _decodeQueryPart(part.slice(0, eq)),
-            _decodeQueryPart(part.slice(eq + 1)),
-          ]);
-        }
-      }
-    }
-
-    _notify() {
-      if (this._onChange) this._onChange();
-    }
-
-    get size() {
-      return this._entries.length;
-    }
-
-    append(name, value) {
-      this._entries.push([String(name), String(value)]);
+    _parse(q) { this._entries = JSON.parse(__orbit_qs_parse(String(q))); }
+    _notify() { if (this._onChange) this._onChange(); }
+    get size() { return this._entries.length; }
+    append(k, v) { this._entries.push([String(k), String(v)]); this._notify(); }
+    delete(k, v) {
+      const sk = String(k), hasV = v !== undefined, sv = hasV ? String(v) : null;
+      this._entries = this._entries.filter(([ek, ev]) => ek !== sk || (hasV && ev !== sv));
       this._notify();
     }
-
-    delete(name, value) {
-      const k = String(name);
-      const hasVal = value !== undefined;
-      const v = hasVal ? String(value) : null;
-      this._entries = this._entries.filter(([ek, ev]) =>
-        ek !== k || (hasVal && ev !== v)
-      );
+    get(k) { const sk = String(k); const e = this._entries.find(([ek]) => ek === sk); return e ? e[1] : null; }
+    getAll(k) { const sk = String(k); return this._entries.filter(([ek]) => ek === sk).map(([, ev]) => ev); }
+    has(k, v) {
+      const sk = String(k), hasV = v !== undefined, sv = hasV ? String(v) : null;
+      return this._entries.some(([ek, ev]) => ek === sk && (!hasV || ev === sv));
+    }
+    set(k, v) {
+      const sk = String(k), sv = String(v);
+      let seen = false;
+      this._entries = this._entries.filter(([ek]) => ek !== sk || (!seen && (seen = true)));
+      const idx = this._entries.findIndex(([ek]) => ek === sk);
+      if (idx >= 0) this._entries[idx][1] = sv; else this._entries.push([sk, sv]);
       this._notify();
     }
-
-    get(name) {
-      const k = String(name);
-      for (const [ek, ev] of this._entries) {
-        if (ek === k) return ev;
-      }
-      return null;
-    }
-
-    getAll(name) {
-      const k = String(name);
-      const out = [];
-      for (const [ek, ev] of this._entries) {
-        if (ek === k) out.push(ev);
-      }
-      return out;
-    }
-
-    has(name, value) {
-      const k = String(name);
-      const hasVal = value !== undefined;
-      const v = hasVal ? String(value) : null;
-      for (const [ek, ev] of this._entries) {
-        if (ek === k && (!hasVal || ev === v)) return true;
-      }
-      return false;
-    }
-
-    set(name, value) {
-      const k = String(name);
-      const v = String(value);
-      let found = false;
-      const next = [];
-      for (const [ek, ev] of this._entries) {
-        if (ek === k) {
-          if (!found) {
-            next.push([k, v]);
-            found = true;
-          }
-        } else {
-          next.push([ek, ev]);
-        }
-      }
-      if (!found) next.push([k, v]);
-      this._entries = next;
-      this._notify();
-    }
-
-    sort() {
-      this._entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-      this._notify();
-    }
-
-    entries() {
-      return this._entries.map(([k, v]) => [k, v])[Symbol.iterator]();
-    }
-
-    keys() {
-      return this._entries.map(([k]) => k)[Symbol.iterator]();
-    }
-
-    values() {
-      return this._entries.map(([, v]) => v)[Symbol.iterator]();
-    }
-
-    forEach(cb, thisArg) {
-      for (const [k, v] of this._entries) {
-        cb.call(thisArg, v, k, this);
-      }
-    }
-
-    [Symbol.iterator]() {
-      return this.entries();
-    }
-
-    toString() {
-      return this._entries
-        .map(([k, v]) => `${_encodeQueryPart(k)}=${_encodeQueryPart(v)}`)
-        .join("&");
-    }
+    sort() { this._entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this._notify(); }
+    entries() { return this._entries.map(([k, v]) => [k, v])[Symbol.iterator](); }
+    keys() { return this._entries.map(([k]) => k)[Symbol.iterator](); }
+    values() { return this._entries.map(([, v]) => v)[Symbol.iterator](); }
+    forEach(cb, thisArg) { for (const [k, v] of this._entries) cb.call(thisArg, v, k, this); }
+    [Symbol.iterator]() { return this.entries(); }
+    toString() { return __orbit_qs_stringify(JSON.stringify(this._entries)); }
   }
+  if (typeof globalThis.URLSearchParams !== "function") globalThis.URLSearchParams = URLSearchParams;
 
-  if (typeof globalThis.URLSearchParams !== "function") {
-    globalThis.URLSearchParams = URLSearchParams;
-  }
-
-  const _DEFAULT_PORTS = {
-    "http:": "80",
-    "https:": "443",
-    "ws:": "80",
-    "wss:": "443",
-    "ftp:": "21",
-  };
-
-  function _normalizePathname(path) {
-    const parts = path.split("/");
-    const out = [];
-    for (let i = 0; i < parts.length; i++) {
-      const seg = parts[i];
-      if (seg === "." && i > 0) {
-        if (i === parts.length - 1) out.push("");
-      } else if (seg === "..") {
-        if (out.length > 1) out.pop();
-        if (i === parts.length - 1 && out[out.length - 1] !== "") out.push("");
-      } else {
-        out.push(seg);
-      }
-    }
-    const joined = out.join("/");
-    return joined.startsWith("/") ? joined : "/" + joined;
-  }
+  const _DEFAULT_PORTS = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443", "ftp:": "21" };
 
   class URL {
     constructor(input, base) {
-      let raw = String(input).trim();
-      let baseUrl = null;
-      if (base !== undefined) {
-        baseUrl = base instanceof URL ? base : new URL(String(base));
-      }
-
-      const schemeMatch = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)(.*)$/);
-      let protocol = "";
-      let rest = raw;
-
-      if (schemeMatch) {
-        protocol = schemeMatch[1].toLowerCase();
-        rest = schemeMatch[2];
-      } else if (baseUrl) {
-        protocol = baseUrl.protocol;
-        if (raw.startsWith("//")) {
-          rest = raw;
-        } else if (raw === "") {
-          this._initFrom(baseUrl);
-          return;
-        } else if (raw.startsWith("#")) {
-          this._initFrom(baseUrl);
-          this.hash = raw;
-          return;
-        } else if (raw.startsWith("?")) {
-          this._initFrom(baseUrl);
-          const hashIdx = raw.indexOf("#");
-          if (hashIdx !== -1) {
-            this._setSearchInternal(raw.slice(0, hashIdx));
-            this._hash = raw.slice(hashIdx);
-          } else {
-            this._setSearchInternal(raw);
-            this._hash = "";
-          }
-          return;
-        } else {
-          this._initFrom(baseUrl);
-          let pathPart = raw;
-          let searchPart = "";
-          let hashPart = "";
-          const hashIdx = pathPart.indexOf("#");
-          if (hashIdx !== -1) {
-            hashPart = pathPart.slice(hashIdx);
-            pathPart = pathPart.slice(0, hashIdx);
-          }
-          const queryIdx = pathPart.indexOf("?");
-          if (queryIdx !== -1) {
-            searchPart = pathPart.slice(queryIdx);
-            pathPart = pathPart.slice(0, queryIdx);
-          }
-          if (pathPart.startsWith("/")) {
-            this._pathname = _normalizePathname(pathPart);
-          } else {
-            const baseDir = baseUrl.pathname.slice(0, baseUrl.pathname.lastIndexOf("/") + 1);
-            this._pathname = _normalizePathname(baseDir + pathPart);
-          }
-          this._setSearchInternal(searchPart);
-          this._hash = hashPart;
-          return;
-        }
-      } else {
-        throw new TypeError("Invalid URL: " + raw);
-      }
-
-      this._protocol = protocol;
-      this._username = "";
-      this._password = "";
-      this._hostname = "";
-      this._port = "";
-      this._pathname = "/";
-      this._search = "";
-      this._hash = "";
-
-      let hashIdx = rest.indexOf("#");
-      if (hashIdx !== -1) {
-        this._hash = rest.slice(hashIdx);
-        rest = rest.slice(0, hashIdx);
-      }
-      let queryIdx = rest.indexOf("?");
-      if (queryIdx !== -1) {
-        this._search = rest.slice(queryIdx);
-        rest = rest.slice(0, queryIdx);
-      }
-
-      if (rest.startsWith("//")) {
-        rest = rest.slice(2);
-        const slashIdx = rest.indexOf("/");
-        let authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
-        this._pathname = slashIdx === -1 ? "/" : _normalizePathname(rest.slice(slashIdx));
-
-        const atIdx = authority.lastIndexOf("@");
-        if (atIdx !== -1) {
-          const userInfo = authority.slice(0, atIdx);
-          authority = authority.slice(atIdx + 1);
-          const colonIdx = userInfo.indexOf(":");
-          if (colonIdx !== -1) {
-            this._username = userInfo.slice(0, colonIdx);
-            this._password = userInfo.slice(colonIdx + 1);
-          } else {
-            this._username = userInfo;
-          }
-        }
-
-        if (authority.startsWith("[")) {
-          const endBracket = authority.indexOf("]");
-          if (endBracket === -1) throw new TypeError("Invalid URL IPv6 host: " + raw);
-          this._hostname = authority.slice(0, endBracket + 1).toLowerCase();
-          const after = authority.slice(endBracket + 1);
-          if (after.startsWith(":")) this._port = after.slice(1);
-        } else {
-          const colonIdx = authority.lastIndexOf(":");
-          if (colonIdx !== -1) {
-            this._hostname = authority.slice(0, colonIdx).toLowerCase();
-            this._port = authority.slice(colonIdx + 1);
-          } else {
-            this._hostname = authority.toLowerCase();
-          }
-        }
-        if (this._port && _DEFAULT_PORTS[this._protocol] === this._port) {
-          this._port = "";
-        }
-      } else {
-        this._pathname = rest || "";
-      }
-
+      const p = JSON.parse(__orbit_url_parse(String(input), base !== undefined ? String(base) : undefined));
+      this._protocol = p.protocol;
+      this._username = p.username;
+      this._password = p.password;
+      this._hostname = p.hostname;
+      this._port = p.port;
+      this._pathname = p.pathname;
+      this._search = p.search;
+      this._hash = p.hash;
+      this._origin = p.origin;
       this._searchParams = new URLSearchParams(this._search, () => {
         const s = this._searchParams.toString();
         this._search = s ? "?" + s : "";
       });
     }
-
-    _initFrom(other) {
-      this._protocol = other._protocol;
-      this._username = other._username;
-      this._password = other._password;
-      this._hostname = other._hostname;
-      this._port = other._port;
-      this._pathname = other._pathname;
-      this._search = other._search;
-      this._hash = other._hash;
-      this._searchParams = new URLSearchParams(this._search, () => {
-        const s = this._searchParams.toString();
-        this._search = s ? "?" + s : "";
-      });
-    }
-
-    _setSearchInternal(val) {
-      const s = String(val);
+    _setSearchInternal(v) {
+      const s = String(v);
       this._search = !s ? "" : (s.startsWith("?") ? s : "?" + s);
       this._searchParams._parse(this._search);
     }
-
     get protocol() { return this._protocol; }
-    set protocol(v) {
-      const s = String(v).toLowerCase();
-      this._protocol = s.endsWith(":") ? s : s + ":";
-    }
-
+    set protocol(v) { const s = String(v).toLowerCase(); this._protocol = s.endsWith(":") ? s : s + ":"; }
     get username() { return this._username; }
     set username(v) { this._username = String(v); }
-
     get password() { return this._password; }
     set password(v) { this._password = String(v); }
-
     get hostname() { return this._hostname; }
     set hostname(v) { this._hostname = String(v).toLowerCase(); }
-
     get port() { return this._port; }
-    set port(v) {
-      const p = String(v);
-      this._port = (_DEFAULT_PORTS[this._protocol] === p) ? "" : p;
-    }
-
-    get host() {
-      return this._port ? `${this._hostname}:${this._port}` : this._hostname;
-    }
+    set port(v) { const p = String(v); this._port = (_DEFAULT_PORTS[this._protocol] === p) ? "" : p; }
+    get host() { return this._port ? `${this._hostname}:${this._port}` : this._hostname; }
     set host(v) {
-      const s = String(v);
-      const colonIdx = s.lastIndexOf(":");
-      if (colonIdx !== -1 && !s.endsWith("]")) {
-        this.hostname = s.slice(0, colonIdx);
-        this.port = s.slice(colonIdx + 1);
-      } else {
-        this.hostname = s;
-        this._port = "";
-      }
+      const s = String(v), c = s.lastIndexOf(":");
+      if (c !== -1 && !s.endsWith("]")) { this.hostname = s.slice(0, c); this.port = s.slice(c + 1); }
+      else { this.hostname = s; this._port = ""; }
     }
-
     get pathname() { return this._pathname; }
-    set pathname(v) {
-      const s = String(v);
-      this._pathname = s.startsWith("/") ? s : "/" + s;
-    }
-
+    set pathname(v) { const s = String(v); this._pathname = s.startsWith("/") ? s : "/" + s; }
     get search() { return this._search; }
     set search(v) { this._setSearchInternal(v); }
-
     get searchParams() { return this._searchParams; }
-
     get hash() { return this._hash; }
-    set hash(v) {
-      const s = String(v);
-      this._hash = !s ? "" : (s.startsWith("#") ? s : "#" + s);
-    }
-
-    get origin() {
-      if (this._hostname) {
-        return `${this._protocol}//${this.host}`;
-      }
-      return "null";
-    }
-
+    set hash(v) { const s = String(v); this._hash = !s ? "" : (s.startsWith("#") ? s : "#" + s); }
+    get origin() { return this._hostname ? `${this._protocol}//${this.host}` : this._origin; }
     get href() {
-      const auth = this._username
-        ? (this._password ? `${this._username}:${this._password}@` : `${this._username}@`)
-        : "";
+      const auth = this._username ? (this._password ? `${this._username}:${this._password}@` : `${this._username}@`) : "";
       const hostPart = this._hostname ? `//${auth}${this.host}` : "";
       return `${this._protocol}${hostPart}${this._pathname}${this._search}${this._hash}`;
     }
-
-    toString() {
-      return this.href;
-    }
-
-    toJSON() {
-      return this.href;
-    }
+    toString() { return this.href; }
+    toJSON() { return this.href; }
   }
-
-  if (typeof globalThis.URL !== "function") {
-    globalThis.URL = URL;
-  }
+  if (typeof globalThis.URL !== "function") globalThis.URL = URL;
 
   // --- Snapshot ref helpers ---
   function _extractRef(line) {
@@ -749,21 +376,10 @@
       return _call("navigate", { tab: this.id, url: String(url) });
     }
 
-    back() {
-      return _call("navigate", { tab: this.id, action: "back" });
-    }
-
-    forward() {
-      return _call("navigate", { tab: this.id, action: "forward" });
-    }
-
-    reload() {
-      return _call("navigate", { tab: this.id, action: "reload" });
-    }
-
-    close() {
-      return _call("close_tab", { tab: this.id });
-    }
+    back() { return _call("navigate", { tab: this.id, action: "back" }); }
+    forward() { return _call("navigate", { tab: this.id, action: "forward" }); }
+    reload() { return _call("navigate", { tab: this.id, action: "reload" }); }
+    close() { return _call("close_tab", { tab: this.id }); }
 
     async snapshot(opts = {}) {
       const res = await _call("snapshot", { tab: this.id, ...opts });
@@ -904,39 +520,16 @@
       return _call("press", params);
     }
 
-    keyDown(key, modifiers) {
-      return this.press(key, modifiers, { action: "down" });
-    }
-
-    keyUp(key, modifiers) {
-      return this.press(key, modifiers, { action: "up" });
-    }
+    keyDown(key, modifiers) { return this.press(key, modifiers, { action: "down" }); }
+    keyUp(key, modifiers) { return this.press(key, modifiers, { action: "up" }); }
 
     mouse(action, x, y, opts = {}) {
-      return _call("mouse", {
-        tab: this.id,
-        action: String(action),
-        x: Number(x),
-        y: Number(y),
-        ...opts,
-      });
+      return _call("mouse", { tab: this.id, action: String(action), x: Number(x), y: Number(y), ...opts });
     }
-
-    mouseClick(x, y, opts = {}) {
-      return this.mouse("click", x, y, opts);
-    }
-
-    mouseMove(x, y, opts = {}) {
-      return this.mouse("move", x, y, opts);
-    }
-
-    mouseDown(x, y, opts = {}) {
-      return this.mouse("down", x, y, opts);
-    }
-
-    mouseUp(x, y, opts = {}) {
-      return this.mouse("up", x, y, opts);
-    }
+    mouseClick(x, y, opts = {}) { return this.mouse("click", x, y, opts); }
+    mouseMove(x, y, opts = {}) { return this.mouse("move", x, y, opts); }
+    mouseDown(x, y, opts = {}) { return this.mouse("down", x, y, opts); }
+    mouseUp(x, y, opts = {}) { return this.mouse("up", x, y, opts); }
 
     mouseWheel(x, y, deltaX = 0, deltaY = 0, opts = {}) {
       return this.mouse("wheel", x, y, {
@@ -1003,52 +596,26 @@
       return _call("wait", { tab: this.id, ...opts });
     }
 
-    waitForText(value, timeoutMs) {
-      const params = { for: "text", value: String(value) };
-      if (timeoutMs !== undefined) params.timeout_ms = timeoutMs;
-      return this.wait(params);
-    }
-
+    waitForText(value, timeoutMs) { return _waitKind(this, "text", value, timeoutMs); }
     waitForSelector(selector, opts) {
       const params = { for: "selector", value: String(selector) };
-      if (typeof opts === "number") {
-        params.timeout_ms = opts;
-      } else if (opts && typeof opts === "object") {
+      if (typeof opts === "number") params.timeout_ms = opts;
+      else if (opts && typeof opts === "object") {
         if (opts.state !== undefined) params.state = String(opts.state);
         if (opts.timeout_ms !== undefined) params.timeout_ms = opts.timeout_ms;
       }
       return this.wait(params);
     }
-
     waitForFunction(fn, arg, opts) {
-      const value = typeof fn === "function" ? fn.toString() : String(fn);
-      const params = { for: "function", value };
+      const params = { for: "function", value: typeof fn === "function" ? fn.toString() : String(fn) };
       if (arg !== undefined) params.arg = arg;
-      if (typeof opts === "number") {
-        params.timeout_ms = opts;
-      } else if (opts && typeof opts === "object") {
-        Object.assign(params, opts);
-      }
+      if (typeof opts === "number") params.timeout_ms = opts;
+      else if (opts && typeof opts === "object") Object.assign(params, opts);
       return this.wait(params);
     }
-
-    waitForUrl(value, timeoutMs) {
-      const params = { for: "url", value: String(value) };
-      if (timeoutMs !== undefined) params.timeout_ms = timeoutMs;
-      return this.wait(params);
-    }
-
-    waitForNetworkIdle(timeoutMs) {
-      const params = { for: "networkidle" };
-      if (timeoutMs !== undefined) params.timeout_ms = timeoutMs;
-      return this.wait(params);
-    }
-
-    waitForLoad(timeoutMs) {
-      const params = { for: "load" };
-      if (timeoutMs !== undefined) params.timeout_ms = timeoutMs;
-      return this.wait(params);
-    }
+    waitForUrl(value, timeoutMs) { return _waitKind(this, "url", value, timeoutMs); }
+    waitForNetworkIdle(timeoutMs) { return _waitKind(this, "networkidle", undefined, timeoutMs); }
+    waitForLoad(timeoutMs) { return _waitKind(this, "load", undefined, timeoutMs); }
 
     watch(conditions, opts = {}) {
       const list = Array.isArray(conditions) ? conditions : [conditions];
@@ -1251,35 +818,12 @@
       return _call("spaces", {});
     },
 
-    space(opts = {}) {
-      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
-      return _call("space", params);
-    },
-
-    split(opts = {}) {
-      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
-      return _call("split", params);
-    },
-
-    pins(opts = {}) {
-      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
-      return _call("pins", params);
-    },
-
-    history(opts = {}) {
-      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
-      return _call("history", params);
-    },
-
-    extensions(opts = {}) {
-      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
-      return _call("extensions", params);
-    },
-
-    downloads(opts = {}) {
-      const params = typeof opts === "string" ? { action: opts } : (opts ?? {});
-      return _call("downloads", params);
-    },
+    space(opts = {}) { return _call(opts === undefined ? "space" : "space", typeof opts === "string" ? { action: opts } : (opts ?? {})); },
+    split(opts = {}) { return _call("split", typeof opts === "string" ? { action: opts } : (opts ?? {})); },
+    pins(opts = {}) { return _call("pins", typeof opts === "string" ? { action: opts } : (opts ?? {})); },
+    history(opts = {}) { return _call("history", typeof opts === "string" ? { action: opts } : (opts ?? {})); },
+    extensions(opts = {}) { return _call("extensions", typeof opts === "string" ? { action: opts } : (opts ?? {})); },
+    downloads(opts = {}) { return _call("downloads", typeof opts === "string" ? { action: opts } : (opts ?? {})); },
 
     switchSpace(space, reason) {
       return _call("switch_space", { space: String(space), reason: String(reason) });
