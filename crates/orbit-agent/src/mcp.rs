@@ -75,19 +75,6 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(socket: PathBuf, input: R, o
     serve_mode(socket, input, output, McpMode::Full);
 }
 
-/// Serves MCP with configurable `slim` mode (`orbit mcp --slim`), which limits
-/// `tools/list` to the core Script-First subset while still allowing any
-/// registered tool to be invoked via `tools/call`.
-pub fn serve_with_options<R: BufRead, W: Write + Send + 'static>(
-    socket: PathBuf,
-    input: R,
-    output: W,
-    slim: bool,
-) {
-    let mode = if slim { McpMode::Slim } else { McpMode::Full };
-    serve_mode(socket, input, output, mode);
-}
-
 /// Serves MCP in the requested [`McpMode`] (`Full`, `Slim`, or `Micro`).
 pub fn serve_mode<R: BufRead, W: Write + Send + 'static>(
     socket: PathBuf,
@@ -1006,7 +993,7 @@ mod tests {
             ]
             .join("\n")
                 + "\n";
-            serve_with_options(path, input.as_bytes(), output.clone(), true);
+            serve_mode(path, input.as_bytes(), output.clone(), McpMode::Slim);
             output.by_id()
         };
         orbit.join().unwrap();

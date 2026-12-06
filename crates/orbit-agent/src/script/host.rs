@@ -11,11 +11,15 @@ use crate::skills_store;
 /// Always returns a JSON string of the form:
 /// - `{"ok": true, "value": ...}` on success
 /// - `{"ok": false, "error": "..."}` on failure
-pub fn handle_fs(op: &str, args_json: &str) -> String {
-    match handle_fs_inner(op, args_json) {
+fn host_reply(res: Result<Value, String>) -> String {
+    match res {
         Ok(value) => json!({ "ok": true, "value": value }).to_string(),
         Err(error) => json!({ "ok": false, "error": error }).to_string(),
     }
+}
+
+pub fn handle_fs(op: &str, args_json: &str) -> String {
+    host_reply(handle_fs_inner(op, args_json))
 }
 
 fn handle_fs_inner(op: &str, args_json: &str) -> Result<Value, String> {
@@ -122,10 +126,7 @@ pub fn get_cwd() -> String {
 /// - `{"ok": true, "value": ...}` on success
 /// - `{"ok": false, "error": "..."}` on failure
 pub fn handle_skill(op: &str, args_json: &str) -> String {
-    match handle_skill_inner(op, args_json) {
-        Ok(value) => json!({ "ok": true, "value": value }).to_string(),
-        Err(error) => json!({ "ok": false, "error": error }).to_string(),
-    }
+    host_reply(handle_skill_inner(op, args_json))
 }
 
 fn handle_skill_inner(op: &str, args_json: &str) -> Result<Value, String> {

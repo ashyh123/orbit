@@ -15,7 +15,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rquickjs::{context::EvalOptions, Context, Ctx, Function, Runtime, Value as JsValue};
+use base64::{
+    alphabet::STANDARD as B64_ALPHABET,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+    Engine as _,
+};
+use rquickjs::{
+    context::EvalOptions, Context, Ctx, Exception, Function, Runtime, Value as JsValue,
+};
 use serde_json::Value;
 
 use crate::{
@@ -1008,6 +1015,113 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
                 host::handle_help(&topic)
             })?;
             globals.set("__orbit_help", func)?;
+        }
+
+        // __orbit_btoa(input: String) -> String
+        {
+            let func = Function::new(
+                ctx.clone(),
+                |ctx: Ctx<'_>, input: String| -> rquickjs::Result<String> {
+                    let mut bytes = Vec::with_capacity(input.len());
+                    for ch in input.chars() {
+                        let cp = ch as u32;
+                        if cp > 0xff {
+                            return Err(Exception::throw_type(
+                                &ctx,
+                                "btoa: character out of Latin1 range",
+                            ));
+                        }
+                        bytes.push(cp as u8);
+                    }
+                    Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
+                },
+            )?;
+            globals.set("__orbit_btoa", func)?;
+        }
+
+        // __orbit_atob(input: String) -> String
+        {
+            let func = Function::new(
+                ctx.clone(),
+                |ctx: Ctx<'_>, input: String| -> rquickjs::Result<String> {
+                    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+                        &B64_ALPHABET,
+                        GeneralPurposeConfig::new()
+                            .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+                    );
+                    let clean: String = input
+                        .chars()
+                        .filter(|c| !matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' '))
+                        .collect();
+                    if clean.len() % 4 == 1 {
+                        return Err(Exception::throw_type(&ctx, "atob: invalid base64 length"));
+                    }
+                    let bytes = ENGINE
+                        .decode(clean.as_bytes())
+                        .map_err(|_| Exception::throw_type(&ctx, "atob: invalid base64"))?;
+                    Ok(bytes.into_iter().map(char::from).collect())
+                },
+            )?;
+            globals.set("__orbit_atob", func)?;
+        }
+
+        // __orbit_url_parse(input: String, base: Option<String>) -> String (JSON)
+        {
+            let func = Function::new(
+                ctx.clone(),
+                |ctx: Ctx<'_>, input: String, base: Option<String>| -> rquickjs::Result<String> {
+                    let parsed = match base.as_deref() {
+                        Some(b) => url::Url::parse(b).and_then(|u| u.join(&input)),
+                        None => url::Url::parse(&input),
+                    };
+                    let u = parsed
+                        .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid URL: {e}")))?;
+                    let host = match (u.host_str(), u.port()) {
+                        (Some(h), Some(p)) => format!("{h}:{p}"),
+                        (Some(h), None) => h.to_string(),
+                        (None, _) => String::new(),
+                    };
+                    Ok(serde_json::json!({
+                        "href": u.as_str(),
+                        "origin": u.origin().ascii_serialization(),
+                        "protocol": format!("{}:", u.scheme()),
+                        "username": u.username(),
+                        "password": u.password().unwrap_or(""),
+                        "host": host,
+                        "hostname": u.host_str().unwrap_or(""),
+                        "port": u.port().map(|p| p.to_string()).unwrap_or_default(),
+                        "pathname": u.path(),
+                        "search": u.query().map(|q| format!("?{q}")).unwrap_or_default(),
+                        "hash": u.fragment().map(|f| format!("#{f}")).unwrap_or_default(),
+                    })
+                    .to_string())
+                },
+            )?;
+            globals.set("__orbit_url_parse", func)?;
+        }
+
+        // __orbit_qs_parse(query: String) -> String (JSON array of [k, v])
+        {
+            let func = Function::new(ctx.clone(), |query: String| -> String {
+                let q = query.strip_prefix('?').unwrap_or(&query);
+                let pairs: Vec<(String, String)> = url::form_urlencoded::parse(q.as_bytes())
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".to_string())
+            })?;
+            globals.set("__orbit_qs_parse", func)?;
+        }
+
+        // __orbit_qs_stringify(entries_json: String) -> String
+        {
+            let func = Function::new(ctx.clone(), |entries_json: String| -> String {
+                let pairs: Vec<(String, String)> =
+                    serde_json::from_str(&entries_json).unwrap_or_default();
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                ser.extend_pairs(pairs);
+                ser.finish()
+            })?;
+            globals.set("__orbit_qs_stringify", func)?;
         }
 
         Ok(())
@@ -2918,6 +3032,51 @@ mod tests {
         let tool_val = out.to_tool_value();
         assert!(tool_val.get("text").is_none());
         assert_eq!(tool_val["image"]["data"].as_str().unwrap().len(), 45_000);
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sdk_base64_and_url_polyfills_work() {
+        let (_folder, client, server) = connect_mock("polyfills");
+        let mgr = SessionManager::new();
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: r#"
+                        const enc = btoa("hello\xff");
+                        const dec = atob(enc);
+                        const u = new URL("/docs?a=1&b=2#sec", "https://example.com:443/base/");
+                        u.searchParams.append("c", "hi there");
+                        u.searchParams.set("a", "9");
+                        const rel = u.href;
+                        let badBtoa = false;
+                        try { btoa("\u2603"); } catch (_) { badBtoa = true; }
+                        let badUrl = false;
+                        try { new URL("not a url"); } catch (_) { badUrl = true; }
+                        return { enc, dec, origin: u.origin, port: u.port, rel, badBtoa, badUrl };
+                    "#
+                    .into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.value["enc"], json!("aGVsbG//"));
+        assert_eq!(out.value["dec"], json!("hello\u{00ff}"));
+        assert_eq!(out.value["origin"], json!("https://example.com"));
+        assert_eq!(out.value["port"], json!(""));
+        assert_eq!(
+            out.value["rel"],
+            json!("https://example.com/docs?a=9&b=2&c=hi+there#sec")
+        );
+        assert_eq!(out.value["badBtoa"], json!(true));
+        assert_eq!(out.value["badUrl"], json!(true));
 
         mgr.close_all();
         drop(client);

@@ -106,6 +106,15 @@ fn tokenize(src: &str) -> Vec<Token> {
 
     // Track last non-trivia token for regex-vs-division disambiguation.
     let mut last_sig: Option<(TokenKind, usize, usize)> = None;
+    let push_tok = |tokens: &mut Vec<Token>, kind, start, end, d, has_newline| {
+        tokens.push(Token {
+            kind,
+            start,
+            end,
+            depth: d,
+            has_newline,
+        });
+    };
 
     while i < len {
         let b = bytes[i];
@@ -159,13 +168,14 @@ fn tokenize(src: &str) -> Vec<Token> {
                 i += 1;
             }
             i = (i + 2).min(len);
-            tokens.push(Token {
-                kind: TokenKind::Comment,
+            push_tok(
+                &mut tokens,
+                TokenKind::Comment,
                 start,
-                end: i,
+                i,
                 depth,
                 has_newline,
-            });
+            );
             continue;
         }
 
@@ -185,13 +195,7 @@ fn tokenize(src: &str) -> Vec<Token> {
                     i += 1;
                 }
             }
-            tokens.push(Token {
-                kind: TokenKind::String,
-                start,
-                end: i,
-                depth,
-                has_newline: false,
-            });
+            push_tok(&mut tokens, TokenKind::String, start, i, depth, false);
             last_sig = Some((TokenKind::String, start, i));
             continue;
         }
@@ -207,13 +211,7 @@ fn tokenize(src: &str) -> Vec<Token> {
                 depth += 1;
                 brace_stack.push(BraceKind::TemplateExpr);
             }
-            tokens.push(Token {
-                kind: TokenKind::Template,
-                start,
-                end: i,
-                depth: tok_depth,
-                has_newline: false,
-            });
+            push_tok(&mut tokens, TokenKind::Template, start, i, tok_depth, false);
             last_sig = if opened_expr {
                 Some((TokenKind::Punct, i.saturating_sub(1), i))
             } else {
@@ -236,13 +234,7 @@ fn tokenize(src: &str) -> Vec<Token> {
                     depth += 1;
                     brace_stack.push(BraceKind::TemplateExpr);
                 }
-                tokens.push(Token {
-                    kind: TokenKind::Template,
-                    start,
-                    end: i,
-                    depth: tok_depth,
-                    has_newline: false,
-                });
+                push_tok(&mut tokens, TokenKind::Template, start, i, tok_depth, false);
                 last_sig = if opened_expr {
                     Some((TokenKind::Punct, i.saturating_sub(1), i))
                 } else {
@@ -256,13 +248,7 @@ fn tokenize(src: &str) -> Vec<Token> {
                 depth = depth.saturating_sub(1);
                 let start = i;
                 i += 1;
-                tokens.push(Token {
-                    kind: TokenKind::Punct,
-                    start,
-                    end: i,
-                    depth,
-                    has_newline: false,
-                });
+                push_tok(&mut tokens, TokenKind::Punct, start, i, depth, false);
                 last_sig = Some((TokenKind::Punct, start, i));
                 continue;
             }
@@ -277,13 +263,7 @@ fn tokenize(src: &str) -> Vec<Token> {
             if b == b'{' {
                 brace_stack.push(BraceKind::Normal);
             }
-            tokens.push(Token {
-                kind: TokenKind::Punct,
-                start,
-                end: i,
-                depth: tok_depth,
-                has_newline: false,
-            });
+            push_tok(&mut tokens, TokenKind::Punct, start, i, tok_depth, false);
             last_sig = Some((TokenKind::Punct, start, i));
             continue;
         }
@@ -293,13 +273,7 @@ fn tokenize(src: &str) -> Vec<Token> {
             depth = depth.saturating_sub(1);
             let start = i;
             i += 1;
-            tokens.push(Token {
-                kind: TokenKind::Punct,
-                start,
-                end: i,
-                depth,
-                has_newline: false,
-            });
+            push_tok(&mut tokens, TokenKind::Punct, start, i, depth, false);
             last_sig = Some((TokenKind::Punct, start, i));
             continue;
         }
@@ -659,90 +633,39 @@ fn should_split_on_newline(
     let prev = tokens[last_sig];
     let prev_text = prev.text(src);
 
-    // Previous token clearly expects continuation.
-    if prev.kind == TokenKind::Punct
-        && matches!(
-            prev_text,
-            "=" | "+="
-                | "-="
-                | "*="
-                | "/="
-                | "%="
-                | "**="
-                | "&="
-                | "|="
-                | "^="
-                | "<<="
-                | ">>="
-                | ">>>="
-                | "&&="
-                | "||="
-                | "??="
-                | "+"
-                | "-"
-                | "*"
-                | "/"
-                | "%"
-                | "**"
-                | "&"
-                | "|"
-                | "^"
-                | "<<"
-                | ">>"
-                | ">>>"
-                | "&&"
-                | "||"
-                | "??"
-                | "=="
-                | "!="
-                | "==="
-                | "!=="
-                | "<"
-                | ">"
-                | "<="
-                | ">="
-                | "?"
-                | ":"
-                | ","
-                | "."
-                | "?."
-                | "=>"
-                | "!"
-                | "~"
-                | "..."
-                | "("
-                | "["
-                | "{"
-        )
-    {
-        return false;
-    }
+    const CONT_PUNCT: &[&str] = &[
+        "=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", ">>>=", "&&=",
+        "||=", "??=", "+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>", "&&", "||",
+        "??", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "?", ":", ",", ".", "?.", "=>", "!",
+        "~", "...", "(", "[", "{",
+    ];
+    const CONT_IDENT: &[&str] = &[
+        "const",
+        "let",
+        "var",
+        "new",
+        "typeof",
+        "void",
+        "delete",
+        "in",
+        "of",
+        "instanceof",
+        "case",
+        "else",
+        "do",
+        "try",
+        "catch",
+        "finally",
+        "class",
+        "extends",
+        "function",
+        "async",
+        "await",
+    ];
 
-    if prev.kind == TokenKind::Ident
-        && matches!(
-            prev_text,
-            "const"
-                | "let"
-                | "var"
-                | "new"
-                | "typeof"
-                | "void"
-                | "delete"
-                | "in"
-                | "of"
-                | "instanceof"
-                | "case"
-                | "else"
-                | "do"
-                | "try"
-                | "catch"
-                | "finally"
-                | "class"
-                | "extends"
-                | "function"
-                | "async"
-                | "await"
-        )
+    // Previous token clearly expects continuation.
+    if (prev.kind == TokenKind::Punct && CONT_PUNCT.contains(&prev_text))
+        || (prev.kind == TokenKind::Ident && CONT_IDENT.contains(&prev_text))
     {
         return false;
     }
@@ -1102,26 +1025,7 @@ fn newlines(text: &str) -> String {
 /// (`x`, `{ a, b: c = 1, [k]: v, ...rest }`, `[a, [b, c = 2], ...rest]`).
 fn extract_pattern_bindings(src: &str, pattern: &[Token], out: &mut Vec<String>) {
     let sigs: Vec<&Token> = pattern.iter().filter(|t| !t.is_trivia()).collect();
-    if sigs.is_empty() {
-        return;
-    }
-
-    let first = sigs[0].text(src);
-    if first == "{" && sigs.last().is_some_and(|t| t.text(src) == "}") {
-        let inner = &sigs[1..sigs.len() - 1];
-        let base_depth = sigs[0].depth + 1;
-        for item in split_sig_items(src, inner, base_depth) {
-            extract_object_prop_binding(src, item, base_depth, out);
-        }
-    } else if first == "[" && sigs.last().is_some_and(|t| t.text(src) == "]") {
-        let inner = &sigs[1..sigs.len() - 1];
-        let base_depth = sigs[0].depth + 1;
-        for item in split_sig_items(src, inner, base_depth) {
-            extract_array_elem_binding(src, item, base_depth, out);
-        }
-    } else if sigs[0].kind == TokenKind::Ident {
-        out.push(sigs[0].text(src).to_string());
-    }
+    extract_sig_pattern(src, &sigs, out);
 }
 
 fn split_sig_items<'a>(src: &str, sigs: &[&'a Token], base_depth: usize) -> Vec<Vec<&'a Token>> {
@@ -1142,34 +1046,32 @@ fn split_sig_items<'a>(src: &str, sigs: &[&'a Token], base_depth: usize) -> Vec<
     items
 }
 
+fn try_extract_rest(src: &str, item: &[&Token], out: &mut Vec<String>) -> bool {
+    if item[0].kind == TokenKind::Punct && item[0].text(src) == "..." {
+        if let Some(ident) = item.get(1).filter(|t| t.kind == TokenKind::Ident) {
+            out.push(ident.text(src).to_string());
+        }
+        return true;
+    }
+    false
+}
+
 fn extract_object_prop_binding(
     src: &str,
     item: Vec<&Token>,
     base_depth: usize,
     out: &mut Vec<String>,
 ) {
-    if item.is_empty() {
+    if item.is_empty() || try_extract_rest(src, &item, out) {
         return;
     }
-    // `...rest`
-    if item[0].kind == TokenKind::Punct && item[0].text(src) == "..." {
-        if let Some(ident) = item.get(1) {
-            if ident.kind == TokenKind::Ident {
-                out.push(ident.text(src).to_string());
-            }
-        }
-        return;
-    }
-    // Check for `key: target (= default)` at `base_depth`.
     if let Some(colon_idx) = item
         .iter()
         .position(|t| t.depth == base_depth && t.kind == TokenKind::Punct && t.text(src) == ":")
     {
-        let rhs = &item[colon_idx + 1..];
-        extract_sig_pattern(src, rhs, out);
+        extract_sig_pattern(src, &item[colon_idx + 1..], out);
         return;
     }
-    // Shorthand `{ a }` or `{ a = 1 }`.
     if item[0].kind == TokenKind::Ident {
         out.push(item[0].text(src).to_string());
     }
@@ -1181,15 +1083,7 @@ fn extract_array_elem_binding(
     _base_depth: usize,
     out: &mut Vec<String>,
 ) {
-    if item.is_empty() {
-        return;
-    }
-    if item[0].kind == TokenKind::Punct && item[0].text(src) == "..." {
-        if let Some(ident) = item.get(1) {
-            if ident.kind == TokenKind::Ident {
-                out.push(ident.text(src).to_string());
-            }
-        }
+    if item.is_empty() || try_extract_rest(src, &item, out) {
         return;
     }
     extract_sig_pattern(src, &item, out);

@@ -10,6 +10,10 @@
 
 use std::process::ExitCode;
 
+#[cfg(test)]
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory, Parser, Subcommand};
+
 #[cfg(unix)]
 use std::time::Duration;
 #[cfg(all(unix, feature = "script"))]
@@ -28,78 +32,6 @@ use serde_json::{json, Value};
 const DEFAULT_CLI_TIMEOUT_MS: u64 = 60_000;
 const MAX_CLI_TIMEOUT_MS: u64 = 600_000;
 
-const USAGE: &str = "\
-Command-line interface for Orbit Browser.
-
-Usage:
-  orbit import list [--data-path <dir>] [--json]
-  orbit import --browser <browser> [--profile <dir> ...] [--data-path <dir>]
-               [--only <items>] [--target <current|new-space|space:ID>] [--json]
-  orbit mcp [--slim | --micro]
-                             Serve MCP on stdin and stdout (--slim: 7-tool; --micro: 1-tool Code Mode).
-                             Add to Claude Code: claude mcp add orbit -- \"<path to this>\" mcp --slim
-  orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]
-                             Run a JavaScript workflow against Orbit (reads stdin if no -e or file)
-  orbit session list [--json]
-                             List active persistent script sessions
-  orbit session close <id>   Close a persistent script session
-  orbit call <tool> [json]   Call one agent tool, with its arguments as a JSON object
-  orbit tools                List the agent tools
-  orbit install-cli [--path <dest>] [--source <bin>] [--uninstall] [--json]
-                             Install or remove the `orbit` symlink in PATH
-  orbit setup-mcp [--client <name>] [--command <path>] [--slim | --micro | --full] [--dry-run] [--uninstall] [--json]
-                             Configure Claude Code, Cursor, Antigravity, Codex, Gemini CLI, or Windsurf (defaults to --slim)
-  orbit skill [--json]       Print the built-in Orbit Browser SKILL.md
-  orbit skill <save|list|run|rm> ...
-                             Manage and run compiled local skills (~/.orbit/skills)
-  orbit record <name> [--url <url>] [--description <desc>] [--tab <id>] [--duration-ms <ms>] [--json]
-                             Record GUI interactions in Orbit into a reusable local skill
-  orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]
-                             Install or remove the built-in Orbit Browser skill
-  orbit doctor [--json]      Check Orbit CLI, sockets, sessions, and MCP client setup
-  orbit status [--json]      Show live Orbit Browser & agent status
-  orbit audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]
-                             Inspect local agent tool call audit log
-  orbit --version
-
-For `orbit import`, Orbit Browser only needs to be running (Experimental Agents is not required).
-For `orbit mcp` / `orbit run` / `orbit call`, turn on Settings › Experimental › Let agents use Orbit.";
-
-const RUN_USAGE: &str = "\
-orbit run - Run a JavaScript workflow in Orbit's embedded QuickJS-NG runtime
-
-Usage:
-  orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]
-
-Options:
-  -e, --eval <code>          Inline JavaScript source to execute
-  --session <id>             Persist top-level variables and Page handles across runs
-  --reset                    Reset the named session before running
-  --timeout-ms <ms>          Execution timeout in milliseconds (100-600000, default 60000)
-  --json                     Print JSON { value, logs, duration_ms }
-
-If neither -e nor <file> is provided, source code is read from stdin.";
-
-const SESSION_USAGE: &str = "\
-orbit session - Manage persistent script sessions
-
-Usage:
-  orbit session list [--json]
-  orbit session close <id>";
-
-const AUDIT_USAGE: &str = "\
-orbit audit - Inspect the local JSONL agent tool call audit log
-
-Usage:
-  orbit audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]
-
-Options:
-  --tail <N>                 Show the last N matching entries (default 50)
-  --since <dur|iso|ms>       Filter entries at or after 30s, 5m, 2h, 1d, UTC RFC3339, or epoch ms
-  --tool <name>              Filter entries by tool name
-  --path <file>              Read a specific audit log file instead of the profile default
-  --json                     Print JSON { path, count, entries }";
-
 const IMPORT_USAGE: &str = "\
 orbit import - Import data from other browsers into the running Orbit Browser
 
@@ -108,24 +40,7 @@ Usage:
   orbit import --browser <browser> [--profile <dir-name> ...] [--data-path <dir>]
                [--browser <browser> [--profile <dir-name> ...] [--data-path <dir>] ...]
                [--only <cookies,bookmarks,history,extensions>]
-               [--target <current|new-space|space:ID>] [--json]
-
-Options:
-  --browser <key>            Browser key (e.g. chrome, arc, dia, edge, brave, firefox, zen)
-  --profile <dir-or-name>... One or more profile directory names or display names for the
-                             most recent --browser block (omit to import all its profiles)
-  --data-path <dir>          Custom Chromium User Data folder for the most recent block
-  --only <csv>               Comma-separated subset of: cookies, bookmarks, history, extensions
-                             (defaults to all four; cookies run first)
-  --target <placement>       current (default), new-space (one Space/profile per source),
-                             or space:<id>
-  --json                     Print raw JSON output
-
-Examples:
-  orbit import list
-  orbit import --browser chrome --profile Default --only cookies
-  orbit import --browser chrome --profile Default \"Profile 1\" --target new-space
-  orbit import --browser arc --profile Default";
+               [--target <current|new-space|space:ID>] [--json]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BrowserBlock {
@@ -320,6 +235,7 @@ enum RunSource {
     Stdin,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunCommand {
     Help,
@@ -332,90 +248,104 @@ enum RunCommand {
     },
 }
 
-fn parse_run_args(args: &[&str]) -> Result<RunCommand, String> {
-    let mut source: Option<RunSource> = None;
-    let mut session: Option<String> = None;
-    let mut reset = false;
-    let mut timeout_ms = DEFAULT_CLI_TIMEOUT_MS;
-    let mut json_out = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i] {
-            "-h" | "--help" => return Ok(RunCommand::Help),
-            "-e" | "--eval" => {
-                let code = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("{} requires JavaScript code", args[i]))?;
-                if source.is_some() {
-                    return Err("cannot specify both -e/--eval and a script file".into());
-                }
-                source = Some(RunSource::Eval((*code).to_string()));
-                i += 2;
-            }
-            "--session" => {
-                let id = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--session requires a session id".to_string())?;
-                if id.is_empty() || id.starts_with('-') {
-                    return Err("--session requires a non-empty session id".into());
-                }
-                session = Some((*id).to_string());
-                i += 2;
-            }
-            "--reset" => {
-                reset = true;
-                i += 1;
-            }
-            "--timeout-ms" => {
-                let raw = args.get(i + 1).ok_or_else(|| {
-                    "--timeout-ms requires an integer in milliseconds".to_string()
-                })?;
-                let parsed = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --timeout-ms value {raw:?}"))?;
-                timeout_ms = parsed.clamp(100, MAX_CLI_TIMEOUT_MS);
-                i += 2;
-            }
-            "--json" => {
-                json_out = true;
-                i += 1;
-            }
-            "--" => {
-                let path = args
-                    .get(i + 1)
-                    .ok_or_else(|| "expected a script file path after `--`".to_string())?;
-                if source.is_some() {
-                    return Err("cannot specify multiple script sources".into());
-                }
-                if i + 2 < args.len() {
-                    return Err(format!("unexpected extra argument: {}", args[i + 2]));
-                }
-                source = Some(RunSource::File((*path).to_string()));
-                break;
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown option for `orbit run`: {other}"));
-            }
-            file => {
-                if source.is_some() {
-                    return Err(format!("unexpected extra argument: {file}"));
-                }
-                source = Some(RunSource::File((*file).to_string()));
-                i += 1;
-            }
-        }
-    }
-
-    Ok(RunCommand::Exec {
-        source: source.unwrap_or(RunSource::Stdin),
-        session,
-        reset,
-        timeout_ms,
-        json: json_out,
-    })
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "orbit run",
+    about = "Run a JavaScript workflow in Orbit's embedded QuickJS-NG runtime"
+)]
+struct RunArgs {
+    /// Inline JavaScript source to execute
+    #[arg(
+        short = 'e',
+        long = "eval",
+        value_name = "CODE",
+        conflicts_with = "file"
+    )]
+    eval: Option<String>,
+    /// Persist top-level variables and Page handles across runs
+    #[arg(long, value_name = "ID")]
+    session: Option<String>,
+    /// Reset the named session before running
+    #[arg(long)]
+    reset: bool,
+    /// Execution timeout in milliseconds (100-600000)
+    #[arg(long, value_name = "MS", default_value_t = DEFAULT_CLI_TIMEOUT_MS)]
+    timeout_ms: u64,
+    /// Print JSON { value, logs, duration_ms }
+    #[arg(long)]
+    json: bool,
+    /// JavaScript file to execute (reads stdin if omitted)
+    file: Option<String>,
 }
 
+impl RunArgs {
+    fn validate(&self) -> Result<(), String> {
+        if self
+            .session
+            .as_deref()
+            .is_some_and(|s| s.is_empty() || s.starts_with('-'))
+        {
+            return Err("--session requires a non-empty session id".into());
+        }
+        Ok(())
+    }
+
+    fn into_parts(self) -> (RunSource, Option<String>, bool, u64, bool) {
+        let source = match (self.eval, self.file) {
+            (Some(code), _) => RunSource::Eval(code),
+            (None, Some(path)) => RunSource::File(path),
+            (None, None) => RunSource::Stdin,
+        };
+        (
+            source,
+            self.session,
+            self.reset,
+            self.timeout_ms.clamp(100, MAX_CLI_TIMEOUT_MS),
+            self.json,
+        )
+    }
+}
+
+#[cfg(test)]
+fn parse_run_args(args: &[&str]) -> Result<RunCommand, String> {
+    match RunArgs::try_parse_from(std::iter::once("run").chain(args.iter().copied())) {
+        Ok(a) => {
+            a.validate()?;
+            let (source, session, reset, timeout_ms, json) = a.into_parts();
+            Ok(RunCommand::Exec {
+                source,
+                session,
+                reset,
+                timeout_ms,
+                json,
+            })
+        }
+        Err(e) if e.kind() == ErrorKind::DisplayHelp => Ok(RunCommand::Help),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum SessionSub {
+    /// List active persistent script sessions
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close a persistent script session
+    Close {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+}
+
+#[derive(Parser, Debug, Clone)]
+struct SessionArgs {
+    #[command(subcommand)]
+    sub: Option<SessionSub>,
+}
+
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionCommand {
     Help,
@@ -423,66 +353,124 @@ enum SessionCommand {
     Close { id: String },
 }
 
+#[cfg(test)]
 fn parse_session_args(args: &[&str]) -> Result<SessionCommand, String> {
-    match args {
-        [] | ["help" | "--help" | "-h"] => Ok(SessionCommand::Help),
-        ["list"] => Ok(SessionCommand::List { json: false }),
-        ["list", "--json"] => Ok(SessionCommand::List { json: true }),
-        ["list", "-h" | "--help"] => Ok(SessionCommand::Help),
-        ["list", other, ..] => Err(format!("unknown option for `orbit session list`: {other}")),
-        ["close", "-h" | "--help"] => Ok(SessionCommand::Help),
-        ["close"] => Err("`orbit session close` requires a session id".into()),
-        ["close", id] if !id.is_empty() && !id.starts_with('-') => {
-            Ok(SessionCommand::Close { id: (*id).into() })
-        }
-        ["close", other, ..] => Err(format!(
-            "invalid session id for `orbit session close`: {other}"
-        )),
-        [other, ..] => Err(format!("unknown subcommand `orbit session {other}`")),
+    match SessionArgs::try_parse_from(std::iter::once("session").chain(args.iter().copied())) {
+        Ok(a) => match a.sub {
+            None => Ok(SessionCommand::Help),
+            Some(SessionSub::List { json }) => Ok(SessionCommand::List { json }),
+            Some(SessionSub::Close { id }) => Ok(SessionCommand::Close { id }),
+        },
+        Err(e) if e.kind() == ErrorKind::DisplayHelp => Ok(SessionCommand::Help),
+        Err(e) => Err(e.to_string()),
     }
 }
 
+#[derive(Parser)]
+#[command(
+    name = "orbit",
+    version,
+    about = "Command-line interface for Orbit Browser.",
+    after_help = "For `orbit import`, Orbit Browser only needs to be running (Experimental Agents is not required).\nFor `orbit mcp` / `orbit run` / `orbit call`, turn on Settings › Experimental › Let agents use Orbit."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve MCP on stdin and stdout
+    Mcp {
+        #[arg(long, conflicts_with = "micro")]
+        slim: bool,
+        #[arg(long, conflicts_with = "slim")]
+        micro: bool,
+    },
+    /// Run a JavaScript workflow in Orbit's embedded QuickJS-NG runtime
+    Run(RunArgs),
+    /// Manage persistent script sessions
+    Session(SessionArgs),
+    #[command(name = "__session-host", hide = true)]
+    SessionHost { id: String },
+    /// Call one agent tool, with its arguments as a JSON object
+    Call {
+        tool: String,
+        #[arg(default_value = "{}")]
+        json: String,
+    },
+    /// List the agent tools
+    Tools,
+    /// Install or remove the `orbit` symlink in PATH
+    #[command(name = "install-cli")]
+    InstallCli(InstallCliArgs),
+    /// Configure MCP clients (defaults to --slim)
+    #[command(name = "setup-mcp")]
+    SetupMcp(SetupMcpArgs),
+    /// Print built-in SKILL.md or manage compiled local skills
+    Skill(SkillCliArgs),
+    /// Record GUI browser interactions into a local QuickJS skill
+    Record(RecordArgs),
+    /// Install or remove the built-in Orbit Browser skill
+    #[command(name = "install-skill")]
+    InstallSkill(InstallSkillArgs),
+    /// Check Orbit CLI, sockets, sessions, and MCP client setup
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show live Orbit Browser & agent status
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the local JSONL agent tool call audit log
+    Audit(AuditArgs),
+    /// Import data from other browsers into the running Orbit Browser
+    #[command(disable_help_flag = true)]
+    Import {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    match arguments.as_slice() {
-        ["mcp"] => serve(mcp::McpMode::Full),
-        ["mcp", "--slim"] => serve(mcp::McpMode::Slim),
-        ["mcp", "--micro"] => serve(mcp::McpMode::Micro),
-        ["mcp", "--help" | "-h"] => {
-            println!("Usage: orbit mcp [--slim | --micro]\n\nServe MCP on stdin and stdout.\nPass --slim for the 7-tool Script-First surface, or --micro for 1-tool Code Mode.");
-            ExitCode::SUCCESS
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = if err.use_stderr() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            };
+            let _ = err.print();
+            return code;
         }
-        ["mcp", other, ..] => {
-            eprintln!("orbit mcp: unknown option {other}\nUsage: orbit mcp [--slim | --micro]");
-            ExitCode::from(2)
-        }
-        ["run", rest @ ..] => run_script_cli(rest),
-        ["session", rest @ ..] => run_session_cli(rest),
-        ["__session-host", id] => run_session_host(id),
-        ["call", tool] => call(tool, "{}"),
-        ["call", tool, json] => call(tool, json),
-        ["tools"] => list(),
-        ["install-cli", rest @ ..] => run_install_cli(rest),
-        ["setup-mcp", rest @ ..] => run_setup_mcp(rest),
-        ["skill", rest @ ..] => run_skill_cli(rest),
-        ["record", rest @ ..] => run_record_cli(rest),
-        ["install-skill", rest @ ..] => run_install_skill_cli(rest),
-        ["doctor", rest @ ..] => run_doctor_cli(rest),
-        ["status", rest @ ..] => run_status_cli(rest),
-        ["audit", rest @ ..] => run_audit_cli(rest),
-        ["import", rest @ ..] => run_import_cli(rest),
-        ["--version" | "-V"] => {
-            println!("orbit {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
-        ["help" | "--help" | "-h"] => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
+    };
+    match cli.command {
+        Command::Mcp { slim, micro } => serve(if micro {
+            mcp::McpMode::Micro
+        } else if slim {
+            mcp::McpMode::Slim
+        } else {
+            mcp::McpMode::Full
+        }),
+        Command::Run(args) => run_script_cli(args),
+        Command::Session(args) => run_session_cli(args),
+        Command::SessionHost { id } => run_session_host(&id),
+        Command::Call { tool, json } => call(&tool, &json),
+        Command::Tools => list(),
+        Command::InstallCli(opts) => run_install_cli(opts),
+        Command::SetupMcp(opts) => run_setup_mcp(opts),
+        Command::Skill(args) => run_skill_cli(args),
+        Command::Record(opts) => run_record_cli(opts),
+        Command::InstallSkill(opts) => run_install_skill_cli(opts),
+        Command::Doctor { json } => run_health_cli(json, true),
+        Command::Status { json } => run_health_cli(json, false),
+        Command::Audit(args) => run_audit_cli(args),
+        Command::Import { args } => {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_import_cli(&refs)
         }
     }
 }
@@ -697,26 +685,65 @@ fn serve(mode: mcp::McpMode) -> ExitCode {
 }
 
 #[cfg(all(unix, feature = "script"))]
-fn run_script_cli(args: &[&str]) -> ExitCode {
-    let command = match parse_run_args(args) {
-        Ok(cmd) => cmd,
-        Err(message) => {
-            eprintln!("orbit run: {message}\n\n{RUN_USAGE}");
-            return ExitCode::from(2);
-        }
+fn exec_script_request(
+    subcmd: &str,
+    code: String,
+    session: Option<String>,
+    reset: bool,
+    timeout_ms: u64,
+    json_out: bool,
+) -> ExitCode {
+    let socket = match socket() {
+        Ok(socket) => socket,
+        Err(code) => return code,
     };
-    let RunCommand::Exec {
-        source,
-        session,
+    let req = ScriptRequest {
+        code,
+        session: session.clone(),
         reset,
-        timeout_ms,
-        json: json_out,
-    } = command
-    else {
-        println!("{RUN_USAGE}");
-        return ExitCode::SUCCESS;
+        timeout_ms: timeout_ms.clamp(100, MAX_TIMEOUT_MS),
+        cancel: None,
     };
+    let outcome = match session {
+        Some(id) => session_host::run_in_session(&socket, &id, req),
+        None => Client::connect(&socket, subcmd, env!("CARGO_PKG_VERSION"))
+            .and_then(|client| SessionManager::new().run(Arc::new(client), req)),
+    };
+    match outcome {
+        Ok(out) => {
+            if json_out {
+                print_json_pretty(&json!({
+                    "value": out.value,
+                    "logs": out.logs,
+                    "duration_ms": out.duration_ms,
+                }));
+            } else {
+                for line in &out.logs {
+                    println!("{line}");
+                }
+                if !(out.value.is_null() && !out.logs.is_empty()) {
+                    match &out.value {
+                        Value::String(s) => println!("{s}"),
+                        other => print_json_pretty(other),
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{subcmd}: {} ({})", error.message, error.code);
+            ExitCode::FAILURE
+        }
+    }
+}
 
+#[cfg(all(unix, feature = "script"))]
+fn run_script_cli(args: RunArgs) -> ExitCode {
+    if let Err(msg) = args.validate() {
+        eprintln!("orbit run: {msg}");
+        return ExitCode::from(2);
+    }
+    let (source, session, reset, timeout_ms, json) = args.into_parts();
     let code = match source {
         RunSource::Eval(code) => code,
         RunSource::File(path) => match std::fs::read_to_string(&path) {
@@ -735,83 +762,26 @@ fn run_script_cli(args: &[&str]) -> ExitCode {
             buf
         }
     };
-
-    let socket = match socket() {
-        Ok(socket) => socket,
-        Err(code) => return code,
-    };
-    let req = ScriptRequest {
-        code,
-        session: session.clone(),
-        reset,
-        timeout_ms: timeout_ms.clamp(100, MAX_TIMEOUT_MS),
-        cancel: None,
-    };
-    let outcome = match session {
-        Some(id) => session_host::run_in_session(&socket, &id, req),
-        None => Client::connect(&socket, "orbit run", env!("CARGO_PKG_VERSION"))
-            .and_then(|client| SessionManager::new().run(Arc::new(client), req)),
-    };
-    match outcome {
-        Ok(out) => {
-            if json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "value": out.value,
-                        "logs": out.logs,
-                        "duration_ms": out.duration_ms,
-                    }))
-                    .unwrap_or_default()
-                );
-            } else {
-                for line in &out.logs {
-                    println!("{line}");
-                }
-                if !(out.value.is_null() && !out.logs.is_empty()) {
-                    match &out.value {
-                        Value::String(s) => println!("{s}"),
-                        other => println!(
-                            "{}",
-                            serde_json::to_string_pretty(other).unwrap_or_default()
-                        ),
-                    }
-                }
-            }
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("orbit run: {} ({})", error.message, error.code);
-            ExitCode::FAILURE
-        }
-    }
+    exec_script_request("orbit run", code, session, reset, timeout_ms, json)
 }
 
 #[cfg(not(all(unix, feature = "script")))]
-fn run_script_cli(args: &[&str]) -> ExitCode {
-    if matches!(parse_run_args(args), Ok(RunCommand::Help)) {
-        println!("{RUN_USAGE}");
-        return ExitCode::SUCCESS;
-    }
+fn run_script_cli(_args: RunArgs) -> ExitCode {
     eprintln!("orbit run: script support is not enabled in this build");
     ExitCode::FAILURE
 }
 
 #[cfg(all(unix, feature = "script"))]
-fn run_session_cli(args: &[&str]) -> ExitCode {
-    let command = match parse_session_args(args) {
-        Ok(cmd) => cmd,
-        Err(message) => {
-            eprintln!("orbit session: {message}\n\n{SESSION_USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-    match command {
-        SessionCommand::Help => {
-            println!("{SESSION_USAGE}");
+fn run_session_cli(args: SessionArgs) -> ExitCode {
+    match args.sub {
+        None => {
+            let mut cmd = Cli::command();
+            if let Some(sub) = cmd.find_subcommand_mut("session") {
+                let _ = sub.print_help();
+            }
             ExitCode::SUCCESS
         }
-        SessionCommand::List { json: json_out } => {
+        Some(SessionSub::List { json: json_out }) => {
             let socket = match socket() {
                 Ok(socket) => socket,
                 Err(code) => return code,
@@ -829,10 +799,7 @@ fn run_session_cli(args: &[&str]) -> ExitCode {
                         })
                     })
                     .collect();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&items).unwrap_or_default()
-                );
+                print_json_pretty(&Value::Array(items));
             } else if sessions.is_empty() {
                 println!("No active script sessions.");
             } else {
@@ -843,7 +810,7 @@ fn run_session_cli(args: &[&str]) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        SessionCommand::Close { id } => {
+        Some(SessionSub::Close { id }) => {
             let socket = match socket() {
                 Ok(socket) => socket,
                 Err(code) => return code,
@@ -860,11 +827,7 @@ fn run_session_cli(args: &[&str]) -> ExitCode {
 }
 
 #[cfg(not(all(unix, feature = "script")))]
-fn run_session_cli(args: &[&str]) -> ExitCode {
-    if matches!(parse_session_args(args), Ok(SessionCommand::Help)) {
-        println!("{SESSION_USAGE}");
-        return ExitCode::SUCCESS;
-    }
+fn run_session_cli(_args: SessionArgs) -> ExitCode {
     eprintln!("orbit session: script support is not enabled in this build");
     ExitCode::FAILURE
 }
@@ -890,50 +853,39 @@ fn run_session_host(_id: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn next_flag_value<'a>(
+fn resolve_clients<T: Copy + PartialEq>(
     subcmd: &str,
-    args: &[&'a str],
-    index: &mut usize,
-    flag: &str,
-    missing_desc: &str,
-) -> Result<&'a str, ExitCode> {
-    let Some(val) = args.get(*index + 1) else {
-        eprintln!("orbit {subcmd}: {flag} requires {missing_desc}");
-        return Err(ExitCode::from(2));
-    };
-    *index += 2;
-    Ok(*val)
-}
-
-fn push_unique<T: Copy + PartialEq>(out: &mut Vec<T>, item: T) {
-    if !out.contains(&item) {
-        out.push(item);
-    }
-}
-
-fn parse_client_list<T: Copy + PartialEq>(
-    subcmd: &str,
-    raw: &str,
+    raw: &[String],
     all: &[T],
     parse_one: fn(&str) -> Result<T, String>,
-    out: &mut Vec<T>,
-) -> Result<(), ExitCode> {
-    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+) -> Result<Vec<T>, ExitCode> {
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<T>, item: T| {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    };
+    for part in raw
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if part.eq_ignore_ascii_case("all") {
             for &c in all {
-                push_unique(out, c);
+                push(&mut out, c);
             }
-            continue;
-        }
-        match parse_one(part) {
-            Ok(c) => push_unique(out, c),
-            Err(err) => {
-                eprintln!("orbit {subcmd}: {err}");
-                return Err(ExitCode::from(2));
+        } else {
+            match parse_one(part) {
+                Ok(c) => push(&mut out, c),
+                Err(err) => {
+                    eprintln!("orbit {subcmd}: {err}");
+                    return Err(ExitCode::from(2));
+                }
             }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 fn require_home(subcmd: &str) -> Result<std::path::PathBuf, ExitCode> {
@@ -953,65 +905,20 @@ fn print_json_pretty(value: &Value) {
 }
 
 #[cfg(unix)]
+#[derive(Args, Debug, Clone)]
 struct InstallCliArgs {
+    #[arg(long)]
     source: Option<std::path::PathBuf>,
+    #[arg(long = "path")]
     dest: Option<std::path::PathBuf>,
+    #[arg(long)]
     uninstall: bool,
+    #[arg(long = "json")]
     json_out: bool,
 }
 
 #[cfg(unix)]
-fn parse_install_cli_args(args: &[&str]) -> Result<Option<InstallCliArgs>, ExitCode> {
-    let mut opts = InstallCliArgs {
-        source: None,
-        dest: None,
-        uninstall: false,
-        json_out: false,
-    };
-    let mut i = 0;
-    while i < args.len() {
-        match args[i] {
-            "--help" | "-h" => {
-                println!(
-                    "Usage: orbit install-cli [--path <dest>] [--source <bin>] [--uninstall] [--json]"
-                );
-                return Ok(None);
-            }
-            "--uninstall" => {
-                opts.uninstall = true;
-                i += 1;
-            }
-            "--json" => {
-                opts.json_out = true;
-                i += 1;
-            }
-            "--path" => {
-                let val =
-                    next_flag_value("install-cli", args, &mut i, "--path", "a destination path")?;
-                opts.dest = Some(std::path::PathBuf::from(val));
-            }
-            "--source" => {
-                let val =
-                    next_flag_value("install-cli", args, &mut i, "--source", "a binary path")?;
-                opts.source = Some(std::path::PathBuf::from(val));
-            }
-            other => {
-                eprintln!("orbit install-cli: unknown option {other}");
-                return Err(ExitCode::from(2));
-            }
-        }
-    }
-    Ok(Some(opts))
-}
-
-#[cfg(unix)]
-fn run_install_cli(args: &[&str]) -> ExitCode {
-    let opts = match parse_install_cli_args(args) {
-        Ok(Some(opts)) => opts,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(code) => return code,
-    };
-
+fn run_install_cli(opts: InstallCliArgs) -> ExitCode {
     let result = if opts.uninstall {
         install::uninstall_cli(opts.dest.as_deref())
     } else {
@@ -1043,81 +950,24 @@ fn run_install_cli(args: &[&str]) -> ExitCode {
 }
 
 #[cfg(unix)]
+#[derive(Args, Debug, Clone)]
 struct SetupMcpArgs {
-    clients: Vec<setup::McpClient>,
+    #[arg(long = "client", value_delimiter = ',')]
+    clients: Vec<String>,
+    #[arg(long)]
     command: Option<String>,
-    mode: mcp::McpMode,
+    #[arg(long, conflicts_with_all = ["micro", "full"])]
+    slim: bool,
+    #[arg(long, conflicts_with_all = ["slim", "full"])]
+    micro: bool,
+    #[arg(long, conflicts_with_all = ["slim", "micro"])]
+    full: bool,
+    #[arg(long)]
     dry_run: bool,
+    #[arg(long)]
     uninstall: bool,
+    #[arg(long = "json")]
     json_out: bool,
-}
-
-#[cfg(unix)]
-fn parse_setup_mcp_args(args: &[&str]) -> Result<Option<SetupMcpArgs>, ExitCode> {
-    let mut opts = SetupMcpArgs {
-        clients: Vec::new(),
-        command: None,
-        mode: mcp::McpMode::Slim,
-        dry_run: false,
-        uninstall: false,
-        json_out: false,
-    };
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i] {
-            "--help" | "-h" => {
-                println!(
-                    "Usage: orbit setup-mcp [--client <name>] [--command <path>] [--slim | --micro | --full] [--dry-run] [--uninstall] [--json]"
-                );
-                return Ok(None);
-            }
-            "--slim" => {
-                opts.mode = mcp::McpMode::Slim;
-                i += 1;
-            }
-            "--micro" => {
-                opts.mode = mcp::McpMode::Micro;
-                i += 1;
-            }
-            "--full" => {
-                opts.mode = mcp::McpMode::Full;
-                i += 1;
-            }
-            "--dry-run" => {
-                opts.dry_run = true;
-                i += 1;
-            }
-            "--uninstall" => {
-                opts.uninstall = true;
-                i += 1;
-            }
-            "--json" => {
-                opts.json_out = true;
-                i += 1;
-            }
-            "--command" => {
-                let val = next_flag_value("setup-mcp", args, &mut i, "--command", "a path")?;
-                opts.command = Some(val.to_string());
-            }
-            "--client" => {
-                let val = next_flag_value("setup-mcp", args, &mut i, "--client", "a client name")?;
-                parse_client_list(
-                    "setup-mcp",
-                    val,
-                    setup::McpClient::ALL,
-                    setup::McpClient::parse,
-                    &mut opts.clients,
-                )?;
-            }
-            other => {
-                eprintln!("orbit setup-mcp: unknown option {other}");
-                return Err(ExitCode::from(2));
-            }
-        }
-    }
-
-    Ok(Some(opts))
 }
 
 #[cfg(unix)]
@@ -1141,19 +991,28 @@ fn print_setup_mcp_outcomes(items: &[setup::SetupOutcome], json_out: bool) {
 }
 
 #[cfg(unix)]
-fn run_setup_mcp(args: &[&str]) -> ExitCode {
-    let opts = match parse_setup_mcp_args(args) {
-        Ok(Some(opts)) => opts,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(code) => return code,
+fn run_setup_mcp(opts: SetupMcpArgs) -> ExitCode {
+    let Ok(clients) = resolve_clients(
+        "setup-mcp",
+        &opts.clients,
+        setup::McpClient::ALL,
+        setup::McpClient::parse,
+    ) else {
+        return ExitCode::from(2);
     };
-
+    let mode = if opts.micro {
+        mcp::McpMode::Micro
+    } else if opts.full {
+        mcp::McpMode::Full
+    } else {
+        mcp::McpMode::Slim
+    };
     let Ok(home) = require_home("setup-mcp") else {
         return ExitCode::FAILURE;
     };
 
     let outcome = if opts.uninstall {
-        setup::uninstall_clients(&home, &opts.clients, opts.dry_run)
+        setup::uninstall_clients(&home, &clients, opts.dry_run)
     } else {
         let cmd = match opts.command {
             Some(c) => c,
@@ -1165,7 +1024,7 @@ fn run_setup_mcp(args: &[&str]) -> ExitCode {
                 }
             },
         };
-        setup::setup_clients_with_mode(&home, &opts.clients, &cmd, opts.dry_run, opts.mode)
+        setup::setup_clients_with_mode(&home, &clients, &cmd, opts.dry_run, mode)
     };
 
     match outcome {
@@ -1180,163 +1039,157 @@ fn run_setup_mcp(args: &[&str]) -> ExitCode {
     }
 }
 
-const SKILL_USAGE: &str = "\
-orbit skill - Print built-in SKILL.md or manage compiled local skills
-
-Usage:
-  orbit skill [--json]
-  orbit skill save <name> (-e <code> | <file>) [--description <d>] [--domains <d1,d2>] [--json]
-  orbit skill list [--json]
-  orbit skill run <name> [--args <json>] [--session <id>] [--timeout-ms <ms>] [--json]
-  orbit skill rm <name> [--json]";
-
-fn run_skill_cli(args: &[&str]) -> ExitCode {
-    match args.first().copied() {
-        Some("save") => return run_skill_save_cli(&args[1..]),
-        Some("list") => return run_skill_list_cli(&args[1..]),
-        Some("run") => return run_skill_run_cli(&args[1..]),
-        Some("rm") => return run_skill_rm_cli(&args[1..]),
-        _ => {}
-    }
-
-    let mut json_out = false;
-    for &arg in args {
-        match arg {
-            "--help" | "-h" => {
-                println!("{SKILL_USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            "--json" => json_out = true,
-            other => {
-                eprintln!("orbit skill: unknown option {other}");
-                return ExitCode::from(2);
-            }
-        }
-    }
-    let md = skill::skill_markdown();
-    if json_out {
-        print_json_pretty(&serde_json::json!({
-            "name": skill::SKILL_DIR_NAME,
-            "version": env!("CARGO_PKG_VERSION"),
-            "content": md,
-        }));
-    } else {
-        print!("{md}");
-    }
-    ExitCode::SUCCESS
+#[derive(Args, Debug, Clone)]
+struct SkillCliArgs {
+    #[arg(long)]
+    json: bool,
+    #[command(subcommand)]
+    sub: Option<SkillSub>,
 }
 
-struct SkillSaveArgs {
+#[derive(Subcommand, Debug, Clone)]
+enum SkillSub {
+    /// Save a compiled local skill
+    Save(SkillSaveCliArgs),
+    /// List saved local skills
+    List {
+        #[arg(long = "json")]
+        json_out: bool,
+    },
+    /// Run a saved local skill
+    Run(SkillRunCliArgs),
+    /// Remove a saved local skill
+    Rm {
+        name: String,
+        #[arg(long = "json")]
+        json_out: bool,
+    },
+}
+
+#[derive(Parser, Debug, Clone)]
+struct SkillSaveCliArgs {
     name: String,
+    #[arg(
+        short = 'e',
+        long = "eval",
+        value_name = "CODE",
+        conflicts_with = "file"
+    )]
     code: Option<String>,
     file: Option<String>,
+    #[arg(long, default_value = "")]
     description: String,
+    #[arg(long = "domains", value_delimiter = ',')]
     domains: Vec<String>,
+    #[arg(long = "json")]
     json_out: bool,
 }
 
-fn parse_skill_save_args(args: &[&str]) -> Result<Option<SkillSaveArgs>, ExitCode> {
-    let mut name: Option<String> = None;
-    let mut code: Option<String> = None;
-    let mut file: Option<String> = None;
-    let mut description = String::new();
-    let mut domains: Vec<String> = Vec::new();
-    let mut json_out = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i] {
-            "--help" | "-h" => {
-                println!("{SKILL_USAGE}");
-                return Ok(None);
-            }
-            "-e" | "--eval" => {
-                let flag = args[i];
-                let val = next_flag_value("skill save", args, &mut i, flag, "JavaScript code")?;
-                code = Some(val.to_string());
-            }
-            "--description" => {
-                let val =
-                    next_flag_value("skill save", args, &mut i, "--description", "a description")?;
-                description = val.to_string();
-            }
-            "--domains" => {
-                let val = next_flag_value(
-                    "skill save",
-                    args,
-                    &mut i,
-                    "--domains",
-                    "comma-separated domains",
-                )?;
-                domains = val
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-            }
-            "--json" => {
-                json_out = true;
-                i += 1;
-            }
-            other if other.starts_with('-') => {
-                eprintln!("orbit skill save: unknown option {other}");
-                return Err(ExitCode::from(2));
-            }
-            pos => {
-                if name.is_none() {
-                    name = Some(pos.to_string());
-                } else if file.is_none() {
-                    file = Some(pos.to_string());
-                } else {
-                    eprintln!("orbit skill save: unexpected argument {pos}");
-                    return Err(ExitCode::from(2));
-                }
-                i += 1;
-            }
-        }
-    }
-    let Some(name) = name else {
-        eprintln!("orbit skill save: missing <name>");
-        return Err(ExitCode::from(2));
-    };
-    if code.is_some() && file.is_some() {
-        eprintln!("orbit skill save: pass either -e <code> or <file>, not both");
-        return Err(ExitCode::from(2));
-    }
-    if code.is_none() && file.is_none() {
-        eprintln!("orbit skill save: missing -e <code> or <file>");
-        return Err(ExitCode::from(2));
-    }
-    Ok(Some(SkillSaveArgs {
-        name,
-        code,
-        file,
-        description,
-        domains,
-        json_out,
-    }))
+#[derive(Parser, Debug, Clone)]
+struct SkillRunCliArgs {
+    name: String,
+    #[arg(long = "args", default_value = "{}")]
+    args_raw: String,
+    #[arg(long)]
+    session: Option<String>,
+    #[arg(long, default_value_t = DEFAULT_CLI_TIMEOUT_MS)]
+    timeout_ms: u64,
+    #[arg(long = "json")]
+    json_out: bool,
 }
 
-fn run_skill_save_cli(args: &[&str]) -> ExitCode {
-    let opts = match parse_skill_save_args(args) {
-        Ok(Some(opts)) => opts,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(code) => return code,
-    };
-    let source = if let Some(code) = opts.code {
-        code
-    } else if let Some(path) = opts.file {
-        match std::fs::read_to_string(&path) {
+#[cfg(test)]
+struct SkillRunArgs {
+    name: String,
+    args_json: Value,
+    session: Option<String>,
+    timeout_ms: u64,
+    json_out: bool,
+}
+
+#[cfg(test)]
+fn parse_skill_save_args(args: &[&str]) -> Result<Option<SkillSaveCliArgs>, ExitCode> {
+    match SkillSaveCliArgs::try_parse_from(std::iter::once("save").chain(args.iter().copied())) {
+        Ok(mut a) => {
+            if a.code.is_none() && a.file.is_none() {
+                return Err(ExitCode::from(2));
+            }
+            a.domains = a
+                .domains
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            Ok(Some(a))
+        }
+        Err(e) if e.kind() == ErrorKind::DisplayHelp => Ok(None),
+        Err(_) => Err(ExitCode::from(2)),
+    }
+}
+
+#[cfg(test)]
+fn parse_skill_run_args(args: &[&str]) -> Result<Option<SkillRunArgs>, ExitCode> {
+    match SkillRunCliArgs::try_parse_from(std::iter::once("run").chain(args.iter().copied())) {
+        Ok(a) => {
+            let args_json = serde_json::from_str(&a.args_raw).map_err(|_| ExitCode::from(2))?;
+            Ok(Some(SkillRunArgs {
+                name: a.name,
+                args_json,
+                session: a.session,
+                timeout_ms: a.timeout_ms,
+                json_out: a.json_out,
+            }))
+        }
+        Err(e) if e.kind() == ErrorKind::DisplayHelp => Ok(None),
+        Err(_) => Err(ExitCode::from(2)),
+    }
+}
+
+fn run_skill_cli(args: SkillCliArgs) -> ExitCode {
+    match args.sub {
+        Some(SkillSub::Save(opts)) => run_skill_save_cli(opts),
+        Some(SkillSub::List { json_out }) => run_skill_list_cli(json_out),
+        Some(SkillSub::Run(opts)) => run_skill_run_cli(opts),
+        Some(SkillSub::Rm { name, json_out }) => run_skill_rm_cli(&name, json_out),
+        None => {
+            let md = skill::skill_markdown();
+            if args.json {
+                print_json_pretty(&json!({
+                    "name": skill::SKILL_DIR_NAME,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "content": md,
+                }));
+            } else {
+                print!("{md}");
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_skill_save_cli(opts: SkillSaveCliArgs) -> ExitCode {
+    let source = match (opts.code, opts.file) {
+        (Some(code), _) => code,
+        (None, Some(path)) => match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("orbit skill save: could not read {path:?}: {err}");
                 return ExitCode::FAILURE;
             }
+        },
+        (None, None) => {
+            eprintln!("orbit skill save: missing -e <code> or <file>");
+            return ExitCode::from(2);
         }
-    } else {
-        unreachable!();
     };
+    let domains: Vec<String> = opts
+        .domains
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
-    match skills_store::save_skill(&opts.name, &source, &opts.description, &opts.domains) {
+    match skills_store::save_skill(&opts.name, &source, &opts.description, &domains) {
         Ok(entry) => {
             if opts.json_out {
                 print_json_pretty(&entry.to_json());
@@ -1352,21 +1205,7 @@ fn run_skill_save_cli(args: &[&str]) -> ExitCode {
     }
 }
 
-fn run_skill_list_cli(args: &[&str]) -> ExitCode {
-    let mut json_out = false;
-    for &arg in args {
-        match arg {
-            "--help" | "-h" => {
-                println!("{SKILL_USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            "--json" => json_out = true,
-            other => {
-                eprintln!("orbit skill list: unknown option {other}");
-                return ExitCode::from(2);
-            }
-        }
-    }
+fn run_skill_list_cli(json_out: bool) -> ExitCode {
     match skills_store::list_skills() {
         Ok(entries) => {
             if json_out {
@@ -1397,90 +1236,14 @@ fn run_skill_list_cli(args: &[&str]) -> ExitCode {
     }
 }
 
-struct SkillRunArgs {
-    name: String,
-    args_json: Value,
-    session: Option<String>,
-    timeout_ms: u64,
-    json_out: bool,
-}
-
-fn parse_skill_run_args(args: &[&str]) -> Result<Option<SkillRunArgs>, ExitCode> {
-    let mut name: Option<String> = None;
-    let mut args_json = json!({});
-    let mut session: Option<String> = None;
-    let mut timeout_ms = DEFAULT_CLI_TIMEOUT_MS;
-    let mut json_out = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i] {
-            "--help" | "-h" => {
-                println!("{SKILL_USAGE}");
-                return Ok(None);
-            }
-            "--args" => {
-                let raw = next_flag_value("skill run", args, &mut i, "--args", "a JSON value")?;
-                args_json = match serde_json::from_str(raw) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        eprintln!("orbit skill run: invalid --args JSON: {err}");
-                        return Err(ExitCode::from(2));
-                    }
-                };
-            }
-            "--session" => {
-                let val = next_flag_value("skill run", args, &mut i, "--session", "a session id")?;
-                session = Some(val.to_string());
-            }
-            "--timeout-ms" => {
-                let raw =
-                    next_flag_value("skill run", args, &mut i, "--timeout-ms", "milliseconds")?;
-                timeout_ms = match raw.parse::<u64>() {
-                    Ok(v) => v,
-                    Err(_) => {
-                        eprintln!("orbit skill run: invalid --timeout-ms {raw:?}");
-                        return Err(ExitCode::from(2));
-                    }
-                };
-            }
-            "--json" => {
-                json_out = true;
-                i += 1;
-            }
-            other if other.starts_with('-') => {
-                eprintln!("orbit skill run: unknown option {other}");
-                return Err(ExitCode::from(2));
-            }
-            pos => {
-                if name.is_none() {
-                    name = Some(pos.to_string());
-                    i += 1;
-                } else {
-                    eprintln!("orbit skill run: unexpected argument {pos}");
-                    return Err(ExitCode::from(2));
-                }
-            }
-        }
-    }
-    let Some(name) = name else {
-        eprintln!("orbit skill run: missing <name>");
-        return Err(ExitCode::from(2));
-    };
-    Ok(Some(SkillRunArgs {
-        name,
-        args_json,
-        session,
-        timeout_ms,
-        json_out,
-    }))
-}
-
 #[cfg(all(unix, feature = "script"))]
-fn run_skill_run_cli(args: &[&str]) -> ExitCode {
-    let opts = match parse_skill_run_args(args) {
-        Ok(Some(opts)) => opts,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(code) => return code,
+fn run_skill_run_cli(opts: SkillRunCliArgs) -> ExitCode {
+    let args_json: Value = match serde_json::from_str(&opts.args_raw) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("orbit skill run: invalid --args JSON: {err}");
+            return ExitCode::from(2);
+        }
     };
     if let Err(err) = skills_store::load_skill(&opts.name) {
         eprintln!("orbit skill run: {err}");
@@ -1489,97 +1252,26 @@ fn run_skill_run_cli(args: &[&str]) -> ExitCode {
     let code = format!(
         "return await orbit.skill({}, {});",
         serde_json::to_string(&opts.name).unwrap_or_default(),
-        serde_json::to_string(&opts.args_json).unwrap_or_else(|_| "{}".to_string()),
+        serde_json::to_string(&args_json).unwrap_or_else(|_| "{}".to_string()),
     );
-    let socket = match socket() {
-        Ok(socket) => socket,
-        Err(code) => return code,
-    };
-    let req = ScriptRequest {
+    exec_script_request(
+        "orbit skill run",
         code,
-        session: opts.session.clone(),
-        reset: false,
-        timeout_ms: opts.timeout_ms.clamp(100, MAX_TIMEOUT_MS),
-        cancel: None,
-    };
-    let outcome = match opts.session {
-        Some(id) => session_host::run_in_session(&socket, &id, req),
-        None => Client::connect(&socket, "orbit skill run", env!("CARGO_PKG_VERSION"))
-            .and_then(|client| SessionManager::new().run(Arc::new(client), req)),
-    };
-    match outcome {
-        Ok(out) => {
-            if opts.json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "value": out.value,
-                        "logs": out.logs,
-                        "duration_ms": out.duration_ms,
-                    }))
-                    .unwrap_or_default()
-                );
-            } else {
-                for line in &out.logs {
-                    println!("{line}");
-                }
-                if !(out.value.is_null() && !out.logs.is_empty()) {
-                    match &out.value {
-                        Value::String(s) => println!("{s}"),
-                        other => println!(
-                            "{}",
-                            serde_json::to_string_pretty(other).unwrap_or_default()
-                        ),
-                    }
-                }
-            }
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("orbit skill run: {} ({})", error.message, error.code);
-            ExitCode::FAILURE
-        }
-    }
+        opts.session,
+        false,
+        opts.timeout_ms,
+        opts.json_out,
+    )
 }
 
 #[cfg(not(all(unix, feature = "script")))]
-fn run_skill_run_cli(args: &[&str]) -> ExitCode {
-    if matches!(parse_skill_run_args(args), Ok(None)) {
-        return ExitCode::SUCCESS;
-    }
+fn run_skill_run_cli(_opts: SkillRunCliArgs) -> ExitCode {
     eprintln!("orbit skill run: script support is not enabled in this build");
     ExitCode::FAILURE
 }
 
-fn run_skill_rm_cli(args: &[&str]) -> ExitCode {
-    let mut name: Option<String> = None;
-    let mut json_out = false;
-    for &arg in args {
-        match arg {
-            "--help" | "-h" => {
-                println!("{SKILL_USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            "--json" => json_out = true,
-            other if other.starts_with('-') => {
-                eprintln!("orbit skill rm: unknown option {other}");
-                return ExitCode::from(2);
-            }
-            pos => {
-                if name.is_none() {
-                    name = Some(pos.to_string());
-                } else {
-                    eprintln!("orbit skill rm: unexpected argument {pos}");
-                    return ExitCode::from(2);
-                }
-            }
-        }
-    }
-    let Some(name) = name else {
-        eprintln!("orbit skill rm: missing <name>");
-        return ExitCode::from(2);
-    };
-    match skills_store::remove_skill(&name) {
+fn run_skill_rm_cli(name: &str, json_out: bool) -> ExitCode {
+    match skills_store::remove_skill(name) {
         Ok(removed) => {
             if json_out {
                 print_json_pretty(&json!({ "name": name, "removed": removed }));
@@ -1601,100 +1293,19 @@ fn run_skill_rm_cli(args: &[&str]) -> ExitCode {
     }
 }
 
-const RECORD_USAGE: &str = "\
-orbit record - Record GUI browser interactions into a local QuickJS skill
-
-Usage:
-  orbit record <name> [--url <url>] [--description <desc>] [--tab <id>] [--duration-ms <ms>] [--json]
-
-Options:
-  --url <url>                Open this URL before recording
-  --description <desc>       Skill description stored in metadata
-  --tab <id>                 Attach to an existing tab id (e.g. w1-t1 or t1)
-  --duration-ms <ms>         Record for a fixed duration instead of waiting for Enter
-  --json                     Print JSON summary after saving";
-
+#[derive(Args, Debug, Clone)]
 struct RecordArgs {
     name: String,
+    #[arg(long)]
     url: Option<String>,
+    #[arg(long, default_value = "")]
     description: String,
+    #[arg(long)]
     tab: Option<String>,
+    #[arg(long)]
     duration_ms: Option<u64>,
+    #[arg(long = "json")]
     json_out: bool,
-}
-
-fn parse_record_args(args: &[&str]) -> Result<Option<RecordArgs>, ExitCode> {
-    let mut name: Option<String> = None;
-    let mut url: Option<String> = None;
-    let mut description = String::new();
-    let mut tab: Option<String> = None;
-    let mut duration_ms: Option<u64> = None;
-    let mut json_out = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i] {
-            "--help" | "-h" => {
-                println!("{RECORD_USAGE}");
-                return Ok(None);
-            }
-            "--url" => {
-                let val = next_flag_value("record", args, &mut i, "--url", "a URL")?;
-                url = Some(val.to_string());
-            }
-            "--description" => {
-                let val =
-                    next_flag_value("record", args, &mut i, "--description", "a description")?;
-                description = val.to_string();
-            }
-            "--tab" => {
-                let val = next_flag_value("record", args, &mut i, "--tab", "a tab id")?;
-                tab = Some(val.to_string());
-            }
-            "--duration-ms" => {
-                let raw = next_flag_value("record", args, &mut i, "--duration-ms", "milliseconds")?;
-                let parsed = raw.parse::<u64>().map_err(|_| {
-                    eprintln!("orbit record: invalid --duration-ms {raw:?}");
-                    ExitCode::from(2)
-                })?;
-                duration_ms = Some(parsed);
-            }
-            "--json" => {
-                json_out = true;
-                i += 1;
-            }
-            other if other.starts_with('-') => {
-                eprintln!("orbit record: unknown option {other}");
-                return Err(ExitCode::from(2));
-            }
-            pos => {
-                if name.is_none() {
-                    name = Some(pos.to_string());
-                    i += 1;
-                } else {
-                    eprintln!("orbit record: unexpected argument {pos}");
-                    return Err(ExitCode::from(2));
-                }
-            }
-        }
-    }
-
-    let Some(name) = name else {
-        eprintln!("orbit record: missing <name>\n\n{RECORD_USAGE}");
-        return Err(ExitCode::from(2));
-    };
-    if let Err(err) = skills_store::validate_skill_name(&name) {
-        eprintln!("orbit record: {err}");
-        return Err(ExitCode::from(2));
-    }
-    Ok(Some(RecordArgs {
-        name,
-        url,
-        description,
-        tab,
-        duration_ms,
-        json_out,
-    }))
 }
 
 fn extract_tab_id_from_value(res: &Value) -> Option<String> {
@@ -1761,12 +1372,11 @@ fn extract_eval_value(res: &Value) -> Value {
 }
 
 #[cfg(unix)]
-fn run_record_cli(args: &[&str]) -> ExitCode {
-    let opts = match parse_record_args(args) {
-        Ok(Some(opts)) => opts,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(code) => return code,
-    };
+fn run_record_cli(opts: RecordArgs) -> ExitCode {
+    if let Err(err) = skills_store::validate_skill_name(&opts.name) {
+        eprintln!("orbit record: {err}");
+        return ExitCode::from(2);
+    }
 
     let socket = match socket() {
         Ok(socket) => socket,
@@ -1907,62 +1517,46 @@ fn run_record_cli(args: &[&str]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-struct InstallSkillArgs {
+#[derive(Parser, Debug, Clone)]
+struct InstallSkillCliArgs {
+    #[arg(long)]
     dir: Option<std::path::PathBuf>,
-    clients: Vec<skill::SkillClient>,
+    #[arg(long = "client", value_delimiter = ',')]
+    clients: Vec<String>,
+    #[arg(long)]
     uninstall: bool,
+    #[arg(long = "json")]
     json_out: bool,
 }
 
-fn parse_install_skill_args(args: &[&str]) -> Result<Option<InstallSkillArgs>, ExitCode> {
-    let mut opts = InstallSkillArgs {
-        dir: None,
-        clients: Vec::new(),
-        uninstall: false,
-        json_out: false,
-    };
-    let mut i = 0;
+type InstallSkillArgs = InstallSkillCliArgs;
 
-    while i < args.len() {
-        match args[i] {
-            "--help" | "-h" => {
-                println!(
-                    "Usage: orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]"
-                );
-                return Ok(None);
-            }
-            "--uninstall" => {
-                opts.uninstall = true;
-                i += 1;
-            }
-            "--json" => {
-                opts.json_out = true;
-                i += 1;
-            }
-            "--dir" => {
-                let val =
-                    next_flag_value("install-skill", args, &mut i, "--dir", "a directory path")?;
-                opts.dir = Some(std::path::PathBuf::from(val));
-            }
-            "--client" => {
-                let val =
-                    next_flag_value("install-skill", args, &mut i, "--client", "a client name")?;
-                parse_client_list(
-                    "install-skill",
-                    val,
-                    skill::SkillClient::ALL,
-                    skill::SkillClient::parse,
-                    &mut opts.clients,
-                )?;
-            }
-            other => {
-                eprintln!("orbit install-skill: unknown option {other}");
-                return Err(ExitCode::from(2));
-            }
+#[cfg(test)]
+struct ParsedInstallSkillArgs {
+    clients: Vec<skill::SkillClient>,
+    json_out: bool,
+}
+
+#[cfg(test)]
+fn parse_install_skill_args(args: &[&str]) -> Result<Option<ParsedInstallSkillArgs>, ExitCode> {
+    match InstallSkillCliArgs::try_parse_from(
+        std::iter::once("install-skill").chain(args.iter().copied()),
+    ) {
+        Ok(a) => {
+            let clients = resolve_clients(
+                "install-skill",
+                &a.clients,
+                skill::SkillClient::ALL,
+                skill::SkillClient::parse,
+            )?;
+            Ok(Some(ParsedInstallSkillArgs {
+                clients,
+                json_out: a.json_out,
+            }))
         }
+        Err(e) if e.kind() == ErrorKind::DisplayHelp => Ok(None),
+        Err(_) => Err(ExitCode::from(2)),
     }
-
-    Ok(Some(opts))
 }
 
 fn print_install_skill_outcomes(items: &[skill::SkillOutcome], json_out: bool) {
@@ -1981,23 +1575,23 @@ fn print_install_skill_outcomes(items: &[skill::SkillOutcome], json_out: bool) {
     }
 }
 
-fn run_install_skill_cli(args: &[&str]) -> ExitCode {
-    let opts = match parse_install_skill_args(args) {
-        Ok(Some(opts)) => opts,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(code) => return code,
+fn run_install_skill_cli(opts: InstallSkillCliArgs) -> ExitCode {
+    let Ok(clients) = resolve_clients(
+        "install-skill",
+        &opts.clients,
+        skill::SkillClient::ALL,
+        skill::SkillClient::parse,
+    ) else {
+        return ExitCode::from(2);
     };
-
     let Ok(home) = require_home("install-skill") else {
         return ExitCode::FAILURE;
     };
-
     let outcome = if opts.uninstall {
-        skill::uninstall_skill(&home, opts.dir.as_deref(), &opts.clients)
+        skill::uninstall_skill(&home, opts.dir.as_deref(), &clients)
     } else {
-        skill::install_skill(&home, opts.dir.as_deref(), &opts.clients)
+        skill::install_skill(&home, opts.dir.as_deref(), &clients)
     };
-
     match outcome {
         Ok(items) => {
             print_install_skill_outcomes(&items, opts.json_out);
@@ -2011,133 +1605,65 @@ fn run_install_skill_cli(args: &[&str]) -> ExitCode {
 }
 
 #[cfg(unix)]
-fn run_doctor_cli(args: &[&str]) -> ExitCode {
-    let mut json_out = false;
-    for &arg in args {
-        match arg {
-            "--help" | "-h" => {
-                println!("Usage: orbit doctor [--json]");
-                return ExitCode::SUCCESS;
-            }
-            "--json" => json_out = true,
-            other => {
-                eprintln!("orbit doctor: unknown option {other}");
-                return ExitCode::from(2);
-            }
-        }
-    }
+fn run_health_cli(json_out: bool, is_doctor: bool) -> ExitCode {
     let report = doctor::collect_report();
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
-        );
-    } else {
+        print_json_pretty(&report.to_json());
+    } else if is_doctor {
         println!("{}", report.format_doctor());
+    } else {
+        println!("{}", report.format_status());
     }
-    if report.has_failures() {
+    if is_doctor && report.has_failures() {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     }
 }
 
-#[cfg(unix)]
-fn run_status_cli(args: &[&str]) -> ExitCode {
-    let mut json_out = false;
-    for &arg in args {
-        match arg {
-            "--help" | "-h" => {
-                println!("Usage: orbit status [--json]");
-                return ExitCode::SUCCESS;
-            }
-            "--json" => json_out = true,
-            other => {
-                eprintln!("orbit status: unknown option {other}");
+#[derive(Args, Debug, Clone)]
+struct AuditArgs {
+    #[arg(long, default_value_t = 50)]
+    tail: usize,
+    #[arg(long)]
+    since: Option<String>,
+    #[arg(long)]
+    tool: Option<String>,
+    #[arg(long)]
+    path: Option<std::path::PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+fn run_audit_cli(args: AuditArgs) -> ExitCode {
+    let since_ms = match args.since.as_deref() {
+        Some(raw) => match audit::parse_since(raw, audit::now_epoch_ms()) {
+            Ok(ms) => Some(ms),
+            Err(err) => {
+                eprintln!("orbit audit: {err}");
                 return ExitCode::from(2);
             }
-        }
+        },
+        None => None,
+    };
+    if args.tool.as_deref().is_some_and(str::is_empty) {
+        eprintln!("orbit audit: --tool cannot be empty");
+        return ExitCode::from(2);
     }
-    let report = doctor::collect_report();
-    if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
-        );
-    } else {
-        println!("{}", report.format_status());
+    if args
+        .path
+        .as_deref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        eprintln!("orbit audit: --path cannot be empty");
+        return ExitCode::from(2);
     }
-    ExitCode::SUCCESS
-}
-
-enum AuditCommand {
-    Help,
-    Query(audit::AuditQuery),
-}
-
-fn parse_audit_args(args: &[&str]) -> Result<AuditCommand, String> {
-    let mut query = audit::AuditQuery::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i] {
-            "--help" | "-h" => return Ok(AuditCommand::Help),
-            "--json" => {
-                query.json = true;
-                i += 1;
-            }
-            "--tail" => {
-                let raw = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--tail requires a non-negative integer".to_string())?;
-                query.tail = raw.parse::<usize>().map_err(|_| {
-                    format!("invalid --tail {raw:?}; expected a non-negative integer")
-                })?;
-                i += 2;
-            }
-            "--since" => {
-                let raw = args.get(i + 1).ok_or_else(|| {
-                    "--since requires a duration, UTC RFC3339 timestamp, or epoch ms".to_string()
-                })?;
-                query.since_ms = Some(audit::parse_since(raw, audit::now_epoch_ms())?);
-                i += 2;
-            }
-            "--tool" => {
-                let raw = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--tool requires a tool name".to_string())?;
-                if raw.is_empty() {
-                    return Err("--tool cannot be empty".to_string());
-                }
-                query.tool = Some((*raw).to_string());
-                i += 2;
-            }
-            "--path" => {
-                let raw = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--path requires a file path".to_string())?;
-                if raw.is_empty() {
-                    return Err("--path cannot be empty".to_string());
-                }
-                query.path = Some(std::path::PathBuf::from(raw));
-                i += 2;
-            }
-            other => return Err(format!("unknown option {other}")),
-        }
-    }
-    Ok(AuditCommand::Query(query))
-}
-
-fn run_audit_cli(args: &[&str]) -> ExitCode {
-    let query = match parse_audit_args(args) {
-        Ok(AuditCommand::Help) => {
-            println!("{AUDIT_USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Ok(AuditCommand::Query(query)) => query,
-        Err(message) => {
-            eprintln!("orbit audit: {message}\n\n{AUDIT_USAGE}");
-            return ExitCode::from(2);
-        }
+    let query = audit::AuditQuery {
+        tail: args.tail,
+        since_ms,
+        tool: args.tool,
+        path: args.path,
+        json: args.json,
     };
 
     let path = match query.path.clone().or_else(protocol::audit_log_path) {
@@ -2151,10 +1677,7 @@ fn run_audit_cli(args: &[&str]) -> ExitCode {
     match audit::read_entries(&path, &query) {
         Ok(report) => {
             if query.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
-                );
+                print_json_pretty(&report.to_json());
             } else {
                 println!("{}", report.format_text());
             }
