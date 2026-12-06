@@ -11,6 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 
 /// What this build writes.
@@ -29,143 +30,159 @@ pub fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+fn deserialize_lenient_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let Ok(items) = Vec::<Value>::deserialize(deserializer) else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
+}
+
+fn deserialize_lenient_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let v = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
+fn deserialize_current_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let url = String::deserialize(deserializer)?;
+    if url.is_empty() {
+        return Err(serde::de::Error::custom("empty url"));
+    }
+    Ok(crate::extensions::current_address(&url))
+}
+
+fn deserialize_non_empty_opt<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|s| !s.is_empty()))
+}
+
+mod double_option {
+    use super::*;
+    pub fn serialize<S: Serializer>(
+        value: &Option<Option<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(inner) => inner.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Option<String>>, D::Error> {
+        Ok(Some(Option::<String>::deserialize(deserializer)?))
+    }
+}
+
 /// A Today tab.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedTab {
+    #[serde(deserialize_with = "deserialize_current_url")]
     pub url: String,
+    #[serde(default)]
     pub title: String,
     /// What it was renamed to, if it was.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt"
+    )]
     pub name: Option<String>,
     /// When it was last showing, in seconds since the epoch.
+    #[serde(default)]
     pub last_used: u64,
     /// The profile it was in, `Some(None)` being Main. `None` if the file is
     /// older than that, and it takes its space's.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
     pub profile: Option<Option<String>>,
 }
 
 /// A tab that a window points at. Pins and favorites live in the preferences,
 /// so they are named by where they are pinned; tab ids do not outlast a run.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TabRef {
     /// A place in the space's Today list.
     Today(usize),
-    Pin(String),
-    Favorite(String),
+    Pin(#[serde(deserialize_with = "deserialize_current_url")] String),
+    Favorite(#[serde(deserialize_with = "deserialize_current_url")] String),
 }
 
-impl TabRef {
-    fn to_json(&self) -> Value {
-        match self {
-            Self::Today(index) => json!({ "today": index }),
-            Self::Pin(url) => json!({ "pin": url }),
-            Self::Favorite(url) => json!({ "favorite": url }),
-        }
-    }
+fn default_share() -> f32 {
+    0.5
+}
 
-    fn from_json(value: &Value) -> Option<Self> {
-        if let Some(index) = value.get("today").and_then(Value::as_u64) {
-            return Some(Self::Today(index as usize));
-        }
-        // As the pins they point at are read: see `prefs::read_pins`.
-        let current = crate::extensions::current_address;
-        if let Some(url) = value.get("pin").and_then(Value::as_str) {
-            return Some(Self::Pin(current(url)));
-        }
-        let url = value.get("favorite").and_then(Value::as_str)?;
-        Some(Self::Favorite(current(url)))
-    }
+fn deserialize_share<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    Ok(Option::<f64>::deserialize(deserializer)?
+        .map(|n| n as f32)
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.5))
 }
 
 /// Two or more tabs that showed together in a split or multi-pane layout.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedSplit {
     pub left: TabRef,
     pub right: TabRef,
     /// How much of the width the left one had, from 0 to 1.
+    #[serde(default = "default_share", deserialize_with = "deserialize_share")]
     pub share: f32,
     /// Whether the two shared the right one's row in the sidebar.
+    #[serde(default)]
     pub row_is_right: bool,
     /// Multi-pane layout kind (e.g. "cols2", "cols3", "main_stack", "grid2x2").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
     /// Additional panes beyond `left` and `right` in 3- or 4-pane layouts.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_lenient_vec"
+    )]
     pub extra: Vec<TabRef>,
 }
 
-impl SavedSplit {
-    fn to_json(&self) -> Value {
-        let mut saved = json!({
-            "left": self.left.to_json(),
-            "right": self.right.to_json(),
-            "share": self.share,
-            "row_is_right": self.row_is_right,
-        });
-        if let Some(layout) = &self.layout {
-            saved["layout"] = json!(layout);
-        }
-        if !self.extra.is_empty() {
-            saved["extra"] = json!(self.extra.iter().map(TabRef::to_json).collect::<Vec<_>>());
-        }
-        saved
-    }
-
-    fn from_json(value: &Value) -> Option<Self> {
-        Some(Self {
-            left: TabRef::from_json(value.get("left")?)?,
-            right: TabRef::from_json(value.get("right")?)?,
-            share: number(value, "share")
-                .filter(|share| share.is_finite())
-                .unwrap_or(0.5),
-            row_is_right: value.get("row_is_right").and_then(Value::as_bool) == Some(true),
-            layout: value
-                .get("layout")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            extra: list(value, "extra")
-                .iter()
-                .filter_map(TabRef::from_json)
-                .collect(),
-        })
-    }
-}
-
 /// What a window had in one space.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpaceTabs {
     pub space: u64,
     /// Which of its tabs showed together.
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     pub splits: Vec<SavedSplit>,
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     pub today: Vec<SavedTab>,
     /// The tab showing when the window last left the space.
+    #[serde(default, deserialize_with = "deserialize_lenient_opt")]
     pub last_active: Option<TabRef>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum WindowMode {
-    Windowed,
     Maximized,
     Fullscreen,
-}
-
-impl WindowMode {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Windowed => "windowed",
-            Self::Maximized => "maximized",
-            Self::Fullscreen => "fullscreen",
-        }
-    }
-
-    fn from_name(name: Option<&str>) -> Self {
-        match name {
-            Some("maximized") => Self::Maximized,
-            Some("fullscreen") => Self::Fullscreen,
-            _ => Self::Windowed,
-        }
-    }
+    #[default]
+    #[serde(other)]
+    Windowed,
 }
 
 /// A rectangle on the screen, in points.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -183,10 +200,13 @@ impl Rect {
 
 /// Where a window was. gpui gives a window's bounds relative to its display,
 /// so they mean nothing without it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Placement {
+    #[serde(flatten)]
     pub bounds: Rect,
+    #[serde(default)]
     pub mode: WindowMode,
+    #[serde(default, deserialize_with = "deserialize_lenient_opt")]
     pub display: Option<u64>,
 }
 
@@ -202,22 +222,29 @@ pub fn reachable(bounds: &Rect, display: &Rect) -> bool {
     width >= MIN_VISIBLE.0 && height >= MIN_VISIBLE.1
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClosedTab {
+    #[serde(deserialize_with = "deserialize_current_url")]
     pub url: String,
+    #[serde(default)]
     pub title: String,
 }
 
 /// One window, as it was.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedWindow {
+    #[serde(default, deserialize_with = "deserialize_placement_opt")]
     pub placement: Option<Placement>,
     /// The space showing, by id.
+    #[serde(default, deserialize_with = "deserialize_lenient_opt")]
     pub current_space: Option<u64>,
     /// The tab showing.
+    #[serde(default, deserialize_with = "deserialize_lenient_opt")]
     pub active: Option<TabRef>,
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     pub spaces: Vec<SpaceTabs>,
     /// Most recent last, for Cmd-Shift-T.
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     pub closed: Vec<ClosedTab>,
 }
 
@@ -236,18 +263,26 @@ impl SavedWindow {
 }
 
 /// A tab that was dragged out of its window, into a little one of its own.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedLittle {
     pub tab: SavedTab,
+    #[serde(default, deserialize_with = "deserialize_placement_opt")]
     pub placement: Option<Placement>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     /// The last run saved this on its way out, rather than dying mid-run.
+    #[serde(default = "default_true")]
     pub clean_exit: bool,
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     pub windows: Vec<SavedWindow>,
     /// The tabs out in little windows.
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     pub little: Vec<SavedLittle>,
 }
 
@@ -262,168 +297,84 @@ impl Default for Session {
     }
 }
 
-fn number(value: &Value, key: &str) -> Option<f32> {
-    let number = value.get(key)?.as_f64()? as f32;
-    number.is_finite().then_some(number)
-}
-
-fn text(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
-}
-
-fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
-}
-
-fn placement_to_json(placement: &Placement) -> Value {
-    let bounds = &placement.bounds;
-    json!({
-        "x": bounds.x,
-        "y": bounds.y,
-        "width": bounds.width,
-        "height": bounds.height,
-        "mode": placement.mode.name(),
-        "display": placement.display,
-    })
-}
-
-fn placement_from_json(value: &Value) -> Option<Placement> {
-    let bounds = Rect {
-        x: number(value, "x")?,
-        y: number(value, "y")?,
-        width: number(value, "width").filter(|width| *width > 0.)?,
-        height: number(value, "height").filter(|height| *height > 0.)?,
+fn deserialize_placement_opt<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Placement>, D::Error> {
+    let v = Value::deserialize(deserializer)?;
+    let Ok(p) = serde_json::from_value::<Placement>(v) else {
+        return Ok(None);
     };
-    let mode = WindowMode::from_name(value.get("mode").and_then(Value::as_str));
-    let display = value.get("display").and_then(Value::as_u64);
-    Some(Placement {
-        bounds,
-        mode,
-        display,
-    })
+    let b = &p.bounds;
+    let valid = b.x.is_finite()
+        && b.y.is_finite()
+        && b.width.is_finite()
+        && b.height.is_finite()
+        && b.width > 0.
+        && b.height > 0.;
+    Ok(valid.then_some(p))
 }
 
-fn tab_from_json(value: &Value) -> Option<SavedTab> {
-    let url = value.get("url")?.as_str().filter(|url| !url.is_empty())?;
-    Some(SavedTab {
-        // One of the browser's own pages, saved before its id was fixed.
-        url: crate::extensions::current_address(url),
-        title: text(value, "title"),
-        name: Some(text(value, "name")).filter(|name| !name.is_empty()),
-        last_used: value
-            .get("last_used")
-            .and_then(Value::as_u64)
-            .unwrap_or_default(),
-        profile: value
-            .get("profile")
-            .map(|profile| profile.as_str().map(str::to_string)),
-    })
-}
-
-fn tab_to_json(tab: &SavedTab) -> Value {
-    let mut saved = json!({ "url": tab.url, "title": tab.title, "last_used": tab.last_used });
-    if let Some(profile) = &tab.profile {
-        saved["profile"] = json!(profile);
+#[cfg(test)]
+impl SavedSplit {
+    fn to_json(&self) -> Value {
+        json!(self)
     }
-    if let Some(name) = &tab.name {
-        saved["name"] = json!(name);
+    fn from_json(value: &Value) -> Option<Self> {
+        serde_json::from_value(value.clone()).ok()
     }
-    saved
 }
 
-fn space_to_json(space: &SpaceTabs) -> Value {
-    let today: Vec<_> = space.today.iter().map(tab_to_json).collect();
-    json!({
-        "space": space.space,
-        "today": today,
-        "last_active": space.last_active.as_ref().map(TabRef::to_json),
-        "splits": space.splits.iter().map(SavedSplit::to_json).collect::<Vec<_>>(),
-    })
+#[cfg(test)]
+fn placement_from_json(value: &Value) -> Option<Placement> {
+    serde_json::from_value(json!({ "placement": value }))
+        .ok()
+        .and_then(|w: SavedWindow| w.placement)
 }
 
-fn space_from_json(value: &Value) -> Option<SpaceTabs> {
-    Some(SpaceTabs {
-        space: value.get("space")?.as_u64()?,
-        today: list(value, "today")
-            .iter()
-            .filter_map(tab_from_json)
-            .collect(),
-        last_active: value.get("last_active").and_then(TabRef::from_json),
-        splits: list(value, "splits")
-            .iter()
-            .filter_map(SavedSplit::from_json)
-            .collect(),
-    })
-}
-
+#[cfg(test)]
 fn window_to_json(window: &SavedWindow) -> Value {
-    let spaces: Vec<_> = window.spaces.iter().map(space_to_json).collect();
     let kept_from = window.closed.len().saturating_sub(CLOSED_KEPT);
-    let closed: Vec<_> = window.closed[kept_from..]
-        .iter()
-        .map(|tab| json!({ "url": tab.url, "title": tab.title }))
-        .collect();
-    json!({
-        "placement": window.placement.as_ref().map(placement_to_json),
-        "current_space": window.current_space,
-        "active": window.active.as_ref().map(TabRef::to_json),
-        "spaces": spaces,
-        "closed": closed,
-    })
+    let mut w = window.clone();
+    w.closed = w.closed[kept_from..].to_vec();
+    json!(w)
 }
 
+#[cfg(test)]
 fn window_from_json(value: &Value) -> Option<SavedWindow> {
-    value.is_object().then(|| SavedWindow {
-        placement: value.get("placement").and_then(placement_from_json),
-        current_space: value.get("current_space").and_then(Value::as_u64),
-        active: value.get("active").and_then(TabRef::from_json),
-        spaces: list(value, "spaces")
-            .iter()
-            .filter_map(space_from_json)
-            .collect(),
-        closed: list(value, "closed")
-            .iter()
-            .filter_map(|tab| {
-                let saved = tab_from_json(tab)?;
-                Some(ClosedTab {
-                    url: saved.url,
-                    title: saved.title,
-                })
-            })
-            .collect(),
-    })
+    value
+        .is_object()
+        .then(|| serde_json::from_value(value.clone()).ok())
+        .flatten()
 }
 
-fn little_to_json(little: &SavedLittle) -> Value {
-    json!({
-        "tab": tab_to_json(&little.tab),
-        "placement": little.placement.as_ref().map(placement_to_json),
-    })
+#[cfg(test)]
+fn tab_from_json(value: &Value) -> Option<SavedTab> {
+    serde_json::from_value(value.clone()).ok()
 }
 
-fn little_from_json(value: &Value) -> Option<SavedLittle> {
-    Some(SavedLittle {
-        tab: value.get("tab").and_then(tab_from_json)?,
-        placement: value.get("placement").and_then(placement_from_json),
-    })
+#[cfg(test)]
+fn tab_to_json(tab: &SavedTab) -> Value {
+    json!(tab)
 }
 
 /// The session as JSON.
 pub fn to_json(session: &Session) -> Value {
-    let windows: Vec<_> = session.windows.iter().map(window_to_json).collect();
-    let little: Vec<_> = session.little.iter().map(little_to_json).collect();
+    let windows: Vec<SavedWindow> = session
+        .windows
+        .iter()
+        .map(|w| {
+            let kept_from = w.closed.len().saturating_sub(CLOSED_KEPT);
+            SavedWindow {
+                closed: w.closed[kept_from..].to_vec(),
+                ..w.clone()
+            }
+        })
+        .collect();
     json!({
         "version": VERSION,
         "clean_exit": session.clean_exit,
         "windows": windows,
-        "little": little,
+        "little": session.little,
     })
 }
 
@@ -435,20 +386,7 @@ pub fn from_json(value: &Value) -> Session {
     if version.is_some_and(|version| version > VERSION) {
         log::warn!("the session file is from a newer Orbit; restoring what can be read");
     }
-    Session {
-        clean_exit: value
-            .get("clean_exit")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        windows: list(value, "windows")
-            .iter()
-            .filter_map(window_from_json)
-            .collect(),
-        little: list(value, "little")
-            .iter()
-            .filter_map(little_from_json)
-            .collect(),
-    }
+    serde_json::from_value(value.clone()).unwrap_or_default()
 }
 
 fn path() -> Option<PathBuf> {

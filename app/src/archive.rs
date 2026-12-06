@@ -3,50 +3,34 @@
 
 use std::{cell::RefCell, path::PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 /// How many tabs are kept. The oldest go first.
 const KEPT: usize = 5000;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Archived {
     pub url: String,
+    #[serde(default)]
     pub title: String,
     /// In seconds since the epoch.
+    #[serde(default)]
     pub archived_at: u64,
 }
 
-fn entry_from_json(value: &Value) -> Option<Archived> {
-    Some(Archived {
-        url: value.get("url")?.as_str()?.to_string(),
-        title: value
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        archived_at: value
-            .get("archived_at")
-            .and_then(Value::as_u64)
-            .unwrap_or_default(),
-    })
-}
-
 fn from_json(file: &Map<String, Value>) -> Vec<Archived> {
-    let entries = file.get("tabs").and_then(Value::as_array);
-    entries
+    file.get("tabs")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(entry_from_json)
+        .filter_map(|v| serde_json::from_value(v.clone()).ok())
         .collect()
 }
 
 fn to_json(entries: &[Archived]) -> Map<String, Value> {
-    let tabs: Vec<_> = entries
-        .iter()
-        .map(|tab| json!({ "url": tab.url, "title": tab.title, "archived_at": tab.archived_at }))
-        .collect();
     let mut file = Map::new();
-    file.insert("tabs".into(), Value::Array(tabs));
+    file.insert("tabs".into(), json!(entries));
     file
 }
 

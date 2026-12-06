@@ -18,6 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Saves run from several threads and share a temp file name per file.
@@ -412,25 +413,33 @@ pub fn set_little_links(little: bool) {
 }
 
 /// A pinned tab, as kept between launches.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SavedPin {
     pub url: String,
+    #[serde(default)]
     pub title: String,
     /// What it was renamed to, if it was.
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(skip)]
     pub favicon: Option<Arc<gpui::RenderImage>>,
     /// The folder it is in, by the id in this file.
+    #[serde(default)]
     pub folder: Option<u64>,
     /// The profile of a favorite, which has no space to take one from.
+    #[serde(default)]
     pub profile: Option<String>,
 }
 
 /// A folder of pinned tabs, as kept between launches.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SavedFolder {
     pub id: u64,
+    #[serde(default)]
     pub parent: Option<u64>,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub collapsed: bool,
 }
 
@@ -517,37 +526,22 @@ fn text(value: &Value, key: &str) -> Option<String> {
 }
 
 fn read_folders(folders: Option<&Value>) -> Vec<SavedFolder> {
-    let Some(Value::Array(folders)) = folders else {
-        return Vec::new();
-    };
     folders
-        .iter()
-        .filter_map(|folder| {
-            Some(SavedFolder {
-                id: folder.get("id")?.as_u64()?,
-                parent: folder.get("parent").and_then(Value::as_u64),
-                name: text(folder, "name").unwrap_or_else(|| "Folder".into()),
-                collapsed: folder
-                    .get("collapsed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            })
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let mut f: SavedFolder = serde_json::from_value(v.clone()).ok()?;
+            if f.name.is_empty() {
+                f.name = "Folder".into();
+            }
+            Some(f)
         })
         .collect()
 }
 
 fn folders_json(folders: &[SavedFolder]) -> Vec<Value> {
-    folders
-        .iter()
-        .map(|folder| {
-            serde_json::json!({
-                "id": folder.id,
-                "parent": folder.parent,
-                "name": folder.name,
-                "collapsed": folder.collapsed,
-            })
-        })
-        .collect()
+    folders.iter().map(|f| serde_json::json!(f)).collect()
 }
 
 /// A theme as `{"colors": [[hue, saturation], ...], "intensity", "grain"}`.
@@ -759,17 +753,7 @@ fn parse_spaces_only(prefs: &Map<String, Value>, icons: Icons) -> (Vec<SavedSpac
 }
 
 fn pins_json(pins: &[SavedPin]) -> Vec<Value> {
-    pins.iter()
-        .map(|pin| {
-            serde_json::json!({
-                "url": pin.url,
-                "title": pin.title,
-                "name": pin.name,
-                "folder": pin.folder,
-                "profile": pin.profile,
-            })
-        })
-        .collect()
+    pins.iter().map(|pin| serde_json::json!(pin)).collect()
 }
 
 /// Spaces waiting to be written, and the save they are.
