@@ -4081,9 +4081,13 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 name = "orbit-agent"
 version = "0.3.2"
 dependencies = [
+ "base64 0.22.1",
+ "clap",
  "libc",
  "rquickjs",
+ "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -4111,6 +4115,7 @@ dependencies = [
  "ring",
  "rsa",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "unicode-segmentation",
