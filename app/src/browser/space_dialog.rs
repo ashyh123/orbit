@@ -25,8 +25,7 @@ use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, Animation,
     AnimationExt, AnyElement, App, Bounds, BoxShadow, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, SharedString, Subscription, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions,
+    Pixels, SharedString, Subscription, Window, WindowHandle,
 };
 
 use super::{
@@ -321,20 +320,7 @@ impl EventEmitter<Answer> for SpaceDialog {}
 
 /// A space that is only its icon and color, to draw the icon with.
 fn icon_only(icon: &str, theme: &SpaceTheme) -> Space {
-    Space {
-        id: 0,
-        name: String::new(),
-        icon: icon.to_string(),
-        theme: theme.clone(),
-        tabs: Vec::new(),
-        favorites: Vec::new(),
-        last_active: None,
-        pins_collapsed: false,
-        folders: Vec::new(),
-        profile: None,
-        control: None,
-        delivered_unread: false,
-    }
+    Space::new(0, "", icon, theme.clone())
 }
 
 impl SpaceDialog {
@@ -410,15 +396,17 @@ impl SpaceDialog {
         // The dialog has the keyboard, for Enter and Escape, and not the
         // name: that is for whoever presses it, to type in.
         window.focus(&self.focus, cx);
-        let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active()
-                && !this.picking_file
-                && !crate::launch_in_background()
-                && !(this.mode == Mode::New && crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some())
-            {
-                this.close(true, cx);
-            }
-        });
+        let activation = crate::ui::dismiss_on_deactivate(
+            window,
+            cx,
+            |this| {
+                !this.picking_file
+                    && !crate::launch_in_background()
+                    && !(this.mode == Mode::New
+                        && crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some())
+            },
+            |this, cx| this.close(true, cx),
+        );
         self._subscriptions.push(activation);
     }
 
@@ -1767,14 +1755,27 @@ impl Render for SpaceDialog {
         // what else there is to a color, with the way back at both ends.
         let which = self.back;
         let back = (mixing || turn.is_some()).then(|| {
+            let back_header = |id: &'static str, title: &'static str, cx: &mut Context<Self>| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .ml(px(-5.))
+                    .child(Self::tool(id, "chevron-left", true, cx, |this, cx| {
+                        this.turn(false, cx)
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+            };
             if which == Back::Emoji {
                 let rows = self.emoji_rows.len();
                 let list = if rows == 0 {
-                    div()
+                    crate::ui::flex_center()
                         .h(px(EMOJI_LIST))
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .text_sm()
                         .text_color(rgba(colors().text_dim))
                         .child("No emoji by that name")
@@ -1792,26 +1793,7 @@ impl Render for SpaceDialog {
                     .into_any_element()
                 };
                 return side("space-emoji-side", true)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .ml(px(-5.))
-                            .child(Self::tool(
-                                "space-emoji-back",
-                                "chevron-left",
-                                true,
-                                cx,
-                                |this, cx| this.turn(false, cx),
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Emoji"),
-                            ),
-                    )
+                    .child(back_header("space-emoji-back", "Emoji", cx))
                     .child(
                         div()
                             .flex()
@@ -1838,26 +1820,7 @@ impl Render for SpaceDialog {
                 (rgb(0x111111), rgb(0xffffff))
             };
             side("space-mixing", true)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .ml(px(-5.))
-                        .child(Self::tool(
-                            "space-mixing-back",
-                            "chevron-left",
-                            true,
-                            cx,
-                            |this, cx| this.turn(false, cx),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("Color"),
-                        ),
-                )
+                .child(back_header("space-mixing-back", "Color", cx))
                 .child(color_row)
                 .child(color_mixer)
                 .child(
@@ -2118,30 +2081,18 @@ impl BrowserWindow {
             self.check_extensions_reach(window, cx);
         }
         let takes_keyboard = takes_keyboard && !crate::launch_in_background();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window.bounds())),
-            titlebar: None,
-            focus: takes_keyboard,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: window.display(cx).map(|display| display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
-        let over = crate::window_chrome::screen_frame(window);
-        let opened = cx.open_window(options, move |window, cx| {
-            crate::window_chrome::lay_over(window, over, cx);
-            cx.new(|cx| {
-                let mut dialog = SpaceDialog::new(opening, cx);
+        let dialog = cx.new(|cx| SpaceDialog::new(opening, cx));
+        let opened = crate::ui::open_popup_overlay(
+            window,
+            cx,
+            takes_keyboard,
+            &dialog,
+            move |dialog, window, cx| {
                 if takes_keyboard {
                     dialog.attach(window, cx);
                 }
-                dialog
-            })
-        });
+            },
+        );
         let handle = match opened {
             Ok(handle) => handle,
             Err(error) => {
@@ -2263,20 +2214,12 @@ impl BrowserWindow {
 
     /// Makes the space asked for, and shows it.
     fn create_space(&mut self, draft: &Draft, window: &mut Window, cx: &mut Context<Self>) {
-        self.spaces.push(Space {
-            id: crate::prefs::new_space_id(),
-            name: draft.name.clone(),
-            icon: draft.icon.clone(),
-            theme: draft.theme.clone(),
-            tabs: Vec::new(),
-            favorites: Vec::new(),
-            last_active: None,
-            pins_collapsed: false,
-            folders: Vec::new(),
-            profile: None,
-            control: None,
-            delivered_unread: false,
-        });
+        self.spaces.push(Space::new(
+            crate::prefs::new_space_id(),
+            draft.name.clone(),
+            draft.icon.clone(),
+            draft.theme.clone(),
+        ));
         self.enter_space(self.spaces.len() - 1, None, window, cx);
         // Saved once it is the one showing, so that it still is next time.
         self.save_spaces(cx);

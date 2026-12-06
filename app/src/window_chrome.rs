@@ -1,12 +1,9 @@
 //! The window's own macOS controls, beyond what gpui exposes.
 
 use gpui::Window;
-#[cfg(target_os = "macos")]
 use objc2::{msg_send, runtime::AnyObject, runtime::Bool};
-#[cfg(target_os = "macos")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-#[cfg(target_os = "macos")]
 fn ns_view_ptr(window: &Window) -> Option<*mut AnyObject> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
@@ -15,7 +12,6 @@ fn ns_view_ptr(window: &Window) -> Option<*mut AnyObject> {
     Some(handle.ns_view.as_ptr() as *mut AnyObject)
 }
 
-#[cfg(target_os = "macos")]
 fn ns_window_ptr(window: &Window) -> Option<*mut AnyObject> {
     let view = ns_view_ptr(window)?;
     // SAFETY: AppKit messages to gpui's own view on the main thread.
@@ -23,7 +19,6 @@ fn ns_window_ptr(window: &Window) -> Option<*mut AnyObject> {
     (!ns_window.is_null()).then_some(ns_window)
 }
 
-#[cfg(target_os = "macos")]
 fn on_next_turn(
     window: &Window,
     cx: &gpui::App,
@@ -48,7 +43,6 @@ fn on_next_turn(
 /// Shows or hides the traffic lights. They live in the sidebar's top strip,
 /// so with the sidebar hidden they go too, as in Arc, instead of pushing the
 /// page down to make room for them.
-#[cfg(target_os = "macos")]
 pub fn set_traffic_lights_hidden(window: &Window, hidden: bool) {
     let Some(ns_window) = ns_window_ptr(window) else {
         return;
@@ -69,7 +63,6 @@ pub fn set_traffic_lights_hidden(window: &Window, hidden: bool) {
 }
 
 /// Core Graphics' affine transform, for sliding the traffic lights.
-#[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CGAffineTransform {
@@ -82,7 +75,6 @@ struct CGAffineTransform {
 }
 
 // SAFETY: six doubles, as Core Graphics declares it.
-#[cfg(target_os = "macos")]
 unsafe impl objc2::Encode for CGAffineTransform {
     const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
         "CGAffineTransform",
@@ -101,7 +93,6 @@ unsafe impl objc2::Encode for CGAffineTransform {
 /// (left, if negative) and `alpha` solid, from 0 to 1: they ride and fade
 /// with the sidebar they sit in. Only how their layers are drawn changes:
 /// AppKit puts the buttons themselves straight back when they are moved.
-#[cfg(target_os = "macos")]
 pub fn place_traffic_lights(window: &Window, offset: f32, alpha: f32) {
     let Some(ns_window) = ns_window_ptr(window) else {
         return;
@@ -138,12 +129,8 @@ pub fn place_traffic_lights(window: &Window, offset: f32, alpha: f32) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn place_traffic_lights(_window: &Window, _offset: f32, _alpha: f32) {}
-
 /// Lets the user resize a window opened without a titlebar, which gpui
 /// leaves at a fixed size whatever `is_resizable` says.
-#[cfg(target_os = "macos")]
 pub fn make_resizable(window: &Window) {
     let Some(ns_window) = ns_window_ptr(window) else {
         return;
@@ -160,7 +147,6 @@ pub fn make_resizable(window: &Window) {
 /// Holds a window at one size, so its edges cannot be dragged, or with `None`
 /// lets it go again, down to the smallest a browser window gets. The window
 /// stays a resizable one as far as AppKit is concerned: only its limits move.
-#[cfg(target_os = "macos")]
 pub fn hold_size(window: &Window, size: Option<(f64, f64)>) {
     use objc2_foundation::NSSize;
     let Some(ns_window) = ns_window_ptr(window) else {
@@ -180,13 +166,9 @@ pub fn hold_size(window: &Window, size: Option<(f64, f64)>) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn hold_size(_window: &Window, _size: Option<(f64, f64)>) {}
-
 /// Grows or shrinks a window to `width` by `height` about its middle, kept on
 /// its screen, with AppKit's own animation. It only starts it: the frames
 /// come from the run loop afterwards, so nothing here calls back into gpui.
-#[cfg(target_os = "macos")]
 pub fn grow_to(window: &Window, width: f64, height: f64) {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     let Some(ns_window) = ns_window_ptr(window) else {
@@ -226,13 +208,9 @@ pub fn grow_to(window: &Window, width: f64, height: f64) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn grow_to(_window: &Window, _width: f64, _height: f64) {}
-
 /// Hides a window without taking it off screen, or shows it again with a
 /// short fade, as macOS's own popovers come in. With a shadow either way:
 /// a transparent window has none of its own.
-#[cfg(target_os = "macos")]
 pub fn set_shown(window: &Window, shown: bool) {
     let Some(ns_window) = ns_window_ptr(window) else {
         return;
@@ -259,30 +237,15 @@ pub fn set_shown(window: &Window, shown: bool) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn set_shown(_window: &Window, _shown: bool) {}
-
-#[cfg(not(target_os = "macos"))]
-pub fn set_traffic_lights_hidden(_window: &Window, _hidden: bool) {}
-
-#[cfg(not(target_os = "macos"))]
-pub fn make_resizable(_window: &Window) {}
-
 /// Where a window is on the screen, as AppKit has it.
 #[derive(Clone, Copy)]
-pub struct ScreenFrame(#[cfg(target_os = "macos")] objc2_foundation::NSRect);
+pub struct ScreenFrame(objc2_foundation::NSRect);
 
 /// Where `window` is now, for [`lay_over`].
-#[cfg(target_os = "macos")]
 pub fn screen_frame(window: &Window) -> Option<ScreenFrame> {
     let ns_window = ns_window_ptr(window)?;
     // SAFETY: as in `set_traffic_lights_hidden`.
     unsafe { Some(ScreenFrame(msg_send![&*ns_window, frame])) }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn screen_frame(_window: &Window) -> Option<ScreenFrame> {
-    None
 }
 
 /// Puts a see-through panel exactly over the browser window it was opened
@@ -293,7 +256,6 @@ pub fn screen_frame(_window: &Window) -> Option<ScreenFrame> {
 /// It happens a turn of the run loop later, with the panel unseen until
 /// then: AppKit tells gpui of the move there and then, and gpui cannot hear
 /// it while it is still opening the window.
-#[cfg(target_os = "macos")]
 pub fn lay_over(panel: &Window, over: Option<ScreenFrame>, cx: &gpui::App) {
     let Some(ScreenFrame(frame)) = over else {
         return;
@@ -315,20 +277,11 @@ pub fn lay_over(panel: &Window, over: Option<ScreenFrame>, cx: &gpui::App) {
     );
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn lay_over(_panel: &Window, _over: Option<ScreenFrame>, _cx: &gpui::App) {}
-
 /// The number macOS knows a window by, for [`show_behind`].
-#[cfg(target_os = "macos")]
 pub fn window_number(window: &Window) -> Option<isize> {
     let ns_window = ns_window_ptr(window)?;
     // SAFETY: as in `set_traffic_lights_hidden`.
     unsafe { Some(msg_send![&*ns_window, windowNumber]) }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn window_number(_window: &Window) -> Option<isize> {
-    None
 }
 
 /// Puts a window that was opened unshown on the screen just behind the
@@ -339,7 +292,6 @@ pub fn window_number(_window: &Window) -> Option<isize> {
 /// A turn of the run loop later, as in [`lay_over`]: AppKit tells gpui that
 /// the window is showing there and then, and gpui cannot hear it while it is
 /// in the middle of something.
-#[cfg(target_os = "macos")]
 pub fn show_behind(window: &Window, front: Option<isize>, cx: &gpui::App) {
     /// `NSWindowBelow`.
     const BELOW: isize = -1;
@@ -364,14 +316,10 @@ pub fn show_behind(window: &Window, front: Option<isize>, cx: &gpui::App) {
     );
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn show_behind(_window: &Window, _front: Option<isize>, _cx: &gpui::App) {}
-
 /// Brings a window in front of the others without it taking the keyboard
 /// and without bringing the app forward: for a question in a window that
 /// something other than the person opened, which a stray key press should
 /// not answer. A turn of the run loop later, as [`show_behind`] is.
-#[cfg(target_os = "macos")]
 pub fn show_in_front_quietly(window: &Window, cx: &gpui::App) {
     /// `NSWindowAbove`.
     const ABOVE: isize = 1;
@@ -387,13 +335,9 @@ pub fn show_in_front_quietly(window: &Window, cx: &gpui::App) {
     );
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn show_in_front_quietly(_window: &Window, _cx: &gpui::App) {}
-
 /// Puts a panel window above everything, where a pop-up starts out, or
 /// brings it down among ordinary windows. A file picker opens among those:
 /// a panel left above them covers it.
-#[cfg(target_os = "macos")]
 pub fn float_over_everything(window: &Window, over: bool) {
     let Some(ns_window) = ns_window_ptr(window) else {
         return;
@@ -412,14 +356,10 @@ pub fn float_over_everything(window: &Window, over: bool) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn float_over_everything(_window: &Window, _over: bool) {}
-
 /// Sends macOS what has been done to windows so far, now, where it would
 /// otherwise go at the end of the run loop's turn. A window just opened is
 /// not on its way to the screen until this has gone, and a start has work to
 /// do on this thread before the turn ends.
-#[cfg(target_os = "macos")]
 pub fn tell_the_screen_now() {
     // SAFETY: a class method with no arguments, called on the main thread,
     // where AppKit's own commit would run.
@@ -428,16 +368,12 @@ pub fn tell_the_screen_now() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn tell_the_screen_now() {}
-
 /// Covers a window with a plain color, or takes the cover away again.
 ///
 /// A window is on the screen before anything has been drawn in it, and bare,
 /// a blurred one is light glass. The cover is a view of its own on top of
 /// everything else in the window, which shows without a frame having been
 /// drawn. `color` is 0xRRGGBB.
-#[cfg(target_os = "macos")]
 pub fn set_ground(window: &Window, color: Option<u32>) {
     use std::{cell::RefCell, collections::HashMap};
 
@@ -499,6 +435,3 @@ pub fn set_ground(window: &Window, color: Option<u32>) {
         COVERS.with(|covers| covers.borrow_mut().insert(view as usize, cover as usize));
     }
 }
-
-#[cfg(not(target_os = "macos"))]
-pub fn set_ground(_window: &Window, _color: Option<u32>) {}

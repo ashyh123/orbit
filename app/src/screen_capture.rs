@@ -93,29 +93,8 @@ pub fn thumbnail_size(width: u32, height: u32) -> Option<(u32, u32)> {
     Some((fitted(width), fitted(height)))
 }
 
-#[cfg(target_os = "macos")]
 pub use macos::{has_access, request_access, sources, thumbnail};
 
-#[cfg(not(target_os = "macos"))]
-pub use other::{has_access, request_access, sources, thumbnail};
-
-#[cfg(not(target_os = "macos"))]
-mod other {
-    use super::{Source, SourceKind, Thumbnail};
-
-    pub fn has_access() -> bool {
-        true
-    }
-    pub fn request_access() {}
-    pub fn sources() -> Vec<Source> {
-        Vec::new()
-    }
-    pub fn thumbnail(_kind: SourceKind) -> Option<Thumbnail> {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
 mod macos {
     use std::{collections::HashMap, ffi::c_void, mem::transmute};
 

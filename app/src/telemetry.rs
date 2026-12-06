@@ -280,7 +280,6 @@ fn send(event: &str, properties: Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 mod platform {
     use objc2::{
         msg_send,
@@ -334,17 +333,6 @@ mod platform {
             }
         };
         read().unwrap_or_default()
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    pub fn disabled_by_default() -> bool {
-        false
-    }
-
-    pub fn os_version() -> String {
-        String::new()
     }
 }
 

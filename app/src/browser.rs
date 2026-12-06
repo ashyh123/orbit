@@ -28,8 +28,7 @@ use gpui::{
     Div, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
     ImageSource, InteractiveElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, RenderImage, Role, ScrollWheelEvent, SharedString, Stateful, StyledText,
-    Subscription, Task, TouchPhase, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions,
+    Subscription, Task, TouchPhase, Window, WindowHandle,
 };
 use gpui_cef::{CrashKind, EditCommand, Webview, WebviewOptions, Zoom};
 
@@ -91,7 +90,7 @@ pub use onboarding::{
     is_next as onboarding_is_next, under_way as onboarding_under_way, WINDOW as ONBOARDING_WINDOW,
 };
 pub use page_events::on_runtime_event;
-pub(crate) use pages::send_downloads_to_page;
+pub(crate) use pages::{browser_windows_front_first, send_downloads_to_page};
 pub use session::{
     finish_session, init, launch_links_opened, note_came_back, restore_asleep, restored_place,
 };
@@ -247,6 +246,23 @@ struct Space {
 }
 
 impl Space {
+    fn new(id: u64, name: impl Into<String>, icon: impl Into<String>, theme: SpaceTheme) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            icon: icon.into(),
+            theme,
+            tabs: Vec::new(),
+            favorites: Vec::new(),
+            last_active: None,
+            pins_collapsed: false,
+            folders: Vec::new(),
+            profile: None,
+            control: None,
+            delivered_unread: false,
+        }
+    }
+
     fn ownership(&self) -> agent::SpaceOwnership {
         match &self.control {
             None => agent::SpaceOwnership::User,
@@ -2397,6 +2413,10 @@ impl BrowserWindow {
     /// Shows another space, and in it `tab` or else the tab it showed last.
     /// The window's color blends into the new space's and its tabs slide in
     /// from the side it is on.
+    fn enter_space_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_space(index, None, window, cx);
+    }
+
     fn enter_space(
         &mut self,
         index: usize,
@@ -3002,29 +3022,8 @@ impl BrowserWindow {
         let bar =
             cx.new(|cx| CommandBar::new(text, new_tab, anchor, tabs, profile, private, theme, cx));
 
-        // A borderless, see-through window exactly over this one: the bar can
-        // then float above a windowed page, which this window cannot draw over.
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window.bounds())),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: window.display(cx).map(|display| display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
-        let over = crate::window_chrome::screen_frame(window);
-        let opened = cx.open_window(options, {
-            let bar = bar.clone();
-            move |window, cx| {
-                crate::window_chrome::lay_over(window, over, cx);
-                bar.update(cx, |bar, cx| bar.attach(window, cx));
-                bar
-            }
+        let opened = crate::ui::open_popup_overlay(window, cx, true, &bar, |bar, window, cx| {
+            bar.attach(window, cx)
         });
         match opened {
             Ok(handle) => {
@@ -6021,7 +6020,7 @@ impl BrowserWindow {
             // The browser's commands: none of them until a first run's
             // welcome page is done with.
             .when(!onboarding, |root| {
-                root
+        let el = root
             // Tabs
             .on_action(
                 cx.listener(|this, _: &NewTab, window, cx| this.open_new_tab_home(window, cx)),
@@ -6033,17 +6032,18 @@ impl BrowserWindow {
             }))
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
                 this.reopen_closed(0, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ReopenClosed1, w, cx| this.reopen_closed(0, w, cx)))
-            .on_action(cx.listener(|this, _: &ReopenClosed2, w, cx| this.reopen_closed(1, w, cx)))
-            .on_action(cx.listener(|this, _: &ReopenClosed3, w, cx| this.reopen_closed(2, w, cx)))
-            .on_action(cx.listener(|this, _: &ReopenClosed4, w, cx| this.reopen_closed(3, w, cx)))
-            .on_action(cx.listener(|this, _: &ReopenClosed5, w, cx| this.reopen_closed(4, w, cx)))
-            .on_action(cx.listener(|this, _: &ReopenClosed6, w, cx| this.reopen_closed(5, w, cx)))
-            .on_action(cx.listener(|this, _: &ReopenClosed7, w, cx| this.reopen_closed(6, w, cx)))
-            .on_action(cx.listener(|this, _: &ReopenClosed8, w, cx| this.reopen_closed(7, w, cx)))
-            .on_action(cx.listener(|this, _: &ReopenClosed9, w, cx| this.reopen_closed(8, w, cx)))
-            .on_action(cx.listener(|this, _: &ReopenClosed10, w, cx| this.reopen_closed(9, w, cx)))
+            }));
+        macro_rules! on_indexed_actions {
+            ($el:expr, $call:ident, [$($act:ty => $idx:expr),* $(,)?]) => {
+                $el$(.on_action(cx.listener(|this, _: &$act, w, cx| this.$call($idx, w, cx))))*
+            };
+        }
+        let el = on_indexed_actions!(el, reopen_closed, [
+            ReopenClosed1 => 0, ReopenClosed2 => 1, ReopenClosed3 => 2, ReopenClosed4 => 3,
+            ReopenClosed5 => 4, ReopenClosed6 => 5, ReopenClosed7 => 6, ReopenClosed8 => 7,
+            ReopenClosed9 => 8, ReopenClosed10 => 9,
+        ]);
+        let el = el
             .on_action(cx.listener(|this, _: &TogglePin, _, cx| {
                 if let Some(id) = this.active {
                     this.toggle_pin(id, cx);
@@ -6073,15 +6073,12 @@ impl BrowserWindow {
                 if let Some(id) = previous {
                     this.activate(id, window, cx);
                 }
-            }))
-            .on_action(cx.listener(|this, _: &ActivateTab1, w, cx| this.activate_index(0, w, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab2, w, cx| this.activate_index(1, w, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab3, w, cx| this.activate_index(2, w, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab4, w, cx| this.activate_index(3, w, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab5, w, cx| this.activate_index(4, w, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab6, w, cx| this.activate_index(5, w, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab7, w, cx| this.activate_index(6, w, cx)))
-            .on_action(cx.listener(|this, _: &ActivateTab8, w, cx| this.activate_index(7, w, cx)))
+            }));
+        let el = on_indexed_actions!(el, activate_index, [
+            ActivateTab1 => 0, ActivateTab2 => 1, ActivateTab3 => 2, ActivateTab4 => 3,
+            ActivateTab5 => 4, ActivateTab6 => 5, ActivateTab7 => 6, ActivateTab8 => 7,
+        ]);
+        let el = el
             .on_action(cx.listener(|this, _: &ActivateLastTab, w, cx| {
                 let last = this.tabs().len().saturating_sub(1);
                 this.activate_index(last, w, cx)
@@ -6093,34 +6090,13 @@ impl BrowserWindow {
                 this.confirm_delete_space(this.current, w, cx)
             }))
             .on_action(cx.listener(|this, _: &NextSpace, w, cx| this.step_space(1, w, cx)))
-            .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| this.step_space(-1, w, cx)))
-            .on_action(
-                cx.listener(|this, _: &ActivateSpace1, w, cx| this.enter_space(0, None, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ActivateSpace2, w, cx| this.enter_space(1, None, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ActivateSpace3, w, cx| this.enter_space(2, None, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ActivateSpace4, w, cx| this.enter_space(3, None, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ActivateSpace5, w, cx| this.enter_space(4, None, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ActivateSpace6, w, cx| this.enter_space(5, None, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ActivateSpace7, w, cx| this.enter_space(6, None, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ActivateSpace8, w, cx| this.enter_space(7, None, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ActivateSpace9, w, cx| this.enter_space(8, None, w, cx)),
-            )
+            .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| this.step_space(-1, w, cx)));
+        let el = on_indexed_actions!(el, enter_space_at, [
+            ActivateSpace1 => 0, ActivateSpace2 => 1, ActivateSpace3 => 2, ActivateSpace4 => 3,
+            ActivateSpace5 => 4, ActivateSpace6 => 5, ActivateSpace7 => 6, ActivateSpace8 => 7,
+            ActivateSpace9 => 8,
+        ]);
+        let el = el
             .on_action(cx.listener(|this, _: &CopyUrl, _, cx| this.copy_url(false, cx)))
             .on_action(cx.listener(|this, _: &CopyUrlAsMarkdown, _, cx| this.copy_url(true, cx)))
             .on_action(
@@ -6167,16 +6143,16 @@ impl BrowserWindow {
             .on_action(cx.listener(|this, _: &ToggleHintMode, _, cx| this.toggle_hint_mode(cx)))
             .on_action(cx.listener(|this, _: &DevTools, _, cx| {
                 this.with_page(cx, |page| page.show_dev_tools())
-            }))
-            // Editing
-            .on_action(cx.listener(|this, _: &Undo, w, cx| this.undo(w, cx)))
-            .on_action(cx.listener(|this, _: &Redo, w, cx| this.edit(EditCommand::Redo, w, cx)))
-            .on_action(cx.listener(|this, _: &Cut, w, cx| this.edit(EditCommand::Cut, w, cx)))
-            .on_action(cx.listener(|this, _: &Copy, w, cx| this.edit(EditCommand::Copy, w, cx)))
-            .on_action(cx.listener(|this, _: &Paste, w, cx| this.edit(EditCommand::Paste, w, cx)))
-            .on_action(
-                cx.listener(|this, _: &SelectAll, w, cx| this.edit(EditCommand::SelectAll, w, cx)),
-            )
+            }));
+        // Editing
+        let el = crate::actions::on_edit_actions!(el, cx, |this: &mut Self, cmd, w, cx| {
+            if cmd == EditCommand::Undo {
+                this.undo(w, cx);
+            } else {
+                this.edit(cmd, w, cx);
+            }
+        });
+        el
             // Window
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ToggleSplitView, w, cx| this.toggle_split(w, cx)))

@@ -12,6 +12,7 @@ use std::{
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use gpui_cef::{DownloadAction, DownloadState, DownloadUpdate};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// How many finished downloads are remembered.
@@ -94,14 +95,26 @@ impl Item {
     }
 
     fn to_saved(&self) -> Value {
-        json!({
-            "url": self.url,
-            "path": self.path.to_string_lossy(),
-            "received": self.received,
-            "total": self.total,
-            "state": state_name(self.state),
+        json!(SavedDownload {
+            url: self.url.clone(),
+            path: self.path.to_string_lossy().into_owned(),
+            received: self.received,
+            total: self.total,
+            state: state_name(self.state).into(),
         })
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedDownload {
+    #[serde(default)]
+    url: String,
+    path: String,
+    #[serde(default)]
+    received: u64,
+    #[serde(default)]
+    total: u64,
+    state: String,
 }
 
 pub fn state_name(state: DownloadState) -> &'static str {
@@ -321,22 +334,22 @@ impl List {
         let mut list = Self::default();
         let saved = value.as_array().map(Vec::as_slice).unwrap_or_default();
         for saved in saved.iter().take(MAX_KEPT).rev() {
-            let state = match saved["state"].as_str() {
-                Some("complete") => DownloadState::Complete,
-                Some("cancelled") => DownloadState::Cancelled,
-                Some("failed") => DownloadState::Failed,
-                _ => continue,
-            };
-            let Some(path) = saved["path"].as_str().map(PathBuf::from) else {
+            let Ok(saved) = serde_json::from_value::<SavedDownload>(saved.clone()) else {
                 continue;
+            };
+            let state = match saved.state.as_str() {
+                "complete" => DownloadState::Complete,
+                "cancelled" => DownloadState::Cancelled,
+                "failed" => DownloadState::Failed,
+                _ => continue,
             };
             list.add(Item {
                 key: 0,
                 engine_id: None,
-                url: saved["url"].as_str().unwrap_or_default().to_string(),
-                path,
-                received: saved["received"].as_u64().unwrap_or(0),
-                total: saved["total"].as_u64().unwrap_or(0),
+                url: saved.url,
+                path: PathBuf::from(saved.path),
+                received: saved.received,
+                total: saved.total,
                 speed: 0,
                 state,
                 finished: None,

@@ -68,25 +68,27 @@ pub(super) struct ReaderRequest {
     pieces: reader::Pieces,
 }
 
+pub(crate) fn browser_windows_front_first(
+    cx: &App,
+) -> impl Iterator<Item = WindowHandle<BrowserWindow>> {
+    cx.window_stack()
+        .unwrap_or_else(|| cx.windows())
+        .into_iter()
+        .filter_map(|window| window.downcast::<BrowserWindow>())
+}
+
 fn front_window(cx: &App) -> Option<WindowHandle<BrowserWindow>> {
     let active = cx
         .active_window()
         .and_then(|window| window.downcast::<BrowserWindow>());
     // With another app in front no window is active: the one on top then.
-    active.or_else(|| {
-        let front_first = cx.window_stack().unwrap_or_else(|| cx.windows());
-        let mut browsers = front_first.into_iter();
-        browsers.find_map(|window| window.downcast::<BrowserWindow>())
-    })
+    active.or_else(|| browser_windows_front_first(cx).next())
 }
 
 /// The frontmost normal (non-private, non-agent) browser window, for imports
 /// triggered from Settings or the CLI.
 pub(crate) fn normal_browser_window(cx: &App) -> Option<WindowHandle<BrowserWindow>> {
-    let front_first = cx.window_stack().unwrap_or_else(|| cx.windows());
-    front_first
-        .into_iter()
-        .filter_map(|window| window.downcast::<BrowserWindow>())
+    browser_windows_front_first(cx)
         .find(|window| {
             window
                 .read(cx)
@@ -100,15 +102,11 @@ pub(crate) fn normal_browser_window(cx: &App) -> Option<WindowHandle<BrowserWind
 /// in. Only if no window has it, the one in front.
 fn window_showing(name: &str, cx: &App) -> Option<WindowHandle<BrowserWindow>> {
     let showing = page_url(name).and_then(|url| {
-        let front_first = cx.window_stack().unwrap_or_else(|| cx.windows());
-        front_first
-            .into_iter()
-            .filter_map(|window| window.downcast::<BrowserWindow>())
-            .find(|window| {
-                window
-                    .read(cx)
-                    .is_ok_and(|this| this.all_tabs().any(|tab| tab.url(cx).starts_with(&url)))
-            })
+        browser_windows_front_first(cx).find(|window| {
+            window
+                .read(cx)
+                .is_ok_and(|this| this.all_tabs().any(|tab| tab.url(cx).starts_with(&url)))
+        })
     });
     showing.or_else(|| front_window(cx))
 }
@@ -1049,20 +1047,16 @@ impl BrowserWindow {
                 .iter()
                 .position(|space| space.name == saved.name);
             self.current = found.unwrap_or_else(|| {
-                self.spaces.push(super::Space {
-                    id: crate::prefs::new_space_id(),
-                    name: saved.name,
-                    icon: saved.icon,
-                    theme: saved.theme,
-                    tabs: Vec::new(),
-                    favorites: Vec::new(),
-                    last_active: None,
-                    pins_collapsed: saved.pins_collapsed,
-                    folders: super::folders::saved_folders(&saved.folders),
-                    profile: saved.profile,
-                    control: None,
-                    delivered_unread: false,
-                });
+                let mut s = super::Space::new(
+                    crate::prefs::new_space_id(),
+                    saved.name,
+                    saved.icon,
+                    saved.theme,
+                );
+                s.pins_collapsed = saved.pins_collapsed;
+                s.folders = super::folders::saved_folders(&saved.folders);
+                s.profile = saved.profile;
+                self.spaces.push(s);
                 self.spaces.len() - 1
             });
             // Into a space that was here, folders of the same name are one.

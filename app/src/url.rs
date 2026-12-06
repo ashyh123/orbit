@@ -284,8 +284,10 @@ fn origin_of_template(template: &str) -> Option<String> {
     usable.then(|| format!("{scheme}://{host}/"))
 }
 
+use serde::{Deserialize, Serialize};
+
 /// A search reached by a word typed first: "gh rust" searches GitHub for rust.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Keyword {
     pub keyword: String,
     pub name: String,

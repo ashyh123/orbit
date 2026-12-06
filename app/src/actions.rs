@@ -471,20 +471,44 @@ pub const RECENTLY_CLOSED: usize = 10;
 
 /// The command that reopens a closed tab, counted from the most recent.
 fn reopen_closed(index: usize) -> Option<Box<dyn Action>> {
-    Some(match index {
-        0 => Box::new(ReopenClosed1),
-        1 => Box::new(ReopenClosed2),
-        2 => Box::new(ReopenClosed3),
-        3 => Box::new(ReopenClosed4),
-        4 => Box::new(ReopenClosed5),
-        5 => Box::new(ReopenClosed6),
-        6 => Box::new(ReopenClosed7),
-        7 => Box::new(ReopenClosed8),
-        8 => Box::new(ReopenClosed9),
-        9 => Box::new(ReopenClosed10),
-        _ => return None,
-    })
+    let builders: [fn() -> Box<dyn Action>; RECENTLY_CLOSED] = [
+        || Box::new(ReopenClosed1),
+        || Box::new(ReopenClosed2),
+        || Box::new(ReopenClosed3),
+        || Box::new(ReopenClosed4),
+        || Box::new(ReopenClosed5),
+        || Box::new(ReopenClosed6),
+        || Box::new(ReopenClosed7),
+        || Box::new(ReopenClosed8),
+        || Box::new(ReopenClosed9),
+        || Box::new(ReopenClosed10),
+    ];
+    builders.get(index).map(|f| f())
 }
+
+macro_rules! on_edit_actions {
+    ($el:expr, $cx:expr, $handler:expr) => {
+        $el.on_action($cx.listener(|this, _: &$crate::actions::Undo, w, cx| {
+            $handler(this, gpui_cef::EditCommand::Undo, w, cx)
+        }))
+        .on_action($cx.listener(|this, _: &$crate::actions::Redo, w, cx| {
+            $handler(this, gpui_cef::EditCommand::Redo, w, cx)
+        }))
+        .on_action($cx.listener(|this, _: &$crate::actions::Cut, w, cx| {
+            $handler(this, gpui_cef::EditCommand::Cut, w, cx)
+        }))
+        .on_action($cx.listener(|this, _: &$crate::actions::Copy, w, cx| {
+            $handler(this, gpui_cef::EditCommand::Copy, w, cx)
+        }))
+        .on_action($cx.listener(|this, _: &$crate::actions::Paste, w, cx| {
+            $handler(this, gpui_cef::EditCommand::Paste, w, cx)
+        }))
+        .on_action($cx.listener(|this, _: &$crate::actions::SelectAll, w, cx| {
+            $handler(this, gpui_cef::EditCommand::SelectAll, w, cx)
+        }))
+    };
+}
+pub(crate) use on_edit_actions;
 
 /// What right-clicking Orbit's icon in the Dock offers.
 pub fn dock_menu() -> Vec<MenuItem> {

@@ -201,20 +201,9 @@ impl BrowserWindow {
                         .unwrap_or(&presets[self.spaces.len() % presets.len()])
                         .clone();
                     let id = crate::prefs::new_space_id();
-                    self.spaces.push(Space {
-                        id,
-                        name: space.name.clone(),
-                        icon: space.icon.clone(),
-                        theme,
-                        tabs: Vec::new(),
-                        favorites: Vec::new(),
-                        last_active: None,
-                        pins_collapsed: false,
-                        folders: Vec::new(),
-                        profile: space.profile.clone(),
-                        control: None,
-                        delivered_unread: false,
-                    });
+                    let mut created = Space::new(id, space.name.clone(), space.icon.clone(), theme);
+                    created.profile.clone_from(&space.profile);
+                    self.spaces.push(created);
                     added.spaces.push(id);
                     self.spaces.len() - 1
                 }

@@ -2,14 +2,11 @@
 
 use std::time::Instant;
 
-use gpui::{div, prelude::*, px, relative, rgba, AnyElement, Context, Role, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, Context, SharedString, Window};
 use gpui_cef::{DownloadAction, DownloadState};
 
 use super::BrowserWindow;
-use crate::{
-    downloads::{Downloads, Item, Notice},
-    style::*,
-};
+use crate::downloads::{Downloads, Item, Notice};
 
 impl BrowserWindow {
     /// Keeps this window's sidebar up to date. Only the window in front says
@@ -64,69 +61,13 @@ impl BrowserWindow {
                 })
                 .aria_label("Show in Finder")]
         };
-        div()
-            .id(id("row"))
-            .role(Role::Group)
-            .aria_label(SharedString::from(format!(
-                "{}, {}",
-                item.name(),
-                item.status()
-            )))
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .px_2()
-            .py_1()
-            .rounded(px(10.))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(colors().glass)))
-            .on_click(
-                cx.listener(|this, _, window, cx| this.open_own_page("downloads", window, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon("download", rgba(colors().text_dim)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(rgba(colors().text_dim))
-                                    .child(SharedString::from(item.name())),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgba(colors().text_faint))
-                                    .child(SharedString::from(item.status())),
-                            ),
-                    )
-                    .children(controls),
-            )
-            .children(item.is_active().then(|| {
-                let done = item.progress().unwrap_or(0.);
-                div()
-                    .mt_1()
-                    .h(px(3.))
-                    .w_full()
-                    .rounded(px(2.))
-                    .bg(rgba(colors().stroke))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(done))
-                            .rounded(px(2.))
-                            .bg(rgba(colors().accent)),
-                    )
-            }))
-            .into_any_element()
+        crate::ui::render_download_row(
+            id("row"),
+            item,
+            false,
+            controls.into_iter().map(|c| c.into_any_element()).collect(),
+            cx.listener(|this, _, window, cx| this.open_own_page("downloads", window, cx)),
+        )
     }
 
     /// What is downloading, and what just finished. Nothing at all otherwise.

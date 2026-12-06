@@ -6,13 +6,16 @@
 //! `github.com/acme`. A host takes its subdomains with it, and a path takes
 //! what is under it. When several match, the longest one decides.
 
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 
 const MAX_ROUTES: usize = 128;
 const MAX_SITE: usize = 512;
 
 /// A site whose links from other apps go to one space.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkRoute {
     /// A host, lowercase, with or without a path. No scheme, no `www.`.
     pub site: String,
@@ -80,10 +83,9 @@ pub fn site_from(typed: &str) -> Option<String> {
 }
 
 fn route_from(value: &Value) -> Option<LinkRoute> {
-    Some(LinkRoute {
-        site: site_from(value.get("site")?.as_str()?)?,
-        space: value.get("space")?.as_u64()?,
-    })
+    let mut route: LinkRoute = serde_json::from_value(value.clone()).ok()?;
+    route.site = site_from(&route.site)?;
+    Some(route)
 }
 
 /// Routes from a file or a page. `None` if any of them is not one, so a
@@ -100,11 +102,9 @@ pub fn routes_from(value: &Value) -> Option<Vec<LinkRoute>> {
     Some(routes)
 }
 
+#[cfg(test)]
 pub fn routes_json(routes: &[LinkRoute]) -> Value {
-    let routes = routes
-        .iter()
-        .map(|route| json!({ "site": route.site, "space": route.space }));
-    Value::Array(routes.collect())
+    json!(routes)
 }
 
 /// Whether a path goes where it reads. Chromium resolves `..`, spelled out

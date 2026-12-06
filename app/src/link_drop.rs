@@ -8,7 +8,6 @@
 /// The drop area of one window.
 pub use platform::LinkDropArea;
 
-#[cfg(target_os = "macos")]
 mod platform {
     use std::{cell::RefCell, collections::HashMap, ffi::CStr, sync::OnceLock};
 
@@ -178,20 +177,5 @@ mod platform {
                 let _: () = msg_send![self.view, release];
             }
         }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    use gpui::Window;
-
-    pub struct LinkDropArea;
-
-    impl LinkDropArea {
-        pub fn new(_window: &Window, _on_link: impl Fn(String) + 'static) -> Option<Self> {
-            Some(Self)
-        }
-
-        pub fn set_width(&mut self, _width: f32) {}
     }
 }

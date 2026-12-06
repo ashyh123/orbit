@@ -1259,20 +1259,10 @@ mod tests {
     }
 
     fn space(tabs: Vec<crate::browser::Tab>, folders: Vec<Folder>) -> Space {
-        Space {
-            id: 0,
-            name: String::new(),
-            icon: String::new(),
-            theme: theme_preset(0),
-            tabs,
-            favorites: Vec::new(),
-            last_active: None,
-            pins_collapsed: false,
-            folders,
-            profile: None,
-            control: None,
-            delivered_unread: false,
-        }
+        let mut s = Space::new(0, "", "", theme_preset(0));
+        s.tabs = tabs;
+        s.folders = folders;
+        s
     }
 
     #[test]

@@ -8,10 +8,9 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, prelude::*, px, relative, rgb, rgba, AnyElement, App, Context, Div, ElementId,
-    EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, SharedString, Stateful,
-    Subscription, Task, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions,
+    div, prelude::*, px, rgb, rgba, AnyElement, App, Context, Div, ElementId, EventEmitter,
+    FocusHandle, FontWeight, MouseButton, Role, SharedString, Stateful, Subscription, Task,
+    WeakEntity, Window,
 };
 use gpui_cef::{DownloadAction, DownloadState, Zoom};
 
@@ -434,11 +433,16 @@ impl BrowserHub {
 
     fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        let sub = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
-                this.finish(true, window, cx);
-            }
-        });
+        let sub = crate::ui::dismiss_on_deactivate(
+            window,
+            cx,
+            |_| true,
+            |this, cx| {
+                if !std::mem::replace(&mut this.done, true) {
+                    cx.emit(HubEvent::Dismissed { deactivated: true });
+                }
+            },
+        );
         self._subscriptions.push(sub);
     }
 
@@ -612,7 +616,7 @@ impl BrowserHub {
                 }))
                 .child(SharedString::from(label))
                 .when_some(dot_color, |el, color| {
-                    el.child(div().size(px(5.)).rounded_full().bg(rgba(color)))
+                    el.child(crate::ui::status_dot(5., color))
                 })
         };
 
@@ -1019,13 +1023,14 @@ impl BrowserHub {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(rgba(
+                        .child(crate::ui::status_dot(
+                            7.,
                             if snap.agents_enabled {
                                 AGENT_AURORA_A
                             } else {
                                 colors().text_faint
                             },
-                        )))
+                        ))
                         .child(
                             div()
                                 .truncate()
@@ -1727,69 +1732,15 @@ impl BrowserHub {
             .into_any_element()]
         };
 
-        div()
-            .id(ElementId::NamedInteger("hub-dl-row".into(), key))
-            .role(Role::Group)
-            .px(px(6.))
-            .py(px(if compact { 3. } else { 5. }))
-            .rounded(px(7.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .hover(|s| s.bg(rgba(colors().glass_hover)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .child(icon("download", rgba(colors().text_dim)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgba(colors().text))
-                                    .child(SharedString::from(item.name())),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(10.))
-                                    .text_color(rgba(colors().text_faint))
-                                    .child(SharedString::from(item.status())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(2.))
-                            .children(controls),
-                    ),
-            )
-            .when(active, |row| {
-                let done = item.progress().unwrap_or(0.);
-                row.child(
-                    div()
-                        .h(px(3.))
-                        .w_full()
-                        .rounded(px(2.))
-                        .bg(rgba(colors().stroke))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(done))
-                                .rounded(px(2.))
-                                .bg(rgba(colors().accent)),
-                        ),
-                )
-            })
-            .into_any_element()
+        crate::ui::render_download_row(
+            ElementId::NamedInteger("hub-dl-row".into(), key),
+            item,
+            compact,
+            controls,
+            cx.listener(|this, _, window, cx| {
+                this.trigger(HubAction::OpenDownloadsPage, true, window, cx);
+            }),
+        )
     }
 
     fn quick_tile(&self, tile: QuickTile, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1998,21 +1949,11 @@ impl Render for BrowserHub {
             )
             .child(self.render_footer(&snap, cx));
 
-        div()
-            .relative()
-            .size_full()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    this.finish(false, window, cx);
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.finish(false, window, cx)),
-            )
-            .child(panel)
-            .into_any_element()
+        crate::ui::dismissible_backdrop(&self.focus, cx, |this, window, cx| {
+            this.finish(false, window, cx)
+        })
+        .child(panel)
+        .into_any_element()
     }
 }
 
@@ -2025,23 +1966,12 @@ struct QuickTile {
     action: HubAction,
 }
 
-fn section_card() -> Div {
-    div()
-        .p(px(8.))
-        .rounded(px(10.))
-        .bg(rgba(rail_bg()))
-        .border_1()
-        .border_color(rgba(colors().stroke))
-        .flex()
-        .flex_col()
-}
+use crate::ui::{
+    chip_btn as chip_button, icon_btn, pill_btn as pill_button, section_card, section_title,
+};
 
-fn section_title(label: &'static str) -> Div {
-    div()
-        .text_size(px(11.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgba(colors().text_dim))
-        .child(label)
+fn small_action(id: impl Into<ElementId>, label: &'static str, enabled: bool) -> Stateful<Div> {
+    icon_btn(id, 20., 5., label, enabled)
 }
 
 fn link_text(id: &'static str, label: &'static str) -> Stateful<Div> {
@@ -2060,87 +1990,6 @@ fn link_text(id: &'static str, label: &'static str) -> Stateful<Div> {
                 .text_color(rgba(colors().text))
         })
         .child(label)
-}
-
-fn pill_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .rounded_full()
-        .bg(rgba(colors().glass))
-        .border_1()
-        .border_color(rgba(colors().stroke))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .hover(|s| {
-            s.bg(rgba(colors().glass_hover))
-                .border_color(rgba(ring_active()))
-        })
-        .active(|s| s.bg(rgba(colors().glass_active)))
-}
-
-fn chip_button(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    enabled: bool,
-) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .h(px(26.))
-        .px(px(8.))
-        .rounded(px(7.))
-        .bg(rgba(if active {
-            pill_active_bg()
-        } else {
-            colors().glass
-        }))
-        .border_1()
-        .border_color(rgba(if active {
-            ring_active()
-        } else {
-            colors().stroke
-        }))
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgba(if enabled {
-            colors().text
-        } else {
-            colors().text_faint
-        }));
-    if enabled {
-        base.cursor_pointer()
-            .hover(|s| s.bg(rgba(colors().glass_hover)))
-            .active(|s| s.bg(rgba(colors().glass_active)))
-    } else {
-        base.opacity(0.5)
-    }
-}
-
-fn small_action(id: impl Into<ElementId>, label: &'static str, enabled: bool) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .size(px(20.))
-        .rounded(px(5.))
-        .flex()
-        .items_center()
-        .justify_center();
-    if enabled {
-        base.cursor_pointer()
-            .hover(|s| s.bg(rgba(colors().glass_hover)))
-            .active(|s| s.bg(rgba(colors().glass_active)))
-    } else {
-        base.opacity(0.4)
-    }
 }
 
 impl BrowserWindow {
@@ -2252,27 +2101,8 @@ impl BrowserWindow {
         let initial_snap = HubSnapshot::from_window(self, cx);
         let browser_entity = cx.entity();
         let hub = cx.new(|cx| BrowserHub::new(browser_entity, initial_tab, initial_snap, cx));
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window.bounds())),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: window.display(cx).map(|display| display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
-        let over = crate::window_chrome::screen_frame(window);
-        let opened = cx.open_window(options, {
-            let hub = hub.clone();
-            move |window, cx| {
-                crate::window_chrome::lay_over(window, over, cx);
-                hub.update(cx, |hub, cx| hub.attach(window, cx));
-                hub
-            }
+        let opened = crate::ui::open_popup_overlay(window, cx, true, &hub, |hub, window, cx| {
+            hub.attach(window, cx)
         });
         match opened {
             Ok(handle) => {

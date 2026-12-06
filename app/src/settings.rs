@@ -11,10 +11,11 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{
-    routes::{routes_from, routes_json, LinkRoute},
+    routes::{routes_from, LinkRoute},
     url::{is_search_template, Keyword, SearchEngine},
 };
 
@@ -39,7 +40,7 @@ const CUSTOM_ENGINE: &str = "custom";
 /// [`crate::prefs::write_versioned`] for a file from a newer one.
 const VERSION: u64 = 1;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Settings {
     /// A built-in engine's id, or `custom`.
     pub search_engine: String,
@@ -277,41 +278,7 @@ impl Settings {
     }
 
     pub fn to_json(&self) -> Value {
-        let keywords: Vec<_> = self
-            .keywords
-            .iter()
-            .map(|keyword| {
-                json!({
-                    "keyword": keyword.keyword,
-                    "name": keyword.name,
-                    "template": keyword.template,
-                })
-            })
-            .collect();
-        json!({
-            "search_engine": self.search_engine,
-            "custom_engine_name": self.custom_engine_name,
-            "custom_engine_template": self.custom_engine_template,
-            "suggestions": self.suggestions,
-            "keywords": keywords,
-            "downloads_dir": self.downloads_dir.as_ref().map(|path| path.to_string_lossy()),
-            "languages": self.languages,
-            "block_third_party_cookies": self.block_third_party_cookies,
-            "do_not_track": self.do_not_track,
-            "adblock": self.adblock,
-            "adblock_allowlist": self.adblock_allowlist,
-            "today_archive_hours": self.today_archive_hours,
-            "tab_sleep_minutes": self.tab_sleep_minutes,
-            "space_sleep_minutes": self.space_sleep_minutes,
-            "float_videos": self.float_videos,
-            "agents": self.agents,
-            "agents_quiet": self.agents_quiet,
-            "link_routes": routes_json(&self.link_routes),
-            "route_in_app_links": self.route_in_app_links,
-            "onboarded": self.onboarded,
-            "app_icon": self.app_icon,
-            "usage_counts": self.usage_counts,
-        })
+        json!(self)
     }
 
     /// These settings with one change a page asked for, if it is a change a

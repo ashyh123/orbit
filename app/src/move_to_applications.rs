@@ -329,7 +329,6 @@ pub fn open_when_gone(bundle: &Path) -> io::Result<()> {
         .map(drop)
 }
 
-#[cfg(target_os = "macos")]
 mod platform {
     use std::{ffi::CString, os::unix::ffi::OsStrExt as _, path::Path};
 
@@ -345,13 +344,6 @@ mod platform {
             libc::statfs(path.as_ptr(), &mut stats) == 0
                 && stats.f_flags & libc::MNT_RDONLY as u32 != 0
         }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    pub fn is_read_only(_: &std::path::Path) -> bool {
-        false
     }
 }
 

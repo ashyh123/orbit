@@ -520,27 +520,20 @@ impl BrowserWindow {
     fn become_private(&mut self, store: EphemeralStore) {
         self.links.private = Some(store);
         let hues = [(268., 0.5), (232., 0.45)];
-        self.spaces = vec![Space {
-            id: crate::prefs::new_space_id(),
-            name: "Private".into(),
-            icon: "eye-off".into(),
-            theme: SpaceTheme {
-                colors: hues
-                    .into_iter()
-                    .map(|(hue, saturation)| ThemeColor { hue, saturation })
-                    .collect(),
-                intensity: 0.9,
-                grain: true,
-            },
-            tabs: Vec::new(),
-            favorites: Vec::new(),
-            last_active: None,
-            pins_collapsed: false,
-            folders: Vec::new(),
-            profile: None,
-            control: None,
-            delivered_unread: false,
-        }];
+        let theme = SpaceTheme {
+            colors: hues
+                .into_iter()
+                .map(|(hue, saturation)| ThemeColor { hue, saturation })
+                .collect(),
+            intensity: 0.9,
+            grain: true,
+        };
+        self.spaces = vec![Space::new(
+            crate::prefs::new_space_id(),
+            "Private",
+            "eye-off",
+            theme,
+        )];
         self.current = 0;
     }
 

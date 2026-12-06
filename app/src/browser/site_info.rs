@@ -6,8 +6,7 @@
 
 use gpui::{
     div, point, prelude::*, px, rgba, App, Context, Div, ElementId, EventEmitter, FocusHandle,
-    FontWeight, KeyDownEvent, MouseButton, Pixels, Point, Role, SharedString, Stateful,
-    Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    FontWeight, MouseButton, Pixels, Point, Role, SharedString, Stateful, Subscription, Window,
 };
 use gpui_cef::{PageSecurity, SiteCertificate};
 
@@ -192,11 +191,12 @@ impl SiteInfo {
     /// being the active one.
     fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        self._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
-                this.finish(true, cx);
-            }
-        }));
+        self._activation = Some(crate::ui::dismiss_on_deactivate(
+            window,
+            cx,
+            |_| true,
+            |this, cx| this.finish(true, cx),
+        ));
     }
 
     fn finish(&mut self, deactivated: bool, cx: &mut Context<Self>) {
@@ -430,19 +430,7 @@ impl Render for SiteInfo {
 
         // The window is see-through. A click on it anywhere but the panel
         // closes the panel.
-        div()
-            .relative()
-            .size_full()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.finish(false, cx);
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish(false, cx)),
-            )
+        crate::ui::dismissible_backdrop(&self.focus, cx, |this, _, cx| this.finish(false, cx))
             .child(panel)
     }
 }
@@ -560,27 +548,8 @@ impl BrowserWindow {
                 cx,
             )
         });
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window.bounds())),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: window.display(cx).map(|display| display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
-        let over = crate::window_chrome::screen_frame(window);
-        let opened = cx.open_window(options, {
-            let info = info.clone();
-            move |window, cx| {
-                crate::window_chrome::lay_over(window, over, cx);
-                info.update(cx, |info, cx| info.attach(window, cx));
-                info
-            }
+        let opened = crate::ui::open_popup_overlay(window, cx, true, &info, |info, window, cx| {
+            info.attach(window, cx)
         });
         match opened {
             Ok(handle) => {
