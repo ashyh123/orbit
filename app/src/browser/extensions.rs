@@ -36,8 +36,8 @@ use std::{
 use base64::Engine as _;
 use gpui::{
     div, img, point, prelude::*, px, rgba, size, AnyElement, App, Bounds, Context, Entity,
-    Focusable, FontWeight, Global, Keystroke, MouseButton, Pixels, Point, RenderImage, Role,
-    SharedString, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
+    FocusHandle, Focusable, FontWeight, Global, Keystroke, MouseButton, Pixels, Point, RenderImage,
+    Role, SharedString, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
     WindowHandle, WindowKind, WindowOptions,
 };
 use gpui_cef::{Webview, WebviewEvent, WebviewOptions};
@@ -219,6 +219,107 @@ fn parse_call(message: &str) -> Option<Call> {
     })
 }
 
+/// Per-extension values that can be overridden per tab (`Some(tab_id)`) or
+/// set extension-wide (`None`).
+#[derive(Clone)]
+pub(super) struct ScopedMap<T>(HashMap<(String, Option<i64>), T>);
+
+impl<T> Default for ScopedMap<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<T> ScopedMap<T> {
+    pub(super) fn get(&self, ext: &str, tab: Option<i64>) -> Option<&T> {
+        let key = |t| (ext.to_string(), t);
+        tab.and_then(|t| self.0.get(&key(Some(t))))
+            .or_else(|| self.0.get(&key(None)))
+    }
+
+    pub(super) fn insert(&mut self, ext: &str, tab: Option<i64>, val: T) {
+        self.0.insert((ext.to_string(), tab), val);
+    }
+
+    pub(super) fn entry(
+        &mut self,
+        ext: &str,
+        tab: Option<i64>,
+    ) -> std::collections::hash_map::Entry<'_, (String, Option<i64>), T> {
+        self.0.entry((ext.to_string(), tab))
+    }
+
+    pub(super) fn remove_extension(&mut self, ext: &str) {
+        self.0.retain(|(owner, _), _| owner != ext);
+    }
+
+    pub(super) fn retain_live_tabs(&mut self, live: impl Fn(&Option<i64>) -> bool) {
+        self.0.retain(|(_, tab), _| live(tab));
+    }
+}
+
+pub(super) fn popup_window_options(window: &Window, focus: bool, cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(window.bounds())),
+        titlebar: None,
+        focus,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        display_id: window.display(cx).map(|display| display.id()),
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    }
+}
+
+pub(super) fn attach_popup<T: 'static>(
+    focus: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on_deactivate: impl Fn(&mut T, &mut Context<T>) + 'static,
+) -> Subscription {
+    window.focus(focus, cx);
+    cx.observe_window_activation(window, move |this, window, cx| {
+        if !window.is_window_active() {
+            on_deactivate(this, cx);
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tab_json(
+    id: i64,
+    index: usize,
+    window_id: i64,
+    url: &str,
+    title: &str,
+    active: bool,
+    pinned: bool,
+    muted: bool,
+    loading: bool,
+) -> Value {
+    json!({
+        "id": id,
+        "index": index,
+        "windowId": window_id,
+        "url": url,
+        "title": title,
+        "active": active,
+        "highlighted": active,
+        "selected": active,
+        "pinned": pinned,
+        "audible": false,
+        "mutedInfo": { "muted": muted },
+        "status": if loading { "loading" } else { "complete" },
+        "incognito": false,
+        "discarded": false,
+        "autoDiscardable": true,
+        "groupId": -1,
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct Hub {
     /// The profile this hub is for: `None` for the main one.
@@ -238,10 +339,10 @@ pub(crate) struct Hub {
     disabled: Vec<Disabled>,
     windows: Vec<(i64, WindowHandle<BrowserWindow>)>,
     seen: Snapshot,
-    badges: HashMap<(String, Option<i64>), Badge>,
+    badges: ScopedMap<Badge>,
     icons: HashMap<String, Arc<RenderImage>>,
     tab_icons: HashMap<(String, u64), Arc<RenderImage>>,
-    popup_pages: HashMap<(String, Option<i64>), String>,
+    popup_pages: ScopedMap<String>,
     popup: Option<OpenPopup>,
     /// Which extension's popup last closed, and when.
     popup_closed: Option<(String, Instant)>,
@@ -267,8 +368,8 @@ pub(crate) struct Hub {
     page_windows: Vec<PageWindow>,
     /// By window and optional tab id. A window shows one panel at a time.
     panels: HashMap<PanelKey, SidePanel>,
-    panel_paths: HashMap<(String, Option<i64>), String>,
-    panel_enabled: HashMap<(String, Option<i64>), bool>,
+    panel_paths: ScopedMap<String>,
+    panel_enabled: ScopedMap<bool>,
     panel_on_click: HashSet<String>,
     /// As of the last sync: reading a window's bounds takes the whole app.
     window_bounds: HashMap<i64, Bounds<Pixels>>,
@@ -1122,13 +1223,12 @@ impl Hub {
         }
         update_menus(|menus| menus.remove_all(extension));
         self.active_tabs.remove(extension);
-        self.badges.retain(|(owner, _), _| owner != extension);
+        self.badges.remove_extension(extension);
         self.icons.remove(extension);
         self.tab_icons.retain(|(owner, _), _| owner != extension);
-        self.popup_pages.retain(|(owner, _), _| owner != extension);
-        self.panel_paths.retain(|(owner, _), _| owner != extension);
-        self.panel_enabled
-            .retain(|(owner, _), _| owner != extension);
+        self.popup_pages.remove_extension(extension);
+        self.panel_paths.remove_extension(extension);
+        self.panel_enabled.remove_extension(extension);
         self.panel_on_click.remove(extension);
         self.tokens.retain(|(owner, _), _| owner != extension);
         self.later.retain(|later| later.extension != extension);
@@ -1323,15 +1423,15 @@ impl Hub {
         for key in closed_tab_panels {
             self.close_panel(key, cx);
         }
-        self.panel_paths.retain(|(_, tab), _| live(tab));
-        self.panel_enabled.retain(|(_, tab), _| live(tab));
-        self.badges.retain(|(_, tab), _| live(tab));
+        self.panel_paths.retain_live_tabs(live);
+        self.panel_enabled.retain_live_tabs(live);
+        self.badges.retain_live_tabs(live);
         self.tab_icons.retain(|(_, tab), _| {
             i64::try_from(*tab)
                 .ok()
                 .is_some_and(|id| url_of(id).is_some())
         });
-        self.popup_pages.retain(|(_, tab), _| live(tab));
+        self.popup_pages.retain_live_tabs(live);
     }
 
     /// Answers the calls whose new page has its id by now.
@@ -1398,6 +1498,11 @@ impl Hub {
                 Err(format!("This extension does not have {permission}"))
             }
         };
+        if let Some((ns, _)) = call.method.split_once('.') {
+            if matches!(ns, "sidePanel" | "contextMenus" | "identity") {
+                needs(ns)?;
+            }
+        }
         match call.method.as_str() {
             "state" => {
                 let snapshot = self.snapshot(cx);
@@ -1522,7 +1627,6 @@ impl Hub {
                 done(Value::Null)
             }
             "sidePanel.open" => {
-                needs("sidePanel")?;
                 // No room beside a first run's welcome page.
                 if self.first_run_in_front(cx) {
                     return Err(windows::NOT_YET.into());
@@ -1531,17 +1635,14 @@ impl Hub {
                 done(Value::Null)
             }
             "sidePanel.close" => {
-                needs("sidePanel")?;
                 self.close_panel_matching(extension, first, cx);
                 done(Value::Null)
             }
             "sidePanel.setOptions" => {
-                needs("sidePanel")?;
                 self.set_panel_options(extension, first, cx)?;
                 done(Value::Null)
             }
             "sidePanel.setPanelBehavior" => {
-                needs("sidePanel")?;
                 if first["openPanelOnActionClick"] == true {
                     self.panel_on_click.insert(extension.to_string());
                 } else {
@@ -1555,7 +1656,6 @@ impl Hub {
                 done(Value::Null)
             }
             "contextMenus.create" => {
-                needs("contextMenus")?;
                 let name = self
                     .extension(extension)
                     .map(|extension| extension.info.name.clone())
@@ -1564,37 +1664,26 @@ impl Hub {
                 done(Value::Null)
             }
             "contextMenus.update" => {
-                needs("contextMenus")?;
                 update_menus(|menus| menus.update(extension, first, second))?;
                 done(Value::Null)
             }
             "contextMenus.remove" => {
-                needs("contextMenus")?;
                 update_menus(|menus| menus.remove(extension, first));
                 done(Value::Null)
             }
             "contextMenus.removeAll" => {
-                needs("contextMenus")?;
                 update_menus(|menus| menus.remove_all(extension));
                 done(Value::Null)
             }
-            "identity.launchWebAuthFlow" => {
-                needs("identity")?;
-                self.start_web_auth(extension, &call.id, first, cx)
-            }
-            "identity.getAuthToken" => {
-                needs("identity")?;
-                self.start_auth_token(extension, &call.id, first, cx)
-            }
+            "identity.launchWebAuthFlow" => self.start_web_auth(extension, &call.id, first, cx),
+            "identity.getAuthToken" => self.start_auth_token(extension, &call.id, first, cx),
             "identity.removeCachedAuthToken" => {
-                needs("identity")?;
                 let token = first["token"].as_str().unwrap_or_default();
                 self.tokens
                     .retain(|(owner, _), (held, _)| owner != extension || held != token);
                 done(Value::Null)
             }
             "identity.clearAllCachedAuthTokens" => {
-                needs("identity")?;
                 self.tokens.retain(|(owner, _), _| owner != extension);
                 done(Value::Null)
             }
@@ -1825,15 +1914,15 @@ impl Hub {
                 return Err(format!("No tab with id: {tab}."));
             }
         }
-        let key = (extension.to_string(), tab);
         match name {
             "setBadgeText" => {
                 let text = details["text"].as_str().unwrap_or_default();
-                self.badges.entry(key).or_default().text = text.chars().take(MAX_BADGE).collect();
+                self.badges.entry(extension, tab).or_default().text =
+                    text.chars().take(MAX_BADGE).collect();
             }
             "setBadgeBackgroundColor" => {
                 if let Some(color) = badge_color(&details["color"]) {
-                    self.badges.entry(key).or_default().color = color;
+                    self.badges.entry(extension, tab).or_default().color = color;
                 }
             }
             "setPopup" => {
@@ -1843,7 +1932,7 @@ impl Hub {
                     page => access::own_page(extension, page)
                         .ok_or_else(|| format!("Cannot use {page} as a popup"))?,
                 };
-                self.popup_pages.insert(key, page);
+                self.popup_pages.insert(extension, tab, page);
             }
             "setIcon" => {
                 let image =
@@ -2023,8 +2112,7 @@ impl Hub {
 
     fn popup_page(&self, extension: &str, cx: &App) -> Option<String> {
         let tab = self.active_tab_id(cx);
-        let set = |tab| self.popup_pages.get(&(extension.to_string(), tab));
-        let page = match set(tab).or_else(|| set(None)) {
+        let page = match self.popup_pages.get(extension, tab) {
             Some(page) => Some(page.clone()),
             None => self.extension(extension)?.info.popup.clone(),
         };
@@ -2032,12 +2120,9 @@ impl Hub {
     }
 
     pub(super) fn badge(&self, extension: &str, tab: Option<i64>) -> Option<&Badge> {
-        let key = |tab| (extension.to_string(), tab);
-        self.badges
-            .get(&key(tab))
-            .filter(|badge| !badge.text.is_empty())
-            .or_else(|| self.badges.get(&key(None)))
-            .filter(|badge| !badge.text.is_empty())
+        let non_empty = |t| self.badges.get(extension, t).filter(|b| !b.text.is_empty());
+        tab.and_then(|t| non_empty(Some(t)))
+            .or_else(|| non_empty(None))
     }
 
     pub(super) fn dynamic_icon(
@@ -2911,24 +2996,17 @@ impl BrowserWindow {
     ) -> Option<Value> {
         let page = tab.webview.as_ref()?.read(cx);
         let active = self.active == Some(tab.id);
-        Some(json!({
-            "id": Self::extension_tab_id(page, ids)?,
-            "index": index,
-            "windowId": window_id,
-            "url": tab.url(cx),
-            "title": tab.title(cx),
-            "active": active,
-            "highlighted": active,
-            "selected": active,
-            "pinned": tab.pinned,
-            "audible": false,
-            "mutedInfo": { "muted": page.is_audio_muted() },
-            "status": if page.is_loading() { "loading" } else { "complete" },
-            "incognito": false,
-            "discarded": false,
-            "autoDiscardable": true,
-            "groupId": -1,
-        }))
+        Some(tab_json(
+            Self::extension_tab_id(page, ids)?,
+            index,
+            window_id,
+            &tab.url(cx),
+            &tab.title(cx),
+            active,
+            tab.pinned,
+            page.is_audio_muted(),
+            page.is_loading(),
+        ))
     }
 
     fn extension_tab_info(&self, id: u64, window_id: i64, ids: &TabIds, cx: &App) -> Option<Value> {
@@ -3409,6 +3487,51 @@ fn select_toolbar_indices(
     (0..total).take(max).collect()
 }
 
+fn extension_json(
+    key: &str,
+    chromium_id: Option<&str>,
+    info: &extensions::Info,
+    enabled: bool,
+    pinned: bool,
+    detail: bool,
+) -> Value {
+    let mut obj = json!({
+        "id": key,
+        "chromium_id": chromium_id,
+        "name": info.name,
+        "version": info.version,
+        "description": info.description,
+        "enabled": enabled,
+        "pinned": pinned,
+    });
+    if detail {
+        obj["popup"] = json!(info.popup);
+        obj["side_panel"] = json!(info.side_panel);
+        obj["options"] = json!(info.options);
+        obj["abilities"] = json!(info.abilities);
+        obj["reach"] = json!(info.reach);
+    }
+    obj
+}
+
+fn hub_find_key(hub: &Hub, id: &str, include_disabled: bool) -> Option<(String, bool)> {
+    for ext in &hub.extensions {
+        let key = extensions::folder_key(&ext.info.dir);
+        if key == id || ext.id == id {
+            return Some((key, hub.is_pinned(&ext.info)));
+        }
+    }
+    if include_disabled {
+        for ext in &hub.disabled {
+            let key = extensions::folder_key(&ext.info.dir);
+            if key == id || ext.id.as_deref() == Some(id) {
+                return Some((key, false));
+            }
+        }
+    }
+    None
+}
+
 impl BrowserWindow {
     pub(crate) fn agent_extensions_list(&self, cx: &App) -> Vec<Value> {
         if let Some(hub) = self.space_hub(cx) {
@@ -3416,27 +3539,25 @@ impl BrowserWindow {
             let mut out = Vec::with_capacity(hub.extensions.len() + hub.disabled.len());
             for ext in &hub.extensions {
                 let key = extensions::folder_key(&ext.info.dir);
-                out.push(json!({
-                    "id": key,
-                    "chromium_id": ext.id,
-                    "name": ext.info.name,
-                    "version": ext.info.version,
-                    "description": ext.info.description,
-                    "enabled": true,
-                    "pinned": hub.is_pinned(&ext.info),
-                }));
+                out.push(extension_json(
+                    &key,
+                    Some(&ext.id),
+                    &ext.info,
+                    true,
+                    hub.is_pinned(&ext.info),
+                    false,
+                ));
             }
             for ext in &hub.disabled {
                 let key = extensions::folder_key(&ext.info.dir);
-                out.push(json!({
-                    "id": key,
-                    "chromium_id": ext.id,
-                    "name": ext.info.name,
-                    "version": ext.info.version,
-                    "description": ext.info.description,
-                    "enabled": false,
-                    "pinned": false,
-                }));
+                out.push(extension_json(
+                    &key,
+                    ext.id.as_deref(),
+                    &ext.info,
+                    false,
+                    false,
+                    false,
+                ));
             }
             return out;
         }
@@ -3450,15 +3571,14 @@ impl BrowserWindow {
                 let info = extensions::info(&dir).ok()?;
                 let key = extensions::folder_key(&dir);
                 let enabled = extensions::state_in(&dir, profile).unwrap_or(info.enabled);
-                Some(json!({
-                    "id": key,
-                    "chromium_id": Value::Null,
-                    "name": info.name,
-                    "version": info.version,
-                    "description": info.description,
-                    "enabled": enabled,
-                    "pinned": pins.iter().any(|p| p == &key),
-                }))
+                Some(extension_json(
+                    &key,
+                    None,
+                    &info,
+                    enabled,
+                    pins.iter().any(|p| p == &key),
+                    false,
+                ))
             })
             .collect()
     }
@@ -3469,70 +3589,42 @@ impl BrowserWindow {
             for ext in &hub.extensions {
                 let key = extensions::folder_key(&ext.info.dir);
                 if key == id || ext.id == id {
-                    return Some(json!({
-                        "id": key,
-                        "chromium_id": ext.id,
-                        "name": ext.info.name,
-                        "version": ext.info.version,
-                        "description": ext.info.description,
-                        "enabled": true,
-                        "pinned": hub.is_pinned(&ext.info),
-                        "popup": ext.info.popup,
-                        "side_panel": ext.info.side_panel,
-                        "options": ext.info.options,
-                        "abilities": ext.info.abilities,
-                        "reach": ext.info.reach,
-                    }));
+                    return Some(extension_json(
+                        &key,
+                        Some(&ext.id),
+                        &ext.info,
+                        true,
+                        hub.is_pinned(&ext.info),
+                        true,
+                    ));
                 }
             }
             for ext in &hub.disabled {
                 let key = extensions::folder_key(&ext.info.dir);
                 if key == id || ext.id.as_deref() == Some(id) {
-                    return Some(json!({
-                        "id": key,
-                        "chromium_id": ext.id,
-                        "name": ext.info.name,
-                        "version": ext.info.version,
-                        "description": ext.info.description,
-                        "enabled": false,
-                        "pinned": false,
-                        "popup": ext.info.popup,
-                        "side_panel": ext.info.side_panel,
-                        "options": ext.info.options,
-                        "abilities": ext.info.abilities,
-                        "reach": ext.info.reach,
-                    }));
+                    return Some(extension_json(
+                        &key,
+                        ext.id.as_deref(),
+                        &ext.info,
+                        false,
+                        false,
+                        true,
+                    ));
                 }
             }
             return None;
         }
-        for dir in extensions::installed_dirs() {
-            let key = extensions::folder_key(&dir);
-            if key == id {
-                if let Ok(info) = extensions::info(&dir) {
-                    let profile = self
-                        .extensions_profile()
-                        .unwrap_or(extensions::MAIN_PROFILE);
-                    let enabled = extensions::state_in(&dir, profile).unwrap_or(info.enabled);
-                    let pinned = extensions::pinned().iter().any(|p| p == &key);
-                    return Some(json!({
-                        "id": key,
-                        "chromium_id": Value::Null,
-                        "name": info.name,
-                        "version": info.version,
-                        "description": info.description,
-                        "enabled": enabled,
-                        "pinned": pinned,
-                        "popup": info.popup,
-                        "side_panel": info.side_panel,
-                        "options": info.options,
-                        "abilities": info.abilities,
-                        "reach": info.reach,
-                    }));
-                }
-            }
-        }
-        None
+        let dir = extensions::installed_dirs()
+            .into_iter()
+            .find(|dir| extensions::folder_key(dir) == id)?;
+        let info = extensions::info(&dir).ok()?;
+        let key = extensions::folder_key(&dir);
+        let profile = self
+            .extensions_profile()
+            .unwrap_or(extensions::MAIN_PROFILE);
+        let enabled = extensions::state_in(&dir, profile).unwrap_or(info.enabled);
+        let pinned = extensions::pinned().iter().any(|p| p == &key);
+        Some(extension_json(&key, None, &info, enabled, pinned, true))
     }
 
     pub(crate) fn agent_extension_set_enabled(
@@ -3542,23 +3634,9 @@ impl BrowserWindow {
         cx: &mut App,
     ) -> Result<(), String> {
         if let Some(hub) = self.space_hub(cx) {
-            let resolved_key = {
-                let h = hub.read(cx);
-                h.extensions
-                    .iter()
-                    .find(|e| extensions::folder_key(&e.info.dir) == id || e.id == id)
-                    .map(|e| extensions::folder_key(&e.info.dir))
-                    .or_else(|| {
-                        h.disabled
-                            .iter()
-                            .find(|e| {
-                                extensions::folder_key(&e.info.dir) == id
-                                    || e.id.as_deref() == Some(id)
-                            })
-                            .map(|e| extensions::folder_key(&e.info.dir))
-                    })
-            }
-            .ok_or_else(|| format!("Extension {id:?} not found."))?;
+            let resolved_key = hub_find_key(hub.read(cx), id, true)
+                .map(|(k, _)| k)
+                .ok_or_else(|| format!("Extension {id:?} not found."))?;
             hub.update(cx, |hub, cx| {
                 if enabled {
                     hub.enable(&resolved_key, cx);
@@ -3586,17 +3664,8 @@ impl BrowserWindow {
         cx: &mut App,
     ) -> Result<(), String> {
         if let Some(hub) = self.space_hub(cx) {
-            let (resolved_key, currently_pinned) = {
-                let h = hub.read(cx);
-                let ext = h
-                    .extensions
-                    .iter()
-                    .find(|e| extensions::folder_key(&e.info.dir) == id || e.id == id)
-                    .ok_or_else(|| format!("Enabled extension {id:?} not found for pinning."))?;
-                let key = extensions::folder_key(&ext.info.dir);
-                let is_pinned = h.is_pinned(&ext.info);
-                (key, is_pinned)
-            };
+            let (resolved_key, currently_pinned) = hub_find_key(hub.read(cx), id, false)
+                .ok_or_else(|| format!("Enabled extension {id:?} not found for pinning."))?;
             if currently_pinned != pinned {
                 hub.update(cx, |hub, cx| hub.toggle_pin(&resolved_key, cx));
             }

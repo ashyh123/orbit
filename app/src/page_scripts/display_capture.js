@@ -9,7 +9,6 @@
 // reach around it.
 (() => {
   try {
-    const PREFIX = 'gpui-cef:message:orbit-share:';
     // How long the app gets to say it heard. Past this it is not listening,
     // while the user may take as long as they like in the picker.
     const REPLY_TIMEOUT = 3000;
@@ -35,26 +34,32 @@
     const then = Promise.prototype.then;
     const later = setTimeout;
     const cancel = clearTimeout;
-    const debug = console.debug.bind(console);
-    const stringify = JSON.stringify;
     const activation = navigator.userActivation;
     const isActive = Object.getOwnPropertyDescriptor(
       window.UserActivation?.prototype ?? {},
       'isActive',
     )?.get;
-    // Messages and constraints have no prototype, so nothing the page puts on
-    // Object.prototype (a toJSON, a getter for a constraint the script leaves
-    // out) runs while they are read.
-    const post = message => debug(PREFIX + stringify(message));
 
-    let token = null;
     // Replies waited on, by request id.
     const asked = create(null);
     const live = new Set();
     const stops = new WeakMap();
     let nextRequest = 0;
 
-    const send = message => post({ __proto__: null, ...message, token });
+    // The page can call this too, so a reply counts only with the token,
+    // and the first token heard is the one kept: a page that got in first
+    // with one of its own is left with a script the app does not answer.
+    const bridge = window[Symbol.for('gpui.bridge')](
+      'gpui-cef:message:orbit-share:',
+      'gpui.bridge.dc',
+      reply => {
+        if (reply.stop && live.size > 0) stopAll();
+        const id = reply.id;
+        if (typeof id === 'string') asked[id]?.(reply);
+      },
+      { checkToken: true },
+    );
+    const send = bridge.send;
     const refused = () => new DOMException('Permission denied', 'NotAllowedError');
 
     // Sends `message`, and calls `reply` with the app's next reply about it,
@@ -191,7 +196,7 @@
         // error for it. Nor is one nobody clicked for: a page must not get to
         // bring the picker up by itself.
         const clicked = activation && isActive ? apply(isActive, activation, []) : false;
-        if (!token || !clicked || constraints?.video === false) {
+        if (!bridge.token() || !clicked || constraints?.video === false) {
           return useOriginal(this, constraints);
         }
         return capture(this, constraints);
@@ -201,26 +206,6 @@
       enumerable: true,
     });
 
-    defineProperty(window, Symbol.for('gpui.bridge.dc'), {
-      __proto__: null,
-      value: reply => {
-        // The page can call this too, so a reply counts only with the token,
-        // and the first token heard is the one kept: a page that got in first
-        // with one of its own is left with a script the app does not answer.
-        const said = reply?.token;
-        if (typeof said !== 'string') return;
-        if (token === null) {
-          token = said;
-          // `ready` tells the app this document is new.
-          send({ kind: 'ready' });
-        } else if (said !== token) {
-          return;
-        }
-        if (reply.stop && live.size > 0) stopAll();
-        const id = reply.id;
-        if (typeof id === 'string') asked[id]?.(reply);
-      },
-    });
-    post({ kind: 'hello' });
+    bridge.hello();
   } catch {}
 })();

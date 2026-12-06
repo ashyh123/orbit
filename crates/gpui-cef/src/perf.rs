@@ -156,21 +156,7 @@ mod signpost_ffi {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod signpost_ffi {
-    pub(super) fn id() -> u64 {
-        0
-    }
-
-    pub(super) fn begin(_id: u64, _name: &str) {}
-
-    pub(super) fn end(_id: u64, _name: &str, _detail: &str) {}
-
-    pub(super) fn event(_name: &str, _detail: &str) {}
-}
-
-/// Generates a unique `os_signpost` interval ID (0 when signposts are disabled
-/// or on non-macOS platforms).
+/// Generates a unique `os_signpost` interval ID (0 when signposts are disabled).
 pub fn signpost_id() -> u64 {
     signpost_ffi::id()
 }

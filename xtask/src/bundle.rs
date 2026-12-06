@@ -109,11 +109,7 @@ impl Signing {
 
 /// What `security find-identity -v -p codesigning` lists, or nothing.
 fn keychain_identities() -> String {
-    Command::new("security")
-        .args(["find-identity", "-v", "-p", "codesigning"])
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default()
+    sign::find_identities().unwrap_or_default()
 }
 
 /// The team of the identity whose SHA-1 is `hash`, from lines like
@@ -123,14 +119,41 @@ fn team_of_hash(hash: &str, listing: &str) -> Option<String> {
     if hash.len() != 40 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    listing.lines().find_map(|line| {
-        let (_, rest) = line.trim().split_once(") ")?;
-        let (listed, name) = rest.split_once(' ')?;
-        if !listed.eq_ignore_ascii_case(hash) {
-            return None;
-        }
-        provisioning::identity_team(name.trim().trim_matches('"')).map(str::to_string)
-    })
+    sign::identities(listing)
+        .into_iter()
+        .find_map(|(listed, name)| {
+            listed
+                .eq_ignore_ascii_case(hash)
+                .then(|| provisioning::identity_team(name))
+                .flatten()
+                .map(str::to_string)
+        })
+}
+
+fn finish_layout(
+    app: &Path,
+    binaries: &Path,
+    signed: bool,
+    embedded: Option<&updates::UpdateConfig>,
+    cef_dir_path: Option<&Path>,
+    sparkle_license: Option<&Path>,
+    incremental: bool,
+) -> anyhow::Result<(PathBuf, cef_kind::CefKind)> {
+    add_agent_cli(app, binaries)?;
+    info_plist::apply(app, signed, embedded)?;
+    info_plist::name_helpers(app)?;
+    let framework = app.join("Contents/Frameworks").join(CEF_FRAMEWORK);
+    notices::write(
+        app,
+        &framework,
+        cef_dir_path,
+        sparkle_license,
+        signed,
+        incremental,
+    )?;
+    let kind = cef_kind::read(&framework)?;
+    println!("CEF: {kind}");
+    Ok((framework, kind))
 }
 
 /// Builds and lays out a bundle. A release is left unsigned: the caller signs
@@ -196,21 +219,16 @@ pub fn assemble(
         let main_to = app.join("Contents/MacOS").join(EXECUTABLE);
         fs::copy(&main_from, &main_to)
             .with_context(|| format!("could not copy {} into the bundle", main_from.display()))?;
-        add_agent_cli(&app, &binaries)?;
         update_helper_executables(&app, &binaries.join(HELPER))?;
-        info_plist::apply(&app, signed, embedded.as_ref())?;
-        info_plist::name_helpers(&app)?;
-        let framework = app.join("Contents/Frameworks").join(CEF_FRAMEWORK);
-        notices::write(
+        finish_layout(
             &app,
-            &framework,
+            &binaries,
+            signed,
+            embedded.as_ref(),
             cef_dir_path.as_deref(),
             None,
-            signed,
             true,
         )?;
-        let kind = cef_kind::read(&framework)?;
-        println!("CEF: {kind}");
         return Ok(app);
     }
 
@@ -218,27 +236,21 @@ pub fn assemble(
         remove_dir_if_present(&stale)?;
     }
     fs::create_dir_all(&out_dir)?;
-    let app = lay_out(&out_dir, &profile.binaries(target), resources)?;
-    add_agent_cli(&app, &profile.binaries(target))?;
-
-    info_plist::apply(&app, signed, embedded.as_ref())?;
-    info_plist::name_helpers(&app)?;
+    let binaries = profile.binaries(target);
+    let app = lay_out(&out_dir, &binaries, resources)?;
     let sparkle_license = match embedded {
         Some(_) => Some(sparkle::embed(&app, target)?.join("LICENSE")),
         None => None,
     };
-
-    let framework = app.join("Contents/Frameworks").join(CEF_FRAMEWORK);
-    notices::write(
+    let (framework, kind) = finish_layout(
         &app,
-        &framework,
+        &binaries,
+        signed,
+        embedded.as_ref(),
         cef_dir_path.as_deref(),
         sparkle_license.as_deref(),
-        signed,
         false,
     )?;
-    let kind = cef_kind::read(&framework)?;
-    println!("CEF: {kind}");
     if profile == Profile::Dev {
         if let Some(stamp) = stamp {
             fs::write(app.join("Contents/.dev-bundle-stamp"), stamp)?;

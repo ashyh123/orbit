@@ -222,20 +222,19 @@ impl<'a> Planner<'a> {
     }
 }
 
-/// Plans each profile's bookmarks as a folder of its own, collapsed, at the
-/// end of the pinned tabs of the space showing. A profile whose folder is in
-/// that space already is skipped whole: importing again would only bring
-/// back what was taken out of it since.
-pub fn plan_bookmarks(bookmarks: &[(String, Vec<Item>)], existing: &Existing, plan: &mut Plan) {
-    let Some(space) = existing.spaces.get(existing.current) else {
-        return;
-    };
-    let mut planner = Planner::new(None);
+fn walk_profile_bookmarks<'a>(
+    planner: &mut Planner<'a>,
+    space: Option<&ExistingSpace>,
+    bookmarks: impl IntoIterator<Item = (&'a str, &'a [Item])>,
+    plan: &mut Plan,
+) {
     for (name, items) in bookmarks {
-        let there = space
-            .folders
-            .iter()
-            .any(|folder| folder.parent.is_none() && folder.name.eq_ignore_ascii_case(name));
+        let there = space.is_some_and(|space| {
+            space
+                .folders
+                .iter()
+                .any(|folder| folder.parent.is_none() && folder.name.eq_ignore_ascii_case(name))
+        });
         if there {
             plan.warnings.push(format!(
                 "{name} are already here, so they were left as they are."
@@ -245,13 +244,31 @@ pub fn plan_bookmarks(bookmarks: &[(String, Vec<Item>)], existing: &Existing, pl
         }
         planner.walk(
             &[Item::Folder(FolderItem {
-                title: name.clone(),
+                title: name.to_string(),
                 collapsed: true,
-                items: items.clone(),
+                items: items.to_vec(),
             })],
             None,
         );
     }
+}
+
+/// Plans each profile's bookmarks as a folder of its own, collapsed, at the
+/// end of the pinned tabs of the space showing. A profile whose folder is in
+/// that space already is skipped whole: importing again would only bring
+/// back what was taken out of it since.
+pub fn plan_bookmarks(bookmarks: &[(String, Vec<Item>)], existing: &Existing, plan: &mut Plan) {
+    let Some(space) = existing.spaces.get(existing.current) else {
+        return;
+    };
+    let mut planner = Planner::new(None);
+    walk_profile_bookmarks(
+        &mut planner,
+        Some(space),
+        bookmarks.iter().map(|(n, i)| (n.as_str(), i.as_slice())),
+        plan,
+    );
+    plan.already_here += planner.already_here;
     if !planner.pins.is_empty() {
         plan.spaces.push(SpacePlan {
             target: Some(existing.current),
@@ -326,30 +343,15 @@ pub fn plan_sources(
                     .insert(source_id.clone(), profile.clone());
 
                 let mut planner = Planner::new(have);
-                for bm in bookmarks.iter().filter(|b| b.source_id == *source_id) {
-                    let already_folder = have.is_some_and(|space| {
-                        space.folders.iter().any(|folder| {
-                            folder.parent.is_none()
-                                && folder.name.eq_ignore_ascii_case(&bm.folder_name)
-                        })
-                    });
-                    if already_folder {
-                        plan.warnings.push(format!(
-                            "{} are already here, so they were left as they are.",
-                            bm.folder_name
-                        ));
-                        plan.already_here += count_links(&bm.items);
-                        continue;
-                    }
-                    planner.walk(
-                        &[Item::Folder(FolderItem {
-                            title: bm.folder_name.clone(),
-                            collapsed: true,
-                            items: bm.items.clone(),
-                        })],
-                        None,
-                    );
-                }
+                walk_profile_bookmarks(
+                    &mut planner,
+                    have,
+                    bookmarks
+                        .iter()
+                        .filter(|b| b.source_id == *source_id)
+                        .map(|b| (b.folder_name.as_str(), b.items.as_slice())),
+                    plan,
+                );
                 plan.already_here += planner.already_here;
 
                 let nothing = planner.pins.is_empty() && planner.folders.is_empty();

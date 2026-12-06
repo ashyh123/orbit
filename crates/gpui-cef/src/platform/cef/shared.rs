@@ -19,7 +19,7 @@ const CONSOLE_LOG_CAPACITY: usize = 200;
 const MENU_BAR_INSET: i32 = 25;
 
 /// Copyable, comparable mirror of [`cef::Rect`] for `Cell` storage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ScreenRect {
     x: i32,
     y: i32,
@@ -127,7 +127,16 @@ impl FrameSlot {
     }
 }
 
+struct ActivityClock(Cell<std::time::Instant>);
+
+impl Default for ActivityClock {
+    fn default() -> Self {
+        Self(Cell::new(std::time::Instant::now()))
+    }
+}
+
 /// Shared state for one webview.
+#[derive(Default)]
 pub(crate) struct Shared {
     /// The rect gpui laid this out at, in window space. Used to translate mouse
     /// positions into view space.
@@ -234,7 +243,7 @@ pub(crate) struct Shared {
     /// When this view last saw paint, load, resize, or input activity, so
     /// off-screen views can drop from 60Hz to an idle begin-frame rate once
     /// quiescent.
-    last_activity: Cell<std::time::Instant>,
+    last_activity: ActivityClock,
     /// The resize handed to CEF that it has not delivered a frame for yet:
     /// the frame size in device pixels, and when it was asked for. While set,
     /// no other resize is sent and the pump drives CEF's pipeline faster.
@@ -282,76 +291,83 @@ pub(crate) struct Shared {
     adblock: Arc<super::adblock::AdblockControl>,
 }
 
+macro_rules! shared_accessors {
+    (cell_get: $(($field:ident, $get:ident, $ty:ty)),* $(,)?) => {
+        $(pub(crate) fn $get(&self) -> $ty { self.$field.get() })*
+    };
+    (cell_get_set: $(($field:ident, $get:ident, $set:ident, $ty:ty)),* $(,)?) => {
+        $(
+            pub(crate) fn $get(&self) -> $ty { self.$field.get() }
+            pub(crate) fn $set(&self, val: $ty) { self.$field.set(val); }
+        )*
+    };
+    (refcell_get_set: $(($field:ident, $get:ident, $set:ident, $ty:ty)),* $(,)?) => {
+        $(
+            pub(crate) fn $get(&self) -> $ty { self.$field.borrow().clone() }
+            pub(crate) fn $set(&self, val: $ty) { *self.$field.borrow_mut() = val; }
+        )*
+    };
+    (refcell_get: $(($field:ident, $get:ident, $ty:ty)),* $(,)?) => {
+        $(pub(crate) fn $get(&self) -> $ty { self.$field.borrow().clone() })*
+    };
+    (refcell_take: $(($field:ident, $take:ident, $ty:ty)),* $(,)?) => {
+        $(pub(crate) fn $take(&self) -> $ty { std::mem::take(&mut *self.$field.borrow_mut()) })*
+    };
+}
+
 impl Shared {
+    shared_accessors!(
+        cell_get:
+            (bounds, bounds, Bounds<Pixels>),
+            (view_size, view_size, Size<Pixels>),
+            (scale_factor, scale_factor, f32),
+            (reported_size, reported_size, Size<Pixels>),
+            (is_loading, is_loading, bool),
+            (can_go_back, can_go_back, bool),
+            (can_go_forward, can_go_forward, bool),
+            (cursor, cursor, CursorStyle),
+            (closing, is_closing, bool),
+    );
+    shared_accessors!(
+        cell_get_set:
+            (osr_hidden, osr_hidden, set_osr_hidden, bool),
+            (frozen, is_frozen, set_frozen, bool),
+            (backdrop, backdrop, set_backdrop, u32),
+            (broken, is_broken, set_broken, bool),
+    );
+    shared_accessors!(
+        refcell_get_set:
+            (navigation_filter, navigation_filter, set_navigation_filter, Option<crate::NavigationFilter>),
+            (reserved_shortcuts, reserved_shortcuts, set_reserved_shortcuts, Vec<gpui::Keystroke>),
+            (message_source, message_source, set_message_source, Option<String>),
+    );
+    shared_accessors!(
+        refcell_get:
+            (popup_template, popup_template, Option<super::PopupTemplate>),
+            (favicon, favicon, Option<Arc<RenderImage>>),
+            (composition, composition, String),
+            (title, title, String),
+            (url, url, String),
+    );
+    shared_accessors!(
+        refcell_take:
+            (messages, take_messages, Vec<String>),
+            (events, take_events, Vec<crate::WebviewEvent>),
+            (pending_shortcuts, take_shortcuts, Vec<gpui::Keystroke>),
+    );
+
     pub(crate) fn new(url: String) -> Rc<Self> {
         Rc::new(Self {
-            bounds: Cell::new(Bounds::default()),
-            held_size: Cell::new(None),
-            overlay: Cell::new(None),
-            spots: RefCell::new(Vec::new()),
             // CEF rejects a zero-sized view, so start out non-zero.
             view_size: Cell::new(size(px(800.), px(600.))),
             reported_size: Cell::new(size(px(800.), px(600.))),
             scale_factor: Cell::new(1.),
-            view: FrameSlot::default(),
-            popup: FrameSlot::default(),
-            popup_visible: Cell::new(false),
-            popup_rect: Cell::new(Bounds::default()),
-            dirty: Cell::new(false),
-            resized: Cell::new(false),
-            title: RefCell::new(String::new()),
             url: RefCell::new(url),
-            is_loading: Cell::new(false),
-            broken: Cell::new(false),
-            can_go_back: Cell::new(false),
-            can_go_forward: Cell::new(false),
-            cursor: Cell::new(CursorStyle::Arrow),
-            composition: RefCell::new(String::new()),
-            composition_bounds: RefCell::new(Vec::new()),
-            received_frame: Cell::new(false),
-            browser: RefCell::new(None),
-            messages: RefCell::new(Vec::new()),
-            events: RefCell::new(Vec::new()),
-            closing: Cell::new(false),
-            popup_template: RefCell::new(None),
-            navigation_filter: RefCell::new(None),
-            popup_seed: RefCell::new(None),
-            creating_popups: RefCell::new(Default::default()),
-            target_id: RefCell::new(None),
-            target_observer: RefCell::new(None),
-            devtools_ffi: RefCell::new(None),
-            input_in_flight: Arc::default(),
-            renderer_bridge: super::renderer_bridge::RendererBridge::new(),
-            osr_hidden: Cell::new(false),
-            frozen: Cell::new(false),
-            favicon: RefCell::new(None),
-            favicon_request: Cell::new(0),
             backdrop: Cell::new(0xffffff),
-            veil: Cell::new(None),
-            last_begin_frame: Cell::new(None),
-            last_activity: Cell::new(std::time::Instant::now()),
-            resize_in_flight: Cell::new(None),
-            capture_refresh_wanted: Cell::new(false),
-            last_capture_refresh: Cell::new(None),
-            copier: RefCell::new(None),
-            native_view: Cell::new(None),
-            webkit: Cell::new(None),
-            native_dirty: Cell::new(false),
-            native_frame_dirty: Cell::new(false),
-            native_hidden: Cell::new(None),
-            native_keyboard: Cell::new(None),
-            native_queued_at: Cell::new(None),
-            native_parent: Cell::new(None),
-            window: Cell::new(None),
-            reserved_shortcuts: RefCell::new(Vec::new()),
-            message_source: RefCell::new(None),
-            pending_shortcuts: RefCell::new(Vec::new()),
-            page_got_focus: Cell::new(false),
             console_logs: Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_LOG_CAPACITY))),
             display_rect: Cell::new(DEFAULT_DISPLAY_RECT),
             display_avail_rect: Cell::new(DEFAULT_DISPLAY_AVAIL_RECT),
-            window_screen_rect: Cell::new(None),
-            adblock: Arc::new(super::adblock::AdblockControl::new(true)),
+            ..Default::default()
         })
     }
 
@@ -538,22 +554,6 @@ impl Shared {
         (screen_x, screen_y)
     }
 
-    pub(crate) fn set_osr_hidden(&self, hidden: bool) {
-        self.osr_hidden.set(hidden);
-    }
-
-    pub(crate) fn osr_hidden(&self) -> bool {
-        self.osr_hidden.get()
-    }
-
-    pub(crate) fn is_frozen(&self) -> bool {
-        self.frozen.get()
-    }
-
-    pub(crate) fn set_frozen(&self, frozen: bool) {
-        self.frozen.set(frozen);
-    }
-
     /// Drops retained off-screen frame and GPU copy buffers when hiding an OSR
     /// view. Any displaced CPU frame is queued in `stale_cpu` and `dirty` is
     /// set so the pump drops it from gpui's texture cache.
@@ -572,11 +572,6 @@ impl Shared {
         self.note_activity();
     }
 
-    /// The messages posted since the last call.
-    pub(crate) fn take_messages(&self) -> Vec<String> {
-        std::mem::take(&mut *self.messages.borrow_mut())
-    }
-
     /// Queues an event; the pump emits it on its next pass, with gpui's App
     /// free to be borrowed.
     pub(crate) fn push_event(&self, event: crate::WebviewEvent) {
@@ -584,10 +579,6 @@ impl Shared {
         self.dirty.set(true);
         self.note_activity();
         super::pump::schedule(0.);
-    }
-
-    pub(crate) fn take_events(&self) -> Vec<crate::WebviewEvent> {
-        std::mem::take(&mut *self.events.borrow_mut())
     }
 
     pub(crate) fn set_closing(&self) {
@@ -612,24 +603,8 @@ impl Shared {
             .map_or(0, |browser| browser.identifier())
     }
 
-    pub(crate) fn is_closing(&self) -> bool {
-        self.closing.get()
-    }
-
     pub(crate) fn set_popup_template(&self, template: super::PopupTemplate) {
         *self.popup_template.borrow_mut() = Some(template);
-    }
-
-    pub(crate) fn popup_template(&self) -> Option<super::PopupTemplate> {
-        self.popup_template.borrow().clone()
-    }
-
-    pub(crate) fn set_navigation_filter(&self, filter: Option<crate::NavigationFilter>) {
-        *self.navigation_filter.borrow_mut() = filter;
-    }
-
-    pub(crate) fn navigation_filter(&self) -> Option<crate::NavigationFilter> {
-        self.navigation_filter.borrow().clone()
     }
 
     /// Whether the navigation filter, if any, lets the page go to `url`.
@@ -794,18 +769,6 @@ impl Shared {
             .map(|(bounds, radius)| (*bounds, *radius, 0.))
             .collect();
         view.set_frame(self.bounds.get(), self.held_size.get(), &holes);
-    }
-
-    pub(crate) fn bounds(&self) -> Bounds<Pixels> {
-        self.bounds.get()
-    }
-
-    pub(crate) fn view_size(&self) -> Size<Pixels> {
-        self.view_size.get()
-    }
-
-    pub(crate) fn scale_factor(&self) -> f32 {
-        self.scale_factor.get()
     }
 
     pub(crate) fn put_frame(&self, frame: Frame) {
@@ -1073,22 +1036,6 @@ impl Shared {
         }
     }
 
-    pub(crate) fn set_reserved_shortcuts(&self, shortcuts: Vec<gpui::Keystroke>) {
-        *self.reserved_shortcuts.borrow_mut() = shortcuts;
-    }
-
-    pub(crate) fn reserved_shortcuts(&self) -> Vec<gpui::Keystroke> {
-        self.reserved_shortcuts.borrow().clone()
-    }
-
-    pub(crate) fn set_message_source(&self, source: Option<String>) {
-        *self.message_source.borrow_mut() = source;
-    }
-
-    pub(crate) fn message_source(&self) -> Option<String> {
-        self.message_source.borrow().clone()
-    }
-
     pub(crate) fn is_reserved_shortcut(&self, keystroke: &gpui::Keystroke) -> bool {
         let matches = |reserved: &gpui::Keystroke| {
             reserved.modifiers == keystroke.modifiers && reserved.key == keystroke.key
@@ -1102,10 +1049,6 @@ impl Shared {
         self.pending_shortcuts.borrow_mut().push(keystroke);
         // Handed to gpui by the pump, which may be ticking slowly while idle.
         super::pump::schedule(0.);
-    }
-
-    pub(crate) fn take_shortcuts(&self) -> Vec<gpui::Keystroke> {
-        std::mem::take(&mut *self.pending_shortcuts.borrow_mut())
     }
 
     pub(crate) fn set_page_got_focus(&self) {
@@ -1130,11 +1073,6 @@ impl Shared {
             None => copier.insert(super::copy::SurfaceCopier::new()?),
         };
         copier.copy(source, is_popup)
-    }
-
-    /// The size `get_view_rect` reports to CEF.
-    pub(crate) fn reported_size(&self) -> Size<Pixels> {
-        self.reported_size.get()
     }
 
     /// Whether to hand CEF a resize now. If so, the reported size moves to the
@@ -1240,7 +1178,7 @@ impl Shared {
     /// Records paint, load, resize, or input activity so an off-screen view
     /// keeps 60Hz begin-frames for [`Self::OSR_ACTIVE_WINDOW`].
     pub(crate) fn note_activity(&self) {
-        self.last_activity.set(std::time::Instant::now());
+        self.last_activity.0.set(std::time::Instant::now());
     }
 
     /// Whether an off-screen view needs 60Hz begin-frames right now: while a
@@ -1249,7 +1187,7 @@ impl Shared {
     pub(crate) fn osr_active(&self) -> bool {
         self.resize_in_flight()
             || self.is_loading()
-            || self.last_activity.get().elapsed() < Self::OSR_ACTIVE_WINDOW
+            || self.last_activity.0.get().elapsed() < Self::OSR_ACTIVE_WINDOW
     }
 
     /// Veils the page until `after` from now at the latest.
@@ -1272,14 +1210,6 @@ impl Shared {
             self.native_dirty.set(true);
             super::pump::schedule(after.as_secs_f64());
         }
-    }
-
-    pub(crate) fn set_backdrop(&self, rgb: u32) {
-        self.backdrop.set(rgb);
-    }
-
-    pub(crate) fn backdrop(&self) -> u32 {
-        self.backdrop.get()
     }
 
     #[cfg(test)]
@@ -1310,10 +1240,6 @@ impl Shared {
         self.dirty.set(true);
     }
 
-    pub(crate) fn favicon(&self) -> Option<Arc<RenderImage>> {
-        self.favicon.borrow().clone()
-    }
-
     pub(crate) fn set_url(&self, url: String) {
         *self.url.borrow_mut() = url;
         self.dirty.set(true);
@@ -1328,18 +1254,6 @@ impl Shared {
         self.note_activity();
     }
 
-    pub(crate) fn is_loading(&self) -> bool {
-        self.is_loading.get()
-    }
-
-    pub(crate) fn can_go_back(&self) -> bool {
-        self.can_go_back.get()
-    }
-
-    pub(crate) fn can_go_forward(&self) -> bool {
-        self.can_go_forward.get()
-    }
-
     pub(crate) fn set_cursor(&self, cursor: CursorStyle) {
         if self.cursor.replace(cursor) != cursor {
             // The cursor is applied while painting, so a repaint has to happen.
@@ -1348,20 +1262,12 @@ impl Shared {
         }
     }
 
-    pub(crate) fn cursor(&self) -> CursorStyle {
-        self.cursor.get()
-    }
-
     /// Records the text the IME is composing, or clears it when `text` is empty.
     pub(crate) fn set_composition(&self, text: &str) {
         let mut composition = self.composition.borrow_mut();
         composition.clear();
         composition.push_str(text);
         self.note_activity();
-    }
-
-    pub(crate) fn composition(&self) -> String {
-        self.composition.borrow().clone()
     }
 
     /// The per-character rects CEF reports through `OnImeCompositionRangeChanged`.
@@ -1385,23 +1291,6 @@ impl Shared {
             None => return None,
         };
         slice.iter().copied().reduce(|acc, rect| acc.union(&rect))
-    }
-
-    pub(crate) fn title(&self) -> String {
-        self.title.borrow().clone()
-    }
-
-    pub(crate) fn url(&self) -> String {
-        self.url.borrow().clone()
-    }
-
-    /// See `broken`.
-    pub(crate) fn set_broken(&self, broken: bool) {
-        self.broken.set(broken);
-    }
-
-    pub(crate) fn is_broken(&self) -> bool {
-        self.broken.get()
     }
 
     /// Has the pump repaint the application soon, for state kept outside
@@ -1668,7 +1557,7 @@ mod tests {
         let expired = std::time::Instant::now()
             .checked_sub(Shared::OSR_ACTIVE_WINDOW + std::time::Duration::from_millis(50))
             .unwrap();
-        shared.last_activity.set(expired);
+        shared.last_activity.0.set(expired);
         assert!(!shared.osr_active());
 
         // Loading keeps it active even if last_activity is old.
@@ -1684,7 +1573,7 @@ mod tests {
         // A resize in flight also keeps it active even after the window expires.
         shared.set_layout(bounds(0., 0., 640., 480.), 1., None);
         assert!(shared.take_resize_to_send());
-        shared.last_activity.set(expired);
+        shared.last_activity.0.set(expired);
         assert!(shared.osr_active());
     }
 

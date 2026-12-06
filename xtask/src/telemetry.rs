@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Context};
 
-use crate::bundle::Signing;
+use crate::{bundle::Signing, cmd};
 
 /// What the browser reads with `option_env!`.
 pub const KEY_VAR: &str = "ORBIT_POSTHOG_KEY";
@@ -23,12 +23,14 @@ pub struct TelemetryConfig {
 
 fn parse(text: &str) -> anyhow::Result<Option<TelemetryConfig>> {
     let config: serde_json::Value = serde_json::from_str(text)?;
-    let field = |name: &str| config[name].as_str().unwrap_or_default().trim().to_string();
-    let (key, host) = (field("posthog_key"), field("posthog_host"));
+    let (key, host) = (
+        cmd::json_field(&config, "posthog_key"),
+        cmd::json_field(&config, "posthog_host"),
+    );
     if key.is_empty() {
         return Ok(None);
     }
-    let team_id = crate::updates::team_id(&field("team_id"))?;
+    let team_id = crate::updates::team_id(&cmd::json_field(&config, "team_id"))?;
     if !key.starts_with("phc_") {
         bail!("posthog_key should be a project key, starting with phc_");
     }
@@ -44,19 +46,14 @@ pub fn configured() -> anyhow::Result<Option<TelemetryConfig>> {
 
 /// The config a build signed so gets, if any, and a line saying why.
 fn decide(config: Option<TelemetryConfig>, signing: &Signing) -> (Option<TelemetryConfig>, String) {
-    let Some(config) = config else {
-        return (
-            None,
-            "Usage counts: off, xtask/telemetry.json has no key".into(),
-        );
-    };
-    match signing.refusal(&config.team_id) {
-        Some(why) => (None, format!("Usage counts: off, {why}")),
-        None => {
-            let line = format!("Usage counts: on, to {}", config.host);
-            (Some(config), line)
-        }
-    }
+    cmd::decide_team_gated(
+        config,
+        signing,
+        "Usage counts",
+        "xtask/telemetry.json has no key",
+        |c| &c.team_id,
+        |c| format!("to {}", c.host),
+    )
 }
 
 /// What goes into a build signed so, said out loud.

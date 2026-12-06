@@ -30,6 +30,7 @@ mod input;
 mod media;
 mod native;
 mod nsapp;
+mod objc_util;
 pub mod overlay;
 mod page;
 pub mod passwords;
@@ -1714,18 +1715,8 @@ impl Webview {
     /// Sets the off-screen hidden state directly on `BrowserHost` without
     /// touching windowed native views.
     pub fn set_osr_hidden(&self, hidden: bool) {
-        if self.shared.is_windowed() {
-            return;
-        }
-        if !hidden {
-            self.unfreeze();
-        }
-        self.shared.set_osr_hidden(hidden);
-        if let Some(host) = self.host() {
-            host.was_hidden(hidden as _);
-        }
-        if hidden {
-            self.shared.release_osr_buffers();
+        if !self.shared.is_windowed() {
+            self.set_hidden(hidden);
         }
     }
 
@@ -2066,27 +2057,11 @@ impl WebviewSurface {
         let view = self.shared.view_size();
         let fits = (f32::from(width) - f32::from(view.width)).abs() < 1.
             && (f32::from(height) - f32::from(view.height)).abs() < 1.;
-        if fits {
-            return frame_element(frame, self.corner_radius);
-        }
-        // Only the top-left corner is sure to line up with the view's corner.
-        let radius = self.corner_radius;
-        match frame {
-            Frame::Accelerated(buffer) => surface(buffer.clone())
-                .object_fit(ObjectFit::Fill)
-                .w(width)
-                .h(height)
-                .flex_shrink_0()
-                .rounded_tl(radius)
-                .into_any_element(),
-            Frame::Cpu(image) => gpui::img(ImageSource::Render(image.clone()))
-                .object_fit(ObjectFit::Fill)
-                .w(width)
-                .h(height)
-                .flex_shrink_0()
-                .rounded_tl(radius)
-                .into_any_element(),
-        }
+        frame_element(
+            frame,
+            self.corner_radius,
+            (!fits).then_some((width, height)),
+        )
     }
 
     fn build_child(&self) -> Option<AnyElement> {
@@ -2104,7 +2079,7 @@ impl WebviewSurface {
                     .top(rect.origin.y)
                     .w(rect.size.width)
                     .h(rect.size.height)
-                    .child(frame_element(frame, px(0.)))
+                    .child(frame_element(frame, px(0.), None))
                     .into_any_element()
             })
         });
@@ -2122,18 +2097,37 @@ impl WebviewSurface {
 }
 
 /// Draws one CEF layer, whichever way its frame arrived.
-fn frame_element(frame: &Frame, corner_radius: Pixels) -> AnyElement {
+fn frame_element(
+    frame: &Frame,
+    corner_radius: Pixels,
+    pinned: Option<(Pixels, Pixels)>,
+) -> AnyElement {
+    fn style<E: gpui::Styled + IntoElement>(
+        el: E,
+        corner_radius: Pixels,
+        pinned: Option<(Pixels, Pixels)>,
+    ) -> AnyElement {
+        match pinned {
+            Some((w, h)) => el
+                .w(w)
+                .h(h)
+                .flex_shrink_0()
+                .rounded_tl(corner_radius)
+                .into_any_element(),
+            None => el.size_full().rounded(corner_radius).into_any_element(),
+        }
+    }
     match frame {
-        Frame::Accelerated(buffer) => surface(buffer.clone())
-            .object_fit(ObjectFit::Fill)
-            .size_full()
-            .rounded(corner_radius)
-            .into_any_element(),
-        Frame::Cpu(image) => gpui::img(ImageSource::Render(image.clone()))
-            .object_fit(ObjectFit::Fill)
-            .size_full()
-            .rounded(corner_radius)
-            .into_any_element(),
+        Frame::Accelerated(buffer) => style(
+            surface(buffer.clone()).object_fit(ObjectFit::Fill),
+            corner_radius,
+            pinned,
+        ),
+        Frame::Cpu(image) => style(
+            gpui::img(ImageSource::Render(image.clone())).object_fit(ObjectFit::Fill),
+            corner_radius,
+            pinned,
+        ),
     }
 }
 

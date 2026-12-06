@@ -17,7 +17,7 @@ use gpui::{Bounds, Pixels, Size, Window};
 use objc2::{
     msg_send,
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
-    sel, Encoding, RefEncode,
+    sel,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -224,30 +224,10 @@ fn blocker_class() -> Option<&'static AnyClass> {
     })
 }
 
-/// Core Graphics' path type, for the overlay hole (see `set_overlay_hole`).
-#[repr(C)]
-struct CGPath {
-    _private: [u8; 0],
-}
-
-// SAFETY: matches how Objective-C encodes a `CGPathRef`.
-unsafe impl RefEncode for CGPath {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGPath", &[]));
-}
-
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGPathCreateMutable() -> *mut CGPath;
-    fn CGPathAddRect(path: *mut CGPath, transform: *const c_void, rect: NSRect);
-    fn CGPathAddRoundedRect(
-        path: *mut CGPath,
-        transform: *const c_void,
-        rect: NSRect,
-        corner_width: f64,
-        corner_height: f64,
-    );
-    fn CGPathRelease(path: *mut CGPath);
-}
+use super::objc_util::{
+    with_disabled_actions, CGPath, CGPathAddRect, CGPathAddRoundedRect, CGPathCreateMutable,
+    CGPathRelease,
+};
 
 thread_local! {
     /// gpui views already given a tracking area (see `track_mouse_for_gpui`).
@@ -610,14 +590,9 @@ impl NativeView {
         };
         let mask = &*self.hole_mask;
         let blocker = &*self.hole_blocker;
-        let Some(transaction) = AnyClass::get(c"CATransaction") else {
-            return;
-        };
         // Layer changes animate by default; the holes have to follow gpui's
         // frame exactly.
-        let _: () = msg_send![transaction, begin];
-        let _: () = msg_send![transaction, setDisableActions: Bool::YES];
-        match around {
+        with_disabled_actions(|| match around {
             Some(around) => {
                 let bounds = NSRect::new(NSPoint::new(0., 0.), clip_frame.size);
                 let outside = CGPathCreateMutable();
@@ -657,8 +632,7 @@ impl NativeView {
                 }
                 let _: () = msg_send![blocker, setHidden: Bool::YES];
             }
-        }
-        let _: () = msg_send![transaction, commit];
+        });
         // RUST_LOG=input=debug: what is in gpui's view, bottom to top, and
         // what a click in the middle of the hole would land on.
         if let Some(frame) =

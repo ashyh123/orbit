@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{bail, Context};
 
-use crate::{APP_NAME, VERSION};
+use crate::{cmd, APP_NAME, VERSION};
 
 const PROFILE_VAR: &str = "ORBIT_NOTARY_PROFILE";
 const ACCOUNT_VARS: [&str; 3] = [
@@ -84,19 +84,13 @@ fn has_developer_id(codesign_details: &str) -> bool {
         .any(|line| line.starts_with("Authority=Developer ID Application"))
 }
 
-pub fn run(command: &mut Command) -> anyhow::Result<()> {
-    let status = command
-        .status()
-        .with_context(|| format!("could not run {:?}", command.get_program()))?;
-    anyhow::ensure!(status.success(), "{:?} failed", command.get_program());
-    Ok(())
-}
-
 fn zip(app: &Path, archive: &Path) -> anyhow::Result<()> {
-    run(Command::new("ditto")
-        .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
-        .arg(app)
-        .arg(archive))
+    cmd::run(
+        Command::new("ditto")
+            .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
+            .arg(app)
+            .arg(archive),
+    )
 }
 
 /// The update archive's name, which Sparkle's `generate_appcast` reads the
@@ -143,10 +137,12 @@ pub fn submit(file: &Path, credentials: &[String]) -> anyhow::Result<()> {
 
 /// Attaches the ticket, so Gatekeeper need not ask Apple on first launch.
 pub fn staple(path: &Path) -> anyhow::Result<()> {
-    run(Command::new("xcrun").args(["stapler", "staple"]).arg(path))?;
-    run(Command::new("xcrun")
-        .args(["stapler", "validate"])
-        .arg(path))
+    cmd::run(Command::new("xcrun").args(["stapler", "staple"]).arg(path))?;
+    cmd::run(
+        Command::new("xcrun")
+            .args(["stapler", "validate"])
+            .arg(path),
+    )
 }
 
 /// Leaves a stapled bundle and returns a fresh zip of it in `out`, which is
@@ -167,9 +163,11 @@ pub fn notarize(
     let _ = fs::remove_file(&submission);
 
     staple(app)?;
-    run(Command::new("spctl")
-        .args(["--assess", "--type", "execute", "--verbose=2"])
-        .arg(app))?;
+    cmd::run(
+        Command::new("spctl")
+            .args(["--assess", "--type", "execute", "--verbose=2"])
+            .arg(app),
+    )?;
 
     let archive = out.join(zip_name());
     let _ = fs::remove_file(&archive);

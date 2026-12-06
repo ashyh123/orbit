@@ -19,7 +19,7 @@ use std::{
 use anyhow::{bail, Context};
 use serde_json::Value;
 
-use crate::{cef_kind, APP_NAME, EXECUTABLE, VERSION};
+use crate::{cef_kind, cmd, APP_NAME, EXECUTABLE, VERSION};
 
 /// The names the browser opens them by, in `app/src/browser/pages.rs`.
 pub const NOTICES: &str = "THIRD_PARTY_NOTICES.txt";
@@ -339,24 +339,14 @@ fn sections(root: &Path, framework: &Path, sparkle: Option<&Path>) -> anyhow::Re
 fn metadata(root: &Path) -> anyhow::Result<Value> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target = format!("{}-apple-darwin", std::env::consts::ARCH);
-    let output = Command::new(cargo)
-        .current_dir(root)
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--filter-platform",
-            &target,
-        ])
-        .output()
-        .context("could not run cargo metadata")?;
-    if !output.status.success() {
-        bail!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    serde_json::from_slice(&output.stdout).context("cargo metadata wrote something else than JSON")
+    let stdout = cmd::capture(Command::new(cargo).current_dir(root).args([
+        "metadata",
+        "--format-version",
+        "1",
+        "--filter-platform",
+        &target,
+    ]))?;
+    serde_json::from_str(&stdout).context("cargo metadata wrote something else than JSON")
 }
 
 fn notices_fresh(resources: &Path, lockfile: &Path, cef_dir: Option<&Path>) -> bool {

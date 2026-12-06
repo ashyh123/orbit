@@ -8,17 +8,14 @@ use std::{
 };
 
 use anyhow::Context;
-use sha2::{Digest, Sha256};
+
+use crate::cmd;
 
 const VERSION: &str = "2.10.1";
 const SHA256: &str = "1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27";
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn verify(archive: &[u8], expected: &str) -> anyhow::Result<()> {
-    let actual = hex(&Sha256::digest(archive));
+    let actual = cmd::sha256_hex(archive);
     anyhow::ensure!(
         actual == expected,
         "Sparkle's download has checksum {actual}, not the pinned {expected}"
@@ -37,14 +34,14 @@ pub fn fetch(target: &Path) -> anyhow::Result<PathBuf> {
         let url = format!(
             "https://github.com/sparkle-project/Sparkle/releases/download/{VERSION}/Sparkle-{VERSION}.tar.xz"
         );
-        let status = Command::new("curl")
-            .args(["--fail", "--silent", "--show-error", "--location"])
-            .args(["--retry", "3", "--output"])
-            .arg(&archive)
-            .arg(url)
-            .status()
-            .context("could not run curl")?;
-        anyhow::ensure!(status.success(), "could not download Sparkle");
+        cmd::run(
+            Command::new("curl")
+                .args(["--fail", "--silent", "--show-error", "--location"])
+                .args(["--retry", "3", "--output"])
+                .arg(&archive)
+                .arg(url),
+        )
+        .context("could not download Sparkle")?;
     }
     if let Err(error) = verify(&fs::read(&archive)?, SHA256) {
         fs::remove_file(&archive)?;
@@ -60,14 +57,14 @@ pub fn fetch(target: &Path) -> anyhow::Result<PathBuf> {
     }
     let _ = fs::remove_dir_all(&unpacked);
     fs::create_dir_all(&unpacked)?;
-    let status = Command::new("tar")
-        .arg("-xJf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&unpacked)
-        .status()
-        .context("could not run tar")?;
-    anyhow::ensure!(status.success(), "could not unpack Sparkle");
+    cmd::run(
+        Command::new("tar")
+            .arg("-xJf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&unpacked),
+    )
+    .context("could not unpack Sparkle")?;
     fs::write(&verified, SHA256).context("could not write Sparkle verification stamp")?;
     Ok(unpacked)
 }
@@ -84,12 +81,12 @@ fn remove_xpc_services(framework: &Path) -> io::Result<()> {
 pub fn embed(app: &Path, target: &Path) -> anyhow::Result<PathBuf> {
     let unpacked = fetch(target)?;
     let framework = app.join("Contents/Frameworks/Sparkle.framework");
-    let status = Command::new("ditto")
-        .arg(unpacked.join("Sparkle.framework"))
-        .arg(&framework)
-        .status()
-        .context("could not run ditto")?;
-    anyhow::ensure!(status.success(), "could not copy Sparkle into the bundle");
+    cmd::run(
+        Command::new("ditto")
+            .arg(unpacked.join("Sparkle.framework"))
+            .arg(&framework),
+    )
+    .context("could not copy Sparkle into the bundle")?;
     remove_xpc_services(&framework).context("could not trim Sparkle")?;
     Ok(unpacked)
 }

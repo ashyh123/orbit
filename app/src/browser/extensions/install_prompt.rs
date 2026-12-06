@@ -13,7 +13,6 @@ use std::{
 use gpui::{
     div, img, prelude::*, px, rgb, rgba, Animation, AnimationExt, App, Context, EventEmitter,
     FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, SharedString, Subscription, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 
 use super::{store_page::ButtonState, Offer};
@@ -38,31 +37,15 @@ const SCRIM: u32 = 0x29;
 /// The icon for an ability, and whether it is one to stop and think about:
 /// reach into every site, or into what the user has been doing.
 fn ability_look(words: &str) -> (&'static str, bool) {
-    let has = |part: &str| words.contains(part);
-    if has("every site") {
+    if words == "read and change everything on every site" {
         ("alert-triangle", true)
-    } else if has("site") || has("traffic") {
+    } else if words == "read and change some sites" {
         ("world", false)
-    } else if has("history") || has("where your tabs go") {
-        ("history", false)
-    } else if has("bookmark") {
-        ("bookmark", false)
-    } else if has("download") || has("save whole pages") {
-        ("download", false)
-    } else if has("clipboard") {
-        ("clipboard", false)
-    } else if has("cookies") {
-        ("key", false)
-    } else if has("record") {
-        ("video", false)
-    } else if has("tabs") {
-        ("layout-columns", false)
-    } else if has("debug") {
-        ("code", false)
-    } else if has("apps on this Mac") || has("other extensions") {
-        ("settings", false)
-    } else if has("clear") {
-        ("trash", false)
+    } else if let Some(&(_, _, icon)) = crate::extensions::PERMISSION_WORDS
+        .iter()
+        .find(|&&(_, w, _)| w == words)
+    {
+        (icon, false)
     } else {
         ("puzzle", false)
     }
@@ -124,10 +107,8 @@ impl InstallPrompt {
     /// stops being the active one.
     fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        self._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
-                this.answer(Answer::Cancel { deactivated: true }, cx);
-            }
+        self._activation = Some(super::attach_popup(&self.focus, window, cx, |this, cx| {
+            this.answer(Answer::Cancel { deactivated: true }, cx);
         }));
     }
 
@@ -516,19 +497,7 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut App,
     ) -> gpui::Result<gpui::WindowHandle<InstallPrompt>> {
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window.bounds())),
-            titlebar: None,
-            focus: takes_keyboard,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: window.display(cx).map(|display| display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+        let options = super::popup_window_options(window, takes_keyboard, cx);
         cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let mut prompt = InstallPrompt {

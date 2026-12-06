@@ -189,7 +189,7 @@ fn build_cookie_spec(raw: RawCookie<'_>) -> Option<CookieSpec> {
     })
 }
 
-fn map_chromium_samesite(raw: i64) -> SameSite {
+fn map_samesite(raw: i64) -> SameSite {
     match raw {
         0 => SameSite::None,
         1 => SameSite::Lax,
@@ -198,13 +198,35 @@ fn map_chromium_samesite(raw: i64) -> SameSite {
     }
 }
 
-fn map_firefox_samesite(raw: i64) -> SameSite {
-    match raw {
-        0 => SameSite::None,
-        1 => SameSite::Lax,
-        2 => SameSite::Strict,
-        _ => SameSite::Unspecified,
+fn read_cookie_db<R>(
+    db_path: Option<PathBuf>,
+    label: &str,
+    sql: &str,
+    map_row: fn(&rusqlite::Row<'_>) -> rusqlite::Result<R>,
+    mut to_spec: impl FnMut(&Connection, R, i64) -> Option<CookieSpec>,
+) -> Result<CookieReadOutcome, String> {
+    let Some(db_path) = db_path else {
+        return Ok(CookieReadOutcome::default());
+    };
+    let copy = DatabaseCopy::of(&db_path, &std::env::temp_dir())
+        .map_err(|e| format!("could not copy {label} cookies database: {e}"))?;
+    let conn = Connection::open_with_flags(copy.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("could not open {label} cookies database: {e}"))?;
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("could not read {label} cookies table: {e}"))?;
+    let now = now_unix_secs();
+    let mut outcome = CookieReadOutcome::default();
+    let rows = stmt
+        .query_map([], map_row)
+        .map_err(|e| format!("could not query {label} cookies: {e}"))?;
+    for row in rows {
+        match row.ok().and_then(|r| to_spec(&conn, r, now)) {
+            Some(spec) => outcome.cookies.push(spec),
+            None => outcome.skipped += 1,
+        }
     }
+    Ok(outcome)
 }
 
 /// Reads and decrypts all non-expired cookies from a Chromium profile directory.
@@ -212,34 +234,14 @@ pub fn read_chromium_cookies(
     profile_dir: &Path,
     key: &[u8; 16],
 ) -> Result<CookieReadOutcome, String> {
-    let Some(db_path) = chromium_db_path(profile_dir) else {
-        return Ok(CookieReadOutcome::default());
-    };
-    let copy = DatabaseCopy::of(&db_path, &std::env::temp_dir())
-        .map_err(|e| format!("could not copy cookies database: {e}"))?;
-    let conn = Connection::open_with_flags(copy.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("could not open cookies database: {e}"))?;
-
-    let db_version: i64 = conn
-        .query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| {
-            let text: String = row.get(0)?;
-            Ok(text.parse::<i64>().unwrap_or(0))
-        })
-        .unwrap_or(0);
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT host_key, name, value, encrypted_value, path, expires_utc,
-                    is_secure, is_httponly, samesite
-             FROM cookies",
-        )
-        .map_err(|e| format!("could not read cookies table: {e}"))?;
-
-    let now = now_unix_secs();
-    let mut outcome = CookieReadOutcome::default();
-
-    let rows = stmt
-        .query_map([], |row| {
+    let mut db_version = None;
+    read_cookie_db(
+        chromium_db_path(profile_dir),
+        "Chromium",
+        "SELECT host_key, name, value, encrypted_value, path, expires_utc,
+                is_secure, is_httponly, samesite
+         FROM cookies",
+        |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -251,11 +253,9 @@ pub fn read_chromium_cookies(
                 row.get::<_, i64>(7).unwrap_or(0) != 0,
                 row.get::<_, i64>(8).unwrap_or(-1),
             ))
-        })
-        .map_err(|e| format!("could not query cookies: {e}"))?;
-
-    for row in rows {
-        let Ok((
+        },
+        |conn,
+         (
             host_key,
             name,
             plain_value,
@@ -265,69 +265,43 @@ pub fn read_chromium_cookies(
             is_secure,
             is_httponly,
             samesite,
-        )) = row
-        else {
-            outcome.skipped += 1;
-            continue;
-        };
-
-        let Ok(expires) = chromium_expiry(expires_utc, now) else {
-            outcome.skipped += 1;
-            continue;
-        };
-
-        let value = if !encrypted_value.is_empty() {
-            match decrypt_chromium_v10(&encrypted_value, key, &host_key, db_version) {
-                Some(v) => v,
-                None => {
-                    outcome.skipped += 1;
-                    continue;
-                }
-            }
-        } else {
-            plain_value
-        };
-
-        match build_cookie_spec(RawCookie {
-            host_key: &host_key,
-            name,
-            value,
-            path,
-            secure: is_secure,
-            http_only: is_httponly,
-            expires,
-            same_site: map_chromium_samesite(samesite),
-        }) {
-            Some(spec) => outcome.cookies.push(spec),
-            None => outcome.skipped += 1,
-        }
-    }
-
-    Ok(outcome)
+        ),
+         now| {
+            let ver = *db_version.get_or_insert_with(|| {
+                conn.query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| {
+                    let text: String = row.get(0)?;
+                    Ok(text.parse::<i64>().unwrap_or(0))
+                })
+                .unwrap_or(0)
+            });
+            let expires = chromium_expiry(expires_utc, now).ok()?;
+            let value = if encrypted_value.is_empty() {
+                plain_value
+            } else {
+                decrypt_chromium_v10(&encrypted_value, key, &host_key, ver)?
+            };
+            build_cookie_spec(RawCookie {
+                host_key: &host_key,
+                name,
+                value,
+                path,
+                secure: is_secure,
+                http_only: is_httponly,
+                expires,
+                same_site: map_samesite(samesite),
+            })
+        },
+    )
 }
 
 /// Reads all non-expired cookies from a Firefox / Zen profile directory.
 pub fn read_firefox_cookies(profile_dir: &Path) -> Result<CookieReadOutcome, String> {
-    let Some(db_path) = firefox_db_path(profile_dir) else {
-        return Ok(CookieReadOutcome::default());
-    };
-    let copy = DatabaseCopy::of(&db_path, &std::env::temp_dir())
-        .map_err(|e| format!("could not copy Firefox cookies database: {e}"))?;
-    let conn = Connection::open_with_flags(copy.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("could not open Firefox cookies database: {e}"))?;
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite
-             FROM moz_cookies",
-        )
-        .map_err(|e| format!("could not read moz_cookies table: {e}"))?;
-
-    let now = now_unix_secs();
-    let mut outcome = CookieReadOutcome::default();
-
-    let rows = stmt
-        .query_map([], |row| {
+    read_cookie_db(
+        firefox_db_path(profile_dir),
+        "Firefox",
+        "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite
+         FROM moz_cookies",
+        |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -338,45 +312,28 @@ pub fn read_firefox_cookies(profile_dir: &Path) -> Result<CookieReadOutcome, Str
                 row.get::<_, i64>(6).unwrap_or(0) != 0,
                 row.get::<_, i64>(7).unwrap_or(-1),
             ))
-        })
-        .map_err(|e| format!("could not query moz_cookies: {e}"))?;
-
-    for row in rows {
-        let Ok((host, name, value, path, expiry, is_secure, is_httponly, samesite)) = row else {
-            outcome.skipped += 1;
-            continue;
-        };
-
-        let Ok(expires) = firefox_expiry(expiry, now) else {
-            outcome.skipped += 1;
-            continue;
-        };
-
-        match build_cookie_spec(RawCookie {
-            host_key: &host,
-            name,
-            value,
-            path,
-            secure: is_secure,
-            http_only: is_httponly,
-            expires,
-            same_site: map_firefox_samesite(samesite),
-        }) {
-            Some(spec) => outcome.cookies.push(spec),
-            None => outcome.skipped += 1,
-        }
-    }
-
-    Ok(outcome)
+        },
+        |_conn, (host, name, value, path, expiry, is_secure, is_httponly, samesite), now| {
+            let expires = firefox_expiry(expiry, now).ok()?;
+            build_cookie_spec(RawCookie {
+                host_key: &host,
+                name,
+                value,
+                path,
+                secure: is_secure,
+                http_only: is_httponly,
+                expires,
+                same_site: map_samesite(samesite),
+            })
+        },
+    )
 }
 
 #[cfg(target_os = "macos")]
 mod crypto {
-    use std::ffi::{c_char, c_int, c_uint, c_void};
+    use std::{ffi::c_void, num::NonZeroU32};
 
     const K_CC_SUCCESS: i32 = 0;
-    const K_CC_PBKDF2: u32 = 2;
-    const K_CC_PRF_HMAC_ALG_SHA1: u32 = 1;
     const K_CC_DECRYPT: u32 = 1;
     #[cfg(test)]
     const K_CC_ENCRYPT: u32 = 0;
@@ -384,18 +341,6 @@ mod crypto {
     const K_CC_OPTION_PKCS7_PADDING: u32 = 1;
 
     extern "C" {
-        fn CCKeyDerivationPBKDF(
-            algorithm: u32,
-            password: *const c_char,
-            password_len: usize,
-            salt: *const u8,
-            salt_len: usize,
-            prf: u32,
-            rounds: c_uint,
-            derived_key: *mut u8,
-            derived_key_len: usize,
-        ) -> c_int;
-
         fn CCCrypt(
             op: u32,
             alg: u32,
@@ -416,26 +361,17 @@ mod crypto {
         salt: &[u8],
         rounds: u32,
     ) -> Result<[u8; 16], String> {
+        let rounds =
+            NonZeroU32::new(rounds).ok_or_else(|| "PBKDF2 rounds must be > 0".to_string())?;
         let mut derived = [0u8; 16];
-        // SAFETY: all pointers and lengths match their slice bounds.
-        let status = unsafe {
-            CCKeyDerivationPBKDF(
-                K_CC_PBKDF2,
-                password.as_ptr().cast(),
-                password.len(),
-                salt.as_ptr(),
-                salt.len(),
-                K_CC_PRF_HMAC_ALG_SHA1,
-                rounds,
-                derived.as_mut_ptr(),
-                derived.len(),
-            )
-        };
-        if status == K_CC_SUCCESS {
-            Ok(derived)
-        } else {
-            Err(format!("PBKDF2 derivation failed with status {status}"))
-        }
+        ring::pbkdf2::derive(
+            ring::pbkdf2::PBKDF2_HMAC_SHA1,
+            rounds,
+            salt,
+            password,
+            &mut derived,
+        );
+        Ok(derived)
     }
 
     pub fn aes128_cbc_decrypt(
@@ -764,17 +700,12 @@ mod tests {
 
     #[test]
     fn samesite_mapping_covers_unspecified() {
-        assert_eq!(map_chromium_samesite(0), SameSite::None);
-        assert_eq!(map_chromium_samesite(1), SameSite::Lax);
-        assert_eq!(map_chromium_samesite(2), SameSite::Strict);
-        assert_eq!(map_chromium_samesite(-1), SameSite::Unspecified);
-        assert_eq!(map_chromium_samesite(42), SameSite::Unspecified);
-
-        assert_eq!(map_firefox_samesite(0), SameSite::None);
-        assert_eq!(map_firefox_samesite(1), SameSite::Lax);
-        assert_eq!(map_firefox_samesite(2), SameSite::Strict);
-        assert_eq!(map_firefox_samesite(-1), SameSite::Unspecified);
-        assert_eq!(map_firefox_samesite(99), SameSite::Unspecified);
+        assert_eq!(map_samesite(0), SameSite::None);
+        assert_eq!(map_samesite(1), SameSite::Lax);
+        assert_eq!(map_samesite(2), SameSite::Strict);
+        assert_eq!(map_samesite(-1), SameSite::Unspecified);
+        assert_eq!(map_samesite(42), SameSite::Unspecified);
+        assert_eq!(map_samesite(99), SameSite::Unspecified);
     }
 
     #[cfg(target_os = "macos")]

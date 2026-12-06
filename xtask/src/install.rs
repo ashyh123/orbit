@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{bail, Context};
 
-use crate::{APP_NAME, EXECUTABLE};
+use crate::{cmd, APP_NAME, EXECUTABLE};
 
 /// What the executable was called while the browser was Bark.
 const OLD_EXECUTABLE: &str = "bark-browser";
@@ -32,12 +32,8 @@ pub fn install(app: &Path) -> anyhow::Result<PathBuf> {
     let incoming = applications.join(format!(".{APP_NAME}.incoming.app"));
     let _ = fs::remove_dir_all(&incoming);
     // ditto keeps the framework's symlinks and the signature intact.
-    let status = Command::new("ditto")
-        .arg(app)
-        .arg(&incoming)
-        .status()
-        .context("could not run ditto")?;
-    anyhow::ensure!(status.success(), "could not copy to {}", incoming.display());
+    cmd::run(Command::new("ditto").arg(app).arg(&incoming))
+        .with_context(|| format!("could not copy to {}", incoming.display()))?;
     if installed.exists() {
         fs::remove_dir_all(&installed)?;
     }

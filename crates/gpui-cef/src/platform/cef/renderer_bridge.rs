@@ -163,27 +163,22 @@ impl PendingRequest {
         self.cvar.notify_all();
     }
 
-    fn wait_all(&self, timeout: Duration, grace: Duration) -> Result<Vec<FramePayload>, String> {
+    fn wait_until<R>(
+        &self,
+        timeout: Duration,
+        grace: Option<Duration>,
+        mut check: impl FnMut(&mut PendingState, Instant, Instant) -> Option<Result<R, String>>,
+    ) -> Result<R, String> {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-
         loop {
-            if let Some(err) = state.error.take() {
-                return Err(err);
-            }
-            if let Some(expected) = state.expected {
-                if state.results.len() >= expected {
-                    break;
-                }
-            }
-
-            let effective = match state.main_replied_at {
-                Some(main_at) => deadline.min(main_at + grace),
-                None => deadline,
+            let effective = match (grace, state.main_replied_at) {
+                (Some(g), Some(main_at)) => deadline.min(main_at + g),
+                _ => deadline,
             };
             let now = Instant::now();
-            if now >= effective {
-                break;
+            if let Some(res) = check(&mut state, now, effective) {
+                return res;
             }
             let (guard, _) = self
                 .cvar
@@ -191,56 +186,57 @@ impl PendingRequest {
                 .unwrap_or_else(|e| e.into_inner());
             state = guard;
         }
+    }
 
-        if state.results.is_empty() {
+    fn wait_all(&self, timeout: Duration, grace: Duration) -> Result<Vec<FramePayload>, String> {
+        self.wait_until(timeout, Some(grace), |state, now, effective| {
             if let Some(err) = state.error.take() {
-                return Err(err);
+                return Some(Err(err));
             }
-            return Err(format!(
-                "renderer request timed out after {}ms",
-                timeout.as_millis()
-            ));
-        }
-
-        let mut results = std::mem::take(&mut state.results);
-        results.sort_by(|a, b| {
-            b.is_main
-                .cmp(&a.is_main)
-                .then_with(|| a.frame_id.cmp(&b.frame_id))
-        });
-        Ok(results)
+            let done = state.expected.is_some_and(|n| state.results.len() >= n) || now >= effective;
+            if !done {
+                return None;
+            }
+            if state.results.is_empty() {
+                return Some(Err(format!(
+                    "renderer request timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            let mut results = std::mem::take(&mut state.results);
+            results.sort_by(|a, b| {
+                b.is_main
+                    .cmp(&a.is_main)
+                    .then_with(|| a.frame_id.cmp(&b.frame_id))
+            });
+            Some(Ok(results))
+        })
     }
 
     fn wait_single(&self, timeout: Duration) -> Result<FramePayload, String> {
-        let deadline = Instant::now() + timeout;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-
-        loop {
+        self.wait_until(timeout, None, |state, now, effective| {
             if !state.results.is_empty() {
-                return Ok(state.results.remove(0));
+                return Some(Ok(state.results.remove(0)));
             }
             if let Some(err) = state.error.take() {
-                return Err(err);
+                return Some(Err(err));
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(format!(
+            (now >= effective).then(|| {
+                Err(format!(
                     "renderer frame request timed out after {}ms",
                     timeout.as_millis()
-                ));
-            }
-            let (guard, _) = self
-                .cvar
-                .wait_timeout(state, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            state = guard;
-        }
+                ))
+            })
+        })
     }
 }
 
 wrap_task! {
-    struct DispatchAllFramesTask {
+    // `frame_id`: `None` dispatches to all eligible frames; `Some(id)` targets
+    // one frame (empty string = main frame).
+    struct DispatchFramesTask {
         browser: Browser,
+        frame_id: Option<Arc<str>>,
         req_id: u64,
         op: Arc<str>,
         params_json: Arc<str>,
@@ -249,50 +245,65 @@ wrap_task! {
 
     impl Task {
         fn execute(&self) {
-            let mut id_list = CefStringList::new();
-            self.browser.frame_identifiers(Some(&mut id_list));
-            let ids = super::handlers::strings(&id_list);
-
-            let mut frames: Vec<Frame> = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Some(frame) = self.browser.frame_by_identifier(Some(&CefString::from(id.as_str()))) {
-                    if frame.is_valid() == 0 {
-                        continue;
-                    }
-                    let is_main = frame.is_main() != 0;
-                    let url = CefStringUtf16::from(&frame.url()).to_string();
-                    if should_query_frame(is_main, &url) {
-                        frames.push(frame);
-                    }
+            let frames: Vec<Frame> = match &self.frame_id {
+                Some(target) => {
+                    let frame = if target.is_empty() {
+                        self.browser.main_frame()
+                    } else {
+                        self.browser
+                            .frame_by_identifier(Some(&CefString::from(target.as_ref())))
+                    };
+                    let Some(frame) = frame.filter(|f| f.is_valid() != 0) else {
+                        self.pending
+                            .fail(format!("target frame {:?} not found or invalid", target));
+                        return;
+                    };
+                    vec![frame]
                 }
-            }
-
-            if frames.is_empty() {
-                if let Some(main) = self.browser.main_frame() {
-                    if main.is_valid() != 0 {
-                        frames.push(main);
+                None => {
+                    let mut id_list = CefStringList::new();
+                    self.browser.frame_identifiers(Some(&mut id_list));
+                    let ids = super::handlers::strings(&id_list);
+                    let mut frames: Vec<Frame> = ids
+                        .into_iter()
+                        .filter_map(|id| {
+                            let frame = self
+                                .browser
+                                .frame_by_identifier(Some(&CefString::from(id.as_str())))?;
+                            if frame.is_valid() == 0 {
+                                return None;
+                            }
+                            let is_main = frame.is_main() != 0;
+                            let url = CefStringUtf16::from(&frame.url()).to_string();
+                            should_query_frame(is_main, &url).then_some(frame)
+                        })
+                        .collect();
+                    if frames.is_empty() {
+                        if let Some(main) = self.browser.main_frame().filter(|f| f.is_valid() != 0)
+                        {
+                            frames.push(main);
+                        }
                     }
+                    if frames.is_empty() {
+                        self.pending.fail("no valid frames available".to_string());
+                        return;
+                    }
+                    frames
                 }
-            }
+            };
 
-            if frames.is_empty() {
-                self.pending.fail("no valid frames available".to_string());
-                return;
-            }
-
-            let mut outgoing: Vec<(Frame, ProcessMessage)> = Vec::with_capacity(frames.len());
-            for frame in frames {
-                if let Some(msg) = build_request_message(self.req_id, &self.op, &self.params_json) {
-                    outgoing.push((frame, msg));
-                }
-            }
-
+            let outgoing: Vec<(Frame, ProcessMessage)> = frames
+                .into_iter()
+                .filter_map(|frame| {
+                    build_request_message(self.req_id, &self.op, &self.params_json)
+                        .map(|msg| (frame, msg))
+                })
+                .collect();
             if outgoing.is_empty() {
                 self.pending
                     .fail("failed to allocate CEF process messages".to_string());
                 return;
             }
-
             self.pending.set_expected(outgoing.len());
             for (frame, mut msg) in outgoing {
                 frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
@@ -301,40 +312,18 @@ wrap_task! {
     }
 }
 
-wrap_task! {
-    struct DispatchSingleFrameTask {
-        browser: Browser,
-        frame_id: Arc<str>,
-        req_id: u64,
-        op: Arc<str>,
-        params_json: Arc<str>,
-        pending: Arc<PendingRequest>,
-    }
+struct WatchGuard<'a> {
+    bridge: &'a RendererBridge,
+    watch_id: u64,
+}
 
-    impl Task {
-        fn execute(&self) {
-            let frame = if self.frame_id.is_empty() {
-                self.browser.main_frame()
-            } else {
-                self.browser
-                    .frame_by_identifier(Some(&CefString::from(self.frame_id.as_ref())))
-            };
-            let Some(frame) = frame.filter(|f| f.is_valid() != 0) else {
-                self.pending.fail(format!(
-                    "target frame {:?} not found or invalid",
-                    self.frame_id
-                ));
-                return;
-            };
-            let Some(mut msg) = build_request_message(self.req_id, &self.op, &self.params_json)
-            else {
-                self.pending
-                    .fail("failed to allocate CEF process message".to_string());
-                return;
-            };
-            self.pending.set_expected(1);
-            frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
-        }
+impl Drop for WatchGuard<'_> {
+    fn drop(&mut self) {
+        self.bridge
+            .watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.watch_id);
     }
 }
 
@@ -388,9 +377,9 @@ pub struct RendererBridge {
     watchers: Mutex<HashMap<u64, Arc<WatchWaiter>>>,
 }
 
-impl RendererBridge {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
+impl Default for RendererBridge {
+    fn default() -> Self {
+        Self {
             browser: Mutex::new(None),
             dirty_epoch: AtomicU64::new(0),
             nav_hint_epoch: AtomicU64::new(0),
@@ -399,7 +388,14 @@ impl RendererBridge {
             pending: Mutex::new(HashMap::new()),
             next_watch_id: AtomicU64::new(1),
             watchers: Mutex::new(HashMap::new()),
-        })
+        }
+    }
+}
+
+impl RendererBridge {
+    #[cfg(test)]
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
     }
 
     /// Binds the CEF [`Browser`] handle once created (`on_after_created`).
@@ -470,12 +466,13 @@ impl RendererBridge {
     /// frame first, followed by subframes ordered by `frame_id`.
     ///
     /// Blocks the calling thread; must be called off the GPUI/CEF main thread.
-    pub fn request_all_frames(
+    fn dispatch_request<R>(
         &self,
+        frame_id: Option<&str>,
         op: &str,
         params_json: &str,
-        timeout: Duration,
-    ) -> Result<Vec<FramePayload>, String> {
+        wait: impl FnOnce(&PendingRequest) -> Result<R, String>,
+    ) -> Result<R, String> {
         let browser = self
             .browser
             .lock()
@@ -490,8 +487,9 @@ impl RendererBridge {
             .unwrap_or_else(|e| e.into_inner())
             .insert(req_id, pending.clone());
 
-        let mut task = DispatchAllFramesTask::new(
+        let mut task = DispatchFramesTask::new(
             browser,
+            frame_id.map(Arc::<str>::from),
             req_id,
             Arc::<str>::from(op),
             Arc::<str>::from(params_json),
@@ -506,12 +504,23 @@ impl RendererBridge {
         }
         super::pump::schedule(0.);
 
-        let result = pending.wait_all(timeout, SUBFRAME_GRACE);
+        let result = wait(&pending);
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&req_id);
         result
+    }
+
+    pub fn request_all_frames(
+        &self,
+        op: &str,
+        params_json: &str,
+        timeout: Duration,
+    ) -> Result<Vec<FramePayload>, String> {
+        self.dispatch_request(None, op, params_json, |p| {
+            p.wait_all(timeout, SUBFRAME_GRACE)
+        })
     }
 
     /// Sends an `"orbit.agent.req"` message to a single frame (`frame_id`, or
@@ -525,43 +534,7 @@ impl RendererBridge {
         params_json: &str,
         timeout: Duration,
     ) -> Result<FramePayload, String> {
-        let browser = self
-            .browser
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| "browser is not attached".to_string())?;
-
-        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let pending = Arc::new(PendingRequest::new());
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(req_id, pending.clone());
-
-        let mut task = DispatchSingleFrameTask::new(
-            browser,
-            Arc::<str>::from(frame_id),
-            req_id,
-            Arc::<str>::from(op),
-            Arc::<str>::from(params_json),
-            pending.clone(),
-        );
-        if cef::post_task(ThreadId::UI, Some(&mut task)) == 0 {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&req_id);
-            return Err("failed to post renderer frame request to CEF UI thread".to_string());
-        }
-        super::pump::schedule(0.);
-
-        let result = pending.wait_single(timeout);
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&req_id);
-        result
+        self.dispatch_request(Some(frame_id), op, params_json, |p| p.wait_single(timeout))
     }
 
     /// Arms a push-based renderer watch (`watch_arm`) on `frame_id` and blocks
@@ -589,36 +562,19 @@ impl RendererBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(watch_id, waiter.clone());
+        let _guard = WatchGuard {
+            bridge: self,
+            watch_id,
+        };
 
         let arm_timeout = timeout.min(Duration::from_secs(2));
         let frame_reply =
-            match self.request_frame(frame_id, "watch_arm", &spec.to_string(), arm_timeout) {
-                Ok(reply) => reply,
-                Err(err) => {
-                    self.watchers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&watch_id);
-                    return Err(err);
-                }
-            };
+            self.request_frame(frame_id, "watch_arm", &spec.to_string(), arm_timeout)?;
 
-        let resp: serde_json::Value = match serde_json::from_slice(&frame_reply.bytes) {
-            Ok(val) => val,
-            Err(err) => {
-                self.watchers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&watch_id);
-                return Err(format!("invalid watch_arm response: {err}"));
-            }
-        };
+        let resp: serde_json::Value = serde_json::from_slice(&frame_reply.bytes)
+            .map_err(|err| format!("invalid watch_arm response: {err}"))?;
 
         if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-            self.watchers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&watch_id);
             let msg = resp
                 .get("error")
                 .and_then(|v| v.as_str())
@@ -627,10 +583,6 @@ impl RendererBridge {
         }
 
         if resp.get("immediate").and_then(|v| v.as_bool()) == Some(true) {
-            self.watchers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&watch_id);
             return Ok(Some(resp["matched"].clone()));
         }
 
@@ -645,34 +597,25 @@ impl RendererBridge {
         timeout: Duration,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<Option<serde_json::Value>, String> {
+        let _guard = WatchGuard {
+            bridge: self,
+            watch_id,
+        };
         let deadline = Instant::now() + timeout;
         let mut guard = waiter.result.lock().unwrap_or_else(|e| e.into_inner());
 
         loop {
             if let Some(res) = guard.take() {
-                drop(guard);
-                self.watchers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&watch_id);
                 return res.map(Some);
             }
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 drop(guard);
-                self.watchers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&watch_id);
                 self.send_watch_cancel(frame_id, watch_id);
                 return Err("Cancelled.".to_string());
             }
             let now = Instant::now();
             if now >= deadline {
                 drop(guard);
-                self.watchers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&watch_id);
                 self.send_watch_cancel(frame_id, watch_id);
                 return Ok(None);
             }
@@ -696,9 +639,9 @@ impl RendererBridge {
         };
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let params = serde_json::json!({ "watch_id": watch_id }).to_string();
-        let mut task = DispatchSingleFrameTask::new(
+        let mut task = DispatchFramesTask::new(
             browser,
-            Arc::<str>::from(frame_id),
+            Some(Arc::<str>::from(frame_id)),
             req_id,
             Arc::<str>::from("watch_cancel"),
             Arc::<str>::from(params),

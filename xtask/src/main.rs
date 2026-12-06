@@ -8,6 +8,7 @@
 
 mod bundle;
 mod cef_kind;
+mod cmd;
 mod dmg;
 mod dsym;
 mod icon;

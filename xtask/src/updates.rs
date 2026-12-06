@@ -8,7 +8,7 @@ use anyhow::{bail, Context};
 use base64::Engine;
 use plist::Value;
 
-use crate::bundle::Signing;
+use crate::{bundle::Signing, cmd};
 
 #[derive(Debug, PartialEq)]
 pub struct UpdateConfig {
@@ -52,8 +52,10 @@ impl UpdateConfig {
 
 fn parse(text: &str) -> anyhow::Result<Option<UpdateConfig>> {
     let config: serde_json::Value = serde_json::from_str(text)?;
-    let field = |name: &str| config[name].as_str().unwrap_or_default().trim().to_string();
-    let (feed_url, public_key) = (field("feed_url"), field("public_key"));
+    let (feed_url, public_key) = (
+        cmd::json_field(&config, "feed_url"),
+        cmd::json_field(&config, "public_key"),
+    );
     if feed_url.is_empty() && public_key.is_empty() {
         return Ok(None);
     }
@@ -75,7 +77,7 @@ fn parse(text: &str) -> anyhow::Result<Option<UpdateConfig>> {
     Ok(Some(UpdateConfig {
         feed_url,
         public_key,
-        team_id: team_id(&field("team_id"))?,
+        team_id: team_id(&cmd::json_field(&config, "team_id"))?,
     }))
 }
 
@@ -85,16 +87,14 @@ pub fn configured() -> anyhow::Result<Option<UpdateConfig>> {
 
 /// The config a build signed so gets, if any, and a line saying why.
 fn decide(config: Option<UpdateConfig>, signing: &Signing) -> (Option<UpdateConfig>, String) {
-    let Some(config) = config else {
-        return (None, "Updates: off, xtask/updates.json is empty".into());
-    };
-    match signing.refusal(&config.team_id) {
-        Some(why) => (None, format!("Updates: off, {why}")),
-        None => {
-            let line = format!("Updates: on, from {}", config.feed_url);
-            (Some(config), line)
-        }
-    }
+    cmd::decide_team_gated(
+        config,
+        signing,
+        "Updates",
+        "xtask/updates.json is empty",
+        |c| &c.team_id,
+        |c| format!("from {}", c.feed_url),
+    )
 }
 
 /// What goes into a build signed so, said out loud.

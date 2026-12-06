@@ -13,7 +13,7 @@ use std::{
 use gpui::{
     div, img, point, prelude::*, px, rgba, AnyElement, App, Context, ElementId, EventEmitter,
     FocusHandle, FontWeight, KeyDownEvent, MouseButton, RenderImage, Role, SharedString,
-    Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    Subscription, Window,
 };
 
 use super::{Hub, MAX_PINNED};
@@ -86,11 +86,8 @@ impl ExtensionsPopover {
     }
 
     fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
-        self._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
-                this.finish(true, cx);
-            }
+        self._activation = Some(super::attach_popup(&self.focus, window, cx, |this, cx| {
+            this.finish(true, cx);
         }));
     }
 
@@ -413,19 +410,7 @@ impl BrowserWindow {
 
         let items = self.extension_menu_items(cx);
         let popover = cx.new(|cx| ExtensionsPopover::new(items, cx));
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window.bounds())),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: window.display(cx).map(|display| display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+        let options = super::popup_window_options(window, true, cx);
         let over = crate::window_chrome::screen_frame(window);
         let opened = cx.open_window(options, {
             let popover = popover.clone();

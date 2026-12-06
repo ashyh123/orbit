@@ -91,58 +91,92 @@ const fn chromium(key: &'static str, name: &'static str, dir: &'static str) -> B
     browser(key, name, dir, false, false)
 }
 
+const CHROME_KC: (&str, &str) = ("Chrome Safe Storage", "Chrome");
+const BRAVE_KC: (&str, &str) = ("Brave Safe Storage", "Brave");
+const EDGE_KC: (&str, &str) = ("Microsoft Edge Safe Storage", "Microsoft Edge");
+const OPERA_KC: (&str, &str) = ("Opera Safe Storage", "Opera");
+const CHROMIUM_KC: (&str, &str) = ("Chromium Safe Storage", "Chromium");
+
+macro_rules! browser_table {
+    ($(($ctor:ident, $key:literal, $name:literal, $dir:literal, $app:literal, $kc:expr)),* $(,)?) => {
+        /// The browsers looked for, in the order they are offered.
+        pub const BROWSERS: &[Browser] = &[
+            $($ctor($key, $name, $dir),)*
+        ];
+
+        impl Browser {
+            /// macOS Login Keychain `(service, account)` used by this Chromium-family
+            /// browser to protect cookies. `None` for Gecko browsers (which store
+            /// cookies unencrypted in `cookies.sqlite`) and Safari.
+            pub fn keychain_item(&self) -> Option<(&'static str, &'static str)> {
+                if self.is_firefox || self.key == "safari" {
+                    return None;
+                }
+                Some(match self.key {
+                    $($key => $kc,)*
+                    _ => CHROMIUM_KC,
+                })
+            }
+
+            /// The app's name in an Applications folder.
+            fn app(&self) -> &'static str {
+                match self.key {
+                    "safari" => "Safari.app",
+                    $($key => $app,)*
+                    _ => "Zen.app",
+                }
+            }
+        }
+    };
+}
+
+const fn arc_browser(key: &'static str, name: &'static str, dir: &'static str) -> Browser {
+    browser(key, name, dir, true, false)
+}
+
 const fn firefox_browser(key: &'static str, name: &'static str, dir: &'static str) -> Browser {
     browser(key, name, dir, false, true)
 }
 
-/// The browsers looked for, in the order they are offered.
-pub const BROWSERS: &[Browser] = &[
-    browser("arc", "Arc", "Arc/User Data", true, false),
-    chromium("chrome", "Google Chrome", "Google/Chrome"),
-    chromium("dia", "Dia", "Dia/User Data"),
-    chromium("ego-lite", "ego lite", "Citro Labs/ego lite"),
-    chromium("brave", "Brave", "BraveSoftware/Brave-Browser"),
-    chromium("edge", "Microsoft Edge", "Microsoft Edge"),
-    chromium("vivaldi", "Vivaldi", "Vivaldi"),
-    chromium("helium", "Helium", "net.imput.helium"),
-    chromium("chromium", "Chromium", "Chromium"),
+browser_table! {
+    (arc_browser, "arc", "Arc", "Arc/User Data", "Arc.app", ("Arc Safe Storage", "Arc")),
+    (chromium, "chrome", "Google Chrome", "Google/Chrome", "Google Chrome.app", CHROME_KC),
+    (chromium, "dia", "Dia", "Dia/User Data", "Dia.app", ("Dia Safe Storage", "Dia")),
+    (chromium, "ego-lite", "ego lite", "Citro Labs/ego lite", "ego lite.app", ("ego safe storage", "ego")),
+    (chromium, "brave", "Brave", "BraveSoftware/Brave-Browser", "Brave Browser.app", BRAVE_KC),
+    (chromium, "edge", "Microsoft Edge", "Microsoft Edge", "Microsoft Edge.app", EDGE_KC),
+    (chromium, "vivaldi", "Vivaldi", "Vivaldi", "Vivaldi.app", ("Vivaldi Safe Storage", "Vivaldi")),
+    (chromium, "helium", "Helium", "net.imput.helium", "Helium.app", CHROMIUM_KC),
+    (chromium, "chromium", "Chromium", "Chromium", "Chromium.app", CHROMIUM_KC),
     // Opera keeps its one profile in the user data folder itself.
-    chromium("opera", "Opera", "com.operasoftware.Opera"),
-    chromium("opera-gx", "Opera GX", "com.operasoftware.OperaGX"),
+    (chromium, "opera", "Opera", "com.operasoftware.Opera", "Opera.app", OPERA_KC),
+    (chromium, "opera-gx", "Opera GX", "com.operasoftware.OperaGX", "Opera GX.app", OPERA_KC),
     // The less common of Chromium's family, and the early releases of the
     // common ones. Where each keeps its data is from what is known of it, not
     // from a copy on a Mac here: one that is somewhere else is never found,
     // and so never offered.
-    chromium("chrome-beta", "Chrome Beta", "Google/Chrome Beta"),
-    chromium("chrome-dev", "Chrome Dev", "Google/Chrome Dev"),
-    chromium("chrome-canary", "Chrome Canary", "Google/Chrome Canary"),
-    chromium("comet", "Comet", "Comet"),
-    chromium(
-        "brave-beta",
-        "Brave Beta",
-        "BraveSoftware/Brave-Browser-Beta",
-    ),
-    chromium(
-        "brave-nightly",
-        "Brave Nightly",
-        "BraveSoftware/Brave-Browser-Nightly",
-    ),
-    chromium("edge-beta", "Edge Beta", "Microsoft Edge Beta"),
-    chromium("edge-dev", "Edge Dev", "Microsoft Edge Dev"),
-    chromium("edge-canary", "Edge Canary", "Microsoft Edge Canary"),
-    chromium("sidekick", "Sidekick", "Sidekick"),
-    chromium("thorium", "Thorium", "Thorium"),
-    chromium("yandex", "Yandex", "Yandex/YandexBrowser"),
-    chromium("whale", "Whale", "Naver/Whale"),
-    chromium("wavebox", "Wavebox", "WaveboxApp"),
-    firefox_browser("firefox", "Firefox", "Firefox"),
-    firefox_browser("zen", "Zen", "zen"),
+    (chromium, "chrome-beta", "Chrome Beta", "Google/Chrome Beta", "Google Chrome Beta.app", CHROME_KC),
+    (chromium, "chrome-dev", "Chrome Dev", "Google/Chrome Dev", "Google Chrome Dev.app", CHROME_KC),
+    (chromium, "chrome-canary", "Chrome Canary", "Google/Chrome Canary", "Google Chrome Canary.app", CHROME_KC),
+    (chromium, "comet", "Comet", "Comet", "Comet.app", ("Comet Safe Storage", "Comet")),
+    (chromium, "brave-beta", "Brave Beta", "BraveSoftware/Brave-Browser-Beta", "Brave Browser Beta.app", BRAVE_KC),
+    (chromium, "brave-nightly", "Brave Nightly", "BraveSoftware/Brave-Browser-Nightly", "Brave Browser Nightly.app", BRAVE_KC),
+    (chromium, "edge-beta", "Edge Beta", "Microsoft Edge Beta", "Microsoft Edge Beta.app", EDGE_KC),
+    (chromium, "edge-dev", "Edge Dev", "Microsoft Edge Dev", "Microsoft Edge Dev.app", EDGE_KC),
+    (chromium, "edge-canary", "Edge Canary", "Microsoft Edge Canary", "Microsoft Edge Canary.app", EDGE_KC),
+    (chromium, "sidekick", "Sidekick", "Sidekick", "Sidekick.app", CHROMIUM_KC),
+    (chromium, "thorium", "Thorium", "Thorium", "Thorium.app", CHROMIUM_KC),
+    (chromium, "yandex", "Yandex", "Yandex/YandexBrowser", "Yandex.app", ("Yandex Safe Storage", "Yandex")),
+    (chromium, "whale", "Whale", "Naver/Whale", "Whale.app", CHROMIUM_KC),
+    (chromium, "wavebox", "Wavebox", "WaveboxApp", "Wavebox.app", CHROMIUM_KC),
+    (firefox_browser, "firefox", "Firefox", "Firefox", "Firefox.app", CHROMIUM_KC),
+    (firefox_browser, "zen", "Zen", "zen", "Zen.app", CHROMIUM_KC),
     // And of Firefox's.
-    firefox_browser("librewolf", "LibreWolf", "librewolf"),
-    firefox_browser("waterfox", "Waterfox", "Waterfox"),
-    firefox_browser("floorp", "Floorp", "Floorp"),
-    firefox_browser("mullvad", "Mullvad Browser", "MullvadBrowser"),
-];
+    (firefox_browser, "librewolf", "LibreWolf", "librewolf", "LibreWolf.app", CHROMIUM_KC),
+    (firefox_browser, "waterfox", "Waterfox", "Waterfox", "Waterfox.app", CHROMIUM_KC),
+    (firefox_browser, "floorp", "Floorp", "Floorp", "Floorp.app", CHROMIUM_KC),
+    (firefox_browser, "mullvad", "Mullvad Browser", "MullvadBrowser", "Mullvad Browser.app", CHROMIUM_KC),
+}
 
 /// Safari, which is not looked for: it is on every Mac, and its own folder
 /// cannot be read, so it is offered as a step of its own ([`safari`]).
@@ -152,69 +186,6 @@ pub const SAFARI: Browser = chromium("safari", "Safari", "");
 pub const CUSTOM_CHROMIUM: Browser = chromium("custom", "Custom Chromium", "");
 
 impl Browser {
-    /// macOS Login Keychain `(service, account)` used by this Chromium-family
-    /// browser to protect cookies. `None` for Gecko browsers (which store
-    /// cookies unencrypted in `cookies.sqlite`) and Safari.
-    pub fn keychain_item(&self) -> Option<(&'static str, &'static str)> {
-        if self.is_firefox || self.key == "safari" {
-            return None;
-        }
-        Some(match self.key {
-            "chrome" | "chrome-beta" | "chrome-dev" | "chrome-canary" => {
-                ("Chrome Safe Storage", "Chrome")
-            }
-            "arc" => ("Arc Safe Storage", "Arc"),
-            "dia" => ("Dia Safe Storage", "Dia"),
-            "ego-lite" => ("ego safe storage", "ego"),
-            "brave" | "brave-beta" | "brave-nightly" => ("Brave Safe Storage", "Brave"),
-            "edge" | "edge-beta" | "edge-dev" | "edge-canary" => {
-                ("Microsoft Edge Safe Storage", "Microsoft Edge")
-            }
-            "vivaldi" => ("Vivaldi Safe Storage", "Vivaldi"),
-            "opera" | "opera-gx" => ("Opera Safe Storage", "Opera"),
-            "comet" => ("Comet Safe Storage", "Comet"),
-            "yandex" => ("Yandex Safe Storage", "Yandex"),
-            _ => ("Chromium Safe Storage", "Chromium"),
-        })
-    }
-    /// The app's name in an Applications folder.
-    fn app(&self) -> &'static str {
-        match self.key {
-            "arc" => "Arc.app",
-            "safari" => "Safari.app",
-            "chrome" => "Google Chrome.app",
-            "dia" => "Dia.app",
-            "ego-lite" => "ego lite.app",
-            "brave" => "Brave Browser.app",
-            "helium" => "Helium.app",
-            "edge" => "Microsoft Edge.app",
-            "vivaldi" => "Vivaldi.app",
-            "chromium" => "Chromium.app",
-            "opera" => "Opera.app",
-            "opera-gx" => "Opera GX.app",
-            "firefox" => "Firefox.app",
-            "chrome-beta" => "Google Chrome Beta.app",
-            "chrome-dev" => "Google Chrome Dev.app",
-            "chrome-canary" => "Google Chrome Canary.app",
-            "comet" => "Comet.app",
-            "brave-beta" => "Brave Browser Beta.app",
-            "brave-nightly" => "Brave Browser Nightly.app",
-            "edge-beta" => "Microsoft Edge Beta.app",
-            "edge-dev" => "Microsoft Edge Dev.app",
-            "edge-canary" => "Microsoft Edge Canary.app",
-            "sidekick" => "Sidekick.app",
-            "thorium" => "Thorium.app",
-            "yandex" => "Yandex.app",
-            "whale" => "Whale.app",
-            "wavebox" => "Wavebox.app",
-            "librewolf" => "LibreWolf.app",
-            "waterfox" => "Waterfox.app",
-            "floorp" => "Floorp.app",
-            "mullvad" => "Mullvad Browser.app",
-            _ => "Zen.app",
-        }
-    }
-
     /// The browser's own icon as this Mac has it, a small PNG in a `data:`
     /// address, to show beside its name. Nothing if the app is not in an
     /// Applications folder, or its icon cannot be read: the name will do.
@@ -819,24 +790,13 @@ pub fn read_chosen(sources: &[Source], choice: &Choice) -> Read {
             if let Some(profile) = arc_profile.clone() {
                 arc_profiles.push(profile);
             }
-        } else if choice.bookmarks && source.browser.is_firefox {
-            match firefox::read_profile(&source.dir) {
-                Some(Ok((found, _))) => {
-                    read.warnings.extend(found.warnings);
-                    if !found.items.is_empty() {
-                        read.bookmarks.push(SourceBookmarks {
-                            source_id: source.id.clone(),
-                            space_name: label.clone(),
-                            folder_name: bookmarks::folder_name(&label),
-                            items: found.items,
-                        });
-                    }
-                }
-                Some(Err(error)) => read.warnings.push(format!("{label}: {error}.")),
-                None => {}
-            }
         } else if choice.bookmarks {
-            match bookmarks::read_profile(&source.dir) {
+            let res = if source.browser.is_firefox {
+                firefox::read_profile(&source.dir).map(|r| r.map(|(found, _)| found))
+            } else {
+                bookmarks::read_profile(&source.dir)
+            };
+            match res {
                 Some(Ok(found)) => {
                     read.warnings.extend(found.warnings);
                     if !found.items.is_empty() {

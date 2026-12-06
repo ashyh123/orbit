@@ -16,7 +16,7 @@ use std::{
 use anyhow::{bail, Context};
 use plist::Value;
 
-use crate::releases::Version;
+use crate::{cmd, releases::Version};
 
 pub const IDENTITY_VAR: &str = "ORBIT_SIGN_IDENTITY";
 
@@ -81,7 +81,7 @@ pub fn check_identity(find_identity: &str, identity: &str) -> anyhow::Result<()>
 
 /// The hash and name of each identity `security find-identity` lists, from
 /// lines like `  1) 0123…CDEF "Developer ID Application: Name (TEAM)"`.
-fn identities(find_identity: &str) -> Vec<(&str, &str)> {
+pub(crate) fn identities(find_identity: &str) -> Vec<(&str, &str)> {
     find_identity
         .lines()
         .filter_map(|line| {
@@ -94,25 +94,18 @@ fn identities(find_identity: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
+pub(crate) fn find_identities() -> anyhow::Result<String> {
+    cmd::capture(Command::new("security").args(["find-identity", "-v", "-p", "codesigning"]))
+}
+
 /// Runs `security find-identity` and checks `identity` against it.
 pub fn check_identity_in_keychain(identity: &str) -> anyhow::Result<()> {
-    let output = Command::new("security")
-        .args(["find-identity", "-v", "-p", "codesigning"])
-        .output()
-        .context("could not run security find-identity")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "security find-identity failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    check_identity(&String::from_utf8_lossy(&output.stdout), identity)
+    check_identity(&find_identities()?, identity)
 }
 
 /// Every Mach-O file in a bundle, main executables included, each once.
 fn mach_o_files(dir: &Path, found: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
+    for entry in cmd::sorted_dir(dir)? {
         let kind = entry.file_type()?;
         if kind.is_symlink() {
             continue;
@@ -278,9 +271,7 @@ fn walk(
     bundle_executable: Option<&OsString>,
     steps: &mut Vec<Step>,
 ) -> anyhow::Result<()> {
-    let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
+    for entry in cmd::sorted_dir(dir)? {
         let path = entry.path();
         let kind = entry.file_type()?;
         // Versioned frameworks link to their own contents. Those are reached
@@ -382,12 +373,13 @@ pub fn sign(app: &Path, signer: &Signer, app_entitlements: Option<&Path>) -> any
                 .map(|step| {
                     let entitlements = &entitlements;
                     s.spawn(move || {
-                        let status = Command::new("codesign")
-                            .args(codesign_args(step, signer, entitlements, app_entitlements))
-                            .status()
-                            .context("could not run codesign")?;
-                        anyhow::ensure!(status.success(), "could not sign {}", step.path.display());
-                        Ok(())
+                        cmd::run(Command::new("codesign").args(codesign_args(
+                            step,
+                            signer,
+                            entitlements,
+                            app_entitlements,
+                        )))
+                        .with_context(|| format!("could not sign {}", step.path.display()))
                     })
                 })
                 .collect();
@@ -397,12 +389,12 @@ pub fn sign(app: &Path, signer: &Signer, app_entitlements: Option<&Path>) -> any
             result?;
         }
     }
-    let status = Command::new("codesign")
-        .args(["--verify", "--deep", "--strict", "--verbose=2"])
-        .arg(app)
-        .status()
-        .context("could not run codesign")?;
-    anyhow::ensure!(status.success(), "{} does not verify", app.display());
+    cmd::run(
+        Command::new("codesign")
+            .args(["--verify", "--deep", "--strict", "--verbose=2"])
+            .arg(app),
+    )
+    .with_context(|| format!("{} does not verify", app.display()))?;
     Ok(())
 }
 
