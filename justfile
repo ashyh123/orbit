@@ -64,6 +64,10 @@ test-agent *ARGS:
 verify *ARGS:
     python3 scripts/agent_harness.py "$@"
 
+# Local macOS perf gate: real-window Space-switching benchmark under heavy tabs.
+perf-space *ARGS:
+    python3 scripts/perf_space.py "$@"
+
 test:
     cargo test --workspace
     python3 -m unittest discover -s scripts -p 'test_*.py'

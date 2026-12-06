@@ -915,6 +915,8 @@ impl Webview {
             if let Some(host) = shared.host() {
                 host.was_hidden(1);
             }
+        } else if options.suppress_osr_frames && parent_view.is_none() {
+            shared.set_osr_hidden(true);
         }
         Self::finish(
             shared,

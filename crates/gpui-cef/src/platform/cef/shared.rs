@@ -248,9 +248,11 @@ pub(crate) struct Shared {
     /// Windowed mode: CEF's own view, and changes to it waiting for the pump
     /// (see `apply_native`).
     native_view: Cell<Option<super::native::NativeView>>,
+    native_dirty: Cell<bool>,
     native_frame_dirty: Cell<bool>,
     native_hidden: Cell<Option<bool>>,
     native_keyboard: Cell<Option<bool>>,
+    native_queued_at: Cell<Option<std::time::Instant>>,
     /// Windowed mode: the gpui view of the window the page was last laid out
     /// in, while that is not the window its view is in yet.
     native_parent: Cell<Option<usize>>,
@@ -334,9 +336,11 @@ impl Shared {
             copier: RefCell::new(None),
             native_view: Cell::new(None),
             webkit: Cell::new(None),
+            native_dirty: Cell::new(false),
             native_frame_dirty: Cell::new(false),
             native_hidden: Cell::new(None),
             native_keyboard: Cell::new(None),
+            native_queued_at: Cell::new(None),
             native_parent: Cell::new(None),
             window: Cell::new(None),
             reserved_shortcuts: RefCell::new(Vec::new()),
@@ -929,11 +933,16 @@ impl Shared {
     pub(crate) fn set_native_view(&self, view: super::native::NativeView) {
         self.native_view.set(Some(view));
         self.native_frame_dirty.set(true);
+        self.native_dirty.set(true);
         super::pump::schedule(0.);
     }
 
     pub(crate) fn is_windowed(&self) -> bool {
         self.native_view.get().is_some()
+    }
+
+    pub(crate) fn has_pending_native(&self) -> bool {
+        self.native_dirty.get() || self.veil.get().is_some()
     }
 
     /// Hides the windowed page's view straight away, for a closing tab: there
@@ -946,7 +955,11 @@ impl Shared {
     }
 
     pub(crate) fn request_native_hidden(&self, hidden: bool) {
+        if self.native_queued_at.get().is_none() {
+            self.native_queued_at.set(Some(std::time::Instant::now()));
+        }
         self.native_hidden.set(Some(hidden));
+        self.native_dirty.set(true);
         super::pump::schedule(0.);
     }
 
@@ -958,6 +971,7 @@ impl Shared {
         self.native_parent.set(wanted);
         if wanted.is_some() {
             self.native_frame_dirty.set(true);
+            self.native_dirty.set(true);
             super::pump::schedule(0.);
         }
     }
@@ -984,7 +998,11 @@ impl Shared {
     }
 
     pub(crate) fn request_native_keyboard(&self, page: bool) {
+        if self.native_queued_at.get().is_none() {
+            self.native_queued_at.set(Some(std::time::Instant::now()));
+        }
         self.native_keyboard.set(Some(page));
+        self.native_dirty.set(true);
         super::pump::schedule(0.);
     }
 
@@ -992,9 +1010,19 @@ impl Shared {
     /// with gpui's App unborrowed, because AppKit and Chromium can call back
     /// into the app from inside these.
     pub(crate) fn apply_native(&self) {
+        if !self.has_pending_native() {
+            return;
+        }
         let Some(mut view) = self.native_view.get() else {
             return;
         };
+        self.native_dirty.set(false);
+        let queue_wait_ms = self
+            .native_queued_at
+            .take()
+            .map(|at| at.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let exec_start = std::time::Instant::now();
         if let Some(parent) = self.native_parent.take() {
             view.move_to(parent as *mut std::ffi::c_void);
             self.native_view.set(Some(view));
@@ -1002,7 +1030,8 @@ impl Shared {
         if self.native_frame_dirty.replace(false) {
             self.apply_native_frame(view);
         }
-        if let Some(hidden) = self.native_hidden.take() {
+        let hidden_val = self.native_hidden.take();
+        if let Some(hidden) = hidden_val {
             view.set_hidden(hidden);
         }
         if self
@@ -1013,8 +1042,34 @@ impl Shared {
             self.veil.set(None);
             view.set_veiled(false);
         }
-        if let Some(page) = self.native_keyboard.take() {
+        let keyboard_val = self.native_keyboard.take();
+        if let Some(page) = keyboard_val {
             view.take_keyboard(page);
+        }
+        let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
+        if hidden_val.is_some() || queue_wait_ms >= 16.0 || exec_ms >= 8.0 {
+            crate::perf::record_event(
+                "native_apply",
+                serde_json::json!({
+                    "queue_wait_ms": queue_wait_ms,
+                    "exec_ms": exec_ms,
+                    "hidden_changed": hidden_val.is_some(),
+                    "hidden": hidden_val,
+                    "keyboard_changed": keyboard_val.is_some(),
+                }),
+            );
+            if queue_wait_ms >= 16.0 || exec_ms >= 8.0 {
+                crate::perf::signpost_event(
+                    "native_apply",
+                    &format!("wait={queue_wait_ms:.1}ms exec={exec_ms:.1}ms hidden={hidden_val:?}"),
+                );
+                log::debug!(
+                    target: "perf",
+                    "native_apply wait={queue_wait_ms:.1}ms exec={exec_ms:.1}ms hidden_changed={} hidden={hidden_val:?} keyboard_changed={}",
+                    hidden_val.is_some(),
+                    keyboard_val.is_some(),
+                );
+            }
         }
     }
 
@@ -1202,6 +1257,7 @@ impl Shared {
         if let Some(view) = self.native_view.get() {
             view.set_veiled(true);
             self.veil.set(Some(std::time::Instant::now() + after));
+            self.native_dirty.set(true);
             // The pump lifts it, so have it wake on time.
             super::pump::schedule(after.as_secs_f64());
         }
@@ -1213,6 +1269,7 @@ impl Shared {
         let at = std::time::Instant::now() + after;
         if self.veil.get().is_some_and(|set| at < set) {
             self.veil.set(Some(at));
+            self.native_dirty.set(true);
             super::pump::schedule(after.as_secs_f64());
         }
     }

@@ -868,6 +868,223 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/heavy-dom":
+            cards = []
+            for idx in range(500):
+                hue = (idx * 37) % 360
+                cards.append(
+                    f'<article class="dom-card" data-idx="{idx}">'
+                    f'<header class="card-head" style="background:linear-gradient(135deg,hsl({hue},70%,42%),hsl({(hue + 40) % 360},65%,30%));">'
+                    f'<span class="card-title">Item {idx}</span>'
+                    f'<span class="card-badge">#{idx % 16}</span>'
+                    f'</header>'
+                    f'<p class="card-desc">Deterministic heavy DOM fixture node {idx} with backdrop blur.</p>'
+                    f'<footer class="card-meta">tick=<span class="tick-val">0</span></footer>'
+                    f'</article>'
+                )
+            cards_html = "\n".join(cards)
+            body = _html_page(
+                "Orbit Heavy DOM Fixture",
+                f"""
+                <header class="sticky-bar">
+                  <h1>Heavy DOM Fixture</h1>
+                  <span id="dom-tick">0</span>
+                </header>
+                <main id="dom-grid">{cards_html}</main>
+                <script>
+                  (function () {{
+                    let tick = 0;
+                    const counter = document.getElementById('dom-tick');
+                    const ticks = document.querySelectorAll('.tick-val');
+                    setInterval(() => {{
+                      tick += 1;
+                      counter.textContent = String(tick);
+                      for (let i = 0; i < 8 && i < ticks.length; i++) {{
+                        const idx = (tick * 7 + i) % ticks.length;
+                        ticks[idx].textContent = String(tick);
+                      }}
+                    }}, 250);
+                  }})();
+                </script>
+                """,
+                extra_head="""
+                <style>
+                  body {
+                    margin: 0;
+                    background: linear-gradient(160deg, #0f172a 0%, #1e293b 50%, #0f172a 100%);
+                    color: #e2e8f0;
+                  }
+                  .sticky-bar {
+                    position: sticky;
+                    top: 0;
+                    z-index: 10;
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    padding: 12px 20px;
+                    background: rgba(15, 23, 42, 0.72);
+                    backdrop-filter: blur(8px);
+                    -webkit-backdrop-filter: blur(8px);
+                    border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+                  }
+                  #dom-grid {
+                    display: grid;
+                    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+                    gap: 12px;
+                    padding: 16px;
+                  }
+                  .dom-card {
+                    border-radius: 10px;
+                    overflow: hidden;
+                    background: rgba(30, 41, 59, 0.65);
+                    backdrop-filter: blur(8px);
+                    -webkit-backdrop-filter: blur(8px);
+                    border: 1px solid rgba(148, 163, 184, 0.2);
+                  }
+                  .card-head {
+                    display: flex;
+                    justify-content: space-between;
+                    padding: 8px 12px;
+                    font-weight: 600;
+                  }
+                  .card-desc, .card-meta {
+                    margin: 0;
+                    padding: 8px 12px;
+                    font-size: 12px;
+                  }
+                </style>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/heavy-canvas":
+            body = _html_page(
+                "Orbit Heavy Canvas Fixture",
+                """
+                <canvas id="perf-canvas"></canvas>
+                <script>
+                  (function () {
+                    const canvas = document.getElementById('perf-canvas');
+                    const ctx = canvas.getContext('2d');
+                    let seed = 1337;
+                    function nextRand() {
+                      seed = (seed * 1664525 + 1013904223) >>> 0;
+                      return seed / 4294967296;
+                    }
+                    const particles = Array.from({ length: 180 }, (_, i) => ({
+                      x: nextRand(),
+                      y: nextRand(),
+                      vx: (nextRand() - 0.5) * 0.004,
+                      vy: (nextRand() - 0.5) * 0.004,
+                      r: 2 + (i % 5),
+                      hue: (i * 19) % 360,
+                    }));
+                    function resize() {
+                      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+                      canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+                      canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+                    }
+                    resize();
+                    window.addEventListener('resize', resize);
+                    let frame = 0;
+                    function draw() {
+                      frame += 1;
+                      const w = canvas.width;
+                      const h = canvas.height;
+                      ctx.fillStyle = '#090d16';
+                      ctx.fillRect(0, 0, w, h);
+                      ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
+                      ctx.lineWidth = 1;
+                      const step = 48;
+                      const offset = frame % step;
+                      ctx.beginPath();
+                      for (let x = offset; x < w; x += step) {
+                        ctx.moveTo(x, 0);
+                        ctx.lineTo(x, h);
+                      }
+                      for (let y = offset; y < h; y += step) {
+                        ctx.moveTo(0, y);
+                        ctx.lineTo(w, y);
+                      }
+                      ctx.stroke();
+                      for (let i = 0; i < particles.length; i++) {
+                        const p = particles[i];
+                        p.x = (p.x + p.vx + 1) % 1;
+                        p.y = (p.y + p.vy + 1) % 1;
+                        ctx.fillStyle = `hsl(${p.hue}, 80%, 60%)`;
+                        ctx.beginPath();
+                        ctx.arc(p.x * w, p.y * h, p.r, 0, Math.PI * 2);
+                        ctx.fill();
+                      }
+                      requestAnimationFrame(draw);
+                    }
+                    requestAnimationFrame(draw);
+                  })();
+                </script>
+                """,
+                extra_head="""
+                <style>
+                  html, body { margin: 0; padding: 0; overflow: hidden; background: #090d16; }
+                  #perf-canvas { display: block; width: 100vw; height: 100vh; }
+                </style>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/heavy-media-sim":
+            tiles = "\n".join(
+                f'<div class="sim-tile" style="animation-delay:-{(idx % 20) * 50}ms;'
+                f'background:hsl({(idx * 23) % 360},75%,50%);"></div>'
+                for idx in range(144)
+            )
+            body = _html_page(
+                "Orbit Heavy Media Sim Fixture",
+                f"""
+                <div id="sim-status">step=0</div>
+                <div id="sim-grid">{tiles}</div>
+                <script>
+                  (function () {{
+                    let step = 0;
+                    let acc = 1;
+                    const status = document.getElementById('sim-status');
+                    setInterval(() => {{
+                      step += 1;
+                      for (let i = 0; i < 400; i++) {{
+                        acc = (acc * 1103515245 + 12345 + i) & 0x7fffffff;
+                      }}
+                      status.textContent = `step=${{step}} checksum=${{acc}}`;
+                    }}, 50);
+                  }})();
+                </script>
+                """,
+                extra_head="""
+                <style>
+                  body { margin: 0; background: #111827; color: #f8fafc; overflow: hidden; }
+                  #sim-status { padding: 8px 12px; font-family: monospace; font-size: 12px; }
+                  #sim-grid {
+                    display: grid;
+                    grid-template-columns: repeat(12, 1fr);
+                    gap: 8px;
+                    padding: 12px;
+                  }
+                  .sim-tile {
+                    height: 52px;
+                    border-radius: 6px;
+                    will-change: transform, opacity;
+                    animation: orbitPulse 900ms ease-in-out infinite alternate;
+                  }
+                  @keyframes orbitPulse {
+                    0% { transform: translate3d(0, 0, 0) scale(0.92) rotate(-2deg); opacity: 0.35; }
+                    100% { transform: translate3d(6px, -4px, 0) scale(1.06) rotate(2deg); opacity: 1.0; }
+                  }
+                </style>
+                """,
+            )
+            self._send(body)
+            return
+
         self._send(b"Not Found", content_type=TEXT_CONTENT_TYPE, status=404)
 
     def do_POST(self) -> None:  # noqa: N802

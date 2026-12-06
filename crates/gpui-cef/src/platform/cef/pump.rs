@@ -373,6 +373,30 @@ impl Pump {
     }
 }
 
+fn flush_pending_native(state: &PumpState) -> usize {
+    let pending: Vec<View> = {
+        let Ok(views) = state.views.try_borrow() else {
+            return 0;
+        };
+        if !views
+            .iter()
+            .any(|view| view.shared.is_windowed() && view.shared.has_pending_native())
+        {
+            return 0;
+        }
+        views
+            .iter()
+            .filter(|view| view.shared.is_windowed() && view.shared.has_pending_native())
+            .cloned()
+            .collect()
+    };
+    let count = pending.len();
+    for view in pending {
+        crate::panics::guard("a page's native view", || view.shared.apply_native());
+    }
+    count
+}
+
 extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info: *mut c_void) {
     if info.is_null() {
         return;
@@ -383,18 +407,28 @@ extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info:
         return;
     }
 
+    let tick_start = std::time::Instant::now();
+
+    let native_flush_start = std::time::Instant::now();
+    let _ = flush_pending_native(state);
+    let native_flush_ms = native_flush_start.elapsed().as_secs_f64() * 1000.0;
+
     // Driving CEF here, with gpui's App unborrowed, is the whole point. Calling
     // this while the App is borrowed lets gpui's paint re-enter from the run
     // loop Chromium spins, which panics with "RefCell already borrowed".
     log::trace!(target: "perf", "tick");
+    let cef_start = std::time::Instant::now();
     cef::do_message_loop_work();
+    let cef_work_ms = cef_start.elapsed().as_secs_f64() * 1000.0;
 
+    let disposals_start = std::time::Instant::now();
     for view in DISPOSALS.with(|disposals| disposals.take()) {
         match view {
             Disposal::Wrapped(view) => view.dispose(),
             Disposal::Loose(view) => view.dispose(),
         }
     }
+    let disposals_ms = disposals_start.elapsed().as_secs_f64() * 1000.0;
 
     if let Quit::Closing { since } = QUIT.with(|quit| quit.get()) {
         tick_quitting(state, since);
@@ -405,6 +439,7 @@ extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info:
     // page on its own: one that panics is dropped, and the rest go on. The
     // message loop work above is CEF's and stays outside, so CEF is never
     // left halfway through it.
+    let runtime_events_start = std::time::Instant::now();
     let events = RUNTIME_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()));
     if !events.is_empty() {
         // Taken out of its slot while it runs: a panic must not leave the
@@ -420,6 +455,7 @@ extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info:
         }
         check_after_panics(None);
     }
+    let runtime_events_ms = runtime_events_start.elapsed().as_secs_f64() * 1000.0;
 
     // Snapshot, because the updates below run application code that may add or
     // remove webviews.
@@ -427,7 +463,9 @@ extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info:
         Ok(views) => views.clone(),
         Err(_) => return,
     };
+    let views_count = views.len();
 
+    let views_start = std::time::Instant::now();
     let mut frames_wanted = false;
     for view in views {
         crate::panics::guard("a page's events", || tick_view(&view));
@@ -440,9 +478,42 @@ extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info:
             && !view.shared.osr_hidden()
             && view.shared.osr_active();
     }
+    let views_ms = native_flush_ms + views_start.elapsed().as_secs_f64() * 1000.0;
 
     if !frames_wanted {
         slow_down_when_idle();
+    }
+
+    let total_ms = tick_start.elapsed().as_secs_f64() * 1000.0;
+    if total_ms >= 16.0 {
+        crate::perf::signpost_event(
+            "pump_stall",
+            &format!(
+                "total={total_ms:.1}ms cef={cef_work_ms:.1}ms disposals={disposals_ms:.1}ms events={runtime_events_ms:.1}ms views={views_ms:.1}ms n={views_count}"
+            ),
+        );
+        crate::perf::record_event(
+            "pump_stall",
+            serde_json::json!({
+                "total_ms": total_ms,
+                "cef_work_ms": cef_work_ms,
+                "disposals_ms": disposals_ms,
+                "runtime_events_ms": runtime_events_ms,
+                "views_ms": views_ms,
+                "views_count": views_count,
+            }),
+        );
+        if total_ms >= 50.0 && crate::perf::stall_warnings_enabled() {
+            log::warn!(
+                target: "perf",
+                "pump stall {total_ms:.1}ms (cef={cef_work_ms:.1}ms disposals={disposals_ms:.1}ms events={runtime_events_ms:.1}ms views={views_ms:.1}ms views={views_count})"
+            );
+        } else {
+            log::debug!(
+                target: "perf",
+                "pump stall {total_ms:.1}ms (cef={cef_work_ms:.1}ms disposals={disposals_ms:.1}ms events={runtime_events_ms:.1}ms views={views_ms:.1}ms views={views_count})"
+            );
+        }
     }
 }
 

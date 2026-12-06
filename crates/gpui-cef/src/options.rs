@@ -173,6 +173,13 @@ pub struct WebviewOptions {
     /// Start out hidden, as a page in a background tab: it loads but shows
     /// nothing until [`crate::Webview::set_hidden`] says so.
     pub hidden: bool,
+    /// Suppress off-screen frame pumping by calling `shared.set_osr_hidden(true)`
+    /// on off-screen views without calling `host.was_hidden(1)`.
+    ///
+    /// This lets hidden host pages (such as extension host views) avoid OSR
+    /// frame pumping and GPU wakeups without Chromium 158 freezing them as
+    /// background hidden tabs. macOS (CEF) only.
+    pub suppress_osr_frames: bool,
     /// Take messages only from the script at this address, for a page whose
     /// messages are trusted. Anything running in a page can write to its
     /// console, and a page can be navigated to something else, but the
@@ -208,6 +215,7 @@ impl Default for WebviewOptions {
             ephemeral: false,
             ephemeral_store: None,
             hidden: false,
+            suppress_osr_frames: false,
             message_source: None,
             initial_bounds: None,
             eager_agent_bridge: false,
@@ -290,5 +298,15 @@ mod tests {
         );
         assert!(plain_arguments(&argv(&["app"])).is_empty());
         assert!(plain_arguments(&[]).is_empty());
+    }
+
+    #[test]
+    fn suppress_osr_frames_defaults_to_false() {
+        let default_options = WebviewOptions::default();
+        assert!(!default_options.suppress_osr_frames);
+
+        let url_options = WebviewOptions::url("https://example.com");
+        assert!(!url_options.hidden);
+        assert!(!url_options.suppress_osr_frames);
     }
 }
