@@ -8,7 +8,7 @@
 
 ### Phases 0–6 核心里程碑
 
-- [x] **Phase 0 — 测试与基准基建**：落地三层验证工作流（`just fmt-check && just clippy && just test`、`just bundle && just smoke` 23 项检查、`just verify` 12 项 Agent/Space/OSR E2E 检查含 `cycle-leak-probe`，支持 `--only`、`--leak` 与 `--live`）。
+- [x] **Phase 0 — 测试与基准基建与可观测性**：落地三层验证工作流（`just fmt-check && just clippy && just test`、`just bundle && just smoke` 23 项检查、`just verify` 12 项 Agent/Space/OSR E2E 检查含 `cycle-leak-probe`，支持 `--only`、`--leak` 与 `--live`），并补齐真实负载 Space 切换帧率与卡顿基准（`just perf-space` / `scripts/perf_space.py`）、`os_signpost` 性能区间埋点（`crates/gpui-cef/src/perf.rs`）及主线程 CEF pump 卡顿看门狗（`pump_stall`）。
 - [x] **Phase 1 — 视口快照、极速点击与批处理**：支持 `snapshot(scope="viewport")`、快速点击、TOCTOU 几何复检与 `batch` 多步合并执行。
 - [x] **Phase 2 — `RendererBridge` CEF 共享内存（SHM）与防篡改快照**：在渲染进程隔离环境下直接计算语义快照与遮挡状态（`snapshot_basic` / `snapshot_large` p50 `0.13ms`）。
 - [x] **Phase 3 — `dirty_epoch` 亚毫秒缓存与增量快照**：实现未变更页面亚毫秒命中（`snapshot_cached` p50 `0.11ms`）与 `snapshot(diff=true)` 增量输出。
@@ -78,8 +78,8 @@
 
 目标：发挥 Orbit 自研 Rust + GPUI + CEF SHM + QuickJS-NG 架构的独特护城河，打造竞品无法复制的零 Token、亚毫秒级 Agent 原生能力。
 
-- [ ] **Show-Once `orbit record`（"Teach Orbit"）GUI 录制器**：
-  - 人类在任意 Space 点击录制并演示一次重复性网页工作流，自动生成可参数化的 QuickJS Skill。
+- [x] **Show-Once `orbit record`（"Teach Orbit"）GUI 录制器**：
+  - 人类在任意 Space 点击录制并演示一次重复性网页工作流，自动生成可参数化的 QuickJS Skill（`orbit record <name>`，支持密码/敏感字段自动脱敏参数化），并支持在 `Cmd+K` 中直接匹配与运行本地 QuickJS Skills。
 - [x] **Local Compiled QuickJS Skills（`~/.orbit/skills/`）**：
   - 支持将可复用网页工作流沉淀为本地 QuickJS Skill（`~/.orbit/skills/<name>.js`），在 ~5ms、零 LLM Token 消耗下通过 `orbit run` / QuickJS SDK 直接复用。
 - [x] **Sub-ms Reactive `orbit.watch` / `page.watch`（DOM / Network 响应式监听）**：
@@ -101,9 +101,9 @@
 
 目标：把 Orbit 打造为开发者与重度用户的首选原生 macOS 日用浏览器，让人机协同和日常浏览体验同时达到最佳状态。
 
-- [ ] **Floating Agent PiP Monitor（"Mission Control PiP"）+ Sidebar Space Badges**：
-  - 复用 `CallWindow`（`app/src/browser/meeting.rs`）悬浮窗架构，将后台 OSR Agent 窗口弹出为置顶画中画实时监视器，在 IDE/终端编码时随时观察光标与意图，一键 **Pause / Take Over / Approve**。
-  - 补齐 `docs/agents.md` 中规划的侧边栏 Space 活跃 Agent 徽标，多 Agent 并行状态一目了然。
+- [x] **Floating Agent PiP Monitor（"Mission Control PiP"）+ Sidebar Space Badges**：
+  - 复用 `CallWindow`（`app/src/browser/meeting.rs`）悬浮窗架构，将后台 OSR Agent 窗口弹出为置顶画中画实时监视器（`AgentPipWindow`），在 IDE/终端编码时随时观察实时画面与工具摘要，一键 **Pause / Resume / Focus / Close**。
+  - 补齐侧边栏底部 Space 切换条与活跃 Agent / 未读徽标，多 Agent 并行状态一目了然。
 - [ ] **Live Swarm-of-Tabs Mosaic（"Agent Wall"）**：
   - 当 Agent 通过 `Promise.all` 扇出 4–9 个后台标签页时，一键平铺为基于 GPUI Metal 的实时缩略网格，直观展示各标签页加载、滚动与提取状态，点击任意卡片即可放大查看或接管。
 - [x] **`Cmd+K` Clean Markdown + Live MCP Pinned Resource（`orbit://context/pinned`）**：
@@ -111,13 +111,15 @@
 - [x] **Native `adblock-rust` in CEF**：
   - 在 `crates/gpui-cef` 的 `CefResourceRequestHandler::on_before_resource_load`（CEF IO 线程）中原生嵌入 Brave `adblock-rust` 引擎，绕过 `localhost` / `127.0.0.1` / `chrome-extension://` / `orbit://`，支持 `orbit://settings` 全局开关、`<profile>/adblock-rules.txt` 离线自定义规则及按 Space 开关（`space(action="set_adblock")`）。
   - 既填补 Chromium 158 下 MV2 uBlock Origin 退场的空白，也大幅降低 Agent 面对的 DOM 噪音与弹窗遮挡失败率。
-- [ ] **0.13ms Native Keyboard Hint-Mode + Local Site Boosts**：
-  - 复用 `agent_renderer.js` 的 0.13ms 交互元素几何引擎，提供零扩展延迟的 Vimium/SigmaOS 风格键盘提示导航（如 `Cmd+Shift+F`）。
-  - 支持 Arc 风格的按域名本地 CSS/JS "Site Boosts"，实时预览与持久化保存。
-- [ ] **Arc-Refugee Space Rules + 24h Auto-Archive + Tab Suspension**：
-  - 扩展 `links.rs` 支持站内点击按 URL 规则自动路由至目标 Space（Air Traffic Control）。
-  - 支持未固定标签页 24h 自动归档 / SigmaOS 风格 "Mark Done"。
+- [x] **0.13ms Native Keyboard Hint-Mode**（+ Local Site Boosts）：
+  - 提供零扩展延迟的 Shadow DOM 隔离键盘提示导航（`Cmd+Shift+F`，支持 Open Shadow DOM 穿透与前缀过滤）。
+  - [ ] Local Site Boosts（按域名本地 CSS/JS 持久化增强）。
+- [x] **Arc-Refugee Space Rules（站内 URL 自动路由）+ Tab Suspension**：
+  - 扩展 `links.rs` / `routes.rs` 支持站内点击按 URL 规则自动路由至目标 Space（Air Traffic Control v2，`orbit://settings` 可开关）。
   - [x] 引入 Space 级自动休眠机制（`idle.rs`），后台闲置 Space 自动释放渲染内存，支持 `receipt.woke_from_sleep` 提示。
+- [ ] **扩展管理页工具栏固定（Pin / Unpin）与未固定扩展入口**：在 `orbit://extensions` 为每个已安装扩展提供 Pin / Unpin 按钮（并评估拼图按钮下拉展示未固定扩展），避免扩展取消固定后在界面中无法重新固定回工具栏。
+- [x] **右侧扩展侧边栏拖拽调宽与偏好持久化**：支持拖拽右侧扩展侧边栏（`render_extension_panel`）左边缘调整宽度（280–720px）、双击复位默认宽度，并通过 `prefs.rs` 中的 `extension_panel_width` 持久化偏好。
+  - [ ] 临时收起/展开控制（隐藏面板但不销毁 Webview）。
 
 ---
 
@@ -138,10 +140,13 @@
 - **v0.3.2 已落地能力**：
   - [x] **Memory Diet（内存瘦身）**：引入 `memory_pressure.rs` 内存压力响应、`osr_hidden()` 隐藏标签页帧率/渲染门控、`agent_renderer.js` 按需懒注入，并彻底清理废弃的 `wry` 与 `access.rs` 模块
   - [x] **100x Agent Control Engine**：`tx`/混合 `batch` 事务批处理、`1.74–1.90ms` 流水线化可信点击（pipelined trusted clicks）、事件推送 `wait`、`0.23ms` p95 `FastRouter` 路由、`IOSurfaceGetSeed`/`ImageIO` 零拷贝截帧、`ApiIndex` + `fetchAll`（10 页 `42ms`）、`page.watch()` 响应式监听、`~/.orbit/skills/` 本地 QuickJS Skill 库、WebMCP 桥接
-- **v0.4.0（主力日用闭环，Wave 1 已落地）**：
+- **v0.4.0（主力日用闭环，代码项已全面落地）**：
   - [x] **Adblock v2**：单站点白名单（`adblock_allowlist` + `orbit://settings` 管理）、地址栏 Site Info 弹窗本页拦截计数与一键暂停/恢复、基于 `adblock 0.13` 的 Cosmetic CSS 元素隐藏
   - [x] **Agent 实时活动与审计抽屉**：主线程与 `FastRouter` 统一 200 条内存环形缓冲、Browser Hub `Agents` 实时调用流标签页（过滤/Pause/Resume/Stop）与 Agent Dock 单行摘要直达
   - [x] **`Cmd+K` 精简 Markdown + Live MCP Resource**：`Cmd+Shift+M` 复制干净 Markdown + `orbit://context/pinned`（`dirty_epoch` 缓存 + `resources/list`/`read`/`subscribe`）
-  - [ ] **剩余项**：侧边栏 Space 活跃 Agent 徽标、H.264/AAC/HEVC CEF 构建 + Apple Developer ID 签名/公证与 Sparkle 自动更新、1Password/Bitwarden 密码扩展零 glitch 打磨。
-- **v0.5.0（原生 Agent 护城河）**：`orbit record` GUI 录制器、Arc 风格 URL 自动路由与 24h 自动归档、时间轴回放器。
+  - [x] **侧边栏 Space 活跃 Agent 徽标 + MV3 扩展打磨**：侧边栏 Space 切换条与实时徽标、`chrome.action.setIcon` / `windows.update` 尺寸焦点 / `permissions` 补齐（1Password/Bitwarden 适配）
+  - [ ] **外部依赖项（需 Apple 证书/自定义 CEF 编译）**：H.264/AAC/HEVC CEF 构建 + Apple Developer ID 签名/公证与 Sparkle 自动更新。
+- **v0.5.0（原生 Agent 护城河，Wave 2 已提前落地核心项）**：
+  - [x] **Floating Agent PiP 监视器**（`AgentPipWindow`）+ **0.13ms 原生键盘 Hint-Mode**（`Cmd+Shift+F`）+ **站内 URL 自动路由**（Air Traffic Control v2）+ **`orbit record` GUI 录制器** + **`Cmd+K` 直调本地 QuickJS Skills** + **地址栏 WebMCP 徽标**
+  - [ ] **后续扩展项**：Zero-Copy Time-Travel 时间轴回放器、Live Swarm-of-Tabs Mosaic（"Agent Wall"）、Local Site Boosts、orbit://extensions Pin / Unpin 与未固定扩展入口、右侧扩展侧边栏临时折叠/展开。
 - **明确反目标（不做）**：不内置任何 AI 模型/聊天/订阅；不继续平铺膨胀 MCP 工具；现阶段不做 Windows/Linux 移植；不做云账号同步服务端；不卷无头云爬虫赛道。

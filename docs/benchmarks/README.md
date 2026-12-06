@@ -97,16 +97,35 @@ open, energy at rest, and page speed.
 a real bundled app using a local test server and a throwaway `HOME`.
 
 ```sh
-just verify --profile full                                         # 29 Agent/Space/OSR E2E checks (--profile quick, --only)
+just verify                                                        # 12 Agent/Space/OSR E2E checks (--only, --skip, --list)
 just verify --leak                                                 # run the cycle leak probe
 just verify --live                                                 # non-destructive verification against a running Orbit
 just verify --compare docs/benchmarks/agent/baseline-570a0ca.json  # diff against a baseline (default --regression-pct 20)
-just eval --driver scripted --trials 1                             # 13 hermetic BYO-Agent scenarios (incl. 6 quiet TaskSpace lifecycle cases)
 ```
 
 Useful flags forwarded by `just verify`: `--bundle <path>`, `--leak`, `--live`,
-`--only <name>`, `--skip <name>`, `--max-rss-growth-mb <mb>` (default `150.0`),
+`--list`, `--only <name>`, `--skip <name>`, `--max-rss-growth-mb <mb>` (default `150.0`),
 `--out <report.json>`, `--compare <baseline.json>`, and `--regression-pct <pct>`.
+
+## Space-Switch & Frame-Pacing Benchmarks
+
+`scripts/perf_space.py` (`just perf-space`) launches a bundled Orbit visibly
+with an isolated temporary `HOME`, opens heavy fixture tabs across multiple
+Spaces, drives `Next Space` / `Previous Space` switches, and aggregates
+`ORBIT_DEV_PERF_LOG` JSONL telemetry (`space_switch`, `pump_stall`,
+`native_apply`).
+
+```sh
+just perf-space                                                    # 4 Spaces × 5 heavy tabs, 24 switches
+just perf-space --compare baseline.json --max-p95-frame-gap-ms 33  # regression & frame-gap gate
+just perf-space --xctrace                                          # record Time Profiler trace via xcrun xctrace
+```
+
+Useful flags forwarded by `just perf-space`: `--bundle <path>`, `--spaces <n>`,
+`--tabs-per-space <n>`, `--switches <n>`, `--out <report.json>`,
+`--compare <baseline.json>`, `--regression-pct <pct>`,
+`--max-p95-frame-gap-ms <ms>`, `--xctrace`, `--keep-scratch`, and
+`--startup-timeout <sec>`.
 
 ### Recorded milestones
 
