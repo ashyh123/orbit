@@ -136,8 +136,10 @@ pub fn run_in_session(
             .get("duration_ms")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let image = reply.get("image").filter(|v| !v.is_null()).cloned();
         Ok(ScriptOutput {
             value,
+            image,
             logs,
             duration_ms,
         })
@@ -539,15 +541,16 @@ fn handle_connection(
 
             match sessions.run(client, script_req) {
                 Ok(output) => {
-                    let _ = write_reply(
-                        &mut writer,
-                        &json!({
-                            "ok": true,
-                            "value": output.value,
-                            "logs": output.logs,
-                            "duration_ms": output.duration_ms,
-                        }),
-                    );
+                    let mut payload = json!({
+                        "ok": true,
+                        "value": output.value,
+                        "logs": output.logs,
+                        "duration_ms": output.duration_ms,
+                    });
+                    if let Some(image) = output.image {
+                        payload["image"] = image;
+                    }
+                    let _ = write_reply(&mut writer, &payload);
                 }
                 Err(err) => {
                     let _ = write_reply(

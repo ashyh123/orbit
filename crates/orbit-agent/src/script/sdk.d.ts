@@ -21,6 +21,7 @@ declare const orbit: {
   release(opts?: string | { summary?: string; close?: boolean; keep?: "all" | (Page | string)[]; name?: string; present?: "notify" | "switch" | "silent" }): Promise<any>;
   skill(name: string, params?: Opts): Promise<any>;
   skills: { list(): any[]; save(name: string, code: string, opts?: Opts): any; remove(name: string): any };
+  help(topic?: string): string;
   call(tool: string, args?: Opts): Promise<any>;
 };
 declare class Page { // methods return Promise

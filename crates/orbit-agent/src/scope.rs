@@ -23,7 +23,7 @@ use crate::{
 pub struct Scope {
     /// Hosts its tabs may go to; `None` for any.
     pub allowed_domains: Option<DomainAllowlist>,
-    /// Tools that act ([`tools::Tool::acts`]) are refused.
+    /// Tools that act ([`tools::ToolMeta::acts`]) are refused.
     pub read_only: bool,
 }
 
@@ -87,7 +87,7 @@ impl Scope {
 
     /// Refuses a call of `tool` with `args` that acts while read-only.
     pub fn check_call(&self, tool: &str, args: &Value) -> Result<(), Error> {
-        let acts = tools::find(tool).is_some_and(|found| found.acts(args));
+        let acts = tools::find_meta(tool).is_some_and(|found| found.acts(args));
         if self.read_only && acts {
             return Err(Error::new(
                 code::REFUSED,
@@ -536,7 +536,7 @@ mod tests {
             .check_call("cookies", &json!({ "action": "clear" }))
             .is_err());
         // Without the guardrail, everything goes.
-        for tool in tools::TOOLS {
+        for tool in tools::TOOL_METAS {
             assert!(Scope::default().check_call(tool.name, &json!({})).is_ok());
         }
     }

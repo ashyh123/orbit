@@ -11,7 +11,7 @@ use std::{
 
 use serde_json::{json, Map, Value};
 
-use crate::install;
+use crate::{install, tools::McpMode};
 
 /// Supported MCP client integrations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -262,7 +262,7 @@ pub fn setup_clients(
     command: &str,
     dry_run: bool,
 ) -> Result<Vec<SetupOutcome>, String> {
-    setup_clients_with_options(home, clients, command, dry_run, true)
+    setup_clients_with_mode(home, clients, command, dry_run, McpMode::Slim)
 }
 
 /// Configures `clients` under `home` with either slim (`["mcp", "--slim"]`)
@@ -274,10 +274,23 @@ pub fn setup_clients_with_options(
     dry_run: bool,
     slim: bool,
 ) -> Result<Vec<SetupOutcome>, String> {
+    let mode = if slim { McpMode::Slim } else { McpMode::Full };
+    setup_clients_with_mode(home, clients, command, dry_run, mode)
+}
+
+/// Configures `clients` under `home` with the requested [`McpMode`]
+/// (`["mcp"]`, `["mcp", "--slim"]`, or `["mcp", "--micro"]`).
+pub fn setup_clients_with_mode(
+    home: &Path,
+    clients: &[McpClient],
+    command: &str,
+    dry_run: bool,
+    mode: McpMode,
+) -> Result<Vec<SetupOutcome>, String> {
     let targets = resolve_targets(home, clients);
     let mut outcomes = Vec::with_capacity(targets.len());
     for client in targets {
-        outcomes.push(setup_one(home, client, command, dry_run, slim)?);
+        outcomes.push(setup_one(home, client, command, dry_run, mode)?);
     }
     Ok(outcomes)
 }
@@ -313,7 +326,7 @@ fn setup_one(
     client: McpClient,
     command: &str,
     dry_run: bool,
-    slim: bool,
+    mode: McpMode,
 ) -> Result<SetupOutcome, String> {
     let path = client.config_path(home);
     let existed = path.is_file();
@@ -327,9 +340,9 @@ fn setup_one(
     };
 
     let (next_content, changed) = if client.is_toml() {
-        update_codex_toml(existing.as_deref(), command, slim)
+        update_codex_toml(existing.as_deref(), command, mode)
     } else {
-        update_json_mcp(existing.as_deref(), &path, command, slim)?
+        update_json_mcp(existing.as_deref(), &path, command, mode)?
     };
 
     let action = if !existed {
@@ -430,11 +443,11 @@ pub(crate) fn write_with_backup(
     Ok(backup)
 }
 
-fn mcp_args(slim: bool) -> &'static [&'static str] {
-    if slim {
-        &["mcp", "--slim"]
-    } else {
-        &["mcp"]
+fn mcp_args(mode: McpMode) -> &'static [&'static str] {
+    match mode {
+        McpMode::Full => &["mcp"],
+        McpMode::Slim => &["mcp", "--slim"],
+        McpMode::Micro => &["mcp", "--micro"],
     }
 }
 
@@ -442,7 +455,7 @@ fn update_json_mcp(
     existing: Option<&str>,
     path: &Path,
     command: &str,
-    slim: bool,
+    mode: McpMode,
 ) -> Result<(String, bool), String> {
     let mut root: Value = match existing {
         None => Value::Object(Map::new()),
@@ -464,7 +477,7 @@ fn update_json_mcp(
 
     let desired = json!({
         "command": command,
-        "args": mcp_args(slim),
+        "args": mcp_args(mode),
     });
 
     if let Some(existing_servers) = root_obj.get("mcpServers") {
@@ -540,11 +553,11 @@ fn toml_escape_string(s: &str) -> String {
     out
 }
 
-fn codex_orbit_section(command: &str, slim: bool) -> Vec<String> {
-    let args = if slim {
-        "[\"mcp\", \"--slim\"]"
-    } else {
-        "[\"mcp\"]"
+fn codex_orbit_section(command: &str, mode: McpMode) -> Vec<String> {
+    let args = match mode {
+        McpMode::Full => "[\"mcp\"]",
+        McpMode::Slim => "[\"mcp\", \"--slim\"]",
+        McpMode::Micro => "[\"mcp\", \"--micro\"]",
     };
     vec![
         "[mcp_servers.orbit]".to_string(),
@@ -595,8 +608,8 @@ fn read_codex_orbit_command(raw: &str) -> Option<String> {
     None
 }
 
-fn update_codex_toml(existing: Option<&str>, command: &str, slim: bool) -> (String, bool) {
-    let section_lines = codex_orbit_section(command, slim);
+fn update_codex_toml(existing: Option<&str>, command: &str, mode: McpMode) -> (String, bool) {
+    let section_lines = codex_orbit_section(command, mode);
     let Some(raw) = existing else {
         let mut rendered = section_lines.join("\n");
         rendered.push('\n');
@@ -735,6 +748,17 @@ mod tests {
                 serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
             assert_eq!(parsed_full["mcpServers"]["orbit"]["args"], json!(["mcp"]));
 
+            // --micro switches to 1-tool Code Mode args.
+            let micro =
+                setup_clients_with_mode(&home.0, &[client], cmd, false, McpMode::Micro).unwrap();
+            assert_eq!(micro[0].action, "updated");
+            let parsed_micro: Value =
+                serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(
+                parsed_micro["mcpServers"]["orbit"]["args"],
+                json!(["mcp", "--micro"])
+            );
+
             // Uninstall removes only `orbit`.
             let removed = uninstall_clients(&home.0, &[client], false).unwrap();
             assert_eq!(removed[0].action, "removed");
@@ -808,5 +832,13 @@ args = [\"serve\"]
         assert!(final_text.contains("# Codex config"));
         assert!(final_text.contains("[mcp_servers.other]"));
         assert!(!final_text.contains("[mcp_servers.orbit]"));
+
+        // --micro writes ["mcp", "--micro"] to Codex TOML.
+        let micro =
+            setup_clients_with_mode(&home.0, &[McpClient::Codex], cmd, false, McpMode::Micro)
+                .unwrap();
+        assert_eq!(micro[0].action, "updated");
+        let micro_text = fs::read_to_string(&cfg).unwrap();
+        assert!(micro_text.contains("args = [\"mcp\", \"--micro\"]"));
     }
 }

@@ -180,6 +180,165 @@ fn handle_skill_inner(op: &str, args_json: &str) -> Result<Value, String> {
     }
 }
 
+const HELP_TOPICS_INDEX: &str = "\
+Orbit Script SDK Topics:
+  all       Full TypeScript SDK declaration (default)
+  orbit     Top-level orbit.* namespace
+  page      Page class methods
+  nav       open, tabs, page, goto, back, forward, reload, close
+  input     snapshot, diff, read, click, type, fill, select, batch, locator, press, mouse, dragAndDrop, upload, scroll, paste
+  wait      wait, waitForText, waitForUrl, waitForSelector, waitForFunction, waitForNetworkIdle, waitForLoad, waitForDownload, watch, sleep
+  network   fetch, fetchAll, console, network, apis, networkBody, exportHar, blockUrls, mockRoute, clearNetworkRules, cdp, webmcp
+  cookies   cookies, setCookies, deleteCookies, clearCookies, exportStorageState, importStorageState
+  fs        fs.readText, writeText, readJson, writeJson, exists, mkdir, list
+  skills    orbit.skill, orbit.skills
+  space     spaces, space, split, pins, history, extensions, downloads, switchSpace, takeOver, handOff, waitForControl, task, release
+  globals   findRef, findRefs, sleep, fs, env, cwd, console, URL, OrbitError
+Pass any topic or substring to orbit.help(topic).";
+
+/// Returns in-process SDK reference text for `orbit.help(topic?)` from [`super::SDK_DTS`].
+pub fn handle_help(topic: &str) -> String {
+    let trimmed = topic.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "all" | "full" | "sdk" => super::SDK_DTS.to_string(),
+        "topics" | "index" | "list" => HELP_TOPICS_INDEX.to_string(),
+        "orbit" => extract_dts_block("declare const orbit: {", "};"),
+        "page" => extract_dts_block("declare class Page {", "}"),
+        "fs" | "files" => extract_dts_block("declare const fs: {", "};"),
+        "nav" | "navigation" => match_dts_lines(&[
+            "open(", "tabs(", "page(", "goto(", "back(", "forward(", "reload(", "close(",
+        ]),
+        "input" | "dom" | "actions" => match_dts_lines(&[
+            "snapshot(",
+            "diff(",
+            "read(",
+            "click(",
+            "hover(",
+            "type(",
+            "fill(",
+            "select(",
+            "batch(",
+            "locator(",
+            "press(",
+            "keyDown(",
+            "keyUp(",
+            "mouse(",
+            "mouseClick(",
+            "mouseMove(",
+            "mouseDown(",
+            "mouseUp(",
+            "mouseWheel(",
+            "dragAndDrop(",
+            "upload(",
+            "setFiles(",
+            "scroll(",
+            "paste(",
+            "findRef(",
+            "findRefs(",
+        ]),
+        "wait" | "watch" => match_dts_lines(&[
+            "wait(",
+            "waitForText(",
+            "waitForUrl(",
+            "waitForSelector(",
+            "waitForFunction(",
+            "waitForNetworkIdle(",
+            "waitForLoad(",
+            "waitForDownload(",
+            "watch(",
+            "sleep(",
+        ]),
+        "network" | "net" | "fetch" | "cdp" => match_dts_lines(&[
+            "fetch(",
+            "fetchAll(",
+            "console(",
+            "network(",
+            "apis(",
+            "networkBody(",
+            "exportHar(",
+            "blockUrls(",
+            "mockRoute(",
+            "clearNetworkRules(",
+            "cdp(",
+            "webmcp:",
+        ]),
+        "cookies" | "storage" => match_dts_lines(&[
+            "cookies(",
+            "setCookies(",
+            "deleteCookies(",
+            "clearCookies(",
+            "exportStorageState(",
+            "importStorageState(",
+        ]),
+        "skills" | "skill" => match_dts_lines(&["skill(", "skills:"]),
+        "space" | "spaces" | "handoff" | "control" => match_dts_lines(&[
+            "spaces(",
+            "space(",
+            "split(",
+            "pins(",
+            "history(",
+            "extensions(",
+            "downloads(",
+            "switchSpace(",
+            "takeOver(",
+            "handOff(",
+            "waitForControl(",
+            "task(",
+            "release(",
+        ]),
+        "globals" => match_dts_lines(&[
+            "findRef(",
+            "findRefs(",
+            "sleep(",
+            "declare const fs:",
+            "readText(",
+            "writeJson(",
+            "env(",
+            "cwd(",
+            "// Globals:",
+        ]),
+        _ => {
+            let matches = super::SDK_DTS
+                .lines()
+                .filter(|line| line.to_ascii_lowercase().contains(&lower))
+                .collect::<Vec<_>>();
+            if matches.is_empty() {
+                format!("No SDK declarations matching {trimmed:?}.\n\n{HELP_TOPICS_INDEX}")
+            } else {
+                matches.join("\n")
+            }
+        }
+    }
+}
+
+fn extract_dts_block(start_prefix: &str, end_line: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for line in super::SDK_DTS.lines() {
+        if !in_block {
+            if line.trim_start().starts_with(start_prefix) {
+                in_block = true;
+                out.push(line);
+            }
+        } else {
+            out.push(line);
+            if line.trim() == end_line {
+                break;
+            }
+        }
+    }
+    out.join("\n")
+}
+
+fn match_dts_lines(needles: &[&str]) -> String {
+    super::SDK_DTS
+        .lines()
+        .filter(|line| needles.iter().any(|needle| line.contains(needle)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +503,40 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("ORBIT_SKILLS_DIR", v) },
             None => unsafe { std::env::remove_var("ORBIT_SKILLS_DIR") },
         }
+    }
+
+    #[test]
+    fn help_returns_full_sdk_topics_aliases_and_substring_fallback() {
+        let full = handle_help("");
+        assert_eq!(full, super::super::SDK_DTS);
+        assert_eq!(handle_help("all"), full);
+        assert_eq!(handle_help("full"), full);
+        assert_eq!(handle_help("sdk"), full);
+
+        let topics = handle_help("topics");
+        assert!(topics.contains("orbit"));
+        assert!(topics.contains("page"));
+        assert_eq!(handle_help("index"), topics);
+        assert_eq!(handle_help("list"), topics);
+
+        assert!(handle_help("orbit").contains("declare const orbit:"));
+        assert!(handle_help("page").contains("declare class Page"));
+        assert!(handle_help("nav").contains("goto(url: string)"));
+        assert!(handle_help("navigation").contains("open(url: string"));
+        assert!(handle_help("input").contains("click("));
+        assert!(handle_help("wait").contains("waitForSelector("));
+        assert!(handle_help("network").contains("exportHar("));
+        assert!(handle_help("cookies").contains("importStorageState("));
+        assert!(handle_help("fs").contains("writeJson("));
+        assert!(handle_help("skills").contains("skills:"));
+        assert!(handle_help("space").contains("waitForControl("));
+        assert!(handle_help("globals").contains("findRef("));
+
+        let sub = handle_help("WebMCP");
+        assert!(sub.contains("webmcp:"));
+
+        let miss = handle_help("definitely_not_in_sdk_xyz");
+        assert!(miss.contains("No SDK declarations matching"));
+        assert!(miss.contains("Orbit Script SDK Topics:"));
     }
 }

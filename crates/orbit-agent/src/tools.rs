@@ -7,9 +7,342 @@
 
 use std::time::Duration;
 
-use serde_json::{json, Value};
+#[cfg(feature = "cli")]
+use serde_json::json;
+use serde_json::Value;
+
+/// What a tool does to the browser, as a workspace opened with
+/// `read_only: true` judges it. The one place each tool is classified, so
+/// the guard and the tool list cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Only looks at pages, tabs, downloads or Orbit's state (it may write
+    /// what it saw to a local file, as `screenshot` or `pdf` do).
+    Reads,
+    /// Goes to an address. Allowed in a read-only workspace; held to the
+    /// workspace's `allowed_domains`.
+    Navigates,
+    /// Manages the agent's own workspace or session, or runs other tools,
+    /// each of which is judged on its own as it reaches Orbit (`batch`,
+    /// `script`).
+    Manages,
+    /// Changes a page, the browser, or what a site sees.
+    Acts,
+    /// Reads when `param` (or `default` when it is left out) is one of
+    /// `reads`; acts otherwise.
+    ReadsWhen {
+        param: &'static str,
+        default: Option<&'static str>,
+        reads: &'static [&'static str],
+    },
+}
+
+impl Effect {
+    /// Whether a call with `args` acts, so a read-only workspace refuses it.
+    pub fn acts(&self, args: &Value) -> bool {
+        match self {
+            Self::Reads | Self::Navigates | Self::Manages => false,
+            Self::Acts => true,
+            Self::ReadsWhen {
+                param,
+                default,
+                reads,
+            } => {
+                let given = args.get(param).and_then(Value::as_str).or(*default);
+                !given.is_some_and(|value| reads.contains(&value))
+            }
+        }
+    }
+}
+
+/// Lightweight metadata for one tool, always compiled even without the `cli`
+/// feature so `orbit-browser` does not link dead MCP schema strings.
+pub struct ToolMeta {
+    pub name: &'static str,
+    pub effect: Effect,
+    pub asks_the_person: bool,
+}
+
+impl ToolMeta {
+    /// Whether a call of this tool with `args` acts, so a read-only
+    /// workspace refuses it.
+    pub fn acts(&self, args: &Value) -> bool {
+        self.effect.acts(args)
+    }
+
+    /// How long to wait for Orbit to answer a call of this tool.
+    pub fn timeout(&self) -> Option<Duration> {
+        if self.asks_the_person {
+            // The person may be away; their answer is worth waiting for.
+            None
+        } else {
+            Some(Duration::from_secs(120))
+        }
+    }
+}
+
+/// Metadata for every tool, in the exact same order as `TOOLS`.
+pub static TOOL_METAS: &[ToolMeta] = &[
+    ToolMeta {
+        name: "open",
+        effect: Effect::Navigates,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "tabs",
+        effect: Effect::Reads,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "navigate",
+        effect: Effect::Navigates,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "close_tab",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "snapshot",
+        effect: Effect::Reads,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "read",
+        effect: Effect::Reads,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "click",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "type",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "press",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "scroll",
+        effect: Effect::Reads,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "select",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "hover",
+        effect: Effect::Reads,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "wait",
+        effect: Effect::ReadsWhen {
+            param: "for",
+            default: None,
+            reads: &["load", "text", "url", "selector", "networkidle", "watch"],
+        },
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "screenshot",
+        effect: Effect::Reads,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "batch",
+        effect: Effect::Manages,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "eval",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "fetch",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "console",
+        effect: Effect::Reads,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "network",
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("list"),
+            reads: &["list", "body", "har", "apis"],
+        },
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "dialog",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "spaces",
+        effect: Effect::Reads,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "switch_space",
+        effect: Effect::Manages,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "take_over",
+        effect: Effect::Manages,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "paste",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "upload",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "downloads",
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("list"),
+            reads: &["list"],
+        },
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "wait_for_download",
+        effect: Effect::Reads,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "mouse",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "drag_and_drop",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "hand_off",
+        effect: Effect::Manages,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "wait_for_control",
+        effect: Effect::Reads,
+        asks_the_person: true,
+    },
+    ToolMeta {
+        name: "script",
+        effect: Effect::Manages,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "cdp",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "cookies",
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: None,
+            reads: &["get", "export_state"],
+        },
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "pdf",
+        effect: Effect::Reads,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "set_audio_muted",
+        effect: Effect::Acts,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "task",
+        effect: Effect::Manages,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "release",
+        effect: Effect::Manages,
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "space",
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("info"),
+            reads: &["info", "list_tabs"],
+        },
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "split",
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("status"),
+            reads: &["status"],
+        },
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "pins",
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("list"),
+            reads: &["list"],
+        },
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "history",
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("recent"),
+            reads: &["recent", "search"],
+        },
+        asks_the_person: false,
+    },
+    ToolMeta {
+        name: "extensions",
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("list"),
+            reads: &["list", "info"],
+        },
+        asks_the_person: false,
+    },
+];
+
+/// Metadata for the tool called `name`.
+pub fn find_meta(name: &str) -> Option<&'static ToolMeta> {
+    TOOL_METAS.iter().find(|meta| meta.name == name)
+}
 
 /// One tool.
+#[cfg(feature = "cli")]
 pub struct Tool {
     pub name: &'static str,
     pub title: &'static str,
@@ -26,6 +359,7 @@ pub struct Tool {
     pub asks_the_person: bool,
 }
 
+#[cfg(feature = "cli")]
 impl Tool {
     /// The tool as MCP's `tools/list` gives it.
     pub fn to_mcp(&self) -> Value {
@@ -56,6 +390,7 @@ impl Tool {
 
 /// The `script` tool's description: how to use it, then the whole script API
 /// as TypeScript declarations (`script/sdk.d.ts`, checked against `sdk.js`).
+#[cfg(feature = "cli")]
 pub const SCRIPT_DESCRIPTION: &str = concat!(
     "Runs JavaScript in Orbit's embedded QuickJS-NG runtime, so one call can do a whole multi-step browser task ",
     "(await, if/else, loops, try/catch, Promise.all) instead of one tool call per step. ",
@@ -69,52 +404,17 @@ pub const SCRIPT_DESCRIPTION: &str = concat!(
     include_str!("script/sdk.d.ts"),
 );
 
-/// What a tool does to the browser, as a workspace opened with
-/// `read_only: true` judges it. The one place each tool is classified, so
-/// the guard and the tool list cannot drift apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Effect {
-    /// Only looks at pages, tabs, downloads or Orbit's state (it may write
-    /// what it saw to a local file, as `screenshot` or `pdf` do).
-    Reads,
-    /// Goes to an address. Allowed in a read-only workspace; held to the
-    /// workspace's `allowed_domains`.
-    Navigates,
-    /// Manages the agent's own workspace or session, or runs other tools,
-    /// each of which is judged on its own as it reaches Orbit (`batch`,
-    /// `script`).
-    Manages,
-    /// Changes a page, the browser, or what a site sees.
-    Acts,
-    /// Reads when `param` (or `default` when it is left out) is one of
-    /// `reads`; acts otherwise.
-    ReadsWhen {
-        param: &'static str,
-        default: Option<&'static str>,
-        reads: &'static [&'static str],
-    },
-}
-
+#[cfg(feature = "cli")]
 impl Tool {
     /// Whether a call of this tool with `args` acts, so a read-only
     /// workspace refuses it.
     pub fn acts(&self, args: &Value) -> bool {
-        match self.effect {
-            Effect::Reads | Effect::Navigates | Effect::Manages => false,
-            Effect::Acts => true,
-            Effect::ReadsWhen {
-                param,
-                default,
-                reads,
-            } => {
-                let given = args.get(param).and_then(Value::as_str).or(default);
-                !given.is_some_and(|value| reads.contains(&value))
-            }
-        }
+        self.effect.acts(args)
     }
 }
 
 /// The tool called `name`.
+#[cfg(feature = "cli")]
 pub fn find(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.name == name)
 }
@@ -122,6 +422,7 @@ pub fn find(name: &str) -> Option<&'static Tool> {
 /// Core tools exposed in `orbit mcp --slim` (Script-First mode): cuts
 /// `tools/list` schema overhead by >74% while keeping `script` + `open` +
 /// `snapshot` + `read` + human hand-off / release directly addressable.
+#[cfg(feature = "cli")]
 pub const SLIM_TOOL_NAMES: &[&str] = &[
     "script",
     "open",
@@ -134,6 +435,7 @@ pub const SLIM_TOOL_NAMES: &[&str] = &[
 
 /// Returns the subset of [`TOOLS`] exposed in `orbit mcp --slim`, preserving
 /// declaration order.
+#[cfg(feature = "cli")]
 pub fn slim_tools() -> Vec<&'static Tool> {
     TOOLS
         .iter()
@@ -141,6 +443,38 @@ pub fn slim_tools() -> Vec<&'static Tool> {
         .collect()
 }
 
+/// Surface exposed by `orbit mcp`.
+#[cfg(feature = "cli")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpMode {
+    /// All 43 tools with full schemas and server instructions.
+    Full,
+    /// 7-tool Script-First surface (`orbit mcp --slim`).
+    Slim,
+    /// 1-tool Code Mode (`orbit mcp --micro`): >100x schema compression.
+    Micro,
+}
+
+/// Minimal `script` tool schema for `orbit mcp --micro`.
+#[cfg(feature = "cli")]
+pub fn micro_tool() -> Value {
+    json!({
+        "name": "script",
+        "description": "Run async JS in Orbit Browser; call orbit.help(topic?) for API.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": { "type": "string" },
+                "session": { "type": "string" },
+                "reset": { "type": "boolean" },
+                "timeout_ms": { "type": "integer" }
+            },
+            "required": ["code"]
+        }
+    })
+}
+
+#[cfg(feature = "cli")]
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -150,6 +484,7 @@ fn object(properties: Value, required: &[&str]) -> Value {
     })
 }
 
+#[cfg(feature = "cli")]
 fn tab() -> Value {
     json!({
         "type": "string",
@@ -157,6 +492,7 @@ fn tab() -> Value {
     })
 }
 
+#[cfg(feature = "cli")]
 fn element() -> Value {
     json!({
         "type": "string",
@@ -164,6 +500,7 @@ fn element() -> Value {
     })
 }
 
+#[cfg(feature = "cli")]
 fn locator() -> Value {
     json!({
         "type": "string",
@@ -171,6 +508,7 @@ fn locator() -> Value {
     })
 }
 
+#[cfg(feature = "cli")]
 fn nth() -> Value {
     json!({
         "type": "integer",
@@ -179,6 +517,7 @@ fn nth() -> Value {
     })
 }
 
+#[cfg(feature = "cli")]
 fn strict() -> Value {
     json!({
         "type": "boolean",
@@ -187,6 +526,7 @@ fn strict() -> Value {
     })
 }
 
+#[cfg(feature = "cli")]
 fn then_snapshot() -> Value {
     json!({
         "type": "boolean",
@@ -197,6 +537,7 @@ fn then_snapshot() -> Value {
 
 /// What `orbit mcp` tells the agent when it connects, before any tool is
 /// called.
+#[cfg(feature = "cli")]
 pub const INSTRUCTIONS: &str = "\
 Orbit is the person's web browser. These tools let you use it.
 
@@ -211,6 +552,7 @@ Orbit is the person's web browser. These tools let you use it.
 - Orbit leaves password and card fields out of snapshots. Don't ask the person for passwords; call `hand_off` and `wait_for_control` when they need to sign in, complete 2FA, or solve a CAPTCHA.";
 
 /// Every tool, in the order MCP lists them.
+#[cfg(feature = "cli")]
 pub static TOOLS: &[Tool] = &[
     Tool {
         name: "open",
@@ -1185,6 +1527,27 @@ pub static TOOLS: &[Tool] = &[
 ];
 
 #[cfg(test)]
+mod meta_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    #[test]
+    fn tool_metas_are_unique_and_found() {
+        assert_eq!(TOOL_METAS.len(), 43);
+        let mut seen = HashSet::new();
+        for meta in TOOL_METAS {
+            assert!(seen.insert(meta.name), "{} twice", meta.name);
+            assert!(std::ptr::eq(find_meta(meta.name).unwrap(), meta));
+        }
+        assert!(find_meta("nonexistent_tool").is_none());
+        assert!(!find_meta("snapshot").unwrap().acts(&json!({})));
+        assert!(find_meta("click").unwrap().acts(&json!({})));
+        assert!(find_meta("wait_for_control").unwrap().timeout().is_none());
+    }
+}
+
+#[cfg(all(test, feature = "cli"))]
 mod tests {
     use super::*;
     use std::collections::HashSet;
@@ -1577,6 +1940,30 @@ mod tests {
     #[test]
     fn tool_count_is_43() {
         assert_eq!(TOOLS.len(), 43);
+    }
+
+    #[test]
+    fn tool_metas_match_tools_in_lockstep() {
+        assert_eq!(TOOL_METAS.len(), TOOLS.len());
+        for (meta, tool) in TOOL_METAS.iter().zip(TOOLS.iter()) {
+            assert_eq!(meta.name, tool.name, "name mismatch");
+            assert_eq!(
+                meta.effect, tool.effect,
+                "effect mismatch for {}",
+                tool.name
+            );
+            assert_eq!(
+                meta.asks_the_person, tool.asks_the_person,
+                "asks_the_person mismatch for {}",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn micro_tool_stays_under_300_bytes() {
+        let len = serde_json::to_string(&micro_tool()).unwrap().len();
+        assert!(len < 300, "micro_tool() is {len} bytes, must stay < 300");
     }
 
     #[test]

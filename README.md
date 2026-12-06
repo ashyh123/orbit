@@ -59,8 +59,9 @@ bar answers sums, and copied links leave their tracking parameters behind.
 A built-in **Agent MCP & QuickJS Script Runtime** (enabled by default under
 Settings › Experimental › Let agents use Orbit, with `agents_quiet: true`) lets
 external agents drive Orbit silently in the background through a 43-tool MCP
-server (`orbit mcp`, or `orbit mcp --slim` for the 7-tool Script-First surface
-defaulted by `orbit setup-mcp`) and an embedded QuickJS-NG (`rquickjs`) script
+server (`orbit mcp`, `orbit mcp --slim` for the 7-tool Script-First surface
+defaulted by `orbit setup-mcp`, or `orbit mcp --micro` for the 1-tool `script`
+Code Mode surface with >100x schema compression) and an embedded QuickJS-NG (`rquickjs`) script
 engine (`orbit run`, `orbit session`, and the MCP `script` tool) — including
 silent macOS cold-start (`--background`, opt-out `ORBIT_NO_AUTO_LAUNCH=1`),
 explicit Dispose vs. Deliver TaskSpace lifecycle (`release({ keep, name, present })`
@@ -80,13 +81,13 @@ by default, and opt-in agent-declared guardrails (`open` with
 Bundled at `Contents/MacOS/orbit`:
 
 ```sh
-orbit mcp [--slim]                         # MCP server on stdin/stdout (43 tools full; --slim exposes 7-tool Script-First surface)
+orbit mcp [--slim | --micro]               # MCP server on stdin/stdout (43 tools full; --slim: 7-tool; --micro: 1-tool Code Mode)
 orbit run [-e <code> | <file>] [options]   # run a JavaScript workflow (--session, --reset, --timeout-ms, --json)
 orbit session <list | close <id>>          # manage persistent script sessions
 orbit call <tool> [json]                   # single agent tool call
 orbit tools                                # list MCP agent tools
 orbit install-cli [--path <dest>] [--uninstall] [--json]   # symlink `orbit` into PATH
-orbit setup-mcp [--client <name>] [--slim | --full] [--dry-run] [--json]  # configure MCP clients (defaults to --slim)
+orbit setup-mcp [--client <name>] [--slim | --micro | --full] [--dry-run] [--json]  # configure MCP clients (defaults to --slim)
 orbit skill [--json]                       # print the built-in Orbit Browser SKILL.md
 orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>]  # install SKILL.md for agent clients
 orbit doctor [--json]                      # check CLI, sockets, sessions, and MCP setup

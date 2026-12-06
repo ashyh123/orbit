@@ -17,6 +17,9 @@ pub use runtime::SessionManager;
 /// High-level Orbit JavaScript SDK loaded once per QuickJS context.
 pub const SDK_JS: &str = include_str!("sdk.js");
 
+/// TypeScript declaration surface for the Orbit JavaScript SDK.
+pub const SDK_DTS: &str = include_str!("sdk.d.ts");
+
 /// Default script execution timeout in milliseconds (60 seconds).
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 
@@ -109,25 +112,65 @@ impl ScriptRequest {
     }
 }
 
+/// Extracts a top-level inline `{ "image": { "data": <non-empty str>, "mime"|"mimeType"? } }`
+/// object from `value` before [`bound_return_value`] runs, so large base64
+/// screenshots pass through as MCP `ImageContent` without being truncated at 32 KB.
+pub fn extract_inline_image(value: &mut Value) -> Option<Value> {
+    let obj = value.as_object_mut()?;
+    let img_obj = obj.get("image")?.as_object()?;
+    let data = img_obj
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let mime = img_obj
+        .get("mime")
+        .or_else(|| img_obj.get("mimeType"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/png")
+        .to_string();
+    obj.remove("image");
+    Some(json!({ "data": data, "mime": mime }))
+}
+
 /// The result of executing a JavaScript snippet.
 #[derive(Debug, Clone)]
 pub struct ScriptOutput {
     pub value: Value,
+    pub image: Option<Value>,
     pub logs: Vec<String>,
     pub duration_ms: u64,
 }
 
 impl ScriptOutput {
-    /// Converts this script output into the standard Orbit tool result JSON object:
-    /// `{ "text": formatted_text, "value": self.value, "logs": self.logs, "duration_ms": self.duration_ms }`.
+    /// Converts this script output into the standard Orbit tool result JSON object.
+    ///
+    /// Emits top-level `"image"` when an inline image was extracted, and omits
+    /// `"text"` when only an image was returned (`logs` empty and remaining
+    /// `value` is `null` or `{}`).
     pub fn to_tool_value(&self) -> Value {
-        let formatted_text = format_output_text(&self.value, &self.logs);
-        json!({
-            "text": formatted_text,
-            "value": self.value,
-            "logs": self.logs,
-            "duration_ms": self.duration_ms,
-        })
+        let mut obj = serde_json::Map::new();
+        let only_image = self.image.is_some()
+            && self.logs.is_empty()
+            && match &self.value {
+                Value::Null => true,
+                Value::Object(map) => map.is_empty(),
+                _ => false,
+            };
+        if !only_image {
+            obj.insert(
+                "text".to_string(),
+                Value::String(format_output_text(&self.value, &self.logs)),
+            );
+        }
+        if let Some(ref image) = self.image {
+            obj.insert("image".to_string(), image.clone());
+        }
+        obj.insert("value".to_string(), self.value.clone());
+        obj.insert("logs".to_string(), json!(self.logs));
+        obj.insert("duration_ms".to_string(), json!(self.duration_ms));
+        Value::Object(obj)
     }
 }
 
@@ -146,8 +189,7 @@ fn format_output_text(value: &Value, logs: &[String]) -> String {
         Value::Bool(b) => parts.push(b.to_string()),
         Value::Number(n) => parts.push(n.to_string()),
         Value::Array(_) | Value::Object(_) => {
-            let formatted =
-                serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+            let formatted = serde_json::to_string(value).unwrap_or_else(|_| value.to_string());
             parts.push(formatted);
         }
     }
@@ -176,5 +218,61 @@ mod tests {
         assert!(kept.starts_with("{\"text\":\"界界"));
         assert!(note.contains(&format!("{} bytes of JSON", 3 * MAX_RETURN_BYTES + 11)));
         assert!(note.contains("inside the script"));
+    }
+
+    #[test]
+    fn extract_inline_image_pulls_large_image_before_bounding_and_omits_text_when_alone() {
+        let big_b64 = "A".repeat(45_000);
+        let mut val = json!({
+            "image": { "data": big_b64, "mimeType": "image/jpeg" }
+        });
+        let extracted = extract_inline_image(&mut val).expect("should extract image");
+        assert_eq!(extracted["data"], Value::String(big_b64.clone()));
+        assert_eq!(extracted["mime"], Value::String("image/jpeg".to_string()));
+        assert_eq!(val, json!({}));
+
+        let out = ScriptOutput {
+            value: bound_return_value(val),
+            image: Some(extracted),
+            logs: vec![],
+            duration_ms: 12,
+        };
+        let tool_val = out.to_tool_value();
+        assert!(tool_val.get("text").is_none());
+        assert_eq!(tool_val["image"]["data"], Value::String(big_b64));
+        assert_eq!(
+            tool_val["image"]["mime"],
+            Value::String("image/jpeg".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_inline_image_ignores_empty_or_missing_data_and_keeps_text_with_logs() {
+        let mut empty = json!({ "image": { "data": "", "mime": "image/png" } });
+        assert!(extract_inline_image(&mut empty).is_none());
+
+        let mut with_extra = json!({
+            "image": { "data": "iVBOR" },
+            "ok": true
+        });
+        let extracted = extract_inline_image(&mut with_extra).expect("should extract image");
+        assert_eq!(extracted, json!({ "data": "iVBOR", "mime": "image/png" }));
+        assert_eq!(with_extra, json!({ "ok": true }));
+
+        let out = ScriptOutput {
+            value: with_extra,
+            image: Some(extracted),
+            logs: vec!["captured".to_string()],
+            duration_ms: 5,
+        };
+        let tool_val = out.to_tool_value();
+        assert_eq!(
+            tool_val["text"],
+            Value::String("captured\n{\"ok\":true}".to_string())
+        );
+        assert_eq!(
+            tool_val["image"]["data"],
+            Value::String("iVBOR".to_string())
+        );
     }
 }

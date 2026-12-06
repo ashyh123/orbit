@@ -161,6 +161,10 @@
     return res.value;
   }
 
+  function _help(topic) {
+    return __orbit_help(topic === undefined || topic === null ? "" : String(topic));
+  }
+
   // --- Base64 polyfills (atob / btoa) ---
   const _B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const _B64_LOOKUP = new Uint8Array(128);
@@ -1376,6 +1380,10 @@
       remove(name) {
         return _skill("remove", { name: String(name) });
       },
+    },
+
+    help(topic) {
+      return _help(topic);
     },
 
     call(tool, args = {}) {

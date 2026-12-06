@@ -8,8 +8,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -36,14 +36,30 @@ const MAX_ERROR_MESSAGE_CHARS: usize = 2_000;
 const MAX_SOURCE_LINE_CHARS: usize = 200;
 const MAX_LISTED_CALLS: usize = 12;
 
+/// Default idle time-to-live for persistent script sessions (15 minutes).
+pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Default maximum number of concurrent persistent script sessions.
+pub const DEFAULT_MAX_SESSIONS: usize = 4;
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 /// Manages persistent and ephemeral QuickJS-NG script execution sessions.
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, SessionHandle>>,
+    idle_ttl: Duration,
+    max_sessions: usize,
 }
 
 struct SessionHandle {
     tx: mpsc::Sender<SessionCommand>,
     cancelled: Arc<AtomicBool>,
+    last_used_ms: Arc<AtomicU64>,
+    active_runs: Arc<AtomicUsize>,
+    exited: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -81,6 +97,10 @@ struct RunState {
     in_flight_calls: HashMap<u64, InFlightCall>,
     client: Option<Arc<Client>>,
     deadline: Instant,
+    max_deadline: Instant,
+    allow_human_wait_extend: bool,
+    base_instant: Instant,
+    deadline_ms: Arc<AtomicU64>,
     cancel: Option<Arc<AtomicBool>>,
     completion_tx: mpsc::Sender<Completion>,
     timers: Vec<(Instant, u64)>,
@@ -139,10 +159,18 @@ impl Default for SessionManager {
 }
 
 impl SessionManager {
-    /// Creates an empty session manager.
+    /// Creates an empty session manager with [`DEFAULT_SESSION_IDLE_TTL`] and
+    /// [`DEFAULT_MAX_SESSIONS`].
     pub fn new() -> Self {
+        Self::with_limits(DEFAULT_SESSION_IDLE_TTL, DEFAULT_MAX_SESSIONS)
+    }
+
+    /// Creates an empty session manager with custom idle TTL and max-session limits.
+    pub fn with_limits(idle_ttl: Duration, max_sessions: usize) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            idle_ttl,
+            max_sessions: max_sessions.max(1),
         }
     }
 
@@ -160,15 +188,31 @@ impl SessionManager {
             reply: reply_tx,
         };
 
-        {
+        let mut to_join: Vec<JoinHandle<()>> = Vec::new();
+        let (active_runs, last_used_ms) = {
             let mut map = self.lock_sessions();
+
+            // Drain any session threads that already exited (e.g., idle TTL).
+            let exited_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, h)| h.exited.load(Ordering::Acquire))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in exited_keys {
+                if let Some(mut dead) = map.remove(&key) {
+                    if let Some(jh) = dead.handle.take() {
+                        to_join.push(jh);
+                    }
+                }
+            }
+
             let pending_cmd = if let Some(handle) = map.get(&session_name) {
                 match handle.tx.send(cmd) {
                     Ok(()) => None,
                     Err(mpsc::SendError(returned_cmd)) => {
                         if let Some(mut dead) = map.remove(&session_name) {
                             if let Some(jh) = dead.handle.take() {
-                                let _ = jh.join();
+                                to_join.push(jh);
                             }
                         }
                         Some(returned_cmd)
@@ -179,13 +223,62 @@ impl SessionManager {
             };
 
             if let Some(cmd) = pending_cmd {
-                let handle = spawn_session_thread(&session_name)?;
+                while map.len() >= self.max_sessions {
+                    let lru_key = map
+                        .iter()
+                        .filter(|(_, h)| h.active_runs.load(Ordering::Acquire) == 0)
+                        .min_by_key(|(_, h)| h.last_used_ms.load(Ordering::Acquire))
+                        .map(|(k, _)| k.clone());
+                    let Some(evict_key) = lru_key else {
+                        break;
+                    };
+                    if let Some(mut evicted) = map.remove(&evict_key) {
+                        evicted.cancelled.store(true, Ordering::Relaxed);
+                        let _ = evicted.tx.send(SessionCommand::Close);
+                        if let Some(jh) = evicted.handle.take() {
+                            to_join.push(jh);
+                        }
+                    }
+                }
+
+                let handle = spawn_session_thread(&session_name, self.idle_ttl)?;
                 handle.tx.send(cmd).map_err(|_| {
                     Error::new(code::FAILED, "Failed to dispatch to script session")
                 })?;
+                let active_runs = handle.active_runs.clone();
+                let last_used_ms = handle.last_used_ms.clone();
+                active_runs.fetch_add(1, Ordering::AcqRel);
+                last_used_ms.store(monotonic_ms(), Ordering::Release);
                 map.insert(session_name.clone(), handle);
+                (active_runs, last_used_ms)
+            } else {
+                let handle = map.get(&session_name).expect("session just matched");
+                let active_runs = handle.active_runs.clone();
+                let last_used_ms = handle.last_used_ms.clone();
+                active_runs.fetch_add(1, Ordering::AcqRel);
+                last_used_ms.store(monotonic_ms(), Ordering::Release);
+                (active_runs, last_used_ms)
+            }
+        };
+
+        for jh in to_join {
+            let _ = jh.join();
+        }
+
+        struct RunActiveGuard {
+            active_runs: Arc<AtomicUsize>,
+            last_used_ms: Arc<AtomicU64>,
+        }
+        impl Drop for RunActiveGuard {
+            fn drop(&mut self) {
+                self.last_used_ms.store(monotonic_ms(), Ordering::Release);
+                self.active_runs.fetch_sub(1, Ordering::AcqRel);
             }
         }
+        let _run_guard = RunActiveGuard {
+            active_runs,
+            last_used_ms,
+        };
 
         reply_rx.recv().map_err(|_| {
             Error::new(
@@ -229,30 +322,50 @@ fn run_ephemeral(client: Arc<Client>, req: ScriptRequest) -> Result<ScriptOutput
     engine.execute(client, &req)
 }
 
-fn spawn_session_thread(name: &str) -> Result<SessionHandle, Error> {
+fn spawn_session_thread(name: &str, idle_ttl: Duration) -> Result<SessionHandle, Error> {
     let (tx, rx) = mpsc::channel::<SessionCommand>();
     let cancelled = Arc::new(AtomicBool::new(false));
+    let exited = Arc::new(AtomicBool::new(false));
+    let last_used_ms = Arc::new(AtomicU64::new(monotonic_ms()));
+    let active_runs = Arc::new(AtomicUsize::new(0));
     let thread_cancelled = cancelled.clone();
+    let thread_exited = exited.clone();
     let thread_name = format!("orbit-js-{name}");
 
     let handle = thread::Builder::new()
         .name(thread_name)
-        .spawn(move || session_thread_main(rx, thread_cancelled))
+        .spawn(move || session_thread_main(rx, thread_cancelled, thread_exited, idle_ttl))
         .map_err(|e| Error::new(code::FAILED, format!("Failed to spawn session thread: {e}")))?;
 
     Ok(SessionHandle {
         tx,
         cancelled,
+        last_used_ms,
+        active_runs,
+        exited,
         handle: Some(handle),
     })
 }
 
-fn session_thread_main(rx: mpsc::Receiver<SessionCommand>, cancelled: Arc<AtomicBool>) {
+fn session_thread_main(
+    rx: mpsc::Receiver<SessionCommand>,
+    cancelled: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    idle_ttl: Duration,
+) {
+    struct ExitGuard(Arc<AtomicBool>);
+    impl Drop for ExitGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let _exit_guard = ExitGuard(exited);
+
     let mut engine: Option<JsEngine> = None;
 
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            SessionCommand::Run { client, req, reply } => {
+    loop {
+        match rx.recv_timeout(idle_ttl) {
+            Ok(SessionCommand::Run { client, req, reply }) => {
                 if req.reset || engine.is_none() {
                     engine = None;
                     match JsEngine::new(cancelled.clone()) {
@@ -274,7 +387,9 @@ fn session_thread_main(rx: mpsc::Receiver<SessionCommand>, cancelled: Arc<Atomic
                 }
                 let _ = reply.send(result);
             }
-            SessionCommand::Close => {
+            Ok(SessionCommand::Close)
+            | Err(mpsc::RecvTimeoutError::Timeout)
+            | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 drop(engine);
                 break;
             }
@@ -318,13 +433,18 @@ impl JsEngine {
             .map_err(|e| Error::new(code::FAILED, format!("QuickJS Context::full failed: {e}")))?;
 
         let (completion_tx, completion_rx) = mpsc::channel();
+        let now = Instant::now();
         let state = Arc::new(Mutex::new(RunState {
             run_gen: 0,
             script_file: String::new(),
             calls: Vec::new(),
             in_flight_calls: HashMap::new(),
             client: None,
-            deadline: Instant::now(),
+            deadline: now,
+            max_deadline: now,
+            allow_human_wait_extend: false,
+            base_instant,
+            deadline_ms: deadline_ms.clone(),
             cancel: None,
             completion_tx,
             timers: Vec::new(),
@@ -379,6 +499,8 @@ impl JsEngine {
             req.timeout_ms.min(MAX_TIMEOUT_MS)
         };
         let deadline = start + Duration::from_millis(timeout_ms);
+        let max_deadline = start + Duration::from_millis(MAX_TIMEOUT_MS);
+        let allow_human_wait_extend = req.timeout_ms == 0 || req.timeout_ms == DEFAULT_TIMEOUT_MS;
 
         // Drain any stale completions left over from an earlier run.
         while self.completion_rx.try_recv().is_ok() {}
@@ -391,6 +513,8 @@ impl JsEngine {
             st.in_flight_calls.clear();
             st.client = Some(client);
             st.deadline = deadline;
+            st.max_deadline = max_deadline;
+            st.allow_human_wait_extend = allow_human_wait_extend;
             st.cancel = req.cancel.clone();
             st.timers.clear();
             st.logs.clear();
@@ -405,30 +529,27 @@ impl JsEngine {
         let body = transform::transform_script(&req.code);
         let wrapped = wrap_script(&body);
 
-        let run_result = self.run_loop(
-            &wrapped,
-            &script_file,
-            current_gen,
-            deadline,
-            req.cancel.as_deref(),
-        );
+        let run_result = self.run_loop(&wrapped, &script_file, current_gen, req.cancel.as_deref());
 
         // Always disarm the interrupt deadline, cancel any remaining in-flight
         // calls, and detach the client/timers.
         self.deadline_ms.store(0, Ordering::Relaxed);
         self.set_interrupt_handler(None);
-        let (client_opt, remaining_calls, logs, calls) = {
+        let (client_opt, remaining_calls, logs, calls, effective_timeout_ms) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let client_opt = st.client.take();
             st.cancel = None;
             st.timers.clear();
             let remaining_calls: Vec<InFlightCall> =
                 st.in_flight_calls.drain().map(|(_, c)| c).collect();
+            let effective_timeout_ms =
+                st.deadline.saturating_duration_since(start).as_millis() as u64;
             (
                 client_opt,
                 remaining_calls,
                 std::mem::take(&mut st.logs),
                 std::mem::take(&mut st.calls),
+                effective_timeout_ms,
             )
         };
         if let Some(client) = client_opt {
@@ -439,17 +560,21 @@ impl JsEngine {
 
         let duration_ms = start.elapsed().as_millis() as u64;
         match run_result {
-            Ok(value) => Ok(ScriptOutput {
-                value: super::bound_return_value(value),
-                logs,
-                duration_ms,
-            }),
+            Ok(mut value) => {
+                let image = super::extract_inline_image(&mut value);
+                Ok(ScriptOutput {
+                    value: super::bound_return_value(value),
+                    image,
+                    logs,
+                    duration_ms,
+                })
+            }
             Err(RunFailure::Timeout { trace }) => {
                 self.tainted = true;
                 Err(Error::new(
                     code::FAILED,
                     describe_failure(
-                        &format!("Script timed out after {timeout_ms} ms"),
+                        &format!("Script timed out after {effective_timeout_ms} ms"),
                         true,
                         &body,
                         &req.code,
@@ -478,12 +603,18 @@ impl JsEngine {
         }
     }
 
+    fn current_deadline(&self) -> Instant {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deadline
+    }
+
     fn run_loop(
         &self,
         wrapped: &str,
         script_file: &str,
         current_gen: u64,
-        deadline: Instant,
         ext_cancel: Option<&AtomicBool>,
     ) -> Result<Value, RunFailure> {
         let is_ext_cancelled = || ext_cancel.is_some_and(|c| c.load(Ordering::SeqCst));
@@ -494,7 +625,11 @@ impl JsEngine {
             options.filename = Some(script_file.to_string());
             match ctx.eval_with_options::<(), _>(wrapped, options) {
                 Ok(()) => Ok(()),
-                Err(_) => Err(self.classify(extract_caught_error(&ctx), deadline, ext_cancel)),
+                Err(_) => Err(self.classify(
+                    extract_caught_error(&ctx),
+                    self.current_deadline(),
+                    ext_cancel,
+                )),
             }
         });
         eval_res?;
@@ -504,9 +639,11 @@ impl JsEngine {
             let drain_res = self.ctx.with(|ctx| -> Result<(), RunFailure> {
                 match ctx.drain_jobs() {
                     Ok(()) => Ok(()),
-                    Err(job_err) => {
-                        Err(self.classify(extract_job_error(&ctx, job_err), deadline, ext_cancel))
-                    }
+                    Err(job_err) => Err(self.classify(
+                        extract_job_error(&ctx, job_err),
+                        self.current_deadline(),
+                        ext_cancel,
+                    )),
                 }
             });
             drain_res?;
@@ -521,6 +658,7 @@ impl JsEngine {
                 return Err(RunFailure::Cancelled);
             }
             let now = Instant::now();
+            let deadline = self.current_deadline();
             if now >= deadline || self.cancelled.load(Ordering::Relaxed) {
                 return Err(RunFailure::Timeout {
                     trace: String::new(),
@@ -560,6 +698,7 @@ impl JsEngine {
             }
 
             // 5. Sleep on completion channel until next timer, call deadline, or run deadline.
+            let deadline = self.current_deadline();
             let next_wake = [
                 Some(deadline),
                 next_timer_instant(&self.state),
@@ -721,8 +860,33 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
                         });
                         return;
                     }
+                    let tool_meta = crate::tools::find(&method);
+                    let deadline = if tool_meta.is_some_and(|t| t.asks_the_person) {
+                        let wait_ms = params
+                            .get("timeout_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(300_000)
+                            .clamp(1_000, MAX_TIMEOUT_MS);
+                        let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                        if st.allow_human_wait_extend {
+                            let extended = (Instant::now()
+                                + Duration::from_millis(wait_ms)
+                                + Duration::from_secs(5))
+                            .min(st.max_deadline);
+                            if extended > st.deadline {
+                                st.deadline = extended;
+                                let dl_ms = extended
+                                    .saturating_duration_since(st.base_instant)
+                                    .as_millis() as u64;
+                                st.deadline_ms.store(dl_ms.max(1), Ordering::Relaxed);
+                            }
+                        }
+                        st.deadline
+                    } else {
+                        deadline
+                    };
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    let call_timeout = match crate::tools::find(&method) {
+                    let call_timeout = match tool_meta {
                         Some(tool) if tool.asks_the_person => Some(remaining),
                         Some(tool) => Some(
                             tool.timeout()
@@ -836,6 +1000,14 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
                 host::handle_skill(&op, &args_json)
             })?;
             globals.set("__orbit_skill", func)?;
+        }
+
+        // __orbit_help(topic: String) -> String
+        {
+            let func = Function::new(ctx.clone(), |topic: String| -> String {
+                host::handle_help(&topic)
+            })?;
+            globals.set("__orbit_help", func)?;
         }
 
         Ok(())
@@ -1197,6 +1369,27 @@ mod tests {
                             "params": req.params,
                         }),
                     ),
+                    "screenshot" => Reply::ok(
+                        req.id,
+                        json!({
+                            "image": {
+                                "data": "A".repeat(45_000),
+                                "mime": "image/png",
+                            }
+                        }),
+                    ),
+                    "wait_for_control" => {
+                        if let Some(delay_ms) = req.params.get("delay_ms").and_then(Value::as_u64) {
+                            thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                        Reply::ok(
+                            req.id,
+                            json!({
+                                "method": req.method,
+                                "params": req.params,
+                            }),
+                        )
+                    }
                     "wait" | "type" | "select" | "hover" | "cdp" | "cookies" | "pdf"
                     | "set_audio_muted" | "network" | "task" | "release" | "hand_off"
                     | "take_over" => Reply::ok(
@@ -2507,6 +2700,224 @@ mod tests {
                 "params": { "action": "pause", "id": 7 }
             })
         );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn wait_for_control_extends_default_timeout_but_respects_explicit_short_timeout() {
+        let (_folder, client, server) = connect_mock("wait-control-timeout");
+
+        // 1. Default timeout (60 s) extends deadline for orbit.waitForControl(120_000).
+        let mut engine = JsEngine::new(Arc::new(AtomicBool::new(false))).unwrap();
+        let before = Instant::now();
+        let out = engine
+            .execute(
+                client.clone(),
+                &ScriptRequest {
+                    code: "return await orbit.waitForControl(120_000);".into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: DEFAULT_TIMEOUT_MS,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.value["method"], json!("wait_for_control"));
+        let extended_deadline = engine.state.lock().unwrap().deadline;
+        assert!(
+            extended_deadline.saturating_duration_since(before) >= Duration::from_secs(120),
+            "expected deadline to extend >= 120s, got {:?}",
+            extended_deadline.saturating_duration_since(before)
+        );
+
+        // 2. Explicit short timeout_ms: 200 is NOT extended and times out near 200 ms.
+        let mgr = SessionManager::new();
+        let t0 = Instant::now();
+        let err = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "return await orbit.call('wait_for_control', { timeout_ms: 120000, delay_ms: 600 });".into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 200,
+                    cancel: None,
+                },
+            )
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(err.code, code::FAILED);
+        assert!(
+            err.message.contains("timed out"),
+            "unexpected error message: {}",
+            err.message
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "explicit 200ms timeout took too long: {elapsed:?}"
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn session_manager_evicts_idle_session_after_ttl() {
+        let (_folder, client, server) = connect_mock("idle-ttl");
+        let mgr = SessionManager::with_limits(Duration::from_millis(80), 2);
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "globalThis.ttlMarker = 42; return ttlMarker;".into(),
+                    session: Some("s-ttl".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.value, json!(42));
+
+        thread::sleep(Duration::from_millis(180));
+
+        let after = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "return typeof globalThis.ttlMarker;".into(),
+                    session: Some("s-ttl".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(after.value, json!("undefined"));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn session_manager_evicts_lru_idle_session_at_capacity() {
+        let (_folder, client, server) = connect_mock("lru-evict");
+        let mgr = SessionManager::with_limits(Duration::from_secs(60), 2);
+
+        let run_in = |sess: &str, code: &str| {
+            mgr.run(
+                client.clone(),
+                ScriptRequest {
+                    code: code.into(),
+                    session: Some(sess.into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap()
+            .value
+        };
+
+        assert_eq!(
+            run_in("s1", "globalThis.tag = 's1'; return tag;"),
+            json!("s1")
+        );
+        thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            run_in("s2", "globalThis.tag = 's2'; return tag;"),
+            json!("s2")
+        );
+        thread::sleep(Duration::from_millis(5));
+        // Touch s1 so s2 becomes the least-recently-used idle session.
+        assert_eq!(run_in("s1", "return globalThis.tag;"), json!("s1"));
+        thread::sleep(Duration::from_millis(5));
+        // Creating s3 should evict s2, keeping s1.
+        assert_eq!(
+            run_in("s3", "globalThis.tag = 's3'; return tag;"),
+            json!("s3")
+        );
+
+        assert_eq!(run_in("s1", "return globalThis.tag;"), json!("s1"));
+        assert_eq!(
+            run_in("s2", "return typeof globalThis.tag;"),
+            json!("undefined")
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn orbit_help_runs_in_process() {
+        let (_folder, client, server) = connect_mock("help");
+        let mgr = SessionManager::new();
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "return { full: orbit.help(), nav: orbit.help('nav'), topics: orbit.help('topics') };".into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert!(out.value["full"]
+            .as_str()
+            .unwrap()
+            .contains("declare const orbit:"));
+        assert!(out.value["nav"]
+            .as_str()
+            .unwrap()
+            .contains("goto(url: string)"));
+        assert!(out.value["topics"]
+            .as_str()
+            .unwrap()
+            .contains("Orbit Script SDK Topics:"));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn inline_image_passthrough_exceeds_32kb() {
+        let (_folder, client, server) = connect_mock("inline-image");
+        let mgr = SessionManager::new();
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "const p = await orbit.open('https://example.com'); return await p.screenshot();".into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+
+        let img = out
+            .image
+            .as_ref()
+            .expect("inline image should be extracted");
+        assert_eq!(img["data"].as_str().unwrap().len(), 45_000);
+        assert_eq!(img["mime"], json!("image/png"));
+        assert_eq!(out.value, json!({}));
+        let tool_val = out.to_tool_value();
+        assert!(tool_val.get("text").is_none());
+        assert_eq!(tool_val["image"]["data"].as_str().unwrap().len(), 45_000);
 
         mgr.close_all();
         drop(client);

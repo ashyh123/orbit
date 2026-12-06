@@ -7729,7 +7729,7 @@ mod tests {
     #[test]
     fn without_guardrails_every_call_goes_through() {
         let open = Guardrails::default();
-        for tool in orbit_agent::tools::TOOLS {
+        for tool in orbit_agent::tools::TOOL_METAS {
             assert!(does(tool.name) || tool.name == "script" || tool.name == "spaces");
             assert!(check_guardrails(&open, tool.name, &json!({})).is_ok());
         }
@@ -7811,7 +7811,7 @@ mod tests {
 
     #[test]
     fn all_tools_are_registered_and_described() {
-        for tool in orbit_agent::tools::TOOLS {
+        for tool in orbit_agent::tools::TOOL_METAS {
             if tool.name == "script" || tool.name == "spaces" {
                 continue;
             }
