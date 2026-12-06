@@ -400,6 +400,7 @@ impl BrowserWindow {
             return;
         }
         self.close_hub(cx);
+        self.close_extensions_popover(cx);
         // Snapshot any background ephemeral Agent Spaces into memory (zero-copy
         // OSR IOSurface, never written to disk) so Spaces Overview shows live
         // previews for them immediately.

@@ -12,7 +12,7 @@ const send = (action, key) => channel.postMessage({ action, key });
 // How long Remove waits for the second press.
 const CONFIRM_WINDOW = 3000;
 
-const row = (extension) => {
+const row = (extension, meta) => {
   const node = template.content.firstElementChild.cloneNode(true);
   const part = (selector) => node.querySelector(selector);
   node.classList.toggle('off', !extension.enabled);
@@ -24,6 +24,24 @@ const row = (extension) => {
   part('.access').textContent = extension.abilities.length
     ? `Can ${extension.abilities.join(', ')}`
     : '';
+  const pin = part('.pin');
+  pin.hidden = !extension.enabled;
+  pin.textContent = extension.pinned ? 'Unpin' : 'Pin';
+  pin.classList.toggle('pinned', Boolean(extension.pinned));
+  pin.setAttribute('aria-pressed', extension.pinned ? 'true' : 'false');
+  pin.setAttribute(
+    'aria-label',
+    extension.pinned
+      ? `Unpin ${extension.name} from toolbar`
+      : `Pin ${extension.name} to toolbar`
+  );
+  pin.title = extension.pinned
+    ? 'Unpin from toolbar'
+    : (meta.full
+        ? `Toolbar full (max ${meta.maxPinned}) — unpin one first`
+        : 'Pin to toolbar');
+  pin.onclick = () => send(extension.pinned ? 'unpin' : 'pin', extension.key);
+
   part('.options').hidden = !extension.options || !extension.enabled;
   part('.options').onclick = () => send('options', extension.key);
 
@@ -49,7 +67,9 @@ const row = (extension) => {
 };
 
 channel.onmessage = ({ data }) => {
-  list.replaceChildren(...data.extensions.map(row));
+  const maxPinned = data.maxPinned ?? 5;
+  const full = (data.pinnedCount ?? 0) >= maxPinned;
+  list.replaceChildren(...data.extensions.map((extension) => row(extension, { full, maxPinned })));
   empty.hidden = data.extensions.length > 0;
   blocker.hidden = data.hasBlocker;
   update.disabled = data.checking;

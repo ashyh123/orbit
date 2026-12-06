@@ -537,6 +537,7 @@ impl BrowserWindow {
     pub(super) fn open_site_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_hub(cx);
         self.close_site_info(cx);
+        self.close_extensions_popover(cx);
         let Some(url) = self.active_tab().map(|tab| tab.url(cx)) else {
             return;
         };

@@ -117,9 +117,9 @@
 - [x] **Arc-Refugee Space Rules（站内 URL 自动路由）+ Tab Suspension**：
   - 扩展 `links.rs` / `routes.rs` 支持站内点击按 URL 规则自动路由至目标 Space（Air Traffic Control v2，`orbit://settings` 可开关）。
   - [x] 引入 Space 级自动休眠机制（`idle.rs`），后台闲置 Space 自动释放渲染内存，支持 `receipt.woke_from_sleep` 提示。
-- [ ] **扩展管理页工具栏固定（Pin / Unpin）与未固定扩展入口**：在 `orbit://extensions` 为每个已安装扩展提供 Pin / Unpin 按钮（并评估拼图按钮下拉展示未固定扩展），避免扩展取消固定后在界面中无法重新固定回工具栏。
+- [x] **扩展管理页工具栏固定（Pin / Unpin）与未固定扩展入口**：在 `orbit://extensions` 为每个已安装扩展提供 Pin / Unpin 按钮（并评估拼图按钮下拉展示未固定扩展），避免扩展取消固定后在界面中无法重新固定回工具栏。
 - [x] **右侧扩展侧边栏拖拽调宽与偏好持久化**：支持拖拽右侧扩展侧边栏（`render_extension_panel`）左边缘调整宽度（280–720px）、双击复位默认宽度，并通过 `prefs.rs` 中的 `extension_panel_width` 持久化偏好。
-  - [ ] 临时收起/展开控制（隐藏面板但不销毁 Webview）。
+  - [x] 临时收起/展开控制（隐藏面板但不销毁 Webview，右侧展开条一键恢复，重开自动展开）。
 
 ---
 
@@ -148,5 +148,5 @@
   - [ ] **外部依赖项（需 Apple 证书/自定义 CEF 编译）**：H.264/AAC/HEVC CEF 构建 + Apple Developer ID 签名/公证与 Sparkle 自动更新。
 - **v0.5.0（原生 Agent 护城河，Wave 2 已提前落地核心项）**：
   - [x] **Floating Agent PiP 监视器**（`AgentPipWindow`）+ **0.13ms 原生键盘 Hint-Mode**（`Cmd+Shift+F`）+ **站内 URL 自动路由**（Air Traffic Control v2）+ **`orbit record` GUI 录制器** + **`Cmd+K` 直调本地 QuickJS Skills** + **地址栏 WebMCP 徽标**
-  - [ ] **后续扩展项**：Zero-Copy Time-Travel 时间轴回放器、Live Swarm-of-Tabs Mosaic（"Agent Wall"）、Local Site Boosts、orbit://extensions Pin / Unpin 与未固定扩展入口、右侧扩展侧边栏临时折叠/展开。
+  - [ ] **后续扩展项**：Zero-Copy Time-Travel 时间轴回放器、Live Swarm-of-Tabs Mosaic（"Agent Wall"）、Local Site Boosts。
 - **明确反目标（不做）**：不内置任何 AI 模型/聊天/订阅；不继续平铺膨胀 MCP 工具；现阶段不做 Windows/Linux 移植；不做云账号同步服务端；不卷无头云爬虫赛道。

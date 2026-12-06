@@ -14,5 +14,6 @@ h2 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 .access { font-size: 12px; margin-top: 6px; }
 .access:empty, .description:empty { display: none; }
 .controls { display: flex; align-items: center; gap: 2px; flex: none; }
+button.pin.pinned { color: var(--text); background: var(--hover); font-weight: 500; }
 #note { color: var(--dim); }
 button:disabled { opacity: 0.5; cursor: default; }

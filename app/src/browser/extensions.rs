@@ -15,9 +15,11 @@
 
 mod install_prompt;
 mod menus;
+mod popover;
 mod store_page;
 mod updates;
 mod windows;
+pub(super) use popover::ExtensionsPopover;
 pub(super) use windows::{
     extension_panel_drag_width, extension_panel_max_width, PANEL_DEFAULT_WIDTH, PANEL_MAX_WIDTH,
     PANEL_MIN_WIDTH,
@@ -116,9 +118,9 @@ struct Disabled {
     info: Info,
 }
 
-struct Badge {
-    text: String,
-    color: u32,
+pub(super) struct Badge {
+    pub(super) text: String,
+    pub(super) color: u32,
 }
 
 /// How many times Chromium is asked which extensions it loaded at launch
@@ -984,6 +986,9 @@ impl Hub {
             "list" => self.send_manage_state(cx),
             "enable" => self.enable(key, cx),
             "disable" => self.disable(key, cx),
+            "pin" => self.set_pin(key, true, cx),
+            "unpin" => self.set_pin(key, false, cx),
+            "toggle_pin" => self.toggle_pin(key, cx),
             "remove" => self.remove(key, cx),
             "options" => {
                 let id = self
@@ -1017,13 +1022,21 @@ impl Hub {
             .chain(self.disabled.iter().map(|disabled| &disabled.info))
             .collect();
         list.sort_by_key(|info| info.name.to_lowercase());
-        let extensions: Vec<_> = list.into_iter().map(manage_entry).collect();
+        let extensions: Vec<_> = list
+            .into_iter()
+            .map(|info| {
+                let pinned = info.enabled && self.is_pinned(info);
+                manage_entry(info, pinned)
+            })
+            .collect();
         let state = json!({
             "extensions": extensions,
             "checking": self.checking_updates,
             "note": self.update_note,
             "hasBlocker": self.has(extensions::UBLOCK_LITE),
             "space": self.space_name(cx),
+            "maxPinned": MAX_PINNED,
+            "pinnedCount": self.shown_pins().len(),
         });
         // Through the main profile's page, which is where Orbit's pages are.
         eval_in_core(&format!("window.__orbitManage?.({state})"), cx);
@@ -2018,7 +2031,7 @@ impl Hub {
         page.filter(|page| !page.is_empty())
     }
 
-    fn badge(&self, extension: &str, tab: Option<i64>) -> Option<&Badge> {
+    pub(super) fn badge(&self, extension: &str, tab: Option<i64>) -> Option<&Badge> {
         let key = |tab| (extension.to_string(), tab);
         self.badges
             .get(&key(tab))
@@ -2027,7 +2040,11 @@ impl Hub {
             .filter(|badge| !badge.text.is_empty())
     }
 
-    fn dynamic_icon(&self, extension: &str, tab: Option<i64>) -> Option<Arc<RenderImage>> {
+    pub(super) fn dynamic_icon(
+        &self,
+        extension: &str,
+        tab: Option<i64>,
+    ) -> Option<Arc<RenderImage>> {
         if let Some(tab_id) = tab.and_then(|id| u64::try_from(id).ok()) {
             if let Some(image) = self.tab_icons.get(&(extension.to_string(), tab_id)) {
                 return Some(image.clone());
@@ -2037,7 +2054,7 @@ impl Hub {
     }
 
     /// A click on an extension's button: its popup, or else its own handler.
-    fn press(&mut self, extension: &str, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(super) fn press(&mut self, extension: &str, anchor: Point<Pixels>, cx: &mut Context<Self>) {
         let just_closed = self
             .popup_closed
             .as_ref()
@@ -2504,7 +2521,7 @@ impl Hub {
     }
 
     /// The pins that show beside the address: see [`shown_pins`].
-    fn shown_pins(&self) -> Vec<&String> {
+    pub(super) fn shown_pins(&self) -> Vec<&String> {
         let here = |key: &str| {
             let is_it = |extension: &Extension| extensions::folder_key(&extension.info.dir) == key;
             self.extensions.iter().any(is_it)
@@ -2512,7 +2529,7 @@ impl Hub {
         shown_pins(&self.pinned, here)
     }
 
-    fn is_pinned(&self, info: &Info) -> bool {
+    pub(super) fn is_pinned(&self, info: &Info) -> bool {
         let key = extensions::folder_key(&info.dir);
         self.shown_pins().into_iter().any(|pin| *pin == key)
     }
@@ -2522,7 +2539,25 @@ impl Hub {
         self.shown_pins().len() < MAX_PINNED
     }
 
-    fn toggle_pin(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub(super) fn set_pin(&mut self, key: &str, pinned: bool, cx: &mut Context<Self>) {
+        if pinned
+            && !self
+                .extensions
+                .iter()
+                .any(|e| extensions::folder_key(&e.info.dir) == key)
+        {
+            self.send_manage_state(cx);
+            return;
+        }
+        let currently_pinned = self.shown_pins().into_iter().any(|pin| pin == key);
+        if currently_pinned == pinned {
+            self.send_manage_state(cx);
+            return;
+        }
+        self.toggle_pin(key, cx);
+    }
+
+    pub(super) fn toggle_pin(&mut self, key: &str, cx: &mut Context<Self>) {
         let shown = self.shown_pins().into_iter().any(|pin| pin == key);
         // One kept from before the limit, past it, is not pinned to see:
         // it goes either way, and back on the end if there is room.
@@ -2539,6 +2574,7 @@ impl Hub {
             }
         }
         extensions::set_pinned(&self.pinned);
+        self.send_manage_state(cx);
         cx.notify();
     }
 
@@ -2552,7 +2588,7 @@ impl Hub {
 }
 
 /// An extension, as the Manage Extensions page shows it.
-fn manage_entry(info: &Info) -> Value {
+fn manage_entry(info: &Info, pinned: bool) -> Value {
     json!({
         "key": extensions::folder_key(&info.dir),
         "name": info.name,
@@ -2560,6 +2596,7 @@ fn manage_entry(info: &Info) -> Value {
         "description": info.description,
         "icon": extensions::icon_data_url(info),
         "enabled": info.enabled,
+        "pinned": pinned,
         "options": info.options.is_some(),
         "abilities": info.abilities,
     })
@@ -2779,7 +2816,7 @@ impl Render for PopupWindow {
 const POPUP_RADIUS: f32 = 10.;
 /// No more extensions than this are pinned beside the address: each takes
 /// room from the address itself, and the rest are a hover away.
-const MAX_PINNED: usize = 3;
+pub(super) const MAX_PINNED: usize = MAX_TOOLBAR_EXTENSIONS;
 
 /// Which of the pins show: the first few that are extensions `here`, in this
 /// profile. Pins are kept for every profile together, and some are from
@@ -2808,7 +2845,7 @@ impl BrowserWindow {
     }
 
     /// The hub for [`Self::extensions_profile`], if it has started.
-    fn space_hub(&self, cx: &App) -> Option<Entity<Hub>> {
+    pub(super) fn space_hub(&self, cx: &App) -> Option<Entity<Hub>> {
         hub_for(self.extensions_profile(), cx)
     }
 
@@ -2860,7 +2897,7 @@ impl BrowserWindow {
 
     /// The tab whose badges this window shows. The hub cannot find it while
     /// this window renders, as gpui holds a window out of reach during that.
-    fn tab_for_badges(&self, hub: &Hub, cx: &App) -> Option<i64> {
+    pub(super) fn tab_for_badges(&self, hub: &Hub, cx: &App) -> Option<i64> {
         Self::extension_tab_id(self.active_webview()?.read(cx), &hub.tab_ids)
     }
 
@@ -3162,19 +3199,24 @@ impl BrowserWindow {
                 ));
             }
         }
+        let open = self.is_extensions_popover_open();
         let puzzle_button = div()
             .id("extensions-stand-in")
             .role(Role::Button)
-            .aria_label("Manage Extensions")
+            .aria_label("Extensions")
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
             .size(px(28.))
             .rounded_full()
-            .bg(rgba(colors().glass))
+            .bg(rgba(if open {
+                pill_active_bg()
+            } else {
+                colors().glass
+            }))
             .border_1()
-            .border_color(rgba(colors().stroke))
+            .border_color(rgba(if open { ring_active() } else { colors().stroke }))
             .cursor_pointer()
             .hover(|style| {
                 style
@@ -3182,9 +3224,16 @@ impl BrowserWindow {
                     .border_color(rgba(ring_active()))
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.manage_extensions(cx);
+                }),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                this.manage_extensions(cx);
+                this.toggle_extensions_popover(window, cx);
             }))
             .child(icon("puzzle", rgba(colors().text_dim)));
 
@@ -3594,11 +3643,35 @@ mod tests {
 
     #[test]
     fn only_the_first_few_pins_that_are_here_show() {
-        let pinned: Vec<String> = ["a", "gone", "b", "c", "d"].map(String::from).into();
+        let pinned: Vec<String> = ["a", "gone", "b", "c", "d", "e", "f"]
+            .map(String::from)
+            .into();
         let shown = shown_pins(&pinned, |key| key != "gone");
-        assert_eq!(shown, ["a", "b", "c"]);
+        assert_eq!(shown, ["a", "b", "c", "d", "e"]);
         assert_eq!(shown.len(), MAX_PINNED);
         assert!(shown_pins(&pinned, |_| false).is_empty());
+    }
+
+    #[test]
+    fn manage_entry_includes_pinned_state() {
+        let info = Info {
+            dir: PathBuf::from("/tmp/ext-one"),
+            name: "One".into(),
+            version: "1.0".into(),
+            description: "Desc".into(),
+            enabled: true,
+            icon: None,
+            popup: None,
+            side_panel: None,
+            options: None,
+            abilities: Vec::new(),
+            reach: Vec::new(),
+            access: Access::default(),
+            commands: Vec::new(),
+            oauth2: None,
+        };
+        assert_eq!(manage_entry(&info, true)["pinned"], Value::Bool(true));
+        assert_eq!(manage_entry(&info, false)["pinned"], Value::Bool(false));
     }
 
     fn tab(id: i64, active: bool, title: &str) -> Value {

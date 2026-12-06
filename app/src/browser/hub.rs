@@ -2245,6 +2245,7 @@ impl BrowserWindow {
     ) {
         self.close_hub(cx);
         self.close_site_info(cx);
+        self.close_extensions_popover(cx);
         if self.spaces_overview || self.overview_opening {
             self.close_spaces_overview(window, cx);
         }

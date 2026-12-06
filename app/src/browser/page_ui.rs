@@ -10,8 +10,8 @@ use gpui_cef::{
 };
 
 use super::{
-    audio::AudioState, hub::BrowserHub, page_requests::PageRequests, site_info::SiteInfo,
-    BrowserWindow,
+    audio::AudioState, extensions::ExtensionsPopover, hub::BrowserHub, page_requests::PageRequests,
+    site_info::SiteInfo, BrowserWindow,
 };
 use crate::{actions::*, style::*};
 
@@ -55,6 +55,11 @@ pub(super) struct PageUi {
     /// Timestamp when the hub closed via deactivation, used to debounce
     /// clicking `#browser-hub-button` while the popup is open.
     pub(super) hub_closed_at: Option<Instant>,
+    /// The toolbar Extensions popover, while it is open.
+    pub(super) extensions_popover: Option<(WindowHandle<ExtensionsPopover>, gpui::Subscription)>,
+    /// Timestamp when the Extensions popover closed via deactivation, used to
+    /// debounce clicking `#extensions-stand-in` while the popup is open.
+    pub(super) extensions_popover_closed_at: Option<Instant>,
     /// What the window is called, for the Window menu.
     title: String,
 }
