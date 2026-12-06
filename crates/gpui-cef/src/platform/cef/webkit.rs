@@ -15,7 +15,7 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    ffi::{c_void, CStr, CString},
+    ffi::{c_void, CStr},
     rc::{Rc, Weak},
 };
 
@@ -47,14 +47,7 @@ fn page_of(object: &AnyObject) -> Option<Rc<Shared>> {
     PAGES.with_borrow(|pages| pages.get(&key).and_then(Weak::upgrade))
 }
 
-/// An `NSString` of `text`, autoreleased.
-fn ns_string(text: &str) -> Option<*mut AnyObject> {
-    let text = CString::new(text).ok()?;
-    // SAFETY: a plain class message with a C string that outlives the call.
-    let string: *mut AnyObject =
-        unsafe { msg_send![AnyClass::get(c"NSString")?, stringWithUTF8String: text.as_ptr()] };
-    (!string.is_null()).then_some(string)
-}
+use super::objc_util::ns_string_autoreleased as ns_string;
 
 /// What an `NSString` says. Empty for none.
 ///

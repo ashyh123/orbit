@@ -188,6 +188,16 @@
     events.set(name, orbitEvent);
     define(object, property, orbitEvent);
   };
+  const pass = (object, ns, specs) => {
+    for (const [name, defaults] of specs) {
+      api(object, name, (...args) =>
+        call(`${ns}.${name}`, args.length ? args : (defaults ?? [])),
+      );
+    }
+  };
+  const bindEvents = (object, ns, names) => {
+    for (const name of names) event(object, name, `${ns}.${name}`);
+  };
 
   // Events arrive as runtime messages, because those wake a sleeping service
   // worker. The extension's own listeners must not see them. Its content
@@ -288,7 +298,7 @@
       return tab;
     });
     api(tabs, 'getCurrent', async () => ownTab(await state()));
-    api(tabs, 'create', (properties = {}) => call('tabs.create', [properties]));
+    pass(tabs, 'tabs', [['create', [{}]]]);
     api(tabs, 'duplicate', async (id) => {
       const tab = (await state()).tabs.find((tab) => tab.id === id);
       if (!tab) throw new Error(`No tab with id: ${id}.`);
@@ -333,10 +343,7 @@
         return native(id, ...args);
       });
     }
-    event(tabs, 'onActivated', 'tabs.onActivated');
-    event(tabs, 'onCreated', 'tabs.onCreated');
-    event(tabs, 'onRemoved', 'tabs.onRemoved');
-    event(tabs, 'onUpdated', 'tabs.onUpdated');
+    bindEvents(tabs, 'tabs', ['onActivated', 'onCreated', 'onRemoved', 'onUpdated']);
   }
 
   // Orbit's own extension, whose id its key fixes: it is the browser's
@@ -379,12 +386,8 @@
       const current = await state();
       return current.windows.map((window) => withTabs(window, current.tabs, options));
     });
-    api(windows, 'create', (data = {}) => call('windows.create', [data]));
-    api(windows, 'update', (id, info = {}) => call('windows.update', [id, info]));
-    api(windows, 'remove', (id) => call('windows.remove', [id]));
-    event(windows, 'onFocusChanged', 'windows.onFocusChanged');
-    event(windows, 'onCreated', 'windows.onCreated');
-    event(windows, 'onRemoved', 'windows.onRemoved');
+    pass(windows, 'windows', [['create', [{}]], ['update', [undefined, {}]], ['remove']]);
+    bindEvents(windows, 'windows', ['onFocusChanged', 'onCreated', 'onRemoved']);
   }
 
   if (action) {
@@ -529,8 +532,7 @@
   }
 
   if (sidePanel) {
-    api(sidePanel, 'open', (options = {}) => call('sidePanel.open', [options]));
-    api(sidePanel, 'close', (options = {}) => call('sidePanel.close', [options]));
+    pass(sidePanel, 'sidePanel', [['open', [{}]], ['close', [{}]]]);
     // Chromium holds these too and gives them back, but never acts on them.
     for (const name of ['setOptions', 'setPanelBehavior']) {
       const native = sidePanel[name]?.bind(sidePanel);
@@ -540,8 +542,7 @@
         await synced;
       });
     }
-    event(sidePanel, 'onOpened', 'sidePanel.onOpened');
-    event(sidePanel, 'onClosed', 'sidePanel.onClosed');
+    bindEvents(sidePanel, 'sidePanel', ['onOpened', 'onClosed']);
   }
 
   if (contextMenus) {
@@ -569,8 +570,7 @@
       const { onclick, ...changes } = properties;
       return call('contextMenus.update', [id, changes]);
     });
-    api(contextMenus, 'remove', (id) => call('contextMenus.remove', [id]));
-    api(contextMenus, 'removeAll', () => call('contextMenus.removeAll', []));
+    pass(contextMenus, 'contextMenus', [['remove'], ['removeAll']]);
     event(contextMenus, 'onClicked', 'contextMenus.onClicked');
   }
 
@@ -588,10 +588,7 @@
       if (!callback) return result;
       result.then(({ token, grantedScopes }) => callback(token, grantedScopes), failWith(callback));
     });
-    api(identity, 'removeCachedAuthToken', (details = {}) =>
-      call('identity.removeCachedAuthToken', [details]),
-    );
-    api(identity, 'clearAllCachedAuthTokens', () => call('identity.clearAllCachedAuthTokens', []));
+    pass(identity, 'identity', [['removeCachedAuthToken', [{}]], ['clearAllCachedAuthTokens']]);
     // Orbit has no signed-in browser profile to say anything about.
     api(identity, 'getProfileUserInfo', async () => ({ email: '', id: '' }));
     api(identity, 'getAccounts', async () => []);

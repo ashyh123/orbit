@@ -8,9 +8,7 @@ use std::{
     process::Command,
 };
 
-use anyhow::Context;
-
-use crate::EXECUTABLE;
+use crate::{cmd, EXECUTABLE};
 
 /// The sizes `iconutil` expects, as (points, scale).
 const SIZES: &[(u32, u32)] = &[
@@ -36,19 +34,6 @@ fn iconset_files() -> impl Iterator<Item = (String, u32)> {
     })
 }
 
-fn run(command: &mut Command) -> anyhow::Result<()> {
-    let output = command
-        .output()
-        .with_context(|| format!("could not run {:?}", command.get_program()))?;
-    anyhow::ensure!(
-        output.status.success(),
-        "{:?} failed: {}",
-        command.get_program(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
-}
-
 /// Returns the directory to hand cef-rs as resources: it wants the icon at
 /// `mac/<executable>.icns` there, and sets `CFBundleIconFile` when it is.
 pub fn build(target: &Path) -> anyhow::Result<PathBuf> {
@@ -69,23 +54,29 @@ pub fn build(target: &Path) -> anyhow::Result<PathBuf> {
     fs::create_dir_all(resources.join("mac"))?;
 
     let master = work.join("master.png");
-    run(Command::new("sips")
-        .args(["-s", "format", "png", "-z", "1024", "1024"])
-        .arg(&svg)
-        .arg("--out")
-        .arg(&master))?;
-    for (file, pixels) in iconset_files() {
-        run(Command::new("sips")
-            .args(["-z", &pixels.to_string(), &pixels.to_string()])
-            .arg(&master)
+    cmd::run(
+        Command::new("sips")
+            .args(["-s", "format", "png", "-z", "1024", "1024"])
+            .arg(&svg)
             .arg("--out")
-            .arg(iconset.join(file)))?;
+            .arg(&master),
+    )?;
+    for (file, pixels) in iconset_files() {
+        cmd::run(
+            Command::new("sips")
+                .args(["-z", &pixels.to_string(), &pixels.to_string()])
+                .arg(&master)
+                .arg("--out")
+                .arg(iconset.join(file)),
+        )?;
     }
-    run(Command::new("iconutil")
-        .args(["-c", "icns"])
-        .arg(&iconset)
-        .arg("-o")
-        .arg(resources.join(format!("mac/{EXECUTABLE}.icns"))))?;
+    cmd::run(
+        Command::new("iconutil")
+            .args(["-c", "icns"])
+            .arg(&iconset)
+            .arg("-o")
+            .arg(resources.join(format!("mac/{EXECUTABLE}.icns"))),
+    )?;
     Ok(resources)
 }
 

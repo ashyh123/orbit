@@ -17,8 +17,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::cmd;
 use anyhow::{bail, Context};
-use sha2::{Digest, Sha256};
 
 use crate::APP_NAME;
 
@@ -274,10 +274,7 @@ pub fn feed_file(feed_url: &str) -> &str {
 
 fn sha256(path: &Path) -> anyhow::Result<String> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-    Ok(Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(cmd::sha256_hex(&bytes))
 }
 
 /// What a release was built from, beyond its commit: the parts the commit

@@ -290,12 +290,6 @@ pub fn call_session(
     send(Some(session_id), method, params, timeout)
 }
 
-/// Subscribes to events for an existing flattened DevTools `session_id` over
-/// the process-wide pipe.
-pub fn events_for_session(session_id: &str) -> Result<mpsc::Receiver<Event>, String> {
-    Ok(pipe()?.router.subscribe(session_id))
-}
-
 impl Drop for Session {
     fn drop(&mut self) {
         send_and_forget(

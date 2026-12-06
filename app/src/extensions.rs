@@ -912,24 +912,24 @@ fn strings(manifest: &Map<String, Value>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// What the install prompt says for each permission that gets words.
-const PERMISSION_WORDS: [(&str, &str); 16] = [
-    ("tabs", "see your open tabs"),
-    ("history", "read your history"),
-    ("bookmarks", "read your bookmarks"),
-    ("cookies", "read your cookies"),
-    ("webRequest", "watch your web traffic"),
-    ("webNavigation", "see where your tabs go"),
-    ("pageCapture", "save whole pages"),
-    ("tabCapture", "record your tabs"),
-    ("desktopCapture", "record your screen"),
-    ("downloads", "manage your downloads"),
-    ("browsingData", "clear your browsing data"),
-    ("clipboardRead", "read your clipboard"),
-    ("nativeMessaging", "talk to apps on this Mac"),
-    ("debugger", "debug your pages"),
-    ("management", "manage your other extensions"),
-    ("proxy", "route your traffic"),
+/// What the install prompt says for each permission that gets words, and its icon.
+pub(crate) const PERMISSION_WORDS: [(&str, &str, &str); 16] = [
+    ("tabs", "see your open tabs", "layout-columns"),
+    ("history", "read your history", "history"),
+    ("bookmarks", "read your bookmarks", "bookmark"),
+    ("cookies", "read your cookies", "key"),
+    ("webRequest", "watch your web traffic", "world"),
+    ("webNavigation", "see where your tabs go", "history"),
+    ("pageCapture", "save whole pages", "download"),
+    ("tabCapture", "record your tabs", "video"),
+    ("desktopCapture", "record your screen", "video"),
+    ("downloads", "manage your downloads", "download"),
+    ("browsingData", "clear your browsing data", "trash"),
+    ("clipboardRead", "read your clipboard", "clipboard"),
+    ("nativeMessaging", "talk to apps on this Mac", "settings"),
+    ("debugger", "debug your pages", "code"),
+    ("management", "manage your other extensions", "settings"),
+    ("proxy", "route your traffic", "world"),
 ];
 
 /// The sites its content scripts run on.
@@ -972,7 +972,7 @@ fn abilities(manifest: &Map<String, Value>) -> Vec<&'static str> {
     if has("activeTab") {
         abilities.push("see the page you use it on");
     }
-    for (permission, words) in PERMISSION_WORDS {
+    for (permission, words, _) in PERMISSION_WORDS {
         if has(permission) {
             abilities.push(words);
         }
@@ -1405,8 +1405,9 @@ pub fn new_abilities(installed: &Info, update: &Info) -> Vec<String> {
         .filter(|ability| !(had_every_site && **ability == "read and change some sites"))
         .map(|ability| ability.to_string())
         .collect();
-    let has_words =
-        |item: &str| item == "activeTab" || PERMISSION_WORDS.iter().any(|(name, _)| *name == item);
+    let has_words = |item: &str| {
+        item == "activeTab" || PERMISSION_WORDS.iter().any(|(name, _, _)| *name == item)
+    };
     for item in update
         .reach
         .iter()

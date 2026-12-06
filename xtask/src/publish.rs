@@ -17,25 +17,14 @@ use anyhow::{bail, Context};
 
 use crate::{
     bundle::{self, CEF_FRAMEWORK},
-    cef_kind, dmg, dsym, info_plist, notarize,
+    cef_kind, cmd, dmg, dsym, info_plist, notarize,
     releases::{self, Provenance, Published, Version, RELEASES_VAR, UPDATES},
     sign::{self, Signer},
     sparkle, updates, APP_NAME, VERSION,
 };
 
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let output = Command::new("git")
-        .current_dir(root)
-        .args(args)
-        .output()
-        .context("could not run git")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    cmd::capture(Command::new("git").current_dir(root).args(args))
 }
 
 /// The Zed revision `scripts/vendor-gpui.sh` pins.
@@ -134,22 +123,22 @@ fn remake_patched(
     for patch in patches {
         // Not inside a checkout, and not to be taken for part of one above
         // it: `git apply` would then skip what is outside "its" folder.
-        let output = Command::new("git")
-            .current_dir(scratch)
-            .env(
-                "GIT_CEILING_DIRECTORIES",
-                scratch.parent().unwrap_or(scratch),
+        cmd::run(
+            Command::new("git")
+                .current_dir(scratch)
+                .env(
+                    "GIT_CEILING_DIRECTORIES",
+                    scratch.parent().unwrap_or(scratch),
+                )
+                .arg("apply")
+                .arg(patch),
+        )
+        .with_context(|| {
+            format!(
+                "{} does not apply to the pinned Zed revision",
+                patch.display()
             )
-            .arg("apply")
-            .arg(patch)
-            .output()
-            .context("could not run git")?;
-        anyhow::ensure!(
-            output.status.success(),
-            "{} does not apply to the pinned Zed revision: {}",
-            patch.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        })?;
     }
     Ok(())
 }
@@ -226,17 +215,15 @@ fn check_vendored_zed(root: &Path) -> anyhow::Result<String> {
 /// for the platform being built; `Profile::Release` runs with `--locked`.
 fn check_lock_file(root: &Path) -> anyhow::Result<()> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(root)
-        .args(["fetch", "--locked", "--target"])
-        .arg(format!("{}-apple-darwin", std::env::consts::ARCH))
-        .status()
-        .context("could not run cargo fetch")?;
-    anyhow::ensure!(
-        status.success(),
-        "Cargo.lock does not match the manifests; run a build, commit Cargo.lock, and try again"
-    );
-    Ok(())
+    cmd::run(
+        Command::new(cargo)
+            .current_dir(root)
+            .args(["fetch", "--locked", "--target"])
+            .arg(format!("{}-apple-darwin", std::env::consts::ARCH)),
+    )
+    .context(
+        "Cargo.lock does not match the manifests; run a build, commit Cargo.lock, and try again",
+    )
 }
 
 /// What the bundle was built from that its commit does not pin.
@@ -358,19 +345,16 @@ pub fn publish(
         println!("Skipped: --skip-smoke");
     } else {
         let tested = crate::release(false, false, env, target)?;
-        let status = Command::new("python3")
-            .current_dir(&root)
-            .arg("scripts/smoke_test.py")
-            .arg("--bundle")
-            .arg(&tested)
-            .arg("--out")
-            .arg(target.join("smoke/release"))
-            .status()
-            .context("could not run python3")?;
-        anyhow::ensure!(
-            status.success(),
-            "the smoke test failed, nothing was signed or notarized"
-        );
+        cmd::run(
+            Command::new("python3")
+                .current_dir(&root)
+                .arg("scripts/smoke_test.py")
+                .arg("--bundle")
+                .arg(&tested)
+                .arg("--out")
+                .arg(target.join("smoke/release")),
+        )
+        .context("the smoke test failed, nothing was signed or notarized")?;
     }
 
     step(3, "Building and signing the release");
@@ -404,7 +388,7 @@ pub fn publish(
     let before = releases::listing(&updates_dir)?;
     fs::copy(&zip, updates_dir.join(notarize::zip_name()))?;
     let feed_path = updates_dir.join(&feed_file);
-    notarize::run(
+    cmd::run(
         Command::new(sparkle_tools.join("generate_appcast"))
             .arg("--download-url-prefix")
             .arg(releases::feed_directory(&feed_url))

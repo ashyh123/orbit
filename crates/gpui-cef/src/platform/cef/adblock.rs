@@ -34,6 +34,12 @@ pub struct AdblockControl {
     page_blocked_count: AtomicU64,
 }
 
+impl Default for AdblockControl {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
 impl AdblockControl {
     pub fn new(enabled: bool) -> Self {
         Self {
@@ -82,18 +88,8 @@ fn allowlist() -> &'static RwLock<HashSet<String>> {
     ADBLOCK_ALLOWLIST.get_or_init(|| RwLock::new(HashSet::new()))
 }
 
-/// Normalizes a URL or bare host into a canonical lowercase host without
-/// scheme, userinfo, port, or leading `www.`.
-pub fn normalize_allowlist_host(input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
+fn strip_authority_host(after_scheme: &str) -> Option<&str> {
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = if host_port.starts_with('[') {
         host_port
@@ -104,6 +100,18 @@ pub fn normalize_allowlist_host(input: &str) -> Option<String> {
     } else {
         host_port
     };
+    (!host.is_empty()).then_some(host)
+}
+
+/// Normalizes a URL or bare host into a canonical lowercase host without
+/// scheme, userinfo, port, or leading `www.`.
+pub fn normalize_allowlist_host(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let host = strip_authority_host(after_scheme)?;
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     let normalized = lower.strip_prefix("www.").unwrap_or(&lower);
     if normalized.is_empty() || normalized.chars().any(char::is_whitespace) {
@@ -330,18 +338,7 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
 
 fn extract_host(url: &str) -> Option<&str> {
     let (_, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if host_port.starts_with('[') {
-        host_port
-            .find(']')
-            .map_or(host_port, |end| &host_port[..=end])
-    } else if host_port == "::1" {
-        "::1"
-    } else {
-        host_port.split(':').next().unwrap_or(host_port)
-    };
-    (!host.is_empty()).then_some(host)
+    strip_authority_host(rest)
 }
 
 /// Maps CEF's `ResourceType` to the Adblock Plus resource type string.

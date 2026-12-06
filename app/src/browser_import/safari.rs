@@ -76,6 +76,39 @@ pub struct Export {
 /// Reads an export Safari saved. Slow on a long history, so keep it off the
 /// main thread. `saves_passwords` is whether this build keeps passwords at
 /// all, which changes what the user is told about them.
+#[allow(clippy::too_many_arguments)]
+fn take_entry(
+    folder: &Unpacked,
+    zip: &Path,
+    entry: Option<&str>,
+    as_name: &str,
+    limit: u64,
+    too_big_subject: &str,
+    subject: &str,
+    warnings: &mut Vec<String>,
+    parse: impl FnOnce(&[u8]) -> Option<()>,
+) {
+    let Some(entry) = entry else { return };
+    let pronoun = if too_big_subject.ends_with("are") {
+        "they stay"
+    } else {
+        "it stays"
+    };
+    let msg = match folder.take(zip, entry, as_name, limit) {
+        Ok(path) => match fs::read(&path).ok().and_then(|bytes| parse(&bytes)) {
+            Some(()) => return,
+            None => format!("Safari's {subject} be read, so {pronoun} behind."),
+        },
+        Err(Unpack::TooBig) => {
+            format!("Safari's {too_big_subject} too big to import, so {pronoun} behind.")
+        }
+        Err(Unpack::Failed) => {
+            format!("Safari's {subject} be unpacked, so {pronoun} behind.")
+        }
+    };
+    warnings.push(msg);
+}
+
 pub fn read_export(zip: &Path, saves_passwords: bool) -> Result<Export, String> {
     read_export_in(zip, saves_passwords, &std::env::temp_dir())
 }
@@ -112,44 +145,39 @@ pub(super) fn read_export_in(
     let folder =
         Unpacked::new(scratch).map_err(|_| "There was nowhere to unpack that file.".to_string())?;
     let mut export = Export::default();
-    if let Some(entry) = bookmarks_entry {
-        match folder.take(&zip, entry, "bookmarks.html", MAX_FILE) {
-            Ok(path) => match fs::read(&path)
-                .ok()
-                .map(|bytes| parse_bookmarks(&String::from_utf8_lossy(&bytes)))
-            {
-                Some(Ok(found)) => export.bookmarks = found,
-                _ => export
-                    .warnings
-                    .push("Safari's bookmarks couldn't be read, so they stay behind.".into()),
-            },
-            Err(Unpack::TooBig) => export
-                .warnings
-                .push("Safari's bookmarks are too big to import, so they stay behind.".into()),
-            Err(Unpack::Failed) => export
-                .warnings
-                .push("Safari's bookmarks couldn't be unpacked, so they stay behind.".into()),
-        }
-    }
-    if let Some(entry) = history_entry {
-        match folder.take(&zip, entry, "history.json", MAX_HISTORY_FILE) {
-            Ok(path) => match fs::read(&path).ok().map(|bytes| parse_history(&bytes)) {
-                Some(Ok((pages, warnings))) => {
-                    export.history = pages;
-                    export.warnings.extend(warnings);
-                }
-                _ => export
-                    .warnings
-                    .push("Safari's history couldn't be read, so it stays behind.".into()),
-            },
-            Err(Unpack::TooBig) => export
-                .warnings
-                .push("Safari's history is too big to import, so it stays behind.".into()),
-            Err(Unpack::Failed) => export
-                .warnings
-                .push("Safari's history couldn't be unpacked, so it stays behind.".into()),
-        }
-    }
+    take_entry(
+        &folder,
+        &zip,
+        bookmarks_entry,
+        "bookmarks.html",
+        MAX_FILE,
+        "bookmarks are",
+        "bookmarks couldn't",
+        &mut export.warnings,
+        |bytes| {
+            let found = parse_bookmarks(&String::from_utf8_lossy(bytes)).ok()?;
+            export.bookmarks = found;
+            Some(())
+        },
+    );
+    let mut extra_warnings = Vec::new();
+    take_entry(
+        &folder,
+        &zip,
+        history_entry,
+        "history.json",
+        MAX_HISTORY_FILE,
+        "history is",
+        "history couldn't",
+        &mut export.warnings,
+        |bytes| {
+            let (pages, warnings) = parse_history(bytes).ok()?;
+            export.history = pages;
+            extra_warnings = warnings;
+            Some(())
+        },
+    );
+    export.warnings.extend(extra_warnings);
     drop(folder);
     if has_passwords {
         export.warnings.push(if saves_passwords {

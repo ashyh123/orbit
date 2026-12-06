@@ -3,12 +3,8 @@
 // either is only a page's own view, and the app checks both again.
 (() => {
   try {
-    const PREFIX = 'gpui-cef:message:orbit-notify:';
     const STORED = 'orbit:notification-permission';
     const MAX_SHOWN = 100;
-    const debug = console.debug.bind(console);
-    const stringify = JSON.stringify;
-    const post = message => debug(PREFIX + stringify(message));
 
     // A frame of the page's own origin shares the page's notifications, and a
     // frame of another origin gets none, as in Chrome: replies from the app
@@ -45,13 +41,23 @@
       } catch {}
     }
 
-    let token = null;
     let opened;
     const ready = new Promise(resolve => {
       opened = resolve;
       if (!inTop) resolve();
     });
-    const send = message => post({ __proto__: null, ...message, token });
+    const bridge = window[Symbol.for('gpui.bridge')](
+      'gpui-cef:message:orbit-notify:',
+      'gpui.bridge.n',
+      reply => {
+        if (typeof reply.permission === 'string') {
+          setPermission(reply.permission);
+          opened();
+        }
+        if (reply.event) receive(String(reply.id), reply.event);
+      },
+    );
+    const send = bridge.send;
     const waiting = [];
     const shown = new Map();
     const fromWorker = new WeakSet();
@@ -160,29 +166,41 @@
       }
 
       get title() { return this.#title; }
-      get body() { return String(this.#options.body ?? ''); }
-      get tag() { return String(this.#options.tag ?? ''); }
-      get icon() { return String(this.#options.icon ?? ''); }
-      get badge() { return String(this.#options.badge ?? ''); }
-      get image() { return String(this.#options.image ?? ''); }
-      get dir() { return String(this.#options.dir ?? 'auto'); }
-      get lang() { return String(this.#options.lang ?? ''); }
-      get data() { return this.#options.data ?? null; }
-      get silent() { return this.#options.silent ?? null; }
-      get renotify() { return Boolean(this.#options.renotify); }
-      get requireInteraction() { return Boolean(this.#options.requireInteraction); }
-      get timestamp() { return Number(this.#options.timestamp ?? Date.now()); }
-      get vibrate() { return Array.from(this.#options.vibrate ?? []); }
-      get actions() { return []; }
 
-      get onclick() { return this.#handlers.click ?? null; }
-      set onclick(value) { this.#handlers.click = value; }
-      get onclose() { return this.#handlers.close ?? null; }
-      set onclose(value) { this.#handlers.close = value; }
-      get onerror() { return this.#handlers.error ?? null; }
-      set onerror(value) { this.#handlers.error = value; }
-      get onshow() { return this.#handlers.show ?? null; }
-      set onshow(value) { this.#handlers.show = value; }
+      static {
+        const def = (p, get, set) =>
+          Object.defineProperty(this.prototype, p, { get, set, configurable: true, enumerable: true });
+        for (const [k, d] of [
+          ['body'],
+          ['tag'],
+          ['icon'],
+          ['badge'],
+          ['image'],
+          ['dir', 'auto'],
+          ['lang'],
+        ]) {
+          def(k, function () { return String(this.#options[k] ?? d ?? ''); });
+        }
+        for (const k of ['renotify', 'requireInteraction']) {
+          def(k, function () { return Boolean(this.#options[k]); });
+        }
+        for (const [k, fn] of [
+          ['data', o => o.data ?? null],
+          ['silent', o => o.silent ?? null],
+          ['timestamp', o => Number(o.timestamp ?? Date.now())],
+          ['vibrate', o => Array.from(o.vibrate ?? [])],
+          ['actions', () => []],
+        ]) {
+          def(k, function () { return fn(this.#options); });
+        }
+        for (const t of ['click', 'close', 'error', 'show']) {
+          def(
+            'on' + t,
+            function () { return this.#handlers[t] ?? null; },
+            function (v) { this.#handlers[t] = v; },
+          );
+        }
+      }
     }
 
     const receive = Notification.receive;
@@ -243,22 +261,6 @@
       };
     }
 
-    Object.defineProperty(window, Symbol.for('gpui.bridge.n'), {
-      value: reply => {
-        if (typeof reply.token === 'string') {
-          // Anything in the page can bring on a reply, and `ready` tells the
-          // app this document is new, so it is only said once.
-          const first = token === null;
-          token = reply.token;
-          if (first) send({ kind: 'ready' });
-        }
-        if (typeof reply.permission === 'string') {
-          setPermission(reply.permission);
-          opened();
-        }
-        if (reply.event) receive(String(reply.id), reply.event);
-      },
-    });
-    post({ kind: 'hello' });
+    bridge.hello();
   } catch {}
 })();

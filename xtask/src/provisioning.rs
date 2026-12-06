@@ -14,7 +14,7 @@ use std::{
 use anyhow::{bail, Context};
 use plist::{Dictionary, Value};
 
-use crate::IDENTIFIER;
+use crate::{cmd, IDENTIFIER};
 
 pub const PROFILE_VAR: &str = "ORBIT_PROVISIONING_PROFILE";
 pub const PASSKEY_ENTITLEMENT: &str = "com.apple.developer.web-browser.public-key-credential";
@@ -180,18 +180,13 @@ impl Profile {
 /// The profile's plist, which is wrapped in a CMS signature.
 #[cfg(target_os = "macos")]
 fn decode(path: &Path) -> anyhow::Result<Vec<u8>> {
-    let output = std::process::Command::new("security")
-        .args(["cms", "-D", "-i"])
-        .arg(path)
-        .output()
-        .context("could not run security")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "could not decode {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output.stdout)
+    cmd::capture(
+        std::process::Command::new("security")
+            .args(["cms", "-D", "-i"])
+            .arg(path),
+    )
+    .map(String::into_bytes)
+    .with_context(|| format!("could not decode {}", path.display()))
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::Context;
 
-use crate::{notarize, APP_NAME, VERSION};
+use crate::{cmd, notarize, APP_NAME, VERSION};
 
 pub fn dmg_name() -> String {
     format!("{APP_NAME} {VERSION}.dmg")
@@ -26,7 +26,7 @@ fn stage(app: &Path, staging: &Path) -> anyhow::Result<()> {
     let name = app.file_name().context("the bundle has no name")?;
     // ditto keeps the framework's symlinks, which the signature covers, and
     // the stapled ticket.
-    notarize::run(Command::new("ditto").arg(app).arg(staging.join(name)))?;
+    cmd::run(Command::new("ditto").arg(app).arg(staging.join(name)))?;
     link_applications(staging)?;
     lay_out(staging)
 }
@@ -86,20 +86,20 @@ pub fn build(
     stage(app, &staging)?;
     fs::create_dir_all(out)?;
     let dmg = out.join(dmg_name());
-    notarize::run(Command::new("hdiutil").args(hdiutil_create_args(&staging, &dmg)))
+    cmd::run(Command::new("hdiutil").args(hdiutil_create_args(&staging, &dmg)))
         .context("could not make the disk image")?;
     let _ = fs::remove_dir_all(&staging);
 
-    notarize::run(Command::new("codesign").args(codesign_args(identity, &dmg)))
+    cmd::run(Command::new("codesign").args(codesign_args(identity, &dmg)))
         .context("could not sign the disk image")?;
-    notarize::run(
+    cmd::run(
         Command::new("codesign")
             .args(["--verify", "--strict", "--verbose=2"])
             .arg(&dmg),
     )?;
     notarize::submit(&dmg, credentials)?;
     notarize::staple(&dmg)?;
-    notarize::run(
+    cmd::run(
         Command::new("spctl")
             .args(["--assess", "--type", "open", "--context"])
             .args(["context:primary-signature", "--verbose=2"])

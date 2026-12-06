@@ -390,75 +390,31 @@ pub(crate) fn bgra_to_rgb(
             }
             return Ok((rgb, out_w as u32, out_h as u32));
         }
-
-        // General bilinear downscale fallback for non-2x scale factors.
-        let mut rgb = Vec::with_capacity(out_w * out_h * 3);
-        let x_ratio = width as f32 / out_w as f32;
-        let y_ratio = height as f32 / out_h as f32;
-        let max_x = (width - 1) as f32;
-        let max_y = (height - 1) as f32;
-
-        for oy in 0..out_h {
-            let sy = ((oy as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, max_y);
-            let y0 = sy.floor() as usize;
-            let y1 = (y0 + 1).min(height - 1);
-            let fy = sy - y0 as f32;
-            let inv_fy = 1.0 - fy;
-            let row0 = &bgra[y0 * bytes_per_row..];
-            let row1 = &bgra[y1 * bytes_per_row..];
-
-            for ox in 0..out_w {
-                let sx = ((ox as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, max_x);
-                let x0 = sx.floor() as usize;
-                let x1 = (x0 + 1).min(width - 1);
-                let fx = sx - x0 as f32;
-                let inv_fx = 1.0 - fx;
-
-                let w00 = inv_fx * inv_fy;
-                let w10 = fx * inv_fy;
-                let w01 = inv_fx * fy;
-                let w11 = fx * fy;
-
-                let i0 = x0 * 4;
-                let i1 = x1 * 4;
-
-                let b = row0[i0] as f32 * w00
-                    + row0[i1] as f32 * w10
-                    + row1[i0] as f32 * w01
-                    + row1[i1] as f32 * w11;
-                let g = row0[i0 + 1] as f32 * w00
-                    + row0[i1 + 1] as f32 * w10
-                    + row1[i0 + 1] as f32 * w01
-                    + row1[i1 + 1] as f32 * w11;
-                let r = row0[i0 + 2] as f32 * w00
-                    + row0[i1 + 2] as f32 * w10
-                    + row1[i0 + 2] as f32 * w01
-                    + row1[i1 + 2] as f32 * w11;
-
-                rgb.push(r.round().clamp(0.0, 255.0) as u8);
-                rgb.push(g.round().clamp(0.0, 255.0) as u8);
-                rgb.push(b.round().clamp(0.0, 255.0) as u8);
-            }
-        }
-        return Ok((rgb, out_w as u32, out_h as u32));
     }
 
-    // Direct BGRA -> RGB conversion without scaling.
+    // Direct BGRA -> RGB conversion, then bilinear resize if non-2x scaled.
     let mut rgb = vec![0u8; width * height * 3];
-    if width > 0 && height > 0 {
-        for (y, dst_row) in rgb.chunks_exact_mut(width * 3).enumerate() {
-            let row = &bgra[y * bytes_per_row..y * bytes_per_row + width * 4];
-            for (px, dst) in row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
-            {
-                dst[0] = px[2];
-                dst[1] = px[1];
-                dst[2] = px[0];
-            }
+    for (y, dst_row) in rgb.chunks_exact_mut(width * 3).enumerate() {
+        let row = &bgra[y * bytes_per_row..y * bytes_per_row + width * 4];
+        for (px, dst) in row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+        {
+            dst[0] = px[2];
+            dst[1] = px[1];
+            dst[2] = px[0];
         }
+    }
+    if scale_css && scale_factor > 1.05 {
+        let out_w = ((width as f32) / scale_factor).round().max(1.0) as u32;
+        let out_h = ((height as f32) / scale_factor).round().max(1.0) as u32;
+        let src = image::RgbImage::from_raw(width as u32, height as u32, rgb)
+            .ok_or_else(|| "failed to build RGB image for resize".to_string())?;
+        let resized =
+            image::imageops::resize(&src, out_w, out_h, image::imageops::FilterType::Triangle);
+        return Ok((resized.into_raw(), out_w, out_h));
     }
     Ok((rgb, width as u32, height as u32))
 }

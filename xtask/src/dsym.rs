@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{bail, Context};
 
-use crate::{AGENT_CLI, EXECUTABLE, HELPER};
+use crate::{cmd, AGENT_CLI, EXECUTABLE, HELPER};
 
 pub const UUIDS: &str = "uuids.txt";
 
@@ -90,17 +90,8 @@ pub fn uuid_lines(uuids: &[Uuid], version_dir: &Path) -> anyhow::Result<Vec<Stri
 }
 
 fn dwarfdump(path: &Path) -> anyhow::Result<Vec<Uuid>> {
-    let output = Command::new("dwarfdump")
-        .arg("--uuid")
-        .arg(path)
-        .output()
-        .context("could not run dwarfdump")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "dwarfdump failed on {}",
-        path.display()
-    );
-    Ok(parse_uuids(&String::from_utf8_lossy(&output.stdout)))
+    let stdout = cmd::capture(Command::new("dwarfdump").arg("--uuid").arg(path))?;
+    Ok(parse_uuids(&stdout))
 }
 
 /// Each binary's dSYM in `binaries`, and where the same code sits in the
@@ -142,7 +133,7 @@ pub fn archive(binaries: &Path, app: &Path, version_dir: &Path) -> anyhow::Resul
             .canonicalize()
             .with_context(|| format!("no {} from the release build", dsym.display()))?;
         let copy = kept.join(format!("{name}.dSYM"));
-        crate::notarize::run(Command::new("ditto").arg(&dsym).arg(&copy))?;
+        cmd::run(Command::new("ditto").arg(&dsym).arg(&copy))?;
         let copied = dwarfdump(&copy)?;
         check_matches(name, &dwarfdump(&binary)?, &copied)?;
         lines.extend(uuid_lines(&copied, version_dir)?);

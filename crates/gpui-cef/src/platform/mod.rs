@@ -13,7 +13,7 @@ pub use imp::{
 pub mod devtools {
     pub use super::imp::devtools_ffi::{DevToolsFfi, PendingPipeline};
     pub use super::imp::devtools_pipe::{
-        call_session, capture_page, events_for_session, load, loaded, unload, Session,
+        call_session, capture_page, load, loaded, unload, Session,
     };
 }
 

@@ -9,7 +9,6 @@ use gpui::{
 };
 use gpui_cef::{Webview, WebviewEvent, WebviewOptions};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::{Hub, Outcome, Snapshot, Waiting};
@@ -302,20 +301,16 @@ fn panel_matches_close(
 fn resolve_panel_path(
     extension: &str,
     tab: Option<i64>,
-    panel_paths: &HashMap<(String, Option<i64>), String>,
-    panel_enabled: &HashMap<(String, Option<i64>), bool>,
+    panel_paths: &super::ScopedMap<String>,
+    panel_enabled: &super::ScopedMap<bool>,
     default_path: Option<&str>,
 ) -> Option<String> {
-    let key = |t| (extension.to_string(), t);
-    let enabled = tab
-        .and_then(|t| panel_enabled.get(&key(Some(t))).copied())
-        .or_else(|| panel_enabled.get(&key(None)).copied())
-        .unwrap_or(true);
+    let enabled = panel_enabled.get(extension, tab).copied().unwrap_or(true);
     if !enabled {
         return None;
     }
-    tab.and_then(|t| panel_paths.get(&key(Some(t))))
-        .or_else(|| panel_paths.get(&key(None)))
+    panel_paths
+        .get(extension, tab)
         .cloned()
         .or_else(|| default_path.map(str::to_string))
 }
@@ -380,24 +375,17 @@ impl Hub {
     /// A window's one page, as a tab. `None` until it has its id.
     fn page_tab(&self, window: &PageWindow, cx: &App) -> Option<Value> {
         let page = window.page.read(cx);
-        Some(json!({
-            "id": self.tab_ids.get(&page.target_id()?)?,
-            "index": 0,
-            "windowId": window.id,
-            "url": page.url(),
-            "title": page.title(),
-            "active": true,
-            "highlighted": true,
-            "selected": true,
-            "pinned": false,
-            "audible": false,
-            "mutedInfo": { "muted": page.is_audio_muted() },
-            "status": if page.is_loading() { "loading" } else { "complete" },
-            "incognito": false,
-            "discarded": false,
-            "autoDiscardable": true,
-            "groupId": -1,
-        }))
+        Some(super::tab_json(
+            *self.tab_ids.get(&page.target_id()?)?,
+            0,
+            window.id,
+            &page.url(),
+            &page.title(),
+            true,
+            false,
+            page.is_audio_muted(),
+            page.is_loading(),
+        ))
     }
 
     pub(super) fn add_page_windows(&self, snapshot: &mut Snapshot, cx: &App) {
@@ -843,31 +831,22 @@ impl Hub {
         options: &Value,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let key = (extension.to_string(), options["tabId"].as_i64());
+        let tab = options["tabId"].as_i64();
         if let Some(path) = options["path"].as_str() {
             let page = access::own_page(extension, path)
                 .ok_or_else(|| format!("Cannot use {path} as a side panel"))?;
-            self.panel_paths.insert(key.clone(), page);
+            self.panel_paths.insert(extension, tab, page);
         }
         if let Some(enabled) = options["enabled"].as_bool() {
-            self.panel_enabled.insert(key, enabled);
+            self.panel_enabled.insert(extension, tab, enabled);
             if !enabled {
-                let tab_id = options["tabId"].as_i64();
-                let to_close: Vec<_> = self
-                    .panels
-                    .iter()
-                    .filter(|(panel_key, panel)| {
-                        panel.extension == extension
-                            && match tab_id {
-                                Some(id) => panel_key.tab_id == Some(id),
-                                None => panel_key.tab_id.is_none(),
-                            }
-                    })
-                    .map(|(panel_key, _)| *panel_key)
-                    .collect();
-                for panel_key in to_close {
-                    self.close_panel(panel_key, cx);
-                }
+                self.close_panels_where(cx, |panel_key, panel| {
+                    panel.extension == extension
+                        && match tab {
+                            Some(id) => panel_key.tab_id == Some(id),
+                            None => panel_key.tab_id.is_none(),
+                        }
+                });
             }
         }
         cx.notify();
@@ -1003,16 +982,24 @@ impl Hub {
         }
     }
 
-    pub(super) fn close_panels_of(&mut self, extension: &str, cx: &mut Context<Self>) {
+    fn close_panels_where(
+        &mut self,
+        cx: &mut Context<Self>,
+        mut pred: impl FnMut(PanelKey, &SidePanel) -> bool,
+    ) {
         let keys: Vec<_> = self
             .panels
             .iter()
-            .filter(|(_, panel)| panel.extension == extension)
+            .filter(|(key, panel)| pred(**key, panel))
             .map(|(key, _)| *key)
             .collect();
         for key in keys {
             self.close_panel(key, cx);
         }
+    }
+
+    pub(super) fn close_panels_of(&mut self, extension: &str, cx: &mut Context<Self>) {
+        self.close_panels_where(cx, |_, panel| panel.extension == extension);
     }
 
     pub(super) fn close_panel_matching(
@@ -1021,15 +1008,9 @@ impl Hub {
         options: &Value,
         cx: &mut Context<Self>,
     ) {
-        let keys: Vec<_> = self
-            .panels
-            .iter()
-            .filter(|(key, panel)| panel_matches_close(**key, &panel.extension, extension, options))
-            .map(|(key, _)| *key)
-            .collect();
-        for key in keys {
-            self.close_panel(key, cx);
-        }
+        self.close_panels_where(cx, |key, panel| {
+            panel_matches_close(key, &panel.extension, extension, options)
+        });
     }
 
     /// The toolbar's way in: a press opens the panel, and closes it again.
@@ -1177,6 +1158,28 @@ impl Render for ExtensionWindow {
             }))
             .child(self.page.clone())
     }
+}
+
+fn panel_header_button(
+    id: &'static str,
+    label: &'static str,
+    icon_name: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(22.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(colors().glass_hover)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .child(icon(icon_name, rgba(colors().text_dim)))
 }
 
 impl BrowserWindow {
@@ -1358,48 +1361,21 @@ impl BrowserWindow {
                                         .flex_shrink_0()
                                         .items_center()
                                         .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .id("extension-panel-collapse")
-                                                .role(Role::Button)
-                                                .aria_label("Collapse panel")
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .size(px(22.))
-                                                .rounded(px(5.))
-                                                .cursor_pointer()
-                                                .hover(|style| style.bg(rgba(colors().glass_hover)))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.set_extension_panel_collapsed(true, cx);
-                                                }))
-                                                .child(icon(
-                                                    "chevron-right",
-                                                    rgba(colors().text_dim),
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("extension-panel-close")
-                                                .role(Role::Button)
-                                                .aria_label("Close panel")
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .size(px(22.))
-                                                .rounded(px(5.))
-                                                .cursor_pointer()
-                                                .hover(|style| style.bg(rgba(colors().glass_hover)))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_click(close)
-                                                .child(icon("x", rgba(colors().text_dim))),
-                                        ),
+                                        .child(panel_header_button(
+                                            "extension-panel-collapse",
+                                            "Collapse panel",
+                                            "chevron-right",
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.set_extension_panel_collapsed(true, cx);
+                                            }),
+                                        ))
+                                        .child(panel_header_button(
+                                            "extension-panel-close",
+                                            "Close panel",
+                                            "x",
+                                            close,
+                                        )),
                                 ),
                         )
                         .child(div().flex_1().min_h_0().child(panel.page.clone())),
@@ -1468,8 +1444,8 @@ mod tests {
     #[test]
     fn resolve_panel_path_respects_per_tab_and_global_overrides() {
         let ext = "ext-id";
-        let mut paths = HashMap::new();
-        let mut enabled = HashMap::new();
+        let mut paths = super::super::ScopedMap::default();
+        let mut enabled = super::super::ScopedMap::default();
 
         // Default manifest path works when nothing is disabled.
         assert_eq!(
@@ -1482,7 +1458,7 @@ mod tests {
         );
 
         // Global enabled: false disables tab: None and unspecified tabs.
-        enabled.insert((ext.to_string(), None), false);
+        enabled.insert(ext, None, false);
         assert_eq!(
             resolve_panel_path(ext, None, &paths, &enabled, Some("sidepanel.html")),
             None
@@ -1493,7 +1469,7 @@ mod tests {
         );
 
         // Per-tab enabled: true overrides global enabled: false, while other tabs stay disabled.
-        enabled.insert((ext.to_string(), Some(1)), true);
+        enabled.insert(ext, Some(1), true);
         assert_eq!(
             resolve_panel_path(ext, Some(1), &paths, &enabled, Some("sidepanel.html")).as_deref(),
             Some("sidepanel.html")
@@ -1504,8 +1480,8 @@ mod tests {
         );
 
         // Per-tab enabled: false overrides global enabled: true.
-        enabled.insert((ext.to_string(), None), true);
-        enabled.insert((ext.to_string(), Some(2)), false);
+        enabled.insert(ext, None, true);
+        enabled.insert(ext, Some(2), false);
         assert_eq!(
             resolve_panel_path(ext, Some(2), &paths, &enabled, Some("sidepanel.html")),
             None
@@ -1516,8 +1492,8 @@ mod tests {
         );
 
         // Per-tab path overrides global path and manifest default.
-        paths.insert((ext.to_string(), None), "global.html".to_string());
-        paths.insert((ext.to_string(), Some(1)), "tab1.html".to_string());
+        paths.insert(ext, None, "global.html".to_string());
+        paths.insert(ext, Some(1), "tab1.html".to_string());
         assert_eq!(
             resolve_panel_path(ext, Some(1), &paths, &enabled, Some("sidepanel.html")).as_deref(),
             Some("tab1.html")

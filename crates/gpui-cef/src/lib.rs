@@ -105,9 +105,7 @@ pub mod extensions {
 /// them off the main thread.
 pub mod devtools {
     pub use crate::devtools_router::{Event, WakeCallback};
-    pub use crate::platform::devtools::{
-        call_session, events_for_session, DevToolsFfi, PendingPipeline, Session,
-    };
+    pub use crate::platform::devtools::{call_session, DevToolsFfi, PendingPipeline, Session};
 }
 
 /// A step of page zoom, as Chrome's Cmd-+, Cmd-- and Cmd-0 take it.

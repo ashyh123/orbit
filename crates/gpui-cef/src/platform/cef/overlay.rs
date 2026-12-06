@@ -10,59 +10,23 @@
 //! All AppKit / CoreAnimation calls stay strictly on the main thread and never
 //! register callbacks that re-enter GPUI or CEF.
 
-use std::{
-    cell::{Cell, RefCell},
-    ffi::c_void,
-};
+use std::cell::{Cell, RefCell};
 
 use gpui::{Bounds, Pixels, Window};
 use objc2::{
     msg_send,
     runtime::{AnyClass, AnyObject, Bool},
-    Encoding, RefEncode,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use super::objc_util::{
+    ns_string_owned, with_disabled_actions, CGColor, CGColorCreateSRGB, CGColorRelease, CGPath,
+    CGPathAddEllipseInRect, CGPathAddLineToPoint, CGPathAddRoundedRect, CGPathCloseSubpath,
+    CGPathCreateMutable, CGPathMoveToPoint, CGPathRelease,
+};
+
 const NS_WINDOW_ABOVE: isize = 1;
-const NS_UTF8_STRING_ENCODING: usize = 4;
-
-#[repr(C)]
-struct CGPath {
-    _private: [u8; 0],
-}
-
-unsafe impl RefEncode for CGPath {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGPath", &[]));
-}
-
-#[repr(C)]
-struct CGColor {
-    _private: [u8; 0],
-}
-
-unsafe impl RefEncode for CGColor {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColor", &[]));
-}
-
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGColorCreateSRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut CGColor;
-    fn CGColorRelease(color: *mut CGColor);
-    fn CGPathCreateMutable() -> *mut CGPath;
-    fn CGPathAddRoundedRect(
-        path: *mut CGPath,
-        transform: *const c_void,
-        rect: NSRect,
-        corner_width: f64,
-        corner_height: f64,
-    );
-    fn CGPathAddEllipseInRect(path: *mut CGPath, transform: *const c_void, rect: NSRect);
-    fn CGPathMoveToPoint(path: *mut CGPath, transform: *const c_void, x: f64, y: f64);
-    fn CGPathAddLineToPoint(path: *mut CGPath, transform: *const c_void, x: f64, y: f64);
-    fn CGPathCloseSubpath(path: *mut CGPath);
-    fn CGPathRelease(path: *mut CGPath);
-}
 
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {}
@@ -99,19 +63,6 @@ fn rgb_components(rgb: u32) -> (f64, f64, f64) {
     (r, g, b)
 }
 
-unsafe fn ns_string(s: &str) -> *mut AnyObject {
-    let Some(cls) = AnyClass::get(c"NSString") else {
-        return std::ptr::null_mut();
-    };
-    let alloc: *mut AnyObject = msg_send![cls, alloc];
-    msg_send![
-        alloc,
-        initWithBytes: s.as_ptr().cast::<c_void>(),
-        length: s.len(),
-        encoding: NS_UTF8_STRING_ENCODING
-    ]
-}
-
 unsafe fn ns_number_f64(value: f64) -> *mut AnyObject {
     let Some(cls) = AnyClass::get(c"NSNumber") else {
         return std::ptr::null_mut();
@@ -122,17 +73,6 @@ unsafe fn ns_number_f64(value: f64) -> *mut AnyObject {
 unsafe fn create_cg_color(rgb: u32, alpha: f64) -> *mut CGColor {
     let (r, g, b) = rgb_components(rgb);
     CGColorCreateSRGB(r, g, b, alpha)
-}
-
-unsafe fn with_disabled_actions(f: impl FnOnce()) {
-    let Some(tx_cls) = AnyClass::get(c"CATransaction") else {
-        f();
-        return;
-    };
-    let _: () = msg_send![tx_cls, begin];
-    let _: () = msg_send![tx_cls, setDisableActions: Bool::YES];
-    f();
-    let _: () = msg_send![tx_cls, commit];
 }
 
 unsafe fn create_border_path(width: f64, height: f64) -> *mut CGPath {
@@ -260,8 +200,8 @@ impl TakeOverOverlay {
             let _: () = msg_send![border_layer, setFillColor: std::ptr::null_mut::<CGColor>()];
             let _: () = msg_send![border_layer, setStrokeColor: accent];
             let _: () = msg_send![border_layer, setLineWidth: 2.5f64];
-            let pulse_key = ns_string("opacity");
-            let pulse: *mut AnyObject = msg_send![ca_anim_cls, animationWithKeyPath: pulse_key];
+            let pulse_key = ns_string_owned("opacity");
+            let pulse: *mut AnyObject = msg_send![ca_anim_cls, animationWithKeyPath: pulse_key.0];
             if !pulse.is_null() {
                 let from_val = ns_number_f64(0.45);
                 let to_val = ns_number_f64(0.95);
@@ -270,14 +210,8 @@ impl TakeOverOverlay {
                 let _: () = msg_send![pulse, setDuration: 1.6f64];
                 let _: () = msg_send![pulse, setAutoreverses: Bool::YES];
                 let _: () = msg_send![pulse, setRepeatCount: f32::INFINITY];
-                let anim_name = ns_string("orbitBorderPulse");
-                let _: () = msg_send![border_layer, addAnimation: pulse, forKey: anim_name];
-                if !anim_name.is_null() {
-                    let _: () = msg_send![anim_name, release];
-                }
-            }
-            if !pulse_key.is_null() {
-                let _: () = msg_send![pulse_key, release];
+                let anim_name = ns_string_owned("orbitBorderPulse");
+                let _: () = msg_send![border_layer, addAnimation: pulse, forKey: anim_name.0];
             }
             let _: () = msg_send![root_layer, addSublayer: border_layer];
 
@@ -298,15 +232,13 @@ impl TakeOverOverlay {
             let _: () = msg_send![intent_text_layer, setForegroundColor: white];
             let _: () = msg_send![intent_text_layer, setFontSize: 12.0f64];
             let _: () = msg_send![intent_text_layer, setContentsScale: scale];
-            let align_center = ns_string("center");
-            let trunc_end = ns_string("end");
-            if !align_center.is_null() {
-                let _: () = msg_send![intent_text_layer, setAlignmentMode: align_center];
-                let _: () = msg_send![align_center, release];
+            let align_center = ns_string_owned("center");
+            let trunc_end = ns_string_owned("end");
+            if !align_center.0.is_null() {
+                let _: () = msg_send![intent_text_layer, setAlignmentMode: align_center.0];
             }
-            if !trunc_end.is_null() {
-                let _: () = msg_send![intent_text_layer, setTruncationMode: trunc_end];
-                let _: () = msg_send![trunc_end, release];
+            if !trunc_end.0.is_null() {
+                let _: () = msg_send![intent_text_layer, setTruncationMode: trunc_end.0];
             }
             let _: () = msg_send![pill_layer, addSublayer: intent_text_layer];
             let _: () = msg_send![root_layer, addSublayer: pill_layer];
@@ -495,10 +427,9 @@ impl TakeOverOverlay {
                 if display.is_empty() {
                     let _: () = msg_send![self.pill_layer, setHidden: Bool::YES];
                 } else {
-                    let ns_text = ns_string(&display);
-                    if !ns_text.is_null() {
-                        let _: () = msg_send![self.intent_text_layer, setString: ns_text];
-                        let _: () = msg_send![ns_text, release];
+                    let ns_text = ns_string_owned(&display);
+                    if !ns_text.0.is_null() {
+                        let _: () = msg_send![self.intent_text_layer, setString: ns_text.0];
                     }
                     let _: () = msg_send![self.pill_layer, setHidden: Bool::NO];
                     let (w, h) = self.bounds_size.get();
@@ -543,12 +474,12 @@ impl TakeOverOverlay {
                 let Some(group_cls) = AnyClass::get(c"CAAnimationGroup") else {
                     return;
                 };
-                let scale_key = ns_string("transform.scale");
-                let opacity_key = ns_string("opacity");
+                let scale_key = ns_string_owned("transform.scale");
+                let opacity_key = ns_string_owned("opacity");
                 let scale_anim: *mut AnyObject =
-                    msg_send![anim_cls, animationWithKeyPath: scale_key];
+                    msg_send![anim_cls, animationWithKeyPath: scale_key.0];
                 let opacity_anim: *mut AnyObject =
-                    msg_send![anim_cls, animationWithKeyPath: opacity_key];
+                    msg_send![anim_cls, animationWithKeyPath: opacity_key.0];
                 if !scale_anim.is_null() && !opacity_anim.is_null() {
                     let s0 = ns_number_f64(0.3);
                     let s1 = ns_number_f64(1.8);
@@ -568,20 +499,11 @@ impl TakeOverOverlay {
                             let _: () = msg_send![group, setAnimations: anims];
                             let _: () = msg_send![group, setDuration: 0.42f64];
                             let _: () = msg_send![group, setRemovedOnCompletion: Bool::YES];
-                            let key = ns_string("orbitClickRipple");
+                            let key = ns_string_owned("orbitClickRipple");
                             let _: () =
-                                msg_send![self.ripple_layer, addAnimation: group, forKey: key];
-                            if !key.is_null() {
-                                let _: () = msg_send![key, release];
-                            }
+                                msg_send![self.ripple_layer, addAnimation: group, forKey: key.0];
                         }
                     }
-                }
-                if !scale_key.is_null() {
-                    let _: () = msg_send![scale_key, release];
-                }
-                if !opacity_key.is_null() {
-                    let _: () = msg_send![opacity_key, release];
                 }
             }
         }

@@ -31,17 +31,29 @@
   // What the button shows is the app's word, sent back for each extension,
   // black or white by the store's page, lit in the color of the tab's space.
   try {
-    const PREFIX = 'gpui-cef:message:orbit-store:';
-    const debug = console.debug.bind(console);
-    const stringify = JSON.stringify;
-    const send = message => debug(PREFIX + stringify({ __proto__: null, ...message, token }));
+    const bridge = window[Symbol.for('gpui.bridge')](
+      'gpui-cef:message:orbit-store:',
+      'gpui.bridge.ws',
+      reply => {
+        if (reply?.id === current && Object.hasOwn(LABELS, reply?.state)) {
+          // Only a change seen here bursts, not a page opened on one added.
+          const fresh = told === current && reply.state === 'added' && state !== 'added';
+          told = current;
+          state = reply.state;
+          if (HEX.test(reply.color)) paint = paintFor(reply.color);
+          show(reply.state, fresh);
+          schedule();
+        }
+      },
+      { onReady: () => schedule() },
+    );
+    const send = bridge.send;
 
     const CLICKABLE = new Set(['available', 'failed']);
     const HEX = /^#[0-9a-f]{6}$/;
     const SVG = 'http://www.w3.org/2000/svg';
     const CALM = matchMedia('(prefers-reduced-motion: reduce)');
 
-    let token = null;
     // The extension the page shows, the one the app was told has a button,
     // the one it last spoke of, and what it said.
     let current = null;
@@ -348,7 +360,7 @@
         release();
         current = id;
       }
-      if (!id || !token) return;
+      if (!id || !bridge.token()) return;
       hideSwitchToChrome();
       if (theirs?.isConnected && host?.isConnected) return;
       const found = findTheirs();
@@ -387,27 +399,6 @@
     };
     new MutationObserver(schedule).observe(document, { childList: true, subtree: true });
 
-    Object.defineProperty(window, Symbol.for('gpui.bridge.ws'), {
-      value: reply => {
-        if (typeof reply?.token === 'string') {
-          const first = token === null;
-          token = reply.token;
-          if (first) {
-            send({ kind: 'ready' });
-            schedule();
-          }
-        }
-        if (reply?.id === current && Object.hasOwn(LABELS, reply?.state)) {
-          // Only a change seen here bursts, not a page opened on one added.
-          const fresh = told === current && reply.state === 'added' && state !== 'added';
-          told = current;
-          state = reply.state;
-          if (HEX.test(reply.color)) paint = paintFor(reply.color);
-          show(reply.state, fresh);
-          schedule();
-        }
-      },
-    });
-    debug(PREFIX + stringify({ kind: 'hello' }));
+    bridge.hello();
   } catch {}
 })();

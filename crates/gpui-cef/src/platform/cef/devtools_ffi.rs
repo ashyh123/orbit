@@ -113,29 +113,6 @@ wrap_dev_tools_message_observer! {
 }
 
 wrap_task! {
-    struct SendDevToolsMessageTask {
-        browser: Browser,
-        bytes: Arc<Vec<u8>>,
-        router: Arc<Router>,
-        id: u64,
-    }
-
-    impl Task {
-        fn execute(&self) {
-            let sent = self
-                .browser
-                .host()
-                .map(|host| host.send_dev_tools_message(Some(&self.bytes)))
-                .unwrap_or(0);
-            if sent == 0 {
-                self.router
-                    .fail(self.id, "CEF refused to send DevTools message".to_string());
-            }
-        }
-    }
-}
-
-wrap_task! {
     struct SendDevToolsBatchTask {
         browser: Browser,
         messages: Vec<(u64, Arc<Vec<u8>>)>,
@@ -292,6 +269,36 @@ impl DevToolsFfi {
     /// `session_id` is `Some`) and waits up to `timeout` for its answer.
     ///
     /// Blocks the calling thread; must be called off the GPUI/CEF main thread.
+    fn active_browser(&self) -> Result<Browser, String> {
+        if !self.is_alive() {
+            return Err(SESSION_ENDED.to_string());
+        }
+        self.browser
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| SESSION_ENDED.to_string())
+    }
+
+    fn encode_command(
+        &self,
+        id: u64,
+        session_id: Option<&str>,
+        method: &str,
+        params: &Value,
+    ) -> Result<Arc<Vec<u8>>, String> {
+        let mut command = json!({ "id": id, "method": method, "params": params });
+        if let Some(sid) = session_id {
+            command["sessionId"] = Value::String(sid.to_string());
+        }
+        serde_json::to_vec(&command)
+            .map(Arc::new)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Sends one CDP command synchronously, waiting up to `timeout` for its answer.
+    ///
+    /// Blocks the calling thread; must be called off the GPUI/CEF main thread.
     pub fn call(
         &self,
         session_id: Option<&str>,
@@ -299,42 +306,9 @@ impl DevToolsFfi {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
-        if !self.is_alive() {
-            return Err(SESSION_ENDED.to_string());
-        }
-        let browser = self
-            .browser
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| SESSION_ENDED.to_string())?;
-
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let answer_rx = self.router.expect(id, session_id);
-
-        let mut command = json!({ "id": id, "method": method, "params": params });
-        if let Some(sid) = session_id {
-            command["sessionId"] = Value::String(sid.to_string());
-        }
-        let bytes = match serde_json::to_vec(&command) {
-            Ok(bytes) => Arc::new(bytes),
-            Err(err) => {
-                self.router.forget(id);
-                return Err(err.to_string());
-            }
-        };
-
-        // Held until the answer comes, so the pump keeps frames coming for it.
-        let _input = method.starts_with("Input.").then(|| self.input.begin());
-        let mut task = SendDevToolsMessageTask::new(browser, bytes, self.router.clone(), id);
-        if cef::post_task(ThreadId::UI, Some(&mut task)) == 0 {
-            self.router.forget(id);
-            return Err("failed to post DevTools message to CEF UI thread".to_string());
-        }
-        // Wake the external message pump immediately so CEF drains the UI task
-        // queue without waiting for the next regular tick.
-        super::pump::schedule(0.);
-
+        let mut pipeline = self.start_pipeline(session_id, &[(method, params)], None)?;
+        let id = pipeline.ids[0];
+        let answer_rx = pipeline.receivers[0].take().expect("receiver present");
         let answer = answer_rx
             .recv_timeout(timeout)
             .map_err(|_| format!("{method} timed out"));
@@ -355,15 +329,7 @@ impl DevToolsFfi {
         commands: &[(&str, Value)],
         wake: Option<WakeCallback>,
     ) -> Result<PendingPipeline<'_>, String> {
-        if !self.is_alive() {
-            return Err(SESSION_ENDED.to_string());
-        }
-        let browser = self
-            .browser
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| SESSION_ENDED.to_string())?;
+        let browser = self.active_browser()?;
 
         if commands.is_empty() {
             return Ok(PendingPipeline {
@@ -385,17 +351,13 @@ impl DevToolsFfi {
                 has_input = true;
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let mut command = json!({ "id": id, "method": method, "params": params });
-            if let Some(sid) = session_id {
-                command["sessionId"] = Value::String(sid.to_string());
-            }
-            let bytes = match serde_json::to_vec(&command) {
-                Ok(bytes) => Arc::new(bytes),
+            let bytes = match self.encode_command(id, session_id, method, params) {
+                Ok(bytes) => bytes,
                 Err(err) => {
                     for prev_id in ids {
                         self.router.forget(prev_id);
                     }
-                    return Err(err.to_string());
+                    return Err(err);
                 }
             };
             let rx = self.router.expect_with_wake(id, session_id, wake.clone());
