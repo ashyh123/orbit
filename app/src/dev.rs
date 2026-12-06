@@ -134,6 +134,7 @@ mod tests {
             "ORBIT_DEV_CLI_SOCKET",
             "ORBIT_DEV_VERIFY",
             "ORBIT_DEV_COMMANDS",
+            "ORBIT_DEV_PERF_LOG",
         ];
         for name in dev_hooks {
             assert!(is_hook(name), "{name} must be gated in signed releases");
@@ -147,6 +148,7 @@ mod tests {
                 "ORBIT_DEV_AGENT_SOCKET",
                 "ORBIT_DEV_CLI_SOCKET",
                 "ORBIT_DEV_COMMANDS",
+                "ORBIT_DEV_PERF_LOG",
                 "ORBIT_DEV_VERIFY",
             ]
         );

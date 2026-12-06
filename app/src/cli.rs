@@ -140,6 +140,7 @@ fn immediate_reply_with_verify(request: &Request, verify_enabled: bool) -> Optio
         "dev_verify_state"
         | "dev_verify_open_in_normal"
         | "dev_verify_toggle_overview"
+        | "dev_verify_toggle_hub"
         | "dev_verify_resume_handoff"
             if verify_enabled =>
         {
@@ -172,6 +173,9 @@ fn handle_request(request: Request, replies: Replies, cx: &mut App) {
         }
         "dev_verify_toggle_overview" if dev_verify_enabled() => {
             send_reply(&replies, handle_dev_verify_toggle_overview(&request, cx))
+        }
+        "dev_verify_toggle_hub" if dev_verify_enabled() => {
+            send_reply(&replies, handle_dev_verify_toggle_hub(&request, cx))
         }
         "dev_verify_resume_handoff" if dev_verify_enabled() => {
             send_reply(&replies, handle_dev_verify_resume_handoff(&request, cx))
@@ -313,6 +317,34 @@ fn handle_dev_verify_toggle_overview(request: &Request, cx: &mut App) -> Reply {
                 "overview_opening": overview_opening,
             }),
         ),
+        Err(_) => Reply::error(
+            request.id,
+            Error::new(code::FAILED, "The Orbit window closed."),
+        ),
+    }
+}
+
+fn handle_dev_verify_toggle_hub(request: &Request, cx: &mut App) -> Reply {
+    let open = match request.params.get("open") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(open)) => Some(*open),
+        Some(_) => {
+            return Reply::error(
+                request.id,
+                Error::new(code::BAD_REQUEST, "`open` must be a boolean if provided."),
+            );
+        }
+    };
+    let Some(handle) = normal_browser_window(cx) else {
+        return Reply::error(
+            request.id,
+            Error::new(code::FAILED, "No open Orbit browser window found."),
+        );
+    };
+    match handle.update(cx, |this, window, cx| {
+        this.dev_verify_toggle_hub(open, window, cx)
+    }) {
+        Ok(hub_open) => Reply::ok(request.id, json!({ "hub_open": hub_open })),
         Err(_) => Reply::error(
             request.id,
             Error::new(code::FAILED, "The Orbit window closed."),
@@ -738,6 +770,7 @@ mod tests {
             "dev_verify_state",
             "dev_verify_open_in_normal",
             "dev_verify_toggle_overview",
+            "dev_verify_toggle_hub",
             "dev_verify_resume_handoff",
         ];
         for method in methods {

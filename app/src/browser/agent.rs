@@ -18,17 +18,17 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, Entity, FontWeight, KeyDownEvent,
-    MouseButton, Role, SharedString, Transformation, Window, div, point, prelude::*, px, rgba,
-    size, svg,
+    div, point, prelude::*, px, rgba, size, svg, Animation, AnimationExt, AnyElement, App,
+    BoxShadow, Context, Entity, FontWeight, KeyDownEvent, MouseButton, Role, SharedString,
+    Transformation, Window,
 };
 use gpui_cef::{NavigationFilter, Webview};
 use orbit_agent::scope::DomainAllowlist;
 
 pub(crate) use super::profiles::AgentProfileMode;
-use super::{BrowserWindow, Space, SpaceTheme, Tab, TabOrigin, ThemeColor, profiles};
+use super::{profiles, BrowserWindow, Space, SpaceTheme, Tab, TabOrigin, ThemeColor};
 use crate::style::{
-    TITLEBAR_HEIGHT, TRAFFIC_LIGHTS_WIDTH, colors, glass, icon, rail_bg, window_drag_handle,
+    colors, glass, icon, rail_bg, window_drag_handle, TITLEBAR_HEIGHT, TRAFFIC_LIGHTS_WIDTH,
 };
 
 /// Style A ambient aura endpoints while the agent is actively driving the page.

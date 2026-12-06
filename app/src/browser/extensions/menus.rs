@@ -4,9 +4,9 @@ use std::cell::RefCell;
 
 use gpui::{App, Context, Keystroke};
 use gpui_cef::{ContextTarget, MenuEntry, MAX_MENU_COMMAND};
-use serde_json::{json, Value};
+use serde_json::json;
 
-use super::Hub;
+use super::{optional_tab_event_args, Hub};
 use crate::{
     browser::BrowserWindow,
     extensions::{
@@ -133,13 +133,8 @@ impl Hub {
             return;
         }
         self.grant_active_tab(extension, cx);
-        let tab = self.active_tab_for(extension, cx);
-        self.send_event(
-            extension,
-            "commands.onCommand",
-            json!([command.name, tab]),
-            cx,
-        );
+        let args = optional_tab_event_args(json!(command.name), self.active_tab_for(extension, cx));
+        self.send_event(extension, "commands.onCommand", args, cx);
     }
 
     fn on_menu_chosen(&mut self, choice: Choice, target: &ContextTarget, cx: &mut App) {
@@ -147,13 +142,8 @@ impl Hub {
             return;
         };
         self.grant_active_tab(&choice.extension, cx);
-        let tab: Value = self.active_tab_for(&choice.extension, cx);
-        self.send_event(
-            &choice.extension,
-            "contextMenus.onClicked",
-            json!([info, tab]),
-            cx,
-        );
+        let args = optional_tab_event_args(info, self.active_tab_for(&choice.extension, cx));
+        self.send_event(&choice.extension, "contextMenus.onClicked", args, cx);
     }
 }
 

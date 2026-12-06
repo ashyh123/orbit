@@ -23,13 +23,13 @@ use std::{
 
 use gpui::Pixels;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Div,
-    DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
+    canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba,
+    size, Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle,
+    Div, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
     ImageSource, InteractiveElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, RenderImage, Role, ScrollWheelEvent, SharedString, Stateful, StyledText,
     Subscription, Task, TouchPhase, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, canvas, div, linear_color_stop, linear_gradient, point, prelude::*,
-    px, relative, rgb, rgba, size,
+    WindowKind, WindowOptions,
 };
 use gpui_cef::{CrashKind, EditCommand, Webview, WebviewOptions, Zoom};
 
@@ -84,11 +84,11 @@ mod unread;
 pub(crate) use agent::{DeliverOptions, DeliverPresent, FinishOutcome, Go, Keep};
 pub(crate) use extensions::{eval_in_core_of, profile_key};
 pub(crate) use links::frontmost_window;
-pub use links::{Arrivals, WindowStart, open_urls};
+pub use links::{open_urls, Arrivals, WindowStart};
 pub use little::restore as restore_little;
 pub use notifications::start as start_notifications;
 pub use onboarding::{
-    WINDOW as ONBOARDING_WINDOW, is_next as onboarding_is_next, under_way as onboarding_under_way,
+    is_next as onboarding_is_next, under_way as onboarding_under_way, WINDOW as ONBOARDING_WINDOW,
 };
 pub use page_events::on_runtime_event;
 pub(crate) use pages::send_downloads_to_page;
@@ -382,6 +382,14 @@ struct SpaceSwitch {
     start: Instant,
     from_theme: SpaceTheme,
     from_offset: f32,
+    from_space: u64,
+    to_space: u64,
+    target_asleep: bool,
+    sync_ms: f64,
+    preview_ms: f64,
+    activate_ms: f64,
+    signpost_id: u64,
+    pacing: gpui_cef::perf::FramePacingTracker,
 }
 
 /// A two-finger swipe over the sidebar, from touch down to lift off.
@@ -422,7 +430,7 @@ fn eased_since(start: Instant, duration: Duration) -> Option<f32> {
 const SIDEBAR_MIN_WIDTH: f32 = 200.;
 const SIDEBAR_MAX_WIDTH: f32 = 400.;
 /// The sidebar never gets so wide that the page is narrower than this.
-const PAGE_MIN_WIDTH: f32 = 400.;
+pub(in crate::browser) const PAGE_MIN_WIDTH: f32 = 400.;
 /// Space between the sidebar's content and its edge.
 /// How long Reload's arrow takes to turn a little way and come back when
 /// pressed, and how far it turns: this much of a whole turn, to the right.
@@ -597,9 +605,16 @@ const UNDO_CLOSED_KEPT: usize = 30;
 
 /// Closes a panel window laid over the browser window (the command bar).
 fn close_overlay(overlay: gpui::AnyWindowHandle, cx: &mut App) {
-    overlay
+    if overlay
         .update(cx, |_, window, _| window.remove_window())
-        .ok();
+        .is_err()
+    {
+        cx.defer(move |cx| {
+            overlay
+                .update(cx, |_, window, _| window.remove_window())
+                .ok();
+        });
+    }
 }
 
 /// A tab being dragged in the sidebar, and the preview that follows the
@@ -838,6 +853,10 @@ pub struct BrowserWindow {
     /// While the sidebar's edge is being dragged: how far right of the
     /// sidebar's width the pointer grabbed it, so the edge stays under it.
     sidebar_drag: Option<f32>,
+    /// Current width of the right-side extension panel, persisted in prefs.
+    pub(in crate::browser) extension_panel_width: f32,
+    /// While the extension panel's left edge is being dragged: `(start_x, start_width)`.
+    pub(in crate::browser) extension_panel_drag: Option<(f32, f32)>,
     /// The tab being dragged in the sidebar, shown faded in its new place.
     dragging_tab: Option<u64>,
     /// How far the sidebar is out, moving: kept open or peeking.
@@ -988,6 +1007,10 @@ impl BrowserWindow {
                 .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
             visible_sidebar_width: SIDEBAR_WIDTH,
             sidebar_drag: None,
+            extension_panel_width: crate::prefs::extension_panel_width()
+                .unwrap_or(extensions::PANEL_DEFAULT_WIDTH)
+                .clamp(extensions::PANEL_MIN_WIDTH, extensions::PANEL_MAX_WIDTH),
+            extension_panel_drag: None,
             dragging_tab: None,
             traffic_lights_hidden: false,
             traffic_lights_at: (0., 1.),
@@ -1646,7 +1669,6 @@ impl BrowserWindow {
             tab.last_used = crate::session::unix_now();
             tab.crashed.is_some()
         });
-        webview.read(cx).unfreeze();
         webview.read(cx).set_hidden(crashed);
         self.active = Some(id);
         if let Some(control) = self.spaces[self.current].control.as_mut() {
@@ -1921,15 +1943,18 @@ impl BrowserWindow {
         cx.notify();
     }
 
+    fn most_recent_tab_in_view(&self) -> Option<u64> {
+        self.recent.iter().copied().find(|id| {
+            self.tabs_in_view()
+                .any(|tab| tab.id == *id && (tab.webview.is_some() || !tab.pinned))
+        })
+    }
+
     /// After the active tab goes away, fall back to the last tab used in this
     /// space that is still loaded, or is a Today tab that only slept or was
     /// restored. With none left the window shows its empty state.
     fn activate_most_recent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.recent.iter().copied().find(|id| {
-            self.tabs_in_view()
-                .any(|tab| tab.id == *id && (tab.webview.is_some() || !tab.pinned))
-        });
-        match next {
+        match self.most_recent_tab_in_view() {
             Some(id) => self.activate(id, window, cx),
             None => window.focus(&self.root_focus, cx),
         }
@@ -2297,6 +2322,75 @@ impl BrowserWindow {
 
     // Spaces
 
+    /// Finishes the in-progress space switch transition, closing its signpost,
+    /// recording JSONL telemetry, and logging frame-pacing hitch metrics.
+    fn finish_space_switch(&mut self, interrupted: bool) {
+        let Some(switch) = self.space_switch.take() else {
+            return;
+        };
+        if switch.from_space == switch.to_space {
+            return;
+        }
+        let summary = switch.pacing.summary(Instant::now());
+        gpui_cef::perf::signpost_end(
+            switch.signpost_id,
+            "space_switch",
+            &format!(
+                "frames={} max_gap={:.1}ms hitches16={}",
+                summary.frame_count, summary.max_frame_gap_ms, summary.hitch_16ms
+            ),
+        );
+        if gpui_cef::perf::jsonl_enabled() {
+            gpui_cef::perf::record_event(
+                "space_switch",
+                serde_json::json!({
+                    "from_space": switch.from_space,
+                    "to_space": switch.to_space,
+                    "target_asleep": switch.target_asleep,
+                    "interrupted": interrupted,
+                    "sync_ms": switch.sync_ms,
+                    "preview_ms": switch.preview_ms,
+                    "activate_ms": switch.activate_ms,
+                    "duration_ms": summary.duration_ms,
+                    "frame_count": summary.frame_count,
+                    "max_frame_gap_ms": summary.max_frame_gap_ms,
+                    "hitch_16ms": summary.hitch_16ms,
+                    "hitch_8ms": summary.hitch_8ms,
+                    "total_hitch_16ms": summary.total_hitch_16ms,
+                }),
+            );
+        }
+        if !interrupted
+            && summary.max_frame_gap_ms > 33.3
+            && gpui_cef::perf::stall_warnings_enabled()
+        {
+            log::warn!(
+                target: "perf",
+                "space switch hitch: max_gap={:.1}ms hitches_16ms={} frames={} sync={:.1}ms (preview={:.1}ms activate={:.1}ms asleep={})",
+                summary.max_frame_gap_ms,
+                summary.hitch_16ms,
+                summary.frame_count,
+                switch.sync_ms,
+                switch.preview_ms,
+                switch.activate_ms,
+                switch.target_asleep,
+            );
+        } else {
+            log::debug!(
+                target: "perf",
+                "space switch: max_gap={:.1}ms hitches_16ms={} frames={} sync={:.1}ms (preview={:.1}ms activate={:.1}ms asleep={} interrupted={})",
+                summary.max_frame_gap_ms,
+                summary.hitch_16ms,
+                summary.frame_count,
+                switch.sync_ms,
+                switch.preview_ms,
+                switch.activate_ms,
+                switch.target_asleep,
+                interrupted,
+            );
+        }
+    }
+
     /// Shows another space, and in it `tab` or else the tab it showed last.
     /// The window's color blends into the new space's and its tabs slide in
     /// from the side it is on.
@@ -2318,6 +2412,13 @@ impl BrowserWindow {
             }
             return;
         }
+        if self.space_switch.is_some() {
+            self.finish_space_switch(true);
+        }
+        let enter_start = Instant::now();
+        let enter_span = gpui_cef::perf::SignpostSpan::begin("enter_space");
+        let switch_signpost_id = gpui_cef::perf::signpost_id();
+        gpui_cef::perf::signpost_begin(switch_signpost_id, "space_switch");
         self.close_find(window, cx);
         self.close_space_editor(window, cx);
         let from_theme = self.space().theme.clone();
@@ -2330,7 +2431,7 @@ impl BrowserWindow {
         if !leaving_is_agent_controlled {
             self.last_user_space = Some(leaving_space_id);
         }
-        self.capture_active_space_preview(leaving_space_id, false, cx);
+        let preview_ms = self.capture_active_space_preview(leaving_space_id, false, cx);
         // Never hide an active agent-controlled space's OSR webview when
         // switching away: it has no native NSView to cover the user's space
         // and must keep painting IOSurface frames and running timers.
@@ -2342,12 +2443,8 @@ impl BrowserWindow {
         }
         self.active = None;
         self.current = index;
+        let target_space_id = self.spaces[index].id;
         self.spaces[index].delivered_unread = false;
-        self.space_switch = Some(SpaceSwitch {
-            start: Instant::now(),
-            from_theme,
-            from_offset: direction * SPACE_SLIDE_DISTANCE,
-        });
         self.swipe = None;
         self.swipe_release = None;
         let next = tab
@@ -2358,7 +2455,8 @@ impl BrowserWindow {
                     .and_then(|control| control.active_tab)
             })
             .or(self.space().last_active)
-            .filter(|id| self.in_view(*id));
+            .filter(|id| self.in_view(*id))
+            .or_else(|| self.most_recent_tab_in_view());
         // Starting a page that is asleep or was never opened holds the app up
         // for a few frames, right where the slide moves fastest. Such a page
         // has nothing to show yet anyway, so it waits for the slide to end.
@@ -2366,6 +2464,9 @@ impl BrowserWindow {
             self.all_tabs()
                 .any(|tab| tab.id == id && tab.webview.is_none())
         });
+        let target_asleep = next.is_some() && asleep;
+        let activate_start = Instant::now();
+        let mut activated_sync = false;
         match next {
             Some(id) if asleep => {
                 let space = self.space().id;
@@ -2381,12 +2482,36 @@ impl BrowserWindow {
                 })
                 .detach();
             }
-            Some(id) => self.activate(id, window, cx),
-            None => self.activate_most_recent(window, cx),
+            Some(id) => {
+                self.activate(id, window, cx);
+                activated_sync = true;
+            }
+            None => window.focus(&self.root_focus, cx),
         }
+        let activate_ms = activate_start.elapsed().as_secs_f64() * 1000.0;
+        self.space_switch = Some(SpaceSwitch {
+            start: enter_start,
+            from_theme,
+            from_offset: direction * SPACE_SLIDE_DISTANCE,
+            from_space: leaving_space_id,
+            to_space: target_space_id,
+            target_asleep,
+            sync_ms: 0.0,
+            preview_ms,
+            activate_ms,
+            signpost_id: switch_signpost_id,
+            pacing: gpui_cef::perf::FramePacingTracker::new(enter_start),
+        });
         self.note_shown_space(cx);
-        self.sync_current_takeover_overlay(window, cx);
-        cx.notify();
+        if !activated_sync {
+            self.sync_current_takeover_overlay(window, cx);
+            cx.notify();
+        }
+        let sync_ms = enter_start.elapsed().as_secs_f64() * 1000.0;
+        if let Some(sw) = self.space_switch.as_mut() {
+            sw.sync_ms = sync_ms;
+        }
+        enter_span.finish(&format!("sync={sync_ms:.1}ms"));
     }
 
     /// Cmd-Opt-Right and Cmd-Opt-Left. Like Arc, it stops at either end.
@@ -2546,10 +2671,23 @@ impl BrowserWindow {
         if self.space().theme == theme {
             return;
         }
+        if self.space_switch.is_some() {
+            self.finish_space_switch(true);
+        }
+        let now = Instant::now();
+        let space_id = self.spaces[self.current].id;
         self.space_switch = Some(SpaceSwitch {
-            start: Instant::now(),
+            start: now,
             from_theme: std::mem::replace(&mut self.spaces[self.current].theme, theme),
             from_offset: 0.,
+            from_space: space_id,
+            to_space: space_id,
+            target_asleep: false,
+            sync_ms: 0.0,
+            preview_ms: 0.0,
+            activate_ms: 0.0,
+            signpost_id: 0,
+            pacing: gpui_cef::perf::FramePacingTracker::new(now),
         });
         self.save_spaces(cx);
         cx.notify();
@@ -2671,11 +2809,7 @@ impl BrowserWindow {
             None
         };
         match target.filter(|target| *target < self.spaces.len()) {
-            Some(target) => {
-                let start = Instant::now();
-                self.enter_space(target, None, window, cx);
-                log::debug!(target: "perf", "enter_space took {:.1}ms", start.elapsed().as_secs_f32() * 1000.);
-            }
+            Some(target) => self.enter_space(target, None, window, cx),
             None => {
                 self.swipe_release = Some(SidebarSlide {
                     start: Instant::now(),
@@ -2714,6 +2848,25 @@ impl BrowserWindow {
     fn finish_sidebar_resize(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_drag.take().is_some() {
             crate::prefs::set_sidebar_width(self.sidebar_width);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::browser) fn extension_panel_max_width(&self, window: &Window) -> f32 {
+        let docked_sidebar = if self.show_sidebar && !self.is_agent() && !window.is_fullscreen() {
+            self.visible_sidebar_width + SIDEBAR_DIVIDER_GAP
+        } else {
+            0.0
+        };
+        extensions::extension_panel_max_width(
+            f32::from(window.viewport_size().width),
+            docked_sidebar,
+        )
+    }
+
+    fn finish_extension_panel_resize(&mut self, cx: &mut Context<Self>) {
+        if self.extension_panel_drag.take().is_some() {
+            crate::prefs::set_extension_panel_width(self.extension_panel_width);
             cx.notify();
         }
     }
@@ -5536,6 +5689,11 @@ impl BrowserWindow {
             .swipe_release
             .as_ref()
             .is_some_and(|release| eased_since(release.start, SPACE_SWITCH).is_some());
+        if switching {
+            if let Some(switch) = self.space_switch.as_mut() {
+                switch.pacing.on_frame(Instant::now());
+            }
+        }
         if switching || releasing {
             window.request_animation_frame();
         }
@@ -5543,8 +5701,8 @@ impl BrowserWindow {
             perf_frame(if switching { "switch" } else { "swipe" });
         }
         let (tint_top, tint_bottom) = self.tint();
-        if !switching {
-            self.space_switch = None;
+        if !switching && self.space_switch.is_some() {
+            self.finish_space_switch(false);
         }
         if !releasing {
             self.swipe_release = None;
@@ -5788,6 +5946,16 @@ impl BrowserWindow {
                         .clamp(SIDEBAR_MIN_WIDTH, Self::sidebar_max_width(window));
                     cx.notify();
                 }
+                if let Some((start_x, start_w)) = this.extension_panel_drag {
+                    let max_w = this.extension_panel_max_width(window);
+                    this.extension_panel_width = extensions::extension_panel_drag_width(
+                        start_x,
+                        start_w,
+                        f32::from(event.position.x),
+                        max_w,
+                    );
+                    cx.notify();
+                }
                 this.resize_split_to(event.position.x, cx);
             }))
             .on_drag_move(
@@ -5800,6 +5968,7 @@ impl BrowserWindow {
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
                     this.finish_sidebar_resize(cx);
+                    this.finish_extension_panel_resize(cx);
                     this.finish_split_resize(cx);
                     this.drop_tab_at(event.position, window, cx);
                 }),
@@ -5808,6 +5977,7 @@ impl BrowserWindow {
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
                     this.finish_sidebar_resize(cx);
+                    this.finish_extension_panel_resize(cx);
                     this.finish_split_resize(cx);
                     this.drop_tab_at(event.position, window, cx);
                 }),

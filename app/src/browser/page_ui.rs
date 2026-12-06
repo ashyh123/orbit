@@ -2,14 +2,17 @@
 //! the menus do to it, and the match count in the find bar. The strips above
 //! the page are in `page_requests`.
 
-use std::{cell::RefCell, path::PathBuf};
+use std::{cell::RefCell, path::PathBuf, time::Instant};
 
 use gpui::{div, prelude::*, rgba, AnyElement, ClipboardItem, Context, Div, Window, WindowHandle};
 use gpui_cef::{
     ContextTarget, Disposition, FindResult, MediaKind, MenuEntry, NativeCommand, Webview,
 };
 
-use super::{audio::AudioState, page_requests::PageRequests, site_info::SiteInfo, BrowserWindow};
+use super::{
+    audio::AudioState, hub::BrowserHub, page_requests::PageRequests, site_info::SiteInfo,
+    BrowserWindow,
+};
 use crate::{actions::*, style::*};
 
 /// How many spelling suggestions the menu offers.
@@ -47,6 +50,11 @@ pub(super) struct PageUi {
     pub(super) audio: AudioState,
     /// The site info popover, while it is open.
     pub(super) site_info: Option<(WindowHandle<SiteInfo>, gpui::Subscription)>,
+    /// The unified top-right Browser Hub popover, while it is open.
+    pub(super) hub: Option<(WindowHandle<BrowserHub>, gpui::Subscription)>,
+    /// Timestamp when the hub closed via deactivation, used to debounce
+    /// clicking `#browser-hub-button` while the popup is open.
+    pub(super) hub_closed_at: Option<Instant>,
     /// What the window is called, for the Window menu.
     title: String,
 }

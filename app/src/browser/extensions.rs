@@ -18,6 +18,10 @@ mod menus;
 mod store_page;
 mod updates;
 mod windows;
+pub(super) use windows::{
+    extension_panel_drag_width, extension_panel_max_width, PANEL_DEFAULT_WIDTH, PANEL_MAX_WIDTH,
+    PANEL_MIN_WIDTH,
+};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -39,7 +43,7 @@ use serde_json::{json, Value};
 
 use self::{
     menus::update_menus,
-    windows::{PageWindow, SidePanel},
+    windows::{PageWindow, PanelKey, SidePanel},
 };
 use super::BrowserWindow;
 use crate::{
@@ -259,10 +263,10 @@ pub(crate) struct Hub {
     /// activeTab grants. Gone once the tab leaves that site.
     active_tabs: HashMap<String, HashMap<i64, String>>,
     page_windows: Vec<PageWindow>,
-    /// By window id. A window shows one extension's panel at a time.
-    panels: HashMap<i64, SidePanel>,
+    /// By window and optional tab id. A window shows one panel at a time.
+    panels: HashMap<PanelKey, SidePanel>,
     panel_paths: HashMap<(String, Option<i64>), String>,
-    panels_off: HashSet<(String, Option<i64>)>,
+    panel_enabled: HashMap<(String, Option<i64>), bool>,
     panel_on_click: HashSet<String>,
     /// As of the last sync: reading a window's bounds takes the whole app.
     window_bounds: HashMap<i64, Bounds<Pixels>>,
@@ -824,7 +828,7 @@ impl Hub {
                     cx,
                     WebviewOptions {
                         frame_rate: 1,
-                        hidden: true,
+                        suppress_osr_frames: true,
                         initial_bounds: Some(gpui::Bounds {
                             origin: gpui::point(px(0.), px(0.)),
                             size: gpui::size(px(1.), px(1.)),
@@ -1110,7 +1114,8 @@ impl Hub {
         self.tab_icons.retain(|(owner, _), _| owner != extension);
         self.popup_pages.retain(|(owner, _), _| owner != extension);
         self.panel_paths.retain(|(owner, _), _| owner != extension);
-        self.panels_off.retain(|(owner, _)| owner != extension);
+        self.panel_enabled
+            .retain(|(owner, _), _| owner != extension);
         self.panel_on_click.remove(extension);
         self.tokens.retain(|(owner, _), _| owner != extension);
         self.later.retain(|later| later.extension != extension);
@@ -1283,7 +1288,7 @@ impl Hub {
 
     /// Drops what no longer applies to `now`'s tabs: grants for tabs that left
     /// their site, and badges and popups of tabs that closed.
-    fn prune_for_tabs(&mut self, now: &Snapshot) {
+    fn prune_for_tabs(&mut self, now: &Snapshot, cx: &mut Context<Self>) {
         let url_of = |id: i64| {
             now.tabs
                 .iter()
@@ -1296,6 +1301,17 @@ impl Hub {
             });
         }
         let live = |tab: &Option<i64>| tab.is_none_or(|tab| url_of(tab).is_some());
+        let closed_tab_panels: Vec<_> = self
+            .panels
+            .keys()
+            .filter(|key| !live(&key.tab_id))
+            .copied()
+            .collect();
+        for key in closed_tab_panels {
+            self.close_panel(key, cx);
+        }
+        self.panel_paths.retain(|(_, tab), _| live(tab));
+        self.panel_enabled.retain(|(_, tab), _| live(tab));
         self.badges.retain(|(_, tab), _| live(tab));
         self.tab_icons.retain(|(_, tab), _| {
             i64::try_from(*tab)
@@ -1503,12 +1519,12 @@ impl Hub {
             }
             "sidePanel.close" => {
                 needs("sidePanel")?;
-                self.close_panels_of(extension, cx);
+                self.close_panel_matching(extension, first, cx);
                 done(Value::Null)
             }
             "sidePanel.setOptions" => {
                 needs("sidePanel")?;
-                self.set_panel_options(extension, first)?;
+                self.set_panel_options(extension, first, cx)?;
                 done(Value::Null)
             }
             "sidePanel.setPanelBehavior" => {
@@ -1940,7 +1956,15 @@ impl Hub {
     fn send_events(&mut self, cx: &mut Context<Self>) {
         self.windows.retain(|(_, handle)| handle.read(cx).is_ok());
         let open: HashSet<i64> = self.windows.iter().map(|(id, _)| *id).collect();
-        self.panels.retain(|window, _| open.contains(window));
+        let closed_window_panels: Vec<_> = self
+            .panels
+            .keys()
+            .filter(|key| !open.contains(&key.window_id))
+            .copied()
+            .collect();
+        for key in closed_window_panels {
+            self.close_panel(key, cx);
+        }
         self.refresh_bounds(cx);
         if self.request_tab_ids(cx) {
             // Until it comes, or the core's page is up to answer.
@@ -1959,7 +1983,7 @@ impl Hub {
             return;
         }
         let events = changes(&self.seen, &now);
-        self.prune_for_tabs(&now);
+        self.prune_for_tabs(&now, cx);
         self.seen = now;
         for (name, args) in events {
             for extension in &self.extensions {
@@ -2022,8 +2046,10 @@ impl Hub {
             return;
         }
         self.grant_active_tab(extension, cx);
-        if self.panel_on_click.contains(extension) {
-            self.toggle_panel(extension, cx);
+        let active_tab = self.active_tab_id(cx);
+        if self.panel_on_click.contains(extension)
+            && self.toggle_panel_for_tab(extension, active_tab, cx)
+        {
             return;
         }
         if let Some(page) = self.popup_page(extension, cx) {
@@ -2033,22 +2059,25 @@ impl Hub {
         // Orbit has no menu of side panels, so with no popup this is the one way
         // to reach a panel. The extension still hears the click: it may open
         // the panel itself, which changes nothing.
-        if self.panel_path(extension, None).is_some() {
-            self.toggle_panel(extension, cx);
+        if self.panel_path(extension, active_tab).is_some() {
+            self.toggle_panel_for_tab(extension, active_tab, cx);
         }
-        let tab = self.active_tab_for(extension, cx);
-        self.send_event(extension, "action.onClicked", json!([tab]), cx);
+        if let Some(args) = action_clicked_args(self.active_tab_for(extension, cx)) {
+            self.send_event(extension, "action.onClicked", args, cx);
+        } else {
+            self.request_tab_ids(cx);
+        }
     }
 
     /// The active tab, the way this extension is allowed to have it.
-    fn active_tab_for(&self, extension: &str, cx: &App) -> Value {
+    fn active_tab_for(&self, extension: &str, cx: &App) -> Option<Value> {
         let tab = self.active_tab_id(cx).and_then(|id| {
             self.snapshot(cx)
                 .tabs
                 .into_iter()
                 .find(|tab| tab["id"] == id)
         });
-        tab.map_or(Value::Null, |tab| self.tab_seen_by(extension, tab))
+        tab.map(|tab| self.tab_seen_by(extension, tab))
     }
 
     /// Top left, for popups an extension asks for itself.
@@ -3544,6 +3573,21 @@ impl BrowserWindow {
     }
 }
 
+/// Argument list for `action.onClicked(tab)`, omitted when no active tab exists.
+fn action_clicked_args(tab: Option<Value>) -> Option<Value> {
+    tab.map(|tab| json!([tab]))
+}
+
+/// Argument list for events with an optional trailing `tab?` parameter, omitting
+/// the second element when `tab` is `None` so JS listeners see `undefined` rather
+/// than `null`.
+fn optional_tab_event_args(first: Value, tab: Option<Value>) -> Value {
+    match tab {
+        Some(tab) => json!([first, tab]),
+        None => json!([first]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3762,5 +3806,27 @@ mod tests {
         );
         assert_eq!(non_finite.origin, None);
         assert_eq!(non_finite.size, None);
+    }
+
+    #[test]
+    fn action_clicked_args_omits_missing_tab_and_wraps_present_tab() {
+        assert_eq!(action_clicked_args(None), None);
+        let tab = json!({ "id": 42, "windowId": 1 });
+        assert_eq!(action_clicked_args(Some(tab.clone())), Some(json!([tab])));
+    }
+
+    #[test]
+    fn optional_tab_event_args_omits_tab_when_none_and_includes_when_some() {
+        let first = json!("open-panel");
+        assert_eq!(
+            optional_tab_event_args(first.clone(), None),
+            json!(["open-panel"])
+        );
+
+        let tab = json!({ "id": 7, "windowId": 2 });
+        assert_eq!(
+            optional_tab_event_args(first, Some(tab.clone())),
+            json!(["open-panel", tab])
+        );
     }
 }

@@ -530,13 +530,14 @@
 
   if (sidePanel) {
     api(sidePanel, 'open', (options = {}) => call('sidePanel.open', [options]));
-    api(sidePanel, 'close', () => call('sidePanel.close', []));
+    api(sidePanel, 'close', (options = {}) => call('sidePanel.close', [options]));
     // Chromium holds these too and gives them back, but never acts on them.
     for (const name of ['setOptions', 'setPanelBehavior']) {
       const native = sidePanel[name]?.bind(sidePanel);
       api(sidePanel, name, async (options = {}) => {
+        const synced = call(`sidePanel.${name}`, [options]);
         await native?.(options);
-        await call(`sidePanel.${name}`, [options]);
+        await synced;
       });
     }
     event(sidePanel, 'onOpened', 'sidePanel.onOpened');

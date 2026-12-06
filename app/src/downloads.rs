@@ -232,6 +232,31 @@ impl List {
         self.items.iter().map(|i| i.key).max()
     }
 
+    /// Active downloads for this window kind, newest first, followed by up to
+    /// `limit` finished/failed downloads for the same window kind.
+    pub fn recent_for_window(&self, private: bool, limit: usize) -> Vec<&Item> {
+        let mut active: Vec<&Item> = self
+            .items
+            .iter()
+            .filter(|item| item.private == private && item.is_active())
+            .collect();
+        let finished = self
+            .items
+            .iter()
+            .filter(|item| item.private == private && !item.is_active())
+            .take(limit);
+        active.extend(finished);
+        active
+    }
+
+    /// Number of active downloads (in progress or paused) matching `private`.
+    pub fn active_for_window(&self, private: bool) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.private == private && item.is_active())
+            .count()
+    }
+
     /// What the sidebar shows: what is running, and what just finished.
     /// A private window sees only private downloads, and the others the rest.
     pub fn in_sidebar(&self, now: Instant, private: bool) -> impl Iterator<Item = &Item> {
@@ -686,5 +711,50 @@ mod tests {
         assert_eq!(list.max_key(), Some(1));
         assert_eq!(state_name(list.items()[0].state), "complete");
         assert_eq!(state_name(list.items()[1].state), "active");
+    }
+
+    #[test]
+    fn recent_for_window_keeps_active_first_and_isolates_private() {
+        let mut list = List::default();
+        let now = Instant::now();
+
+        let mut u1 = update(1, 200, DownloadState::Complete);
+        u1.path = "/Users/me/Downloads/done-1.zip".into();
+        list.apply(u1, now);
+
+        let mut u2 = update(2, 200, DownloadState::Complete);
+        u2.path = "/Users/me/Downloads/done-2.zip".into();
+        list.apply(u2, now);
+
+        let mut u3 = update(3, 50, DownloadState::InProgress);
+        u3.path = "/Users/me/Downloads/active.zip".into();
+        list.apply(u3, now);
+
+        let mut u4 = update(4, 200, DownloadState::Complete);
+        u4.path = "/Users/me/Downloads/private-done.zip".into();
+        u4.private = true;
+        list.apply(u4, now);
+
+        let mut u5 = update(5, 30, DownloadState::Paused);
+        u5.path = "/Users/me/Downloads/private-active.zip".into();
+        u5.private = true;
+        list.apply(u5, now);
+
+        assert_eq!(list.active_for_window(false), 1);
+        assert_eq!(list.active_for_window(true), 1);
+
+        let normal: Vec<_> = list
+            .recent_for_window(false, 1)
+            .into_iter()
+            .map(Item::name)
+            .collect();
+        assert_eq!(normal, ["active.zip", "done-2.zip"]);
+
+        let private: Vec<_> = list
+            .recent_for_window(true, 10)
+            .into_iter()
+            .map(Item::name)
+            .collect();
+        assert_eq!(private, ["private-active.zip", "private-done.zip"]);
     }
 }

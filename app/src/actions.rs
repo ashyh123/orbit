@@ -5,7 +5,7 @@
 //! gpui matches key bindings before the focused element sees the key, so these
 //! work while a web page has focus and never reach the page.
 
-use gpui::{Action, App, KeyBinding, Menu, MenuItem, OsAction, actions};
+use gpui::{actions, Action, App, KeyBinding, Menu, MenuItem, OsAction};
 
 actions!(
     orbit_browser,

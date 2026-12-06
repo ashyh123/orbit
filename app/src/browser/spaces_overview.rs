@@ -144,6 +144,7 @@ impl BrowserWindow {
             "active_tab_url": active_tab_url,
             "spaces_overview": self.spaces_overview,
             "overview_opening": self.overview_opening,
+            "hub_open": self.is_hub_open(),
             "split_pane_count": split_pane_count,
             "spaces": spaces,
         })

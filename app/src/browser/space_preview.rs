@@ -277,20 +277,22 @@ impl BrowserWindow {
     /// JPEG (persisted to disk for persistent spaces, or stored in
     /// `ephemeral_space_preview_jpegs` for ephemeral spaces). Decodes into
     /// `space_previews` only when Spaces Overview is open or opening.
+    ///
+    /// Returns the synchronous time spent on the UI thread in milliseconds.
     pub(super) fn capture_active_space_preview(
         &mut self,
         space_id: u64,
         force: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> f64 {
         let Some(tab) = self.active_tab() else {
-            return;
+            return 0.0;
         };
         if tab.crashed.is_some() {
-            return;
+            return 0.0;
         }
         let Some(webview) = tab.webview.clone() else {
-            return;
+            return 0.0;
         };
         let url = tab.url(cx);
         if !force
@@ -299,11 +301,15 @@ impl BrowserWindow {
                 .get(&space_id)
                 .is_some_and(|(prev_url, at)| prev_url == &url && at.elapsed() < RECAPTURE_COOLDOWN)
         {
-            return;
+            return 0.0;
         }
+        let start = Instant::now();
+        let span = gpui_cef::perf::SignpostSpan::begin("space_preview");
         let private = self.is_private() || !self.space_should_persist(space_id);
+        let osr_captured;
 
         if let Some(handle) = webview.read(cx).capture_osr_frame() {
+            osr_captured = true;
             self.preview_captured_at
                 .insert(space_id, (url, Instant::now()));
             cx.spawn(async move |this, cx| {
@@ -333,35 +339,49 @@ impl BrowserWindow {
                 }
             })
             .detach();
-            return;
+        } else {
+            osr_captured = false;
+            if let Some(target_id) = webview.read(cx).target_id() {
+                self.preview_captured_at
+                    .insert(space_id, (url, Instant::now()));
+                cx.spawn(async move |this, cx| {
+                    let captured = cx
+                        .background_executor()
+                        .spawn(async move { capture_target_to_jpeg(&target_id, space_id, private) })
+                        .await;
+                    if let Some(jpeg_bytes) = captured {
+                        this.update(cx, |this, cx| {
+                            if private {
+                                this.ephemeral_space_preview_jpegs
+                                    .insert(space_id, jpeg_bytes.clone());
+                            }
+                            if this.spaces_overview || this.overview_opening {
+                                if let Some(img) = decode_disk_preview(&jpeg_bytes) {
+                                    this.set_space_preview(space_id, img, cx);
+                                    cx.notify();
+                                }
+                            }
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
+            }
         }
 
-        if let Some(target_id) = webview.read(cx).target_id() {
-            self.preview_captured_at
-                .insert(space_id, (url, Instant::now()));
-            cx.spawn(async move |this, cx| {
-                let captured = cx
-                    .background_executor()
-                    .spawn(async move { capture_target_to_jpeg(&target_id, space_id, private) })
-                    .await;
-                if let Some(jpeg_bytes) = captured {
-                    this.update(cx, |this, cx| {
-                        if private {
-                            this.ephemeral_space_preview_jpegs
-                                .insert(space_id, jpeg_bytes.clone());
-                        }
-                        if this.spaces_overview || this.overview_opening {
-                            if let Some(img) = decode_disk_preview(&jpeg_bytes) {
-                                this.set_space_preview(space_id, img, cx);
-                                cx.notify();
-                            }
-                        }
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+        let sync_ms = start.elapsed().as_secs_f64() * 1000.0;
+        span.finish(&format!("osr={osr_captured} sync={sync_ms:.1}ms"));
+        if gpui_cef::perf::jsonl_enabled() {
+            gpui_cef::perf::record_event(
+                "space_preview",
+                serde_json::json!({
+                    "space_id": space_id,
+                    "osr_captured": osr_captured,
+                    "sync_ms": sync_ms,
+                }),
+            );
         }
+        sync_ms
     }
 
     /// Toggles the Spaces Overview Gallery, capturing a fresh preview of the
@@ -379,6 +399,7 @@ impl BrowserWindow {
         if self.overview_opening {
             return;
         }
+        self.close_hub(cx);
         // Snapshot any background ephemeral Agent Spaces into memory (zero-copy
         // OSR IOSurface, never written to disk) so Spaces Overview shows live
         // previews for them immediately.

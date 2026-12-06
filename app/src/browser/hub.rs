@@ -8,17 +8,16 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, EventEmitter, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, Role, SharedString, Stateful, Subscription, Task, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, prelude::*, px,
-    relative, rgb, rgba,
+    div, prelude::*, px, relative, rgb, rgba, AnyElement, App, Context, Div, ElementId,
+    EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, SharedString, Stateful,
+    Subscription, Task, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions,
 };
 use gpui_cef::{DownloadAction, DownloadState, Zoom};
 
 use super::{
-    BrowserWindow, SIDEBAR_PAD_X,
     agent::{self, AGENT_AURORA_A, AGENT_WAIT},
-    close_overlay,
+    close_overlay, BrowserWindow, SIDEBAR_PAD_X,
 };
 use crate::{
     agent::audit::{self, ActivityEntry},
@@ -362,6 +361,7 @@ impl HubSnapshot {
 
 pub(super) struct BrowserHub {
     browser: WeakEntity<BrowserWindow>,
+    initial_snap: Option<HubSnapshot>,
     active_tab: HubTab,
     activity_filter: ActivityFilter,
     last_activity_seq: u64,
@@ -377,6 +377,7 @@ impl BrowserHub {
     fn new(
         browser: gpui::Entity<BrowserWindow>,
         initial_tab: HubTab,
+        initial_snap: HubSnapshot,
         cx: &mut Context<Self>,
     ) -> Self {
         let downloads = Downloads::global(cx);
@@ -384,6 +385,7 @@ impl BrowserHub {
         let sub_browser = cx.observe(&browser, |_, _, cx| cx.notify());
         let mut hub = Self {
             browser: browser.downgrade(),
+            initial_snap: Some(initial_snap),
             active_tab: initial_tab,
             activity_filter: ActivityFilter::All,
             last_activity_seq: audit::activity_seq(),
@@ -405,28 +407,26 @@ impl BrowserHub {
             return;
         }
         self.last_activity_seq = audit::activity_seq();
-        let task = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(HUB_ACTIVITY_POLL_INTERVAL)
-                    .await;
-                let seq = audit::activity_seq();
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        if this.active_tab != HubTab::Agents {
-                            this._poll_task = None;
-                            return false;
-                        }
-                        if seq != this.last_activity_seq {
-                            this.last_activity_seq = seq;
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
+        let task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(HUB_ACTIVITY_POLL_INTERVAL)
+                .await;
+            let seq = audit::activity_seq();
+            let keep_going = this
+                .update(cx, |this, cx| {
+                    if this.active_tab != HubTab::Agents {
+                        this._poll_task = None;
+                        return false;
+                    }
+                    if seq != this.last_activity_seq {
+                        this.last_activity_seq = seq;
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
             }
         });
         self._poll_task = Some(task);
@@ -436,19 +436,25 @@ impl BrowserHub {
         window.focus(&self.focus, cx);
         let sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                this.finish(true, cx);
+                this.finish(true, window, cx);
             }
         });
         self._subscriptions.push(sub);
     }
 
-    fn finish(&mut self, deactivated: bool, cx: &mut Context<Self>) {
+    fn finish(&mut self, deactivated: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if !std::mem::replace(&mut self.done, true) {
             cx.emit(HubEvent::Dismissed { deactivated });
         }
     }
 
-    fn trigger(&mut self, action: HubAction, close: bool, cx: &mut Context<Self>) {
+    fn trigger(
+        &mut self,
+        action: HubAction,
+        close: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if close {
             if !std::mem::replace(&mut self.done, true) {
                 cx.emit(HubEvent::Action {
@@ -534,8 +540,8 @@ impl BrowserHub {
                             .px(px(8.))
                             .h(px(26.))
                             .gap(px(5.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger(HubAction::OpenGoogleAccount, true, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger(HubAction::OpenGoogleAccount, true, window, cx);
                             }))
                             .child(icon("brand-google", rgba(colors().text)))
                             .child(
@@ -551,8 +557,8 @@ impl BrowserHub {
                             pill_button("hub-header-edit-space", "Edit Space & Profile")
                                 .size(px(26.))
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger(HubAction::EditCurrentSpace, true, cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.trigger(HubAction::EditCurrentSpace, true, window, cx);
                                 }))
                                 .child(icon("adjustments-horizontal", rgba(colors().text_dim))),
                         )
@@ -710,8 +716,8 @@ impl BrowserHub {
                             }))
                             .child(
                                 small_action("hub-zoom-out", "Zoom Out", snap.has_page)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger(HubAction::ZoomOut, false, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger(HubAction::ZoomOut, false, window, cx);
                                     }))
                                     .child(icon("minus", rgba(colors().text_dim))),
                             )
@@ -736,16 +742,21 @@ impl BrowserHub {
                                     .when(snap.has_page, |el| {
                                         el.cursor_pointer()
                                             .hover(|s| s.bg(rgba(colors().glass_hover)))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.trigger(HubAction::ZoomReset, false, cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.trigger(
+                                                    HubAction::ZoomReset,
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
                                             }))
                                     })
                                     .child(SharedString::from(snap.zoom_percent.clone())),
                             )
                             .child(
                                 small_action("hub-zoom-in", "Zoom In", snap.has_page)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger(HubAction::ZoomIn, false, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger(HubAction::ZoomIn, false, window, cx);
                                     }))
                                     .child(icon("plus", rgba(colors().text_dim))),
                             ),
@@ -757,8 +768,8 @@ impl BrowserHub {
                             snap.adblock_enabled,
                             true,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger(HubAction::ToggleSpaceAdblock, false, cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.trigger(HubAction::ToggleSpaceAdblock, false, window, cx);
                         }))
                         .child(div().size(px(6.)).rounded_full().bg(rgba(
                             if snap.adblock_enabled {
@@ -779,8 +790,8 @@ impl BrowserHub {
                         chip_button("hub-split-view", "Split View", snap.split_active, true)
                             .flex_1()
                             .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger(HubAction::ToggleSplitView, true, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger(HubAction::ToggleSplitView, true, window, cx);
                             }))
                             .child(icon("layout-columns", rgba(colors().text_dim)))
                             .child("Split"),
@@ -790,8 +801,8 @@ impl BrowserHub {
                             .flex_1()
                             .justify_center()
                             .when(snap.can_reader, |el| {
-                                el.on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger(HubAction::StartReaderMode, true, cx);
+                                el.on_click(cx.listener(|this, _, window, cx| {
+                                    this.trigger(HubAction::StartReaderMode, true, window, cx);
                                 }))
                             })
                             .child(icon("book", rgba(colors().text_dim)))
@@ -802,8 +813,8 @@ impl BrowserHub {
                             .flex_1()
                             .justify_center()
                             .when(snap.has_page, |el| {
-                                el.on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger(HubAction::OpenSiteInfo, true, cx);
+                                el.on_click(cx.listener(|this, _, window, cx| {
+                                    this.trigger(HubAction::OpenSiteInfo, true, window, cx);
                                 }))
                             })
                             .child(icon(
@@ -835,8 +846,8 @@ impl BrowserHub {
                 .w_full()
                 .justify_center()
                 .when(snap.has_page && !snap.is_private, |el| {
-                    el.on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger(HubAction::PinContextForAgent, true, cx);
+                    el.on_click(cx.listener(|this, _, window, cx| {
+                        this.trigger(HubAction::PinContextForAgent, true, window, cx);
                     }))
                 })
                 .child(icon(
@@ -886,8 +897,13 @@ impl BrowserHub {
                                     },
                                 )))
                                 .child(link_text("hub-spaces-overview", "Overview").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.trigger(HubAction::OpenSpacesOverview, true, cx);
+                                    cx.listener(|this, _, window, cx| {
+                                        this.trigger(
+                                            HubAction::OpenSpacesOverview,
+                                            true,
+                                            window,
+                                            cx,
+                                        );
                                     }),
                                 )),
                         ),
@@ -991,69 +1007,70 @@ impl BrowserHub {
             "Ready".to_string()
         };
 
-        let agent_strip =
-            section_card().child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(rgba(
-                                if snap.agents_enabled {
-                                    AGENT_AURORA_A
-                                } else {
-                                    colors().text_faint
-                                },
-                            )))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgba(colors().text))
-                                    .child("Agent Bridge"),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgba(colors().text_faint))
-                                    .child(SharedString::from(agent_status)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(4.))
-                            .when(snap.agents_enabled, |row| {
-                                row.child(
-                                    chip_button(
-                                        "hub-agent-quiet",
-                                        "Toggle Quiet Mode",
-                                        snap.agents_quiet,
-                                        true,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger(HubAction::ToggleAgentsQuiet, false, cx);
-                                    }))
-                                    .child("Quiet"),
+        let agent_strip = section_card().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(rgba(
+                            if snap.agents_enabled {
+                                AGENT_AURORA_A
+                            } else {
+                                colors().text_faint
+                            },
+                        )))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgba(colors().text))
+                                .child("Agent Bridge"),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgba(colors().text_faint))
+                                .child(SharedString::from(agent_status)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.))
+                        .when(snap.agents_enabled, |row| {
+                            row.child(
+                                chip_button(
+                                    "hub-agent-quiet",
+                                    "Toggle Quiet Mode",
+                                    snap.agents_quiet,
+                                    true,
                                 )
-                            })
-                            .child(link_text("hub-agent-configure", "Config").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger(HubAction::OpenAgentsSettings, true, cx);
-                                }),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.trigger(HubAction::ToggleAgentsQuiet, false, window, cx);
+                                }))
+                                .child("Quiet"),
+                            )
+                        })
+                        .child(
+                            link_text("hub-agent-configure", "Config").on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.trigger(HubAction::OpenAgentsSettings, true, window, cx);
+                                },
                             )),
-                    ),
-            );
+                        ),
+                ),
+        );
 
         div()
             .flex()
@@ -1088,8 +1105,8 @@ impl BrowserHub {
                             chip_button("hub-new-space", "New Space", false, true)
                                 .flex_1()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger(HubAction::NewSpace, true, cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.trigger(HubAction::NewSpace, true, window, cx);
                                 }))
                                 .child(icon("plus", rgba(colors().text_dim)))
                                 .child("New Space"),
@@ -1098,8 +1115,8 @@ impl BrowserHub {
                             chip_button("hub-edit-space", "Edit Space", false, true)
                                 .flex_1()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger(HubAction::EditCurrentSpace, true, cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.trigger(HubAction::EditCurrentSpace, true, window, cx);
                                 }))
                                 .child(icon("pencil", rgba(colors().text_dim)))
                                 .child("Edit"),
@@ -1109,8 +1126,8 @@ impl BrowserHub {
                         chip_button("hub-all-overview", "Spaces Overview", false, true)
                             .flex_1()
                             .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger(HubAction::OpenSpacesOverview, true, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger(HubAction::OpenSpacesOverview, true, window, cx);
                             }))
                             .child("Overview"),
                     ),
@@ -1250,10 +1267,11 @@ impl BrowserHub {
                                         chip_button("hub-agent-view", "View Space", false, true)
                                             .id(("hub-agent-view", space_id))
                                             .h(px(22.))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.trigger(
                                                     HubAction::SwitchSpace(space_index),
                                                     true,
+                                                    window,
                                                     cx,
                                                 );
                                             }))
@@ -1268,10 +1286,11 @@ impl BrowserHub {
                                         )
                                         .id(("hub-agent-pip", space_id))
                                         .h(px(22.))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             this.trigger(
                                                 HubAction::ToggleAgentPip(space_id),
                                                 true,
+                                                window,
                                                 cx,
                                             );
                                         }))
@@ -1287,10 +1306,11 @@ impl BrowserHub {
                                             )
                                             .id(("hub-agent-pause", space_id))
                                             .h(px(22.))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.trigger(
                                                     HubAction::ToggleAgentPause(space_id),
                                                     false,
+                                                    window,
                                                     cx,
                                                 );
                                             }))
@@ -1301,10 +1321,11 @@ impl BrowserHub {
                                         chip_button("hub-agent-stop", "Stop Agent", false, true)
                                             .id(("hub-agent-stop", space_id))
                                             .h(px(22.))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.trigger(
                                                     HubAction::StopAgentSpace(space_id),
                                                     false,
+                                                    window,
                                                     cx,
                                                 );
                                             }))
@@ -1357,8 +1378,8 @@ impl BrowserHub {
                 chip_button("hub-act-clear", "Clear", false, !entries.is_empty())
                     .h(px(22.))
                     .when(!entries.is_empty(), |btn| {
-                        btn.on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger(HubAction::ClearAgentActivity, false, cx);
+                        btn.on_click(cx.listener(|this, _, window, cx| {
+                            this.trigger(HubAction::ClearAgentActivity, false, window, cx);
                         }))
                     })
                     .child("Clear"),
@@ -1506,8 +1527,8 @@ impl BrowserHub {
                     .gap(px(6.))
                     .child(if has_finished {
                         chip_button("hub-clear-downloads", "Clear Finished", false, true)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger(HubAction::ClearFinishedDownloads, false, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger(HubAction::ClearFinishedDownloads, false, window, cx);
                             }))
                             .child("Clear Finished")
                             .into_any_element()
@@ -1516,8 +1537,8 @@ impl BrowserHub {
                     })
                     .child(
                         chip_button("hub-open-downloads", "All Downloads", false, true)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger(HubAction::OpenDownloadsPage, true, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger(HubAction::OpenDownloadsPage, true, window, cx);
                             }))
                             .child("All Downloads ⌘⇧J"),
                     ),
@@ -1553,8 +1574,8 @@ impl BrowserHub {
             .cursor_pointer()
             .when(space.is_active, |el| el.bg(rgba(pill_active_bg())))
             .hover(|s| s.bg(rgba(colors().glass_hover)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.trigger(HubAction::SwitchSpace(index), true, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.trigger(HubAction::SwitchSpace(index), true, window, cx);
             }))
             .child(
                 div()
@@ -1669,9 +1690,9 @@ impl BrowserHub {
                     label,
                     true,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.trigger(HubAction::ControlDownload(key, action), false, cx);
+                    this.trigger(HubAction::ControlDownload(key, action), false, window, cx);
                 }))
                 .child(icon(icon_name, rgba(colors().text_dim)))
                 .into_any_element(),
@@ -1680,11 +1701,12 @@ impl BrowserHub {
                     "Cancel Download",
                     true,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.trigger(
                         HubAction::ControlDownload(key, DownloadAction::Cancel),
                         false,
+                        window,
                         cx,
                     );
                 }))
@@ -1692,19 +1714,17 @@ impl BrowserHub {
                 .into_any_element(),
             ]
         } else {
-            vec![
-                small_action(
-                    ElementId::NamedInteger("hub-dl-reveal".into(), key),
-                    "Show in Finder",
-                    true,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.trigger(HubAction::RevealDownload(key), false, cx);
-                }))
-                .child(icon("folder", rgba(colors().text_dim)))
-                .into_any_element(),
-            ]
+            vec![small_action(
+                ElementId::NamedInteger("hub-dl-reveal".into(), key),
+                "Show in Finder",
+                true,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.trigger(HubAction::RevealDownload(key), false, window, cx);
+            }))
+            .child(icon("folder", rgba(colors().text_dim)))
+            .into_any_element()]
         };
 
         div()
@@ -1803,8 +1823,8 @@ impl BrowserHub {
                             .border_color(rgba(ring_active()))
                     })
                     .active(|s| s.bg(rgba(colors().glass_active)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.trigger(action.clone(), true, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.trigger(action.clone(), true, window, cx);
                     }))
             })
             .when(!enabled, |el| el.opacity(0.45))
@@ -1859,8 +1879,8 @@ impl BrowserHub {
                     s.bg(rgba(colors().glass_hover))
                         .text_color(rgba(colors().text))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.trigger(action.clone(), close, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.trigger(action.clone(), close, window, cx);
                 }))
                 .child(icon(icon_name, rgba(colors().text_dim)))
                 .child(label)
@@ -1907,10 +1927,14 @@ impl BrowserHub {
 
 impl Render for BrowserHub {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(browser) = self.browser.upgrade() else {
-            return div().size_full().into_any_element();
+        let snap = if let Some(initial) = self.initial_snap.take() {
+            initial
+        } else {
+            let Some(browser) = self.browser.upgrade() else {
+                return div().size_full().into_any_element();
+            };
+            HubSnapshot::from_window(browser.read(cx), cx)
         };
-        let snap = HubSnapshot::from_window(browser.read(cx), cx);
         let (active_downloads, recent_downloads): (usize, Vec<DownloadItem>) = {
             let downloads_entity = Downloads::global(cx);
             let downloads_guard = downloads_entity.read(cx);
@@ -1978,14 +2002,14 @@ impl Render for BrowserHub {
             .relative()
             .size_full()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    this.finish(false, cx);
+                    this.finish(false, window, cx);
                 }
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish(false, cx)),
+                cx.listener(|this, _, window, cx| this.finish(false, window, cx)),
             )
             .child(panel)
             .into_any_element()
@@ -2186,6 +2210,7 @@ impl BrowserWindow {
     }
 
     pub(super) fn toggle_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        log::debug!("hub: toggle_hub (open={})", self.is_hub_open());
         if self.is_hub_open() {
             self.close_hub(cx);
             window.activate_window();
@@ -2223,8 +2248,9 @@ impl BrowserWindow {
         if self.spaces_overview || self.overview_opening {
             self.close_spaces_overview(window, cx);
         }
+        let initial_snap = HubSnapshot::from_window(self, cx);
         let browser_entity = cx.entity();
-        let hub = cx.new(|cx| BrowserHub::new(browser_entity, initial_tab, cx));
+        let hub = cx.new(|cx| BrowserHub::new(browser_entity, initial_tab, initial_snap, cx));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(window.bounds())),
             titlebar: None,
@@ -2258,6 +2284,7 @@ impl BrowserWindow {
                             window.activate_window();
                             this.focus_page(window, cx);
                         }
+                        cx.notify();
                     }
                     HubEvent::Action { action, close } => {
                         let action = action.clone();

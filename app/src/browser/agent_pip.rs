@@ -10,15 +10,15 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, Context, FontWeight, ImageSource, MouseButton,
-    RenderImage, Role, SharedString, Subscription, Task, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point,
-    prelude::*, px, rgba, size,
+    div, point, prelude::*, px, rgba, size, Animation, AnimationExt, AnyElement, Bounds, Context,
+    FontWeight, ImageSource, MouseButton, RenderImage, Role, SharedString, Subscription, Task,
+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions,
 };
 
 use super::{
-    BrowserWindow, Space,
     agent::{AGENT_AURORA_A, AGENT_WAIT},
+    BrowserWindow, Space,
 };
 use crate::style::{colors, floating_glass, icon, rail_bg, window_drag_handle};
 
@@ -110,15 +110,13 @@ impl AgentPipWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&browser, |_, _, cx| cx.notify());
-        let refresh = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(PIP_REFRESH_INTERVAL).await;
-                let keep_going = this
-                    .update_in(cx, |pip, window, cx| pip.tick(window, cx))
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
+        let refresh = cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(PIP_REFRESH_INTERVAL).await;
+            let keep_going = this
+                .update_in(cx, |pip, window, cx| pip.tick(window, cx))
+                .unwrap_or(false);
+            if !keep_going {
+                break;
             }
         });
         let mut pip = Self {

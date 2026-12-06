@@ -162,11 +162,13 @@ const STORE_DOWNLOAD: &str = "https://clients2.google.com/service/update2/crx?re
 pub const UBLOCK_LITE: &str = "ddkjiahejlhfcafbddmgiahcphecmpfh";
 /// Which pinned extensions show beside the address, by folder.
 const PINS_FILE: &str = "pins.json";
-/// Password managers' helper apps, under the names their extensions ask for.
-const NATIVE_HOSTS: [&str; 3] = [
+/// Password managers' and desktop companion apps' (e.g. Codex) helper apps,
+/// under the names their extensions ask for.
+const NATIVE_HOSTS: [&str; 4] = [
     "com.1password.1password",
     "com.1password.1password7",
     "com.8bit.bitwarden",
+    "com.openai.codexextension",
 ];
 /// Where those helpers register themselves: they know the big browsers, not
 /// Orbit, which looks only in `NativeMessagingHosts` in its own profile.
@@ -2078,6 +2080,8 @@ mod tests {
         fs::create_dir_all(&chrome).unwrap();
         let host = r#"{"name":"com.8bit.bitwarden","path":"/Applications/x"}"#;
         fs::write(chrome.join("com.8bit.bitwarden.json"), host).unwrap();
+        let codex = r#"{"name":"com.openai.codexextension","path":"/Applications/Codex.app"}"#;
+        fs::write(chrome.join("com.openai.codexextension.json"), codex).unwrap();
         fs::write(
             chrome.join("com.1password.1password.json"),
             r#"{"name":"other"}"#,
@@ -2092,6 +2096,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(target.join("com.8bit.bitwarden.json")).unwrap(),
             host
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("com.openai.codexextension.json")).unwrap(),
+            codex
         );
         assert!(!target.join("com.1password.1password.json").exists());
         assert!(!target.join("com.example.other.json").exists());

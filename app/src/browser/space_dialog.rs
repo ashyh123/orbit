@@ -1569,7 +1569,10 @@ impl Render for SpaceDialog {
             if out < 1. {
                 window.request_animation_frame();
             } else if !std::mem::replace(&mut self.gone, true) {
-                window.defer(cx, |window, _| window.remove_window());
+                cx.spawn_in(window, async move |_, cx| {
+                    let _ = cx.update(|window, _| window.remove_window());
+                })
+                .detach();
             }
         }
         // A color just chosen comes in over the one before it.
@@ -2224,7 +2227,9 @@ impl BrowserWindow {
                 self.set_space_theme(draft.theme.clone(), cx);
             } else {
                 self.spaces[index].theme = draft.theme.clone();
-                self.space_switch = None;
+                if self.space_switch.is_some() {
+                    self.finish_space_switch(true);
+                }
             }
         }
         if settled {
@@ -2240,19 +2245,10 @@ impl BrowserWindow {
         let Some(open) = self.space_dialog.take() else {
             return;
         };
-        let window = open.window;
-        cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs_f32(LEAVE + 0.3))
-                .await;
-            cx.update(|cx| {
-                let handle: gpui::AnyWindowHandle = window.into();
-                if cx.windows().contains(&handle) {
-                    close_overlay(handle, cx);
-                }
-            });
-        })
-        .detach();
+        let handle: gpui::AnyWindowHandle = open.window.into();
+        if cx.windows().contains(&handle) {
+            close_overlay(handle, cx);
+        }
     }
 
     /// Closes the dialog there and then, with nothing asked of it: the

@@ -937,7 +937,7 @@ impl BrowserWindow {
     }
 
     /// Asks the page in this tab for its article.
-    fn start_reader(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_reader(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
             return;
         };

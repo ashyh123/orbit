@@ -381,6 +381,22 @@ pub fn set_sidebar_width(width: f32) {
     });
 }
 
+pub fn extension_panel_width() -> Option<f32> {
+    read()
+        .get("extension_panel_width")?
+        .as_f64()
+        .map(|width| width as f32)
+}
+
+pub fn set_extension_panel_width(width: f32) {
+    edit("the extension panel width", |prefs| {
+        prefs.insert(
+            "extension_panel_width".into(),
+            Value::from(width.round() as f64),
+        );
+    });
+}
+
 /// Whether links from other apps open in a little window rather than a tab.
 pub fn little_links() -> bool {
     read()
@@ -1362,6 +1378,11 @@ mod tests {
         put_spaces(&mut prefs, &spaces, current);
         assert_eq!(prefs["from_the_future"], json!({ "a": 1 }));
         assert_eq!(prefs["sidebar_width"], json!(240));
+        prefs.insert(
+            "extension_panel_width".into(),
+            Value::from(420.4_f32.round() as f64),
+        );
+        assert_eq!(prefs["extension_panel_width"], json!(420.0));
         let saved = prefs["spaces"].as_array().unwrap();
         assert_eq!(saved[0]["name"], "Job");
         assert_eq!(saved[0]["glyph"], "star");

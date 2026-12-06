@@ -105,8 +105,18 @@ fn panic_message(info: &PanicHookInfo) -> String {
 }
 
 fn write_log(dir: &Path, name: &str, report: &str) -> std::io::Result<()> {
+    use std::io::Write;
     fs::create_dir_all(dir)?;
-    fs::write(dir.join(name), report)?;
+    let path = dir.join(name);
+    let existed = path.exists();
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    if existed {
+        writeln!(file, "\n---")?;
+    }
+    file.write_all(report.as_bytes())?;
     fs::write(dir.join(UNREPORTED), name)
 }
 
@@ -736,5 +746,18 @@ mod tests {
             pick_system_report([("orbit-browser-x.ips".to_string(), week)]),
             None
         );
+    }
+
+    #[test]
+    fn same_second_panics_append_instead_of_overwriting() {
+        let dir = std::env::temp_dir().join(format!("orbit-crash-append-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_log(&dir, "panic-same.log", "first panic\n").unwrap();
+        write_log(&dir, "panic-same.log", "second panic\n").unwrap();
+        let body = fs::read_to_string(dir.join("panic-same.log")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(body.contains("first panic"));
+        assert!(body.contains("second panic"));
+        assert!(body.contains("---"));
     }
 }

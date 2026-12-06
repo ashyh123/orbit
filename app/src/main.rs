@@ -436,7 +436,11 @@ fn launch(cef: &Runtime, arrivals: &Arrivals, cx: &mut App) {
         })
         .collect();
     cx.activate(true);
-    window_chrome::tell_the_screen_now();
+    cx.foreground_executor()
+        .spawn(async {
+            window_chrome::tell_the_screen_now();
+        })
+        .detach();
     startup_mark("windows opened ahead");
     let Some(frame_of) = first.ahead.iter().flatten().next().copied() else {
         finish_launch(cef, Some(first), arrivals, false, cx);
@@ -640,6 +644,12 @@ fn main() {
 
     logging::init();
     dev::warn_if_ignored();
+    gpui_cef::perf::set_stall_warnings_enabled(crate::dev::hooks_allowed());
+    if let Some(path) = crate::dev::var_os("ORBIT_DEV_PERF_LOG") {
+        if let Err(error) = gpui_cef::perf::enable_jsonl_log(path.into()) {
+            log::warn!("could not open ORBIT_DEV_PERF_LOG: {error}");
+        }
+    }
     startup_mark("main");
     prefs::keep_main_profile_default();
 
