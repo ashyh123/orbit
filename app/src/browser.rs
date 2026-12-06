@@ -857,6 +857,8 @@ pub struct BrowserWindow {
     pub(in crate::browser) extension_panel_width: f32,
     /// While the extension panel's left edge is being dragged: `(start_x, start_width)`.
     pub(in crate::browser) extension_panel_drag: Option<(f32, f32)>,
+    /// Whether the right-side extension panel is temporarily collapsed to a slim rail.
+    pub(in crate::browser) extension_panel_collapsed: bool,
     /// The tab being dragged in the sidebar, shown faded in its new place.
     dragging_tab: Option<u64>,
     /// How far the sidebar is out, moving: kept open or peeking.
@@ -1011,6 +1013,7 @@ impl BrowserWindow {
                 .unwrap_or(extensions::PANEL_DEFAULT_WIDTH)
                 .clamp(extensions::PANEL_MIN_WIDTH, extensions::PANEL_MAX_WIDTH),
             extension_panel_drag: None,
+            extension_panel_collapsed: false,
             dragging_tab: None,
             traffic_lights_hidden: false,
             traffic_lights_at: (0., 1.),
@@ -2869,6 +2872,21 @@ impl BrowserWindow {
             crate::prefs::set_extension_panel_width(self.extension_panel_width);
             cx.notify();
         }
+    }
+
+    pub(in crate::browser) fn set_extension_panel_collapsed(
+        &mut self,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.extension_panel_collapsed == collapsed {
+            return;
+        }
+        self.extension_panel_collapsed = collapsed;
+        if collapsed {
+            self.extension_panel_drag = None;
+        }
+        cx.notify();
     }
 
     /// Resize handle along the sidebar's right border.
@@ -5946,15 +5964,17 @@ impl BrowserWindow {
                         .clamp(SIDEBAR_MIN_WIDTH, Self::sidebar_max_width(window));
                     cx.notify();
                 }
-                if let Some((start_x, start_w)) = this.extension_panel_drag {
-                    let max_w = this.extension_panel_max_width(window);
-                    this.extension_panel_width = extensions::extension_panel_drag_width(
-                        start_x,
-                        start_w,
-                        f32::from(event.position.x),
-                        max_w,
-                    );
-                    cx.notify();
+                if !this.extension_panel_collapsed {
+                    if let Some((start_x, start_w)) = this.extension_panel_drag {
+                        let max_w = this.extension_panel_max_width(window);
+                        this.extension_panel_width = extensions::extension_panel_drag_width(
+                            start_x,
+                            start_w,
+                            f32::from(event.position.x),
+                            max_w,
+                        );
+                        cx.notify();
+                    }
                 }
                 this.resize_split_to(event.position.x, cx);
             }))

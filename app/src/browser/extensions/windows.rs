@@ -4,7 +4,7 @@
 
 use gpui::{
     div, point, prelude::*, px, rgba, size, AnyElement, App, Bounds, Context, CursorStyle, Entity,
-    Focusable, MouseButton, MouseDownEvent, Pixels, Render, SharedString, Subscription,
+    Focusable, MouseButton, MouseDownEvent, Pixels, Render, Role, SharedString, Subscription,
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_cef::{Webview, WebviewEvent, WebviewOptions};
@@ -33,6 +33,11 @@ pub(in crate::browser) const PANEL_MIN_WIDTH: f32 = 280.;
 pub(in crate::browser) const PANEL_MAX_WIDTH: f32 = 720.;
 pub(in crate::browser) const PANEL_DIVIDER_WIDTH: f32 = 8.;
 const PANEL_HEADER_HEIGHT: f32 = 30.;
+const PANEL_COLLAPSED_RAIL_WIDTH: f32 = 28.;
+
+fn panel_should_hide(panel_key: PanelKey, visible_key: Option<PanelKey>, collapsed: bool) -> bool {
+    collapsed || Some(panel_key) != visible_key
+}
 
 pub(in crate::browser) fn extension_panel_max_width(
     window_width: f32,
@@ -909,6 +914,11 @@ impl Hub {
         };
         if let Some(panel) = self.panels.get(&key) {
             if panel.extension == extension && panel.page.read(cx).url() == url {
+                handle
+                    .update(cx, |this, _, cx| {
+                        this.set_extension_panel_collapsed(false, cx);
+                    })
+                    .ok();
                 cx.notify();
                 return Ok(());
             }
@@ -952,6 +962,11 @@ impl Hub {
                 _events: events,
             },
         );
+        handle
+            .update(cx, |this, _, cx| {
+                this.set_extension_panel_collapsed(false, cx);
+            })
+            .ok();
         let opened = match tab {
             Some(tab_id) => json!([{ "path": page, "windowId": window_id, "tabId": tab_id }]),
             None => json!([{ "path": page, "windowId": window_id }]),
@@ -963,6 +978,22 @@ impl Hub {
 
     pub(super) fn close_panel(&mut self, key: PanelKey, cx: &mut Context<Self>) {
         if let Some(panel) = self.panels.remove(&key) {
+            if !self.panels.keys().any(|k| k.window_id == key.window_id) {
+                if let Some((_, handle)) = self
+                    .windows
+                    .iter()
+                    .find(|(id, _)| *id == key.window_id)
+                    .copied()
+                {
+                    cx.defer(move |cx| {
+                        handle
+                            .update(cx, |this, _, cx| {
+                                this.set_extension_panel_collapsed(false, cx);
+                            })
+                            .ok();
+                    });
+                }
+            }
             let closed = match key.tab_id {
                 Some(tab_id) => json!([{ "windowId": key.window_id, "tabId": tab_id }]),
                 None => json!([{ "windowId": key.window_id }]),
@@ -1008,13 +1039,24 @@ impl Hub {
         tab: Option<i64>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(window_id) = self.focused_window(cx).map(|(id, _)| id) {
+        if let Some((window_id, handle)) = self.focused_window(cx) {
             if let Some(key) = self.visible_panel_key(window_id, tab) {
                 if self
                     .panels
                     .get(&key)
                     .is_some_and(|panel| panel.extension == extension)
                 {
+                    if handle
+                        .read(cx)
+                        .is_ok_and(|this| this.extension_panel_collapsed)
+                    {
+                        handle
+                            .update(cx, |this, _, cx| {
+                                this.set_extension_panel_collapsed(false, cx);
+                            })
+                            .ok();
+                        return true;
+                    }
                     self.close_panel(key, cx);
                     return true;
                 }
@@ -1157,7 +1199,8 @@ impl BrowserWindow {
         };
         for (key, panel) in &hub.panels {
             if key.window_id == window_id {
-                let want_hidden = Some(*key) != visible_key;
+                let want_hidden =
+                    panel_should_hide(*key, visible_key, self.extension_panel_collapsed);
                 if panel.hidden.get() != want_hidden {
                     panel.hidden.set(want_hidden);
                     panel.page.read(cx).set_hidden(want_hidden);
@@ -1170,6 +1213,46 @@ impl BrowserWindow {
             .extension(&panel.extension)
             .map(|extension| extension.info.name.clone())
             .unwrap_or_default();
+        if self.extension_panel_collapsed {
+            return Some(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .w(px(PANEL_COLLAPSED_RAIL_WIDTH))
+                    .h_full()
+                    .py(px(PAGE_MARGIN))
+                    .pr(px(PAGE_MARGIN))
+                    .child(
+                        div()
+                            .id("extension-panel-expand")
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(format!("Expand {name}")))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(22.))
+                            .h(px(64.))
+                            .rounded_full()
+                            .bg(rgba(colors().glass))
+                            .border_1()
+                            .border_color(rgba(colors().stroke))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgba(colors().glass_hover))
+                                    .border_color(rgba(ring_active()))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.set_extension_panel_collapsed(false, cx);
+                            }))
+                            .child(icon("chevron-left", rgba(colors().text_dim))),
+                    )
+                    .into_any_element(),
+            );
+        }
         let max_width = self.extension_panel_max_width(window);
         let effective_width = self.extension_panel_width.clamp(PANEL_MIN_WIDTH, max_width);
         let dragging = self.extension_panel_drag.is_some();
@@ -1271,16 +1354,52 @@ impl BrowserWindow {
                                 .child(div().min_w_0().truncate().child(SharedString::from(name)))
                                 .child(
                                     div()
-                                        .id("extension-panel-close")
+                                        .flex()
                                         .flex_shrink_0()
-                                        .rounded(px(5.))
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(rgba(colors().glass_hover)))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(close)
-                                        .child(icon("x", rgba(colors().text_dim))),
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .id("extension-panel-collapse")
+                                                .role(Role::Button)
+                                                .aria_label("Collapse panel")
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(22.))
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(rgba(colors().glass_hover)))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_extension_panel_collapsed(true, cx);
+                                                }))
+                                                .child(icon(
+                                                    "chevron-right",
+                                                    rgba(colors().text_dim),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("extension-panel-close")
+                                                .role(Role::Button)
+                                                .aria_label("Close panel")
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(22.))
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(rgba(colors().glass_hover)))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(close)
+                                                .child(icon("x", rgba(colors().text_dim))),
+                                        ),
                                 ),
                         )
                         .child(div().flex_1().min_h_0().child(panel.page.clone())),
@@ -1555,5 +1674,24 @@ mod tests {
             PANEL_MIN_WIDTH
         );
         assert_eq!(extension_panel_drag_width(800., 360., 200., 522.), 522.);
+    }
+
+    #[test]
+    fn panel_should_hide_respects_collapsed_and_visibility() {
+        let active = PanelKey {
+            window_id: 1,
+            tab_id: Some(10),
+        };
+        let inactive = PanelKey {
+            window_id: 1,
+            tab_id: Some(20),
+        };
+
+        assert!(!panel_should_hide(active, Some(active), false));
+        assert!(panel_should_hide(active, Some(active), true));
+        assert!(panel_should_hide(inactive, Some(active), false));
+        assert!(panel_should_hide(inactive, Some(active), true));
+        assert!(panel_should_hide(active, None, false));
+        assert!(panel_should_hide(active, None, true));
     }
 }
