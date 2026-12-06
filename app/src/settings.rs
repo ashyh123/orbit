@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{
-    routes::{routes_from, LinkRoute},
+    routes::{routes_from, routes_json, LinkRoute},
     url::{is_search_template, Keyword, SearchEngine},
 };
 
