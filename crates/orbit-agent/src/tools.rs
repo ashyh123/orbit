@@ -350,7 +350,7 @@ fn keep_prop(desc: &str) -> Value {
 
 macro_rules! define_tools {
     ($(
-        {
+        Tool {
             name: $name:expr,
             title: $title:expr,
             description: $desc:expr,
@@ -390,7 +390,7 @@ macro_rules! define_tools {
 }
 
 define_tools! {
-    {
+    Tool {
         name: "open",
         title: "Open a page",
         description: "Opens an address (any URL scheme) in your space, in a new tab unless new_tab is false. By default the first call creates a Space in Orbit (using the user's Main profile, or profile \"ephemeral\" or \"isolated\" for a clean logged-out profile); pass `space` to attach directly to an existing user Space (or \"Agents\") without creating a new temporary space. Answers with the tab's id.",
@@ -415,7 +415,7 @@ define_tools! {
         effect: Effect::Navigates,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "tabs",
         title: "List tabs",
         description: "The tabs in your window. Each has an id, a title, an address, whether it is loading, and which one shows.",
@@ -424,7 +424,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "navigate",
         title: "Go somewhere in a tab",
         description: "Goes to an address (any URL scheme) in a tab, or back, forward, or reloads. Answers with the address it got to.",
@@ -437,7 +437,7 @@ define_tools! {
         effect: Effect::Navigates,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "close_tab",
         title: "Close a tab",
         description: "Closes any tab in the active Space.",
@@ -446,7 +446,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "snapshot",
         title: "Snapshot a page",
         description: "The page as a list of its elements, each with a ref to act on, such as `- button \"Sign in\" [ref=e34]`. Interactive elements only, unless interactive is false.",
@@ -465,7 +465,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "read",
         title: "Read a page",
         description: "The page's visible text, for reading.",
@@ -474,7 +474,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "click",
         title: "Click",
         description: "Clicks an element identified by either `ref` or `locator` (one of `ref` or `locator` is required). If something covers it, such as a cookie banner, nothing is clicked and the answer names the cover; deal with that first.",
@@ -494,7 +494,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "type",
         title: "Type text",
         description: "Types text into a field identified by `ref` or `locator`, or into whatever has focus if neither is given.",
@@ -514,7 +514,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "press",
         title: "Press a key",
         description: "Presses, holds (action \"down\"), or releases (action \"up\") a key or shortcut combo in the page, such as Enter, Escape, Tab, ArrowDown, a letter, or a combo string like Shift+ArrowDown, Control+a, Meta+z, or ControlOrMeta+a (ControlOrMeta is Command on macOS), forwarding all key combos with modifiers if given. Editing shortcuts such as Meta+a, Meta+z, Meta+c and Alt+ArrowLeft act on the focused field.",
@@ -529,7 +529,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "scroll",
         title: "Scroll",
         description: "Scrolls an element into view (ref alone), scrolls inside a scrollable container (when both ref and direction are given), or scrolls the page by a number of pixels in a direction.",
@@ -544,7 +544,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "select",
         title: "Choose in a list",
         description: "Chooses options in a select element identified by either `ref` or `locator` (one of `ref` or `locator` is required), by their values or labels.",
@@ -561,7 +561,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "hover",
         title: "Hover",
         description: "Moves the pointer over an element identified by either `ref` or `locator` (one of `ref` or `locator` is required), for menus that open on hover.",
@@ -576,7 +576,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "wait",
         title: "Wait",
         description: "Waits until a tab has loaded, some text shows on the page, the address contains something, a CSS selector matches a target state, network requests settle, or a JS predicate function returns truthy. Answers whether it happened in time.",
@@ -601,7 +601,7 @@ define_tools! {
         },
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "screenshot",
         title: "Screenshot",
         description: "A picture of a tab as it looks now, of one element, or of the whole page.",
@@ -618,7 +618,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "batch",
         title: "Run steps in batch",
         description: "Runs a sequence of tool calls in one round trip.",
@@ -641,7 +641,7 @@ define_tools! {
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "eval",
         title: "Evaluate JavaScript",
         description: "Evaluates a JavaScript expression in the page and returns its JSON result.",
@@ -654,7 +654,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "fetch",
         title: "Fetch a URL",
         description: "Fetches a URL from the page's context using its cookies and session, optionally saving the response body to a file.",
@@ -686,7 +686,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "console",
         title: "Read console messages",
         description: "Returns recent console messages from the page.",
@@ -699,7 +699,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "network",
         title: "Inspect or intercept network requests",
         description: "Inspects recent network requests (default \"list\"), fetches a response body (\"body\"), exports HAR (\"har\"), discovers API endpoints (\"apis\"), blocks URLs (\"block\"), mocks responses (\"mock\"), or clears rules (\"clear_rules\").",
@@ -736,7 +736,7 @@ define_tools! {
         },
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "dialog",
         title: "Handle a dialog",
         description: "Accepts or dismisses a JavaScript alert, confirm, or prompt dialog.",
@@ -749,7 +749,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "spaces",
         title: "List spaces",
         description: "Lists all of the person's spaces (including private windows), all open to agents by default, and which one your window is in.",
@@ -758,7 +758,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "switch_space",
         title: "Switch space",
         description: "Attaches directly to an existing user Space (including private windows) without creating a duplicate temporary space, or switches to the isolated \"Agents\" space, auto-detaching any prior workspace without closing user tabs, where you are signed in as they are.",
@@ -770,7 +770,7 @@ define_tools! {
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "take_over",
         title: "Take over a browser window",
         description: "Attaches to any of the person's existing Orbit windows or Spaces (including private windows) so you can inspect and act on its open tabs, signed in as they are. Auto-detaches any prior workspace without closing user tabs; call release to detach without closing their window.",
@@ -785,7 +785,7 @@ define_tools! {
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "paste",
         title: "Paste text",
         description: "Pastes plain text (and optional HTML) into the focused element using the clipboard.",
@@ -798,7 +798,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "upload",
         title: "Upload files",
         description: "Attaches local files to a file input (<input type=\"file\">) by ref, or supplies files to the last intercepted file chooser when ref is omitted. Pass [] to clear.",
@@ -812,7 +812,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "downloads",
         title: "Manage downloads",
         description: "Lists recent downloads tracked by Orbit or controls a download (pause, resume, cancel, reveal, forget).",
@@ -830,7 +830,7 @@ define_tools! {
         },
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "wait_for_download",
         title: "Wait for a download",
         description: "Waits for the next download triggered from a tab to finish, optionally saving it to a specified file path or directory.",
@@ -844,7 +844,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "mouse",
         title: "Mouse input",
         description: "Dispatches low-level mouse input (click, move, down, up, or wheel) at viewport CSS coordinates (x, y).",
@@ -864,7 +864,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "drag_and_drop",
         title: "Drag and drop",
         description: "Drags from a source element ref or coordinates (source_x, source_y) to a target element ref or coordinates (target_x, target_y) in interpolated steps.",
@@ -883,7 +883,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "hand_off",
         title: "Hand off to the person",
         description: "Asks the person to take over your window (for example for login, 2FA, or CAPTCHA).",
@@ -895,7 +895,7 @@ define_tools! {
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "wait_for_control",
         title: "Wait for control",
         description: "Waits until the person hands control of the window back to you.",
@@ -904,7 +904,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: true,
     },
-    {
+    Tool {
         name: "script",
         title: "Run JavaScript workflow",
         description: SCRIPT_DESCRIPTION,
@@ -918,7 +918,7 @@ define_tools! {
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "cdp",
         title: "Send raw CDP command",
         description: "Raw Chrome DevTools Protocol (CDP) escape hatch for a tab; accepts any well-formed Domain.method command.",
@@ -931,7 +931,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "cookies",
         title: "Manage cookies and storage state",
         description: "Gets, sets, deletes, or clears cookies, or exports/imports storage state for a tab.",
@@ -954,7 +954,7 @@ define_tools! {
         },
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "pdf",
         title: "Save page as PDF",
         description: "Renders a tab to a PDF file at the given path.",
@@ -969,7 +969,7 @@ define_tools! {
         effect: Effect::Reads,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "set_audio_muted",
         title: "Mute or unmute tab audio",
         description: "Mutes or unmutes audio playback for a tab.",
@@ -981,7 +981,7 @@ define_tools! {
         effect: Effect::Acts,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "task",
         title: "Manage agent tasks",
         description: "Lists, creates, claims, detaches, or closes persistent agent tasks.",
@@ -995,7 +995,7 @@ define_tools! {
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "release",
         title: "Finish",
         description: "Tells Orbit you are done. Default (keep omitted or []) closes your tabs and auto-destroys the temporary Space with zero residue; pass keep: [\"t4\"] or keep: \"all\" (with optional name & present) to deliver a persistent Space to the user (delivered Spaces sleep when idle, never auto-destroy). On a taken-over user Space, detaches without closing user tabs.",
@@ -1010,7 +1010,7 @@ define_tools! {
         effect: Effect::Manages,
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "space",
         title: "Manage spaces",
         description: "Inspects or manages Orbit Spaces (info, list_tabs, create, rename, delete, set_theme, suspend, wake, set_adblock).",
@@ -1030,7 +1030,7 @@ define_tools! {
         },
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "split",
         title: "Manage split view",
         description: "Inspects or controls split-pane layouts in the active Orbit window.",
@@ -1049,7 +1049,7 @@ define_tools! {
         },
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "pins",
         title: "Manage pins and favorites",
         description: "Lists or manages pinned tabs, favorites, and pin folders in a Space.",
@@ -1068,7 +1068,7 @@ define_tools! {
         },
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "history",
         title: "Browse history",
         description: "Lists recent history, searches history entries, or forgets a URL from history.",
@@ -1086,7 +1086,7 @@ define_tools! {
         },
         asks_the_person: false,
     },
-    {
+    Tool {
         name: "extensions",
         title: "Manage extensions",
         description: "Lists installed extensions, inspects extension info, enables/disables, or pins extensions.",

@@ -136,6 +136,7 @@
 
   // Native DOM methods
   const docQuerySelector = DocProto.querySelector;
+  const docQuerySelectorAll = DocProto.querySelectorAll;
   const docElementsFromPoint = DocProto.elementsFromPoint;
   const docGetElementById = DocProto.getElementById;
   const docGetElementsByTagName = DocProto ? DocProto.getElementsByTagName : null;
@@ -228,6 +229,7 @@
   const setOptionSelected = findSetter(OptionProto, 'selected');
 
   const getButtonDisabled = findGetter(ButtonProto, 'disabled');
+  const getAnchorHref = findGetter(AnchorProto, 'href');
   const getImageAlt = findGetter(ImageProto, 'alt');
   const { src: getIFrameSrc, contentDocument: getIFrameContentDocument } = bindGetters(IFrameProto, ['src', 'contentDocument']);
 
@@ -2940,7 +2942,7 @@
   }
 
   // --- Dispatcher ---
-  const OP_HANDLERS = {
+  const OP_HANDLERS = Object.assign(Object.create(null), {
     extract: opExtract,
     aim: opAim,
     click_effects: opClickEffects,
@@ -2955,13 +2957,13 @@
     tx_click: opTxClick,
     watch_arm: opWatchArm,
     watch_cancel: opWatchCancel,
-  };
+  });
 
   return function handle(op, paramsJson) {
     try {
       const params =
         typeof paramsJson === 'string' && paramsJson.length > 0 ? jsonParse(paramsJson) : {};
-      const handler = Object.prototype.hasOwnProperty.call(OP_HANDLERS, op) ? OP_HANDLERS[op] : null;
+      const handler = typeof op === 'string' ? OP_HANDLERS[op] : null;
       const result = handler ? handler(params || {}) : { ok: false, error: 'Unknown agent op: ' + op };
       return jsonStringify(result);
     } catch (err) {
