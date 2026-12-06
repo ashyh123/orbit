@@ -1,28 +1,20 @@
 //! Consolidated native Orbit control tools (`space`, `split`, `pins`,
 //! `history`, `extensions`, and extended `downloads`).
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::{atomic::AtomicBool, Arc};
 
-use gpui::{App, AsyncApp, WindowHandle};
+use gpui::{App, AsyncApp, Window, WindowHandle};
 use gpui_cef::DownloadAction;
 use orbit_agent::protocol::{code, Error};
 use serde_json::{json, Value};
 
-use super::Agents;
+use super::{
+    tools::{bad_request, check_cancel, failed, opt_str, parse_tab_id, req_str},
+    Agents,
+};
 use crate::browser::BrowserWindow;
 use crate::downloads::{state_name, Downloads};
-use crate::history::{now_ms, rank, History};
-
-fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), Error> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-        Err(Error::new(code::REFUSED, "Cancelled."))
-    } else {
-        Ok(())
-    }
-}
+use crate::history::{now_ms, rank, Entry as HistoryEntry, History};
 
 fn ensure_connected(
     connection: u64,
@@ -43,6 +35,17 @@ fn ensure_connected(
     })
 }
 
+fn frontmost_normal_window(cx: &App) -> Option<WindowHandle<BrowserWindow>> {
+    crate::browser::frontmost_window(cx).or_else(|| {
+        cx.windows().into_iter().find_map(|w| {
+            let bw = w.downcast::<BrowserWindow>()?;
+            bw.read(cx)
+                .is_ok_and(|this| this.is_normal_human_window())
+                .then_some(bw)
+        })
+    })
+}
+
 fn workspace_window(
     connection: u64,
     cx: &mut App,
@@ -54,40 +57,18 @@ fn workspace_window(
             }
         }
     }
-    let window = crate::browser::frontmost_window(cx)
-        .or_else(|| {
-            cx.windows().into_iter().find_map(|w| {
-                let bw = w.downcast::<BrowserWindow>()?;
-                bw.read(cx)
-                    .is_ok_and(|this| this.is_normal_human_window())
-                    .then_some(bw)
-            })
-        })
+    let window = frontmost_normal_window(cx)
         .or_else(|| {
             cx.windows()
                 .into_iter()
                 .find_map(|w| w.downcast::<BrowserWindow>())
         })
-        .ok_or_else(|| {
-            Error::new(
-                code::FAILED,
-                "No Orbit browser window is open. Call `open` first.",
-            )
-        })?;
+        .ok_or_else(|| failed("No Orbit browser window is open. Call `open` first."))?;
     Ok((window, None))
 }
 
 fn normal_window_for_space_create(cx: &mut App) -> Result<WindowHandle<BrowserWindow>, Error> {
-    crate::browser::frontmost_window(cx)
-        .or_else(|| {
-            cx.windows().into_iter().find_map(|w| {
-                let bw = w.downcast::<BrowserWindow>()?;
-                bw.read(cx)
-                    .is_ok_and(|this| this.is_normal_human_window())
-                    .then_some(bw)
-            })
-        })
-        .ok_or_else(|| Error::new(code::FAILED, "No normal Orbit browser window is open."))
+    frontmost_normal_window(cx).ok_or_else(|| failed("No normal Orbit browser window is open."))
 }
 
 fn window_for_space_query(
@@ -119,54 +100,58 @@ fn window_for_space_query(
     Err(failed("Space not found."))
 }
 
-fn parse_tab_id(name: &str) -> Result<u64, Error> {
-    name.rsplit('t')
-        .next()
-        .and_then(|digits| digits.parse().ok())
-        .ok_or_else(|| {
-            Error::new(
-                code::BAD_REQUEST,
-                format!("{name:?} is not a tab id. `tabs` lists yours, such as t3."),
-            )
-        })
+fn with_window<T>(
+    window: WindowHandle<BrowserWindow>,
+    cx: &mut AsyncApp,
+    f: impl FnOnce(
+        &mut BrowserWindow,
+        &mut Window,
+        &mut gpui::Context<BrowserWindow>,
+    ) -> Result<T, Error>,
+) -> Result<T, Error> {
+    window.update(cx, f).map_err(|_| failed("Window closed."))?
+}
+
+fn with_space<T>(
+    connection: u64,
+    space_arg: Option<&str>,
+    cx: &mut AsyncApp,
+    f: impl FnOnce(
+        &mut BrowserWindow,
+        &mut Window,
+        u64,
+        &mut gpui::Context<BrowserWindow>,
+    ) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
+    with_window(window, cx, |this, win, cx| f(this, win, id, cx))
 }
 
 fn parse_u64_id(val: &Value, field: &str) -> Result<u64, Error> {
     match val {
-        Value::Number(n) => n.as_u64().ok_or_else(|| {
-            Error::new(
-                code::BAD_REQUEST,
-                format!("`{field}` must be a non-negative integer."),
-            )
-        }),
-        Value::String(s) => s.trim().parse::<u64>().map_err(|_| {
-            Error::new(
-                code::BAD_REQUEST,
-                format!("`{field}` must be a non-negative integer."),
-            )
-        }),
-        _ => Err(Error::new(
-            code::BAD_REQUEST,
-            format!("`{field}` is required."),
-        )),
+        Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| bad_request(format!("`{field}` must be a non-negative integer."))),
+        Value::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| bad_request(format!("`{field}` must be a non-negative integer."))),
+        _ => Err(bad_request(format!("`{field}` is required."))),
     }
 }
 
-fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, Error> {
+fn opt_u64_id(params: &Value, key: &str) -> Result<Option<u64>, Error> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => parse_u64_id(v, key).map(Some),
+    }
+}
+
+fn req_bool(params: &Value, key: &str, action: &str) -> Result<bool, Error> {
     params
         .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::new(code::BAD_REQUEST, format!("`{key}` is required.")))
-}
-
-fn bad_request(msg: impl Into<String>) -> Error {
-    Error::new(code::BAD_REQUEST, msg.into())
-}
-
-fn failed(msg: impl Into<String>) -> Error {
-    Error::new(code::FAILED, msg.into())
+        .and_then(Value::as_bool)
+        .ok_or_else(|| bad_request(format!("`{key}` (boolean) is required for {action}.")))
 }
 
 // ---------------------------------------------------------------------------
@@ -180,196 +165,148 @@ pub(super) fn space(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     ensure_connected(connection, cancel, cx)?;
-    let action = params
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("info");
-    let space_arg = params.get("space").and_then(Value::as_str);
+    let action = opt_str(params, "action").unwrap_or("info");
+    let space_arg = opt_str(params, "space");
 
     match action {
-        "info" => {
-            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
-            window
-                .update(cx, |this, _, cx| {
-                    let mut info = this
-                        .agent_space_info(id)
-                        .ok_or_else(|| failed("Space not found."))?;
-                    let (adblock_enabled, adblock_blocked_count) = this.space_adblock_state(id, cx);
-                    if let Some(obj) = info.as_object_mut() {
-                        obj.insert("adblock_enabled".into(), json!(adblock_enabled));
-                        obj.insert(
-                            "adblock_blocked_count".into(),
-                            json!(adblock_blocked_count),
-                        );
-                    }
-                    let name = info["name"].as_str().unwrap_or("");
-                    let count = info["tab_count"].as_u64().unwrap_or(0);
-                    Ok(json!({
-                        "space": info,
-                        "text": format!("Space {id} ({name}): {count} tab(s), adblock={adblock_enabled} (blocked {adblock_blocked_count})."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
-        }
+        "info" => with_space(connection, space_arg, cx, |this, _, id, cx| {
+            let mut info = this
+                .agent_space_info(id)
+                .ok_or_else(|| failed("Space not found."))?;
+            let (adblock_enabled, adblock_blocked_count) = this.space_adblock_state(id, cx);
+            if let Some(obj) = info.as_object_mut() {
+                obj.insert("adblock_enabled".into(), json!(adblock_enabled));
+                obj.insert("adblock_blocked_count".into(), json!(adblock_blocked_count));
+            }
+            let name = info["name"].as_str().unwrap_or("");
+            let count = info["tab_count"].as_u64().unwrap_or(0);
+            Ok(json!({
+                "space": info,
+                "text": format!("Space {id} ({name}): {count} tab(s), adblock={adblock_enabled} (blocked {adblock_blocked_count})."),
+            }))
+        }),
 
-        "list_tabs" => {
-            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
-            window
-                .update(cx, |this, _, cx| {
-                    let tabs = this.space_tabs(id, cx);
-                    let items: Vec<Value> = tabs
-                        .iter()
-                        .map(|t| {
-                            json!({
-                                "tab": format!("t{}", t.id),
-                                "id": t.id,
-                                "title": t.title,
-                                "url": t.url,
-                                "loading": t.loading,
-                                "showing": t.showing,
-                            })
-                        })
-                        .collect();
-                    let lines: Vec<String> = tabs
-                        .iter()
-                        .map(|t| {
-                            let mark = if t.showing { "*" } else { " " };
-                            format!("{mark} t{} — {} ({})", t.id, t.title, t.url)
-                        })
-                        .collect();
-                    let text = if lines.is_empty() {
-                        format!("Space {id} has no tabs.")
-                    } else {
-                        lines.join("\n")
-                    };
-                    Ok(json!({
-                        "space_id": id,
-                        "tabs": items,
-                        "count": items.len(),
-                        "text": text,
-                    }))
+        "list_tabs" => with_space(connection, space_arg, cx, |this, _, id, cx| {
+            let tabs = this.space_tabs(id, cx);
+            let items: Vec<Value> = tabs
+                .iter()
+                .map(|t| {
+                    json!({
+                        "tab": format!("t{}", t.id),
+                        "id": t.id,
+                        "title": t.title,
+                        "url": t.url,
+                        "loading": t.loading,
+                        "showing": t.showing,
+                    })
                 })
-                .map_err(|_| failed("Window closed."))?
-        }
+                .collect();
+            let lines: Vec<String> = tabs
+                .iter()
+                .map(|t| {
+                    let mark = if t.showing { "*" } else { " " };
+                    format!("{mark} t{} — {} ({})", t.id, t.title, t.url)
+                })
+                .collect();
+            let text = if lines.is_empty() {
+                format!("Space {id} has no tabs.")
+            } else {
+                lines.join("\n")
+            };
+            Ok(json!({
+                "space_id": id,
+                "tabs": items,
+                "count": items.len(),
+                "text": text,
+            }))
+        }),
 
         "create" => {
-            let name = required_str(params, "name")?.to_string();
-            let profile = params
-                .get("profile")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let theme = params.get("theme").and_then(Value::as_str);
+            let name = req_str(params, "name")?.to_string();
+            let profile = opt_str(params, "profile").map(str::to_string);
+            let theme = opt_str(params, "theme");
             let window = cx.update(normal_window_for_space_create)?;
-            window
-                .update(cx, |this, _, cx| {
-                    let info = this
-                        .agent_space_create(name, profile, theme, cx)
-                        .map_err(bad_request)?;
-                    let id = info["id"].as_u64().unwrap_or(0);
-                    let space_name = info["name"].as_str().unwrap_or("");
-                    Ok(json!({
-                        "space": info,
-                        "text": format!("Created space {id} ({space_name})."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            with_window(window, cx, |this, _, cx| {
+                let info = this
+                    .agent_space_create(name, profile, theme, cx)
+                    .map_err(bad_request)?;
+                let id = info["id"].as_u64().unwrap_or(0);
+                let space_name = info["name"].as_str().unwrap_or("");
+                Ok(json!({
+                    "space": info,
+                    "text": format!("Created space {id} ({space_name})."),
+                }))
+            })
         }
 
         "rename" => {
-            let name = required_str(params, "name")?.to_string();
-            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
-            window
-                .update(cx, |this, _, cx| {
-                    this.agent_space_rename(id, name.clone(), cx)
-                        .map_err(bad_request)?;
-                    Ok(json!({
-                        "space_id": id,
-                        "name": name,
-                        "text": format!("Renamed space {id} to {name}."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let name = req_str(params, "name")?.to_string();
+            with_space(connection, space_arg, cx, |this, _, id, cx| {
+                this.agent_space_rename(id, name.clone(), cx)
+                    .map_err(bad_request)?;
+                Ok(json!({
+                    "space_id": id,
+                    "name": name,
+                    "text": format!("Renamed space {id} to {name}."),
+                }))
+            })
         }
 
-        "delete" => {
-            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
-            window
-                .update(cx, |this, window, cx| {
-                    this.agent_space_delete(id, window, cx).map_err(failed)?;
-                    Ok(json!({
-                        "space_id": id,
-                        "deleted": true,
-                        "text": format!("Deleted space {id}."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
-        }
+        "delete" => with_space(connection, space_arg, cx, |this, window, id, cx| {
+            this.agent_space_delete(id, window, cx).map_err(failed)?;
+            Ok(json!({
+                "space_id": id,
+                "deleted": true,
+                "text": format!("Deleted space {id}."),
+            }))
+        }),
 
         "set_theme" => {
-            let theme = required_str(params, "theme")?;
-            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
-            window
-                .update(cx, |this, _, cx| {
-                    this.agent_space_set_theme(id, theme, cx)
-                        .map_err(bad_request)?;
-                    Ok(json!({
-                        "space_id": id,
-                        "theme": theme,
-                        "text": format!("Set theme of space {id} to {theme}."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let theme = req_str(params, "theme")?;
+            with_space(connection, space_arg, cx, |this, _, id, cx| {
+                this.agent_space_set_theme(id, theme, cx)
+                    .map_err(bad_request)?;
+                Ok(json!({
+                    "space_id": id,
+                    "theme": theme,
+                    "text": format!("Set theme of space {id} to {theme}."),
+                }))
+            })
         }
 
-        "suspend" => {
-            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
-            window
-                .update(cx, |this, _, cx| {
-                    let slept = this.agent_space_suspend(id, cx);
-                    Ok(json!({
-                        "space_id": id,
-                        "suspended": slept,
-                        "text": format!("Suspended {slept} background tab(s) in space {id}."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
-        }
+        "suspend" => with_space(connection, space_arg, cx, |this, _, id, cx| {
+            let slept = this.agent_space_suspend(id, cx);
+            Ok(json!({
+                "space_id": id,
+                "suspended": slept,
+                "text": format!("Suspended {slept} background tab(s) in space {id}."),
+            }))
+        }),
 
-        "wake" => {
-            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
-            window
-                .update(cx, |this, window, cx| {
-                    let woken = this.agent_space_wake(id, window, cx);
-                    Ok(json!({
-                        "space_id": id,
-                        "woken": woken,
-                        "text": format!("Woke {woken} tab(s) in space {id}."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
-        }
+        "wake" => with_space(connection, space_arg, cx, |this, window, id, cx| {
+            let woken = this.agent_space_wake(id, window, cx);
+            Ok(json!({
+                "space_id": id,
+                "woken": woken,
+                "text": format!("Woke {woken} tab(s) in space {id}."),
+            }))
+        }),
 
         "set_adblock" => {
-            let enabled = params
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| bad_request("`enabled` (boolean) is required for set_adblock."))?;
-            let (window, id) = cx.update(|cx| window_for_space_query(connection, space_arg, cx))?;
-            window
-                .update(cx, |this, _, cx| {
-                    if this.agent_space_info(id).is_none() {
-                        return Err(failed("Space not found."));
-                    }
-                    this.set_space_adblock(id, enabled, cx);
-                    let (adblock_enabled, adblock_blocked_count) = this.space_adblock_state(id, cx);
-                    Ok(json!({
-                        "space_id": id,
-                        "adblock_enabled": adblock_enabled,
-                        "adblock_blocked_count": adblock_blocked_count,
-                        "text": format!("Set adblock for space {id} to {adblock_enabled}."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let enabled = req_bool(params, "enabled", "set_adblock")?;
+            with_space(connection, space_arg, cx, |this, _, id, cx| {
+                if this.agent_space_info(id).is_none() {
+                    return Err(failed("Space not found."));
+                }
+                this.set_space_adblock(id, enabled, cx);
+                let (adblock_enabled, adblock_blocked_count) = this.space_adblock_state(id, cx);
+                Ok(json!({
+                    "space_id": id,
+                    "adblock_enabled": adblock_enabled,
+                    "adblock_blocked_count": adblock_blocked_count,
+                    "text": format!("Set adblock for space {id} to {adblock_enabled}."),
+                }))
+            })
         }
 
         other => Err(bad_request(format!("Unknown `space` action {other:?}."))),
@@ -387,16 +324,12 @@ pub(super) fn split(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     ensure_connected(connection, cancel, cx)?;
-    let action = params
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("status");
-
+    let action = opt_str(params, "action").unwrap_or("status");
     let (window, _) = cx.update(|cx| workspace_window(connection, cx))?;
 
-    match action {
-        "status" => window
-            .update(cx, |this, _, _| {
+    let (status, text) = match action {
+        "status" => {
+            return with_window(window, cx, |this, _, _| {
                 let status = this.agent_split_status();
                 let layout = status["layout"].as_str().unwrap_or("single");
                 let count = status["pane_count"].as_u64().unwrap_or(1);
@@ -405,91 +338,71 @@ pub(super) fn split(
                     "text": format!("Split layout: {layout} ({count} pane(s))."),
                 }))
             })
-            .map_err(|_| failed("Window closed."))?,
-
+        }
         "join" => {
-            let tab_a = parse_tab_id(required_str(params, "tab")?)?;
-            let tab_b = parse_tab_id(required_str(params, "other_tab")?)?;
-            let side = params.get("side").and_then(Value::as_str);
-            window
-                .update(cx, |this, window, cx| {
-                    let status = this
-                        .agent_split_join(tab_a, tab_b, side, window, cx)
-                        .map_err(bad_request)?;
-                    Ok(json!({
-                        "split": status,
-                        "text": format!("Joined t{tab_a} and t{tab_b} in split view."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let tab_a = parse_tab_id(req_str(params, "tab")?)?;
+            let tab_b = parse_tab_id(req_str(params, "other_tab")?)?;
+            let side = opt_str(params, "side");
+            let status = with_window(window, cx, |this, window, cx| {
+                this.agent_split_join(tab_a, tab_b, side, window, cx)
+                    .map_err(bad_request)
+            })?;
+            (
+                status,
+                format!("Joined t{tab_a} and t{tab_b} in split view."),
+            )
         }
-
         "add" => {
-            let tab_id = parse_tab_id(required_str(params, "tab")?)?;
-            window
-                .update(cx, |this, window, cx| {
-                    let status = this
-                        .agent_split_add(tab_id, window, cx)
-                        .map_err(bad_request)?;
-                    Ok(json!({
-                        "split": status,
-                        "text": format!("Added t{tab_id} to split view."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let tab_id = parse_tab_id(req_str(params, "tab")?)?;
+            let status = with_window(window, cx, |this, window, cx| {
+                this.agent_split_add(tab_id, window, cx)
+                    .map_err(bad_request)
+            })?;
+            (status, format!("Added t{tab_id} to split view."))
         }
-
         "remove" => {
-            let tab_id = parse_tab_id(required_str(params, "tab")?)?;
-            window
-                .update(cx, |this, _, cx| {
-                    let status = this.agent_split_remove(tab_id, cx).map_err(bad_request)?;
-                    Ok(json!({
-                        "split": status,
-                        "text": format!("Removed t{tab_id} from split view."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let tab_id = parse_tab_id(req_str(params, "tab")?)?;
+            let status = with_window(window, cx, |this, _, cx| {
+                this.agent_split_remove(tab_id, cx).map_err(bad_request)
+            })?;
+            (status, format!("Removed t{tab_id} from split view."))
         }
-
         "set_layout" => {
-            let layout = required_str(params, "layout")?;
-            window
-                .update(cx, |this, window, cx| {
-                    let status = this
-                        .agent_split_set_layout(layout, window, cx)
-                        .map_err(bad_request)?;
-                    Ok(json!({
-                        "split": status,
-                        "text": format!("Set split layout to {layout}."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let layout = req_str(params, "layout")?;
+            let status = with_window(window, cx, |this, window, cx| {
+                this.agent_split_set_layout(layout, window, cx)
+                    .map_err(bad_request)
+            })?;
+            (status, format!("Set split layout to {layout}."))
         }
-
         "separate" => {
-            let tab_id = match params.get("tab").and_then(Value::as_str) {
-                Some(t) => Some(parse_tab_id(t)?),
-                None => None,
-            };
-            window
-                .update(cx, |this, _, cx| {
-                    let status = this.agent_split_separate(tab_id, cx).map_err(bad_request)?;
-                    Ok(json!({
-                        "split": status,
-                        "text": "Separated split view.",
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let tab_id = opt_str(params, "tab").map(parse_tab_id).transpose()?;
+            let status = with_window(window, cx, |this, _, cx| {
+                this.agent_split_separate(tab_id, cx).map_err(bad_request)
+            })?;
+            (status, "Separated split view.".to_string())
         }
-
-        other => Err(bad_request(format!("Unknown `split` action {other:?}."))),
-    }
+        other => return Err(bad_request(format!("Unknown `split` action {other:?}."))),
+    };
+    Ok(json!({ "split": status, "text": text }))
 }
 
 // ---------------------------------------------------------------------------
 // 3. `pins`
 // ---------------------------------------------------------------------------
+
+fn resolve_pins_space(
+    this: &BrowserWindow,
+    space_arg: Option<&str>,
+    agent_space_id: Option<u64>,
+) -> Result<u64, Error> {
+    match space_arg {
+        Some(_) => this
+            .agent_resolve_space(space_arg)
+            .ok_or_else(|| failed("Space not found.")),
+        None => Ok(agent_space_id.unwrap_or_else(|| this.current_space_id())),
+    }
+}
 
 pub(super) fn pins(
     connection: u64,
@@ -498,176 +411,116 @@ pub(super) fn pins(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     ensure_connected(connection, cancel, cx)?;
-    let action = params
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("list");
-    let space_arg = params.get("space").and_then(Value::as_str);
-
+    let action = opt_str(params, "action").unwrap_or("list");
+    let space_arg = opt_str(params, "space");
     let (window, agent_space_id) = cx.update(|cx| workspace_window(connection, cx))?;
 
     match action {
-        "list" => window
-            .update(cx, |this, _, cx| {
-                let space_id = match space_arg {
-                    Some(_) => this
-                        .agent_resolve_space(space_arg)
-                        .ok_or_else(|| failed("Space not found."))?,
-                    None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                };
-                let data = this
-                    .agent_pins_list(space_id, cx)
-                    .ok_or_else(|| failed("Space not found."))?;
-                let fav_count = data["favorites"].as_array().map_or(0, Vec::len);
-                let pin_count = data["pinned"].as_array().map_or(0, Vec::len);
-                let folder_count = data["folders"].as_array().map_or(0, Vec::len);
-                Ok(json!({
-                    "space_id": space_id,
-                    "favorites": data["favorites"],
-                    "pinned": data["pinned"],
-                    "folders": data["folders"],
-                    "text": format!("Space {space_id}: {fav_count} favorite(s), {pin_count} pinned tab(s), {folder_count} folder(s)."),
-                }))
-            })
-            .map_err(|_| failed("Window closed."))?,
+        "list" => with_window(window, cx, |this, _, cx| {
+            let space_id = resolve_pins_space(this, space_arg, agent_space_id)?;
+            let data = this
+                .agent_pins_list(space_id, cx)
+                .ok_or_else(|| failed("Space not found."))?;
+            let fav_count = data["favorites"].as_array().map_or(0, Vec::len);
+            let pin_count = data["pinned"].as_array().map_or(0, Vec::len);
+            let folder_count = data["folders"].as_array().map_or(0, Vec::len);
+            Ok(json!({
+                "space_id": space_id,
+                "favorites": data["favorites"],
+                "pinned": data["pinned"],
+                "folders": data["folders"],
+                "text": format!("Space {space_id}: {fav_count} favorite(s), {pin_count} pinned tab(s), {folder_count} folder(s)."),
+            }))
+        }),
 
         "pin" | "unpin" => {
-            let tab_id = parse_tab_id(required_str(params, "tab")?)?;
+            let tab_id = parse_tab_id(req_str(params, "tab")?)?;
             let pinned = action == "pin";
-            window
-                .update(cx, |this, _, cx| {
-                    let space_id = match space_arg {
-                        Some(_) => this
-                            .agent_resolve_space(space_arg)
-                            .ok_or_else(|| failed("Space not found."))?,
-                        None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                    };
-                    this.agent_set_pin(space_id, tab_id, pinned, cx)
-                        .map_err(failed)?;
-                    Ok(json!({
-                        "space_id": space_id,
-                        "tab": format!("t{tab_id}"),
-                        "pinned": pinned,
-                        "text": if pinned {
-                            format!("Pinned t{tab_id}.")
-                        } else {
-                            format!("Unpinned t{tab_id}.")
-                        },
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            with_window(window, cx, |this, _, cx| {
+                let space_id = resolve_pins_space(this, space_arg, agent_space_id)?;
+                this.agent_set_pin(space_id, tab_id, pinned, cx)
+                    .map_err(failed)?;
+                let verb = if pinned { "Pinned" } else { "Unpinned" };
+                Ok(json!({
+                    "space_id": space_id,
+                    "tab": format!("t{tab_id}"),
+                    "pinned": pinned,
+                    "text": format!("{verb} t{tab_id}."),
+                }))
+            })
         }
 
         "favorite" | "unfavorite" => {
-            let tab_id = parse_tab_id(required_str(params, "tab")?)?;
+            let tab_id = parse_tab_id(req_str(params, "tab")?)?;
             let favorite = action == "favorite";
-            window
-                .update(cx, |this, _, cx| {
-                    let space_id = match space_arg {
-                        Some(_) => this
-                            .agent_resolve_space(space_arg)
-                            .ok_or_else(|| failed("Space not found."))?,
-                        None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                    };
-                    this.agent_set_favorite(space_id, tab_id, favorite, cx)
-                        .map_err(failed)?;
-                    Ok(json!({
-                        "space_id": space_id,
-                        "tab": format!("t{tab_id}"),
-                        "favorite": favorite,
-                        "text": if favorite {
-                            format!("Added t{tab_id} to favorites.")
-                        } else {
-                            format!("Removed t{tab_id} from favorites.")
-                        },
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            with_window(window, cx, |this, _, cx| {
+                let space_id = resolve_pins_space(this, space_arg, agent_space_id)?;
+                this.agent_set_favorite(space_id, tab_id, favorite, cx)
+                    .map_err(failed)?;
+                let text = if favorite {
+                    format!("Added t{tab_id} to favorites.")
+                } else {
+                    format!("Removed t{tab_id} from favorites.")
+                };
+                Ok(json!({
+                    "space_id": space_id,
+                    "tab": format!("t{tab_id}"),
+                    "favorite": favorite,
+                    "text": text,
+                }))
+            })
         }
 
         "folder_create" => {
-            let name = params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("New folder")
-                .to_string();
-            let parent = match params.get("folder_id") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(parse_u64_id(v, "folder_id")?),
-            };
-            window
-                .update(cx, |this, _, cx| {
-                    let space_id = match space_arg {
-                        Some(_) => this
-                            .agent_resolve_space(space_arg)
-                            .ok_or_else(|| failed("Space not found."))?,
-                        None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                    };
-                    let folder = this
-                        .agent_folder_create(space_id, name, parent, cx)
-                        .map_err(failed)?;
-                    let fid = folder["id"].as_u64().unwrap_or(0);
-                    let fname = folder["name"].as_str().unwrap_or("");
-                    Ok(json!({
-                        "folder": folder,
-                        "text": format!("Created folder {fid} ({fname})."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let name = opt_str(params, "name").unwrap_or("New folder").to_string();
+            let parent = opt_u64_id(params, "folder_id")?;
+            with_window(window, cx, |this, _, cx| {
+                let space_id = resolve_pins_space(this, space_arg, agent_space_id)?;
+                let folder = this
+                    .agent_folder_create(space_id, name, parent, cx)
+                    .map_err(failed)?;
+                let fid = folder["id"].as_u64().unwrap_or(0);
+                let fname = folder["name"].as_str().unwrap_or("");
+                Ok(json!({
+                    "folder": folder,
+                    "text": format!("Created folder {fid} ({fname})."),
+                }))
+            })
         }
 
         "folder_move" => {
-            let tab_id = parse_tab_id(required_str(params, "tab")?)?;
-            let folder_id = match params.get("folder_id") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(parse_u64_id(v, "folder_id")?),
-            };
-            window
-                .update(cx, |this, _, cx| {
-                    let space_id = match space_arg {
-                        Some(_) => this
-                            .agent_resolve_space(space_arg)
-                            .ok_or_else(|| failed("Space not found."))?,
-                        None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                    };
-                    this.agent_folder_move_tab(space_id, tab_id, folder_id, cx)
-                        .map_err(failed)?;
-                    Ok(json!({
-                        "space_id": space_id,
-                        "tab": format!("t{tab_id}"),
-                        "folder_id": folder_id,
-                        "text": match folder_id {
-                            Some(fid) => format!("Moved t{tab_id} into folder {fid}."),
-                            None => format!("Moved t{tab_id} out of folder."),
-                        },
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let tab_id = parse_tab_id(req_str(params, "tab")?)?;
+            let folder_id = opt_u64_id(params, "folder_id")?;
+            with_window(window, cx, |this, _, cx| {
+                let space_id = resolve_pins_space(this, space_arg, agent_space_id)?;
+                this.agent_folder_move_tab(space_id, tab_id, folder_id, cx)
+                    .map_err(failed)?;
+                let text = match folder_id {
+                    Some(fid) => format!("Moved t{tab_id} into folder {fid}."),
+                    None => format!("Moved t{tab_id} out of folder."),
+                };
+                Ok(json!({
+                    "space_id": space_id,
+                    "tab": format!("t{tab_id}"),
+                    "folder_id": folder_id,
+                    "text": text,
+                }))
+            })
         }
 
         "folder_delete" => {
-            let fid = parse_u64_id(
-                params.get("folder_id").unwrap_or(&Value::Null),
-                "folder_id",
-            )?;
-            window
-                .update(cx, |this, _, cx| {
-                    let space_id = match space_arg {
-                        Some(_) => this
-                            .agent_resolve_space(space_arg)
-                            .ok_or_else(|| failed("Space not found."))?,
-                        None => agent_space_id.unwrap_or_else(|| this.current_space_id()),
-                    };
-                    this.agent_folder_delete(space_id, fid, cx)
-                        .map_err(failed)?;
-                    Ok(json!({
-                        "space_id": space_id,
-                        "folder_id": fid,
-                        "deleted": true,
-                        "text": format!("Deleted folder {fid}."),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let fid = parse_u64_id(params.get("folder_id").unwrap_or(&Value::Null), "folder_id")?;
+            with_window(window, cx, |this, _, cx| {
+                let space_id = resolve_pins_space(this, space_arg, agent_space_id)?;
+                this.agent_folder_delete(space_id, fid, cx)
+                    .map_err(failed)?;
+                Ok(json!({
+                    "space_id": space_id,
+                    "folder_id": fid,
+                    "deleted": true,
+                    "text": format!("Deleted folder {fid}."),
+                }))
+            })
         }
 
         other => Err(bad_request(format!("Unknown `pins` action {other:?}."))),
@@ -678,6 +531,40 @@ pub(super) fn pins(
 // 4. `history`
 // ---------------------------------------------------------------------------
 
+fn format_history_entries<'a>(
+    raw: impl IntoIterator<Item = &'a HistoryEntry>,
+    empty_msg: String,
+) -> (Vec<Value>, String) {
+    let entries: Vec<Value> = raw
+        .into_iter()
+        .map(|e| {
+            json!({
+                "url": e.url,
+                "title": e.title,
+                "visits": e.visits,
+                "typed": e.typed,
+                "last_visit": e.last_visit,
+            })
+        })
+        .collect();
+    let text = if entries.is_empty() {
+        empty_msg
+    } else {
+        entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "- {} ({})",
+                    e["title"].as_str().unwrap_or(""),
+                    e["url"].as_str().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    (entries, text)
+}
+
 pub(super) fn history(
     connection: u64,
     params: &Value,
@@ -685,10 +572,7 @@ pub(super) fn history(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     ensure_connected(connection, cancel, cx)?;
-    let action = params
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("recent");
+    let action = opt_str(params, "action").unwrap_or("recent");
     let limit = params
         .get("limit")
         .and_then(Value::as_u64)
@@ -708,92 +592,28 @@ pub(super) fn history(
 
     match action {
         "recent" => {
-            let entries = cx.update(|cx| {
-                let history = History::global(cx);
-                history
-                    .read(cx)
-                    .recent(&profile, limit)
-                    .into_iter()
-                    .map(|e| {
-                        json!({
-                            "url": e.url,
-                            "title": e.title,
-                            "visits": e.visits,
-                            "typed": e.typed,
-                            "last_visit": e.last_visit,
-                        })
-                    })
-                    .collect::<Vec<_>>()
+            let (entries, text) = cx.update(|cx| {
+                let raw = History::global(cx).read(cx).recent(&profile, limit);
+                format_history_entries(&raw, "No recent history.".to_string())
             });
-            let text = if entries.is_empty() {
-                "No recent history.".to_string()
-            } else {
-                entries
-                    .iter()
-                    .map(|e| {
-                        format!(
-                            "- {} ({})",
-                            e["title"].as_str().unwrap_or(""),
-                            e["url"].as_str().unwrap_or("")
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            Ok(json!({
-                "entries": entries,
-                "count": entries.len(),
-                "text": text,
-            }))
+            Ok(json!({ "entries": entries, "count": entries.len(), "text": text }))
         }
 
         "search" => {
-            let query = required_str(params, "query")?.to_string();
-            let entries = cx.update(|cx| {
+            let query = req_str(params, "query")?.to_string();
+            let (entries, text) = cx.update(|cx| {
                 let history = History::global(cx);
                 let h = history.read(cx);
-                let all = h.entries(&profile);
-                rank(&query, all, now_ms(), limit)
-                    .into_iter()
-                    .map(|e| {
-                        json!({
-                            "url": e.url,
-                            "title": e.title,
-                            "visits": e.visits,
-                            "typed": e.typed,
-                            "last_visit": e.last_visit,
-                        })
-                    })
-                    .collect::<Vec<_>>()
+                let raw = rank(&query, h.entries(&profile), now_ms(), limit);
+                format_history_entries(raw, format!("No history matches {query:?}."))
             });
-            let text = if entries.is_empty() {
-                format!("No history matches {query:?}.")
-            } else {
-                entries
-                    .iter()
-                    .map(|e| {
-                        format!(
-                            "- {} ({})",
-                            e["title"].as_str().unwrap_or(""),
-                            e["url"].as_str().unwrap_or("")
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            Ok(json!({
-                "query": query,
-                "entries": entries,
-                "count": entries.len(),
-                "text": text,
-            }))
+            Ok(json!({ "query": query, "entries": entries, "count": entries.len(), "text": text }))
         }
 
         "forget" => {
-            let url = required_str(params, "url")?.to_string();
+            let url = req_str(params, "url")?.to_string();
             cx.update(|cx| {
-                let history = History::global(cx);
-                history.update(cx, |h, cx| h.forget(&profile, &url, cx));
+                History::global(cx).update(cx, |h, cx| h.forget(&profile, &url, cx));
             });
             Ok(json!({
                 "url": url,
@@ -817,106 +637,81 @@ pub(super) fn extensions(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     ensure_connected(connection, cancel, cx)?;
-    let action = params
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("list");
-
+    let action = opt_str(params, "action").unwrap_or("list");
     let (window, _) = cx.update(|cx| workspace_window(connection, cx))?;
 
     match action {
-        "list" => window
-            .update(cx, |this, _, cx| {
-                let items = this.agent_extensions_list(cx);
-                let text = if items.is_empty() {
-                    "No extensions installed.".to_string()
-                } else {
-                    items
-                        .iter()
-                        .map(|e| {
-                            format!(
-                                "- [{}] {} v{} ({})",
-                                e["id"].as_str().unwrap_or(""),
-                                e["name"].as_str().unwrap_or(""),
-                                e["version"].as_str().unwrap_or(""),
-                                if e["enabled"].as_bool().unwrap_or(false) {
-                                    "enabled"
-                                } else {
-                                    "disabled"
-                                }
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                Ok(json!({
-                    "extensions": items,
-                    "count": items.len(),
-                    "text": text,
-                }))
-            })
-            .map_err(|_| failed("Window closed."))?,
+        "list" => with_window(window, cx, |this, _, cx| {
+            let items = this.agent_extensions_list(cx);
+            let text = if items.is_empty() {
+                "No extensions installed.".to_string()
+            } else {
+                items
+                    .iter()
+                    .map(|e| {
+                        let status = if e["enabled"].as_bool().unwrap_or(false) {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        };
+                        format!(
+                            "- [{}] {} v{} ({status})",
+                            e["id"].as_str().unwrap_or(""),
+                            e["name"].as_str().unwrap_or(""),
+                            e["version"].as_str().unwrap_or(""),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(json!({ "extensions": items, "count": items.len(), "text": text }))
+        }),
 
         "info" => {
-            let id = required_str(params, "id")?;
-            window
-                .update(cx, |this, _, cx| {
-                    let info = this
-                        .agent_extension_info(id, cx)
-                        .ok_or_else(|| failed(format!("Extension {id:?} not found.")))?;
-                    let name = info["name"].as_str().unwrap_or("");
-                    let ver = info["version"].as_str().unwrap_or("");
-                    Ok(json!({
-                        "extension": info,
-                        "text": format!("{name} v{ver} ({id})"),
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let id = req_str(params, "id")?;
+            with_window(window, cx, |this, _, cx| {
+                let info = this
+                    .agent_extension_info(id, cx)
+                    .ok_or_else(|| failed(format!("Extension {id:?} not found.")))?;
+                let name = info["name"].as_str().unwrap_or("");
+                let ver = info["version"].as_str().unwrap_or("");
+                Ok(json!({
+                    "extension": info,
+                    "text": format!("{name} v{ver} ({id})"),
+                }))
+            })
         }
 
         "set_enabled" => {
-            let id = required_str(params, "id")?;
-            let enabled = params
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| bad_request("`enabled` (boolean) is required for set_enabled."))?;
-            window
-                .update(cx, |this, _, cx| {
-                    this.agent_extension_set_enabled(id, enabled, cx)
-                        .map_err(failed)?;
-                    Ok(json!({
-                        "id": id,
-                        "enabled": enabled,
-                        "text": if enabled {
-                            format!("Enabled extension {id}.")
-                        } else {
-                            format!("Disabled extension {id}.")
-                        },
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            let id = req_str(params, "id")?;
+            let enabled = req_bool(params, "enabled", "set_enabled")?;
+            with_window(window, cx, |this, _, cx| {
+                this.agent_extension_set_enabled(id, enabled, cx)
+                    .map_err(failed)?;
+                let verb = if enabled { "Enabled" } else { "Disabled" };
+                Ok(json!({
+                    "id": id,
+                    "enabled": enabled,
+                    "text": format!("{verb} extension {id}."),
+                }))
+            })
         }
 
         "pin" => {
-            let id = required_str(params, "id")?;
+            let id = req_str(params, "id")?;
             let pinned = params
                 .get("pinned")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            window
-                .update(cx, |this, _, cx| {
-                    this.agent_extension_pin(id, pinned, cx).map_err(failed)?;
-                    Ok(json!({
-                        "id": id,
-                        "pinned": pinned,
-                        "text": if pinned {
-                            format!("Pinned extension {id}.")
-                        } else {
-                            format!("Unpinned extension {id}.")
-                        },
-                    }))
-                })
-                .map_err(|_| failed("Window closed."))?
+            with_window(window, cx, |this, _, cx| {
+                this.agent_extension_pin(id, pinned, cx).map_err(failed)?;
+                let verb = if pinned { "Pinned" } else { "Unpinned" };
+                Ok(json!({
+                    "id": id,
+                    "pinned": pinned,
+                    "text": format!("{verb} extension {id}."),
+                }))
+            })
         }
 
         other => Err(bad_request(format!(
@@ -936,10 +731,7 @@ pub(super) fn downloads(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     ensure_connected(connection, cancel, cx)?;
-    let action = params
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("list");
+    let action = opt_str(params, "action").unwrap_or("list");
 
     if action == "list" {
         let limit = params
@@ -953,8 +745,7 @@ pub(super) fn downloads(
             .unwrap_or(false);
 
         let (items, active_count, lines) = cx.update(|cx| {
-            let downloads = Downloads::global(cx);
-            let list = downloads.read(cx).list();
+            let list = Downloads::global(cx).read(cx).list();
             let active_count = list.items().iter().filter(|item| item.is_active()).count();
             let mut items = Vec::new();
             let mut lines = Vec::new();
@@ -997,7 +788,7 @@ pub(super) fn downloads(
     }
 
     let key = parse_u64_id(params.get("id").unwrap_or(&Value::Null), "id")?;
-    match action {
+    let text = match action {
         "pause" | "resume" | "cancel" => {
             let dl_action = match action {
                 "pause" => DownloadAction::Pause,
@@ -1005,8 +796,7 @@ pub(super) fn downloads(
                 _ => DownloadAction::Cancel,
             };
             cx.update(|cx| {
-                let downloads = Downloads::global(cx);
-                downloads.update(cx, |d, cx| {
+                Downloads::global(cx).update(cx, |d, cx| {
                     if d.list().item(key).is_none() {
                         return Err(failed(format!("Download {key} not found.")));
                     }
@@ -1014,32 +804,22 @@ pub(super) fn downloads(
                     Ok(())
                 })
             })?;
-            Ok(json!({
-                "id": key,
-                "action": action,
-                "text": format!("Download {key}: {action} requested."),
-            }))
+            format!("Download {key}: {action} requested.")
         }
         "reveal" => {
             cx.update(|cx| {
-                let downloads = Downloads::global(cx);
-                let d = downloads.read(cx);
+                let d = Downloads::global(cx).read(cx);
                 if d.list().item(key).is_none() {
                     return Err(failed(format!("Download {key} not found.")));
                 }
                 d.reveal(key, cx);
                 Ok(())
             })?;
-            Ok(json!({
-                "id": key,
-                "action": "reveal",
-                "text": format!("Revealed download {key} in Finder."),
-            }))
+            format!("Revealed download {key} in Finder.")
         }
         "forget" => {
             cx.update(|cx| {
-                let downloads = Downloads::global(cx);
-                downloads.update(cx, |d, cx| {
+                Downloads::global(cx).update(cx, |d, cx| {
                     if d.list().item(key).is_none() {
                         return Err(failed(format!("Download {key} not found.")));
                     }
@@ -1047,14 +827,13 @@ pub(super) fn downloads(
                     Ok(())
                 })
             })?;
-            Ok(json!({
-                "id": key,
-                "action": "forget",
-                "text": format!("Forgot download {key}."),
-            }))
+            format!("Forgot download {key}.")
         }
-        other => Err(bad_request(format!(
-            "Unknown `downloads` action {other:?}."
-        ))),
-    }
+        other => {
+            return Err(bad_request(format!(
+                "Unknown `downloads` action {other:?}."
+            )))
+        }
+    };
+    Ok(json!({ "id": key, "action": action, "text": text }))
 }

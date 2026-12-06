@@ -18,7 +18,23 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+
+fn null_as_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn deserialize_checked<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(b.to_string())),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(other) => Ok(Some(other.to_string())),
+    }
+}
 
 /// Roles an agent can act on. Each gets a ref.
 const INTERACTIVE: &[&str] = &[
@@ -174,157 +190,90 @@ pub struct Snapshot {
 }
 
 /// One DOM/accessibility node extracted in-process by `agent_renderer.js`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct RendererNode {
+    #[serde(deserialize_with = "null_as_default")]
     pub id: u32,
+    #[serde(deserialize_with = "null_as_default")]
     pub role: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
     pub value: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub hidden: bool,
     pub level: Option<i64>,
+    #[serde(deserialize_with = "deserialize_checked")]
     pub checked: Option<String>,
     pub selected: Option<bool>,
     pub expanded: Option<bool>,
+    #[serde(deserialize_with = "null_as_default")]
     pub disabled: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub required: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub interactive: bool,
 }
 
-impl RendererNode {
-    fn from_value(v: &Value) -> Self {
-        let checked = match v.get("checked") {
-            None | Some(Value::Null) => None,
-            Some(Value::Bool(b)) => Some(b.to_string()),
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(other) => Some(other.to_string()),
-        };
-        Self {
-            id: v.get("id").and_then(Value::as_u64).unwrap_or(0) as u32,
-            role: v
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            name: v
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            value: v.get("value").and_then(Value::as_str).map(str::to_string),
-            hidden: v.get("hidden").and_then(Value::as_bool).unwrap_or(false),
-            level: v.get("level").and_then(Value::as_i64),
-            checked,
-            selected: v.get("selected").and_then(Value::as_bool),
-            expanded: v.get("expanded").and_then(Value::as_bool),
-            disabled: v.get("disabled").and_then(Value::as_bool).unwrap_or(false),
-            required: v.get("required").and_then(Value::as_bool).unwrap_or(false),
-            interactive: v
-                .get("interactive")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        }
-    }
-}
-
 /// Geometry of a visible `<iframe>` element reported by the main frame extractor.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct RendererIframe {
+    #[serde(deserialize_with = "null_as_default")]
     pub src: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub x: f64,
+    #[serde(deserialize_with = "null_as_default")]
     pub y: f64,
     #[allow(dead_code)]
+    #[serde(deserialize_with = "null_as_default")]
     pub w: f64,
     #[allow(dead_code)]
+    #[serde(deserialize_with = "null_as_default")]
     pub h: f64,
 }
 
-impl RendererIframe {
-    fn from_value(v: &Value) -> Self {
-        Self {
-            src: v
-                .get("src")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            x: v.get("x").and_then(Value::as_f64).unwrap_or(0.0),
-            y: v.get("y").and_then(Value::as_f64).unwrap_or(0.0),
-            w: v.get("w").and_then(Value::as_f64).unwrap_or(0.0),
-            h: v.get("h").and_then(Value::as_f64).unwrap_or(0.0),
-        }
-    }
-}
-
 /// JSON response payload for the renderer `"extract"` operation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct RendererExtract {
+    #[serde(deserialize_with = "null_as_default")]
     pub ok: bool,
     #[allow(dead_code)]
+    #[serde(deserialize_with = "null_as_default")]
     pub gone: bool,
     pub error: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub title: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub url: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub scroll_y: i64,
+    #[serde(deserialize_with = "null_as_default")]
     pub viewport_h: i64,
+    #[serde(deserialize_with = "null_as_default")]
     pub page_h: i64,
+    #[serde(deserialize_with = "null_as_default")]
     pub above_count: usize,
+    #[serde(deserialize_with = "null_as_default")]
     pub below_count: usize,
+    #[serde(deserialize_with = "null_as_default")]
     pub nodes: Vec<RendererNode>,
+    #[serde(deserialize_with = "null_as_default")]
     pub iframes: Vec<RendererIframe>,
+    #[serde(deserialize_with = "null_as_default")]
     pub webmcp: Vec<String>,
 }
 
 impl RendererExtract {
     /// Decodes a UTF-8 JSON byte slice returned by `RendererBridge`.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, String> {
-        let val: Value = serde_json::from_slice(bytes)
-            .map_err(|e| format!("invalid renderer extract JSON: {e}"))?;
-        Ok(Self::from_value(&val))
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid renderer extract JSON: {e}"))
     }
 
     /// Decodes a parsed [`serde_json::Value`] into a [`RendererExtract`].
     pub fn from_value(v: &Value) -> Self {
-        let nodes = v
-            .get("nodes")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().map(RendererNode::from_value).collect())
-            .unwrap_or_default();
-        let iframes = v
-            .get("iframes")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().map(RendererIframe::from_value).collect())
-            .unwrap_or_default();
-        let webmcp = v
-            .get("webmcp")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self {
-            ok: v.get("ok").and_then(Value::as_bool).unwrap_or(false),
-            gone: v.get("gone").and_then(Value::as_bool).unwrap_or(false),
-            error: v.get("error").and_then(Value::as_str).map(str::to_string),
-            title: v
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            url: v
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            scroll_y: v.get("scroll_y").and_then(Value::as_i64).unwrap_or(0),
-            viewport_h: v.get("viewport_h").and_then(Value::as_i64).unwrap_or(0),
-            page_h: v.get("page_h").and_then(Value::as_i64).unwrap_or(0),
-            above_count: v.get("above_count").and_then(Value::as_u64).unwrap_or(0) as usize,
-            below_count: v.get("below_count").and_then(Value::as_u64).unwrap_or(0) as usize,
-            nodes,
-            iframes,
-            webmcp,
-        }
+        serde_json::from_value(v.clone()).unwrap_or_default()
     }
 }
 
@@ -651,25 +600,33 @@ fn emit_items(
     (text, refs, left_out, folded)
 }
 
-/// Builds a [`Snapshot`] directly from renderer-extracted frame payloads,
-/// emitting the same `- role "name" [attrs, ref=eN]: value` format as
-/// [`build_with_refs`] while preserving stable refs via `prev_key_to_ref`.
-#[allow(dead_code)]
-pub fn build_from_renderer(
-    frames: &[RendererFrameInput],
-    interactive: bool,
-    prev_key_to_ref: Option<&HashMap<(String, u32), String>>,
-    next_ref_start: usize,
-) -> (Snapshot, usize) {
-    build_from_renderer_with_options(
-        frames,
-        Options {
-            interactive,
-            ..Options::default()
-        },
-        prev_key_to_ref,
-        next_ref_start,
-    )
+fn append_snapshot_footer(
+    text: &mut String,
+    max_bytes: usize,
+    left_out: usize,
+    above: Option<(usize, i64)>,
+    below: Option<(usize, i64, i64, i64)>,
+) {
+    let mut push_if_fits = |note: String| {
+        if text.len() + note.len() <= max_bytes {
+            text.push_str(&note);
+        }
+    };
+    if left_out > 0 {
+        push_if_fits(format!(
+            "… and {left_out} more elements, left out for space. Snapshot part of the page with `selector`.\n"
+        ));
+    }
+    if let Some((count, scroll_y)) = above {
+        push_if_fits(format!(
+            "[more content above viewport: {count} elements, scrollY={scroll_y}px]\n"
+        ));
+    }
+    if let Some((count, scroll_y, viewport_h, page_h)) = below {
+        push_if_fits(format!(
+            "[more content below viewport: {count} elements, scrollY={scroll_y}px, viewport {viewport_h}px / page {page_h}px]\n"
+        ));
+    }
 }
 
 /// Builds a [`Snapshot`] from renderer-extracted frame payloads using full
@@ -793,34 +750,18 @@ pub fn build_from_renderer_with_options(
         if !webmcp_prefix.is_empty() && webmcp_prefix.len() + main_text.len() <= options.max_bytes {
             main_text.insert_str(0, &webmcp_prefix);
         }
-        if main_left_out > 0 {
-            let note = format!(
-                "… and {main_left_out} more elements, left out for space. Snapshot part of the page with `selector`.\n"
-            );
-            if main_text.len() + note.len() <= options.max_bytes {
-                main_text.push_str(&note);
-            }
-        }
-        if main.data.above_count > 0 || main.data.below_count > 0 {
-            if main.data.above_count > 0 {
-                let hint = format!(
-                    "[more content above viewport: {} elements, scrollY={}px]\n",
-                    main.data.above_count, main.data.scroll_y
-                );
-                if main_text.len() + hint.len() <= options.max_bytes {
-                    main_text.push_str(&hint);
-                }
-            }
-            if main.data.below_count > 0 {
-                let hint = format!(
-                    "[more content below viewport: {} elements, scrollY={}px, viewport {}px / page {}px]\n",
-                    main.data.below_count, main.data.scroll_y, main.data.viewport_h, main.data.page_h
-                );
-                if main_text.len() + hint.len() <= options.max_bytes {
-                    main_text.push_str(&hint);
-                }
-            }
-        }
+        append_snapshot_footer(
+            &mut main_text,
+            options.max_bytes,
+            main_left_out,
+            (main.data.above_count > 0).then_some((main.data.above_count, main.data.scroll_y)),
+            (main.data.below_count > 0).then_some((
+                main.data.below_count,
+                main.data.scroll_y,
+                main.data.viewport_h,
+                main.data.page_h,
+            )),
+        );
         (main_text, main_refs, main_left_out, main_folded)
     } else {
         (String::new(), Vec::new(), 0, 0)
@@ -897,31 +838,10 @@ struct Node<'a> {
     children: Vec<&'a str>,
 }
 
-/// Builds a snapshot from `nodes`, the `nodes` of `Accessibility.getFullAXTree`.
-/// The values of the elements in `hidden` (DOM node ids: password, card and
-/// one-time-code fields) are never shown.
-#[allow(dead_code)]
-pub fn build(nodes: &[Value], hidden: &HashSet<i64>, options: Options) -> Snapshot {
-    build_with_refs(nodes, hidden, options, None, None, 1).0
-}
-
-/// Builds a snapshot from `nodes`, optionally restricted to elements visible in
-/// `viewport`, appending overflow hints when content exists above or below.
-#[allow(dead_code)]
-pub fn build_with_viewport(
-    nodes: &[Value],
-    hidden: &HashSet<i64>,
-    options: Options,
-    viewport: Option<&ViewportInfo>,
-) -> Snapshot {
-    build_with_refs(nodes, hidden, options, viewport, None, 1).0
-}
-
 /// Builds a snapshot from `nodes`, reusing prior `eK` ref ids from
 /// `prev_node_to_ref` for matching `backendDOMNodeId`s and assigning fresh ids
 /// starting from `next_ref_start.max(max_reused + 1)` to new elements.
 /// Returns the built [`Snapshot`] along with the next unused numeric ref id.
-#[allow(dead_code)]
 pub fn build_with_refs(
     nodes: &[Value],
     hidden: &HashSet<i64>,
@@ -986,37 +906,27 @@ pub fn build_with_refs(
         prev_node_to_ref,
         &mut next_id,
     );
-    if left_out > 0 {
-        let note = format!(
-            "… and {left_out} more elements, left out for space. Snapshot part of the page with `selector`.\n"
-        );
-        if text.len() + note.len() <= options.max_bytes {
-            text.push_str(&note);
-        }
-    }
-    if let Some(vp) = viewport {
-        let has_above = vp.above_count > 0 || vp.scroll_y > 0;
-        let has_below = vp.below_count > 0
-            || (vp.page_height > 0 && vp.scroll_y + vp.viewport_height < vp.page_height);
-        if has_above {
-            let hint = format!(
-                "[more content above viewport: {} elements, scrollY={}px]\n",
-                vp.above_count, vp.scroll_y
-            );
-            if text.len() + hint.len() <= options.max_bytes {
-                text.push_str(&hint);
-            }
-        }
-        if has_below {
-            let hint = format!(
-                "[more content below viewport: {} elements, scrollY={}px, viewport {}px / page {}px]\n",
-                vp.below_count, vp.scroll_y, vp.viewport_height, vp.page_height
-            );
-            if text.len() + hint.len() <= options.max_bytes {
-                text.push_str(&hint);
-            }
-        }
-    }
+    append_snapshot_footer(
+        &mut text,
+        options.max_bytes,
+        left_out,
+        viewport
+            .filter(|vp| vp.above_count > 0 || vp.scroll_y > 0)
+            .map(|vp| (vp.above_count, vp.scroll_y)),
+        viewport
+            .filter(|vp| {
+                vp.below_count > 0
+                    || (vp.page_height > 0 && vp.scroll_y + vp.viewport_height < vp.page_height)
+            })
+            .map(|vp| {
+                (
+                    vp.below_count,
+                    vp.scroll_y,
+                    vp.viewport_height,
+                    vp.page_height,
+                )
+            }),
+    );
     if text.is_empty() {
         text = empty_page_note(options.interactive).to_string();
     }
@@ -1417,13 +1327,6 @@ fn prop_i64(raw: &Value, name: &str) -> Option<i64> {
     prop_value(raw, name).and_then(Value::as_i64)
 }
 
-/// Text on one line: runs of white space as one space, no invisible
-/// characters, and cut at [`MAX_NAME`] characters.
-#[allow(dead_code)]
-fn clean(text: &str) -> String {
-    clean_with_limit(text, MAX_NAME)
-}
-
 /// Text on one line, cut at `max_name` characters.
 fn clean_with_limit(text: &str, max_name: usize) -> String {
     let visible = text.chars().filter(|character| {
@@ -1449,6 +1352,40 @@ fn clean_with_limit(text: &str, max_name: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn build_from_renderer(
+        frames: &[RendererFrameInput],
+        interactive: bool,
+        prev_key_to_ref: Option<&HashMap<(String, u32), String>>,
+        next_ref_start: usize,
+    ) -> (Snapshot, usize) {
+        build_from_renderer_with_options(
+            frames,
+            Options {
+                interactive,
+                ..Options::default()
+            },
+            prev_key_to_ref,
+            next_ref_start,
+        )
+    }
+
+    fn build(nodes: &[Value], hidden: &HashSet<i64>, options: Options) -> Snapshot {
+        build_with_refs(nodes, hidden, options, None, None, 1).0
+    }
+
+    fn build_with_viewport(
+        nodes: &[Value],
+        hidden: &HashSet<i64>,
+        options: Options,
+        viewport: Option<&ViewportInfo>,
+    ) -> Snapshot {
+        build_with_refs(nodes, hidden, options, viewport, None, 1).0
+    }
+
+    fn clean(text: &str) -> String {
+        clean_with_limit(text, MAX_NAME)
+    }
 
     /// A sign-in page, as Chromium describes it, cut down.
     fn sign_in_page() -> Vec<Value> {

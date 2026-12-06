@@ -70,6 +70,33 @@
     return null;
   }
 
+  function bindGetters(proto, props) {
+    const out = {};
+    if (!proto) return out;
+    for (let i = 0; i < props.length; i++) {
+      out[props[i]] = findGetter(proto, props[i]);
+    }
+    return out;
+  }
+
+  function safeGet(getter, obj, fallback) {
+    if (!getter || !obj) return fallback;
+    try {
+      return call(getter, obj);
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function safeCall(fn, obj, fallback, a, b) {
+    if (!fn || !obj) return fallback;
+    try {
+      return call(fn, obj, a, b);
+    } catch (_) {
+      return fallback;
+    }
+  }
+
   function findGetter(obj, prop) {
     const d = findDesc(obj, prop);
     return d && typeof d.get === 'function' ? d.get : null;
@@ -109,7 +136,6 @@
 
   // Native DOM methods
   const docQuerySelector = DocProto.querySelector;
-  const docQuerySelectorAll = DocProto.querySelectorAll;
   const docElementsFromPoint = DocProto.elementsFromPoint;
   const docGetElementById = DocProto.getElementById;
   const docGetElementsByTagName = DocProto ? DocProto.getElementsByTagName : null;
@@ -129,7 +155,6 @@
   const elSetAttribute = ElProto.setAttribute;
   const elRemoveAttribute = ElProto.removeAttribute;
   const elHasAttribute = ElProto.hasAttribute;
-  const elMatches = ElProto.matches;
   const elScrollIntoView = ElProto.scrollIntoView;
   const elClosest = ElProto.closest;
   const elQuerySelector = ElProto.querySelector;
@@ -144,236 +169,106 @@
   const winGetComputedStyle =
     (typeof Window !== 'undefined' && Window.prototype.getComputedStyle) || win.getComputedStyle;
   const cssGetPropertyValue = CSSStyleProto ? CSSStyleProto.getPropertyValue : null;
-  const inputSelect = InputProto.select;
-  const textAreaSelect = TextAreaProto.select;
 
   // Native DOM getters / setters
-  const getTagName = findGetter(ElProto, 'tagName');
-  const getElId = findGetter(ElProto, 'id');
-  const getElChildren = findGetter(ElProto, 'children');
-  const getShadowRoot = findGetter(ElProto, 'shadowRoot');
-  const getElScrollHeight = findGetter(ElProto, 'scrollHeight');
+  const {
+    tagName: getTagName, id: getElId, children: getElChildren,
+    shadowRoot: getShadowRoot, scrollHeight: getElScrollHeight,
+  } = bindGetters(ElProto, ['tagName', 'id', 'children', 'shadowRoot', 'scrollHeight']);
 
-  const getNodeType = findGetter(NodeProto, 'nodeType');
-  const getParentNode = findGetter(NodeProto, 'parentNode');
-  const getParentElement = findGetter(NodeProto, 'parentElement');
-  const getTextContent = findGetter(NodeProto, 'textContent');
-  const getFirstChild = findGetter(NodeProto, 'firstChild');
-  const getNextSibling = findGetter(NodeProto, 'nextSibling');
+  const {
+    nodeType: getNodeType, parentNode: getParentNode, textContent: getTextContent,
+    firstChild: getFirstChild, nextSibling: getNextSibling,
+    isConnected: getIsConnected, ownerDocument: getOwnerDocument,
+  } = bindGetters(NodeProto, [
+    'nodeType', 'parentNode', 'textContent', 'firstChild',
+    'nextSibling', 'isConnected', 'ownerDocument',
+  ]);
   const setTextContent = findSetter(NodeProto, 'textContent');
-  const getIsConnected = findGetter(NodeProto, 'isConnected');
-  const getOwnerDocument = findGetter(NodeProto, 'ownerDocument');
 
-  const getSrHost = ShadowRootProto ? findGetter(ShadowRootProto, 'host') : null;
-  const getSrChildren = ShadowRootProto ? findGetter(ShadowRootProto, 'children') : null;
+  const { host: getSrHost, children: getSrChildren } = bindGetters(ShadowRootProto, ['host', 'children']);
 
-  const getDocTitle = findGetter(DocProto, 'title');
-  const getDocReadyState = findGetter(DocProto, 'readyState');
-  const getDocBody = findGetter(DocProto, 'body');
-  const getDocElement = findGetter(DocProto, 'documentElement');
-  const getDocURL = findGetter(DocProto, 'URL');
+  const {
+    title: getDocTitle, body: getDocBody, documentElement: getDocElement,
+    URL: getDocURL, defaultView: getDocDefaultView,
+  } = bindGetters(DocProto, ['title', 'body', 'documentElement', 'URL', 'defaultView']);
   const getLocationHref = LocationProto ? findGetter(LocationProto, 'href') : null;
-  const getDocDefaultView = findGetter(DocProto, 'defaultView');
 
-  const getWinInnerWidth = findGetter(win, 'innerWidth');
-  const getWinInnerHeight = findGetter(win, 'innerHeight');
-  const getWinScrollX = findGetter(win, 'scrollX');
-  const getWinScrollY = findGetter(win, 'scrollY');
+  const { innerHeight: getWinInnerHeight, scrollY: getWinScrollY } = bindGetters(win, ['innerHeight', 'scrollY']);
 
-  const getHtmlHidden = findGetter(HtmlElProto, 'hidden');
-  const getHtmlTitle = findGetter(HtmlElProto, 'title');
-  const getIsContentEditable = findGetter(HtmlElProto, 'isContentEditable');
-  const getInnerText = findGetter(HtmlElProto, 'innerText');
+  const {
+    hidden: getHtmlHidden, title: getHtmlTitle,
+    isContentEditable: getIsContentEditable, innerText: getInnerText,
+  } = bindGetters(HtmlElProto, ['hidden', 'title', 'isContentEditable', 'innerText']);
 
-  const getInputValue = findGetter(InputProto, 'value');
+  const {
+    value: getInputValue, type: getInputType, multiple: getInputMultiple,
+    checked: getInputChecked, disabled: getInputDisabled, required: getInputRequired,
+    placeholder: getInputPlaceholder, labels: getInputLabels,
+  } = bindGetters(InputProto, ['value', 'type', 'multiple', 'checked', 'disabled', 'required', 'placeholder', 'labels']);
   const setInputValue = findSetter(InputProto, 'value');
-  const getInputType = findGetter(InputProto, 'type');
-  const getInputMultiple = findGetter(InputProto, 'multiple');
-  const getInputChecked = findGetter(InputProto, 'checked');
-  const getInputDisabled = findGetter(InputProto, 'disabled');
-  const getInputRequired = findGetter(InputProto, 'required');
-  const getInputPlaceholder = findGetter(InputProto, 'placeholder');
-  const getInputLabels = findGetter(InputProto, 'labels');
 
-  const getTextAreaValue = findGetter(TextAreaProto, 'value');
+  const {
+    value: getTextAreaValue, disabled: getTextAreaDisabled, required: getTextAreaRequired,
+    placeholder: getTextAreaPlaceholder, labels: getTextAreaLabels,
+  } = bindGetters(TextAreaProto, ['value', 'disabled', 'required', 'placeholder', 'labels']);
   const setTextAreaValue = findSetter(TextAreaProto, 'value');
-  const getTextAreaDisabled = findGetter(TextAreaProto, 'disabled');
-  const getTextAreaRequired = findGetter(TextAreaProto, 'required');
-  const getTextAreaPlaceholder = findGetter(TextAreaProto, 'placeholder');
-  const getTextAreaLabels = findGetter(TextAreaProto, 'labels');
 
-  const getSelectValue = findGetter(SelectProto, 'value');
+  const {
+    value: getSelectValue, multiple: getSelectMultiple, disabled: getSelectDisabled,
+    required: getSelectRequired, options: getSelectOptions,
+    selectedIndex: getSelectSelectedIndex, labels: getSelectLabels,
+  } = bindGetters(SelectProto, ['value', 'multiple', 'disabled', 'required', 'options', 'selectedIndex', 'labels']);
   const setSelectValue = findSetter(SelectProto, 'value');
-  const getSelectMultiple = findGetter(SelectProto, 'multiple');
-  const getSelectDisabled = findGetter(SelectProto, 'disabled');
-  const getSelectRequired = findGetter(SelectProto, 'required');
-  const getSelectOptions = findGetter(SelectProto, 'options');
-  const getSelectSelectedIndex = findGetter(SelectProto, 'selectedIndex');
-  const getSelectLabels = findGetter(SelectProto, 'labels');
 
-  const getOptionValue = findGetter(OptionProto, 'value');
-  const getOptionLabel = findGetter(OptionProto, 'label');
-  const getOptionText = findGetter(OptionProto, 'text');
-  const getOptionSelected = findGetter(OptionProto, 'selected');
+  const {
+    value: getOptionValue, label: getOptionLabel, text: getOptionText,
+    selected: getOptionSelected, disabled: getOptionDisabled,
+  } = bindGetters(OptionProto, ['value', 'label', 'text', 'selected', 'disabled']);
   const setOptionSelected = findSetter(OptionProto, 'selected');
-  const getOptionDisabled = findGetter(OptionProto, 'disabled');
 
   const getButtonDisabled = findGetter(ButtonProto, 'disabled');
-  const getAnchorHref = findGetter(AnchorProto, 'href');
   const getImageAlt = findGetter(ImageProto, 'alt');
-  const getIFrameSrc = findGetter(IFrameProto, 'src');
-  const getIFrameContentDocument = findGetter(IFrameProto, 'contentDocument');
+  const { src: getIFrameSrc, contentDocument: getIFrameContentDocument } = bindGetters(IFrameProto, ['src', 'contentDocument']);
 
-  const getRectLeft = RectProto ? findGetter(RectProto, 'left') : null;
-  const getRectTop = RectProto ? findGetter(RectProto, 'top') : null;
-  const getRectBottom = RectProto ? findGetter(RectProto, 'bottom') : null;
-  const getRectWidth = RectProto ? findGetter(RectProto, 'width') : null;
-  const getRectHeight = RectProto ? findGetter(RectProto, 'height') : null;
+  const {
+    left: getRectLeft, top: getRectTop, bottom: getRectBottom,
+    width: getRectWidth, height: getRectHeight,
+  } = bindGetters(RectProto, ['left', 'top', 'bottom', 'width', 'height']);
 
   const getHtmlCollLength = HTMLCollProto ? findGetter(HTMLCollProto, 'length') : null;
   const getNodeListLength = NodeListProto ? findGetter(NodeListProto, 'length') : null;
 
-  // Keep references to unused captured natives that might be useful / required
-  void docQuerySelectorAll;
-  void elMatches;
-  void getParentElement;
-  void getDocReadyState;
-  void getWinInnerWidth;
-  void getWinScrollX;
-  void getAnchorHref;
-  void inputSelect;
-  void textAreaSelect;
-
   // --- Static role sets (built at init time while intrinsics are pristine) ---
   const SKIP_TAGS = new _Set([
-    'SCRIPT',
-    'STYLE',
-    'NOSCRIPT',
-    'TEMPLATE',
-    'HEAD',
-    'META',
-    'LINK',
-    'TITLE',
-    'DEFS',
-    'CLIPPATH',
-    'LINEARGRADIENT',
-    'RADIALGRADIENT',
-    'STOP',
-    'MASK',
-    'FILTER',
-    'SYMBOL',
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'TITLE',
+    'DEFS', 'CLIPPATH', 'LINEARGRADIENT', 'RADIALGRADIENT', 'STOP', 'MASK', 'FILTER', 'SYMBOL',
   ]);
 
   const TX_TYPE_UNSUPPORTED_INPUT_TYPES = new _Set([
-    'file',
-    'date',
-    'time',
-    'datetime-local',
-    'month',
-    'week',
-    'color',
-    'range',
-    'checkbox',
-    'radio',
-    'button',
-    'submit',
-    'reset',
-    'image',
-    'hidden',
+    'file', 'date', 'time', 'datetime-local', 'month', 'week', 'color',
+    'range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'hidden',
   ]);
 
-  const INTERACTIVE_ROLES = new _Set([
-    'button',
-    'link',
-    'textbox',
-    'searchbox',
-    'checkbox',
-    'radio',
-    'combobox',
-    'listbox',
-    'option',
-    'menuitem',
-    'menuitemcheckbox',
-    'menuitemradio',
-    'slider',
-    'spinbutton',
-    'switch',
-    'tab',
-    'treeitem',
-    'DisclosureTriangle',
-    'ColorWell',
-  ]);
+  const INTERACTIVE_ROLE_LIST = [
+    'button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox',
+    'listbox', 'option', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
+    'slider', 'spinbutton', 'switch', 'tab', 'treeitem',
+    'DisclosureTriangle', 'ColorWell',
+  ];
+  const CONTENT_ROLE_LIST = [
+    'heading', 'paragraph', 'listitem', 'article', 'region', 'main',
+    'navigation', 'banner', 'contentinfo', 'complementary', 'form', 'dialog',
+    'alertdialog', 'alert', 'status', 'image', 'img', 'cell',
+    'columnheader', 'rowheader',
+  ];
 
-  const CONTENT_ROLES = new _Set([
-    'heading',
-    'paragraph',
-    'listitem',
-    'article',
-    'region',
-    'main',
-    'navigation',
-    'banner',
-    'contentinfo',
-    'complementary',
-    'form',
-    'dialog',
-    'alertdialog',
-    'alert',
-    'status',
-    'image',
-    'img',
-    'cell',
-    'columnheader',
-    'rowheader',
-  ]);
-
-  const HAS_VALUE_ROLES = new _Set([
-    'textbox',
-    'searchbox',
-    'combobox',
-    'slider',
-    'spinbutton',
-  ]);
-
-  const KNOWN_ARIA_ROLES = new _Set([
-    'button',
-    'link',
-    'textbox',
-    'searchbox',
-    'checkbox',
-    'radio',
-    'combobox',
-    'listbox',
-    'option',
-    'menuitem',
-    'menuitemcheckbox',
-    'menuitemradio',
-    'slider',
-    'spinbutton',
-    'switch',
-    'tab',
-    'treeitem',
-    'heading',
-    'paragraph',
-    'listitem',
-    'article',
-    'region',
-    'main',
-    'navigation',
-    'banner',
-    'contentinfo',
-    'complementary',
-    'form',
-    'dialog',
-    'alertdialog',
-    'alert',
-    'status',
-    'image',
-    'img',
-    'cell',
-    'columnheader',
-    'rowheader',
-  ]);
+  const INTERACTIVE_ROLES = new _Set(INTERACTIVE_ROLE_LIST);
+  const CONTENT_ROLES = new _Set(CONTENT_ROLE_LIST);
+  const HAS_VALUE_ROLES = new _Set(['textbox', 'searchbox', 'combobox', 'slider', 'spinbutton']);
+  const KNOWN_ARIA_ROLES = new _Set(
+    INTERACTIVE_ROLE_LIST.slice(0, -2).concat(CONTENT_ROLE_LIST)
+  );
 
   const MAX_NAME_LEN = 200;
   const MAX_VALUE_LEN = 500;
@@ -394,12 +289,7 @@
   }
 
   function isElConnected(el) {
-    if (!el || !getIsConnected) return false;
-    try {
-      return !!call(getIsConnected, el);
-    } catch (_) {
-      return false;
-    }
+    return !!safeGet(getIsConnected, el, false);
   }
 
   function lookupNode(id) {
@@ -521,27 +411,15 @@
   }
 
   function getTag(el) {
-    try {
-      return getTagName ? call(getTagName, el) : '';
-    } catch (_) {
-      return '';
-    }
+    return safeGet(getTagName, el, '');
   }
 
   function getAttr(el, name) {
-    try {
-      return call(elGetAttribute, el, name);
-    } catch (_) {
-      return null;
-    }
+    return safeCall(elGetAttribute, el, null, name);
   }
 
   function hasAttr(el, name) {
-    try {
-      return !!call(elHasAttribute, el, name);
-    } catch (_) {
-      return false;
-    }
+    return !!safeCall(elHasAttribute, el, false, name);
   }
 
   function getRect(el) {
@@ -703,11 +581,7 @@
   }
 
   function isEditable(el) {
-    try {
-      return getIsContentEditable ? !!call(getIsContentEditable, el) : false;
-    } catch (_) {
-      return false;
-    }
+    return !!safeGet(getIsContentEditable, el, false);
   }
 
   function computeRole(el, tag) {
@@ -2952,29 +2826,29 @@
     return null;
   }
 
+  function toggleWatchNavListeners(add) {
+    const fn = add ? etAddEventListener : etRemoveEventListener;
+    const targets = [
+      [_navigation, 'navigate'],
+      [_navigation, 'currententrychange'],
+      [win, 'popstate'],
+      [win, 'hashchange'],
+    ];
+    for (let i = 0; i < targets.length; i++) {
+      if (targets[i][0]) {
+        safeCall(fn, targets[i][0], undefined, targets[i][1], evaluateActiveWatches);
+      }
+    }
+    watchNavListenersInstalled = add;
+  }
+
   function teardownWatchListeners() {
     if (watchObserver) {
-      try {
-        call(moDisconnect, watchObserver);
-      } catch (_) {}
+      safeCall(moDisconnect, watchObserver, undefined);
       watchObserver = null;
     }
     if (watchNavListenersInstalled) {
-      if (_navigation) {
-        try {
-          call(etRemoveEventListener, _navigation, 'navigate', evaluateActiveWatches);
-        } catch (_) {}
-        try {
-          call(etRemoveEventListener, _navigation, 'currententrychange', evaluateActiveWatches);
-        } catch (_) {}
-      }
-      try {
-        call(etRemoveEventListener, win, 'popstate', evaluateActiveWatches);
-      } catch (_) {}
-      try {
-        call(etRemoveEventListener, win, 'hashchange', evaluateActiveWatches);
-      } catch (_) {}
-      watchNavListenersInstalled = false;
+      toggleWatchNavListeners(false);
     }
   }
 
@@ -3020,21 +2894,7 @@
       }
     }
     if (!watchNavListenersInstalled) {
-      watchNavListenersInstalled = true;
-      if (_navigation) {
-        try {
-          call(etAddEventListener, _navigation, 'navigate', evaluateActiveWatches);
-        } catch (_) {}
-        try {
-          call(etAddEventListener, _navigation, 'currententrychange', evaluateActiveWatches);
-        } catch (_) {}
-      }
-      try {
-        call(etAddEventListener, win, 'popstate', evaluateActiveWatches);
-      } catch (_) {}
-      try {
-        call(etAddEventListener, win, 'hashchange', evaluateActiveWatches);
-      } catch (_) {}
+      toggleWatchNavListeners(true);
     }
   }
 
@@ -3080,42 +2940,29 @@
   }
 
   // --- Dispatcher ---
+  const OP_HANDLERS = {
+    extract: opExtract,
+    aim: opAim,
+    click_effects: opClickEffects,
+    focus_clear: opFocusClear,
+    verify_value: opVerifyValue,
+    select: opSelect,
+    mark_file_input: opMarkFileInput,
+    unmark_file_input: opUnmarkFileInput,
+    locate: opLocate,
+    tx: opTx,
+    tx_type: opTxType,
+    tx_click: opTxClick,
+    watch_arm: opWatchArm,
+    watch_cancel: opWatchCancel,
+  };
+
   return function handle(op, paramsJson) {
     try {
       const params =
         typeof paramsJson === 'string' && paramsJson.length > 0 ? jsonParse(paramsJson) : {};
-      let result;
-      if (op === 'extract') {
-        result = opExtract(params || {});
-      } else if (op === 'aim') {
-        result = opAim(params || {});
-      } else if (op === 'click_effects') {
-        result = opClickEffects();
-      } else if (op === 'focus_clear') {
-        result = opFocusClear(params || {});
-      } else if (op === 'verify_value') {
-        result = opVerifyValue(params || {});
-      } else if (op === 'select') {
-        result = opSelect(params || {});
-      } else if (op === 'mark_file_input') {
-        result = opMarkFileInput(params || {});
-      } else if (op === 'unmark_file_input') {
-        result = opUnmarkFileInput(params || {});
-      } else if (op === 'locate') {
-        result = opLocate(params || {});
-      } else if (op === 'tx') {
-        result = opTx(params || {});
-      } else if (op === 'tx_type') {
-        result = opTxType(params || {});
-      } else if (op === 'tx_click') {
-        result = opTxClick(params || {});
-      } else if (op === 'watch_arm') {
-        result = opWatchArm(params || {});
-      } else if (op === 'watch_cancel') {
-        result = opWatchCancel(params || {});
-      } else {
-        result = { ok: false, error: 'Unknown agent op: ' + op };
-      }
+      const handler = Object.prototype.hasOwnProperty.call(OP_HANDLERS, op) ? OP_HANDLERS[op] : null;
+      const result = handler ? handler(params || {}) : { ok: false, error: 'Unknown agent op: ' + op };
       return jsonStringify(result);
     } catch (err) {
       const msg = err && typeof err.message === 'string' ? err.message : 'Renderer agent op failed';

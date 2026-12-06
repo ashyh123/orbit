@@ -649,23 +649,6 @@ impl BrowserWindow {
         }
     }
 
-    /// Whether `tab_id` was opened by an agent (`TabOrigin::Agent`).
-    #[allow(dead_code)]
-    pub(crate) fn is_agent_owned_tab(&self, space_id: Option<u64>, tab_id: u64) -> bool {
-        match space_id {
-            Some(sid) => self
-                .spaces
-                .iter()
-                .find(|space| space.id == sid)
-                .and_then(|space| space.tabs.iter().find(|tab| tab.id == tab_id))
-                .is_some_and(|tab| tab.origin == TabOrigin::Agent),
-            None => self
-                .all_tabs()
-                .find(|tab| tab.id == tab_id)
-                .is_some_and(|tab| tab.origin == TabOrigin::Agent),
-        }
-    }
-
     /// Marks `tab_id` as opened by an agent (`TabOrigin::Agent`).
     pub(crate) fn mark_tab_agent_origin(&mut self, tab_id: u64) {
         if let Some(tab) = self.tab_mut(tab_id) {
@@ -744,25 +727,13 @@ impl BrowserWindow {
             AgentProfileMode::Persistent | AgentProfileMode::CloneSpace(_) => None,
         };
         let mark = AgentMark::new(agent_name, false, next_arrow_color());
-        self.spaces.push(Space {
+        self.spaces.push(make_agent_space(
             id,
-            name: display_name,
-            icon: "rocket".into(),
-            theme: SpaceTheme {
-                colors: vec![ThemeColor {
-                    hue: 0.,
-                    saturation: 0.,
-                }],
-                intensity: 0.,
-                grain: false,
-            },
-            tabs: Vec::new(),
-            favorites: Vec::new(),
-            last_active: None,
-            pins_collapsed: false,
-            folders: Vec::new(),
-            profile: resolved_profile.clone(),
-            control: Some(SpaceControl {
+            display_name,
+            "rocket".into(),
+            plain_agent_theme(),
+            resolved_profile.clone(),
+            Some(SpaceControl {
                 connection,
                 last_call: Instant::now(),
                 created_for_task: true,
@@ -776,8 +747,7 @@ impl BrowserWindow {
                 default_profile: resolved_profile,
                 allowed_domains: None,
             }),
-            delivered_unread: false,
-        });
+        ));
         cx.notify();
         id
     }
@@ -1261,28 +1231,14 @@ impl BrowserWindow {
         // page says all there is to say.
         self.show_sidebar = false;
         self.links.agent = Some(AgentMark::new(name, false, next_arrow_color()));
-        self.spaces = vec![Space {
-            id: crate::prefs::new_space_id(),
-            name: "Agents".into(),
-            icon: "rocket".into(),
-            // No color of its own: the plainest a space can be.
-            theme: SpaceTheme {
-                colors: vec![ThemeColor {
-                    hue: 0.,
-                    saturation: 0.,
-                }],
-                intensity: 0.,
-                grain: false,
-            },
-            tabs: Vec::new(),
-            favorites: Vec::new(),
-            last_active: None,
-            pins_collapsed: false,
-            folders: Vec::new(),
-            profile: Some(profiles::AGENTS.into()),
-            control: None,
-            delivered_unread: false,
-        }];
+        self.spaces = vec![make_agent_space(
+            crate::prefs::new_space_id(),
+            "Agents".into(),
+            "rocket".into(),
+            plain_agent_theme(),
+            Some(profiles::AGENTS.into()),
+            None,
+        )];
         self.current = 0;
     }
 
@@ -1386,66 +1342,6 @@ impl BrowserWindow {
         // renderer per `agent_open` accumulates renderer RSS across cycles.
         let _ = eligible;
         Some(id)
-    }
-
-    /// Schedules a debounced (500ms) async task to pre-warm one `about:blank`
-    /// OSR `Webview` for `profile` if the window still has an active agent
-    /// Space and no spare tab is currently cached.
-    #[allow(dead_code)]
-    fn schedule_spare_agent_tab_warmup(
-        &mut self,
-        profile: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_private()
-            || !self.has_active_agent_space()
-            || self.idle.spare_agent_tab.is_some()
-        {
-            return;
-        }
-        let target_profile = profiles::spare_profile_key(profile.as_deref());
-        let task = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
-            this.update_in(cx, |this, window, cx| {
-                this.idle.spare_warm_task = None;
-                if this.is_private()
-                    || !this.has_active_agent_space()
-                    || this.idle.spare_agent_tab.is_some()
-                {
-                    return;
-                }
-                this.start_extensions_for(profile.as_deref(), cx);
-                let profile_path = profile.as_deref().and_then(profiles::folder);
-                if let Some(path) = &profile_path {
-                    if !gpui_cef::profile_ready(path) {
-                        return;
-                    }
-                }
-                let options = gpui_cef::WebviewOptions {
-                    hidden: false,
-                    windowed: false,
-                    engine: gpui_cef::Engine::Chromium,
-                    ephemeral: false,
-                    ephemeral_store: None,
-                    profile: profile_path,
-                    context_menu: Some(super::page_ui::context_menu),
-                    initial_bounds: Some(this.agent_osr_bounds(window)),
-                    eager_agent_bridge: true,
-                    ..Self::page_options("about:blank")
-                };
-                let webview = cx.new(|cx| Webview::new(window, cx, options));
-                this.idle.spare_agent_tab = Some(super::idle::SpareAgentTab {
-                    profile: target_profile,
-                    webview,
-                    created_at: Instant::now(),
-                });
-            })
-            .ok();
-        });
-        self.idle.spare_warm_task = Some(task);
     }
 
     /// Holds the agent's own tabs in `space_id` to `allowed` (`None` lets
@@ -1652,17 +1548,23 @@ impl BrowserWindow {
         }
     }
 
-    /// A tab's page, loading it first if it has gone to sleep.
-    pub(crate) fn agent_page(
+    fn agent_page_inner(
         &mut self,
         space_id: Option<u64>,
         tab: u64,
+        follow_active: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Webview>> {
         let Some(sid) = space_id else {
             self.index_of(tab)?;
-            if self.active != Some(tab) || self.page_of(tab).is_none() {
+            if !follow_active {
+                if let Some(page) = self.page_of(tab) {
+                    page.read(cx).unfreeze();
+                    return Some(page);
+                }
+            }
+            if !follow_active || self.active != Some(tab) || self.page_of(tab).is_none() {
                 self.activate(tab, window, cx);
                 self.agent_cursor_goes(None);
             }
@@ -1679,27 +1581,40 @@ impl BrowserWindow {
         ) {
             return None;
         }
-        if let Some(control) = self.spaces[idx].control.as_mut() {
-            if control.active_tab != Some(tab) {
-                control.active_tab = Some(tab);
-                control.mark.cursor = None;
+        if follow_active {
+            if let Some(control) = self.spaces[idx].control.as_mut() {
+                if control.active_tab != Some(tab) {
+                    control.active_tab = Some(tab);
+                    control.mark.cursor = None;
+                }
             }
-        }
-        self.spaces[idx].last_active = Some(tab);
-        if self.should_follow_agent_tab(idx, window) {
-            if self.page_of(tab).is_none() {
-                self.load_osr_tab_when_ready(tab, window, cx);
+            self.spaces[idx].last_active = Some(tab);
+            if self.should_follow_agent_tab(idx, window) {
+                if self.page_of(tab).is_none() {
+                    self.load_osr_tab_when_ready(tab, window, cx);
+                }
+                if self.active != Some(tab) || self.page_of(tab).is_none() {
+                    self.activate(tab, window, cx);
+                }
+                return self.page_of(tab);
             }
-            if self.active != Some(tab) || self.page_of(tab).is_none() {
-                self.activate(tab, window, cx);
-            }
-            return self.page_of(tab);
         }
         if let Some(page) = self.page_of(tab) {
             page.read(cx).unfreeze();
             return Some(page);
         }
         self.load_osr_tab_when_ready(tab, window, cx)
+    }
+
+    /// A tab's page, loading it first if it has gone to sleep.
+    pub(crate) fn agent_page(
+        &mut self,
+        space_id: Option<u64>,
+        tab: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Webview>> {
+        self.agent_page_inner(space_id, tab, true, window, cx)
     }
 
     /// A tab's page without switching the active tab if its webview is already
@@ -1711,32 +1626,7 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Webview>> {
-        let Some(sid) = space_id else {
-            self.index_of(tab)?;
-            if let Some(page) = self.page_of(tab) {
-                page.read(cx).unfreeze();
-                return Some(page);
-            }
-            self.activate(tab, window, cx);
-            self.agent_cursor_goes(None);
-            return self.page_of(tab);
-        };
-        let idx = self.space_index_of(sid)?;
-        if !space_contains_tab(
-            self.spaces[idx]
-                .favorites
-                .iter()
-                .chain(&self.spaces[idx].tabs)
-                .map(|t| t.id),
-            tab,
-        ) {
-            return None;
-        }
-        if let Some(page) = self.page_of(tab) {
-            page.read(cx).unfreeze();
-            return Some(page);
-        }
-        self.load_osr_tab_when_ready(tab, window, cx)
+        self.agent_page_inner(space_id, tab, false, window, cx)
     }
 
     pub(crate) fn agent_go(
@@ -2017,20 +1907,14 @@ impl BrowserWindow {
             Some(saved) => match self.spaces.iter().position(|space| space.id == saved.id) {
                 Some(index) => index,
                 None => {
-                    self.spaces.push(Space {
-                        id: saved.id,
-                        name: saved.name.clone(),
-                        icon: saved.icon.clone(),
-                        theme: saved.theme.clone(),
-                        tabs: Vec::new(),
-                        favorites: Vec::new(),
-                        last_active: None,
-                        pins_collapsed: false,
-                        folders: Vec::new(),
-                        profile: saved.profile.clone(),
-                        control: None,
-                        delivered_unread: false,
-                    });
+                    self.spaces.push(make_agent_space(
+                        saved.id,
+                        saved.name.clone(),
+                        saved.icon.clone(),
+                        saved.theme.clone(),
+                        saved.profile.clone(),
+                        None,
+                    ));
                     self.spaces.len() - 1
                 }
             },
@@ -2737,86 +2621,43 @@ impl BrowserWindow {
         };
 
         let primary_button: AnyElement = match agent.state {
-            AgentState::Working => div()
-                .id("agent-stop")
-                .role(Role::Button)
-                .aria_label("接管 Agent")
-                .flex_none()
-                .flex()
-                .items_center()
-                .h(px(26.))
-                .px(px(12.))
-                .rounded_full()
-                .bg(rgba(rail_bg()))
-                .border_1()
-                .border_color(rgba(colors().stroke))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgba(colors().text))
-                .cursor_pointer()
-                .hover(|button| button.bg(rgba(colors().glass_hover)))
-                .active(|button| button.bg(rgba(colors().glass_active)))
-                .child("接管 Agent")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.agent_stop(cx);
-                    }),
-                )
-                .into_any_element(),
-            AgentState::TakenOver => div()
-                .id("agent-resume")
-                .role(Role::Button)
-                .aria_label("交给 Agent")
-                .flex_none()
-                .flex()
-                .items_center()
-                .h(px(26.))
-                .px(px(12.))
-                .rounded_full()
-                .bg(rgba(colors().accent))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgba(colors().on_accent))
-                .cursor_pointer()
-                .hover(|button| button.opacity(0.9))
-                .child("交给 Agent")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.agent_resume(cx);
-                    }),
-                )
-                .into_any_element(),
-            AgentState::Finished => div()
-                .id("agent-keep")
-                .role(Role::Button)
-                .aria_label("在我的窗口打开")
-                .flex_none()
-                .flex()
-                .items_center()
-                .h(px(26.))
-                .px(px(12.))
-                .rounded_full()
-                .bg(rgba(rail_bg()))
-                .border_1()
-                .border_color(rgba(colors().stroke))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgba(colors().text))
-                .cursor_pointer()
-                .hover(|button| button.bg(rgba(colors().glass_hover)))
-                .child("在我的窗口打开")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.agent_page_to_person(cx);
-                    }),
-                )
-                .into_any_element(),
+            AgentState::Working => dock_pill_button(
+                "agent-stop",
+                "接管 Agent",
+                12.,
+                false,
+                colors().text,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.agent_stop(cx);
+                }),
+            )
+            .active(|button| button.bg(rgba(colors().glass_active)))
+            .into_any_element(),
+            AgentState::TakenOver => dock_pill_button(
+                "agent-resume",
+                "交给 Agent",
+                12.,
+                true,
+                colors().on_accent,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.agent_resume(cx);
+                }),
+            )
+            .into_any_element(),
+            AgentState::Finished => dock_pill_button(
+                "agent-keep",
+                "在我的窗口打开",
+                12.,
+                false,
+                colors().text,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.agent_page_to_person(cx);
+                }),
+            )
+            .into_any_element(),
         };
 
         let pill_border = if working {
@@ -2871,79 +2712,36 @@ impl BrowserWindow {
             )
             .child(div().w(px(1.)).h(px(14.)).bg(rgba(colors().stroke)))
             .child(primary_button)
-            .child(
-                div()
-                    .id("agent-dock-activity")
-                    .role(Role::Button)
-                    .aria_label("Activity")
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .h(px(26.))
-                    .px(px(10.))
-                    .rounded_full()
-                    .bg(rgba(rail_bg()))
-                    .border_1()
-                    .border_color(rgba(colors().stroke))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(colors().text_dim))
-                    .cursor_pointer()
-                    .hover(|button| {
-                        button
-                            .bg(rgba(colors().glass_hover))
-                            .text_color(rgba(colors().text))
-                    })
-                    .child("Activity")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.open_hub_tab(super::hub::HubTab::Agents, window, cx);
-                        }),
-                    ),
-            )
+            .child(dock_pill_button(
+                "agent-dock-activity",
+                "Activity",
+                10.,
+                false,
+                colors().text_dim,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_hub_tab(super::hub::HubTab::Agents, window, cx);
+                }),
+            ))
             .when_some(current_space_id, |dock, space_id| {
                 let pip_open = self.is_agent_pip_open_for(space_id);
                 dock.child(
-                    div()
-                        .id("agent-dock-pip")
-                        .role(Role::Button)
-                        .aria_label("Toggle Agent PiP Monitor")
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded_full()
-                        .bg(rgba(if pip_open { colors().accent } else { rail_bg() }))
-                        .border_1()
-                        .border_color(rgba(colors().stroke))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(if pip_open {
+                    dock_pill_button(
+                        "agent-dock-pip",
+                        "PiP",
+                        10.,
+                        pip_open,
+                        if pip_open {
                             colors().on_accent
                         } else {
                             colors().text_dim
-                        }))
-                        .cursor_pointer()
-                        .hover(|button| {
-                            if pip_open {
-                                button.opacity(0.9)
-                            } else {
-                                button
-                                    .bg(rgba(colors().glass_hover))
-                                    .text_color(rgba(colors().text))
-                            }
-                        })
-                        .child("PiP")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_agent_pip_for_space(space_id, window, cx);
-                            }),
-                        ),
+                        },
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_agent_pip_for_space(space_id, window, cx);
+                        }),
+                    )
+                    .aria_label("Toggle Agent PiP Monitor"),
                 )
             })
             .when(working, |dock| {
@@ -2966,61 +2764,27 @@ impl BrowserWindow {
                     && agent.state == AgentState::TakenOver
                     && !needs_user,
                 |dock| {
-                    dock.child(
-                        div()
-                            .id("agent-disconnect")
-                            .role(Role::Button)
-                            .aria_label("断开 Agent")
-                            .flex_none()
-                            .size(px(24.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|btn| btn.bg(rgba(colors().glass_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.agent_detach_borrowed(cx);
-                                }),
-                            )
-                            .child(icon("x", rgba(colors().text_faint))),
-                    )
+                    dock.child(dock_icon_button(
+                        "agent-disconnect",
+                        "断开 Agent",
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.agent_detach_borrowed(cx);
+                        }),
+                    ))
                 },
             )
             .when_some(
                 current_control_close,
                 |dock, (space_id, keep, aria_label)| {
-                    dock.child(
-                        div()
-                            .id("agent-space-close")
-                            .role(Role::Button)
-                            .aria_label(aria_label)
-                            .flex_none()
-                            .size(px(24.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|btn| btn.bg(rgba(colors().glass_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.finish_agent_space(
-                                        space_id,
-                                        keep.clone(),
-                                        true,
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(icon("x", rgba(colors().text_faint))),
-                    )
+                    dock.child(dock_icon_button(
+                        "agent-space-close",
+                        aria_label,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.finish_agent_space(space_id, keep.clone(), true, window, cx);
+                        }),
+                    ))
                 },
             );
 
@@ -3317,20 +3081,14 @@ impl BrowserWindow {
             .map(str::trim)
             .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("main"))
             .map(str::to_string);
-        self.spaces.push(Space {
+        self.spaces.push(make_agent_space(
             id,
-            name: trimmed.to_string(),
-            icon: String::new(),
-            theme: space_theme,
-            tabs: Vec::new(),
-            favorites: Vec::new(),
-            last_active: None,
-            pins_collapsed: false,
-            folders: Vec::new(),
-            profile: resolved_profile,
-            control: None,
-            delivered_unread: false,
-        });
+            trimmed.to_string(),
+            String::new(),
+            space_theme,
+            resolved_profile,
+            None,
+        ));
         self.save_spaces(cx);
         cx.notify();
         Ok(self
@@ -3404,23 +3162,25 @@ impl BrowserWindow {
         Ok(())
     }
 
-    /// Sleeps loaded background tabs in `space_id`, returning how many slept.
-    pub(crate) fn agent_space_suspend(&mut self, space_id: u64, cx: &mut Context<Self>) -> usize {
-        let ids: Vec<u64> = self
-            .spaces
+    fn space_tab_ids(&self, space_id: u64, loaded: bool) -> Vec<u64> {
+        self.spaces
             .iter()
             .find(|s| s.id == space_id)
             .map(|s| {
                 s.tabs
                     .iter()
                     .chain(s.favorites.iter())
-                    .filter(|t| t.webview.is_some())
+                    .filter(|t| t.webview.is_some() == loaded)
                     .map(|t| t.id)
                     .collect()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Sleeps loaded background tabs in `space_id`, returning how many slept.
+    pub(crate) fn agent_space_suspend(&mut self, space_id: u64, cx: &mut Context<Self>) -> usize {
         let mut count = 0;
-        for id in ids {
+        for id in self.space_tab_ids(space_id, true) {
             if !self.shows_tab(id) && !self.agent_needs(id, cx) {
                 self.sleep_tab(id, cx);
                 count += 1;
@@ -3436,21 +3196,8 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
-        let ids: Vec<u64> = self
-            .spaces
-            .iter()
-            .find(|s| s.id == space_id)
-            .map(|s| {
-                s.tabs
-                    .iter()
-                    .chain(s.favorites.iter())
-                    .filter(|t| t.webview.is_none())
-                    .map(|t| t.id)
-                    .collect()
-            })
-            .unwrap_or_default();
         let mut count = 0;
-        for id in ids {
+        for id in self.space_tab_ids(space_id, false) {
             if self.profile_ready_for(id, window, cx) {
                 self.load_tab(id, false, window, cx);
                 count += 1;
@@ -3509,6 +3256,20 @@ impl BrowserWindow {
         }))
     }
 
+    fn space_index_or_err(&self, space_id: u64) -> Result<usize, String> {
+        self.spaces
+            .iter()
+            .position(|s| s.id == space_id)
+            .ok_or_else(|| format!("No space with id {space_id}."))
+    }
+
+    fn insert_at_pinned_boundary(&mut self, space_idx: usize, mut tab: Tab, pinned: bool) {
+        tab.pinned = pinned;
+        tab.folder = None;
+        let boundary = self.spaces[space_idx].pinned_count();
+        self.spaces[space_idx].tabs.insert(boundary, tab);
+    }
+
     /// Pins or unpins `tab_id` in `space_id`.
     pub(crate) fn agent_set_pin(
         &mut self,
@@ -3517,22 +3278,15 @@ impl BrowserWindow {
         pinned: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let space_idx = self
-            .spaces
-            .iter()
-            .position(|s| s.id == space_id)
-            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        let space_idx = self.space_index_or_err(space_id)?;
         if !pinned {
             if let Some(fav_idx) = self.spaces[space_idx]
                 .favorites
                 .iter()
                 .position(|t| t.id == tab_id)
             {
-                let mut tab = self.spaces[space_idx].favorites.remove(fav_idx);
-                tab.pinned = false;
-                tab.folder = None;
-                let boundary = self.spaces[space_idx].pinned_count();
-                self.spaces[space_idx].tabs.insert(boundary, tab);
+                let tab = self.spaces[space_idx].favorites.remove(fav_idx);
+                self.insert_at_pinned_boundary(space_idx, tab, false);
                 self.save_spaces(cx);
                 cx.notify();
                 return Ok(());
@@ -3547,14 +3301,11 @@ impl BrowserWindow {
             return Ok(());
         }
         let mut tab = self.spaces[space_idx].tabs.remove(tab_idx);
-        tab.pinned = pinned;
-        tab.folder = None;
         if pinned {
             tab.url = tab.url(cx);
             tab.title = tab.title(cx);
         }
-        let boundary = self.spaces[space_idx].pinned_count();
-        self.spaces[space_idx].tabs.insert(boundary, tab);
+        self.insert_at_pinned_boundary(space_idx, tab, pinned);
         self.save_spaces(cx);
         cx.notify();
         Ok(())
@@ -3568,11 +3319,7 @@ impl BrowserWindow {
         favorite: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let space_idx = self
-            .spaces
-            .iter()
-            .position(|s| s.id == space_id)
-            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        let space_idx = self.space_index_or_err(space_id)?;
         if favorite {
             if self.spaces[space_idx]
                 .favorites
@@ -3600,16 +3347,108 @@ impl BrowserWindow {
             else {
                 return Ok(());
             };
-            let mut tab = self.spaces[space_idx].favorites.remove(fav_idx);
-            tab.pinned = true;
-            tab.folder = None;
-            let boundary = self.spaces[space_idx].pinned_count();
-            self.spaces[space_idx].tabs.insert(boundary, tab);
+            let tab = self.spaces[space_idx].favorites.remove(fav_idx);
+            self.insert_at_pinned_boundary(space_idx, tab, true);
         }
         self.save_spaces(cx);
         cx.notify();
         Ok(())
     }
+}
+
+fn plain_agent_theme() -> SpaceTheme {
+    SpaceTheme {
+        colors: vec![ThemeColor {
+            hue: 0.,
+            saturation: 0.,
+        }],
+        intensity: 0.,
+        grain: false,
+    }
+}
+
+fn make_agent_space(
+    id: u64,
+    name: String,
+    icon: String,
+    theme: SpaceTheme,
+    profile: Option<String>,
+    control: Option<SpaceControl>,
+) -> Space {
+    Space {
+        id,
+        name,
+        icon,
+        theme,
+        tabs: Vec::new(),
+        favorites: Vec::new(),
+        last_active: None,
+        pins_collapsed: false,
+        folders: Vec::new(),
+        profile,
+        control,
+        delivered_unread: false,
+    }
+}
+
+fn dock_pill_button(
+    id: &'static str,
+    label: &'static str,
+    px_pad: f32,
+    accent: bool,
+    text_color: u32,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(26.))
+        .px(px(px_pad))
+        .rounded_full()
+        .bg(rgba(if accent { colors().accent } else { rail_bg() }))
+        .when(!accent, |b| {
+            b.border_1().border_color(rgba(colors().stroke))
+        })
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgba(text_color))
+        .cursor_pointer()
+        .hover(move |button| {
+            if accent {
+                button.opacity(0.9)
+            } else {
+                button
+                    .bg(rgba(colors().glass_hover))
+                    .text_color(rgba(colors().text))
+            }
+        })
+        .child(label)
+        .on_mouse_down(MouseButton::Left, on_click)
+}
+
+fn dock_icon_button(
+    id: &'static str,
+    aria_label: &'static str,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(aria_label)
+        .flex_none()
+        .size(px(24.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|btn| btn.bg(rgba(colors().glass_hover)))
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(icon("x", rgba(colors().text_faint)))
 }
 
 fn parse_space_theme(theme: &str) -> Result<SpaceTheme, String> {

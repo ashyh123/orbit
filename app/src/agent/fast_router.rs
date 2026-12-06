@@ -24,7 +24,7 @@ use orbit_agent::{
 use serde_json::{json, Value};
 
 use super::{
-    audit,
+    audit, lock_mutex,
     page::Page,
     server::Replies,
     tools::{self, TabRefs},
@@ -521,10 +521,6 @@ fn write_audit_off_main(
         u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
         params,
     );
-}
-
-fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn read_rwlock<T>(rw: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {

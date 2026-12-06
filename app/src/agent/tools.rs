@@ -120,8 +120,7 @@ pub struct TabRefs {
 fn lock_refs(
     refs: &Mutex<HashMap<u64, TabRefs>>,
 ) -> std::sync::MutexGuard<'_, HashMap<u64, TabRefs>> {
-    refs.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    super::lock_mutex(refs)
 }
 
 /// Folds a fresh snapshot's table into the tab's previous one.
@@ -159,9 +158,7 @@ static TAB_LOCKS: OnceLock<std::sync::Mutex<HashMap<u64, Arc<futures::lock::Mute
 
 fn tab_lock(tab: u64) -> Arc<futures::lock::Mutex<()>> {
     let map = TAB_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut guard = map
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = super::lock_mutex(map);
     Arc::clone(
         guard
             .entry(tab)
@@ -175,20 +172,13 @@ pub(crate) fn tab_is_locked(tab: u64) -> bool {
     let Some(map) = TAB_LOCKS.get() else {
         return false;
     };
-    let lock = map
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&tab)
-        .cloned();
+    let lock = super::lock_mutex(map).get(&tab).cloned();
     lock.is_some_and(|lock| lock.try_lock().is_none())
 }
 
 pub(crate) fn evict_tab_lock(tab: u64) {
     if let Some(map) = TAB_LOCKS.get() {
-        let mut guard = map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(&tab);
+        super::lock_mutex(map).remove(&tab);
     }
 }
 
@@ -345,7 +335,7 @@ fn cancelled_error() -> Error {
     Error::new(code::REFUSED, "Cancelled.")
 }
 
-fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), Error> {
+pub(super) fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), Error> {
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         Err(cancelled_error())
     } else {
@@ -523,6 +513,68 @@ fn absolute_fetch_address(url: &str) -> Option<String> {
 /// Refuses an agent whose workspace the person has taken over, with the button
 /// or Esc there, until they hand it back; one whose space/window they closed,
 /// for good; and one that is no longer on the list at all.
+struct WorkspaceSnapshot {
+    window: Option<WindowHandle<BrowserWindow>>,
+    space_id: Option<u64>,
+    claimed_user_space: bool,
+    task_id: Option<String>,
+}
+
+fn reset_agent_workspace(
+    connection: u64,
+    rotate_live: bool,
+    stop: bool,
+    cx: &mut App,
+) -> Option<WorkspaceSnapshot> {
+    let agents = cx.global_mut::<Agents>();
+    if stop {
+        agents.fast_router.set_stopped(connection, true);
+    }
+    agents.fast_router.clear_tabs(connection);
+    let agent = agents.agents.get_mut(&connection)?;
+    let state = WorkspaceSnapshot {
+        window: agent.window,
+        space_id: agent.space_id,
+        claimed_user_space: agent.claimed_user_space,
+        task_id: agent.task_id.take(),
+    };
+    if stop {
+        agent.stopped = true;
+    }
+    agent.window = None;
+    agent.space_id = None;
+    agent.claimed_user_space = false;
+    lock_refs(&agent.refs).clear();
+    if rotate_live {
+        agent.live.end();
+        agent.live = Live::new();
+        let new_live = agent.live.clone();
+        agents.fast_router.set_live(connection, new_live);
+    }
+    Some(state)
+}
+
+fn set_agent_workspace(
+    connection: u64,
+    window: WindowHandle<BrowserWindow>,
+    space_id: Option<u64>,
+    claimed_user_space: bool,
+    task_id: Option<String>,
+    cx: &mut App,
+) {
+    let agents = cx.global_mut::<Agents>();
+    agents.fast_router.clear_tabs(connection);
+    if let Some(agent) = agents.agents.get_mut(&connection) {
+        agent.window = Some(window);
+        agent.space_id = space_id;
+        agent.claimed_user_space = claimed_user_space;
+        if let Some(tid) = task_id {
+            agent.task_id = Some(tid);
+        }
+        lock_refs(&agent.refs).clear();
+    }
+}
+
 fn refuse_if_stopped(connection: u64, cx: &mut App) -> Result<(), Error> {
     refuse_if_stopped_or_closed(connection, false, cx)
 }
@@ -552,15 +604,7 @@ fn refuse_if_stopped_or_closed(
     let claimed = agent.claimed_user_space;
     match window.update(cx, |this, _, _| this.agent_status_for(space_id)) {
         Ok(Some((false, _))) | Ok(None) | Err(_) if claimed => {
-            let agents = cx.global_mut::<Agents>();
-            agents.fast_router.set_stopped(connection, true);
-            agents.fast_router.clear_tabs(connection);
-            if let Some(agent) = agents.agents.get_mut(&connection) {
-                agent.stopped = true;
-                agent.window = None;
-                agent.space_id = None;
-                agent.claimed_user_space = false;
-            }
+            reset_agent_workspace(connection, false, true, cx);
             Err(Error::new(
                 code::STOPPED,
                 "The person disconnected you from their space, which stops you.",
@@ -590,23 +634,14 @@ fn refuse_if_stopped_or_closed(
             ))
         }
         Ok(None) | Err(_) => {
-            let agents = cx.global_mut::<Agents>();
-            agents.fast_router.set_stopped(connection, true);
-            agents.fast_router.clear_tabs(connection);
-            if let Some(agent) = agents.agents.get_mut(&connection) {
-                agent.stopped = true;
-                agent.window = None;
-                agent.space_id = None;
-                agent.claimed_user_space = false;
-            }
+            reset_agent_workspace(connection, false, true, cx);
             Err(closed())
         }
     }
 }
 
-/// What the strip says while a tool runs.
-fn doing(method: &str) -> &'static str {
-    match method {
+fn tool_label(method: &str) -> Option<&'static str> {
+    Some(match method {
         "open" | "navigate" => "Opening a page",
         "tabs" => "Looking at its tabs",
         "close_tab" => "Closing a tab",
@@ -646,8 +681,13 @@ fn doing(method: &str) -> &'static str {
         "pins" => "Managing pins",
         "history" => "Browsing history",
         "extensions" => "Managing extensions",
-        _ => "Working",
-    }
+        _ => return None,
+    })
+}
+
+/// What the strip says while a tool runs.
+fn doing(method: &str) -> &'static str {
+    tool_label(method).unwrap_or("Working")
 }
 
 /// Says in the strip of an agent's workspace what the agent is doing.
@@ -681,50 +721,7 @@ fn points(connection: u64, at: (f64, f64), clicks: bool, cx: &mut AsyncApp) {
 
 /// Whether `method` is a tool this file does.
 pub fn does(method: &str) -> bool {
-    matches!(
-        method,
-        "open"
-            | "tabs"
-            | "navigate"
-            | "close_tab"
-            | "snapshot"
-            | "read"
-            | "click"
-            | "type"
-            | "press"
-            | "scroll"
-            | "select"
-            | "hover"
-            | "wait"
-            | "screenshot"
-            | "batch"
-            | "eval"
-            | "fetch"
-            | "console"
-            | "network"
-            | "dialog"
-            | "switch_space"
-            | "take_over"
-            | "paste"
-            | "upload"
-            | "downloads"
-            | "wait_for_download"
-            | "mouse"
-            | "drag_and_drop"
-            | "hand_off"
-            | "wait_for_control"
-            | "cdp"
-            | "cookies"
-            | "pdf"
-            | "set_audio_muted"
-            | "task"
-            | "release"
-            | "space"
-            | "split"
-            | "pins"
-            | "history"
-            | "extensions"
-    )
+    tool_label(method).is_some()
 }
 
 /// Whether `method` with `params` hits a page and therefore hangs until
@@ -880,14 +877,7 @@ fn workspace_or_new(
                 cx,
             )
         }) {
-            let agents = cx.global_mut::<Agents>();
-            agents.fast_router.clear_tabs(connection);
-            if let Some(agent) = agents.agents.get_mut(&connection) {
-                agent.window = Some(host);
-                agent.space_id = Some(space_id);
-                agent.claimed_user_space = false;
-                lock_refs(&agent.refs).clear();
-            }
+            set_agent_workspace(connection, host, Some(space_id), false, None, cx);
             return Ok((host, Some(space_id)));
         }
     }
@@ -895,14 +885,7 @@ fn workspace_or_new(
         if let Ok(space_id) = host.update(cx, |this, _, cx| {
             this.create_task_space(connection, name.clone(), space_name, profile, cx)
         }) {
-            let agents = cx.global_mut::<Agents>();
-            agents.fast_router.clear_tabs(connection);
-            if let Some(agent) = agents.agents.get_mut(&connection) {
-                agent.window = Some(host);
-                agent.space_id = Some(space_id);
-                agent.claimed_user_space = false;
-                lock_refs(&agent.refs).clear();
-            }
+            set_agent_workspace(connection, host, Some(space_id), false, None, cx);
             return Ok((host, Some(space_id)));
         }
     }
@@ -923,14 +906,7 @@ fn workspace_or_new(
             })
             .ok();
     }
-    let agents = cx.global_mut::<Agents>();
-    agents.fast_router.clear_tabs(connection);
-    if let Some(agent) = agents.agents.get_mut(&connection) {
-        agent.window = Some(window);
-        agent.space_id = None;
-        agent.claimed_user_space = false;
-        lock_refs(&agent.refs).clear();
-    }
+    set_agent_workspace(connection, window, None, false, None, cx);
     Ok((window, None))
 }
 
@@ -1091,24 +1067,11 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
             }
         }
         cx.update(|cx| {
-            let agents = cx.global_mut::<Agents>();
-            agents.fast_router.clear_tabs(connection);
-            let (removed_tid, new_live) = if let Some(agent) = agents.agents.get_mut(&connection) {
-                agent.window = None;
-                agent.space_id = None;
-                agent.claimed_user_space = false;
-                lock_refs(&agent.refs).clear();
-                agent.live.end();
-                agent.live = Live::new();
-                (agent.task_id.take(), Some(agent.live.clone()))
-            } else {
-                (None, None)
-            };
-            if let Some(live) = new_live {
-                agents.fast_router.set_live(connection, live);
-            }
-            if let Some(tid) = removed_tid {
-                agents.tasks.remove(&tid);
+            if let Some(WorkspaceSnapshot {
+                task_id: Some(tid), ..
+            }) = reset_agent_workspace(connection, true, false, cx)
+            {
+                cx.global_mut::<Agents>().tasks.remove(&tid);
             }
         });
         let outcome = window
@@ -1179,18 +1142,7 @@ fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, 
         ));
     }
     cx.update(|cx| {
-        let agents = cx.global_mut::<Agents>();
-        agents.fast_router.clear_tabs(connection);
-        if let Some(agent) = agents.agents.get_mut(&connection) {
-            agent.window = None;
-            agent.space_id = None;
-            agent.claimed_user_space = false;
-            lock_refs(&agent.refs).clear();
-            agent.live.end();
-            agent.live = Live::new();
-            let live = agent.live.clone();
-            agents.fast_router.set_live(connection, live);
-        }
+        reset_agent_workspace(connection, true, false, cx);
     });
     window
         .update(cx, |this, win, cx| this.agent_close_window(win, cx))
@@ -1314,30 +1266,15 @@ fn find_human_window(
 /// Cleanly releases any existing workspace owned by `connection` before
 /// claiming or switching to another space.
 fn detach_current_workspace(connection: u64, cx: &mut App) {
-    let snapshot = {
-        let agents = cx.global_mut::<Agents>();
-        agents.fast_router.clear_tabs(connection);
-        let Some(agent) = agents.agents.get_mut(&connection) else {
-            return;
-        };
-        let state = (
-            agent.window,
-            agent.space_id,
-            agent.claimed_user_space,
-            agent.task_id.take(),
-        );
-        agent.window = None;
-        agent.space_id = None;
-        agent.claimed_user_space = false;
-        lock_refs(&agent.refs).clear();
-        agent.live.end();
-        agent.live = Live::new();
-        let new_live = agent.live.clone();
-        agents.fast_router.set_live(connection, new_live);
-        state
+    let Some(WorkspaceSnapshot {
+        window,
+        space_id,
+        claimed_user_space,
+        task_id,
+    }) = reset_agent_workspace(connection, true, false, cx)
+    else {
+        return;
     };
-
-    let (window, space_id, claimed_user_space, task_id) = snapshot;
     if claimed_user_space {
         if let (Some(win), Some(sid)) = (window, space_id) {
             super::teardown_agent_space(win, sid, Keep::All, false, cx);
@@ -1839,7 +1776,7 @@ pub(super) fn tab_name(tab: u64) -> String {
 
 /// Parses a tab id string (`t14`, or `w1-t14` as the plan first had it) into
 /// its numeric tab id.
-fn parse_tab_id(name: &str) -> Result<u64, Error> {
+pub(super) fn parse_tab_id(name: &str) -> Result<u64, Error> {
     let number = name
         .rsplit('t')
         .next()
@@ -2551,8 +2488,25 @@ fn attach_to_act(target: &str, ffi: Option<Arc<DevToolsFfi>>, live: &Live) -> Re
     Ok(page)
 }
 
-pub(super) fn failed(message: String) -> Error {
-    Error::new(code::FAILED, message)
+pub(super) fn failed(message: impl Into<String>) -> Error {
+    Error::new(code::FAILED, message.into())
+}
+
+pub(super) fn bad_request(message: impl Into<String>) -> Error {
+    Error::new(code::BAD_REQUEST, message.into())
+}
+
+pub(super) fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, Error> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad_request(format!("`{key}` is required.")))
+}
+
+pub(super) fn opt_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params.get(key).and_then(Value::as_str)
 }
 
 fn stale(name: &str) -> Error {
@@ -3214,15 +3168,6 @@ pub(super) fn run_snapshot_with_refs(
     }
     let captured = outcome?;
 
-    let SnapshotRefTables {
-        nodes,
-        node_to_ref,
-        renderer_refs,
-    } = build_snapshot_ref_tables(
-        &captured.result.snapshot.refs,
-        captured.prev_cdp_map.unwrap_or_default(),
-        captured.prev_renderer_map.unwrap_or_default(),
-    );
     let full_text = captured.result.snapshot.text;
     let body = if args.diff {
         captured
@@ -3233,42 +3178,28 @@ pub(super) fn run_snapshot_with_refs(
     } else {
         full_text.clone()
     };
+    let cached_epoch = if captured.used_renderer {
+        captured.cached_epoch
+    } else {
+        0
+    };
     let heading = format!("{}\n{}", captured.result.title, captured.result.url);
-    let cache_key = args.cache_key;
-    let used_renderer = captured.used_renderer;
-    let cached_epoch = captured.cached_epoch;
-    let ref_count = captured.result.snapshot.refs.len();
-    let folded = captured.result.snapshot.folded;
-    {
-        let fresh = TabRefs {
-            document: captured.result.document,
-            nodes,
-            node_to_ref,
-            renderer_refs,
-            next_ref: captured.result.next_ref,
-            last_texts: HashMap::from([(cache_key.clone(), full_text)]),
-            cached_epoch: if used_renderer { cached_epoch } else { 0 },
-            cached_key: if used_renderer && cached_epoch > 0 {
-                Some(cache_key)
-            } else {
-                None
-            },
-            cached_heading: heading.clone(),
-            cached_ref_count: ref_count,
-            cached_folded: folded,
-        };
-        let mut map = lock_refs(refs);
-        let prev = map.remove(&tab);
-        map.insert(tab, merge_tab_refs(prev, fresh));
-    }
-    let mut text = format!("{heading}\n\n{body}");
-    if let Some(ref dlg) = captured.result.dialog {
-        let kind = dlg["type"].as_str().unwrap_or("dialog");
-        let msg = dlg["message"].as_str().unwrap_or_default();
-        text.push_str(&format!(
-            "\n\n[Open {kind} dialog: {msg:?} — call `dialog` to accept or dismiss it.]"
-        ));
-    }
+    let (text, ref_count, folded) = commit_snapshot_refs(
+        refs,
+        tab,
+        captured.result.document,
+        heading,
+        full_text,
+        body,
+        &captured.result.snapshot.refs,
+        captured.result.next_ref,
+        captured.result.snapshot.folded,
+        captured.prev_cdp_map,
+        captured.prev_renderer_map,
+        args.cache_key,
+        cached_epoch,
+        captured.result.dialog.as_ref(),
+    );
     let mut out = json!({
         "text": text,
         "tab": tab_name(tab),
@@ -3281,6 +3212,62 @@ pub(super) fn run_snapshot_with_refs(
         out["dialog"] = dialog;
     }
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_snapshot_refs(
+    refs: &Mutex<HashMap<u64, TabRefs>>,
+    tab: u64,
+    document: String,
+    heading: String,
+    full_text: String,
+    body: String,
+    snap_refs: &[snapshot::Ref],
+    next_ref: usize,
+    folded: usize,
+    prev_cdp_map: Option<HashMap<i64, String>>,
+    prev_renderer_map: Option<HashMap<(String, u32), String>>,
+    cache_key: SnapshotCacheKey,
+    cached_epoch: u64,
+    dialog: Option<&Value>,
+) -> (String, usize, usize) {
+    let SnapshotRefTables {
+        nodes,
+        node_to_ref,
+        renderer_refs,
+    } = build_snapshot_ref_tables(
+        snap_refs,
+        prev_cdp_map.unwrap_or_default(),
+        prev_renderer_map.unwrap_or_default(),
+    );
+    let ref_count = snap_refs.len();
+    let fresh = TabRefs {
+        document,
+        nodes,
+        node_to_ref,
+        renderer_refs,
+        next_ref,
+        last_texts: HashMap::from([(cache_key.clone(), full_text)]),
+        cached_epoch,
+        cached_key: (cached_epoch > 0).then_some(cache_key),
+        cached_heading: heading.clone(),
+        cached_ref_count: ref_count,
+        cached_folded: folded,
+    };
+    {
+        let mut map = lock_refs(refs);
+        let prev = map.remove(&tab);
+        map.insert(tab, merge_tab_refs(prev, fresh));
+    }
+    let mut text = format!("{heading}\n\n{body}");
+    if let Some(dlg) = dialog {
+        let kind = dlg["type"].as_str().unwrap_or("dialog");
+        let msg = dlg["message"].as_str().unwrap_or_default();
+        text.push_str(&format!(
+            "\n\n[Open {kind} dialog: {msg:?} — call `dialog` to accept or dismiss it.]"
+        ));
+    }
+    (text, ref_count, folded)
 }
 
 struct ElementTarget {
@@ -3388,7 +3375,7 @@ fn interpret_renderer_locate_response(
         let frame_id = resp["frame_id"].as_str().unwrap_or("main").to_string();
         let node_id = resp["node_id"]
             .as_u64()
-            .ok_or_else(|| failed("Renderer locate returned no node_id.".into()))?
+            .ok_or_else(|| failed("Renderer locate returned no node_id."))?
             as u32;
         let ox = resp["frame_offset"]["x"].as_f64().unwrap_or(0.0);
         let oy = resp["frame_offset"]["y"].as_f64().unwrap_or(0.0);
@@ -3563,6 +3550,85 @@ fn parse_input_mode(params: &Value) -> Result<InputMode, Error> {
     }
 }
 
+struct ActionContext {
+    tab: u64,
+    called: String,
+    target: String,
+    bridge: Arc<RendererBridge>,
+    before_tabs: Vec<u64>,
+    before_popups: u64,
+}
+
+async fn run_element_action<T: Send + 'static>(
+    connection: u64,
+    params: &Value,
+    cancel: Option<&Arc<AtomicBool>>,
+    use_resolve: bool,
+    dirty: bool,
+    cx: &mut AsyncApp,
+    op: impl FnOnce(&Page, &ElementTarget) -> Result<T, Trouble> + Send + 'static,
+) -> Result<(ActionContext, T), Error> {
+    let el = if use_resolve {
+        resolve_element(connection, params, cancel, cx).await?
+    } else {
+        element(connection, params, cancel, cx).await?
+    };
+    let tab = el.tab;
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
+    let ctx = ActionContext {
+        tab,
+        called: el.called.clone(),
+        target: el.target.clone(),
+        bridge: Arc::clone(&el.bridge),
+        before_tabs: snapshot_space_tabs(connection, cx),
+        before_popups: el.bridge.popup_requests(),
+    };
+    let live = acting_on(connection, tab, cancel, cx)?;
+    let outcome = off_main(cx, move || {
+        let page = attach_to_act(&el.target, el.ffi.clone(), &live)?;
+        if let Some(ref doc) = el.document {
+            check_document(&page, doc, &el.ref_name)?;
+        }
+        op(&page, &el).map_err(trouble)
+    })
+    .await;
+    let val = forget_if_stale(connection, tab, outcome, cx)?;
+    if dirty {
+        ctx.bridge.bump_dirty();
+    }
+    Ok((ctx, val))
+}
+
+async fn run_tab_action<T: Send + 'static>(
+    connection: u64,
+    params: &Value,
+    cancel: Option<&Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+    op: impl FnOnce(&Page) -> Result<T, Error> + Send + 'static,
+) -> Result<(ActionContext, T), Error> {
+    let ph = page_of(connection, params, cancel, cx).await?;
+    let tab = ph.tab;
+    let tab_mutex = tab_lock(tab);
+    let _tab_guard = tab_mutex.lock().await;
+    let ctx = ActionContext {
+        tab,
+        called: "what has the keyboard".to_string(),
+        target: ph.target.clone(),
+        bridge: Arc::clone(&ph.bridge),
+        before_tabs: snapshot_space_tabs(connection, cx),
+        before_popups: ph.bridge.popup_requests(),
+    };
+    let live = acting_on(connection, tab, cancel, cx)?;
+    let val = off_main(cx, move || {
+        let page = attach_to_act(&ph.target, ph.ffi, &live)?;
+        op(&page)
+    })
+    .await?;
+    ctx.bridge.bump_dirty();
+    Ok((ctx, val))
+}
+
 async fn click(
     connection: u64,
     params: &Value,
@@ -3570,14 +3636,7 @@ async fn click(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let mode = parse_input_mode(params)?;
-    let el = resolve_element(connection, params, cancel.as_ref(), cx).await?;
-    let tab = el.tab;
-    let tab_mutex = tab_lock(tab);
-    let _tab_guard = tab_mutex.lock().await;
-    let name = el.called;
-    let bridge = Arc::clone(&el.bridge);
-    let target_for_receipt = el.target.clone();
-    let button = match params.get("button").and_then(Value::as_str) {
+    let button = match opt_str(params, "button") {
         Some("right") => "right",
         Some("middle") => "middle",
         _ => "left",
@@ -3590,60 +3649,47 @@ async fn click(
         .get("force")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let before_tabs = snapshot_space_tabs(connection, cx);
-    let before_popups = bridge.popup_requests();
-    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-    let outcome = off_main(cx, move || {
-        let page = attach_to_act(&el.target, el.ffi, &live)?;
-        if let Some(ref doc) = el.document {
-            check_document(&page, doc, &el.ref_name)?;
-        }
-        match el.ref_target {
+    let (ctx, (x, y, went)) = run_element_action(
+        connection,
+        params,
+        cancel.as_ref(),
+        true,
+        true,
+        cx,
+        move |page, el| match el.ref_target.clone() {
             RefTarget::Renderer {
                 frame_id,
                 node_id,
                 frame_offset,
-            } => page
-                .click_renderer_node(
-                    &el.bridge,
-                    &frame_id,
-                    node_id,
-                    frame_offset,
-                    button,
-                    double,
-                    force,
-                    mode,
-                )
-                .map_err(trouble),
+            } => page.click_renderer_node(
+                &el.bridge,
+                &frame_id,
+                node_id,
+                frame_offset,
+                button,
+                double,
+                force,
+                mode,
+            ),
             RefTarget::Cdp {
                 node,
                 child_session,
-            } => page
-                .click_node_in(child_session.as_deref(), node, button, double, force)
-                .map_err(trouble),
-        }
-    })
-    .await;
-    let (x, y, went) = forget_if_stale(connection, tab, outcome, cx)?;
-    bridge.bump_dirty();
+            } => page.click_node_in(child_session.as_deref(), node, button, double, force),
+        },
+    )
+    .await?;
     points(connection, (x, y), true, cx);
     // A middle or right click opens tabs through `on_open_url_from_tab`,
     // which is not tied to the click's acknowledgement.
     let popup_watch = if button == "left" {
-        popup_watch_counted(&bridge, before_popups)
+        popup_watch_counted(&ctx.bridge, ctx.before_popups)
     } else {
         PopupWatch::Linger
     };
-    let receipt = collect_action_receipt(
-        connection,
-        &target_for_receipt,
-        &before_tabs,
-        popup_watch,
-        cx,
-    )
-    .await;
-    let text = click_reply(&name, went.as_deref(), wants_snapshot(params));
-    with_optional_snapshot(connection, tab, params, text, receipt, cancel, cx).await
+    let receipt =
+        collect_action_receipt(connection, &ctx.target, &ctx.before_tabs, popup_watch, cx).await;
+    let text = click_reply(&ctx.called, went.as_deref(), wants_snapshot(params));
+    with_optional_snapshot(connection, ctx.tab, params, text, receipt, cancel, cx).await
 }
 
 async fn type_text(
@@ -3656,7 +3702,7 @@ async fn type_text(
     let text = params
         .get("text")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new(code::BAD_REQUEST, "`text` is what to type."))?
+        .ok_or_else(|| bad_request("`text` is what to type."))?
         .to_string();
     let clear = params
         .get("clear")
@@ -3666,58 +3712,24 @@ async fn type_text(
         .get("submit")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let has_target = params
-        .get("ref")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-        || params
-            .get("locator")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-    let (tab, target, ffi, bridge, doc_check, ref_target, name) = if has_target {
-        let el = resolve_element(connection, params, cancel.as_ref(), cx).await?;
-        (
-            el.tab,
-            el.target,
-            el.ffi,
-            el.bridge,
-            el.document.map(|doc| (doc, el.ref_name)),
-            Some(el.ref_target),
-            el.called,
-        )
-    } else {
-        let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
-        (
-            ph.tab,
-            ph.target,
-            ph.ffi,
-            ph.bridge,
-            None,
-            None,
-            "what has the keyboard".to_string(),
-        )
-    };
-    let tab_mutex = tab_lock(tab);
-    let _tab_guard = tab_mutex.lock().await;
-    let bridge_after = Arc::clone(&bridge);
-    let target_for_receipt = target.clone();
+    let has_target = opt_str(params, "ref").is_some_and(|s| !s.trim().is_empty())
+        || opt_str(params, "locator").is_some_and(|s| !s.trim().is_empty());
     let text_typed = text.clone();
-    let before_tabs = snapshot_space_tabs(connection, cx);
-    let before_popups = bridge_after.popup_requests();
-    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-    let outcome = off_main(cx, move || {
-        let page = attach_to_act(&target, ffi, &live)?;
-        if let Some((ref doc, ref rname)) = doc_check {
-            check_document(&page, doc, rname)?;
-        }
-        match ref_target {
-            Some(RefTarget::Renderer {
-                frame_id,
-                node_id,
-                frame_offset,
-            }) => page
-                .type_renderer_node(
-                    &bridge,
+    let (ctx, (at, went, readback)) = if has_target {
+        run_element_action(
+            connection,
+            params,
+            cancel.as_ref(),
+            true,
+            true,
+            cx,
+            move |page, el| match el.ref_target.clone() {
+                RefTarget::Renderer {
+                    frame_id,
+                    node_id,
+                    frame_offset,
+                } => page.type_renderer_node(
+                    &el.bridge,
                     &frame_id,
                     node_id,
                     frame_offset,
@@ -3725,37 +3737,38 @@ async fn type_text(
                     clear,
                     submit,
                     mode,
-                )
-                .map_err(trouble),
-            Some(RefTarget::Cdp {
-                node,
-                child_session,
-            }) => page
-                .type_into_in(child_session.as_deref(), Some(node), &text, clear, submit)
-                .map_err(trouble),
-            None => page
-                .type_into_in(None, None, &text, clear, submit)
-                .map_err(trouble),
-        }
-    })
-    .await;
-    let (at, went, readback) = forget_if_stale(connection, tab, outcome, cx)?;
-    bridge_after.bump_dirty();
+                ),
+                RefTarget::Cdp {
+                    node,
+                    child_session,
+                } => page.type_into_in(child_session.as_deref(), Some(node), &text, clear, submit),
+            },
+        )
+        .await?
+    } else {
+        run_tab_action(connection, params, cancel.as_ref(), cx, move |page| {
+            page.type_into_in(None, None, &text, clear, submit)
+                .map_err(trouble)
+        })
+        .await?
+    };
     if let Some(at) = at {
         points(connection, at, false, cx);
     }
     let receipt = collect_action_receipt(
         connection,
-        &target_for_receipt,
-        &before_tabs,
+        &ctx.target,
+        &ctx.before_tabs,
         if submit {
-            popup_watch_counted(&bridge_after, before_popups)
+            popup_watch_counted(&ctx.bridge, ctx.before_popups)
         } else {
             PopupWatch::Never
         },
         cx,
     )
     .await;
+    let name = ctx.called;
+    let tab = ctx.tab;
     let then = if submit { ", and pressed Enter" } else { "" };
     let went = went.map_or(String::new(), |to| format!(" The page went to {to}."));
     let warning = readback
@@ -3808,19 +3821,9 @@ async fn press(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let (key, modifiers, action) = parse_press_params(params)?;
-    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
-    let tab = ph.tab;
-    let tab_mutex = tab_lock(tab);
-    let _tab_guard = tab_mutex.lock().await;
-    let bridge = ph.bridge;
-    let target_for_receipt = ph.target.clone();
-    let before_tabs = snapshot_space_tabs(connection, cx);
-    let before_popups = bridge.popup_requests();
-    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
     let pressed = describe_key_combo(&key, &modifiers);
     let action_label = action.clone();
-    let went = off_main(cx, move || {
-        let page = attach_to_act(&ph.target, ph.ffi, &live)?;
+    let (ctx, went) = run_tab_action(connection, params, cancel.as_ref(), cx, move |page| {
         let before = match page.cached_loader_id() {
             Some(id) => id,
             None => page.document().map_err(failed)?,
@@ -3831,12 +3834,11 @@ async fn press(
         Ok(page.settle_after_action(&before, before_nav_seq, FOLLOW))
     })
     .await?;
-    bridge.bump_dirty();
     let receipt = collect_action_receipt(
         connection,
-        &target_for_receipt,
-        &before_tabs,
-        popup_watch_counted(&bridge, before_popups),
+        &ctx.target,
+        &ctx.before_tabs,
+        popup_watch_counted(&ctx.bridge, ctx.before_popups),
         cx,
     )
     .await;
@@ -3847,7 +3849,16 @@ async fn press(
         _ => "Pressed",
     };
     let msg = format!("{verb} {pressed}.{went}");
-    with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
+    with_optional_snapshot(connection, ctx.tab, params, msg, receipt, cancel, cx).await
+}
+
+fn scroll_delta(direction: &str, amount: f64) -> (f64, f64) {
+    match direction {
+        "up" => (0., -amount),
+        "left" => (-amount, 0.),
+        "right" => (amount, 0.),
+        _ => (0., amount),
+    }
 }
 
 async fn scroll(
@@ -3856,107 +3867,77 @@ async fn scroll(
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
+    let amount = params.get("amount").and_then(Value::as_f64).unwrap_or(600.);
     if params.get("ref").is_some() {
-        let el = element(connection, params, cancel.as_ref(), cx).await?;
-        let tab = el.tab;
-        let tab_mutex = tab_lock(tab);
-        let _tab_guard = tab_mutex.lock().await;
-        let name = el.called;
-        let bridge = Arc::clone(&el.bridge);
-        let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-        if let Some(direction) = params.get("direction").and_then(Value::as_str) {
-            let amount = params.get("amount").and_then(Value::as_f64).unwrap_or(600.);
-            let (dx, dy) = match direction {
-                "up" => (0., -amount),
-                "left" => (-amount, 0.),
-                "right" => (amount, 0.),
-                _ => (0., amount),
-            };
-            let outcome = off_main(cx, move || {
-                let page = attach_to_act(&el.target, el.ffi, &live)?;
-                if let Some(ref doc) = el.document {
-                    check_document(&page, doc, &el.ref_name)?;
-                }
-                let at = match el.ref_target {
-                    RefTarget::Renderer {
-                        frame_id,
-                        node_id,
-                        frame_offset,
-                    } => {
-                        let (x, y) = page
-                            .renderer_node_center(&el.bridge, &frame_id, node_id)
-                            .map_err(trouble)?;
-                        (x + frame_offset.0, y + frame_offset.1)
-                    }
-                    RefTarget::Cdp {
-                        node,
-                        child_session,
-                    } => page
-                        .middle_of_in(child_session.as_deref(), node)
-                        .map_err(trouble)?,
-                };
-                let report = page.scroll_at(at, dx, dy).map_err(trouble)?;
-                Ok((at, report))
-            })
-            .await;
-            let (at, report) = forget_if_stale(connection, tab, outcome, cx)?;
+        if let Some(direction) = opt_str(params, "direction") {
+            let (dx, dy) = scroll_delta(direction, amount);
+            let (ctx, (at, report)) = run_element_action(
+                connection,
+                params,
+                cancel.as_ref(),
+                false,
+                true,
+                cx,
+                move |page, el| {
+                    let at = match el.ref_target.clone() {
+                        RefTarget::Renderer {
+                            frame_id,
+                            node_id,
+                            frame_offset,
+                        } => {
+                            let (x, y) =
+                                page.renderer_node_center(&el.bridge, &frame_id, node_id)?;
+                            (x + frame_offset.0, y + frame_offset.1)
+                        }
+                        RefTarget::Cdp {
+                            node,
+                            child_session,
+                        } => page.middle_of_in(child_session.as_deref(), node)?,
+                    };
+                    let report = page.scroll_at(at, dx, dy)?;
+                    Ok((at, report))
+                },
+            )
+            .await?;
             points(connection, at, false, cx);
-            bridge.bump_dirty();
-            let msg =
-                super::scroll_settle::describe(Some(name.as_str()), direction, amount, report);
-            return with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await;
+            let msg = super::scroll_settle::describe(
+                Some(ctx.called.as_str()),
+                direction,
+                amount,
+                report,
+            );
+            return with_optional_snapshot(connection, ctx.tab, params, msg, None, cancel, cx)
+                .await;
         }
-        let outcome = off_main(cx, move || {
-            let page = attach_to_act(&el.target, el.ffi, &live)?;
-            if let Some(ref doc) = el.document {
-                check_document(&page, doc, &el.ref_name)?;
-            }
-            match el.ref_target {
+        let (ctx, _) = run_element_action(
+            connection,
+            params,
+            cancel.as_ref(),
+            false,
+            true,
+            cx,
+            move |page, el| match el.ref_target.clone() {
                 RefTarget::Renderer {
                     frame_id, node_id, ..
-                } => page
-                    .scroll_renderer_node(&el.bridge, &frame_id, node_id)
-                    .map_err(trouble),
+                } => page.scroll_renderer_node(&el.bridge, &frame_id, node_id),
                 RefTarget::Cdp {
                     node,
                     child_session,
-                } => page
-                    .scroll_to_in(child_session.as_deref(), node)
-                    .map_err(trouble),
-            }
-        })
-        .await;
-        forget_if_stale(connection, tab, outcome, cx)?;
-        bridge.bump_dirty();
-        let msg = format!("Scrolled to {name}.");
-        return with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await;
+                } => page.scroll_to_in(child_session.as_deref(), node),
+            },
+        )
+        .await?;
+        let msg = format!("Scrolled to {}.", ctx.called);
+        return with_optional_snapshot(connection, ctx.tab, params, msg, None, cancel, cx).await;
     }
-    let amount = params.get("amount").and_then(Value::as_f64).unwrap_or(600.);
-    let direction = params
-        .get("direction")
-        .and_then(Value::as_str)
-        .unwrap_or("down");
-    let (dx, dy) = match direction {
-        "up" => (0., -amount),
-        "left" => (-amount, 0.),
-        "right" => (amount, 0.),
-        _ => (0., amount),
-    };
-    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
-    let tab = ph.tab;
-    let tab_mutex = tab_lock(tab);
-    let _tab_guard = tab_mutex.lock().await;
-    let bridge = ph.bridge;
-    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-    let report = off_main(cx, move || {
-        attach_to_act(&ph.target, ph.ffi, &live)?
-            .scroll_by(dx, dy)
-            .map_err(trouble)
+    let direction = opt_str(params, "direction").unwrap_or("down");
+    let (dx, dy) = scroll_delta(direction, amount);
+    let (ctx, report) = run_tab_action(connection, params, cancel.as_ref(), cx, move |page| {
+        page.scroll_by(dx, dy).map_err(trouble)
     })
     .await?;
-    bridge.bump_dirty();
     let msg = super::scroll_settle::describe(None, direction, amount, report);
-    with_optional_snapshot(connection, tab, params, msg, None, cancel, cx).await
+    with_optional_snapshot(connection, ctx.tab, params, msg, None, cancel, cx).await
 }
 
 async fn select(
@@ -3974,52 +3955,38 @@ async fn select(
         .map(str::to_string)
         .collect();
     if wanted.is_empty() {
-        return Err(Error::new(
-            code::BAD_REQUEST,
+        return Err(bad_request(
             "`values` lists the options to choose, by value or label.",
         ));
     }
-    let el = resolve_element(connection, params, cancel.as_ref(), cx).await?;
-    let tab = el.tab;
-    let tab_mutex = tab_lock(tab);
-    let _tab_guard = tab_mutex.lock().await;
-    let name = el.called;
-    let bridge = Arc::clone(&el.bridge);
-    let target_for_receipt = el.target.clone();
-    let before_tabs = snapshot_space_tabs(connection, cx);
-    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-    let outcome = off_main(cx, move || {
-        let page = attach_to_act(&el.target, el.ffi, &live)?;
-        if let Some(ref doc) = el.document {
-            check_document(&page, doc, &el.ref_name)?;
-        }
-        match el.ref_target {
+    let (ctx, chosen) = run_element_action(
+        connection,
+        params,
+        cancel.as_ref(),
+        true,
+        true,
+        cx,
+        move |page, el| match el.ref_target.clone() {
             RefTarget::Renderer {
                 frame_id, node_id, ..
-            } => page
-                .select_renderer_node(&el.bridge, &frame_id, node_id, &wanted)
-                .map_err(trouble),
+            } => page.select_renderer_node(&el.bridge, &frame_id, node_id, &wanted),
             RefTarget::Cdp {
                 node,
                 child_session,
-            } => page
-                .select_in(child_session.as_deref(), node, &wanted)
-                .map_err(trouble),
-        }
-    })
-    .await;
-    let chosen = forget_if_stale(connection, tab, outcome, cx)?;
-    bridge.bump_dirty();
+            } => page.select_in(child_session.as_deref(), node, &wanted),
+        },
+    )
+    .await?;
     let receipt = collect_action_receipt(
         connection,
-        &target_for_receipt,
-        &before_tabs,
+        &ctx.target,
+        &ctx.before_tabs,
         PopupWatch::Never,
         cx,
     )
     .await;
-    let msg = format!("Chose {} in {name}.", chosen.join(", "));
-    with_optional_snapshot(connection, tab, params, msg, receipt, cancel, cx).await
+    let msg = format!("Chose {} in {}.", chosen.join(", "), ctx.called);
+    with_optional_snapshot(connection, ctx.tab, params, msg, receipt, cancel, cx).await
 }
 
 async fn hover(
@@ -4028,37 +3995,28 @@ async fn hover(
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
-    let el = resolve_element(connection, params, cancel.as_ref(), cx).await?;
-    let tab = el.tab;
-    let tab_mutex = tab_lock(tab);
-    let _tab_guard = tab_mutex.lock().await;
-    let name = el.called;
-    let live = acting_on(connection, tab, cancel.as_ref(), cx)?;
-    let outcome = off_main(cx, move || {
-        let page = attach_to_act(&el.target, el.ffi, &live)?;
-        if let Some(ref doc) = el.document {
-            check_document(&page, doc, &el.ref_name)?;
-        }
-        match el.ref_target {
+    let (ctx, at) = run_element_action(
+        connection,
+        params,
+        cancel.as_ref(),
+        true,
+        false,
+        cx,
+        move |page, el| match el.ref_target.clone() {
             RefTarget::Renderer {
                 frame_id,
                 node_id,
                 frame_offset,
-            } => page
-                .hover_renderer_node(&el.bridge, &frame_id, node_id, frame_offset)
-                .map_err(trouble),
+            } => page.hover_renderer_node(&el.bridge, &frame_id, node_id, frame_offset),
             RefTarget::Cdp {
                 node,
                 child_session,
-            } => page
-                .hover_node_in(child_session.as_deref(), node)
-                .map_err(trouble),
-        }
-    })
-    .await;
-    let at = forget_if_stale(connection, tab, outcome, cx)?;
+            } => page.hover_node_in(child_session.as_deref(), node),
+        },
+    )
+    .await?;
     points(connection, at, false, cx);
-    Ok(json!({ "text": format!("The pointer is over {name}.") }))
+    Ok(json!({ "text": format!("The pointer is over {}.", ctx.called) }))
 }
 
 #[derive(Debug)]
@@ -4459,7 +4417,7 @@ async fn screenshot(
                 frame_offset,
             }) => {
                 let bridge = renderer_bridge.ok_or_else(|| {
-                    failed("Renderer bridge is unavailable for element screenshot.".into())
+                    failed("Renderer bridge is unavailable for element screenshot.")
                 })?;
                 page.screenshot_renderer_node(&bridge, &frame_id, node_id, frame_offset, &opts)
                     .map_err(trouble)
@@ -4486,7 +4444,7 @@ async fn screenshot(
             "bytes": out.bytes,
         }))
     } else {
-        Err(failed("Chromium gave no picture".into()))
+        Err(failed("Chromium gave no picture"))
     }
 }
 
@@ -5088,60 +5046,12 @@ async fn network_tool(
     let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
     match action {
-        NetworkAction::List { clear, limit } => {
-            let entries = off_main(cx, move || {
-                Ok(attach_to_act(&ph.target, ph.ffi, &live)?.network_logs(clear, limit))
+        NetworkAction::List { .. } | NetworkAction::Body { .. } | NetworkAction::Apis { .. } => {
+            let params = params.clone();
+            off_main(cx, move || {
+                run_network_list_or_body_blocking(&ph.target, ph.ffi, &live, &params)
             })
-            .await?;
-            let text = if entries.is_empty() {
-                "No network requests.".to_string()
-            } else {
-                entries
-                    .iter()
-                    .map(|e| {
-                        let method = e["method"].as_str().unwrap_or("GET");
-                        let url = e["url"].as_str().unwrap_or_default();
-                        let id_prefix = e["request_id"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(|id| format!("id={id} "))
-                            .unwrap_or_default();
-                        if let Some(status) = e["status"].as_u64() {
-                            format!("{id_prefix}{method} {status} {url}")
-                        } else if let Some(err) = e["error"].as_str() {
-                            format!("{id_prefix}{method} ERR({err}) {url}")
-                        } else {
-                            format!("{id_prefix}{method} - {url}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            Ok(json!({ "text": text, "entries": entries, "requests": entries }))
-        }
-        NetworkAction::Body { request_id } => {
-            let res = off_main(cx, move || {
-                attach_to_act(&ph.target, ph.ffi, &live)?
-                    .network_response_body(&request_id)
-                    .map_err(trouble)
-            })
-            .await?;
-            let body_str = res["body"].as_str().unwrap_or_default();
-            let preview: String = body_str.chars().take(60_000).collect();
-            Ok(json!({
-                "text": preview,
-                "request_id": res["request_id"],
-                "body": res["body"],
-                "base64_encoded": res["base64_encoded"],
-            }))
-        }
-        NetworkAction::Apis { filter, limit } => {
-            let apis = off_main(cx, move || {
-                Ok(attach_to_act(&ph.target, ph.ffi, &live)?
-                    .api_endpoints(filter.as_deref(), limit))
-            })
-            .await?;
-            Ok(format_api_endpoints_reply(apis))
+            .await
         }
         NetworkAction::Har { save_as } => {
             let har = off_main(cx, move || {
@@ -5495,7 +5405,7 @@ async fn wait_for_download(
             return outcome;
         }
         if std::time::Instant::now() >= deadline {
-            return Err(failed("Timed out waiting for download.".into()));
+            return Err(failed("Timed out waiting for download."));
         }
         cx.background_executor()
             .timer(Duration::from_millis(50))
@@ -6320,7 +6230,7 @@ async fn pdf_tool(
                 .print_to_pdf_cdp(landscape, print_background, scale)
                 .map_err(trouble)?;
             if !bytes.starts_with(b"%PDF") {
-                return Err(failed("PDF renderer returned invalid PDF data.".into()));
+                return Err(failed("PDF renderer returned invalid PDF data."));
             }
             write_pdf_file(&dest, &bytes)?;
             Ok(())
@@ -7356,19 +7266,8 @@ async fn execute_tx_chunk(
             if built.refs.is_empty() {
                 snapshot::note_load_state(&mut built, false);
             }
-            let SnapshotRefTables {
-                nodes,
-                node_to_ref,
-                renderer_refs,
-            } = build_snapshot_ref_tables(
-                &built.refs,
-                prev_cdp_map.unwrap_or_default(),
-                prev_renderer_map.unwrap_or_default(),
-            );
             let full_text = built.text;
             let heading = format!("{title}\n{url}");
-            let ref_count = built.refs.len();
-            let folded = built.folded;
             let cache_key: SnapshotCacheKey = (
                 snap_opts.interactive,
                 Scope::Viewport,
@@ -7379,38 +7278,33 @@ async fn execute_tx_chunk(
                 snap_opts.max_bytes,
             );
             let cached_epoch = bridge.dirty_epoch();
-            cx.update(|cx| {
-                if let Some(agent) = cx.global::<Agents>().agents.get(&connection) {
-                    let fresh = TabRefs {
-                        document: doc,
-                        nodes,
-                        node_to_ref,
-                        renderer_refs,
-                        next_ref,
-                        last_texts: HashMap::from([(cache_key.clone(), full_text.clone())]),
-                        cached_epoch,
-                        cached_key: if cached_epoch > 0 {
-                            Some(cache_key)
-                        } else {
-                            None
-                        },
-                        cached_heading: heading.clone(),
-                        cached_ref_count: ref_count,
-                        cached_folded: folded,
-                    };
-                    let mut map = lock_refs(&agent.refs);
-                    let prev = map.remove(&tab);
-                    map.insert(tab, merge_tab_refs(prev, fresh));
-                }
+            let refs = cx.update(|cx| {
+                cx.global::<Agents>()
+                    .agents
+                    .get(&connection)
+                    .map(|agent| Arc::clone(&agent.refs))
             });
-            let mut snap_text = format!("{heading}\n\n{full_text}");
-            if let Some(ref dlg) = dialog {
-                let kind = dlg["type"].as_str().unwrap_or("dialog");
-                let msg = dlg["message"].as_str().unwrap_or_default();
-                snap_text.push_str(&format!(
-                    "\n\n[Open {kind} dialog: {msg:?} — call `dialog` to accept or dismiss it.]"
-                ));
-            }
+            let snap_text = if let Some(refs) = refs {
+                commit_snapshot_refs(
+                    &refs,
+                    tab,
+                    doc,
+                    heading,
+                    full_text.clone(),
+                    full_text,
+                    &built.refs,
+                    next_ref,
+                    built.folded,
+                    prev_cdp_map,
+                    prev_renderer_map,
+                    cache_key,
+                    cached_epoch,
+                    dialog.as_ref(),
+                )
+                .0
+            } else {
+                format!("{heading}\n\n{full_text}")
+            };
             Some(snap_text)
         } else {
             None

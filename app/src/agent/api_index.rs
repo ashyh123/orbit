@@ -6,7 +6,8 @@
 
 use std::collections::VecDeque;
 
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 
 /// Maximum number of API endpoints retained per tab.
 const MAX_API_ENDPOINTS: usize = 100;
@@ -35,7 +36,7 @@ const AUTH_HEADER_NAMES: &[&str] = &[
 ];
 
 /// A discovered JSON or GraphQL API endpoint on a tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApiEndpoint {
     pub method: String,
     pub origin: String,
@@ -47,23 +48,6 @@ pub struct ApiEndpoint {
     pub pagination_params: Vec<String>,
     pub auth_headers: Vec<String>,
     pub graphql_op: Option<String>,
-}
-
-impl ApiEndpoint {
-    fn to_json(&self) -> Value {
-        json!({
-            "method": self.method,
-            "origin": self.origin,
-            "template": self.template,
-            "sample_url": self.sample_url,
-            "status": self.status,
-            "count": self.count,
-            "mime": self.mime,
-            "pagination_params": self.pagination_params,
-            "auth_headers": self.auth_headers,
-            "graphql_op": self.graphql_op,
-        })
-    }
 }
 
 /// Bounded in-memory LRU index of [`ApiEndpoint`]s (most recent at front).
@@ -169,7 +153,7 @@ impl ApiIndex {
                 }
             })
             .take(limit)
-            .map(ApiEndpoint::to_json)
+            .map(|ep| serde_json::to_value(ep).expect("serialize ApiEndpoint"))
             .collect()
     }
 }
@@ -288,6 +272,7 @@ fn merge_unique(target: &mut Vec<String>, incoming: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn normalizes_digits_uuids_and_long_hex_segments() {
