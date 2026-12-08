@@ -35,6 +35,12 @@ macro_rules! icons {
 
 /// Every icon, the bundle's own first.
 pub const ICONS: &[AppIcon] = icons![
+    ("sedna", "Sedna"),
+    ("sedna-obsidian", "Sedna Obsidian"),
+    ("sedna-graphite", "Sedna Graphite"),
+    ("sedna-ice", "Sedna Ice"),
+    ("sedna-midnight", "Sedna Midnight"),
+    ("sedna-pearl", "Sedna Pearl"),
     ("mono", "Mono"),
     ("pixel-color", "Pixel Color"),
     ("cyber", "Cyber"),
