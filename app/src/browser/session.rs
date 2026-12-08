@@ -910,12 +910,27 @@ impl BrowserWindow {
                 "usage-question",
                 "chart-bar",
                 super::notice::text(
-                    concat!("Help us count ", crate::brand::short_name!(), "'s users?"),
-                    Some(crate::telemetry::QUESTION.to_string()),
+                    crate::i18n::t(
+                        concat!(
+                            "是否帮助统计 ",
+                            crate::brand::short_name!(),
+                            " 的使用人数？"
+                        ),
+                        concat!("Help us count ", crate::brand::short_name!(), "'s users?"),
+                    ),
+                    Some(crate::telemetry::question().to_string()),
                 ),
                 vec![
-                    answer("usage-question-no", "No Thanks", false),
-                    answer("usage-question-yes", "Count Me In", true),
+                    answer(
+                        "usage-question-no",
+                        crate::i18n::t("暂不需要", "No Thanks"),
+                        false,
+                    ),
+                    answer(
+                        "usage-question-yes",
+                        crate::i18n::t("愿意参与", "Count Me In"),
+                        true,
+                    ),
                 ],
             )
             .into_any_element(),

@@ -42,6 +42,18 @@ pub const QUESTION: &str = concat!(
     "about the sites you visit. You can change this any time in Settings."
 );
 
+pub const QUESTION_ZH: &str = concat!(
+    "为了解 ",
+    crate::brand::short_name!(),
+    " 的使用情况，浏览器会在安装时及每天首次使用时发送一次匿名统计，仅包含 ",
+    crate::brand::short_name!(),
+    " 与 macOS 的版本号以及处理器类型。不保留 ID 或 IP 地址，不包含你访问的任何网站。你随时可在“设置”中更改。"
+);
+
+pub fn question() -> &'static str {
+    crate::i18n::t(QUESTION_ZH, QUESTION)
+}
+
 /// PostHog's project key. Not a secret: it can only send events.
 const KEY: Option<&str> = option_env!("ORBIT_POSTHOG_KEY");
 const HOST: Option<&str> = option_env!("ORBIT_POSTHOG_HOST");
@@ -393,8 +405,11 @@ mod tests {
         );
         // What the person is told goes: versions, and `arch`.
         assert!(QUESTION.contains("versions and the kind of processor"));
-        assert!(include_str!("extensions/welcome.html").contains("Apple silicon or Intel"));
-        assert!(include_str!("extensions/settings.html").contains("the kind of processor"));
+        assert!(QUESTION_ZH.contains("版本号以及处理器类型"));
+        assert!(include_str!("extensions/welcome.html").contains("Apple 芯片或 Intel"));
+        assert!(include_str!("extensions/welcome.js").contains("Apple silicon or Intel"));
+        assert!(include_str!("extensions/settings.html").contains("处理器类型"));
+        assert!(include_str!("extensions/settings.js").contains("the kind of processor"));
     }
 
     #[test]

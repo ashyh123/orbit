@@ -226,7 +226,7 @@ fn send_welcome(cx: &App) {
         "savesPasswords": gpui_cef::saves_passwords(),
         // The question, while there is one to ask; the page leaves the step
         // out otherwise.
-        "usageQuestion": crate::telemetry::should_ask().then_some(crate::telemetry::QUESTION),
+        "usageQuestion": crate::telemetry::should_ask().then(crate::telemetry::question),
     });
     post("welcome", state, cx);
 }
