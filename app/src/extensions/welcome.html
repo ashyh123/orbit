@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="en" data-page="welcome">
+<html lang="zh-CN" data-page="welcome">
 <head>
 <meta charset="utf-8">
-<title>Welcome</title>
+<title data-i18n="title">欢迎使用</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239a9a9e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3l2.5 6l6.5 .5l-5 4.2l1.5 6.3l-5.5 -3.4l-5.5 3.4l1.5 -6.3l-5 -4.2l6.5 -.5z'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="page.css">
 <link rel="stylesheet" href="welcome.css">
@@ -18,113 +18,113 @@
     <div class="bar" aria-hidden="true"><i id="fill"></i></div>
     <button class="back" id="back" hidden>
       <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 3.5 5 8l4.5 4.5"/></svg>
-      Back
+      <span data-i18n="back">返回</span>
     </button>
   </header>
   <section class="step" data-step="hello">
-    <h1 class="big">The fast,<br>quiet browser</h1>
-    <p class="lead">It takes a minute to make it yours, and everything here can be changed later in Settings.</p>
-    <div class="actions"><button class="primary" data-next>Get Started</button></div>
+    <h1 class="big"><span data-i18n="helloTitle1">快速、</span><br><span data-i18n="helloTitle2">安静的浏览器</span></h1>
+    <p class="lead" data-i18n="helloLead">只需一分钟完成设置，所有选项稍后均可在设置中更改。</p>
+    <div class="actions"><button class="primary" data-next data-i18n="getStarted">开始设置</button></div>
   </section>
 
   <section class="step" data-step="import">
-    <h1>Where are you coming from?</h1>
-    <p class="lead" id="import-lead">Looking for other browsers on this Mac…</p>
+    <h1 data-i18n="importTitle">从哪款浏览器迁移？</h1>
+    <p class="lead" id="import-lead" data-i18n="importScanning">正在查找此 Mac 上的其他浏览器…</p>
     <div class="picker">
       <div class="tiles" id="sources" hidden></div>
       <div class="menu" id="others" hidden></div>
     </div>
     <p class="status" id="import-status" hidden></p>
     <ul class="warnings" id="import-warnings" hidden></ul>
-    <p class="note" id="import-passwords" hidden>Passwords don't come over yet. To bring them, export them from your old browser as a CSV file and import it under Passwords in Settings.</p>
+    <p class="note" id="import-passwords" hidden data-i18n="importPasswords">密码暂无法自动导入。如需迁移，请先从旧浏览器导出为 CSV 文件，再前往“设置 › 密码”中导入。</p>
     <div class="actions">
-      <button class="primary" id="import-run" hidden disabled>Import</button>
-      <button class="primary" data-next id="import-continue" hidden>Continue</button>
-      <button data-next id="import-skip">Start Fresh</button>
+      <button class="primary" id="import-run" hidden disabled data-i18n="importRun">导入</button>
+      <button class="primary" data-next id="import-continue" hidden data-i18n="continue">继续</button>
+      <button data-next id="import-skip" data-i18n="startFresh">全新开始</button>
     </div>
   </section>
 
   <section class="step" data-step="safari">
-    <h1>Import from Safari</h1>
-    <p class="lead" id="safari-lead">Safari hands its things over in a file. Follow these steps to bring your bookmarks and history.</p>
+    <h1 data-i18n="safariTitle">从 Safari 浏览器导入</h1>
+    <p class="lead" id="safari-lead" data-i18n="safariLead">Safari 通过导出文件迁移数据。按以下步骤操作即可导入书签与历史记录。</p>
     <ol class="guide">
-      <li>Open <b>Safari</b></li>
-      <li>Open the <b>File</b> menu and choose <b>Export Browsing Data to File…</b></li>
-      <li>Save the <b>.zip</b> file it makes</li>
-      <li>Choose that file here</li>
+      <li><span data-i18n="safariS1a">打开 </span><b data-i18n="safariS1b">Safari 浏览器</b></li>
+      <li><span data-i18n="safariS2a">打开 </span><b data-i18n="safariS2b">文件</b><span data-i18n="safariS2c"> 菜单，选择 </span><b data-i18n="safariS2d">将浏览数据导出到文件…</b></li>
+      <li><span data-i18n="safariS3a">保存生成的 </span><b>.zip</b><span data-i18n="safariS3b"> 文件</span></li>
+      <li data-i18n="safariS4">在此选择该文件</li>
     </ol>
     <button class="drop" id="safari-zone">
       <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v10m0 0-3.5-3.5M12 14l3.5-3.5M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg>
-      <span id="safari-zone-label">Choose the .zip file</span>
+      <span id="safari-zone-label" data-i18n="safariZone">选择 .zip 文件</span>
     </button>
     <p class="status" id="safari-status" hidden></p>
     <ul class="warnings" id="safari-warnings" hidden></ul>
     <div class="actions">
-      <button class="primary" id="safari-choose">Choose File…</button>
-      <button class="primary" data-next id="safari-continue" hidden>Continue</button>
-      <button data-next id="safari-skip">Skip</button>
+      <button class="primary" id="safari-choose" data-i18n="safariChoose">选择文件…</button>
+      <button class="primary" data-next id="safari-continue" hidden data-i18n="continue">继续</button>
+      <button data-next id="safari-skip" data-i18n="skip">跳过</button>
     </div>
   </section>
 
   <section class="step" data-step="default">
-    <h1>Open links here</h1>
-    <p class="lead">Make {{short_name}} your default browser, so links from Mail, Slack and other apps open in it.</p>
+    <h1 data-i18n="defaultTitle">在此打开链接</h1>
+    <p class="lead" data-i18n="defaultLead">将 {{short_name}} 设为默认浏览器，来自“邮件”、Slack 等应用的链接都会在此打开。</p>
     <div class="list">
       <div class="item">
         <div>
-          <div class="title">Default browser</div>
+          <div class="title" data-i18n="defaultLabel">默认浏览器</div>
           <p class="note" id="default-note"></p>
         </div>
-        <button class="quiet" id="default-browser">Make Default</button>
+        <button class="quiet" id="default-browser" data-i18n="makeDefault">设为默认</button>
       </div>
     </div>
     <div class="actions">
-      <button class="primary" data-next>Continue</button>
+      <button class="primary" data-next data-i18n="continue">继续</button>
     </div>
   </section>
 
   <section class="step" data-step="extras">
-    <h1>Block ads?</h1>
-    <p class="lead">{{short_name}} can add uBlock Origin Lite, which stops ads, trackers and known harmful sites before they load.</p>
+    <h1 data-i18n="extrasTitle">拦截广告？</h1>
+    <p class="lead" data-i18n="extrasLead">{{short_name}} 可为你添加 uBlock Origin Lite，在页面加载前拦截广告、跟踪器及已知恶意网站。</p>
     <ul class="facts">
-      <li>Pages are quicker and quieter without them</li>
-      <li>It works from lists kept on this Mac</li>
-      <li>Turn it off for a site, or remove it, any time</li>
+      <li data-i18n="extrasF1">没有广告与跟踪器，网页更快速、更清爽</li>
+      <li data-i18n="extrasF2">基于本地保留的过滤规则列表运行</li>
+      <li data-i18n="extrasF3">随时可针对单个网站关闭，或彻底移除</li>
     </ul>
     <div class="actions">
-      <button class="primary" data-ads="yes">Block Ads</button>
-      <button data-ads="no">No Thanks</button>
+      <button class="primary" data-ads="yes" data-i18n="blockAds">拦截广告</button>
+      <button data-ads="no" data-i18n="noThanks">暂不需要</button>
     </div>
   </section>
 
   <section class="step" data-step="usage">
-    <h1>Can we count you?</h1>
-    <p class="lead">We'd like to know how many people use {{short_name}}. If you say yes, it tells us once when it's installed, and once on each day it's used.</p>
+    <h1 data-i18n="usageTitle">是否参与匿名用量统计？</h1>
+    <p class="lead" data-i18n="usageLead">我们希望了解有多少人正在使用 {{short_name}}。若你同意，浏览器仅在安装时及每天首次使用时发送一次统计。</p>
     <ul class="facts">
-      <li>It says only which versions of {{short_name}} and macOS you have, and whether the Mac is Apple silicon or Intel</li>
-      <li>No ID, no location, and your IP address isn't kept</li>
-      <li>Never the sites you visit or anything you type</li>
+      <li data-i18n="usageF1">仅包含 {{short_name}} 与 macOS 的版本号，以及 Mac 芯片类型（Apple 芯片或 Intel）</li>
+      <li data-i18n="usageF2">不包含任何身份标识、位置信息，且不保留 IP 地址</li>
+      <li data-i18n="usageF3">绝不包含你访问的网站或输入的任何内容</li>
     </ul>
-    <p class="note">You can change your mind any time in Settings. Crash reports are separate, and {{short_name}} asks each time. The full list of what's sent is at <span class="address" id="privacy-address" data-url="{{website_url}}/privacy"></span>.</p>
+    <p class="note"><span data-i18n="usageNote1">你随时可以在“设置”中更改此选项。崩溃报告相互独立，{{short_name}} 每次都会单独征求你的同意。完整发送字段列表详见 </span><span class="address" id="privacy-address" data-url="{{website_url}}/privacy"></span><span data-i18n="usageNote2">。</span></p>
     <!-- Two equal answers, and no default: Return does nothing here. -->
     <div class="actions even">
-      <button data-usage="no">No Thanks</button>
-      <button data-usage="yes">Count Me In</button>
+      <button data-usage="no" data-i18n="noThanks">暂不需要</button>
+      <button data-usage="yes" data-i18n="countMeIn">愿意参与</button>
     </div>
   </section>
 
   <section class="step" data-step="done">
-    <h1>You're all set</h1>
-    <p class="lead">A few keys to start with.</p>
+    <h1 data-i18n="doneTitle">一切就绪</h1>
+    <p class="lead" data-i18n="doneLead">先记住这几个常用快捷键：</p>
     <ul class="list tips">
-      <li class="item">Open a tab, search or go to a site <kbd>⌘T</kbd></li>
-      <li class="item">Show or hide the sidebar <kbd>⌘S</kbd></li>
-      <li class="item">Switch spaces <kbd>swipe sideways on the sidebar</kbd></li>
-      <li class="item">Settings <kbd>⌘,</kbd></li>
+      <li class="item"><span data-i18n="tipNewTab">新建标签页、搜索或访问网站</span> <kbd>⌘T</kbd></li>
+      <li class="item"><span data-i18n="tipSidebar">显示或隐藏侧边栏</span> <kbd>⌘S</kbd></li>
+      <li class="item"><span data-i18n="tipSpaces">切换空间</span> <kbd data-i18n="tipSpacesKey">在侧边栏左右轻扫</kbd></li>
+      <li class="item"><span data-i18n="tipSettings">设置</span> <kbd>⌘,</kbd></li>
     </ul>
     <p class="note" id="import-late" hidden></p>
     <div class="actions">
-      <button class="primary" id="finish">Start Browsing</button>
+      <button class="primary" id="finish" data-i18n="finish">开始浏览</button>
     </div>
   </section>
 </main>

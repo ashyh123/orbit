@@ -1,28 +1,29 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN" data-page="manage">
 <head>
 <meta charset="utf-8">
-<title>Extensions</title>
+<title data-i18n="title">扩展</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239a9a9e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7h3a1 1 0 0 0 1 -1v-1a2 2 0 0 1 4 0v1a1 1 0 0 0 1 1h3a1 1 0 0 1 1 1v3a1 1 0 0 0 1 1h1a2 2 0 0 1 0 4h-1a1 1 0 0 0 -1 1v3a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-1a2 2 0 0 0 -4 0v1a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1h1a2 2 0 0 0 0 -4h-1a1 1 0 0 1 -1 -1v-3a1 1 0 0 1 1 -1'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="page.css">
 <link rel="stylesheet" href="manage.css">
+<script src="page.js" defer></script>
 <script src="manage.js" defer></script>
 </head>
 <body>
 <main>
   <header>
-    <h1>Extensions</h1>
+    <h1>扩展</h1>
     <nav>
-      <button data-action="update" id="update">Check for Updates</button>
-      <button data-action="folder">Add from Folder</button>
-      <button data-action="store" class="primary">Get Extensions</button>
+      <button data-action="update" id="update">检查更新</button>
+      <button data-action="folder" data-i18n="folder">从文件夹添加</button>
+      <button data-action="store" class="primary" data-i18n="store">获取扩展</button>
     </nav>
   </header>
   <p id="note" aria-live="polite" hidden></p>
-  <p class="note">Turning an extension off takes effect in the Main profile now. Where one reached a Space with its own profile, it stays on there until {{short_name}} restarts.</p>
+  <p class="note" data-i18n="profileNote">关闭扩展会立即在主配置中生效；若某个扩展已在独立配置的空间中运行，则需重启 {{short_name}} 后才会关闭。</p>
   <section id="list" aria-live="polite"></section>
-  <p id="empty" class="empty" hidden>No extensions yet. Get some from the Chrome Web Store.</p>
-  <p id="blocker" hidden><button data-action="ublock">Install uBlock Origin Lite</button></p>
+  <p id="empty" class="empty" hidden data-i18n="empty">暂无扩展，可前往 Chrome 应用商店获取。</p>
+  <p id="blocker" hidden><button data-action="ublock" data-i18n="ublock">安装 uBlock Origin Lite</button></p>
 </main>
 <template id="row">
   <article>
@@ -34,8 +35,8 @@
     </div>
     <div class="controls">
       <button class="pin" type="button"></button>
-      <button class="options">Options</button>
-      <button class="remove">Remove</button>
+      <button class="options" data-i18n="options">选项</button>
+      <button class="remove" data-i18n="remove">移除</button>
       <label class="switch"><input type="checkbox"><span></span></label>
     </div>
   </article>

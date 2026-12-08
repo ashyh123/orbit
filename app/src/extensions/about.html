@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="en" data-page="about">
+<html lang="zh-CN" data-page="about">
 <head>
 <meta charset="utf-8">
-<title>About {{short_name}}</title>
+<title data-i18n="title">关于 {{short_name}}</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239a9a9e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0'/%3E%3Cpath d='M12 9h.01'/%3E%3Cpath d='M11 12h1v4h1'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="page.css">
 <script src="page.js" defer></script>
@@ -12,36 +12,36 @@
 <main>
   <header><h1>{{name}}</h1></header>
   <section class="card">
-    <div class="row"><div>Version</div><span>{{version}}</span></div>
+    <div class="row"><div data-i18n="version">版本</div><span>{{version}}</span></div>
     <div class="row"><div>Chromium</div><span>{{chromium_version}}</span></div>
     <div class="row"><div>CEF</div><span>{{cef_version}}</span></div>
-    <div class="row"><div>License</div><span>{{license}}</span></div>
-    <div class="row" id="source-row"><div>Source code</div><a href="{{source_url}}">{{source_url}}</a></div>
-    <div class="row"><div>Website</div><a href="{{website_url}}">{{website_url}}</a></div>
+    <div class="row"><div data-i18n="license">许可证</div><span>{{license}}</span></div>
+    <div class="row" id="source-row"><div data-i18n="source">源代码</div><a href="{{source_url}}">{{source_url}}</a></div>
+    <div class="row"><div data-i18n="website">官方网站</div><a href="{{website_url}}">{{website_url}}</a></div>
   </section>
-  <h2 class="group">Third-party notices</h2>
+  <h2 class="group" data-i18n="noticesHeading">第三方声明</h2>
   <section class="card">
-    <div class="row"><div>Chromium and the Chromium Embedded Framework (CEF)</div><span>BSD</span></div>
-    <div class="row"><div>gpui, from the Zed editor</div><span>Apache-2.0</span></div>
-    <div class="row"><div>FFmpeg, inside Chromium</div><span>LGPL-2.1</span></div>
+    <div class="row"><div data-i18n="depCef">Chromium 与 Chromium Embedded Framework (CEF)</div><span>BSD</span></div>
+    <div class="row"><div data-i18n="depGpui">gpui（来自 Zed 编辑器）</div><span>Apache-2.0</span></div>
+    <div class="row"><div data-i18n="depFfmpeg">FFmpeg（内置于 Chromium）</div><span>LGPL-2.1</span></div>
     <div class="row"><div>Sparkle</div><span>MIT</span></div>
     <div class="row"><div>Tabler Icons</div><span>MIT</span></div>
-    <div class="row"><div>Emoji names, from Unicode CLDR</div><span>Unicode-3.0</span></div>
+    <div class="row"><div data-i18n="depCldr">Emoji 名称（来自 Unicode CLDR）</div><span>Unicode-3.0</span></div>
   </section>
   <section class="card">
     <div class="row">
       <div>
-        Third-party notices
-        <p class="note">Every Rust crate in {{short_name}} and the parts above, with their licenses in full.</p>
+        <span data-i18n="noticesRow">第三方声明</span>
+        <p class="note" data-i18n="noticesNote">{{short_name}} 所用全部 Rust crate 及上述组件的完整许可证。</p>
       </div>
-      <button id="notices">Show</button>
+      <button id="notices" data-i18n="show">查看</button>
     </div>
     <div class="row">
       <div>
-        Chromium credits
-        <p class="note">The open-source projects inside Chromium, with their licenses.</p>
+        <span data-i18n="creditsRow">Chromium 致谢</span>
+        <p class="note" data-i18n="creditsNote">Chromium 内置开源项目及其许可证。</p>
       </div>
-      <button id="credits">Show</button>
+      <button id="credits" data-i18n="show">查看</button>
     </div>
   </section>
 </main>

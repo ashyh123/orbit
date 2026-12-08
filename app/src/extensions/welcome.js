@@ -3,6 +3,62 @@
 // step is done. What the browser knows comes in through `orbit.listen`; what
 // was pressed goes out through `orbit.send`, to `on_page_request` in pages.rs.
 const $ = (id) => document.getElementById(id);
+
+const I18N = {
+  title: ['欢迎使用', 'Welcome'],
+  back: ['返回', 'Back'],
+  helloTitle1: ['快速、', 'The fast,'],
+  helloTitle2: ['安静的浏览器', 'quiet browser'],
+  helloLead: ['只需一分钟完成设置，所有选项稍后均可在设置中更改。', 'It takes a minute to make it yours, and everything here can be changed later in Settings.'],
+  getStarted: ['开始设置', 'Get Started'],
+  importTitle: ['从哪款浏览器迁移？', 'Where are you coming from?'],
+  importScanning: ['正在查找此 Mac 上的其他浏览器…', 'Looking for other browsers on this Mac…'],
+  importPasswords: ['密码暂无法自动导入。如需迁移，请先从旧浏览器导出为 CSV 文件，再前往“设置 › 密码”中导入。', "Passwords don't come over yet. To bring them, export them from your old browser as a CSV file and import it under Passwords in Settings."],
+  importRun: ['导入', 'Import'],
+  continue: ['继续', 'Continue'],
+  startFresh: ['全新开始', 'Start Fresh'],
+  safariTitle: ['从 Safari 浏览器导入', 'Import from Safari'],
+  safariLead: ['Safari 通过导出文件迁移数据。按以下步骤操作即可导入书签与历史记录。', 'Safari hands its things over in a file. Follow these steps to bring your bookmarks and history.'],
+  safariS1a: ['打开 ', 'Open '],
+  safariS1b: ['Safari 浏览器', 'Safari'],
+  safariS2a: ['打开 ', 'Open the '],
+  safariS2b: ['文件', 'File'],
+  safariS2c: [' 菜单，选择 ', ' menu and choose '],
+  safariS2d: ['将浏览数据导出到文件…', 'Export Browsing Data to File…'],
+  safariS3a: ['保存生成的 ', 'Save the '],
+  safariS3b: [' 文件', ' file it makes'],
+  safariS4: ['在此选择该文件', 'Choose that file here'],
+  safariZone: ['选择 .zip 文件', 'Choose the .zip file'],
+  safariChoose: ['选择文件…', 'Choose File…'],
+  skip: ['跳过', 'Skip'],
+  defaultTitle: ['在此打开链接', 'Open links here'],
+  defaultLead: ['将 {{short_name}} 设为默认浏览器，来自“邮件”、Slack 等应用的链接都会在此打开。', 'Make {{short_name}} your default browser, so links from Mail, Slack and other apps open in it.'],
+  defaultLabel: ['默认浏览器', 'Default browser'],
+  makeDefault: ['设为默认', 'Make Default'],
+  extrasTitle: ['拦截广告？', 'Block ads?'],
+  extrasLead: ['{{short_name}} 可为你添加 uBlock Origin Lite，在页面加载前拦截广告、跟踪器及已知恶意网站。', '{{short_name}} can add uBlock Origin Lite, which stops ads, trackers and known harmful sites before they load.'],
+  extrasF1: ['没有广告与跟踪器，网页更快速、更清爽', 'Pages are quicker and quieter without them'],
+  extrasF2: ['基于本地保留的过滤规则列表运行', 'It works from lists kept on this Mac'],
+  extrasF3: ['随时可针对单个网站关闭，或彻底移除', 'Turn it off for a site, or remove it, any time'],
+  blockAds: ['拦截广告', 'Block Ads'],
+  noThanks: ['暂不需要', 'No Thanks'],
+  usageTitle: ['是否参与匿名用量统计？', 'Can we count you?'],
+  usageLead: ['我们希望了解有多少人正在使用 {{short_name}}。若你同意，浏览器仅在安装时及每天首次使用时发送一次统计。', "We'd like to know how many people use {{short_name}}. If you say yes, it tells us once when it's installed, and once on each day it's used."],
+  usageF1: ['仅包含 {{short_name}} 与 macOS 的版本号，以及 Mac 芯片类型（Apple 芯片或 Intel）', 'It says only which versions of {{short_name}} and macOS you have, and whether the Mac is Apple silicon or Intel'],
+  usageF2: ['不包含任何身份标识、位置信息，且不保留 IP 地址', "No ID, no location, and your IP address isn't kept"],
+  usageF3: ['绝不包含你访问的网站或输入的任何内容', 'Never the sites you visit or anything you type'],
+  usageNote1: ['你随时可以在“设置”中更改此选项。崩溃报告相互独立，{{short_name}} 每次都会单独征求你的同意。完整发送字段列表详见 ', 'You can change your mind any time in Settings. Crash reports are separate, and {{short_name}} asks each time. The full list of what\'s sent is at '],
+  usageNote2: ['。', '.'],
+  countMeIn: ['愿意参与', 'Count Me In'],
+  doneTitle: ['一切就绪', "You're all set"],
+  doneLead: ['先记住这几个常用快捷键：', 'A few keys to start with.'],
+  tipNewTab: ['新建标签页、搜索或访问网站', 'Open a tab, search or go to a site'],
+  tipSidebar: ['显示或隐藏侧边栏', 'Show or hide the sidebar'],
+  tipSpaces: ['切换空间', 'Switch spaces'],
+  tipSpacesKey: ['在侧边栏左右轻扫', 'swipe sideways on the sidebar'],
+  tipSettings: ['设置', 'Settings'],
+  finish: ['开始浏览', 'Start Browsing'],
+};
 const steps = [...document.querySelectorAll('.step')];
 const defaultButton = $('default-browser');
 // How long a step takes to go, before the next comes: `leave` in welcome.css.
@@ -124,15 +180,15 @@ const scan = () => {
   orbit.send('import-scan');
 };
 
-const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const plural = (n, zhUnit, one, many) => orbit.t(`${n} ${zhUnit}`, `${n} ${n === 1 ? one : many}`);
 
 const describe = (source) => {
   const parts = [];
-  if (source.spaces > 0) parts.push(plural(source.spaces, 'space', 'spaces'));
-  if (source.bookmarks > 0) parts.push(plural(source.bookmarks, 'bookmark', 'bookmarks'));
-  if (source.history) parts.push('history');
-  if (source.extensions > 0) parts.push(plural(source.extensions, 'extension', 'extensions'));
-  return parts.join(', ') || 'Nothing to bring over';
+  if (source.spaces > 0) parts.push(plural(source.spaces, '个空间', 'space', 'spaces'));
+  if (source.bookmarks > 0) parts.push(plural(source.bookmarks, '条书签', 'bookmark', 'bookmarks'));
+  if (source.history) parts.push(orbit.t('历史记录', 'history'));
+  if (source.extensions > 0) parts.push(plural(source.extensions, '个扩展', 'extension', 'extensions'));
+  return parts.join(orbit.t('、', ', ')) || orbit.t('无可导入数据', 'Nothing to bring over');
 };
 
 // One card per browser found, its own icon on it.
@@ -163,19 +219,19 @@ const pick = (key) => {
   const browser = browsers().find((one) => one.key === key);
   drawTiles();
   // Safari cannot be read where it is: its import is a step of its own.
-  $('import-run').textContent = browser.guided ? 'Continue' : `Import from ${browser.name}`;
+  $('import-run').textContent = browser.guided ? orbit.t('继续', 'Continue') : orbit.t(`从 ${browser.name} 导入`, `Import from ${browser.name}`);
   $('import-run').disabled = importing;
 };
 
 const showSources = (found) => {
   sources = found;
   if (found.length === 0) {
-    $('import-lead').textContent = 'No other browser was found on this Mac, so there is nothing to bring over.';
+    $('import-lead').textContent = orbit.t('未在此 Mac 上找到其他浏览器，暂无可迁移数据。', 'No other browser was found on this Mac, so there is nothing to bring over.');
     for (const id of ['sources', 'import-run', 'import-skip']) $(id).hidden = true;
     $('import-continue').hidden = false;
     return;
   }
-  $('import-lead').textContent = 'Pick the browser you use, and your bookmarks, history and extensions come with you. Nothing changes in the old one.';
+  $('import-lead').textContent = orbit.t('选择你正在使用的浏览器，书签、历史记录和扩展将一并迁移，原有浏览器数据不会受到任何影响。', 'Pick the browser you use, and your bookmarks, history and extensions come with you. Nothing changes in the old one.');
   drawTiles();
   for (const id of ['sources', 'import-run']) $(id).hidden = false;
 };
@@ -210,7 +266,7 @@ const card = (browser) => {
   // Everything of it comes, every profile: say so when there are several.
   const words = orbit.node('span', 'words');
   words.append(orbit.node('span', 'name', browser.name));
-  if (browser.profiles.length > 1) words.append(orbit.node('span', 'sub', `${browser.profiles.length} profiles`));
+  if (browser.profiles.length > 1) words.append(orbit.node('span', 'sub', orbit.t(`${browser.profiles.length} 个配置`, `${browser.profiles.length} profiles`)));
   tile.append(art(browser), words);
   tile.onclick = () => pick(browser.key);
   return tile;
@@ -239,12 +295,12 @@ function drawTiles() {
     if (chosen) {
       // The one taken from the list, where Other was. A press brings the
       // list back, to change it.
-      words.append(orbit.node('span', 'name', chosen.name), orbit.node('span', 'sub', 'Other'));
+      words.append(orbit.node('span', 'name', chosen.name), orbit.node('span', 'sub', orbit.t('其他', 'Other')));
       other.append(art(chosen), words);
     } else {
       const stack = orbit.node('span', 'stack');
       stack.append(...rest.slice(0, 3).map(art));
-      words.append(orbit.node('span', 'name', 'Other'), orbit.node('span', 'sub', plural(rest.length, 'more', 'more')));
+      words.append(orbit.node('span', 'name', orbit.t('其他', 'Other')), orbit.node('span', 'sub', orbit.t(`还有 ${rest.length} 个`, `${rest.length} more`)));
       other.append(stack, words);
     }
     other.onclick = (event) => {
@@ -305,14 +361,14 @@ const showSafari = (state) => {
   const busy = Boolean(state.running);
   $('safari-zone').disabled = busy;
   $('safari-choose').disabled = busy;
-  if (busy) return say(state.step ?? 'Bringing it over…');
-  if (state.error) return say(`That didn't work: ${state.error}`);
+  if (busy) return say(state.step ?? orbit.t('正在导入…', 'Bringing it over…'));
+  if (state.error) return say(orbit.t(`导入失败：${state.error}`, `That didn't work: ${state.error}`));
   if (!state.done) return say('');
   const done = state.done;
   const parts = [];
-  if (done.bookmarks) parts.push(plural(done.bookmarks, 'bookmark', 'bookmarks'));
-  if (done.history) parts.push(plural(done.history, 'page of history', 'pages of history'));
-  say(parts.length ? `Brought over ${parts.join(', ')}.` : 'There was nothing in that file to bring over.');
+  if (done.bookmarks) parts.push(plural(done.bookmarks, '条书签', 'bookmark', 'bookmarks'));
+  if (done.history) parts.push(plural(done.history, '条历史记录', 'page of history', 'pages of history'));
+  say(parts.length ? orbit.t(`已导入 ${parts.join('、')}。`, `Brought over ${parts.join(', ')}.`) : orbit.t('该文件中没有可导入的内容。', 'There was nothing in that file to bring over.'));
   const warnings = done.warnings ?? [];
   $('safari-warnings').hidden = warnings.length === 0;
   $('safari-warnings').replaceChildren(...warnings.map((warning) => orbit.node('li', '', warning)));
@@ -338,7 +394,7 @@ let slow = null;
 const showImport = (state) => {
   if (state.sources) return showSources(state.sources);
   if (state.running) {
-    status(state.step ?? 'Bringing it over…');
+    status(state.step ?? orbit.t('正在导入…', 'Bringing it over…'));
     closeOthers();
     for (const control of document.querySelectorAll('#sources button')) control.disabled = true;
     $('import-run').disabled = true;
@@ -352,7 +408,7 @@ const showImport = (state) => {
   const late = at?.dataset.step !== 'import' && importing;
   if (late && (state.error || state.done?.warnings?.length)) {
     const why = state.error ?? state.done.warnings[0];
-    $('import-late').textContent = `The import didn't all come over: ${why}`;
+    $('import-late').textContent = orbit.t(`部分内容未能导入：${why}`, `The import didn't all come over: ${why}`);
     $('import-late').hidden = false;
   }
   if (state.error) {
@@ -360,7 +416,7 @@ const showImport = (state) => {
     // page's to undo.
     const mine = importing;
     importing = false;
-    status(`That didn't work: ${state.error}`);
+    status(orbit.t(`导入失败：${state.error}`, `That didn't work: ${state.error}`));
     // Any browser again, not only the one that failed.
     drawTiles();
     $('import-run').disabled = false;
@@ -371,11 +427,11 @@ const showImport = (state) => {
   if (state.done) {
     const done = state.done;
     const parts = [];
-    if (done.spaces) parts.push(plural(done.spaces, 'space', 'spaces'));
-    if (done.bookmarks) parts.push(plural(done.bookmarks, 'bookmark', 'bookmarks'));
-    if (done.history) parts.push(plural(done.history, 'page of history', 'pages of history'));
-    if (done.extensions) parts.push(plural(done.extensions, 'extension', 'extensions'));
-    status(parts.length ? `Brought over ${parts.join(', ')}.` : 'There was nothing new to bring over.');
+    if (done.spaces) parts.push(plural(done.spaces, '个空间', 'space', 'spaces'));
+    if (done.bookmarks) parts.push(plural(done.bookmarks, '条书签', 'bookmark', 'bookmarks'));
+    if (done.history) parts.push(plural(done.history, '条历史记录', 'page of history', 'pages of history'));
+    if (done.extensions) parts.push(plural(done.extensions, '个扩展', 'extension', 'extensions'));
+    status(parts.length ? orbit.t(`已导入 ${parts.join('、')}。`, `Brought over ${parts.join(', ')}.`) : orbit.t('没有需要导入的新内容。', 'There was nothing new to bring over.'));
     const warnings = done.warnings ?? [];
     $('import-warnings').hidden = warnings.length === 0;
     $('import-warnings').replaceChildren(...warnings.map((warning) => orbit.node('li', '', warning)));
@@ -387,17 +443,29 @@ const showImport = (state) => {
   }
 };
 
+let lastDefaultBrowser = false;
+const renderDefault = () => {
+  $('default-note').textContent = lastDefaultBrowser
+    ? orbit.t('{{short_name}} 已设为默认浏览器。', '{{short_name}} is your default browser.')
+    : orbit.t('macOS 将弹出确认提示。', 'macOS will ask you to confirm.');
+  defaultButton.disabled = lastDefaultBrowser;
+  defaultButton.textContent = lastDefaultBrowser ? orbit.t('已设置', 'Done') : orbit.t('设为默认', 'Make Default');
+};
+
+orbit.onLang(() => {
+  orbit.applyI18n(I18N);
+  renderDefault();
+  if (picked) pick(picked);
+});
+
 orbit.listen((message) => {
   if (message.import) return showImport(message.import);
   if (message.safari) return showSafari(message.safari);
   const { defaultBrowser, savesPasswords, usageQuestion } = message;
   // Only a CEF built with the password patches saves them.
   passwordsCome = Boolean(savesPasswords);
-  $('default-note').textContent = defaultBrowser
-    ? '{{short_name}} is your default browser.'
-    : 'macOS will ask you to confirm.';
-  defaultButton.disabled = defaultBrowser;
-  defaultButton.textContent = defaultBrowser ? 'Done' : 'Make Default';
+  lastDefaultBrowser = Boolean(defaultBrowser);
+  renderDefault();
   // Asked or answered since: the step comes or goes.
   askUsage = Boolean(usageQuestion);
   rail();

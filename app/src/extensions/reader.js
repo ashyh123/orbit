@@ -3,6 +3,17 @@
 // markup anywhere in it.
 const id = Number(new URLSearchParams(location.search).get('id'));
 const element = (name) => document.getElementById(name);
+let articleTitle = '';
+
+const I18N = {
+  original: ['查看原文', 'Original page'],
+  gone: ['文章内容已失效，请在原页面重新开启阅读模式。', 'This article is gone. Open reader mode on the page again.'],
+};
+
+orbit.onLang(() => {
+  orbit.applyI18n(I18N);
+  document.title = articleTitle || orbit.t('阅读模式', 'Reader');
+});
 
 const run = (part) => {
   if (part.t === '\n') return orbit.node('br');
@@ -55,7 +66,8 @@ orbit.listen(({ id: answered, article }) => {
   if (answered !== id) return;
   element('gone').hidden = Boolean(article);
   if (!article) return;
-  document.title = article.title || 'Reader';
+  articleTitle = article.title || '';
+  document.title = articleTitle || orbit.t('阅读模式', 'Reader');
   element('site').textContent = article.site;
   element('title').textContent = article.title;
   element('byline').textContent = article.byline;
