@@ -662,12 +662,11 @@ impl Render for CallWindow {
         });
 
         root.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .rounded(px(8.))
-                .overflow_hidden()
-                .child(webview),
+            crate::actions::on_webview_edit_actions(
+                div().flex_1().min_h_0().rounded(px(8.)).overflow_hidden(),
+                webview.clone(),
+            )
+            .child(webview),
         )
         .children(request)
         .child(

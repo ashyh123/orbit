@@ -510,6 +510,34 @@ macro_rules! on_edit_actions {
 }
 pub(crate) use on_edit_actions;
 
+/// Routes the six standard editing actions (`Undo`, `Redo`, `Cut`, `Copy`,
+/// `Paste`, `SelectAll`) to a `Webview`. Bubble-phase `on_action` stops
+/// propagation by default, so actions handled here never leak to an enclosing
+/// `BrowserWindow`.
+pub fn on_webview_edit_actions(
+    mut el: gpui::Div,
+    page: gpui::Entity<gpui_cef::Webview>,
+) -> gpui::Div {
+    use gpui::InteractiveElement as _;
+    use gpui_cef::EditCommand;
+
+    macro_rules! bind {
+        ($action:ty, $cmd:expr) => {{
+            let page = page.clone();
+            el = el.on_action(move |_: &$action, _window, cx| {
+                page.read(cx).edit($cmd);
+            });
+        }};
+    }
+    bind!(Undo, EditCommand::Undo);
+    bind!(Redo, EditCommand::Redo);
+    bind!(Cut, EditCommand::Cut);
+    bind!(Copy, EditCommand::Copy);
+    bind!(Paste, EditCommand::Paste);
+    bind!(SelectAll, EditCommand::SelectAll);
+    el
+}
+
 /// What right-clicking Orbit's icon in the Dock offers.
 pub fn dock_menu() -> Vec<MenuItem> {
     vec![
