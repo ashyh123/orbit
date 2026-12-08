@@ -792,15 +792,152 @@ impl NativeView {
 
     /// Gives the keyboard to the page (`true`) or back to gpui's view.
     pub(crate) fn take_keyboard(&self, page: bool) {
+        if !page {
+            // An unfocused sibling Webview (main tab vs side panel / split pane)
+            // must not steal `firstResponder` back to `GPUIView`.
+            if !self.has_keyboard() {
+                return;
+            }
+            let view = self.page();
+            // SAFETY: as above.
+            unsafe {
+                let window: *mut AnyObject = msg_send![view, window];
+                let Some(window) = window.as_ref() else {
+                    return;
+                };
+                let _: Bool = msg_send![window, makeFirstResponder: self.host];
+            }
+            return;
+        }
+
+        if self.has_keyboard() {
+            return;
+        }
+
         let view = self.page();
-        // SAFETY: as above.
+        // SAFETY: `self.page` is a live `NSView`; `window` and `subviews` come
+        // from AppKit on the main thread.
         unsafe {
             let window: *mut AnyObject = msg_send![view, window];
             let Some(window) = window.as_ref() else {
                 return;
             };
-            let responder: *mut AnyObject = if page { self.page } else { self.host };
+            let Some(responder) = find_first_responder_view(self.page) else {
+                return;
+            };
             let _: Bool = msg_send![window, makeFirstResponder: responder];
+        }
+    }
+}
+
+/// Finds `root` itself if it accepts first responder (e.g. `OrbitWebKitView`),
+/// or otherwise the first descendant in `subviews` that does (e.g. CEF's
+/// `RenderWidgetHostViewCocoa`).
+///
+/// # Safety
+/// `root` must be null or a valid `NSView` pointer on the main thread.
+unsafe fn find_first_responder_view(root: *mut AnyObject) -> Option<*mut AnyObject> {
+    if root.is_null() {
+        return None;
+    }
+    let accepts: Bool = msg_send![root, acceptsFirstResponder];
+    if accepts.as_bool() {
+        return Some(root);
+    }
+    let subviews: *mut AnyObject = msg_send![root, subviews];
+    if subviews.is_null() {
+        return None;
+    }
+    let count: usize = msg_send![&*subviews, count];
+    for index in 0..count {
+        let child: *mut AnyObject = msg_send![&*subviews, objectAtIndex: index];
+        if let Some(found) = find_first_responder_view(child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+
+    use super::*;
+
+    fn responder_view_class() -> &'static AnyClass {
+        static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            extern "C-unwind" fn accepts(_: &AnyObject, _: Sel) -> Bool {
+                Bool::YES
+            }
+            let superclass = AnyClass::get(c"NSView").expect("NSView class");
+            let mut builder =
+                ClassBuilder::new(c"OrbitTestResponderView", superclass).expect("unique class");
+            // SAFETY: matches `-[NSResponder acceptsFirstResponder]` signature.
+            unsafe {
+                builder.add_method(
+                    sel!(acceptsFirstResponder),
+                    accepts as extern "C-unwind" fn(_, _) -> _,
+                );
+            }
+            builder.register()
+        })
+    }
+
+    unsafe fn new_view(class: &AnyClass) -> *mut AnyObject {
+        let alloc: *mut AnyObject = msg_send![class, alloc];
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
+        msg_send![alloc, initWithFrame: frame]
+    }
+
+    unsafe fn release_view(view: *mut AnyObject) {
+        let _: () = msg_send![view, release];
+    }
+
+    #[test]
+    fn find_first_responder_view_returns_self_when_root_accepts() {
+        unsafe {
+            let root = new_view(responder_view_class());
+            assert_eq!(find_first_responder_view(root), Some(root));
+            release_view(root);
+        }
+    }
+
+    #[test]
+    fn find_first_responder_view_walks_subviews_for_first_responder() {
+        unsafe {
+            let ns_view = AnyClass::get(c"NSView").expect("NSView class");
+            let root = new_view(ns_view);
+            let container = new_view(ns_view);
+            let first_target = new_view(responder_view_class());
+            let second_target = new_view(responder_view_class());
+
+            let _: () = msg_send![container, addSubview: first_target];
+            let _: () = msg_send![root, addSubview: container];
+            let _: () = msg_send![root, addSubview: second_target];
+
+            assert_eq!(find_first_responder_view(root), Some(first_target));
+
+            release_view(second_target);
+            release_view(first_target);
+            release_view(container);
+            release_view(root);
+        }
+    }
+
+    #[test]
+    fn find_first_responder_view_returns_none_when_no_responder_exists() {
+        unsafe {
+            let ns_view = AnyClass::get(c"NSView").expect("NSView class");
+            let root = new_view(ns_view);
+            let child = new_view(ns_view);
+            let _: () = msg_send![root, addSubview: child];
+
+            assert_eq!(find_first_responder_view(std::ptr::null_mut()), None);
+            assert_eq!(find_first_responder_view(root), None);
+
+            release_view(child);
+            release_view(root);
         }
     }
 }
