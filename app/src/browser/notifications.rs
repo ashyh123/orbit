@@ -80,10 +80,13 @@ fn on_system_event(event: SystemEvent, cx: &mut App) {
             }
             if center == Center::None {
                 tell_user(
-                    concat!(
-                        "macOS is blocking ",
-                        crate::brand::short_name!(),
-                        "'s notifications."
+                    crate::i18n::t(
+                        concat!("macOS 正在拦截 ", crate::brand::short_name!(), " 的通知。"),
+                        concat!(
+                            "macOS is blocking ",
+                            crate::brand::short_name!(),
+                            "'s notifications."
+                        ),
                     ),
                     cx,
                 );

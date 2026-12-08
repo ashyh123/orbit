@@ -142,9 +142,15 @@ impl ExtensionsPopover {
         let key = item.key.clone();
         let pinned = item.pinned;
         let pin_label = if pinned {
-            format!("Unpin {}", item.name)
+            crate::i18n::tf(
+                || format!("取消固定 {}", item.name),
+                || format!("Unpin {}", item.name),
+            )
         } else {
-            format!("Pin {}", item.name)
+            crate::i18n::tf(
+                || format!("固定 {}", item.name),
+                || format!("Pin {}", item.name),
+            )
         };
 
         div()
@@ -256,13 +262,16 @@ impl Render for ExtensionsPopover {
                     .py(px(16.))
                     .text_xs()
                     .text_color(rgba(colors().text_dim))
-                    .child("No extensions installed"),
+                    .child(crate::i18n::t("未安装扩展程序", "No extensions installed")),
             );
         } else {
             let mut row_index = 0usize;
             if !pinned.is_empty() {
                 if show_headers {
-                    list = list.child(Self::render_section_header("Pinned"));
+                    list = list.child(Self::render_section_header(crate::i18n::t(
+                        "已固定",
+                        "Pinned",
+                    )));
                 }
                 for item in pinned {
                     list = list.child(self.render_row(row_index, item, cx));
@@ -271,7 +280,7 @@ impl Render for ExtensionsPopover {
             }
             if !unpinned.is_empty() {
                 if show_headers {
-                    list = list.child(Self::render_section_header("More"));
+                    list = list.child(Self::render_section_header(crate::i18n::t("更多", "More")));
                 }
                 for item in unpinned {
                     list = list.child(self.render_row(row_index, item, cx));
@@ -304,10 +313,13 @@ impl Render for ExtensionsPopover {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Extensions"),
+                            .child(crate::i18n::t("扩展程序", "Extensions")),
                     )
                     .child(div().text_xs().text_color(rgba(colors().text_dim)).child(
-                        SharedString::from(format!("{pinned_count}/{MAX_PINNED} pinned")),
+                        SharedString::from(crate::i18n::tf(
+                            || format!("已固定 {pinned_count}/{MAX_PINNED}"),
+                            || format!("{pinned_count}/{MAX_PINNED} pinned"),
+                        )),
                     )),
             )
             .child(list)
@@ -317,7 +329,7 @@ impl Render for ExtensionsPopover {
                     div()
                         .id("extensions-popover-manage")
                         .role(Role::Button)
-                        .aria_label("Manage Extensions")
+                        .aria_label(crate::i18n::t("管理扩展程序", "Manage Extensions"))
                         .h(px(30.))
                         .px(px(8.))
                         .rounded(px(8.))
@@ -330,7 +342,7 @@ impl Render for ExtensionsPopover {
                         .hover(|s| s.bg(rgba(colors().glass_hover)))
                         .on_click(cx.listener(|this, _, _, cx| this.manage(cx)))
                         .child(icon("puzzle", rgba(colors().text_dim)))
-                        .child("Manage Extensions"),
+                        .child(crate::i18n::t("管理扩展程序", "Manage Extensions")),
                 ),
             );
 

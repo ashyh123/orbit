@@ -1334,7 +1334,10 @@ impl BrowserWindow {
                         div()
                             .id("extension-panel-expand")
                             .role(Role::Button)
-                            .aria_label(SharedString::from(format!("Expand {name}")))
+                            .aria_label(SharedString::from(crate::i18n::tf(
+                                || format!("展开 {name}"),
+                                || format!("Expand {name}"),
+                            )))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1466,7 +1469,7 @@ impl BrowserWindow {
                                         .gap(px(2.))
                                         .child(panel_header_button(
                                             "extension-panel-collapse",
-                                            "Collapse panel",
+                                            crate::i18n::t("收起面板", "Collapse panel"),
                                             "chevron-right",
                                             cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -1475,7 +1478,7 @@ impl BrowserWindow {
                                         ))
                                         .child(panel_header_button(
                                             "extension-panel-close",
-                                            "Close panel",
+                                            crate::i18n::t("关闭面板", "Close panel"),
                                             "x",
                                             close,
                                         )),

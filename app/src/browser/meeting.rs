@@ -478,7 +478,10 @@ impl BrowserWindow {
             .on_click(move |_, _, cx| answer(id, allow, cx))
         };
         let name = ElementId::NamedInteger("permission".into(), id);
-        let message = SharedString::from(format!("{host} wants to {}", describe(&wants)));
+        let message = SharedString::from(crate::i18n::tf(
+            || format!("{host} 请求{}", describe(&wants)),
+            || format!("{host} wants to {}", describe(&wants)),
+        ));
         if compact {
             return div()
                 .id(name)
@@ -502,8 +505,8 @@ impl BrowserWindow {
                         .flex()
                         .flex_shrink_0()
                         .gap_1()
-                        .child(button("Block", false))
-                        .child(button("Allow", true)),
+                        .child(button(crate::i18n::t("拦截", "Block"), false))
+                        .child(button(crate::i18n::t("允许", "Allow"), true)),
                 )
                 .into_any_element();
         }
@@ -512,8 +515,8 @@ impl BrowserWindow {
             request_icon(&wants),
             super::notice::text(message, None),
             vec![
-                button("Block", false).into_any_element(),
-                button("Allow", true).into_any_element(),
+                button(crate::i18n::t("拦截", "Block"), false).into_any_element(),
+                button(crate::i18n::t("允许", "Allow"), true).into_any_element(),
             ],
         )
         .into_any_element()
@@ -743,25 +746,43 @@ fn call_button(id: ElementId) -> gpui::Stateful<gpui::Div> {
 /// What a site is asking to do, to follow "example.com wants to".
 fn describe(wants: &MediaPermissions) -> String {
     if wants.screen {
-        return "share your entire screen".into();
+        return crate::i18n::t("共享您的整个屏幕", "share your entire screen").into();
     }
     let devices = match (wants.camera, wants.microphone) {
-        (true, true) => Some("use your camera and microphone"),
-        (true, false) => Some("use your camera"),
-        (false, true) => Some("use your microphone"),
+        (true, true) => Some(crate::i18n::t(
+            "使用您的摄像头和麦克风",
+            "use your camera and microphone",
+        )),
+        (true, false) => Some(crate::i18n::t("使用您的摄像头", "use your camera")),
+        (false, true) => Some(crate::i18n::t("使用您的麦克风", "use your microphone")),
         (false, false) => None,
     };
     let asks: Vec<&str> = devices
         .into_iter()
-        .chain(wants.location.then_some("know your location"))
-        .chain(wants.notifications.then_some("show notifications"))
-        .chain(wants.clipboard.then_some("read your clipboard"))
+        .chain(
+            wants
+                .location
+                .then_some(crate::i18n::t("获取您的位置信息", "know your location")),
+        )
+        .chain(
+            wants
+                .notifications
+                .then_some(crate::i18n::t("显示通知", "show notifications")),
+        )
+        .chain(
+            wants
+                .clipboard
+                .then_some(crate::i18n::t("读取您的剪贴板", "read your clipboard")),
+        )
         .chain(wants.other)
         .collect();
     match asks.split_last() {
         Some((last, [])) => last.to_string(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-        None => "do something it did not name".into(),
+        Some((last, rest)) => crate::i18n::tf(
+            || format!("{}和{last}", rest.join("、")),
+            || format!("{} and {last}", rest.join(", ")),
+        ),
+        None => crate::i18n::t("执行未指明的操作", "do something it did not name").into(),
     }
 }
 
@@ -943,56 +964,62 @@ mod tests {
 
     #[test]
     fn the_prompt_names_what_is_asked() {
-        assert_eq!(
-            describe(&devices(true, true, false)),
-            "use your camera and microphone"
-        );
-        assert_eq!(
-            describe(&devices(false, true, false)),
-            "use your microphone"
-        );
-        assert_eq!(
-            describe(&devices(false, false, true)),
-            "share your entire screen"
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(
+                describe(&devices(true, true, false)),
+                "use your camera and microphone"
+            );
+            assert_eq!(
+                describe(&devices(false, true, false)),
+                "use your microphone"
+            );
+            assert_eq!(
+                describe(&devices(false, false, true)),
+                "share your entire screen"
+            );
+        });
     }
 
     #[test]
     fn each_kind_of_request_has_its_own_words() {
-        let location = MediaPermissions {
-            location: true,
-            ..Default::default()
-        };
-        assert_eq!(describe(&location), "know your location");
-        let notifications = MediaPermissions {
-            notifications: true,
-            ..Default::default()
-        };
-        assert_eq!(describe(&notifications), "show notifications");
-        let clipboard = MediaPermissions {
-            clipboard: true,
-            ..Default::default()
-        };
-        assert_eq!(describe(&clipboard), "read your clipboard");
-        let other = MediaPermissions {
-            other: Some("use MIDI devices"),
-            ..Default::default()
-        };
-        assert_eq!(describe(&other), "use MIDI devices");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let location = MediaPermissions {
+                location: true,
+                ..Default::default()
+            };
+            assert_eq!(describe(&location), "know your location");
+            let notifications = MediaPermissions {
+                notifications: true,
+                ..Default::default()
+            };
+            assert_eq!(describe(&notifications), "show notifications");
+            let clipboard = MediaPermissions {
+                clipboard: true,
+                ..Default::default()
+            };
+            assert_eq!(describe(&clipboard), "read your clipboard");
+            let other = MediaPermissions {
+                other: Some("use MIDI devices"),
+                ..Default::default()
+            };
+            assert_eq!(describe(&other), "use MIDI devices");
+        });
     }
 
     #[test]
     fn several_requests_in_one_read_as_a_list() {
-        let wants = MediaPermissions {
-            microphone: true,
-            location: true,
-            notifications: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            describe(&wants),
-            "use your microphone, know your location and show notifications"
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let wants = MediaPermissions {
+                microphone: true,
+                location: true,
+                notifications: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                describe(&wants),
+                "use your microphone, know your location and show notifications"
+            );
+        });
     }
 
     #[test]

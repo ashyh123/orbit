@@ -111,7 +111,7 @@ fn speaker(origin: &str) -> String {
     if is_web_address(origin) {
         display_host(origin)
     } else {
-        "This page".into()
+        crate::i18n::t("此页面", "This page").into()
     }
 }
 
@@ -122,17 +122,26 @@ fn dialog_text(kind: &DialogKind, origin: &str, message: &str) -> (String, Optio
     match kind {
         DialogKind::BeforeUnload { is_reload } => (
             if *is_reload {
-                "Reload this site?"
+                crate::i18n::t("要重新加载此网站吗？", "Reload this site?")
             } else {
-                "Leave this site?"
+                crate::i18n::t("要离开此网站吗？", "Leave this site?")
             }
             .into(),
-            Some("Changes you made may not be saved.".into()),
+            Some(
+                crate::i18n::t(
+                    "系统可能不会保存您所做的更改。",
+                    "Changes you made may not be saved.",
+                )
+                .into(),
+            ),
         ),
         _ => {
             let message = one_line(message, MAX_MESSAGE);
             (
-                format!("{} says", speaker(origin)),
+                crate::i18n::tf(
+                    || format!("{} 显示", speaker(origin)),
+                    || format!("{} says", speaker(origin)),
+                ),
                 (!message.is_empty()).then_some(message),
             )
         }
@@ -143,10 +152,19 @@ fn dialog_text(kind: &DialogKind, origin: &str, message: &str) -> (String, Optio
 /// that goes ahead.
 fn dialog_buttons(kind: &DialogKind) -> (Option<&'static str>, &'static str) {
     match kind {
-        DialogKind::Alert => (None, "OK"),
-        DialogKind::Confirm | DialogKind::Prompt { .. } => (Some("Cancel"), "OK"),
-        DialogKind::BeforeUnload { is_reload: false } => (Some("Stay"), "Leave"),
-        DialogKind::BeforeUnload { is_reload: true } => (Some("Stay"), "Reload"),
+        DialogKind::Alert => (None, crate::i18n::t("好", "OK")),
+        DialogKind::Confirm | DialogKind::Prompt { .. } => (
+            Some(crate::i18n::t("取消", "Cancel")),
+            crate::i18n::t("好", "OK"),
+        ),
+        DialogKind::BeforeUnload { is_reload: false } => (
+            Some(crate::i18n::t("留在此页", "Stay")),
+            crate::i18n::t("离开", "Leave"),
+        ),
+        DialogKind::BeforeUnload { is_reload: true } => (
+            Some(crate::i18n::t("留在此页", "Stay")),
+            crate::i18n::t("重新加载", "Reload"),
+        ),
     }
 }
 
@@ -154,9 +172,15 @@ fn dialog_buttons(kind: &DialogKind) -> (Option<&'static str>, &'static str) {
 /// server picks, and "Enter your Google password" reads well in a sign-in strip.
 fn sign_in_heading(host: &str, is_proxy: bool) -> String {
     if is_proxy {
-        format!("The proxy {host} wants you to sign in")
+        crate::i18n::tf(
+            || format!("代理 {host} 要求您登录"),
+            || format!("The proxy {host} wants you to sign in"),
+        )
     } else {
-        format!("{host} wants you to sign in")
+        crate::i18n::tf(
+            || format!("{host} 要求您登录"),
+            || format!("{host} wants you to sign in"),
+        )
     }
 }
 
@@ -382,8 +406,9 @@ impl BrowserWindow {
                 ..
             } => Fields::Prompt(field("", default_text, cx)),
             PageRequest::Auth { .. } => Fields::SignIn {
-                username: field("Username", "", cx),
-                password: cx.new(|cx| TextInput::new("Password", cx).masked()),
+                username: field(crate::i18n::t("用户名", "Username"), "", cx),
+                password: cx
+                    .new(|cx| TextInput::new(crate::i18n::t("密码", "Password"), cx).masked()),
             },
             _ => Fields::None,
         };
@@ -461,15 +486,24 @@ impl BrowserWindow {
             ),
             _ => None,
         };
-        let cancel =
-            strip_button("sign-in-cancel", id, "Cancel", false)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.answer_page(tab, id, PageAnswer::Cancel, cx)
-                }))
-                .into_any_element();
-        let accept = strip_button("sign-in-accept", id, "Sign In", true)
-            .on_click(cx.listener(|this, _, _, cx| this.accept_shown(cx)))
-            .into_any_element();
+        let cancel = strip_button(
+            "sign-in-cancel",
+            id,
+            crate::i18n::t("取消", "Cancel"),
+            false,
+        )
+        .on_click(
+            cx.listener(move |this, _, _, cx| this.answer_page(tab, id, PageAnswer::Cancel, cx)),
+        )
+        .into_any_element();
+        let accept = strip_button(
+            "sign-in-accept",
+            id,
+            crate::i18n::t("登录", "Sign In"),
+            true,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.accept_shown(cx)))
+        .into_any_element();
         strip(
             "sign-in",
             id,
@@ -491,9 +525,9 @@ impl BrowserWindow {
             div()
                 .id(ElementId::NamedInteger("certificate".into(), index as u64))
                 .role(Role::Button)
-                .aria_label(SharedString::from(format!(
-                    "{}, issued by {}",
-                    certificate.subject, certificate.issuer
+                .aria_label(SharedString::from(crate::i18n::tf(
+                    || format!("{}，由 {} 颁发", certificate.subject, certificate.issuer),
+                    || format!("{}, issued by {}", certificate.subject, certificate.issuer),
                 )))
                 .flex()
                 .flex_col()
@@ -518,20 +552,27 @@ impl BrowserWindow {
                         .truncate()
                         .text_xs()
                         .text_color(rgba(colors().text_dim))
-                        .child(SharedString::from(format!(
-                            "Issued by {}",
-                            certificate.issuer
+                        .child(SharedString::from(crate::i18n::tf(
+                            || format!("颁发者：{}", certificate.issuer),
+                            || format!("Issued by {}", certificate.issuer),
                         ))),
                 )
         });
         let rows: Vec<_> = rows.collect();
-        let heading = format!("Choose a certificate to identify yourself to {host}");
-        let cancel =
-            strip_button("certificates-cancel", id, "Cancel", false)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.answer_page(tab, id, PageAnswer::Cancel, cx)
-                }))
-                .into_any_element();
+        let heading = crate::i18n::tf(
+            || format!("选择用于向 {host} 验证身份的证书"),
+            || format!("Choose a certificate to identify yourself to {host}"),
+        );
+        let cancel = strip_button(
+            "certificates-cancel",
+            id,
+            crate::i18n::t("取消", "Cancel"),
+            false,
+        )
+        .on_click(
+            cx.listener(move |this, _, _, cx| this.answer_page(tab, id, PageAnswer::Cancel, cx)),
+        )
+        .into_any_element();
         strip(
             "certificates",
             id,
@@ -551,12 +592,23 @@ impl BrowserWindow {
     }
 
     fn render_unresponsive(&self, tab: u64, id: u64, cx: &mut Context<Self>) -> Stateful<Div> {
-        let wait = strip_button("unresponsive-wait", id, "Wait", false)
-            .on_click(
-                cx.listener(move |this, _, _, cx| this.answer_page(tab, id, PageAnswer::Wait, cx)),
+        let wait = strip_button(
+            "unresponsive-wait",
+            id,
+            crate::i18n::t("等待", "Wait"),
+            false,
+        )
+        .on_click(
+            cx.listener(move |this, _, _, cx| this.answer_page(tab, id, PageAnswer::Wait, cx)),
+        )
+        .into_any_element();
+        let end =
+            strip_button(
+                "unresponsive-end",
+                id,
+                crate::i18n::t("结束进程", "End Process"),
+                true,
             )
-            .into_any_element();
-        let end = strip_button("unresponsive-end", id, "End Process", true)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.answer_page(tab, id, PageAnswer::EndProcess, cx)
             }))
@@ -565,7 +617,10 @@ impl BrowserWindow {
             "unresponsive",
             id,
             "hourglass",
-            notice::text("This page isn't responding", None),
+            notice::text(
+                crate::i18n::t("此页面没有响应", "This page isn't responding"),
+                None,
+            ),
             vec![wait, end],
         )
     }
@@ -656,19 +711,23 @@ mod tests {
 
     #[test]
     fn a_dialog_says_who_is_talking() {
-        let (heading, detail) = dialog_text(&DialogKind::Alert, "https://www.a.com/x", "Hello");
-        assert_eq!(heading, "a.com says");
-        assert_eq!(detail.as_deref(), Some("Hello"));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let (heading, detail) = dialog_text(&DialogKind::Alert, "https://www.a.com/x", "Hello");
+            assert_eq!(heading, "a.com says");
+            assert_eq!(detail.as_deref(), Some("Hello"));
+        });
     }
 
     #[test]
     fn a_page_cannot_name_itself_with_a_data_address() {
-        let (heading, _) = dialog_text(
-            &DialogKind::Alert,
-            "data:text/html,https://bank.com/",
-            "Hello",
-        );
-        assert_eq!(heading, "This page says");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let (heading, _) = dialog_text(
+                &DialogKind::Alert,
+                "data:text/html,https://bank.com/",
+                "Hello",
+            );
+            assert_eq!(heading, "This page says");
+        });
     }
 
     #[test]
@@ -679,27 +738,33 @@ mod tests {
 
     #[test]
     fn leaving_a_site_ignores_what_the_page_has_to_say() {
-        let leaving = DialogKind::BeforeUnload { is_reload: false };
-        let (heading, detail) = dialog_text(&leaving, "https://a.com/", "Your PC is infected");
-        assert_eq!(heading, "Leave this site?");
-        assert_eq!(
-            detail.as_deref(),
-            Some("Changes you made may not be saved.")
-        );
-        assert_eq!(dialog_buttons(&leaving), (Some("Stay"), "Leave"));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let leaving = DialogKind::BeforeUnload { is_reload: false };
+            let (heading, detail) = dialog_text(&leaving, "https://a.com/", "Your PC is infected");
+            assert_eq!(heading, "Leave this site?");
+            assert_eq!(
+                detail.as_deref(),
+                Some("Changes you made may not be saved.")
+            );
+            assert_eq!(dialog_buttons(&leaving), (Some("Stay"), "Leave"));
+        });
     }
 
     #[test]
     fn reloading_says_reload() {
-        let reloading = DialogKind::BeforeUnload { is_reload: true };
-        assert_eq!(dialog_text(&reloading, "", "").0, "Reload this site?");
-        assert_eq!(dialog_buttons(&reloading), (Some("Stay"), "Reload"));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let reloading = DialogKind::BeforeUnload { is_reload: true };
+            assert_eq!(dialog_text(&reloading, "", "").0, "Reload this site?");
+            assert_eq!(dialog_buttons(&reloading), (Some("Stay"), "Reload"));
+        });
     }
 
     #[test]
     fn an_alert_has_one_button_and_a_confirm_two() {
-        assert_eq!(dialog_buttons(&DialogKind::Alert), (None, "OK"));
-        assert_eq!(dialog_buttons(&DialogKind::Confirm), (Some("Cancel"), "OK"));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(dialog_buttons(&DialogKind::Alert), (None, "OK"));
+            assert_eq!(dialog_buttons(&DialogKind::Confirm), (Some("Cancel"), "OK"));
+        });
     }
 
     #[test]
@@ -713,14 +778,16 @@ mod tests {
 
     #[test]
     fn a_sign_in_never_repeats_the_server_s_own_words() {
-        assert_eq!(
-            sign_in_heading("staging.a.com", false),
-            "staging.a.com wants you to sign in"
-        );
-        assert_eq!(
-            sign_in_heading("proxy.a.com", true),
-            "The proxy proxy.a.com wants you to sign in"
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(
+                sign_in_heading("staging.a.com", false),
+                "staging.a.com wants you to sign in"
+            );
+            assert_eq!(
+                sign_in_heading("proxy.a.com", true),
+                "The proxy proxy.a.com wants you to sign in"
+            );
+        });
     }
 
     #[test]

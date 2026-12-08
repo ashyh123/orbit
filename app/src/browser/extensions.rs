@@ -2513,7 +2513,13 @@ impl Hub {
                     Err(error) => {
                         // The page's button only says to try again.
                         if from_page {
-                            this.toast(format!("Could not add that: {error}"), cx);
+                            this.toast(
+                                crate::i18n::tf(
+                                    || format!("无法添加：{error}"),
+                                    || format!("Could not add that: {error}"),
+                                ),
+                                cx,
+                            );
                         }
                         Offer::Failed(error)
                     }
@@ -2528,7 +2534,14 @@ impl Hub {
     /// Orbit's answer to ads, through the same offer as any other extension.
     pub(super) fn install_ublock_lite(&mut self, cx: &mut Context<Self>) {
         if self.has(extensions::UBLOCK_LITE) {
-            self.toast("uBlock Origin Lite is already here".into(), cx);
+            self.toast(
+                crate::i18n::t(
+                    "已安装 uBlock Origin Lite",
+                    "uBlock Origin Lite is already here",
+                )
+                .into(),
+                cx,
+            );
         } else {
             self.fetch_from_store(extensions::UBLOCK_LITE.to_string(), false, cx);
         }
@@ -2555,8 +2568,11 @@ impl Hub {
                     for id in ids {
                         match extensions::stage_from_store(&id) {
                             Ok(staged) => items.push(staged),
-                            Err(error) => failed.push(format!(
-                                "The extension {id} couldn't be fetched from the Chrome Web Store: {error}."
+                            Err(error) => failed.push(crate::i18n::tf(
+                                || format!("无法从 Chrome 应用商店获取扩展程序 {id}：{error}。"),
+                                || format!(
+                                    "The extension {id} couldn't be fetched from the Chrome Web Store: {error}."
+                                ),
                             )),
                         }
                     }
@@ -2591,15 +2607,22 @@ impl Hub {
                         match extensions::stage(&folder, None) {
                             Ok(staged) => items.push(staged),
                             Err(error) => {
-                                let name = extensions::info(&folder)
-                                    .map_or_else(|_| "One extension".to_string(), |info| info.name);
+                                let name = extensions::info(&folder).map_or_else(
+                                    |_| crate::i18n::t("一个扩展程序", "One extension").to_string(),
+                                    |info| info.name,
+                                );
                                 let Some(replacement) = extensions::replacement_for(&folder) else {
                                     skipped.push(format!("{name}: {error}"));
                                     continue;
                                 };
-                                skipped.push(format!(
-                                    "{name}: {error}. {} does its job",
-                                    replacement.name
+                                skipped.push(crate::i18n::tf(
+                                    || format!("{name}：{error}。可由 {} 替代", replacement.name),
+                                    || {
+                                        format!(
+                                            "{name}: {error}. {} does its job",
+                                            replacement.name
+                                        )
+                                    },
                                 ));
                                 if !extensions::is_installed(replacement.id)
                                     && !replacement.is_among(&all)
@@ -2621,7 +2644,9 @@ impl Hub {
             this.update(cx, |this, cx| {
                 this.offer = Some(if items.is_empty() {
                     let reason = skipped.first().cloned();
-                    Offer::Failed(reason.unwrap_or_else(|| "nothing to add".into()))
+                    Offer::Failed(reason.unwrap_or_else(|| {
+                        crate::i18n::t("没有可添加的内容", "nothing to add").into()
+                    }))
                 } else {
                     Offer::Ready { items, skipped }
                 });
@@ -2706,9 +2731,14 @@ impl Hub {
                     });
                     match &result {
                         Ok(_) => added += 1,
-                        Err(error) => failed.push(format!(
-                            "{name} couldn't be added: {}.",
-                            error.trim_end_matches('.')
+                        Err(error) => failed.push(crate::i18n::tf(
+                            || format!("无法添加 {name}：{}。", error.trim_end_matches('.')),
+                            || {
+                                format!(
+                                    "{name} couldn't be added: {}.",
+                                    error.trim_end_matches('.')
+                                )
+                            },
                         )),
                     }
                     match result {
@@ -2719,7 +2749,13 @@ impl Hub {
                         Ok((Some(id), info)) => {
                             // Said by whoever asked, as failures are.
                             if offer_failures {
-                                this.toast(format!("Added {}", info.name), cx);
+                                this.toast(
+                                    crate::i18n::tf(
+                                        || format!("已添加 {}", info.name),
+                                        || format!("Added {}", info.name),
+                                    ),
+                                    cx,
+                                );
                             }
                             // Beside the address straight away, while
                             // there is room there: else among the bubbles.
@@ -2736,7 +2772,13 @@ impl Hub {
                         Err(error) => {
                             log::error!("could not add an extension: {error}");
                             if this.store_request.as_deref() == Some(folder.as_str()) {
-                                this.toast(format!("Could not add that: {error}"), cx);
+                                this.toast(
+                                    crate::i18n::tf(
+                                        || format!("无法添加：{error}"),
+                                        || format!("Could not add that: {error}"),
+                                    ),
+                                    cx,
+                                );
                             }
                             // Said by whoever asked, when they hear back.
                             if offer_failures {
@@ -2779,7 +2821,13 @@ impl Hub {
         }
         self.needs_restart.retain(|name| *name != info.name);
         self.refresh_shortcuts(cx);
-        self.toast(format!("Removed {}", info.name), cx);
+        self.toast(
+            crate::i18n::tf(
+                || format!("已移除 {}", info.name),
+                || format!("Removed {}", info.name),
+            ),
+            cx,
+        );
         // Other spaces keep theirs: here it only stops.
         if extensions::set_state_in(&info.dir, &self.key, None) > 0 {
             if let Some(id) = &id {
@@ -2863,7 +2911,10 @@ impl Hub {
             if self.has_room_for_a_pin() {
                 self.pinned.push(key.to_string());
             } else {
-                let text = format!("Only {MAX_PINNED} extensions can be pinned. Unpin one first.");
+                let text = crate::i18n::tf(
+                    || format!("最多只能固定 {MAX_PINNED} 个扩展程序，请先取消固定一个。"),
+                    || format!("Only {MAX_PINNED} extensions can be pinned. Unpin one first."),
+                );
                 // After this update: gpui holds the window whose press
                 // this is out of reach during it.
                 let this = cx.entity();
@@ -3374,7 +3425,7 @@ impl BrowserWindow {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Add Extension".into()),
+            prompt: Some(crate::i18n::t("添加扩展程序", "Add Extension").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(folders))) = picked.await else {
@@ -3415,7 +3466,7 @@ impl BrowserWindow {
             .iter()
             .find(|extension| extension.id == id)
             .map(|extension| SharedString::from(extension.info.name.clone()))
-            .unwrap_or_else(|| SharedString::from("Extension"));
+            .unwrap_or_else(|| SharedString::from(crate::i18n::t("扩展程序", "Extension")));
         let press = {
             let hub = hub_entity.clone();
             cx.listener(move |_this, _event: &gpui::ClickEvent, window, cx| {
@@ -3514,7 +3565,7 @@ impl BrowserWindow {
         let puzzle_button = div()
             .id("extensions-stand-in")
             .role(Role::Button)
-            .aria_label("Extensions")
+            .aria_label(crate::i18n::t("扩展程序", "Extensions"))
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -3579,12 +3630,20 @@ impl BrowserWindow {
             }
         };
         let (message, buttons): (String, Vec<AnyElement>) = match &hub.offer {
-            Some(Offer::Fetching) => ("Getting the extension ready…".into(), Vec::new()),
+            Some(Offer::Fetching) => (
+                crate::i18n::t("正在准备扩展程序…", "Getting the extension ready…").into(),
+                Vec::new(),
+            ),
             Some(Offer::Failed(error)) => (
-                format!("Could not add that: {error}"),
-                vec![button("offer-dismiss", "Dismiss", false)
-                    .on_click(dismiss)
-                    .into_any_element()],
+                crate::i18n::tf(
+                    || format!("无法添加：{error}"),
+                    || format!("Could not add that: {error}"),
+                ),
+                vec![
+                    button("offer-dismiss", crate::i18n::t("关闭", "Dismiss"), false)
+                        .on_click(dismiss)
+                        .into_any_element(),
+                ],
             ),
             Some(offer @ (Offer::Ready { .. } | Offer::Update { .. })) => {
                 let accept = {
@@ -3594,21 +3653,35 @@ impl BrowserWindow {
                     }
                 };
                 let (message, label) = match offer {
-                    Offer::Ready { items, skipped } => (describe_offer(items, skipped), "Add"),
-                    Offer::Update { item, gained } => (
-                        format!(
-                            "Update {}? It can now {}.",
-                            item.info.name,
-                            gained.join(", ")
-                        ),
-                        "Update",
+                    Offer::Ready { items, skipped } => (
+                        describe_offer(items, skipped),
+                        crate::i18n::t("添加", "Add"),
                     ),
-                    _ => (String::new(), "Add"),
+                    Offer::Update { item, gained } => (
+                        crate::i18n::tf(
+                            || {
+                                format!(
+                                    "要更新 {} 吗？它现在可以{}。",
+                                    item.info.name,
+                                    gained.join("、")
+                                )
+                            },
+                            || {
+                                format!(
+                                    "Update {}? It can now {}.",
+                                    item.info.name,
+                                    gained.join(", ")
+                                )
+                            },
+                        ),
+                        crate::i18n::t("更新", "Update"),
+                    ),
+                    _ => (String::new(), crate::i18n::t("添加", "Add")),
                 };
                 (
                     message,
                     vec![
-                        button("offer-cancel", "Cancel", false)
+                        button("offer-cancel", crate::i18n::t("取消", "Cancel"), false)
                             .on_click(dismiss)
                             .into_any_element(),
                         button("offer-add", label, true)
@@ -3620,14 +3693,27 @@ impl BrowserWindow {
             None if !hub.needs_restart.is_empty() => {
                 let restart = |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| relaunch(cx);
                 (
-                    format!(
-                        "Restart {} to start {} in this space. Your tabs come back.",
-                        crate::brand::SHORT_NAME,
-                        names_list(&hub.needs_restart)
+                    crate::i18n::tf(
+                        || {
+                            format!(
+                                "重启 {} 以在此空间中启动 {}。您的标签页将会恢复。",
+                                crate::brand::SHORT_NAME,
+                                names_list(&hub.needs_restart)
+                            )
+                        },
+                        || {
+                            format!(
+                                "Restart {} to start {} in this space. Your tabs come back.",
+                                crate::brand::SHORT_NAME,
+                                names_list(&hub.needs_restart)
+                            )
+                        },
                     ),
-                    vec![button("offer-restart", "Restart", true)
-                        .on_click(restart)
-                        .into_any_element()],
+                    vec![
+                        button("offer-restart", crate::i18n::t("重启", "Restart"), true)
+                            .on_click(restart)
+                            .into_any_element(),
+                    ],
                 )
             }
             // A store page asks with its own button: see `store_page`.
@@ -3650,7 +3736,10 @@ fn names_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [rest @ .., last] => crate::i18n::tf(
+            || format!("{} 和 {last}", rest.join("、")),
+            || format!("{} and {last}", rest.join(", ")),
+        ),
     }
 }
 
@@ -3676,9 +3765,21 @@ fn describe_offer(items: &[Staged], skipped: &[String]) -> String {
         [item] => {
             let abilities = &item.info.abilities;
             if abilities.is_empty() {
-                format!("Add {}?", item.info.name)
+                crate::i18n::tf(
+                    || format!("要添加 {} 吗？", item.info.name),
+                    || format!("Add {}?", item.info.name),
+                )
             } else {
-                format!("Add {}? It can {}.", item.info.name, abilities.join(", "))
+                crate::i18n::tf(
+                    || {
+                        format!(
+                            "要添加 {} 吗？它可以{}。",
+                            item.info.name,
+                            abilities.join("、")
+                        )
+                    },
+                    || format!("Add {}? It can {}.", item.info.name, abilities.join(", ")),
+                )
             }
         }
         items => {
@@ -3689,16 +3790,31 @@ fn describe_offer(items: &[Staged], skipped: &[String]) -> String {
                 .collect();
             abilities.sort_unstable();
             abilities.dedup();
-            format!(
-                "Add {} extensions: {}? Together they can {}.",
-                items.len(),
-                names.join(", "),
-                abilities.join(", ")
+            crate::i18n::tf(
+                || {
+                    format!(
+                        "要添加 {} 个扩展程序（{}）吗？它们合计可以{}。",
+                        items.len(),
+                        names.join("、"),
+                        abilities.join("、")
+                    )
+                },
+                || {
+                    format!(
+                        "Add {} extensions: {}? Together they can {}.",
+                        items.len(),
+                        names.join(", "),
+                        abilities.join(", ")
+                    )
+                },
             )
         }
     };
     if !skipped.is_empty() {
-        text.push_str(&format!(" Can't add {}.", skipped.join("; ")));
+        text.push_str(&crate::i18n::tf(
+            || format!(" 无法添加 {}。", skipped.join("；")),
+            || format!(" Can't add {}.", skipped.join("; ")),
+        ));
     }
     text
 }
@@ -4072,11 +4188,13 @@ mod tests {
 
     #[test]
     fn names_read_as_a_sentence() {
-        let names =
-            |list: &[&str]| names_list(&list.iter().map(|n| n.to_string()).collect::<Vec<_>>());
-        assert_eq!(names(&["1Password"]), "1Password");
-        assert_eq!(names(&["A", "B"]), "A and B");
-        assert_eq!(names(&["A", "B", "C"]), "A, B and C");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let names =
+                |list: &[&str]| names_list(&list.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+            assert_eq!(names(&["1Password"]), "1Password");
+            assert_eq!(names(&["A", "B"]), "A and B");
+            assert_eq!(names(&["A", "B", "C"]), "A, B and C");
+        });
     }
 
     #[test]

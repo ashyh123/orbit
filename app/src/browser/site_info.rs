@@ -51,49 +51,77 @@ impl EventEmitter<SiteInfoEvent> for SiteInfo {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Connection {
     icon: &'static str,
-    title: &'static str,
-    detail: &'static str,
+    title_zh: &'static str,
+    title_en: &'static str,
+    detail_zh: &'static str,
+    detail_en: &'static str,
+}
+
+impl Connection {
+    fn title(self) -> &'static str {
+        crate::i18n::t(self.title_zh, self.title_en)
+    }
+
+    fn detail(self) -> &'static str {
+        crate::i18n::t(self.detail_zh, self.detail_en)
+    }
 }
 
 const NOT_ENCRYPTED: Connection = Connection {
     icon: "alert-triangle",
-    title: "Not secure",
-    detail: "Anything sent to this site can be read on the way.",
+    title_zh: "连接不安全",
+    title_en: "Not secure",
+    detail_zh: "发送到此网站的任何内容都可能在传输途中被读取。",
+    detail_en: "Anything sent to this site can be read on the way.",
 };
 const BAD_CERTIFICATE: Connection = Connection {
     icon: "alert-triangle",
-    title: "Not secure",
-    detail: "This site's certificate has a problem.",
+    title_zh: "连接不安全",
+    title_en: "Not secure",
+    detail_zh: "此网站的证书存在问题。",
+    detail_en: "This site's certificate has a problem.",
 };
 const MIXED_CONTENT: Connection = Connection {
     icon: "alert-triangle",
-    title: "Partly secure",
-    detail: "Parts of this page came over an unencrypted connection.",
+    title_zh: "部分安全",
+    title_en: "Partly secure",
+    detail_zh: "此页面的部分内容通过未加密的连接加载。",
+    detail_en: "Parts of this page came over an unencrypted connection.",
 };
 const SECURE: Connection = Connection {
     icon: "lock",
-    title: "Connection is secure",
-    detail: "This page came over an encrypted connection.",
+    title_zh: "连接安全",
+    title_en: "Connection is secure",
+    detail_zh: "此页面通过加密连接加载。",
+    detail_en: "This page came over an encrypted connection.",
 };
 const NOT_KNOWN_YET: Connection = Connection {
     icon: "world",
-    title: "Checking this page",
-    detail: "Nothing is known about its connection yet.",
+    title_zh: "正在检查此页面",
+    title_en: "Checking this page",
+    detail_zh: "暂未获取此连接的安全信息。",
+    detail_en: "Nothing is known about its connection yet.",
 };
 const LOCAL_FILE: Connection = Connection {
     icon: "world",
-    title: "File on this Mac",
-    detail: "This page did not come from the network.",
+    title_zh: "本机上的文件",
+    title_en: "File on this Mac",
+    detail_zh: "此页面并非来自网络。",
+    detail_en: "This page did not come from the network.",
 };
 const EXTENSION_PAGE: Connection = Connection {
     icon: "puzzle",
-    title: "Extension page",
-    detail: "This page is part of an extension.",
+    title_zh: "扩展程序页面",
+    title_en: "Extension page",
+    detail_zh: "此页面属于某个扩展程序。",
+    detail_en: "This page is part of an extension.",
 };
 const NO_SITE: Connection = Connection {
     icon: "world",
-    title: "No site",
-    detail: "This page did not come from the network.",
+    title_zh: "非网站页面",
+    title_en: "No site",
+    detail_zh: "此页面并非来自网络。",
+    detail_en: "This page did not come from the network.",
 };
 
 /// What to say about the page at `url`. A page on its way in has an empty
@@ -136,7 +164,10 @@ fn format_date(seconds: i64) -> String {
         shifted_month - 9
     };
     let year = year_of_era + era * 400 + (month <= 2) as i64;
-    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
+    crate::i18n::tf(
+        || format!("{year}年{month}月{day}日"),
+        || format!("{day} {} {year}", MONTHS[(month - 1) as usize]),
+    )
 }
 
 fn is_web_url(url: &str) -> bool {
@@ -152,11 +183,17 @@ fn adblock_status_text(
     host: &str,
 ) -> String {
     if !space_enabled {
-        "Off in this Space".to_string()
+        crate::i18n::t("在此空间中已关闭", "Off in this Space").to_string()
     } else if site_paused {
-        format!("Paused on {host}")
+        crate::i18n::tf(
+            || format!("已在 {host} 上暂停"),
+            || format!("Paused on {host}"),
+        )
     } else {
-        format!("Adblock On · {page_blocked} blocked")
+        crate::i18n::tf(
+            || format!("广告拦截已开启 · 已拦截 {page_blocked} 项"),
+            || format!("Adblock On · {page_blocked} blocked"),
+        )
     }
 }
 
@@ -254,12 +291,18 @@ impl SiteInfo {
             .flex()
             .flex_col()
             .gap_1()
-            .child(row("Issued to", certificate.subject.clone()))
-            .child(row("Issued by", certificate.issuer.clone()))
+            .child(row(
+                crate::i18n::t("颁发给", "Issued to"),
+                certificate.subject.clone(),
+            ))
+            .child(row(
+                crate::i18n::t("颁发者", "Issued by"),
+                certificate.issuer.clone(),
+            ))
             .children(
-                certificate
-                    .expires
-                    .map(|expires| row("Expires", format_date(expires))),
+                certificate.expires.map(|expires| {
+                    row(crate::i18n::t("有效期至", "Expires"), format_date(expires))
+                }),
             )
     }
 
@@ -290,15 +333,15 @@ impl SiteInfo {
                     .text_xs()
                     .text_color(rgba(colors().text_dim))
                     .child(if permission.allowed {
-                        "Allowed"
+                        crate::i18n::t("已允许", "Allowed")
                     } else {
-                        "Blocked"
+                        crate::i18n::t("已拦截", "Blocked")
                     }),
             )
             .child(
                 revoke_button(
                     ElementId::NamedInteger("revoke".into(), index as u64),
-                    "Revoke",
+                    crate::i18n::t("撤销", "Revoke"),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.revoke(&kind, cx))),
             )
@@ -331,102 +374,104 @@ impl Render for SiteInfo {
             .map(|(index, permission)| self.render_permission(index, permission, cx))
             .collect();
         let divider = || div().h(px(1.)).my_2().bg(rgba(colors().stroke));
-        let panel = floating_glass()
-            .absolute()
-            .left(self.anchor.x)
-            .top(self.anchor.y)
-            .w(px(WIDTH))
-            .p_3()
-            .rounded(px(12.))
-            .flex()
-            .flex_col()
-            .text_color(rgba(colors().text))
-            // Clicks inside the panel must not count as clicks outside it.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(SharedString::from(self.host.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .mt_1()
-                    .text_sm()
-                    .child(icon(self.connection.icon, rgba(colors().text_dim)))
-                    .child(self.connection.title),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(colors().text_dim))
-                    .child(self.connection.detail),
-            )
-            .when_some(self.certificate.as_ref(), |panel, certificate| {
-                panel
-                    .child(divider())
-                    .child(Self::render_certificate(certificate))
-            })
-            .when(self.is_web, |panel| {
-                let status = adblock_status_text(
-                    self.adblock_space_enabled,
-                    self.adblock_site_paused,
-                    self.adblock_page_blocked,
-                    &self.host,
-                );
-                let action_label = if self.adblock_site_paused {
-                    "Resume on this site"
-                } else {
-                    "Pause on this site"
-                };
-                panel.child(divider()).child(
+        let panel =
+            floating_glass()
+                .absolute()
+                .left(self.anchor.x)
+                .top(self.anchor.y)
+                .w(px(WIDTH))
+                .p_3()
+                .rounded(px(12.))
+                .flex()
+                .flex_col()
+                .text_color(rgba(colors().text))
+                // Clicks inside the panel must not count as clicks outside it.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(SharedString::from(self.host.clone())),
+                )
+                .child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap_2()
-                        .text_xs()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgba(colors().text_dim))
-                                .child(SharedString::from(status)),
-                        )
-                        .child(
-                            revoke_button("toggle-site-adblock", action_label).on_click(
-                                cx.listener(|this, _, _, cx| this.toggle_site_adblock(cx)),
-                            ),
-                        ),
+                        .mt_1()
+                        .text_sm()
+                        .child(icon(self.connection.icon, rgba(colors().text_dim)))
+                        .child(self.connection.title()),
                 )
-            })
-            .when(self.origin.is_some(), |panel| {
-                let empty = permissions.is_empty();
-                let several = permissions.len() > 1;
-                panel
-                    .child(divider())
-                    .when(empty, |panel| {
-                        panel.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgba(colors().text_dim))
-                                .child("Nothing has been allowed or blocked for this site."),
-                        )
-                    })
-                    .children(permissions)
-                    .when(several, |panel| {
-                        panel.child(
-                            div().flex().justify_end().mt_1().child(
-                                revoke_button("revoke-all", "Revoke All")
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(colors().text_dim))
+                        .child(self.connection.detail()),
+                )
+                .when_some(self.certificate.as_ref(), |panel, certificate| {
+                    panel
+                        .child(divider())
+                        .child(Self::render_certificate(certificate))
+                })
+                .when(self.is_web, |panel| {
+                    let status = adblock_status_text(
+                        self.adblock_space_enabled,
+                        self.adblock_site_paused,
+                        self.adblock_page_blocked,
+                        &self.host,
+                    );
+                    let action_label = if self.adblock_site_paused {
+                        crate::i18n::t("在此网站恢复", "Resume on this site")
+                    } else {
+                        crate::i18n::t("在此网站暂停", "Pause on this site")
+                    };
+                    panel.child(divider()).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgba(colors().text_dim))
+                                    .child(SharedString::from(status)),
+                            )
+                            .child(revoke_button("toggle-site-adblock", action_label).on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_site_adblock(cx)),
+                            )),
+                    )
+                })
+                .when(self.origin.is_some(), |panel| {
+                    let empty = permissions.is_empty();
+                    let several = permissions.len() > 1;
+                    panel
+                        .child(divider())
+                        .when(empty, |panel| {
+                            panel.child(div().text_xs().text_color(rgba(colors().text_dim)).child(
+                                crate::i18n::t(
+                                    "尚未为此网站允许或拦截任何权限。",
+                                    "Nothing has been allowed or blocked for this site.",
+                                ),
+                            ))
+                        })
+                        .children(permissions)
+                        .when(several, |panel| {
+                            panel.child(
+                                div().flex().justify_end().mt_1().child(
+                                    revoke_button(
+                                        "revoke-all",
+                                        crate::i18n::t("全部撤销", "Revoke All"),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| this.revoke_all(cx))),
-                            ),
-                        )
-                    })
-            });
+                                ),
+                            )
+                        })
+                });
 
         // The window is see-through. A click on it anywhere but the panel
         // closes the panel.
@@ -467,7 +512,7 @@ impl BrowserWindow {
         let (icon_name, aria_label, icon_color) = if is_insecure {
             (
                 "alert-triangle",
-                "Connection Not Secure",
+                crate::i18n::t("连接不安全", "Connection Not Secure"),
                 if enabled {
                     rgba(colors().text_dim)
                 } else {
@@ -477,7 +522,7 @@ impl BrowserWindow {
         } else {
             (
                 "adjustments-horizontal",
-                "Site Info",
+                crate::i18n::t("网站信息", "Site Info"),
                 if !enabled || paused || !space_enabled {
                     rgba(colors().text_faint)
                 } else {
@@ -574,9 +619,15 @@ impl BrowserWindow {
                                     });
                                 }
                                 let msg = if paused {
-                                    format!("Adblock paused on {normalized}")
+                                    crate::i18n::tf(
+                                        || format!("已在 {normalized} 上暂停广告拦截"),
+                                        || format!("Adblock paused on {normalized}"),
+                                    )
                                 } else {
-                                    format!("Adblock resumed on {normalized}")
+                                    crate::i18n::tf(
+                                        || format!("已在 {normalized} 上恢复广告拦截"),
+                                        || format!("Adblock resumed on {normalized}"),
+                                    )
                                 };
                                 this.show_toast(msg, cx);
                             }
@@ -662,12 +713,14 @@ mod tests {
 
     #[test]
     fn a_date_reads_as_a_date() {
-        assert_eq!(format_date(0), "1 Jan 1970");
-        assert_eq!(format_date(1_709_164_800), "29 Feb 2024");
-        assert_eq!(format_date(1_709_251_199), "29 Feb 2024");
-        assert_eq!(format_date(1_709_251_200), "1 Mar 2024");
-        assert_eq!(format_date(4_102_444_800), "1 Jan 2100");
-        assert_eq!(format_date(-86_400), "31 Dec 1969");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(format_date(0), "1 Jan 1970");
+            assert_eq!(format_date(1_709_164_800), "29 Feb 2024");
+            assert_eq!(format_date(1_709_251_199), "29 Feb 2024");
+            assert_eq!(format_date(1_709_251_200), "1 Mar 2024");
+            assert_eq!(format_date(4_102_444_800), "1 Jan 2100");
+            assert_eq!(format_date(-86_400), "31 Dec 1969");
+        });
     }
 
     #[test]
@@ -679,17 +732,19 @@ mod tests {
         assert!(!is_web_url("about:blank"));
         assert!(!is_web_url(""));
 
-        assert_eq!(
-            adblock_status_text(false, false, 3, "example.com"),
-            "Off in this Space"
-        );
-        assert_eq!(
-            adblock_status_text(true, true, 3, "example.com"),
-            "Paused on example.com"
-        );
-        assert_eq!(
-            adblock_status_text(true, false, 5, "example.com"),
-            "Adblock On · 5 blocked"
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(
+                adblock_status_text(false, false, 3, "example.com"),
+                "Off in this Space"
+            );
+            assert_eq!(
+                adblock_status_text(true, true, 3, "example.com"),
+                "Paused on example.com"
+            );
+            assert_eq!(
+                adblock_status_text(true, false, 5, "example.com"),
+                "Adblock On · 5 blocked"
+            );
+        });
     }
 }

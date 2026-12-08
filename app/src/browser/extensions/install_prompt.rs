@@ -162,9 +162,12 @@ impl Render for InstallPrompt {
                 .into_any_element(),
         };
         let source = if self.version.is_empty() {
-            "Chrome Web Store".to_string()
+            crate::i18n::t("Chrome 应用商店", "Chrome Web Store").to_string()
         } else {
-            format!("Version {} · Chrome Web Store", self.version)
+            crate::i18n::tf(
+                || format!("版本 {} · Chrome 应用商店", self.version),
+                || format!("Version {} · Chrome Web Store", self.version),
+            )
         };
         let heading = div()
             .flex()
@@ -182,13 +185,16 @@ impl Render for InstallPrompt {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(lit(0xff))
-                            .child("Add extension"),
+                            .child(crate::i18n::t("添加扩展程序", "Add extension")),
                     )
                     .child(
                         div()
                             .id("install-name")
                             .role(Role::Heading)
-                            .aria_label(SharedString::from(format!("Add {}?", self.name)))
+                            .aria_label(SharedString::from(crate::i18n::tf(
+                                || format!("要添加“{}”吗？", self.name),
+                                || format!("Add {}?", self.name),
+                            )))
                             .truncate()
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -251,7 +257,7 @@ impl Render for InstallPrompt {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgba(palette.text_dim))
-                        .child("It will be able to"),
+                        .child(crate::i18n::t("它将能够", "It will be able to")),
                 )
                 .children(self.abilities.iter().map(|ability| {
                     let (name, wary) = ability_look(ability);
@@ -290,25 +296,28 @@ impl Render for InstallPrompt {
             .justify_end()
             .gap_2()
             .child(
-                button("install-cancel", "Cancel")
+                button("install-cancel", crate::i18n::t("取消", "Cancel"))
                     .text_color(rgba(palette.text_dim))
                     .hover(|style| style.bg(rgba(colors().glass_hover)))
                     .active(|style| style.bg(rgba(colors().glass_active)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.answer(Answer::Cancel { deactivated: false }, cx)
                     }))
-                    .child("Cancel"),
+                    .child(crate::i18n::t("取消", "Cancel")),
             )
             .child(
-                button("install-add", "Add extension")
-                    .font_weight(FontWeight::MEDIUM)
-                    .bg(tone)
-                    .text_color(on_tone)
-                    .hover(|style| style.opacity(0.9))
-                    .active(|style| style.opacity(0.8))
-                    .on_click(cx.listener(|this, _, _, cx| this.add(cx)))
-                    .child(sign("puzzle", on_tone, 15.))
-                    .child("Add extension"),
+                button(
+                    "install-add",
+                    crate::i18n::t("添加扩展程序", "Add extension"),
+                )
+                .font_weight(FontWeight::MEDIUM)
+                .bg(tone)
+                .text_color(on_tone)
+                .hover(|style| style.opacity(0.9))
+                .active(|style| style.opacity(0.8))
+                .on_click(cx.listener(|this, _, _, cx| this.add(cx)))
+                .child(sign("puzzle", on_tone, 15.))
+                .child(crate::i18n::t("添加扩展程序", "Add extension")),
             );
         // A card of the space, like the hover sidebar: its backdrop, its
         // edge, its corners and its shadow. This window lies over the whole

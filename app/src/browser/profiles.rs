@@ -254,8 +254,10 @@ fn unused_name(wanted: &str, taken: &[String]) -> String {
 /// What the space dialog adds about a profile whose extensions were looked
 /// for: nothing while that is not known, or they are there.
 pub(super) fn note(extensions: Option<bool>) -> Option<&'static str> {
-    (extensions == Some(false))
-        .then_some("Extensions don't reach this profile, so use them in a space on Main.")
+    (extensions == Some(false)).then_some(crate::i18n::t(
+        "扩展程序无法访问此配置文件，请在“主配置”空间中使用它们。",
+        "Extensions don't reach this profile, so use them in a space on Main.",
+    ))
 }
 
 impl BrowserWindow {
@@ -309,7 +311,10 @@ impl BrowserWindow {
                     } else if ready {
                         this.activate(id, window, cx);
                     } else {
-                        this.show_toast("Couldn't open that profile", cx);
+                        this.show_toast(
+                            crate::i18n::t("无法打开该配置文件", "Couldn't open that profile"),
+                            cx,
+                        );
                     }
                     false
                 });
@@ -527,7 +532,13 @@ impl BrowserWindow {
         space.profile = profile;
         self.save_spaces(cx);
         self.check_extensions_reach(window, cx);
-        self.show_toast("Profile changed. Open tabs reload in it.", cx);
+        self.show_toast(
+            crate::i18n::t(
+                "配置文件已切换，已打开的标签页将在其中重新加载。",
+                "Profile changed. Open tabs reload in it.",
+            ),
+            cx,
+        );
     }
 
     /// A new profile for the current space, named after it.
@@ -655,8 +666,10 @@ mod tests {
 
     #[test]
     fn the_editor_never_promises_extensions_it_has_not_seen() {
-        assert!(note(None).is_none() && note(Some(true)).is_none());
-        assert!(note(Some(false)).is_some_and(|text| text.contains("don't reach")));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert!(note(None).is_none() && note(Some(true)).is_none());
+            assert!(note(Some(false)).is_some_and(|text| text.contains("don't reach")));
+        });
     }
 
     #[test]

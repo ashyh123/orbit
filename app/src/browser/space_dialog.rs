@@ -126,9 +126,9 @@ pub(super) struct Choice {
 impl Choice {
     fn label(&self) -> SharedString {
         match &self.profile {
-            Profile::Main => "Main".into(),
+            Profile::Main => crate::i18n::t("主配置", "Main").into(),
             Profile::Existing(name) => name.clone().into(),
-            Profile::New => "New".into(),
+            Profile::New => crate::i18n::t("新建", "New").into(),
         }
     }
 
@@ -143,12 +143,25 @@ impl Choice {
 
     fn shared(&self) -> String {
         match (&self.profile, self.spaces.as_slice()) {
-            (Profile::New, _) => {
-                "Its own sign-ins and extensions, apart from every other space.".into()
-            }
-            (Profile::Main, []) => "The main sign-ins and extensions.".into(),
-            (_, []) => "The sign-ins and extensions of that profile.".into(),
-            (_, spaces) => format!("Shares sign-ins and extensions with {}.", listed(spaces)),
+            (Profile::New, _) => crate::i18n::t(
+                "拥有独立的登录状态与扩展程序，与其他所有空间隔离。",
+                "Its own sign-ins and extensions, apart from every other space.",
+            )
+            .into(),
+            (Profile::Main, []) => crate::i18n::t(
+                "使用主配置文件的登录状态与扩展程序。",
+                "The main sign-ins and extensions.",
+            )
+            .into(),
+            (_, []) => crate::i18n::t(
+                "使用该配置文件的登录状态与扩展程序。",
+                "The sign-ins and extensions of that profile.",
+            )
+            .into(),
+            (_, spaces) => crate::i18n::tf(
+                || format!("与 {} 共享登录状态和扩展程序。", listed(spaces)),
+                || format!("Shares sign-ins and extensions with {}.", listed(spaces)),
+            ),
         }
     }
 }
@@ -158,7 +171,10 @@ fn listed(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
-        [most @ .., last] => format!("{} and {last}", most.join(", ")),
+        [most @ .., last] => crate::i18n::tf(
+            || format!("{} 和 {last}", most.join("、")),
+            || format!("{} and {last}", most.join(", ")),
+        ),
     }
 }
 
@@ -335,7 +351,7 @@ impl SpaceDialog {
         let name = cx.new(|cx| {
             let mut input = TextInput::new(unnamed.clone(), cx);
             input.set_tint(glow);
-            input.set_accessible_label("Space name");
+            input.set_accessible_label(crate::i18n::t("空间名称", "Space name"));
             // A space's own name is there, as it is: not selected, which
             // in a field nobody is typing in would only look lit.
             if mode != Mode::New {
@@ -346,7 +362,7 @@ impl SpaceDialog {
         let renamed = cx.subscribe(&name, |this, _, _: &text_input::Changed, cx| {
             this.changed(true, cx)
         });
-        let emoji = cx.new(|cx| TextInput::new("Search emoji", cx));
+        let emoji = cx.new(|cx| TextInput::new(crate::i18n::t("搜索表情符号", "Search emoji"), cx));
         let typed_emoji = cx.subscribe(&emoji, |this, field, _: &text_input::Changed, cx| {
             this.emoji_rows = Rc::new(emoji_rows(field.read(cx).text()));
             cx.notify();
@@ -803,7 +819,7 @@ impl SpaceDialog {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Use as Icon".into()),
+            prompt: Some(crate::i18n::t("用作图标", "Use as Icon").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let path = match picked.await {
@@ -833,7 +849,13 @@ impl SpaceDialog {
                         this.set_icon(format!("{prefix}{name}"), cx);
                     }
                     Some(Err(error)) => {
-                        this.note = Some(format!("Couldn't use that icon: {error}").into());
+                        this.note = Some(
+                            crate::i18n::tf(
+                                || format!("无法使用该图标：{error}"),
+                                || format!("Couldn't use that icon: {error}"),
+                            )
+                            .into(),
+                        );
                         cx.notify();
                     }
                     None => cx.notify(),
@@ -911,8 +933,18 @@ impl SpaceDialog {
             .gap(px(2.))
             .rounded(px(7.))
             .bg(rgba(colors().glass))
-            .child(segment("space-pick-icons", "Icons", false, cx))
-            .child(segment("space-pick-emoji", "Emoji", true, cx))
+            .child(segment(
+                "space-pick-icons",
+                crate::i18n::t("图标", "Icons"),
+                false,
+                cx,
+            ))
+            .child(segment(
+                "space-pick-emoji",
+                crate::i18n::t("表情", "Emoji"),
+                true,
+                cx,
+            ))
     }
 
     /// No icon (a dot), the icons or the emoji, the SVG it has if one was
@@ -1394,9 +1426,12 @@ impl SpaceDialog {
             .gap(px(8.))
             .child(pad)
             .child(div().h(px(2.)))
-            .child(row_of("Gradient", run.into_any_element()))
             .child(row_of(
-                "Intensity",
+                crate::i18n::t("渐变", "Gradient"),
+                run.into_any_element(),
+            ))
+            .child(row_of(
+                crate::i18n::t("强度", "Intensity"),
                 div()
                     .w(px(190.))
                     .flex()
@@ -1404,7 +1439,10 @@ impl SpaceDialog {
                     .child(slider)
                     .into_any_element(),
             ))
-            .child(row_of("Grain", switch.into_any_element()))
+            .child(row_of(
+                crate::i18n::t("噪点", "Grain"),
+                switch.into_any_element(),
+            ))
             .into_any_element();
         (row, mixer)
     }
@@ -1500,10 +1538,10 @@ impl SpaceDialog {
                         .hover(|style| style.bg(rgba(colors().glass_hover)))
                         .active(|style| style.bg(rgba(colors().glass_active)))
                         .on_click(cx.listener(|this, _, _, cx| this.close(false, cx)))
-                        .child("Cancel")
+                        .child(crate::i18n::t("取消", "Cancel"))
                         .into_any_element(),
                 ),
-                "Create Space",
+                crate::i18n::t("创建空间", "Create Space"),
             ),
             Mode::Edit { can_delete } => (
                 can_delete.then(|| {
@@ -1517,10 +1555,10 @@ impl SpaceDialog {
                         .active(|style| style.bg(rgba(colors().glass_active)))
                         .on_click(cx.listener(|this, _, _, cx| this.answer(Answer::Delete, cx)))
                         .child(icon("trash", rgba(colors().text_dim)))
-                        .child("Delete Space…")
+                        .child(crate::i18n::t("删除空间…", "Delete Space…"))
                         .into_any_element()
                 }),
-                "Done",
+                crate::i18n::t("完成", "Done"),
             ),
         };
         let confirm = button("space-confirm")
@@ -1599,8 +1637,8 @@ impl Render for SpaceDialog {
             .text_size(px(15.))
             .font_weight(FontWeight::MEDIUM)
             .child(match self.mode {
-                Mode::New => "New Space",
-                Mode::Edit { .. } => "Edit Space",
+                Mode::New => crate::i18n::t("新建空间", "New Space"),
+                Mode::Edit { .. } => crate::i18n::t("编辑空间", "Edit Space"),
             });
         // The space as it shows in the sidebar, its icon in its color beside
         // its name. The icon is the way to the icons: they come out under
@@ -1682,7 +1720,12 @@ impl Render for SpaceDialog {
                         .text_color(rgba(colors().danger))
                         .child(note)
                 }));
-            self.popover_card("space-icons", "Icon", false, content.into_any_element())
+            self.popover_card(
+                "space-icons",
+                crate::i18n::t("图标", "Icon"),
+                false,
+                content.into_any_element(),
+            )
         });
         let identity = div()
             .flex()
@@ -1743,10 +1786,14 @@ impl Render for SpaceDialog {
             side("space-front", false)
                 .child(title)
                 .child(identity)
-                .child(section().child(label("Color")).child(color_row))
                 .child(
                     section()
-                        .child(label("Profile"))
+                        .child(label(crate::i18n::t("颜色", "Color")))
+                        .child(color_row),
+                )
+                .child(
+                    section()
+                        .child(label(crate::i18n::t("配置文件", "Profile")))
                         .child(self.render_profiles(cx)),
                 )
                 .child(self.render_buttons(cx))
@@ -1778,7 +1825,10 @@ impl Render for SpaceDialog {
                         .h(px(EMOJI_LIST))
                         .text_sm()
                         .text_color(rgba(colors().text_dim))
-                        .child("No emoji by that name")
+                        .child(crate::i18n::t(
+                            "没有匹配的表情符号",
+                            "No emoji by that name",
+                        ))
                         .into_any_element()
                 } else {
                     gpui::uniform_list(
@@ -1793,7 +1843,11 @@ impl Render for SpaceDialog {
                     .into_any_element()
                 };
                 return side("space-emoji-side", true)
-                    .child(back_header("space-emoji-back", "Emoji", cx))
+                    .child(back_header(
+                        "space-emoji-back",
+                        crate::i18n::t("表情符号", "Emoji"),
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1820,7 +1874,11 @@ impl Render for SpaceDialog {
                 (rgb(0x111111), rgb(0xffffff))
             };
             side("space-mixing", true)
-                .child(back_header("space-mixing-back", "Color", cx))
+                .child(back_header(
+                    "space-mixing-back",
+                    crate::i18n::t("颜色", "Color"),
+                    cx,
+                ))
                 .child(color_row)
                 .child(color_mixer)
                 .child(
@@ -1840,7 +1898,7 @@ impl Render for SpaceDialog {
                             .hover(|style| style.opacity(0.9))
                             .active(|style| style.opacity(0.8))
                             .on_click(cx.listener(|this, _, _, cx| this.turn(false, cx)))
-                            .child("Done"),
+                            .child(crate::i18n::t("完成", "Done")),
                     ),
                 )
         });
@@ -2037,7 +2095,10 @@ impl BrowserWindow {
                         .clone()
                         .map_or(Profile::Main, Profile::Existing),
                 },
-                unnamed: format!("Space {}", self.current + 1),
+                unnamed: crate::i18n::tf(
+                    || format!("空间 {}", self.current + 1),
+                    || format!("Space {}", self.current + 1),
+                ),
                 profiles: self.profile_choices(Some(space.id)),
             };
         }
@@ -2046,7 +2107,10 @@ impl BrowserWindow {
             .find(|icon| self.spaces.iter().all(|space| space.icon != **icon))
             .copied()
             .unwrap_or_default();
-        let name = format!("Space {}", self.spaces.len() + 1);
+        let name = crate::i18n::tf(
+            || format!("空间 {}", self.spaces.len() + 1),
+            || format!("Space {}", self.spaces.len() + 1),
+        );
         Opening {
             mode: Mode::New,
             draft: Draft {
@@ -2304,35 +2368,37 @@ mod tests {
 
     #[test]
     fn a_profile_says_who_it_is_shared_with() {
-        let choice = |profile, spaces: &[&str]| Choice {
-            profile,
-            spaces: spaces.iter().map(|name| name.to_string()).collect(),
-            extensions: None,
-        };
-        let main = choice(Profile::Main, &["Personal"]);
-        assert_eq!(main.label(), "Main");
-        assert_eq!(
-            main.about(),
-            "Shares sign-ins and extensions with Personal."
-        );
-        let work = choice(
-            Profile::Existing("work".into()),
-            &["Work", "Clients", "Side"],
-        );
-        assert_eq!(work.label(), "work");
-        assert!(work.about().ends_with("with Work, Clients and Side."));
-        let alone = choice(Profile::Existing("solo".into()), &[]);
-        assert!(alone.about().starts_with("The sign-ins"));
-        let unreached = Choice {
-            extensions: Some(false),
-            ..choice(Profile::Existing("solo".into()), &["Solo"])
-        };
-        assert!(unreached.about().starts_with("Shares sign-ins"));
-        assert!(unreached.about().ends_with("on Main."));
-        let new = choice(Profile::New, &[]);
-        assert_eq!(new.label(), "New");
-        assert!(new.about().starts_with("Its own"));
-        assert_eq!(listed(&["A".to_string(), "B".to_string()]), "A and B");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let choice = |profile, spaces: &[&str]| Choice {
+                profile,
+                spaces: spaces.iter().map(|name| name.to_string()).collect(),
+                extensions: None,
+            };
+            let main = choice(Profile::Main, &["Personal"]);
+            assert_eq!(main.label(), "Main");
+            assert_eq!(
+                main.about(),
+                "Shares sign-ins and extensions with Personal."
+            );
+            let work = choice(
+                Profile::Existing("work".into()),
+                &["Work", "Clients", "Side"],
+            );
+            assert_eq!(work.label(), "work");
+            assert!(work.about().ends_with("with Work, Clients and Side."));
+            let alone = choice(Profile::Existing("solo".into()), &[]);
+            assert!(alone.about().starts_with("The sign-ins"));
+            let unreached = Choice {
+                extensions: Some(false),
+                ..choice(Profile::Existing("solo".into()), &["Solo"])
+            };
+            assert!(unreached.about().starts_with("Shares sign-ins"));
+            assert!(unreached.about().ends_with("on Main."));
+            let new = choice(Profile::New, &[]);
+            assert_eq!(new.label(), "New");
+            assert!(new.about().starts_with("Its own"));
+            assert_eq!(listed(&["A".to_string(), "B".to_string()]), "A and B");
+        });
     }
 
     #[test]
