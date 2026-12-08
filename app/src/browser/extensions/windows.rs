@@ -164,32 +164,45 @@ fn deminiaturize_window(window: &Window) {
 fn deminiaturize_window(_window: &Window) {}
 
 #[cfg(target_os = "macos")]
-fn move_window_to(window: &Window, origin: gpui::Point<Pixels>) {
-    use objc2::{class, msg_send, runtime::AnyObject};
+fn move_window_to(window: &Window, origin: gpui::Point<Pixels>, cx: &App) {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
     use objc2_foundation::{NSPoint, NSRect};
     let Some(ns_window) = ns_window_ptr(window) else {
         return;
     };
-    unsafe {
-        let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
-        let count: usize = msg_send![screens, count];
-        if count == 0 {
-            return;
-        }
-        let primary: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
-        let screen_frame: NSRect = msg_send![primary, frame];
-        let top_left = NSPoint::new(
-            f32::from(origin.x) as f64,
-            screen_frame.size.height - f32::from(origin.y) as f64,
-        );
-        let _: () = msg_send![&*ns_window, setFrameTopLeftPoint: top_left];
-    }
+    let Some(ns_window) = (unsafe { Retained::retain(ns_window) }) else {
+        return;
+    };
+    // Defer AppKit frame mutation to the next run-loop turn so synchronous
+    // `windowDidMove:` -> `bounds_changed` callbacks never re-enter GPUI while
+    // `App` / `Window` are borrowed.
+    cx.foreground_executor()
+        .spawn(async move {
+            unsafe {
+                let mut screen: *mut AnyObject = msg_send![&*ns_window, screen];
+                if screen.is_null() {
+                    let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+                    let count: usize = msg_send![screens, count];
+                    if count == 0 {
+                        return;
+                    }
+                    screen = msg_send![screens, objectAtIndex: 0usize];
+                }
+                let screen_frame: NSRect = msg_send![screen, frame];
+                let top_left = NSPoint::new(
+                    screen_frame.origin.x + f32::from(origin.x) as f64,
+                    screen_frame.origin.y + screen_frame.size.height - f32::from(origin.y) as f64,
+                );
+                let _: () = msg_send![&*ns_window, setFrameTopLeftPoint: top_left];
+            }
+        })
+        .detach();
 }
 
 #[cfg(not(target_os = "macos"))]
-fn move_window_to(_window: &Window, _origin: gpui::Point<Pixels>) {}
+fn move_window_to(_window: &Window, _origin: gpui::Point<Pixels>, _cx: &App) {}
 
-fn apply_window_update(window: &mut Window, info: &Value, allow_focus: bool) {
+fn apply_window_update(window: &mut Window, info: &Value, allow_focus: bool, cx: &App) {
     let spec = parse_window_update(info, window.bounds());
     match spec.state {
         Some(WindowStateUpdate::Minimized) => window.minimize_window(),
@@ -219,7 +232,7 @@ fn apply_window_update(window: &mut Window, info: &Value, allow_focus: bool) {
             window.resize(resized);
         }
         if let Some(origin) = spec.origin {
-            move_window_to(window, origin);
+            move_window_to(window, origin, cx);
         }
     }
 }
@@ -229,6 +242,14 @@ pub(in crate::browser) struct AuthFlow {
     call: String,
     /// `identity.getAuthToken`, which keeps the token under these.
     scopes: Option<Vec<String>>,
+}
+
+struct PageWindowSpec {
+    url: String,
+    bounds: Bounds<Pixels>,
+    display_id: Option<gpui::DisplayId>,
+    focus: bool,
+    auth: Option<AuthFlow>,
 }
 
 pub(in crate::browser) struct PageWindow {
@@ -315,6 +336,20 @@ fn resolve_panel_path(
         .or_else(|| default_path.map(str::to_string))
 }
 
+fn clamp_to_screen(bounds: Bounds<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels> {
+    let width = bounds.size.width.min(screen.size.width);
+    let height = bounds.size.height.min(screen.size.height);
+    let max_x = screen.origin.x + screen.size.width - width;
+    let max_y = screen.origin.y + screen.size.height - height;
+    Bounds {
+        origin: point(
+            bounds.origin.x.clamp(screen.origin.x, max_x),
+            bounds.origin.y.clamp(screen.origin.y, max_y),
+        ),
+        size: size(width, height),
+    }
+}
+
 /// Where a new window goes. What an extension asks for holds as long as it is
 /// on some screen: it does not get to place a window where nobody can see it.
 fn window_placement(
@@ -332,18 +367,44 @@ fn window_placement(
     let requested = number("left")
         .zip(number("top"))
         .map(|(left, top)| point(px(left), px(top)))
-        .filter(|origin| screens.iter().any(|screen| screen.contains(origin)));
-    let centered = || {
-        around.map_or(point(px(120.), px(120.)), |around| {
-            point(
-                around.origin.x + (around.size.width - wanted.width) / 2.,
-                around.origin.y + (around.size.height - wanted.height) / 2.,
-            )
-        })
-    };
-    Bounds {
-        origin: requested.unwrap_or_else(centered),
+        .and_then(|origin| {
+            screens
+                .iter()
+                .find(|screen| screen.contains(&origin))
+                .map(|screen| (origin, *screen))
+        });
+    if let Some((origin, screen)) = requested {
+        return clamp_to_screen(
+            Bounds {
+                origin,
+                size: wanted,
+            },
+            screen,
+        );
+    }
+    let origin = around.map_or(point(px(120.), px(120.)), |around| {
+        point(
+            around.origin.x + (around.size.width - wanted.width) / 2.,
+            around.origin.y + (around.size.height - wanted.height) / 2.,
+        )
+    });
+    let bounds = Bounds {
+        origin,
         size: wanted,
+    };
+    let target_screen = screens
+        .iter()
+        .find(|screen| screen.contains(&origin))
+        .or_else(|| {
+            around.and_then(|around| {
+                let center = around.center();
+                screens.iter().find(|screen| screen.contains(&center))
+            })
+        })
+        .or_else(|| screens.first());
+    match target_screen {
+        Some(&screen) => clamp_to_screen(bounds, screen),
+        None => bounds,
     }
 }
 
@@ -480,9 +541,16 @@ impl Hub {
             None => "about:blank".to_string(),
         };
         self.refresh_bounds(cx);
-        let around = self
-            .focused_window(cx)
-            .and_then(|(id, _)| self.window_bounds.get(&id).copied());
+        let focused = self.focused_window(cx);
+        let around = focused.and_then(|(id, _)| self.window_bounds.get(&id).copied());
+        let display_id = focused.and_then(|(_, handle)| {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.display(cx).map(|display| display.id())
+                })
+                .ok()
+                .flatten()
+        });
         let screens: Vec<_> = cx
             .displays()
             .iter()
@@ -490,19 +558,33 @@ impl Hub {
             .collect();
         let bounds = window_placement(data, around, &screens);
         let focus = data["focused"].as_bool() != Some(false);
-        let id = self.open_page_window(extension, url, bounds, focus, None, cx)?;
+        let id = self.open_page_window(
+            extension,
+            PageWindowSpec {
+                url,
+                bounds,
+                display_id,
+                focus,
+                auth: None,
+            },
+            cx,
+        )?;
         Ok(Outcome::Opened(Waiting::PageWindow(id)))
     }
 
     fn open_page_window(
         &mut self,
         extension: &str,
-        url: String,
-        bounds: Bounds<Pixels>,
-        focus: bool,
-        auth: Option<AuthFlow>,
+        spec: PageWindowSpec,
         cx: &mut Context<Self>,
     ) -> Result<i64, String> {
+        let PageWindowSpec {
+            url,
+            bounds,
+            display_id,
+            focus,
+            auth,
+        } = spec;
         // No window goes over a first run, so no sign-in either: turned
         // down, for the extension to ask again once the browser is open.
         if crate::browser::onboarding_under_way() {
@@ -513,6 +595,7 @@ impl Hub {
         let owner = extension.to_string();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(SharedString::from(window_title(&url, ""))),
                 ..Default::default()
@@ -562,8 +645,8 @@ impl Hub {
             let allow_focus = !crate::browser::onboarding_under_way();
             window
                 .handle
-                .update(cx, |_, window, _| {
-                    apply_window_update(window, info, allow_focus)
+                .update(cx, |_, window, cx| {
+                    apply_window_update(window, info, allow_focus, cx)
                 })
                 .ok();
         } else if let Some((_, handle)) = self.windows.iter().find(|(window, _)| *window == id) {
@@ -571,8 +654,8 @@ impl Hub {
             let first_run = handle.read(cx).is_ok_and(|this| this.is_onboarding());
             let allow_focus = first_run || !crate::browser::onboarding_under_way();
             handle
-                .update(cx, |_, window, _| {
-                    apply_window_update(window, info, allow_focus)
+                .update(cx, |_, window, cx| {
+                    apply_window_update(window, info, allow_focus, cx)
                 })
                 .ok();
         }
@@ -674,15 +757,32 @@ impl Hub {
         cx: &mut Context<Self>,
     ) -> Result<Outcome, String> {
         self.refresh_bounds(cx);
-        let around = self
-            .focused_window(cx)
-            .and_then(|(id, _)| self.window_bounds.get(&id).copied());
+        let focused = self.focused_window(cx);
+        let around = focused.and_then(|(id, _)| self.window_bounds.get(&id).copied());
+        let display_id = focused.and_then(|(_, handle)| {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.display(cx).map(|display| display.id())
+                })
+                .ok()
+                .flatten()
+        });
         let flow = AuthFlow {
             call: call.to_string(),
             scopes,
         };
         let bounds = window_placement(&Value::Null, around, &[]);
-        self.open_page_window(extension, url, bounds, true, Some(flow), cx)?;
+        self.open_page_window(
+            extension,
+            PageWindowSpec {
+                url,
+                bounds,
+                display_id,
+                focus: true,
+                auth: Some(flow),
+            },
+            cx,
+        )?;
         Ok(Outcome::Pending)
     }
 
@@ -1151,12 +1251,15 @@ impl ExtensionWindow {
 
 impl Render for ExtensionWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .on_action(cx.listener(|_, _: &crate::actions::CloseTab, window, _| {
-                window.remove_window();
-            }))
-            .child(self.page.clone())
+        crate::actions::on_webview_edit_actions(
+            div().size_full().on_action(cx.listener(
+                |_, _: &crate::actions::CloseTab, window, _| {
+                    window.remove_window();
+                },
+            )),
+            self.page.clone(),
+        )
+        .child(self.page.clone())
     }
 }
 
@@ -1378,7 +1481,13 @@ impl BrowserWindow {
                                         )),
                                 ),
                         )
-                        .child(div().flex_1().min_h_0().child(panel.page.clone())),
+                        .child(
+                            crate::actions::on_webview_edit_actions(
+                                div().flex_1().min_h_0(),
+                                panel.page.clone(),
+                            )
+                            .child(panel.page.clone()),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -1413,6 +1522,38 @@ mod tests {
         let data = json!({ "left": 99999, "top": -99999, "width": 400, "height": 400 });
         let placed = window_placement(&data, Some(around), &[screen()]);
         assert_eq!(placed.origin, point(px(500.), px(300.)));
+    }
+
+    #[test]
+    fn a_window_is_clamped_to_stay_fully_inside_its_screen() {
+        // Requested origin is inside the screen, but width/height would extend
+        // past the right and bottom edges.
+        let data = json!({ "left": 1400, "top": 800, "width": 400, "height": 400 });
+        let placed = window_placement(&data, None, &[screen()]);
+        assert_eq!(placed.origin, point(px(1200.), px(600.)));
+        assert_eq!(placed.size, size(px(400.), px(400.)));
+
+        // Secondary monitor with non-zero origin.
+        let secondary = Bounds {
+            origin: point(px(1600.), px(100.)),
+            size: size(px(1200.), px(800.)),
+        };
+        let data = json!({ "left": 2600, "top": 700, "width": 400, "height": 400 });
+        let placed = window_placement(&data, None, &[screen(), secondary]);
+        assert_eq!(placed.origin, point(px(2400.), px(500.)));
+        assert_eq!(placed.size, size(px(400.), px(400.)));
+
+        // Centered fallback near an edge is also clamped inside the screen.
+        let around_edge = Bounds {
+            origin: point(px(1300.), px(700.)),
+            size: size(px(500.), px(500.)),
+        };
+        let placed = window_placement(
+            &json!({ "width": 400, "height": 400 }),
+            Some(around_edge),
+            &[screen()],
+        );
+        assert_eq!(placed.origin, point(px(1200.), px(600.)));
     }
 
     #[test]
