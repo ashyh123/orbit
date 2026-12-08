@@ -9,6 +9,7 @@
 use gpui::{div, prelude::*, AnyElement, Context, KeyDownEvent, Role, SharedString, Window};
 
 use super::{BrowserWindow, EditOutcome, LineEdit, Tab};
+use crate::i18n::t;
 
 /// How long a name can be. A row shows far less.
 const MAX_NAME: usize = 120;
@@ -32,7 +33,7 @@ impl BrowserWindow {
             Some(edit) => div()
                 .id("tab-name")
                 .role(Role::TextInput)
-                .aria_label("Tab name")
+                .aria_label(t("标签页名称", "Tab name"))
                 .aria_value(SharedString::from(edit.text.clone()))
                 .track_focus(&self.tab_edit_focus)
                 .on_key_down(cx.listener(Self::on_tab_edit_key))
@@ -41,7 +42,7 @@ impl BrowserWindow {
                 )
                 .flex_1()
                 .min_w_0()
-                .child(Self::render_field_text(edit, "Tab name"))
+                .child(Self::render_field_text(edit, t("标签页名称", "Tab name")))
                 .into_any_element(),
             None => div()
                 .flex_1()

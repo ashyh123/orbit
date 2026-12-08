@@ -18,7 +18,10 @@ use gpui::{
 use gpui_cef::Webview;
 
 use super::{BrowserWindow, DraggedTab, DropSlot, Tab, PAGE_GAP};
-use crate::style::{colors, glass, icon};
+use crate::{
+    i18n::{t, tf},
+    style::{colors, glass, icon},
+};
 
 /// How long a dragged tab rests on the middle of another's row before it is
 /// there to split with it. A tab only passing does nothing to it.
@@ -76,11 +79,11 @@ impl LayoutKind {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Single => "Single",
-            Self::Columns2 => "2 Columns",
-            Self::Columns3 => "3 Columns",
-            Self::MainAndStack => "Main + Stack",
-            Self::Grid2x2 => "2×2 Grid",
+            Self::Single => t("单栏", "Single"),
+            Self::Columns2 => t("双栏", "2 Columns"),
+            Self::Columns3 => t("三栏", "3 Columns"),
+            Self::MainAndStack => t("主栏 + 堆叠", "Main + Stack"),
+            Self::Grid2x2 => t("2×2 网格", "2×2 Grid"),
         }
     }
 
@@ -866,7 +869,7 @@ impl BrowserWindow {
             .find(|id| *id != active && self.in_view(*id));
         match other {
             Some(other) => self.split_with(other, window, cx),
-            None => self.show_toast("Open another tab first", cx),
+            None => self.show_toast(t("请先打开另一个标签页", "Open another tab first"), cx),
         }
     }
 
@@ -1732,9 +1735,9 @@ impl BrowserWindow {
                 .id(ElementId::NamedInteger("close-half".into(), id))
                 .role(Role::Button)
                 .aria_label(if tab.pinned {
-                    "Unload Tab"
+                    t("休眠标签页", "Unload Tab")
                 } else {
-                    "Close Tab"
+                    t("关闭标签页", "Close Tab")
                 })
                 .group(GROUP)
                 .flex()
@@ -1896,10 +1899,13 @@ impl BrowserWindow {
     /// What says where a dragged tab would go.
     fn render_drop_target(side: Side, radius: f32, next_layout: Option<LayoutKind>) -> gpui::Div {
         let label = match next_layout {
-            Some(kind) => SharedString::from(format!("Add to Split ({})", kind.label())),
+            Some(kind) => SharedString::from(tf(
+                || format!("添加到分屏（{}）", kind.label()),
+                || format!("Add to Split ({})", kind.label()),
+            )),
             None => SharedString::from(match side {
-                Side::Left => "Split on the left",
-                Side::Right => "Split on the right",
+                Side::Left => t("在左侧分屏", "Split on the left"),
+                Side::Right => t("在右侧分屏", "Split on the right"),
             }),
         };
         div()
@@ -2089,7 +2095,7 @@ impl BrowserWindow {
                 div()
                     .id(ElementId::NamedInteger("pane-close".into(), tab_id))
                     .role(Role::Button)
-                    .aria_label("Remove Pane from Split")
+                    .aria_label(t("从分屏中移除窗格", "Remove Pane from Split"))
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -2133,7 +2139,7 @@ impl BrowserWindow {
             .bg(rgba(crate::style::rail_bg()))
             .text_sm()
             .text_color(rgba(colors().text_dim))
-            .child("Empty Pane")
+            .child(t("空窗格", "Empty Pane"))
             .into_any_element()
     }
 
@@ -2381,7 +2387,7 @@ impl BrowserWindow {
         let gap = div()
             .id("split-gap")
             .role(Role::Splitter)
-            .aria_label("Resize Split View")
+            .aria_label(t("调整分屏视图大小", "Resize Split View"))
             .group("split-gap")
             .flex_shrink_0()
             .w(px(PAGE_GAP))
@@ -2665,20 +2671,22 @@ mod tests {
 
     #[test]
     fn layout_kind_round_trips_and_reports_slots() {
-        let cases = [
-            (LayoutKind::Single, 1, "Single", "single"),
-            (LayoutKind::Columns2, 2, "2 Columns", "cols2"),
-            (LayoutKind::Columns3, 3, "3 Columns", "cols3"),
-            (LayoutKind::MainAndStack, 3, "Main + Stack", "main_stack"),
-            (LayoutKind::Grid2x2, 4, "2×2 Grid", "grid2x2"),
-        ];
-        for (kind, slots, label, name) in cases {
-            assert_eq!(kind.slots(), slots);
-            assert_eq!(kind.label(), label);
-            assert_eq!(kind.as_str(), name);
-            assert_eq!(LayoutKind::from_str(name), kind);
-        }
-        assert_eq!(LayoutKind::from_str("unknown"), LayoutKind::Single);
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let cases = [
+                (LayoutKind::Single, 1, "Single", "single"),
+                (LayoutKind::Columns2, 2, "2 Columns", "cols2"),
+                (LayoutKind::Columns3, 3, "3 Columns", "cols3"),
+                (LayoutKind::MainAndStack, 3, "Main + Stack", "main_stack"),
+                (LayoutKind::Grid2x2, 4, "2×2 Grid", "grid2x2"),
+            ];
+            for (kind, slots, label, name) in cases {
+                assert_eq!(kind.slots(), slots);
+                assert_eq!(kind.label(), label);
+                assert_eq!(kind.as_str(), name);
+                assert_eq!(LayoutKind::from_str(name), kind);
+            }
+            assert_eq!(LayoutKind::from_str("unknown"), LayoutKind::Single);
+        });
     }
 
     #[test]
