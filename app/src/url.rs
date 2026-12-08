@@ -171,46 +171,24 @@ pub fn normalize_url(input: &str, engine: &SearchEngine) -> Option<String> {
 /// Where a search template takes the query.
 const QUERY_SLOT: &str = "%s";
 
-/// The engines Orbit knows: id, name, search template and suggestions template.
-/// Every suggestions address answers in the OpenSearch format
-/// [`parse_suggestions`] reads.
 /// The engines the browser knows: id, name, search, suggestions, and the home
 /// page new windows and tabs open on.
+/// Suggestion endpoints return either OpenSearch JSON arrays or Bing `qsonhs`
+/// JSON objects parsed by [`parse_suggestions`].
 const ENGINES: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "bing",
+        "Bing",
+        "https://cn.bing.com/search?q=%s",
+        "https://api.bing.com/qsonhs.aspx?q=%s&mkt=zh-CN",
+        "https://cn.bing.com/",
+    ),
     (
         "google",
         "Google",
         "https://www.google.com/search?q=%s",
         "https://suggestqueries.google.com/complete/search?client=chrome&q=%s",
         "https://www.google.com/",
-    ),
-    (
-        "duckduckgo",
-        "DuckDuckGo",
-        "https://duckduckgo.com/?q=%s",
-        "https://duckduckgo.com/ac/?type=list&q=%s",
-        "https://duckduckgo.com/",
-    ),
-    (
-        "kagi",
-        "Kagi",
-        "https://kagi.com/search?q=%s",
-        "https://kagisuggest.com/api/autosuggest?q=%s",
-        "https://kagi.com/",
-    ),
-    (
-        "bing",
-        "Bing",
-        "https://www.bing.com/search?q=%s",
-        "https://www.bing.com/osjson.aspx?query=%s",
-        "https://www.bing.com/",
-    ),
-    (
-        "brave",
-        "Brave",
-        "https://search.brave.com/search?q=%s",
-        "https://search.brave.com/api/suggest?q=%s",
-        "https://search.brave.com/",
     ),
 ];
 
@@ -338,18 +316,41 @@ pub fn is_search_template(template: &str) -> bool {
     has_host && template.contains(QUERY_SLOT) && !template.contains(char::is_whitespace)
 }
 
-/// The list in an OpenSearch answer: `["query", ["suggestion", ...], ...]`.
+/// Extracts suggestions from an OpenSearch JSON array (`["query", ["suggestion", ...], ...]`)
+/// or a Bing `qsonhs` JSON object (`{"AS":{"Results":[{"Suggests":[{"Txt":"..."}, ...]}, ...]}}`).
 pub fn parse_suggestions(body: &str) -> Result<Vec<String>, String> {
     let json: serde_json::Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
-    Ok(json
-        .get(1)
-        .and_then(|list| list.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default())
+    if let Some(list) = json.get(1).and_then(|list| list.as_array()) {
+        return Ok(list
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect());
+    }
+    let Some(results) = json
+        .get("AS")
+        .and_then(|as_obj| as_obj.get("Results"))
+        .and_then(|results| results.as_array())
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut suggestions = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for group in results {
+        let Some(suggests) = group.get("Suggests").and_then(|s| s.as_array()) else {
+            continue;
+        };
+        for item in suggests {
+            let Some(txt) = item.get("Txt").and_then(|t| t.as_str()) else {
+                continue;
+            };
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                suggestions.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok(suggestions)
 }
 
 /// The name of the browser's own page an address asks for: "history" for
@@ -696,13 +697,19 @@ mod tests {
 
     #[test]
     fn searches_go_to_the_chosen_engine() {
-        let duck = SearchEngine::built_in("duckduckgo").unwrap();
+        let bing = SearchEngine::built_in("bing").unwrap();
         assert_eq!(
-            normalize_url("rust gpui", &duck),
-            Some("https://duckduckgo.com/?q=rust+gpui".into())
+            normalize_url("rust gpui", &bing),
+            Some("https://cn.bing.com/search?q=rust+gpui".into())
         );
-        assert_eq!(duck.name, "DuckDuckGo");
-        assert_eq!(SearchEngine::built_in("altavista"), None);
+        assert_eq!(bing.name, "Bing");
+        assert_eq!(
+            SearchEngine::built_in_names().collect::<Vec<_>>(),
+            vec![("bing", "Bing"), ("google", "Google")]
+        );
+        for removed in ["duckduckgo", "kagi", "brave", "baidu", "altavista"] {
+            assert_eq!(SearchEngine::built_in(removed), None, "{removed}");
+        }
         for (id, _) in SearchEngine::built_in_names() {
             let engine = SearchEngine::built_in(id).unwrap();
             assert!(engine.url("x&y").contains("x%26y"), "{id}");
@@ -713,8 +720,8 @@ mod tests {
     #[test]
     fn each_engine_has_a_home_page_of_its_own() {
         let home = |id| SearchEngine::built_in(id).unwrap().home_url().to_string();
+        assert_eq!(home("bing"), "https://cn.bing.com/");
         assert_eq!(home("google"), "https://www.google.com/");
-        assert_eq!(home("duckduckgo"), "https://duckduckgo.com/");
         for (id, _) in SearchEngine::built_in_names() {
             let engine = SearchEngine::built_in(id).unwrap();
             let host = |url: &str| url.split('/').nth(2).map(str::to_string);
@@ -739,7 +746,7 @@ mod tests {
         );
         // The query in the host: there is no site without one.
         assert_eq!(home("https://x%s.example/"), "https://x.example/");
-        assert_eq!(home(""), "https://www.google.com/");
+        assert_eq!(home(""), "https://cn.bing.com/");
     }
 
     #[test]
@@ -792,6 +799,35 @@ mod tests {
         );
         assert_eq!(parse_suggestions("{}").unwrap(), Vec::<String>::new());
         assert!(parse_suggestions("<html>").is_err());
+    }
+
+    #[test]
+    fn suggestions_come_out_of_bing_qsonhs_format() {
+        let body = r#"{
+            "AS": {
+                "Results": [
+                    {
+                        "Suggests": [
+                            { "Txt": "  天气预报  " },
+                            { "Txt": "" },
+                            { "Txt": "   " },
+                            { "Txt": "天气 明天" }
+                        ]
+                    },
+                    {
+                        "Suggests": [
+                            { "Txt": "天气预报" },
+                            { "Txt": "上海天气" },
+                            { "Other": 123 }
+                        ]
+                    }
+                ]
+            }
+        }"#;
+        assert_eq!(
+            parse_suggestions(body).unwrap(),
+            ["天气预报", "天气 明天", "上海天气"]
+        );
     }
 
     #[test]

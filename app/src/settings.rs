@@ -93,7 +93,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            search_engine: "google".into(),
+            search_engine: "bing".into(),
             custom_engine_name: String::new(),
             custom_engine_template: String::new(),
             suggestions: true,
@@ -632,13 +632,21 @@ mod tests {
     #[test]
     fn a_custom_engine_without_an_address_is_not_chosen() {
         let settings = Settings::from_json(&json!({ "search_engine": "custom" }));
-        assert_eq!(settings.search_engine, "google");
+        assert_eq!(settings.search_engine, "bing");
         let settings = Settings::from_json(&json!({
             "search_engine": "custom",
             "custom_engine_template": "javascript:x(%s)",
         }));
-        assert_eq!(settings.search_engine, "google");
+        assert_eq!(settings.search_engine, "bing");
         assert_eq!(settings.custom_engine_template, "");
+    }
+
+    #[test]
+    fn removed_search_engines_fall_back_to_bing() {
+        for removed in ["duckduckgo", "brave", "baidu"] {
+            let settings = Settings::from_json(&json!({ "search_engine": removed }));
+            assert_eq!(settings.search_engine, "bing", "{removed}");
+        }
     }
 
     #[test]
@@ -750,9 +758,9 @@ mod tests {
         assert_eq!(settings.engine().name, "Mine");
         assert_eq!(settings.engine().url("a"), "https://example.com/?q=a");
         let settings = settings
-            .with_change("search_engine", &json!("brave"))
+            .with_change("search_engine", &json!("google"))
             .unwrap();
-        assert_eq!(settings.engine().name, "Brave");
+        assert_eq!(settings.engine().name, "Google");
         // It stays there to go back to.
         assert!(settings
             .with_change("search_engine", &json!("custom"))
