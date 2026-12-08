@@ -184,9 +184,9 @@ mod tests {
     #[test]
     fn the_first_extension_keeps_a_shortcut_two_want() {
         let (a, b) = (
-            vec![command("one", "cmd-shift-y")],
+            vec![command("one", "secondary-shift-y")],
             vec![
-                command("two", "shift-cmd-y"),
+                command("two", "shift-secondary-y"),
                 command("three", "alt-shift-m"),
             ],
         );
@@ -203,8 +203,11 @@ mod tests {
 
     #[test]
     fn an_extension_never_gets_a_shortcut_of_the_browsers() {
-        let commands = vec![command("tab", "cmd-t"), command("own", "cmd-shift-y")];
-        let reserved = Keystroke::parse("cmd-t").unwrap();
+        let commands = vec![
+            command("tab", "secondary-t"),
+            command("own", "secondary-shift-y"),
+        ];
+        let reserved = Keystroke::parse("secondary-t").unwrap();
         let bound = free_shortcuts([("a", commands.as_slice())].into_iter(), |keys| {
             same_keys(keys, &reserved)
         });

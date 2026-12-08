@@ -614,7 +614,7 @@ impl Hub {
                         cx,
                         WebviewOptions {
                             windowed: true,
-                            reserved_shortcuts: vec!["cmd-w".to_string()],
+                            reserved_shortcuts: vec!["secondary-w".to_string()],
                             ..page_options
                         },
                     )

@@ -129,94 +129,160 @@ actions!(
 macro_rules! shortcuts {
     ($($(#[$comment:meta])* ($keys:literal, $action:expr)),* $(,)?) => {
         pub fn bind_keys(cx: &mut App) {
-            cx.bind_keys([$(KeyBinding::new($keys, $action, None)),*]);
+            cx.bind_keys([$($(#[$comment])* KeyBinding::new($keys, $action, None)),*]);
         }
 
         /// Every shortcut's keystroke, in gpui binding syntax.
-        const ALL_SHORTCUTS: &[&str] = &[$($keys),*];
+        const ALL_SHORTCUTS: &[&str] = &[$($(#[$comment])* $keys),*];
     };
 }
 
 shortcuts![
     // Arc: everyday use
-    ("cmd-t", NewTab),
-    ("cmd-n", NewWindow),
-    ("cmd-shift-n", NewPrivateWindow),
-    ("cmd-w", CloseTab),
-    ("cmd-shift-t", ReopenClosedTab),
-    ("cmd-d", TogglePin),
-    ("cmd-shift-c", CopyUrl),
-    ("cmd-shift-alt-c", CopyUrlAsMarkdown),
-    ("cmd-shift-m", CopyPageAsMarkdown),
-    ("cmd-l", FocusAddressBar),
-    ("cmd-s", ToggleSidebar),
+    ("secondary-t", NewTab),
+    ("secondary-n", NewWindow),
+    ("secondary-shift-n", NewPrivateWindow),
+    ("secondary-w", CloseTab),
+    ("secondary-shift-t", ReopenClosedTab),
+    ("secondary-d", TogglePin),
+    ("secondary-shift-c", CopyUrl),
+    ("secondary-shift-alt-c", CopyUrlAsMarkdown),
+    ("secondary-shift-m", CopyPageAsMarkdown),
+    ("secondary-l", FocusAddressBar),
+    ("secondary-s", ToggleSidebar),
     ("ctrl-shift-s", ToggleSplitView),
-    ("cmd-shift-k", ClearUnpinnedTabs),
+    ("secondary-shift-k", ClearUnpinnedTabs),
     // Arc: quick navigation
-    ("cmd-1", ActivateTab1),
-    ("cmd-2", ActivateTab2),
-    ("cmd-3", ActivateTab3),
-    ("cmd-4", ActivateTab4),
-    ("cmd-5", ActivateTab5),
-    ("cmd-6", ActivateTab6),
-    ("cmd-7", ActivateTab7),
-    ("cmd-8", ActivateTab8),
-    ("cmd-9", ActivateLastTab),
+    ("secondary-1", ActivateTab1),
+    ("secondary-2", ActivateTab2),
+    ("secondary-3", ActivateTab3),
+    ("secondary-4", ActivateTab4),
+    ("secondary-5", ActivateTab5),
+    ("secondary-6", ActivateTab6),
+    ("secondary-7", ActivateTab7),
+    ("secondary-8", ActivateTab8),
+    ("secondary-9", ActivateLastTab),
     ("ctrl-tab", RecentTab),
+    #[cfg(target_os = "macos")]
     ("cmd-alt-down", NextTab),
+    #[cfg(target_os = "macos")]
     ("cmd-alt-up", PreviousTab),
+    #[cfg(not(target_os = "macos"))]
+    ("ctrl-pagedown", NextTab),
+    #[cfg(not(target_os = "macos"))]
+    ("ctrl-pageup", PreviousTab),
     // Arc: spaces
+    #[cfg(target_os = "macos")]
     ("ctrl-1", ActivateSpace1),
+    #[cfg(target_os = "macos")]
     ("ctrl-2", ActivateSpace2),
+    #[cfg(target_os = "macos")]
     ("ctrl-3", ActivateSpace3),
+    #[cfg(target_os = "macos")]
     ("ctrl-4", ActivateSpace4),
+    #[cfg(target_os = "macos")]
     ("ctrl-5", ActivateSpace5),
+    #[cfg(target_os = "macos")]
     ("ctrl-6", ActivateSpace6),
+    #[cfg(target_os = "macos")]
     ("ctrl-7", ActivateSpace7),
+    #[cfg(target_os = "macos")]
     ("ctrl-8", ActivateSpace8),
+    #[cfg(target_os = "macos")]
     ("ctrl-9", ActivateSpace9),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-1", ActivateSpace1),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-2", ActivateSpace2),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-3", ActivateSpace3),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-4", ActivateSpace4),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-5", ActivateSpace5),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-6", ActivateSpace6),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-7", ActivateSpace7),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-8", ActivateSpace8),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-9", ActivateSpace9),
+    #[cfg(target_os = "macos")]
     ("cmd-alt-right", NextSpace),
+    #[cfg(target_os = "macos")]
     ("cmd-alt-left", PreviousSpace),
+    #[cfg(not(target_os = "macos"))]
+    ("ctrl-alt-right", NextSpace),
+    #[cfg(not(target_os = "macos"))]
+    ("ctrl-alt-left", PreviousSpace),
     // Chrome's tab cycling, which Arc also honors
+    #[cfg(target_os = "macos")]
     ("cmd-}", NextTab),
+    #[cfg(target_os = "macos")]
     ("cmd-{", PreviousTab),
+    #[cfg(target_os = "macos")]
     ("cmd-[", Back),
+    #[cfg(target_os = "macos")]
     ("cmd-]", Forward),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-left", Back),
+    #[cfg(not(target_os = "macos"))]
+    ("alt-right", Forward),
     // Arc: other
-    ("cmd-r", Reload),
-    ("cmd-shift-r", HardReload),
-    ("cmd-.", StopLoading),
-    ("cmd-=", ZoomIn),
-    ("cmd-+", ZoomIn),
-    ("cmd--", ZoomOut),
-    ("cmd-0", ZoomReset),
-    ("cmd-f", Find),
-    ("cmd-g", FindNext),
-    ("cmd-shift-g", FindPrevious),
-    ("cmd-shift-f", ToggleHintMode),
+    ("secondary-r", Reload),
+    ("secondary-shift-r", HardReload),
+    ("secondary-.", StopLoading),
+    ("secondary-=", ZoomIn),
+    ("secondary-+", ZoomIn),
+    ("secondary--", ZoomOut),
+    ("secondary-0", ZoomReset),
+    ("secondary-f", Find),
+    ("secondary-g", FindNext),
+    ("secondary-shift-g", FindPrevious),
+    ("secondary-shift-f", ToggleHintMode),
+    #[cfg(target_os = "macos")]
     ("cmd-alt-i", DevTools),
-    ("cmd-u", ViewSource),
-    ("cmd-p", Print),
-    ("cmd-y", ShowHistory),
-    ("cmd-shift-j", ShowDownloads),
-    ("cmd-,", ShowSettings),
+    #[cfg(not(target_os = "macos"))]
+    ("secondary-shift-i", DevTools),
+    ("secondary-u", ViewSource),
+    ("secondary-p", Print),
+    ("secondary-y", ShowHistory),
+    ("secondary-shift-j", ShowDownloads),
+    ("secondary-,", ShowSettings),
     // Editing
-    ("cmd-z", Undo),
-    ("cmd-shift-z", Redo),
-    ("cmd-x", Cut),
-    ("cmd-c", Copy),
-    ("cmd-v", Paste),
-    ("cmd-a", SelectAll),
-    // macOS
+    ("secondary-z", Undo),
+    ("secondary-shift-z", Redo),
+    ("secondary-x", Cut),
+    ("secondary-c", Copy),
+    ("secondary-v", Paste),
+    ("secondary-a", SelectAll),
+    // Window / app
+    #[cfg(target_os = "macos")]
     ("ctrl-cmd-f", ToggleFullscreen),
+    #[cfg(not(target_os = "macos"))]
+    ("f11", ToggleFullscreen),
+    #[cfg(target_os = "macos")]
     ("cmd-m", Minimize),
+    #[cfg(target_os = "macos")]
     ("cmd-h", Hide),
+    #[cfg(target_os = "macos")]
     ("cmd-alt-h", HideOthers),
+    #[cfg(target_os = "macos")]
     ("cmd-q", Quit),
+    #[cfg(not(target_os = "macos"))]
+    ("secondary-q", Quit),
 ];
 
 /// Keys that belong to whatever has the keyboard, the page included.
-const EDITING_SHORTCUTS: &[&str] = &["cmd-z", "cmd-shift-z", "cmd-x", "cmd-c", "cmd-v", "cmd-a"];
+const EDITING_SHORTCUTS: &[&str] = &[
+    "secondary-z",
+    "secondary-shift-z",
+    "secondary-x",
+    "secondary-c",
+    "secondary-v",
+    "secondary-a",
+];
 
 /// The shortcuts the browser takes even while a web page has the keyboard.
 /// In windowed mode keys go straight to the page's own view, so these are
@@ -921,12 +987,34 @@ mod tests {
     }
 
     #[test]
+    fn no_two_commands_parse_to_the_same_keystroke() {
+        let mut seen: Vec<(&str, gpui::Keystroke)> = Vec::new();
+        for keys in ALL_SHORTCUTS {
+            let parsed = gpui::Keystroke::parse(keys).unwrap_or_else(|e| panic!("{keys}: {e}"));
+            if let Some((prev_keys, _)) = seen
+                .iter()
+                .find(|(_, prev)| prev.modifiers == parsed.modifiers && prev.key == parsed.key)
+            {
+                panic!("shortcut collision: {keys} and {prev_keys} both parse to {parsed:?}");
+            }
+            seen.push((*keys, parsed));
+        }
+    }
+
+    #[test]
     fn the_browser_keeps_its_shortcuts_but_leaves_editing_to_the_page() {
         let reserved = browser_shortcuts();
-        for keys in ["cmd-y", "cmd-shift-j", "cmd-p", "cmd-,", "cmd-u", "cmd-."] {
+        for keys in [
+            "secondary-y",
+            "secondary-shift-j",
+            "secondary-p",
+            "secondary-,",
+            "secondary-u",
+            "secondary-.",
+        ] {
             assert!(reserved.contains(&keys.to_string()), "{keys}");
         }
-        assert!(!reserved.contains(&"cmd-c".to_string()));
+        assert!(!reserved.contains(&"secondary-c".to_string()));
     }
 
     fn names(query: &str) -> Vec<&'static str> {

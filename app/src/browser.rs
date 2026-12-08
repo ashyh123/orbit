@@ -1889,7 +1889,7 @@ impl BrowserWindow {
         let keys: &[String] = if self.undo_closed.is_empty() {
             &[]
         } else {
-            &["cmd-z".to_string()]
+            &["secondary-z".to_string()]
         };
         if let Some(engine) = cx.try_global::<crate::Engine>() {
             engine.0.reserve_until_typing(keys);

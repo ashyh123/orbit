@@ -28,7 +28,7 @@ pub fn keystroke(key: &str) -> Option<String> {
     let mut keystroke = String::new();
     for modifier in modifiers {
         keystroke.push_str(match *modifier {
-            "Ctrl" | "Command" => "cmd-",
+            "Ctrl" | "Command" => "secondary-",
             "MacCtrl" => "ctrl-",
             "Alt" => "alt-",
             "Shift" => "shift-",
@@ -78,13 +78,29 @@ mod tests {
 
     #[test]
     fn chrome_keys_become_mac_keys() {
-        assert_eq!(keystroke("Ctrl+Shift+Y").unwrap(), "cmd-shift-y");
-        assert_eq!(keystroke("Command+Shift+X").unwrap(), "cmd-shift-x");
+        assert_eq!(keystroke("Ctrl+Shift+Y").unwrap(), "secondary-shift-y");
+        assert_eq!(keystroke("Command+Shift+X").unwrap(), "secondary-shift-x");
         assert_eq!(keystroke("MacCtrl+Shift+Y").unwrap(), "ctrl-shift-y");
         assert_eq!(keystroke("Alt+Shift+M").unwrap(), "alt-shift-m");
-        assert_eq!(keystroke("Ctrl+Comma").unwrap(), "cmd-,");
+        assert_eq!(keystroke("Ctrl+Comma").unwrap(), "secondary-,");
         assert_eq!(keystroke("Alt+Left").unwrap(), "alt-left");
-        assert_eq!(keystroke("Ctrl+Shift+9").unwrap(), "cmd-shift-9");
+        assert_eq!(keystroke("Ctrl+Shift+9").unwrap(), "secondary-shift-9");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn secondary_keystrokes_match_cmd_on_macos() {
+        for (chrome, mac) in [
+            ("Ctrl+Shift+Y", "cmd-shift-y"),
+            ("Command+Shift+X", "cmd-shift-x"),
+            ("Ctrl+Comma", "cmd-,"),
+            ("Ctrl+Shift+9", "cmd-shift-9"),
+        ] {
+            let parsed = gpui::Keystroke::parse(&keystroke(chrome).unwrap()).unwrap();
+            let expected = gpui::Keystroke::parse(mac).unwrap();
+            assert_eq!(parsed.modifiers, expected.modifiers, "{chrome}");
+            assert_eq!(parsed.key, expected.key, "{chrome}");
+        }
     }
 
     #[test]
@@ -112,10 +128,10 @@ mod tests {
         };
         assert_eq!(
             find("_execute_action").keystroke.as_deref(),
-            Some("cmd-shift-z")
+            Some("secondary-shift-z")
         );
         assert!(find("_execute_action").opens_action());
-        assert_eq!(find("lock").keystroke.as_deref(), Some("cmd-shift-l"));
+        assert_eq!(find("lock").keystroke.as_deref(), Some("secondary-shift-l"));
         assert!(!find("lock").opens_action());
         assert_eq!(find("quiet").keystroke, None);
     }
