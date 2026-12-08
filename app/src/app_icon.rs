@@ -142,6 +142,7 @@ mod kept {
     }
 }
 
+#[cfg(target_os = "macos")]
 mod native {
     use std::{
         ffi::{CStr, CString},
@@ -289,6 +290,25 @@ mod native {
         // Unmarked, it would be written again at each start and never be
         // taken away again.
         marked == 0
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod native {
+    use std::path::Path;
+
+    use super::AppIcon;
+
+    pub fn set_dock_icon(_svg: Option<&[u8]>) -> bool {
+        false
+    }
+
+    pub fn marked(_bundle: &Path) -> Option<String> {
+        None
+    }
+
+    pub fn set_bundle_icon(_bundle: &Path, _icon: Option<&AppIcon>) -> bool {
+        false
     }
 }
 

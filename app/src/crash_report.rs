@@ -109,6 +109,7 @@ fn percent_encode(text: &str) -> String {
     out
 }
 
+#[cfg(target_os = "macos")]
 mod platform {
     use std::{
         ffi::{c_char, CStr, CString},
@@ -210,6 +211,42 @@ mod platform {
             }
         };
         compose().unwrap_or(false)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use std::path::Path;
+
+    pub fn system_description() -> String {
+        let arch = std::env::consts::ARCH;
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(os_release) = std::fs::read_to_string("/etc/os-release") {
+                for line in os_release.lines() {
+                    if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+                        let name = val.trim_matches('"').trim();
+                        if !name.is_empty() {
+                            return format!("{name}, {arch}");
+                        }
+                    }
+                }
+            }
+            return format!("Linux, {arch}");
+        }
+        #[cfg(target_os = "windows")]
+        return format!("Windows, {arch}");
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        format!("{}, {arch}", std::env::consts::OS)
+    }
+
+    pub fn compose_in_mail(
+        _address: &str,
+        _subject: &str,
+        _body: &str,
+        _report: Option<&Path>,
+    ) -> bool {
+        false
     }
 }
 

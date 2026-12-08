@@ -13,7 +13,7 @@
 //! page has not looked yet. They run in the page's own world, so the page can
 //! read and overwrite them: what they report is input from the page.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod renderer {
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
@@ -524,7 +524,22 @@ fn main() {
     );
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn main() {
-    eprintln!("this helper is only used by CEF on macOS");
+    use cef::{api_hash, args::Args, execute_process, sys};
+
+    let args = Args::new();
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+
+    let mut app = renderer::OrbitHelperApp::new();
+    execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn main() {
+    eprintln!("this helper is only used by CEF on macOS, Linux, and Windows");
 }

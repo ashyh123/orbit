@@ -1504,12 +1504,12 @@ impl BrowserWindow {
             // The page is Chromium's own native view, as in Chrome: scrolling,
             // resizing and input are native. ORBIT_OSR=1 renders off-screen and
             // draws the page with gpui instead.
-            windowed: crate::dev::var("ORBIT_OSR").is_err(),
+            windowed: cfg!(target_os = "macos") && crate::dev::var("ORBIT_OSR").is_err(),
             reserved_shortcuts: crate::actions::browser_shortcuts(),
             // Off-screen only. Zero-copy: CEF renders into an IOSurface that
             // gpui draws directly (our vendored gpui handles BGRA surfaces).
             // ORBIT_CPU_FRAMES=1 copies every frame through the CPU instead.
-            accelerated: crate::dev::var("ORBIT_CPU_FRAMES").is_err(),
+            accelerated: cfg!(target_os = "macos") && crate::dev::var("ORBIT_CPU_FRAMES").is_err(),
             // The page is the card: same 12px rounding, no border around it,
             // so no sliver of anything shows at its corners.
             corner_radius: PAGE_RADIUS,
@@ -4175,15 +4175,67 @@ impl BrowserWindow {
             })
             .child(self.render_nav_buttons(cx))
             .child(self.render_address_bar(cx))
-            .child(
-                div()
+            .child({
+                let right = div()
                     .flex()
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(6.))
                     .child(self.render_extensions_button(cx))
                     .child(spaces_overview_button)
-                    .child(self.render_hub_button(cx)),
+                    .child(self.render_hub_button(cx));
+                #[cfg(not(target_os = "macos"))]
+                let right = right.child(self.render_window_controls(cx));
+                right
+            })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn render_window_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let btn = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size(px(28.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .pl(px(4.))
+            .child(
+                btn("window-minimize", t("最小化", "Minimize"))
+                    .hover(|style| style.bg(rgba(colors().glass_hover)))
+                    .on_click(cx.listener(|_, _, window, _| window.minimize_window()))
+                    .child(icon("minus", rgba(colors().text_dim))),
+            )
+            .child(
+                btn("window-maximize", t("最大化", "Maximize"))
+                    .hover(|style| style.bg(rgba(colors().glass_hover)))
+                    .on_click(cx.listener(|_, _, window, _| window.zoom_window()))
+                    .child(
+                        div()
+                            .size(px(9.))
+                            .border_1()
+                            .border_color(rgba(colors().text_dim))
+                            .rounded(px(1.5)),
+                    ),
+            )
+            .child(
+                btn("window-close", t("关闭", "Close"))
+                    .hover(|style| style.bg(rgba(0xe81123cc)))
+                    .on_click(cx.listener(|_, _, window, cx| crate::close_window(window, cx)))
+                    .child(icon("x", rgba(colors().text_dim))),
             )
     }
 

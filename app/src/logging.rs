@@ -90,7 +90,10 @@ pub fn init() {
     builder.init();
     // In a pool of its own: nothing has made one this early, and asking
     // Foundation for the macOS version leaves objects to release.
+    #[cfg(target_os = "macos")]
     let system = objc2::rc::autoreleasepool(|_| system());
+    #[cfg(not(target_os = "macos"))]
+    let system = system();
     log::info!("{}", launch_line(&system));
     let waiting = EARLY
         .lock()
@@ -179,6 +182,7 @@ fn append(path: &Path) -> io::Result<File> {
 const LOWEST_FD: std::os::fd::RawFd = 10;
 
 /// The same open file, on a descriptor nothing else lays claim to.
+#[cfg(unix)]
 fn out_of_the_way(file: File) -> io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     if file.as_raw_fd() >= LOWEST_FD {
@@ -193,6 +197,11 @@ fn out_of_the_way(file: File) -> io::Result<File> {
             fd => Ok(File::from_raw_fd(fd)),
         }
     }
+}
+
+#[cfg(not(unix))]
+fn out_of_the_way(file: File) -> io::Result<File> {
+    Ok(file)
 }
 
 impl Write for LogFile {
@@ -217,6 +226,7 @@ impl Write for LogFile {
     }
 }
 
+#[cfg(target_os = "macos")]
 mod platform {
     use std::ffi::{c_void, CStr};
 
@@ -252,6 +262,31 @@ mod platform {
             (&mut translated as *mut libc::c_int).cast(),
             &mut size,
         ) && translated == 1
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    pub fn cpu() -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+            for line in info.lines() {
+                if let Some(rest) = line.strip_prefix("model name") {
+                    if let Some((_, value)) = rest.split_once(':') {
+                        let name = value.trim();
+                        if !name.is_empty() {
+                            return Some(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn under_rosetta() -> bool {
+        false
     }
 }
 

@@ -5,6 +5,7 @@
 //! This only works from a signed app in /Applications. An unsigned or moved
 //! build is refused, and the error is shown to the user.
 
+#[cfg(target_os = "macos")]
 mod native {
     use objc2::{
         msg_send,
@@ -62,6 +63,17 @@ mod native {
             })
         };
         Err(message.unwrap_or_else(|| "macOS refused.".into()))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod native {
+    pub fn is_on() -> bool {
+        false
+    }
+
+    pub fn set(_on: bool) -> Result<(), String> {
+        Err("Login items are not supported on this platform.".into())
     }
 }
 

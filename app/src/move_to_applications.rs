@@ -10,9 +10,7 @@
 //! again from there. Dev and ad-hoc builds run from wherever they are built.
 
 use std::{
-    ffi::CString,
     io,
-    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     process::Command,
     sync::OnceLock,
@@ -308,12 +306,19 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn is_writable(folder: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
     let Ok(path) = CString::new(folder.as_os_str().as_bytes()) else {
         return false;
     };
     // SAFETY: a C string that outlives the call.
     unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_writable(_folder: &Path) -> bool {
+    false
 }
 
 /// Whether any process runs from inside `bundle`: the app, or its helpers.
@@ -370,6 +375,7 @@ pub fn open_when_gone(bundle: &Path) -> io::Result<()> {
         .map(drop)
 }
 
+#[cfg(target_os = "macos")]
 mod platform {
     use std::{ffi::CString, os::unix::ffi::OsStrExt as _, path::Path};
 
@@ -385,6 +391,15 @@ mod platform {
             libc::statfs(path.as_ptr(), &mut stats) == 0
                 && stats.f_flags & libc::MNT_RDONLY as u32 != 0
         }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use std::path::Path;
+
+    pub fn is_read_only(_path: &Path) -> bool {
+        false
     }
 }
 

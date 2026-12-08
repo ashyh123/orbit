@@ -292,6 +292,7 @@ fn send(event: &str, properties: Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 mod platform {
     use objc2::{
         msg_send,
@@ -345,6 +346,28 @@ mod platform {
             }
         };
         read().unwrap_or_default()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    pub fn disabled_by_default() -> bool {
+        false
+    }
+
+    pub fn os_version() -> String {
+        #[cfg(target_os = "linux")]
+        if let Ok(os_release) = std::fs::read_to_string("/etc/os-release") {
+            for line in os_release.lines() {
+                if let Some(val) = line.strip_prefix("VERSION_ID=") {
+                    let trimmed = val.trim_matches('"').trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+        std::env::consts::OS.to_string()
     }
 }
 

@@ -1,5 +1,6 @@
 //! Being the Mac's default browser.
 
+#[cfg(target_os = "macos")]
 mod native {
     use std::ffi::CString;
 
@@ -56,6 +57,28 @@ mod native {
                 order == 0
             }
         })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod native {
+    pub fn is_default() -> bool {
+        std::process::Command::new("xdg-settings")
+            .args(["get", "default-web-browser"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| {
+                let desktop = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                desktop.contains("orbit") || desktop.contains("sedna")
+            })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+mod native {
+    pub fn is_default() -> bool {
+        false
     }
 }
 

@@ -16,6 +16,7 @@ fn spellcheck_language(preferred: &str) -> Option<String> {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn system_language() -> Option<String> {
     use objc2::{class, msg_send, runtime::AnyObject};
     use std::ffi::{c_char, CStr};
@@ -28,6 +29,16 @@ fn system_language() -> Option<String> {
         let text: *const c_char = msg_send![first.as_ref()?, UTF8String];
         (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_language() -> Option<String> {
+    std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_MESSAGES"))
+        .or_else(|_| std::env::var("LANG"))
+        .ok()
+        .map(|raw| raw.split('.').next().unwrap_or(&raw).to_string())
+        .filter(|lang| !lang.is_empty() && lang != "C" && lang != "POSIX")
 }
 
 /// For `RuntimeOptions::spellcheck_languages`.

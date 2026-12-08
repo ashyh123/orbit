@@ -21,6 +21,7 @@ pub fn app_for_url(url: &str) -> Option<String> {
     platform::app_for_url(url)
 }
 
+#[cfg(target_os = "macos")]
 mod platform {
     use std::{
         ffi::{c_char, c_void, CStr, CString},
@@ -99,5 +100,38 @@ mod platform {
             let name = CStr::from_ptr(name).to_string_lossy();
             Some(name.trim_end_matches(".app").to_string())
         }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use std::ffi::CStr;
+
+    pub fn set_default_handler(_scheme: &CStr) -> Result<(), i32> {
+        #[cfg(target_os = "linux")]
+        {
+            let ok = std::process::Command::new("xdg-settings")
+                .args(["set", "default-web-browser", "orbit-browser.desktop"])
+                .status()
+                .is_ok_and(|status| status.success());
+            if ok {
+                Ok(())
+            } else {
+                Err(-1)
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "ms-settings:defaultapps"])
+                .spawn();
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        Err(-1)
+    }
+
+    pub fn app_for_url(_url: &str) -> Option<String> {
+        None
     }
 }

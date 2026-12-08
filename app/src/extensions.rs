@@ -1859,6 +1859,7 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symbolic_link_is_refused() {
         let dir = scratch("link");
@@ -1998,6 +1999,7 @@ mod tests {
         assert!(!is_installed_folder(root, Path::new("/etc")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn something_that_is_not_a_file_is_refused() {
         let dir = scratch("fifo");

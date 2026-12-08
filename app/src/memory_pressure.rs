@@ -70,6 +70,7 @@ impl RateLimiter {
     }
 }
 
+#[cfg(target_os = "macos")]
 mod macos {
     use std::{ffi::c_void, ptr, sync::Mutex, time::Instant};
 
@@ -181,7 +182,10 @@ mod macos {
 }
 
 pub fn start(cx: &mut App) {
+    #[cfg(target_os = "macos")]
     macos::start(cx);
+    #[cfg(not(target_os = "macos"))]
+    let _ = cx;
 }
 
 #[cfg(test)]
