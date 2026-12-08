@@ -9,7 +9,7 @@ const orbit = (() => {
   const LANG_KEY = 'orbit-ui-lang';
   const normalize = (value) => (value === 'en' || value === 'en-US' ? 'en' : 'zh-CN');
   const injected = '{{ui_language}}';
-  const initial = injected.startsWith('{{')
+  const initial = injected.startsWith('{' + '{')
     ? document.documentElement.lang || 'zh-CN'
     : injected;
   let lang = normalize(localStorage.getItem(LANG_KEY) || initial);
