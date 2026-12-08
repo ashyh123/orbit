@@ -50,9 +50,26 @@ from agent_harness_pkg import (  # noqa: E402
 )
 
 
+ROOT = SCRIPTS_DIR.parent
+
+
+def default_bundle_binary() -> pathlib.Path:
+    if sys.platform == "darwin":
+        return ROOT / "target/bundle/orbit-browser.app/Contents/MacOS/orbit-browser"
+    if sys.platform == "win32":
+        return ROOT / "target/bundle/orbit-browser/orbit-browser.exe"
+    return ROOT / "target/bundle/orbit-browser/orbit-browser"
+
+
+def default_bundle_path() -> pathlib.Path:
+    if sys.platform == "darwin":
+        return DEFAULT_BUNDLE
+    return default_bundle_binary()
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Orbit Agent E2E verification harness")
-    parser.add_argument("--bundle", type=pathlib.Path, default=DEFAULT_BUNDLE)
+    parser.add_argument("--bundle", type=pathlib.Path, default=default_bundle_path())
     parser.add_argument("--out", type=str, default=None)
     parser.add_argument("--keep-scratch", action="store_true")
     parser.add_argument("--verbose", action="store_true")
@@ -87,6 +104,8 @@ __all__ = [
     "analyze_jpeg_header",
     "analyze_png_rgb",
     "compare_benchmarks",
+    "default_bundle_binary",
+    "default_bundle_path",
     "default_seed_files",
     "ensure_tab",
     "find_ref",

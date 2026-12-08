@@ -2074,10 +2074,31 @@ def tail(path, lines=40):
     return "\n".join(text.splitlines()[-lines:]) or f"({path} is empty)"
 
 
+def default_bundle_binary():
+    if sys.platform == "darwin":
+        return ROOT / "target/bundle/orbit-browser.app/Contents/MacOS/orbit-browser"
+    if sys.platform == "win32":
+        return ROOT / "target/bundle/orbit-browser/orbit-browser.exe"
+    return ROOT / "target/bundle/orbit-browser/orbit-browser"
+
+
+def default_bundle_path():
+    if sys.platform == "darwin":
+        return ROOT / "target/bundle/orbit-browser.app"
+    return default_bundle_binary()
+
+
 def bundle_executable(bundle):
-    with open(bundle / "Contents/Info.plist", "rb") as file:
-        name = plistlib.load(file)["CFBundleExecutable"]
-    return bundle / "Contents/MacOS" / name
+    if bundle.is_file():
+        return bundle
+    info_plist = bundle / "Contents/Info.plist"
+    if info_plist.is_file():
+        with open(info_plist, "rb") as file:
+            name = plistlib.load(file)["CFBundleExecutable"]
+        return bundle / "Contents/MacOS" / name
+    if sys.platform == "win32":
+        return bundle / "orbit-browser.exe"
+    return bundle / "orbit-browser"
 
 
 def end_group(process, how):
@@ -2288,8 +2309,8 @@ def parse_arguments(argv):
     parser.add_argument(
         "--bundle",
         type=pathlib.Path,
-        default=ROOT / "target/bundle/orbit-browser.app",
-        help="the .app to test (default: the dev bundle)",
+        default=default_bundle_path(),
+        help="the bundle or binary to test (default: the dev bundle)",
     )
     parser.add_argument(
         "--out",

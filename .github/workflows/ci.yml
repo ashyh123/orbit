@@ -221,4 +221,172 @@ jobs:
           path: .cef
           key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
 
+  linux:
+    name: Linux Check & Build
+    needs: [changes, fmt, python-tests]
+    if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' && needs.fmt.result != 'failure' && needs.python-tests.result != 'failure' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CEF_PATH: ${{ github.workspace }}/.cef
+      CARGO_PROFILE_DEV_OPT_LEVEL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GPUI and CEF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libnss3-dev \
+            libnspr4-dev \
+            libatk1.0-dev \
+            libatk-bridge2.0-dev \
+            libcups2-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libgtk-3-dev \
+            libpango1.0-dev \
+            libxcomposite-dev \
+            libxdamage-dev \
+            libxfixes-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            libasound2-dev
+
+      - name: Cache vendored Zed
+        id: cache-zed
+        uses: actions/cache@v4
+        with:
+          path: vendor/zed
+          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
+
+      - name: Vendor gpui
+        if: steps.cache-zed.outputs.cache-hit != 'true'
+        run: bash scripts/vendor-gpui.sh
+
+      - name: Extract CEF version from Cargo.lock
+        id: cef-ver
+        run: |
+          version=$(awk '/^name = "cef"$/{getline; gsub(/.*= "|"$/, ""); print; exit}' Cargo.lock)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore CEF distribution cache
+        id: cache-cef
+        uses: actions/cache/restore@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-ci-v1
+          cache-on-failure: true
+
+      - run: rustup component add clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+      - name: Build workspace binaries
+        run: cargo build --workspace --bins
+
+      - name: Build the Linux flat bundle
+        run: ./target/debug/xtask bundle --no-build
+
+      - name: Save CEF distribution cache
+        if: always() && steps.cache-cef.outputs.cache-hit != 'true' && hashFiles('.cef/**') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+
+  windows:
+    name: Windows Check & Build
+    needs: [changes, fmt, python-tests]
+    if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' && needs.fmt.result != 'failure' && needs.python-tests.result != 'failure' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      CEF_PATH: ${{ github.workspace }}/.cef
+      CARGO_PROFILE_DEV_OPT_LEVEL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure ninja and cmake are installed
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            choco install ninja -y --no-progress
+          fi
+          if ! command -v cmake >/dev/null 2>&1; then
+            choco install cmake -y --no-progress
+          fi
+
+      - name: Cache vendored Zed
+        id: cache-zed
+        uses: actions/cache@v4
+        with:
+          path: vendor/zed
+          key: zed-${{ hashFiles('scripts/vendor-gpui.sh', 'patches/gpui-*.patch') }}
+
+      - name: Vendor gpui
+        if: steps.cache-zed.outputs.cache-hit != 'true'
+        run: bash scripts/vendor-gpui.sh
+
+      - name: Extract CEF version from Cargo.lock
+        id: cef-ver
+        run: |
+          version=$(awk '/^name = "cef"$/{getline; gsub(/.*= "|"$/, ""); print; exit}' Cargo.lock)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore CEF distribution cache
+        id: cache-cef
+        uses: actions/cache/restore@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-ci-v1
+          cache-on-failure: true
+
+      - run: rustup component add clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+      - name: Build workspace binaries
+        run: cargo build --workspace --bins
+
+      - name: Build the Windows flat bundle
+        run: ./target/debug/xtask.exe bundle --no-build
+
+      - name: Save CEF distribution cache
+        if: always() && steps.cache-cef.outputs.cache-hit != 'true' && hashFiles('.cef/**') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ steps.cef-ver.outputs.version }}
+
   # Release Thin-LTO build runs in nightly.yml to avoid doubling macOS runner contention on every main push.

@@ -6,40 +6,72 @@
 //! start. Everything here runs on a Mac; docs/release.md says how it fits
 //! together.
 
+#[cfg(target_os = "macos")]
 mod bundle;
+mod bundle_linux;
+mod bundle_windows;
+#[cfg(target_os = "macos")]
 mod cef_kind;
+#[cfg(target_os = "macos")]
 mod cmd;
+#[cfg(target_os = "macos")]
 mod dmg;
+#[cfg(target_os = "macos")]
 mod dsym;
+#[cfg(target_os = "macos")]
 mod icon;
+#[cfg(target_os = "macos")]
 mod info_plist;
+#[cfg(target_os = "macos")]
 mod install;
+#[cfg(target_os = "macos")]
 mod notarize;
+#[cfg(target_os = "macos")]
 mod notices;
+#[cfg(target_os = "macos")]
 mod provisioning;
+#[cfg(target_os = "macos")]
 mod publish;
+#[cfg(target_os = "macos")]
 mod releases;
+#[cfg(target_os = "macos")]
 mod sign;
+#[cfg(target_os = "macos")]
 mod sparkle;
+#[cfg(target_os = "macos")]
 mod telemetry;
+#[cfg(target_os = "macos")]
 mod updates;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context};
+use anyhow::bail;
+#[cfg(target_os = "macos")]
+use anyhow::Context;
 
+#[cfg(target_os = "macos")]
 use bundle::Profile;
+#[cfg(target_os = "macos")]
 use sign::Signer;
+
+#[cfg(target_os = "macos")]
+const ALLOW_STOCK_FLAG: &str = cef_kind::ALLOW_STOCK_FLAG;
+#[cfg(not(target_os = "macos"))]
+const ALLOW_STOCK_FLAG: &str = "--allow-stock-cef";
 
 /// The executable, which CEF also derives the helper names from.
 pub const EXECUTABLE: &str = "orbit-browser";
 pub const HELPER: &str = "orbit-browser_helper";
 /// `sedna`, which agents run to reach the browser (`crates/orbit-agent`). It
-/// sits beside the main executable, in `Contents/MacOS`.
+/// sits beside the main executable, in `Contents/MacOS` on macOS or the
+/// flat bundle directory on Linux and Windows.
 pub const AGENT_CLI: &str = "sedna";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const APP_NAME: &str = "Sedna";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const IDENTIFIER: &str = "io.github.ashyh123.sedna";
 /// The workspace version, which the app shares.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
@@ -105,11 +137,11 @@ fn parse(args: &[String]) -> anyhow::Result<Task> {
             })
         }
         "release" => {
-            allow_flags(&["--signed", cef_kind::ALLOW_STOCK_FLAG])?;
+            allow_flags(&["--signed", ALLOW_STOCK_FLAG])?;
             no_path()?;
             Ok(Task::Release {
                 signed: flags.contains(&"--signed"),
-                allow_stock_cef: flags.contains(&cef_kind::ALLOW_STOCK_FLAG),
+                allow_stock_cef: flags.contains(&ALLOW_STOCK_FLAG),
             })
         }
         "sign" => {
@@ -158,6 +190,7 @@ fn target_dir() -> PathBuf {
         .unwrap_or_else(|| workspace_root().join("target"))
 }
 
+#[cfg(target_os = "macos")]
 fn existing_app(app: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     let app = app.unwrap_or_else(|| Profile::Release.app_path(&target_dir()));
     if !app.join("Contents/Info.plist").is_file() {
@@ -171,6 +204,7 @@ fn existing_app(app: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 
 /// The checked provisioning profile, for a Developer ID signature when
 /// `ORBIT_PROVISIONING_PROFILE` names one. Without it nothing changes.
+#[cfg(target_os = "macos")]
 fn provisioning_for(
     signer: &Signer,
     env: &impl Fn(&str) -> Option<String>,
@@ -192,6 +226,7 @@ fn provisioning_for(
     Ok(profile)
 }
 
+#[cfg(target_os = "macos")]
 fn sign_bundle(
     app: &Path,
     signer: &Signer,
@@ -202,6 +237,7 @@ fn sign_bundle(
 }
 
 /// Builds and signs a release bundle, and returns where it is.
+#[cfg(target_os = "macos")]
 fn release(
     signed: bool,
     allow_stock_cef: bool,
@@ -217,59 +253,115 @@ fn release(
 }
 
 fn main() -> anyhow::Result<()> {
-    if !cfg!(target_os = "macos") {
-        eprintln!("bundling is only needed on macOS");
-        return Ok(());
-    }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     let target = target_dir();
-    match parse(&args)? {
-        Task::Bundle { no_build } => {
-            let app = bundle::assemble(Profile::Dev, false, false, no_build, &target)?;
-            println!("{}", app.display());
+
+    #[cfg(target_os = "macos")]
+    {
+        let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        match parse(&args)? {
+            Task::Bundle { no_build } => {
+                let app = bundle::assemble(Profile::Dev, false, false, no_build, &target)?;
+                println!("{}", app.display());
+            }
+            Task::Release {
+                signed,
+                allow_stock_cef,
+            } => {
+                let app = release(signed, allow_stock_cef, &env, &target)?;
+                println!("{}", app.display());
+            }
+            Task::Sign { ad_hoc, app } => {
+                let signer = sign::signer(ad_hoc, env(sign::IDENTITY_VAR))?;
+                let profile = provisioning_for(&signer, &env)?;
+                let app = existing_app(app)?;
+                info_plist::check_signature_kind(&app, !ad_hoc)?;
+                sign_bundle(&app, &signer, profile.as_ref())?;
+            }
+            Task::Notarize { app } => {
+                let credentials = notarize::credentials(env)?;
+                let Signer::DeveloperId(identity) = sign::signer(false, env(sign::IDENTITY_VAR))?
+                else {
+                    bail!("the disk image needs a Developer ID signature");
+                };
+                let app = existing_app(app)?;
+                info_plist::check_signature_kind(&app, true)?;
+                let scratch = target.join("release-bundle");
+                let out = target.join("updates");
+                let archive = notarize::notarize(&app, &credentials, &scratch, &out)?;
+                println!("{}", archive.display());
+                let image = dmg::build(&app, &identity, &credentials, &scratch, &out)?;
+                println!("{}", image.display());
+            }
+            Task::Publish {
+                skip_smoke,
+                offline,
+            } => publish::publish(skip_smoke, offline, &env, &target)?,
+            Task::Install { app } => {
+                let installed = install::install(&existing_app(app)?)
+                    .context("could not install the bundle")?;
+                println!("{}", installed.display());
+            }
+            Task::Sparkle => println!("{}", sparkle::fetch(&target)?.join("bin").display()),
         }
-        Task::Release {
-            signed,
-            allow_stock_cef,
-        } => {
-            let app = release(signed, allow_stock_cef, &env, &target)?;
-            println!("{}", app.display());
-        }
-        Task::Sign { ad_hoc, app } => {
-            let signer = sign::signer(ad_hoc, env(sign::IDENTITY_VAR))?;
-            let profile = provisioning_for(&signer, &env)?;
-            let app = existing_app(app)?;
-            info_plist::check_signature_kind(&app, !ad_hoc)?;
-            sign_bundle(&app, &signer, profile.as_ref())?;
-        }
-        Task::Notarize { app } => {
-            let credentials = notarize::credentials(env)?;
-            let Signer::DeveloperId(identity) = sign::signer(false, env(sign::IDENTITY_VAR))?
-            else {
-                bail!("the disk image needs a Developer ID signature");
-            };
-            let app = existing_app(app)?;
-            info_plist::check_signature_kind(&app, true)?;
-            let scratch = target.join("release-bundle");
-            let out = target.join("updates");
-            let archive = notarize::notarize(&app, &credentials, &scratch, &out)?;
-            println!("{}", archive.display());
-            let image = dmg::build(&app, &identity, &credentials, &scratch, &out)?;
-            println!("{}", image.display());
-        }
-        Task::Publish {
-            skip_smoke,
-            offline,
-        } => publish::publish(skip_smoke, offline, &env, &target)?,
-        Task::Install { app } => {
-            let installed =
-                install::install(&existing_app(app)?).context("could not install the bundle")?;
-            println!("{}", installed.display());
-        }
-        Task::Sparkle => println!("{}", sparkle::fetch(&target)?.join("bin").display()),
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(target_os = "linux")]
+    {
+        match parse(&args)? {
+            Task::Bundle { no_build } => {
+                let out = bundle_linux::assemble(false, no_build, &target)?;
+                println!("{}", out.display());
+            }
+            Task::Release { signed, .. } => {
+                if signed {
+                    bail!("`xtask release --signed` is only supported on macOS");
+                }
+                let out = bundle_linux::assemble(true, false, &target)?;
+                println!("{}", out.display());
+            }
+            Task::Sign { .. }
+            | Task::Notarize { .. }
+            | Task::Publish { .. }
+            | Task::Install { .. }
+            | Task::Sparkle => {
+                bail!("macOS-only subcommands (sign, notarize, publish, install, sparkle) are not supported on Linux");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        match parse(&args)? {
+            Task::Bundle { no_build } => {
+                let out = bundle_windows::assemble(false, no_build, &target)?;
+                println!("{}", out.display());
+            }
+            Task::Release { signed, .. } => {
+                if signed {
+                    bail!("`xtask release --signed` is only supported on macOS");
+                }
+                let out = bundle_windows::assemble(true, false, &target)?;
+                println!("{}", out.display());
+            }
+            Task::Sign { .. }
+            | Task::Notarize { .. }
+            | Task::Publish { .. }
+            | Task::Install { .. }
+            | Task::Sparkle => {
+                bail!("macOS-only subcommands (sign, notarize, publish, install, sparkle) are not supported on Windows");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (args, target);
+        bail!("unsupported target OS for xtask");
+    }
 }
 
 /// An empty folder for a test, under the target directory.
