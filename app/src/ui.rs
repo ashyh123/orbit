@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::{
     downloads::Item as DownloadItem,
-    style::{colors, icon, pill_active_bg, rail_bg, ring_active},
+    style::{colors, icon, pill_active_bg, ring_active},
 };
 
 /// A centered flex container (`flex().items_center().justify_center()`).
@@ -30,26 +30,6 @@ pub fn status_dot(size_px: f32, color: u32) -> Div {
         .rounded_full()
         .flex_shrink_0()
         .bg(rgba(color))
-}
-
-/// A compact numeric pill badge for tabs and section headers.
-pub fn count_badge(count: usize) -> Div {
-    div()
-        .px(px(5.))
-        .h(px(15.))
-        .min_w(px(16.))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(rgba(colors().glass))
-        .border_1()
-        .border_color(rgba(colors().stroke))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(10.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgba(colors().text_dim))
-        .child(SharedString::from(format!("{count}")))
 }
 
 /// A square icon button with hover/active glass states when `enabled`.
@@ -77,26 +57,6 @@ pub fn icon_btn(
     } else {
         base.opacity(0.4)
     }
-}
-
-/// A rounded-full pill button with glass surface and ring highlight on hover.
-pub fn pill_btn(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .rounded_full()
-        .bg(rgba(colors().glass))
-        .border_1()
-        .border_color(rgba(colors().stroke))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .hover(|s| {
-            s.bg(rgba(colors().glass_hover))
-                .border_color(rgba(ring_active()))
-        })
-        .active(|s| s.bg(rgba(colors().glass_active)))
 }
 
 /// A compact chip button with active/enabled states.
@@ -141,18 +101,6 @@ pub fn chip_btn(
     } else {
         base.opacity(0.5)
     }
-}
-
-/// A card section container with rail background and hairline border.
-pub fn section_card() -> Div {
-    div()
-        .p(px(8.))
-        .rounded(px(10.))
-        .bg(rgba(rail_bg()))
-        .border_1()
-        .border_color(rgba(colors().stroke))
-        .flex()
-        .flex_col()
 }
 
 /// Shared download row used by both the sidebar (`downloads_ui`) and Hub.
