@@ -24,6 +24,7 @@ mod downloads;
 mod extensions;
 mod feedback;
 mod history;
+pub(crate) mod i18n;
 mod keychain;
 mod link_drop;
 mod logging;
@@ -696,12 +697,17 @@ fn main() {
         download_dir: dev::var_os("ORBIT_DOWNLOAD_DIR")
             .map(Into::into)
             .or_else(|| chosen.downloads_dir.clone()),
+        locale: Some(chosen.ui_language.cef_locale().into()),
         spellcheck_languages: if chosen.languages.is_empty() {
             spelling::languages()
         } else {
             chosen.languages.clone()
         },
-        accept_languages: chosen.languages.clone(),
+        accept_languages: if chosen.languages.is_empty() {
+            chosen.ui_language.default_accept_languages()
+        } else {
+            chosen.languages.clone()
+        },
         // `open -a … --args --remote-debugging-port=…` or `--load-extension`
         // would otherwise reach Chromium, and with it every session in the
         // profile. The engine's own switches still go through.

@@ -162,6 +162,11 @@ impl Runtime {
             settings.root_cache_path = cache.to_string_lossy().as_ref().into();
             settings.cache_path = cache.to_string_lossy().as_ref().into();
         }
+        if let Some(locale) = &self.0.options.locale {
+            if !locale.is_empty() {
+                settings.locale = locale.as_str().into();
+            }
+        }
         if !self.0.options.accept_languages.is_empty() {
             let languages = self.0.options.accept_languages.join(",");
             settings.accept_language_list = languages.as_str().into();

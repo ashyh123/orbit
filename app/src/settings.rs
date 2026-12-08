@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{
+    i18n::UiLanguage,
     routes::{routes_from, routes_json, LinkRoute},
     url::{is_search_template, Keyword, SearchEngine},
 };
@@ -85,6 +86,8 @@ pub struct Settings {
     pub onboarded: bool,
     /// Which of [`crate::app_icon::ICONS`] the Dock shows.
     pub app_icon: String,
+    /// Interface language (`zh-CN` default, or `en`).
+    pub ui_language: UiLanguage,
     /// Whether anonymous usage counts may be sent (see `telemetry`). `None`
     /// until the person has answered, and nothing is sent until then.
     pub usage_counts: Option<bool>,
@@ -118,6 +121,7 @@ impl Default for Settings {
             route_in_app_links: false,
             onboarded: false,
             app_icon: crate::app_icon::DEFAULT.into(),
+            ui_language: UiLanguage::ZhCn,
             usage_counts: None,
         }
     }
@@ -273,6 +277,9 @@ impl Settings {
         if let Some(icon) = value["app_icon"].as_str().and_then(crate::app_icon::find) {
             settings.app_icon = icon.id.to_string();
         }
+        if let Some(lang) = value["ui_language"].as_str().and_then(UiLanguage::parse) {
+            settings.ui_language = lang;
+        }
         settings.usage_counts = value["usage_counts"].as_bool();
         settings
     }
@@ -282,6 +289,7 @@ impl Settings {
         let contract_fields = json!({
             "suggestions": self.suggestions,
             "onboarded": self.onboarded,
+            "ui_language": self.ui_language.code(),
             "link_routes": routes_json(&self.link_routes),
         });
         if let (Some(dst), Some(src)) = (obj.as_object_mut(), contract_fields.as_object()) {
@@ -359,6 +367,12 @@ impl Settings {
                 let icon = value.as_str().and_then(crate::app_icon::find);
                 next.app_icon = icon.ok_or_else(invalid)?.id.to_string();
             }
+            "ui_language" => {
+                next.ui_language = value
+                    .as_str()
+                    .and_then(UiLanguage::parse)
+                    .ok_or_else(invalid)?;
+            }
             "link_routes" => {
                 next.link_routes = routes_from(value)
                     .ok_or("A site is an address like github.com or github.com/acme")?;
@@ -402,6 +416,10 @@ pub fn choices() -> Value {
     json!({
         "engines": engines,
         "app_icons": icons,
+        "uiLanguages": [
+            { "id": "zh-CN", "name": "简体中文" },
+            { "id": "en", "name": "English" }
+        ],
         "today_archive_hours": TODAY_ARCHIVE_CHOICES,
         "tab_sleep_minutes": TAB_SLEEP_CHOICES,
         "space_sleep_minutes": SPACE_SLEEP_CHOICES,
@@ -447,6 +465,7 @@ pub fn current() -> Arc<Settings> {
         return settings;
     }
     let settings = Arc::new(path().map_or_else(Settings::default, |path| read_from(&path)));
+    crate::i18n::set(settings.ui_language);
     if let Ok(mut current) = CURRENT.write() {
         *current = Some(settings.clone());
     }
@@ -455,6 +474,7 @@ pub fn current() -> Arc<Settings> {
 
 /// Puts settings in force and saves them.
 pub fn set(settings: Settings) {
+    crate::i18n::set(settings.ui_language);
     gpui_cef::set_adblock_allowlist(settings.adblock_allowlist.iter().cloned());
     if let Some(path) = path() {
         if let Err(error) = write_to(&path, &settings) {
@@ -546,6 +566,7 @@ mod tests {
             route_in_app_links: true,
             onboarded: true,
             app_icon: "cyber".into(),
+            ui_language: UiLanguage::En,
             usage_counts: Some(false),
         };
         write_to(&path, &settings).unwrap();
@@ -885,5 +906,29 @@ mod tests {
         assert!(defaults
             .with_change("route_in_app_links", &json!("yes"))
             .is_err());
+    }
+
+    #[test]
+    fn ui_language_defaults_to_zh_cn_and_roundtrips() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.ui_language, UiLanguage::ZhCn);
+        assert_eq!(defaults.to_json()["ui_language"], json!("zh-CN"));
+
+        let parsed_empty = Settings::from_json(&json!({}));
+        assert_eq!(parsed_empty.ui_language, UiLanguage::ZhCn);
+
+        let english = defaults.with_change("ui_language", &json!("en")).unwrap();
+        assert_eq!(english.ui_language, UiLanguage::En);
+        assert_eq!(english.to_json()["ui_language"], json!("en"));
+        assert_eq!(
+            Settings::from_json(&english.to_json()).ui_language,
+            UiLanguage::En
+        );
+
+        let back = english.with_change("ui_language", &json!("zh-CN")).unwrap();
+        assert_eq!(back.ui_language, UiLanguage::ZhCn);
+
+        assert!(defaults.with_change("ui_language", &json!("ja")).is_err());
+        assert!(defaults.with_change("ui_language", &json!(123)).is_err());
     }
 }

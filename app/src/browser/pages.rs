@@ -293,6 +293,11 @@ fn on_page_request(request: &Value, cx: &mut App) {
     let page = request["page"].as_str().unwrap_or_default();
     let action = request["action"].as_str().unwrap_or_default();
     match (page, action) {
+        (_, "lang") => post(
+            "*",
+            json!({ "action": "language", "lang": crate::i18n::code() }),
+            cx,
+        ),
         ("settings", "load") => send_settings(None, cx),
         ("settings", "set") => change_setting(request, cx),
         ("settings", "agent-cli-install") => {
@@ -613,6 +618,21 @@ fn change_setting(request: &Value, cx: &mut App) {
             }
             if key == "adblock" {
                 apply_global_adblock(cx);
+            }
+            if key == "ui_language" {
+                let closed = front_window(cx)
+                    .and_then(|window| window.read(cx).ok())
+                    .map(|window| window.recently_closed())
+                    .unwrap_or_default();
+                cx.set_menus(crate::actions::menus(&closed));
+                cx.set_dock_menu(crate::actions::dock_menu());
+                cx.refresh_windows();
+                let _ = crate::extensions::write_core();
+                post(
+                    "*",
+                    json!({ "action": "language", "lang": crate::i18n::code() }),
+                    cx,
+                );
             }
             send_settings(None, cx);
         }

@@ -146,6 +146,8 @@ fn entries(signed: bool, updates: Option<&UpdateConfig>) -> Vec<(String, Value)>
         .map(|(key, text)| ((*key).into(), (*text).into()))
         .collect();
     entries.push((SIGNED_BUILD_KEY.into(), signed.into()));
+    entries.push(("CFBundleDevelopmentRegion".into(), "zh_CN".into()));
+    entries.push(("CFBundleLocalizations".into(), strings(&["zh_CN", "en"])));
     entries.push(("CFBundleURLTypes".into(), url_types()));
     entries.push(("CFBundleDocumentTypes".into(), document_types()));
     entries.push((

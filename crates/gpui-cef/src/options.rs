@@ -32,6 +32,8 @@ pub struct RuntimeOptions {
     pub keychain_item: Option<(String, String)>,
     /// Where downloads go. `None` means `~/Downloads`.
     pub download_dir: Option<std::path::PathBuf>,
+    /// UI locale passed to CEF (for Chromium built-in dialogs/strings).
+    pub locale: Option<String>,
     /// Languages to spell check, like `en-US`. Empty leaves it to Chromium.
     pub spellcheck_languages: Vec<String>,
     /// Languages to ask websites for, most preferred first. Empty leaves it to
@@ -65,6 +67,7 @@ impl Default for RuntimeOptions {
             use_keychain: false,
             keychain_item: None,
             download_dir: None,
+            locale: None,
             spellcheck_languages: Vec::new(),
             accept_languages: Vec::new(),
             ignore_command_line: false,
