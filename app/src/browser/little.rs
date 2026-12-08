@@ -27,6 +27,7 @@ use super::{
 };
 use crate::{
     actions::*,
+    i18n::t,
     session::{Placement, SavedLittle, SavedTab},
     style::*,
     url::display_host,
@@ -364,9 +365,15 @@ impl BrowserWindow {
         crate::prefs::set_little_links(little);
         self.show_toast(
             if little {
-                "Links from other apps open in a little window"
+                t(
+                    "来自其他应用的链接将在小窗口中打开",
+                    "Links from other apps open in a little window",
+                )
             } else {
-                "Links from other apps open in a tab"
+                t(
+                    "来自其他应用的链接将在标签页中打开",
+                    "Links from other apps open in a tab",
+                )
             },
             cx,
         );
@@ -768,8 +775,8 @@ impl Render for LittleWindow {
             .on_click(cx.listener(|this, _, window, cx| this.move_to_tab(None, window, cx)))
             .child(icon("external-link", rgba(colors().text_dim)))
             .child(match self.torn {
-                Some(_) => "Back to Tabs",
-                None => "Open as Tab",
+                Some(_) => t("放回标签页", "Back to Tabs"),
+                None => t("在标签页中打开", "Open as Tab"),
             });
         let bar = div()
             .flex()

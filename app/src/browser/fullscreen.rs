@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use gpui::{prelude::*, AnyElement, Context, Task, Window};
 
 use super::{notice, BrowserWindow};
-use crate::url::display_host;
+use crate::{
+    i18n::{t, tf},
+    url::display_host,
+};
 
 /// How often to look at whether the window is still fullscreen. gpui has no
 /// event for it, and it is not settled at the last resize it sees.
@@ -47,8 +50,8 @@ fn whose(url: &str) -> String {
     };
     match scheme.as_deref() {
         _ if !host.is_empty() => host,
-        Some("file") => "A file on this Mac".into(),
-        _ => "This page".into(),
+        Some("file") => t("此 Mac 上的文件", "A file on this Mac").into(),
+        _ => t("此页面", "This page").into(),
     }
 }
 
@@ -166,8 +169,11 @@ impl BrowserWindow {
                 "fullscreen-notice",
                 "world",
                 notice::text(
-                    format!("{who} is full screen"),
-                    Some("Press Esc to exit".into()),
+                    tf(
+                        || format!("{who} 已进入全屏"),
+                        || format!("{who} is full screen"),
+                    ),
+                    Some(t("按 Esc 退出", "Press Esc to exit").into()),
                 ),
                 Vec::new(),
             )
@@ -250,17 +256,23 @@ mod tests {
 
     #[test]
     fn the_notice_names_the_site_as_the_address_does() {
-        assert_eq!(whose("https://www.youtube.com/watch?v=1"), "youtube.com");
-        assert_eq!(
-            whose("https://accounts.google.com.evil.tld/login"),
-            "accounts.google.com.evil.tld"
-        );
-        assert_eq!(whose("https://bank.com@evil.tld/"), "evil.tld");
-        assert_eq!(whose("blob:https://evil.tld/1234"), "evil.tld");
-        assert_eq!(whose("file:///Users/a/movie.html"), "A file on this Mac");
-        assert_eq!(whose("about:blank"), "This page");
-        assert_eq!(whose("data:text/html,<h1>Hi"), "This page");
-        assert_eq!(whose(""), "This page");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(whose("https://www.youtube.com/watch?v=1"), "youtube.com");
+            assert_eq!(
+                whose("https://accounts.google.com.evil.tld/login"),
+                "accounts.google.com.evil.tld"
+            );
+            assert_eq!(whose("https://bank.com@evil.tld/"), "evil.tld");
+            assert_eq!(whose("blob:https://evil.tld/1234"), "evil.tld");
+            assert_eq!(whose("file:///Users/a/movie.html"), "A file on this Mac");
+            assert_eq!(whose("about:blank"), "This page");
+            assert_eq!(whose("data:text/html,<h1>Hi"), "This page");
+            assert_eq!(whose(""), "This page");
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            assert_eq!(whose("file:///Users/a/movie.html"), "此 Mac 上的文件");
+            assert_eq!(whose("about:blank"), "此页面");
+        });
     }
 
     #[test]

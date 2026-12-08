@@ -13,7 +13,11 @@ use super::{
     audio::AudioState, extensions::ExtensionsPopover, hub::BrowserHub, page_requests::PageRequests,
     site_info::SiteInfo, BrowserWindow,
 };
-use crate::{actions::*, style::*};
+use crate::{
+    actions::*,
+    i18n::{t, tf},
+    style::*,
+};
 
 /// How many spelling suggestions the menu offers.
 const MAX_SUGGESTIONS: usize = 5;
@@ -192,12 +196,12 @@ fn spelling_entries(target: &ContextTarget) -> Vec<MenuEntry> {
     if entries.is_empty() {
         entries.push(MenuEntry::Item {
             command: Command::AddToDictionary.id(),
-            label: "No Suggestions".into(),
+            label: t("无建议", "No Suggestions").into(),
             enabled: false,
         });
     }
     entries.push(MenuEntry::Separator);
-    entries.push(Command::AddToDictionary.entry("Add to Dictionary"));
+    entries.push(Command::AddToDictionary.entry(t("添加到词典", "Add to Dictionary")));
     entries
 }
 
@@ -207,20 +211,20 @@ fn link_entries(target: &ContextTarget) -> Vec<MenuEntry> {
     }
     let mut entries = Vec::new();
     if opens_in_a_tab(&target.link_url, &target.page_url) {
-        entries.push(Command::OpenLink.entry("Open Link in New Tab"));
+        entries.push(Command::OpenLink.entry(t("在新标签页中打开链接", "Open Link in New Tab")));
     }
-    entries.push(Command::CopyLink.entry("Copy Link"));
+    entries.push(Command::CopyLink.entry(t("复制链接", "Copy Link")));
     if is_web_address(&target.link_url) {
-        entries.push(Command::SaveLink.entry("Save Link As…"));
+        entries.push(Command::SaveLink.entry(t("将链接另存为…", "Save Link As…")));
     }
     entries
 }
 
 fn media_entries(target: &ContextTarget) -> Vec<MenuEntry> {
-    let noun = match target.media {
-        MediaKind::Image => "Image",
-        MediaKind::Video => "Video",
-        MediaKind::Audio => "Audio",
+    let (noun_zh, noun_en) = match target.media {
+        MediaKind::Image => ("图像", "Image"),
+        MediaKind::Video => ("视频", "Video"),
+        MediaKind::Audio => ("音频", "Audio"),
         MediaKind::None => return Vec::new(),
     };
     if target.media_url.is_empty() {
@@ -228,11 +232,20 @@ fn media_entries(target: &ContextTarget) -> Vec<MenuEntry> {
     }
     let mut entries = Vec::new();
     if opens_in_a_tab(&target.media_url, &target.page_url) {
-        entries.push(Command::OpenMedia.entry(format!("Open {noun} in New Tab")));
+        entries.push(Command::OpenMedia.entry(tf(
+            || format!("在新标签页中打开{noun_zh}"),
+            || format!("Open {noun_en} in New Tab"),
+        )));
     }
-    entries.push(Command::CopyMediaAddress.entry(format!("Copy {noun} Address")));
+    entries.push(Command::CopyMediaAddress.entry(tf(
+        || format!("复制{noun_zh}地址"),
+        || format!("Copy {noun_en} Address"),
+    )));
     if is_web_address(&target.media_url) {
-        entries.push(Command::SaveMedia.entry(format!("Save {noun}…")));
+        entries.push(Command::SaveMedia.entry(tf(
+            || format!("存储{noun_zh}…"),
+            || format!("Save {noun_en}…"),
+        )));
     }
     entries
 }
@@ -247,10 +260,16 @@ fn selection_entries(target: &ContextTarget) -> Vec<MenuEntry> {
     if !target.is_editable {
         entries.push(MenuEntry::Native(NativeCommand::Copy));
     }
-    entries.push(Command::SearchSelection.entry(format!("Search for “{}”", menu_text(&selection))));
+    entries.push(Command::SearchSelection.entry(tf(
+        || format!("搜索“{}”", menu_text(&selection)),
+        || format!("Search for “{}”", menu_text(&selection)),
+    )));
     // Text in a field is not on the page for a link to find.
     if !target.is_editable && is_web_address(&target.page_url) {
-        entries.push(Command::CopyLinkToHighlight.entry("Copy Link to Highlight"));
+        entries.push(
+            Command::CopyLinkToHighlight
+                .entry(t("复制指向突出显示内容的链接", "Copy Link to Highlight")),
+        );
     }
     entries
 }
@@ -278,9 +297,9 @@ fn page_entries(target: &ContextTarget) -> Vec<MenuEntry> {
         MenuEntry::Separator,
     ];
     if view_source_url(&target.page_url).is_some() {
-        entries.push(Command::ViewSource.entry("View Page Source"));
+        entries.push(Command::ViewSource.entry(t("查看网页源代码", "View Page Source")));
     }
-    entries.push(Command::Inspect.entry("Inspect"));
+    entries.push(Command::Inspect.entry(t("检查", "Inspect")));
     entries
 }
 
@@ -299,7 +318,7 @@ pub(super) fn context_menu(target: &ContextTarget) -> Vec<MenuEntry> {
     if !move_items.is_empty() {
         menu.push(MenuEntry::Separator);
         menu.push(MenuEntry::Submenu {
-            label: "Move to Space".into(),
+            label: t("移至空间", "Move to Space").into(),
             items: move_items,
         });
     }
@@ -387,7 +406,7 @@ fn file_name_for(url: &str) -> String {
 
 /// What to call a PDF of a page with this title.
 fn pdf_file_name(title: &str) -> String {
-    format!("{}.pdf", clean_file_name(title, "Page"))
+    format!("{}.pdf", clean_file_name(title, t("页面", "Page")))
 }
 
 fn downloads_dir() -> PathBuf {
@@ -399,9 +418,14 @@ fn downloads_dir() -> PathBuf {
 /// What the find bar says about `result`.
 fn find_count_text(result: FindResult) -> Option<String> {
     if result.count > 0 {
-        Some(format!("{} of {}", result.active, result.count))
+        Some(tf(
+            || format!("{} / {}", result.active, result.count),
+            || format!("{} of {}", result.active, result.count),
+        ))
     } else {
-        result.finished.then(|| "No matches".to_string())
+        result
+            .finished
+            .then(|| t("无匹配项", "No matches").to_string())
     }
 }
 
@@ -412,7 +436,10 @@ fn window_title(page_title: Option<&str>, private: bool) -> String {
         .filter(|title| !title.is_empty())
         .unwrap_or_else(|| crate::brand::NAME.into());
     if private {
-        format!("{title} (Private)")
+        tf(
+            || format!("{title}（无痕）"),
+            || format!("{title} (Private)"),
+        )
     } else {
         title
     }
@@ -459,17 +486,23 @@ impl BrowserWindow {
             ),
             Command::CopyLink => self.copy_address(
                 &crate::url::strip_tracking(&target.link_url),
-                "Copied link",
+                t("已复制链接", "Copied link"),
                 cx,
             ),
             Command::CopyLinkToHighlight => {
                 if let Some(link) =
                     crate::url::link_to_highlight(&target.page_url, &target.selection)
                 {
-                    self.copy_address(&link, "Copied link to highlight", cx);
+                    self.copy_address(
+                        &link,
+                        t("已复制突出显示链接", "Copied link to highlight"),
+                        cx,
+                    );
                 }
             }
-            Command::CopyMediaAddress => self.copy_address(&target.media_url, "Copied address", cx),
+            Command::CopyMediaAddress => {
+                self.copy_address(&target.media_url, t("已复制地址", "Copied address"), cx)
+            }
             Command::SaveLink => self.save_url_as(page, target.link_url.clone(), cx),
             Command::SaveMedia => self.save_url_as(page, target.media_url.clone(), cx),
             Command::SearchSelection => {
@@ -551,9 +584,9 @@ impl BrowserWindow {
     pub(super) fn on_pdf_saved(&mut self, ok: bool, cx: &mut Context<Self>) {
         self.show_toast(
             if ok {
-                "Saved as PDF"
+                t("已存储为 PDF", "Saved as PDF")
             } else {
-                "Could not save the PDF"
+                t("无法存储 PDF", "Could not save the PDF")
             },
             cx,
         );
@@ -638,41 +671,47 @@ mod tests {
 
     #[test]
     fn every_page_offers_the_same_basics() {
-        assert_eq!(
-            labels(&context_menu(&page())),
-            [
-                "Back",
-                "Forward",
-                "Reload",
-                "-",
-                "View Page Source",
-                "Inspect"
-            ]
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(
+                labels(&context_menu(&page())),
+                [
+                    "Back",
+                    "Forward",
+                    "Reload",
+                    "-",
+                    "View Page Source",
+                    "Inspect"
+                ]
+            );
+        });
     }
 
     #[test]
     fn a_link_comes_first_with_what_can_be_done_with_it() {
-        let target = ContextTarget {
-            link_url: "https://b.com/x".into(),
-            ..page()
-        };
-        assert_eq!(
-            labels(&context_menu(&target))[..4],
-            ["Open Link in New Tab", "Copy Link", "Save Link As…", "-"]
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let target = ContextTarget {
+                link_url: "https://b.com/x".into(),
+                ..page()
+            };
+            assert_eq!(
+                labels(&context_menu(&target))[..4],
+                ["Open Link in New Tab", "Copy Link", "Save Link As…", "-"]
+            );
+        });
     }
 
     #[test]
     fn a_script_link_cannot_be_opened_or_saved_only_copied() {
-        let target = ContextTarget {
-            link_url: "javascript:alert(1)".into(),
-            ..page()
-        };
-        let menu = labels(&context_menu(&target));
-        assert_eq!(menu[0], "Copy Link");
-        assert!(!menu.contains(&"Open Link in New Tab".to_string()));
-        assert!(!menu.contains(&"Save Link As…".to_string()));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let target = ContextTarget {
+                link_url: "javascript:alert(1)".into(),
+                ..page()
+            };
+            let menu = labels(&context_menu(&target));
+            assert_eq!(menu[0], "Copy Link");
+            assert!(!menu.contains(&"Open Link in New Tab".to_string()));
+            assert!(!menu.contains(&"Save Link As…".to_string()));
+        });
     }
 
     #[test]
@@ -684,62 +723,70 @@ mod tests {
 
     #[test]
     fn an_image_offers_its_own_commands() {
-        let target = ContextTarget {
-            media_url: "https://a.com/cat.png".into(),
-            media: MediaKind::Image,
-            ..page()
-        };
-        assert_eq!(
-            labels(&context_menu(&target))[..3],
-            ["Open Image in New Tab", "Copy Image Address", "Save Image…"]
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let target = ContextTarget {
+                media_url: "https://a.com/cat.png".into(),
+                media: MediaKind::Image,
+                ..page()
+            };
+            assert_eq!(
+                labels(&context_menu(&target))[..3],
+                ["Open Image in New Tab", "Copy Image Address", "Save Image…"]
+            );
+        });
     }
 
     #[test]
     fn a_linked_image_offers_both() {
-        let target = ContextTarget {
-            link_url: "https://b.com/".into(),
-            media_url: "https://a.com/cat.png".into(),
-            media: MediaKind::Image,
-            ..page()
-        };
-        let menu = labels(&context_menu(&target));
-        assert_eq!(menu[3], "-");
-        assert_eq!(menu[4], "Open Image in New Tab");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let target = ContextTarget {
+                link_url: "https://b.com/".into(),
+                media_url: "https://a.com/cat.png".into(),
+                media: MediaKind::Image,
+                ..page()
+            };
+            let menu = labels(&context_menu(&target));
+            assert_eq!(menu[3], "-");
+            assert_eq!(menu[4], "Open Image in New Tab");
+        });
     }
 
     #[test]
     fn a_selection_can_be_copied_and_searched_for() {
-        let target = ContextTarget {
-            selection: "  red\n panda ".into(),
-            ..page()
-        };
-        assert_eq!(
-            labels(&context_menu(&target))[..2],
-            ["Copy", "Search for “red panda”"]
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let target = ContextTarget {
+                selection: "  red\n panda ".into(),
+                ..page()
+            };
+            assert_eq!(
+                labels(&context_menu(&target))[..2],
+                ["Copy", "Search for “red panda”"]
+            );
+        });
     }
 
     #[test]
     fn a_selection_on_a_web_page_can_be_linked_to() {
-        let target = ContextTarget {
-            selection: "red panda".into(),
-            ..page()
-        };
-        assert_eq!(
-            labels(&selection_entries(&target))[2],
-            "Copy Link to Highlight"
-        );
-        let local = ContextTarget {
-            page_url: "file:///a.html".into(),
-            ..target.clone()
-        };
-        assert_eq!(selection_entries(&local).len(), 2);
-        let field = ContextTarget {
-            is_editable: true,
-            ..target
-        };
-        assert_eq!(selection_entries(&field).len(), 1);
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let target = ContextTarget {
+                selection: "red panda".into(),
+                ..page()
+            };
+            assert_eq!(
+                labels(&selection_entries(&target))[2],
+                "Copy Link to Highlight"
+            );
+            let local = ContextTarget {
+                page_url: "file:///a.html".into(),
+                ..target.clone()
+            };
+            assert_eq!(selection_entries(&local).len(), 2);
+            let field = ContextTarget {
+                is_editable: true,
+                ..target
+            };
+            assert_eq!(selection_entries(&field).len(), 1);
+        });
     }
 
     #[test]
@@ -773,16 +820,18 @@ mod tests {
 
     #[test]
     fn a_misspelled_word_offers_its_fixes_first() {
-        let target = ContextTarget {
-            is_editable: true,
-            misspelled_word: "teh".into(),
-            suggestions: vec!["the".into(), "ten".into()],
-            ..page()
-        };
-        assert_eq!(
-            labels(&context_menu(&target))[..5],
-            ["the", "ten", "-", "Add to Dictionary", "-"]
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let target = ContextTarget {
+                is_editable: true,
+                misspelled_word: "teh".into(),
+                suggestions: vec!["the".into(), "ten".into()],
+                ..page()
+            };
+            assert_eq!(
+                labels(&context_menu(&target))[..5],
+                ["the", "ten", "-", "Add to Dictionary", "-"]
+            );
+        });
     }
 
     #[test]
@@ -797,25 +846,29 @@ mod tests {
 
     #[test]
     fn a_word_with_no_fixes_says_so_and_can_still_be_learned() {
-        let target = ContextTarget {
-            misspelled_word: "zxqj".into(),
-            ..page()
-        };
-        let menu = spelling_entries(&target);
-        assert!(matches!(
-            &menu[0],
-            MenuEntry::Item { label, enabled: false, .. } if label == "No Suggestions"
-        ));
-        assert_eq!(labels(&menu)[2], "Add to Dictionary");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let target = ContextTarget {
+                misspelled_word: "zxqj".into(),
+                ..page()
+            };
+            let menu = spelling_entries(&target);
+            assert!(matches!(
+                &menu[0],
+                MenuEntry::Item { label, enabled: false, .. } if label == "No Suggestions"
+            ));
+            assert_eq!(labels(&menu)[2], "Add to Dictionary");
+        });
     }
 
     #[test]
     fn an_ampersand_from_the_page_stays_an_ampersand() {
-        let target = ContextTarget {
-            selection: "R&D".into(),
-            ..page()
-        };
-        assert_eq!(labels(&selection_entries(&target))[1], "Search for “R&&D”");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let target = ContextTarget {
+                selection: "R&D".into(),
+                ..page()
+            };
+            assert_eq!(labels(&selection_entries(&target))[1], "Search for “R&&D”");
+        });
     }
 
     #[test]
@@ -881,9 +934,11 @@ mod tests {
 
     #[test]
     fn a_pdf_is_named_after_its_page() {
-        assert_eq!(pdf_file_name("Budget: 2027/Q1"), "Budget- 2027-Q1.pdf");
-        assert_eq!(pdf_file_name(""), "Page.pdf");
-        assert!(pdf_file_name(&"x".repeat(1000)).chars().count() <= MAX_FILE_NAME + 4);
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(pdf_file_name("Budget: 2027/Q1"), "Budget- 2027-Q1.pdf");
+            assert_eq!(pdf_file_name(""), "Page.pdf");
+            assert!(pdf_file_name(&"x".repeat(1000)).chars().count() <= MAX_FILE_NAME + 4);
+        });
     }
 
     #[test]
@@ -893,57 +948,71 @@ mod tests {
             active: 3,
             finished: false,
         };
-        assert_eq!(find_count_text(result).as_deref(), Some("3 of 12"));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(find_count_text(result).as_deref(), Some("3 of 12"));
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            assert_eq!(find_count_text(result).as_deref(), Some("3 / 12"));
+        });
     }
 
     #[test]
     fn nothing_found_is_only_said_once_the_search_is_over() {
-        let mut result = FindResult::default();
-        assert_eq!(find_count_text(result), None);
-        result.finished = true;
-        assert_eq!(find_count_text(result).as_deref(), Some("No matches"));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let mut result = FindResult::default();
+            assert_eq!(find_count_text(result), None);
+            result.finished = true;
+            assert_eq!(find_count_text(result).as_deref(), Some("No matches"));
+        });
     }
 
     #[test]
     fn a_window_goes_by_its_page() {
-        assert_eq!(window_title(Some("News"), false), "News");
-        assert_eq!(window_title(Some("  "), false), "Sedna");
-        assert_eq!(window_title(None, true), "Sedna (Private)");
-        assert!(
-            window_title(Some(&"x".repeat(500)), false).chars().count() <= MAX_WINDOW_TITLE + 1
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(window_title(Some("News"), false), "News");
+            assert_eq!(window_title(Some("  "), false), "Sedna");
+            assert_eq!(window_title(None, true), "Sedna (Private)");
+            assert!(
+                window_title(Some(&"x".repeat(500)), false).chars().count() <= MAX_WINDOW_TITLE + 1
+            );
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            assert_eq!(window_title(None, true), "Sedna（无痕）");
+        });
     }
 
     #[test]
     fn page_context_menu_offers_move_to_space_submenu_when_targets_exist() {
-        struct ResetTargets;
-        impl Drop for ResetTargets {
-            fn drop(&mut self) {
-                set_move_space_targets(Vec::new());
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            struct ResetTargets;
+            impl Drop for ResetTargets {
+                fn drop(&mut self) {
+                    set_move_space_targets(Vec::new());
+                }
             }
-        }
-        let _reset = ResetTargets;
-        set_move_space_targets(vec![(10, "Work & Ops".into()), (20, "Reading".into())]);
-        let entries = context_menu(&page());
-        let submenu = entries.iter().find_map(|entry| match entry {
-            MenuEntry::Submenu { label, items } if label == "Move to Space" => Some(items),
-            _ => None,
+            let _reset = ResetTargets;
+            set_move_space_targets(vec![(10, "Work & Ops".into()), (20, "Reading".into())]);
+            let entries = context_menu(&page());
+            let submenu = entries.iter().find_map(|entry| match entry {
+                MenuEntry::Submenu { label, items } if label == "Move to Space" => Some(items),
+                _ => None,
+            });
+            let items = submenu.expect("Move to Space submenu should be present");
+            assert_eq!(items.len(), 2);
+            match &items[0] {
+                MenuEntry::Item { command, label, .. } => {
+                    assert_eq!(label, "Work && Ops");
+                    assert_eq!(Command::from_id(*command), Some(Command::MoveToSpace(0)));
+                }
+                other => panic!("unexpected entry: {other:?}"),
+            }
+            match &items[1] {
+                MenuEntry::Item { command, label, .. } => {
+                    assert_eq!(label, "Reading");
+                    assert_eq!(Command::from_id(*command), Some(Command::MoveToSpace(1)));
+                }
+                other => panic!("unexpected entry: {other:?}"),
+            }
         });
-        let items = submenu.expect("Move to Space submenu should be present");
-        assert_eq!(items.len(), 2);
-        match &items[0] {
-            MenuEntry::Item { command, label, .. } => {
-                assert_eq!(label, "Work && Ops");
-                assert_eq!(Command::from_id(*command), Some(Command::MoveToSpace(0)));
-            }
-            other => panic!("unexpected entry: {other:?}"),
-        }
-        match &items[1] {
-            MenuEntry::Item { command, label, .. } => {
-                assert_eq!(label, "Reading");
-                assert_eq!(Command::from_id(*command), Some(Command::MoveToSpace(1)));
-            }
-            other => panic!("unexpected entry: {other:?}"),
-        }
     }
 }

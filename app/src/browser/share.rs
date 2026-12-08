@@ -40,6 +40,7 @@ use super::{
     BrowserWindow,
 };
 use crate::{
+    i18n::{t, tf},
     page_channel::{is_page_id, open_envelope, origin_of, symbol_reply_script},
     screen_capture::{self, Source, SourceKind},
     style::*,
@@ -583,7 +584,13 @@ impl BrowserWindow {
             this.update(cx, |this, cx| {
                 if this.sharing.state.share_of(tab_id) == Some(share) {
                     webview.read(cx).reload();
-                    this.show_toast("The page kept sharing, so it was reloaded.", cx);
+                    this.show_toast(
+                        t(
+                            "页面仍在共享，已重新加载。",
+                            "The page kept sharing, so it was reloaded.",
+                        ),
+                        cx,
+                    );
                 }
             })
             .ok();
@@ -633,7 +640,10 @@ impl BrowserWindow {
                     .truncate()
                     .text_xs()
                     .text_color(rgba(colors().text))
-                    .child(SharedString::from(format!("Sharing with {host}"))),
+                    .child(SharedString::from(tf(
+                        || format!("正在与 {host} 共享"),
+                        || format!("Sharing with {host}"),
+                    ))),
             )
             .child(
                 div()
@@ -650,7 +660,7 @@ impl BrowserWindow {
                         cx.stop_propagation();
                         this.stop_sharing(tab_id, cx);
                     }))
-                    .child("Stop"),
+                    .child(t("停止", "Stop")),
             )
     }
 }
@@ -889,26 +899,33 @@ impl SharePicker {
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgba(colors().text))
-                    .child(concat!(
-                        crate::brand::short_name!(),
-                        " needs Screen Recording permission"
+                    .child(t(
+                        concat!(crate::brand::short_name!(), " 需要屏幕录制权限"),
+                        concat!(
+                            crate::brand::short_name!(),
+                            " needs Screen Recording permission"
+                        ),
                     )),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgba(colors().text_dim))
-                    .child(concat!(
-                        "Turn on ",
-                        crate::brand::name!(),
-                        " in Privacy & Security, then reopen ",
-                        crate::brand::short_name!(),
-                        "."
-                    )),
-            )
+            .child(div().text_sm().text_color(rgba(colors().text_dim)).child(t(
+                concat!(
+                    "请在“隐私与安全性”中开启 ",
+                    crate::brand::name!(),
+                    "，然后重新打开 ",
+                    crate::brand::short_name!(),
+                    "。",
+                ),
+                concat!(
+                    "Turn on ",
+                    crate::brand::name!(),
+                    " in Privacy & Security, then reopen ",
+                    crate::brand::short_name!(),
+                    "."
+                ),
+            )))
             .child(div().flex().pt_2().child(self.render_button(
                 "open-settings",
-                "Open System Settings",
+                t("打开系统设置", "Open System Settings"),
                 true,
                 |_, _, cx| cx.open_url(PRIVACY_SETTINGS),
                 cx,
@@ -927,12 +944,12 @@ impl Render for SharePicker {
             .gap_3()
             .overflow_y_scroll()
             .children(self.render_section(
-                "Screens",
+                t("屏幕", "Screens"),
                 |kind| matches!(kind, SourceKind::Screen(_)),
                 cx,
             ))
             .children(self.render_section(
-                "Windows",
+                t("窗口", "Windows"),
                 |kind| matches!(kind, SourceKind::Window(_)),
                 cx,
             ));
@@ -953,9 +970,9 @@ impl Render for SharePicker {
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgba(colors().text))
-                    .child(SharedString::from(format!(
-                        "Choose what to share with {}",
-                        self.host
+                    .child(SharedString::from(tf(
+                        || format!("选择要与 {} 共享的内容", self.host),
+                        || format!("Choose what to share with {}", self.host),
                     ))),
             )
             .map(|panel| {
@@ -973,7 +990,7 @@ impl Render for SharePicker {
                     .gap_1()
                     .child(self.render_button(
                         "cancel-share",
-                        "Cancel",
+                        t("取消", "Cancel"),
                         false,
                         |this, window, cx| this.finish(false, window, cx),
                         cx,
@@ -984,7 +1001,7 @@ impl Render for SharePicker {
                                 .when(self.selected.is_none(), |button| button.opacity(0.5))
                                 .child(self.render_button(
                                     "confirm-share",
-                                    "Share",
+                                    t("共享", "Share"),
                                     true,
                                     |this, window, cx| {
                                         if this.selected.is_some() {

@@ -21,6 +21,7 @@ use super::{
 use crate::{
     agent::audit::{self, ActivityEntry},
     downloads::{Downloads, Item as DownloadItem},
+    i18n::{t, tf},
     settings,
     style::*,
 };
@@ -142,17 +143,23 @@ pub(super) fn format_latency_ms(ms: u64) -> String {
 /// Formats `ts_ms` relative to `now_ms` (e.g. `now`, `12s`, `3m`, `1h`).
 pub(super) fn format_relative_time_ms(ts_ms: u64, now_ms: u64) -> String {
     if ts_ms == 0 || now_ms <= ts_ms {
-        return "now".to_string();
+        return t("刚刚", "now").to_string();
     }
     let secs = (now_ms - ts_ms) / 1000;
     if secs < 2 {
-        "now".to_string()
+        t("刚刚", "now").to_string()
     } else if secs < 60 {
-        format!("{secs}s")
+        tf(|| format!("{secs}秒"), || format!("{secs}s"))
     } else if secs < 3600 {
-        format!("{}m", secs / 60)
+        tf(
+            || format!("{}分钟", secs / 60),
+            || format!("{}m", secs / 60),
+        )
     } else {
-        format!("{}h", secs / 3600)
+        tf(
+            || format!("{}小时", secs / 3600),
+            || format!("{}h", secs / 3600),
+        )
     }
 }
 
@@ -230,7 +237,7 @@ impl HubSnapshot {
         let is_private = browser.is_private();
         let active_space = browser.space();
         let current_space_name = if active_space.name.trim().is_empty() {
-            "Untitled".to_string()
+            t("未命名", "Untitled").to_string()
         } else {
             active_space.name.clone()
         };
@@ -275,7 +282,7 @@ impl HubSnapshot {
                     agent_spaces_count += 1;
                 }
                 let space_name = if space.name.trim().is_empty() {
-                    "Untitled".to_string()
+                    t("未命名", "Untitled").to_string()
                 } else {
                     space.name.clone()
                 };
@@ -291,7 +298,7 @@ impl HubSnapshot {
                         state_label,
                         state_color,
                         paused,
-                        finished: state_label == "Finished",
+                        finished: state_label == "Finished" || state_label == "已完成",
                         tab_count,
                     });
                 }
@@ -473,7 +480,7 @@ impl BrowserHub {
         div()
             .id("hub-subview-back")
             .role(Role::Button)
-            .aria_label("Back to Menu")
+            .aria_label(t("返回菜单", "Back to Menu"))
             .h(px(30.))
             .px(px(6.))
             .rounded(px(7.))
@@ -547,7 +554,7 @@ impl BrowserHub {
                 rgba(colors().text_dim),
             )
             .into_any_element(),
-            "Spaces",
+            t("空间", "Spaces"),
             Some(space_right),
             true,
         )
@@ -577,7 +584,7 @@ impl BrowserHub {
                             } else {
                                 colors().text_faint
                             }))
-                            .child("Zoom"),
+                            .child(t("缩放", "Zoom")),
                     ),
             )
             .child(
@@ -586,7 +593,7 @@ impl BrowserHub {
                     .items_center()
                     .gap(px(2.))
                     .child(
-                        small_action("hub-zoom-out", "Zoom Out", snap.has_page)
+                        small_action("hub-zoom-out", t("缩小", "Zoom Out"), snap.has_page)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.trigger(HubAction::ZoomOut, false, window, cx);
                             }))
@@ -596,7 +603,7 @@ impl BrowserHub {
                         div()
                             .id("hub-zoom-reset")
                             .role(Role::Button)
-                            .aria_label("Reset Zoom")
+                            .aria_label(t("重置缩放", "Reset Zoom"))
                             .px(px(6.))
                             .h(px(20.))
                             .rounded(px(5.))
@@ -620,7 +627,7 @@ impl BrowserHub {
                             .child(SharedString::from(snap.zoom_percent.clone())),
                     )
                     .child(
-                        small_action("hub-zoom-in", "Zoom In", snap.has_page)
+                        small_action("hub-zoom-in", t("放大", "Zoom In"), snap.has_page)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.trigger(HubAction::ZoomIn, false, window, cx);
                             }))
@@ -638,19 +645,22 @@ impl BrowserHub {
                     div()
                         .text_xs()
                         .text_color(rgba(colors().text_dim))
-                        .child("On"),
+                        .child(t("开启", "On")),
                 )
                 .into_any_element()
         });
 
         let adblock_status = if snap.adblock_enabled {
             if snap.adblock_blocked > 0 {
-                format!("On · {}", snap.adblock_blocked)
+                tf(
+                    || format!("开启 · {}", snap.adblock_blocked),
+                    || format!("On · {}", snap.adblock_blocked),
+                )
             } else {
-                "On".to_string()
+                t("开启", "On").to_string()
             }
         } else {
-            "Off".to_string()
+            t("关闭", "Off").to_string()
         };
 
         let downloads_right = if active_downloads > 0 {
@@ -686,13 +696,16 @@ impl BrowserHub {
             AGENT_AURORA_A
         };
         let agent_status = if !snap.agents_enabled {
-            "Off".to_string()
+            t("关闭", "Off").to_string()
         } else if snap.agent_spaces_count > 0 {
-            format!("{} active", snap.agent_spaces_count)
+            tf(
+                || format!("{} 个活跃", snap.agent_spaces_count),
+                || format!("{} active", snap.agent_spaces_count),
+            )
         } else if snap.agents_quiet {
-            "Quiet".to_string()
+            t("静默", "Quiet").to_string()
         } else {
-            "Ready".to_string()
+            t("就绪", "Ready").to_string()
         };
 
         div()
@@ -702,7 +715,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-quick-private",
                     icon: icon("eye-off", rgba(colors().text_dim)).into_any_element(),
-                    label: "New Private Window".into(),
+                    label: t("新建无痕窗口", "New Private Window").into(),
                     right: Some(shortcut_label("⌘⇧N")),
                     enabled: true,
                     action: HubAction::NewPrivateWindow,
@@ -717,7 +730,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-find-in-page",
                     icon: icon("search", rgba(colors().text_dim)).into_any_element(),
-                    label: "Find in Page".into(),
+                    label: t("在页面中查找", "Find in Page").into(),
                     right: Some(shortcut_label("⌘F")),
                     enabled: snap.has_page,
                     action: HubAction::FindInPage,
@@ -729,7 +742,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-reader-mode",
                     icon: icon("book", rgba(colors().text_dim)).into_any_element(),
-                    label: "Reader Mode".into(),
+                    label: t("阅读模式", "Reader Mode").into(),
                     right: None,
                     enabled: snap.can_reader,
                     action: HubAction::StartReaderMode,
@@ -741,7 +754,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-split-view",
                     icon: icon("layout-columns", rgba(colors().text_dim)).into_any_element(),
-                    label: "Split View".into(),
+                    label: t("分屏视图", "Split View").into(),
                     right: split_right,
                     enabled: true,
                     action: HubAction::ToggleSplitView,
@@ -762,7 +775,7 @@ impl BrowserHub {
                             },
                         )
                         .into_any_element(),
-                        label: "Adblock".into(),
+                        label: t("广告拦截", "Adblock").into(),
                         right: Some(
                             div()
                                 .text_xs()
@@ -782,7 +795,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-quick-history",
                     icon: icon("history", rgba(colors().text_dim)).into_any_element(),
-                    label: "History".into(),
+                    label: t("历史记录", "History").into(),
                     right: Some(shortcut_label("⌘Y")),
                     enabled: true,
                     action: HubAction::OpenHistory,
@@ -794,7 +807,7 @@ impl BrowserHub {
                 menu_row(
                     "hub-nav-downloads",
                     icon("download", rgba(colors().text_dim)).into_any_element(),
-                    "Downloads",
+                    t("下载", "Downloads"),
                     Some(downloads_right),
                     true,
                 )
@@ -806,7 +819,7 @@ impl BrowserHub {
                 menu_row(
                     "hub-nav-tools",
                     icon("puzzle", rgba(colors().text_dim)).into_any_element(),
-                    "Extensions & Tools",
+                    t("扩展与工具", "Extensions & Tools"),
                     Some(chevron_right()),
                     true,
                 )
@@ -818,7 +831,7 @@ impl BrowserHub {
                 menu_row(
                     "hub-nav-agents",
                     crate::ui::status_dot(7., agent_dot_color).into_any_element(),
-                    "Agent Bridge",
+                    t("Agent 桥接", "Agent Bridge"),
                     Some(
                         div()
                             .flex()
@@ -844,7 +857,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-footer-settings",
                     icon: icon("settings", rgba(colors().text_dim)).into_any_element(),
-                    label: "Settings".into(),
+                    label: t("设置", "Settings").into(),
                     right: Some(shortcut_label("⌘,")),
                     enabled: true,
                     action: HubAction::OpenSettings,
@@ -858,7 +871,7 @@ impl BrowserHub {
         div()
             .flex()
             .flex_col()
-            .child(self.subview_header("Spaces", cx))
+            .child(self.subview_header(t("空间", "Spaces"), cx))
             .child(menu_separator())
             .children(
                 snap.spaces
@@ -871,7 +884,7 @@ impl BrowserHub {
                     ActionRowSpec {
                         id: "hub-new-space",
                         icon: icon("plus", rgba(colors().text_dim)).into_any_element(),
-                        label: "New Space".into(),
+                        label: t("新建空间", "New Space").into(),
                         right: None,
                         enabled: true,
                         action: HubAction::NewSpace,
@@ -883,7 +896,7 @@ impl BrowserHub {
                     ActionRowSpec {
                         id: "hub-edit-space",
                         icon: icon("pencil", rgba(colors().text_dim)).into_any_element(),
-                        label: "Edit Current Space".into(),
+                        label: t("编辑当前空间", "Edit Current Space").into(),
                         right: None,
                         enabled: true,
                         action: HubAction::EditCurrentSpace,
@@ -896,7 +909,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-all-overview",
                     icon: icon("layout-columns", rgba(colors().text_dim)).into_any_element(),
-                    label: "Spaces Overview".into(),
+                    label: t("空间概览", "Spaces Overview").into(),
                     right: None,
                     enabled: true,
                     action: HubAction::OpenSpacesOverview,
@@ -918,21 +931,21 @@ impl BrowserHub {
             "layout-sidebar-left-expand"
         };
         let sidebar_label = if snap.sidebar_open {
-            "Hide Sidebar"
+            t("隐藏边栏", "Hide Sidebar")
         } else {
-            "Show Sidebar"
+            t("显示边栏", "Show Sidebar")
         };
 
         div()
             .flex()
             .flex_col()
-            .child(self.subview_header("Extensions & Tools", cx))
+            .child(self.subview_header(t("扩展与工具", "Extensions & Tools"), cx))
             .child(menu_separator())
             .child(self.action_row(
                 ActionRowSpec {
                     id: "hub-quick-extensions",
                     icon: icon("puzzle", rgba(colors().text_dim)).into_any_element(),
-                    label: "Extensions".into(),
+                    label: t("扩展程序", "Extensions").into(),
                     right: None,
                     enabled: true,
                     action: HubAction::ManageExtensions,
@@ -944,7 +957,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-quick-passwords",
                     icon: icon("key", rgba(colors().text_dim)).into_any_element(),
-                    label: "Passwords".into(),
+                    label: t("密码", "Passwords").into(),
                     right: None,
                     enabled: !snap.is_private,
                     action: HubAction::OpenPasswords,
@@ -956,7 +969,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-site-info",
                     icon: site_icon.into_any_element(),
-                    label: "Site Info".into(),
+                    label: t("网站信息", "Site Info").into(),
                     right: None,
                     enabled: snap.has_page,
                     action: HubAction::OpenSiteInfo,
@@ -968,7 +981,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-quick-import",
                     icon: icon("external-link", rgba(colors().text_dim)).into_any_element(),
-                    label: "Import Data".into(),
+                    label: t("导入数据", "Import Data").into(),
                     right: None,
                     enabled: true,
                     action: HubAction::OpenImport,
@@ -993,7 +1006,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-footer-devtools",
                     icon: icon("code", rgba(colors().text_dim)).into_any_element(),
-                    label: "Developer Tools".into(),
+                    label: t("开发者工具", "Developer Tools").into(),
                     right: Some(shortcut_label("⌥⌘I")),
                     enabled: true,
                     action: HubAction::OpenDevTools,
@@ -1034,7 +1047,7 @@ impl BrowserHub {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgba(colors().text_dim))
-                            .child("Active Agent Spaces"),
+                            .child(t("活跃的 Agent 空间", "Active Agent Spaces")),
                     )
                     .child(
                         div()
@@ -1049,9 +1062,12 @@ impl BrowserHub {
                     .text_xs()
                     .text_color(rgba(colors().text_faint))
                     .child(if snap.agents_enabled {
-                        "No active agent spaces"
+                        t("暂无活跃的 Agent 空间", "No active agent spaces")
                     } else {
-                        "Agent bridge is disabled in Settings"
+                        t(
+                            "已在设置中禁用 Agent 桥接",
+                            "Agent bridge is disabled in Settings",
+                        )
                     })
                     .into_any_element()
             } else {
@@ -1062,7 +1078,11 @@ impl BrowserHub {
                     .children(snap.active_agents.iter().map(|agent| {
                         let space_id = agent.space_id;
                         let space_index = agent.space_index;
-                        let pause_label = if agent.paused { "Resume" } else { "Pause" };
+                        let pause_label = if agent.paused {
+                            t("继续", "Resume")
+                        } else {
+                            t("暂停", "Pause")
+                        };
                         div()
                             .id(("hub-agent-space", space_id))
                             .p(px(7.))
@@ -1137,23 +1157,28 @@ impl BrowserHub {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(
-                                        chip_button("hub-agent-view", "View Space", false, true)
-                                            .id(("hub-agent-view", space_id))
-                                            .h(px(22.))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.trigger(
-                                                    HubAction::SwitchSpace(space_index),
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("View"),
+                                        chip_button(
+                                            "hub-agent-view",
+                                            t("查看空间", "View Space"),
+                                            false,
+                                            true,
+                                        )
+                                        .id(("hub-agent-view", space_id))
+                                        .h(px(22.))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.trigger(
+                                                HubAction::SwitchSpace(space_index),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(t("查看", "View")),
                                     )
                                     .child(
                                         chip_button(
                                             "hub-agent-pip",
-                                            "Toggle Agent PiP",
+                                            t("切换 Agent 画中画", "Toggle Agent PiP"),
                                             false,
                                             true,
                                         )
@@ -1167,7 +1192,7 @@ impl BrowserHub {
                                                 cx,
                                             );
                                         }))
-                                        .child("PiP"),
+                                        .child(t("画中画", "PiP")),
                                     )
                                     .when(!agent.finished, |row| {
                                         row.child(
@@ -1191,18 +1216,23 @@ impl BrowserHub {
                                         )
                                     })
                                     .child(
-                                        chip_button("hub-agent-stop", "Stop Agent", false, true)
-                                            .id(("hub-agent-stop", space_id))
-                                            .h(px(22.))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.trigger(
-                                                    HubAction::StopAgentSpace(space_id),
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("Stop"),
+                                        chip_button(
+                                            "hub-agent-stop",
+                                            t("停止 Agent", "Stop Agent"),
+                                            false,
+                                            true,
+                                        )
+                                        .id(("hub-agent-stop", space_id))
+                                        .h(px(22.))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.trigger(
+                                                HubAction::StopAgentSpace(space_id),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(t("停止", "Stop")),
                                     ),
                             )
                     }))
@@ -1234,29 +1264,39 @@ impl BrowserHub {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(filter_pill("hub-act-all", "All", ActivityFilter::All, cx))
+                    .child(filter_pill(
+                        "hub-act-all",
+                        t("全部", "All"),
+                        ActivityFilter::All,
+                        cx,
+                    ))
                     .child(filter_pill(
                         "hub-act-errors",
-                        "Errors",
+                        t("错误", "Errors"),
                         ActivityFilter::Errors,
                         cx,
                     ))
                     .child(filter_pill(
                         "hub-act-space",
-                        "Current",
+                        t("当前", "Current"),
                         ActivityFilter::CurrentSpace,
                         cx,
                     )),
             )
             .child(
-                chip_button("hub-act-clear", "Clear", false, !entries.is_empty())
-                    .h(px(22.))
-                    .when(!entries.is_empty(), |btn| {
-                        btn.on_click(cx.listener(|this, _, window, cx| {
-                            this.trigger(HubAction::ClearAgentActivity, false, window, cx);
-                        }))
-                    })
-                    .child("Clear"),
+                chip_button(
+                    "hub-act-clear",
+                    t("清除", "Clear"),
+                    false,
+                    !entries.is_empty(),
+                )
+                .h(px(22.))
+                .when(!entries.is_empty(), |btn| {
+                    btn.on_click(cx.listener(|this, _, window, cx| {
+                        this.trigger(HubAction::ClearAgentActivity, false, window, cx);
+                    }))
+                })
+                .child(t("清除", "Clear")),
             );
 
         let timeline_section =
@@ -1276,7 +1316,7 @@ impl BrowserHub {
                             div()
                                 .text_xs()
                                 .text_color(rgba(colors().text_faint))
-                                .child("No agent activity yet"),
+                                .child(t("暂无 Agent 活动记录", "No agent activity yet")),
                         )
                         .into_any_element()
                 } else {
@@ -1360,7 +1400,7 @@ impl BrowserHub {
         div()
             .flex()
             .flex_col()
-            .child(self.subview_header("Agent Bridge", cx))
+            .child(self.subview_header(t("Agent 桥接", "Agent Bridge"), cx))
             .child(menu_separator())
             .when(snap.agents_enabled, |col| {
                 col.child(
@@ -1376,12 +1416,16 @@ impl BrowserHub {
                                 },
                             )
                             .into_any_element(),
-                            label: "Quiet Mode".into(),
+                            label: t("静默模式", "Quiet Mode").into(),
                             right: Some(
                                 div()
                                     .text_xs()
                                     .text_color(rgba(colors().text_faint))
-                                    .child(if snap.agents_quiet { "On" } else { "Off" })
+                                    .child(if snap.agents_quiet {
+                                        t("开启", "On")
+                                    } else {
+                                        t("关闭", "Off")
+                                    })
                                     .into_any_element(),
                             ),
                             enabled: true,
@@ -1406,7 +1450,7 @@ impl BrowserHub {
                                 }),
                             )
                             .into_any_element(),
-                            label: "Pin Page for Agents".into(),
+                            label: t("为 Agent 固定此页面", "Pin Page for Agents").into(),
                             right: Some(
                                 div()
                                     .text_xs()
@@ -1416,9 +1460,9 @@ impl BrowserHub {
                                         colors().text_faint
                                     }))
                                     .child(if snap.pinned_for_agents {
-                                        "Pinned"
+                                        t("已固定", "Pinned")
                                     } else {
-                                        "Off"
+                                        t("关闭", "Off")
                                     })
                                     .into_any_element(),
                             ),
@@ -1434,7 +1478,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-agent-configure",
                     icon: icon("settings", rgba(colors().text_dim)).into_any_element(),
-                    label: "Agent Settings".into(),
+                    label: t("Agent 设置", "Agent Settings").into(),
                     right: Some(chevron_right()),
                     enabled: true,
                     action: HubAction::OpenAgentsSettings,
@@ -1465,7 +1509,7 @@ impl BrowserHub {
         div()
             .flex()
             .flex_col()
-            .child(self.subview_header("Downloads", cx))
+            .child(self.subview_header(t("下载", "Downloads"), cx))
             .child(menu_separator())
             .child(if downloads.is_empty() {
                 div()
@@ -1480,7 +1524,7 @@ impl BrowserHub {
                         div()
                             .text_xs()
                             .text_color(rgba(colors().text_dim))
-                            .child("No downloads yet"),
+                            .child(t("暂无下载", "No downloads yet")),
                     )
                     .into_any_element()
             } else {
@@ -1501,7 +1545,7 @@ impl BrowserHub {
                     ActionRowSpec {
                         id: "hub-clear-downloads",
                         icon: icon("trash", rgba(colors().text_dim)).into_any_element(),
-                        label: "Clear Finished".into(),
+                        label: t("清除已完成", "Clear Finished").into(),
                         right: None,
                         enabled: true,
                         action: HubAction::ClearFinishedDownloads,
@@ -1514,7 +1558,7 @@ impl BrowserHub {
                 ActionRowSpec {
                     id: "hub-open-downloads",
                     icon: icon("download", rgba(colors().text_dim)).into_any_element(),
-                    label: "All Downloads".into(),
+                    label: t("全部下载", "All Downloads").into(),
                     right: Some(shortcut_label("⌘⇧J")),
                     enabled: true,
                     action: HubAction::OpenDownloadsPage,
@@ -1532,17 +1576,33 @@ impl BrowserHub {
     ) -> AnyElement {
         let index = space.index;
         let tabs_text = if !compact && space.sleeping_count > 0 {
-            format!(
-                "{} tabs · {} sleeping",
-                space.tab_count, space.sleeping_count
+            tf(
+                || {
+                    format!(
+                        "{} 个标签页 · {} 个已休眠",
+                        space.tab_count, space.sleeping_count
+                    )
+                },
+                || {
+                    format!(
+                        "{} tabs · {} sleeping",
+                        space.tab_count, space.sleeping_count
+                    )
+                },
             )
         } else {
-            format!("{} tabs", space.tab_count)
+            tf(
+                || format!("{} 个标签页", space.tab_count),
+                || format!("{} tabs", space.tab_count),
+            )
         };
         div()
             .id(ElementId::NamedInteger("hub-space-row".into(), space.id))
             .role(Role::Button)
-            .aria_label(SharedString::from(format!("Switch to {}", space.name)))
+            .aria_label(SharedString::from(tf(
+                || format!("切换到 {}", space.name),
+                || format!("Switch to {}", space.name),
+            )))
             .px(px(8.))
             .py(px(6.))
             .rounded(px(8.))
@@ -1615,7 +1675,7 @@ impl BrowserHub {
                                     AGENT_AURORA_A
                                 }))
                                 .child(if space.needs_attention {
-                                    "Needs you"
+                                    t("需要确认", "Needs you")
                                 } else {
                                     "Agent"
                                 }),
@@ -1659,9 +1719,17 @@ impl BrowserHub {
         let paused = item.state == DownloadState::Paused;
         let controls = if active {
             let (icon_name, action, label) = if paused {
-                ("player-play", DownloadAction::Resume, "Resume Download")
+                (
+                    "player-play",
+                    DownloadAction::Resume,
+                    t("继续下载", "Resume Download"),
+                )
             } else {
-                ("player-pause", DownloadAction::Pause, "Pause Download")
+                (
+                    "player-pause",
+                    DownloadAction::Pause,
+                    t("暂停下载", "Pause Download"),
+                )
             };
             vec![
                 small_action(
@@ -1677,7 +1745,7 @@ impl BrowserHub {
                 .into_any_element(),
                 small_action(
                     ElementId::NamedInteger("hub-dl-cancel".into(), key),
-                    "Cancel Download",
+                    t("取消下载", "Cancel Download"),
                     true,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1695,7 +1763,7 @@ impl BrowserHub {
         } else {
             vec![small_action(
                 ElementId::NamedInteger("hub-dl-reveal".into(), key),
-                "Show in Finder",
+                t("在访达中显示", "Show in Finder"),
                 true,
             )
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1890,7 +1958,7 @@ impl BrowserWindow {
         div()
             .id("browser-hub-button")
             .role(Role::Button)
-            .aria_label("Browser Hub")
+            .aria_label(t("浏览器控制中心", "Browser Hub"))
             .relative()
             .flex()
             .flex_shrink_0()
@@ -2066,7 +2134,10 @@ impl BrowserWindow {
                 Some(start) => {
                     crate::open_window(start, cx);
                 }
-                None => self.show_toast("A private window could not start", cx),
+                None => self.show_toast(
+                    t("无法启动无痕窗口", "A private window could not start"),
+                    cx,
+                ),
             },
             HubAction::ToggleAgentsQuiet => self.toggle_agents_quiet(cx),
             HubAction::OpenAgentsSettings => {
@@ -2209,9 +2280,17 @@ mod tests {
 
         assert_eq!(format_latency_ms(42), "42ms");
         assert_eq!(format_latency_ms(1500), "1.5s");
-        assert_eq!(format_relative_time_ms(10_000, 10_500), "now");
-        assert_eq!(format_relative_time_ms(10_000, 25_000), "15s");
-        assert_eq!(format_relative_time_ms(10_000, 190_000), "3m");
-        assert_eq!(format_relative_time_ms(10_000, 7_210_000), "2h");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(format_relative_time_ms(10_000, 10_500), "now");
+            assert_eq!(format_relative_time_ms(10_000, 25_000), "15s");
+            assert_eq!(format_relative_time_ms(10_000, 190_000), "3m");
+            assert_eq!(format_relative_time_ms(10_000, 7_210_000), "2h");
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            assert_eq!(format_relative_time_ms(10_000, 10_500), "刚刚");
+            assert_eq!(format_relative_time_ms(10_000, 25_000), "15秒");
+            assert_eq!(format_relative_time_ms(10_000, 190_000), "3分钟");
+            assert_eq!(format_relative_time_ms(10_000, 7_210_000), "2小时");
+        });
     }
 }

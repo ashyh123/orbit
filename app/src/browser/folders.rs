@@ -18,12 +18,18 @@ use gpui::{
 };
 
 use super::{menu_item, BrowserWindow, DropSlot, EditOutcome, LineEdit, Space, TAB_MENU_WIDTH};
-use crate::{prefs::SavedFolder, style::*};
+use crate::{
+    i18n::{t, tf},
+    prefs::SavedFolder,
+    style::*,
+};
 
 /// How much deeper each level of folders is drawn.
 const FOLDER_INDENT: f32 = 16.;
 /// What a new folder is called until it is renamed.
-const NEW_FOLDER: &str = "New folder";
+fn default_folder_name() -> &'static str {
+    t("新建文件夹", "New folder")
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Folder {
@@ -546,9 +552,12 @@ impl BrowserWindow {
             name: name.clone(),
         };
         let accessible_name = if name.trim().is_empty() {
-            SharedString::from("Folder")
+            SharedString::from(t("文件夹", "Folder"))
         } else {
-            SharedString::from(format!("Folder: {name}"))
+            SharedString::from(tf(
+                || format!("文件夹：{name}"),
+                || format!("Folder: {name}"),
+            ))
         };
         let edit = self
             .folder_edit
@@ -559,7 +568,7 @@ impl BrowserWindow {
             Some(edit) => div()
                 .id("folder-name")
                 .role(Role::TextInput)
-                .aria_label("Folder name")
+                .aria_label(t("文件夹名称", "Folder name"))
                 .aria_value(SharedString::from(edit.text.clone()))
                 .track_focus(&self.folder_edit_focus)
                 .on_key_down(cx.listener(Self::on_folder_edit_key))
@@ -568,7 +577,10 @@ impl BrowserWindow {
                 )
                 .flex_1()
                 .min_w_0()
-                .child(Self::render_field_text(edit, "Folder name"))
+                .child(Self::render_field_text(
+                    edit,
+                    t("文件夹名称", "Folder name"),
+                ))
                 .into_any_element(),
             None => div()
                 .flex_1()
@@ -687,22 +699,32 @@ impl BrowserWindow {
                 cx.notify();
             }))
             .child(
-                menu_item("folder-menu-rename", "pencil", "Rename", false).on_click(action(
-                    |this, id, window, cx| this.start_folder_edit(id, window, cx),
-                )),
+                menu_item("folder-menu-rename", "pencil", t("重命名", "Rename"), false).on_click(
+                    action(|this, id, window, cx| this.start_folder_edit(id, window, cx)),
+                ),
             )
             .child(
-                menu_item("folder-menu-new", "folder", "New folder inside", false).on_click(
-                    action(|this, id, window, cx| this.new_folder(Some(id), window, cx)),
-                ),
+                menu_item(
+                    "folder-menu-new",
+                    "folder",
+                    t("在内部新建文件夹", "New folder inside"),
+                    false,
+                )
+                .on_click(action(|this, id, window, cx| {
+                    this.new_folder(Some(id), window, cx)
+                })),
             )
             .child(menu_separator())
             .child(
-                menu_item("folder-menu-remove", "trash", "Remove folder", true).on_click(action(
-                    |this, id, _, cx| {
-                        this.remove_folder(id, cx);
-                    },
-                )),
+                menu_item(
+                    "folder-menu-remove",
+                    "trash",
+                    t("移除文件夹", "Remove folder"),
+                    true,
+                )
+                .on_click(action(|this, id, _, cx| {
+                    this.remove_folder(id, cx);
+                })),
             );
         Some(
             gpui::deferred(
@@ -745,7 +767,7 @@ impl BrowserWindow {
                 Folder {
                     id,
                     parent,
-                    name: NEW_FOLDER.into(),
+                    name: default_folder_name().into(),
                     collapsed: false,
                 },
                 around,
@@ -758,7 +780,13 @@ impl BrowserWindow {
     fn remove_folder(&mut self, id: u64, cx: &mut Context<Self>) {
         self.update_tree(|tree| tree.remove_folder(id));
         self.save_spaces(cx);
-        self.show_toast("Folder removed. Its tabs stayed pinned.", cx);
+        self.show_toast(
+            t(
+                "已移除文件夹，其标签页仍保留为固定状态。",
+                "Folder removed. Its tabs stayed pinned.",
+            ),
+            cx,
+        );
     }
 
     /// Takes a pin out of every folder, to the bottom of the pinned tabs.
@@ -878,7 +906,7 @@ impl BrowserWindow {
         let folder_name = {
             let trimmed = name.trim();
             if trimmed.is_empty() {
-                NEW_FOLDER.to_string()
+                default_folder_name().to_string()
             } else {
                 trimmed.to_string()
             }

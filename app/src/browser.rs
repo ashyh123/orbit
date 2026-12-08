@@ -35,6 +35,7 @@ use gpui_cef::{CrashKind, EditCommand, Webview, WebviewOptions, Zoom};
 use crate::{
     actions::*,
     command_bar::{CommandBar, CommandBarEvent, TabEntry},
+    i18n::{t, tf},
     style::*,
     url::{display_host, host_range, own_page, site_start},
 };
@@ -1851,7 +1852,10 @@ impl BrowserWindow {
         self.remember_closed(vec![closed], cx);
         if pinned {
             self.save_spaces(cx);
-            self.show_toast("Removed. ⌘Z brings it back.", cx);
+            self.show_toast(
+                t("已移除。按 ⌘Z 可撤销。", "Removed. ⌘Z brings it back."),
+                cx,
+            );
         }
         self.sync_current_takeover_overlay(window, cx);
     }
@@ -2068,7 +2072,13 @@ impl BrowserWindow {
         let mut tab = self.spaces[self.current].favorites.remove(index);
         let profile = self.space().profile.clone();
         if self.change_tab_profile(&mut tab, profile, cx) {
-            self.show_toast("It reloads in this Space's profile.", cx);
+            self.show_toast(
+                t(
+                    "将在当前空间的配置文件中重新加载。",
+                    "It reloads in this Space's profile.",
+                ),
+                cx,
+            );
         }
         let boundary = self.pinned_count();
         self.tabs_mut().insert(boundary, tab);
@@ -2298,7 +2308,7 @@ impl BrowserWindow {
     fn toggle_pin(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.unfavorite(id, cx) {
             self.save_spaces(cx);
-            self.show_toast("Moved to Pinned", cx);
+            self.show_toast(t("已移至固定标签页", "Moved to Pinned"), cx);
             return;
         }
         let Some(index) = self.index_of(id) else {
@@ -2316,13 +2326,20 @@ impl BrowserWindow {
         let boundary = self.pinned_count();
         self.tabs_mut().insert(boundary, tab);
         self.save_spaces(cx);
-        self.show_toast(if pinned { "Pinned" } else { "Unpinned" }, cx);
+        self.show_toast(
+            if pinned {
+                t("已固定", "Pinned")
+            } else {
+                t("已取消固定", "Unpinned")
+            },
+            cx,
+        );
     }
 
     fn add_to_favorites(&mut self, id: u64, cx: &mut Context<Self>) {
         self.move_to_favorites(id, usize::MAX, cx);
         self.save_spaces(cx);
-        self.show_toast("Added to Favorites", cx);
+        self.show_toast(t("已添加到收藏夹", "Added to Favorites"), cx);
     }
 
     /// Closes the unpinned tabs of this space, all but the one showing.
@@ -2355,10 +2372,15 @@ impl BrowserWindow {
         self.remember_closed(undo, cx);
         if cleared > 0 {
             self.show_toast(
-                format!(
-                    "Cleared {cleared} tab{}. ⌘Z brings {} back.",
-                    if cleared == 1 { "" } else { "s" },
-                    if cleared == 1 { "it" } else { "them" }
+                tf(
+                    || format!("已清除 {cleared} 个标签页。按 ⌘Z 可恢复。"),
+                    || {
+                        format!(
+                            "Cleared {cleared} tab{}. ⌘Z brings {} back.",
+                            if cleared == 1 { "" } else { "s" },
+                            if cleared == 1 { "it" } else { "them" }
+                        )
+                    },
                 ),
                 cx,
             );
@@ -2595,21 +2617,34 @@ impl BrowserWindow {
         }
         let persisted_count = self.spaces.iter().filter(|s| s.should_persist()).count();
         if persisted_count <= 1 {
-            self.show_toast("The last space can't be deleted", cx);
+            self.show_toast(
+                t("无法删除最后一个空间", "The last space can't be deleted"),
+                cx,
+            );
             return;
         }
         let id = space.id;
-        let message = format!("Delete “{}”?", space.name);
+        let message = tf(
+            || format!("确定要删除“{}”吗？", space.name),
+            || format!("Delete “{}”?", space.name),
+        );
         let detail = match space.tabs.len() {
-            0 => "It has no tabs.".to_string(),
-            1 => "Its tab will be closed. ⌘⇧T reopens it.".to_string(),
-            count => format!("Its {count} tabs will be closed. ⌘⇧T reopens them."),
+            0 => t("其中没有标签页。", "It has no tabs.").to_string(),
+            1 => t(
+                "其中的标签页将被关闭。按 ⌘⇧T 可重新打开。",
+                "Its tab will be closed. ⌘⇧T reopens it.",
+            )
+            .to_string(),
+            count => tf(
+                || format!("其中的 {count} 个标签页将被关闭。按 ⌘⇧T 可重新打开。"),
+                || format!("Its {count} tabs will be closed. ⌘⇧T reopens them."),
+            ),
         };
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             &message,
             Some(&detail),
-            &["Delete Space", "Cancel"],
+            &[t("删除空间", "Delete Space"), t("取消", "Cancel")],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -2662,7 +2697,13 @@ impl BrowserWindow {
             }
         }
         self.save_spaces(cx);
-        self.show_toast(format!("Deleted {}", removed.name), cx);
+        self.show_toast(
+            tf(
+                || format!("已删除 {}", removed.name),
+                || format!("Deleted {}", removed.name),
+            ),
+            cx,
+        );
     }
 
     /// Moves a tab into another space, keeping it pinned or not: at the end
@@ -2708,9 +2749,12 @@ impl BrowserWindow {
         let name = self.spaces[target].name.clone();
         self.show_toast(
             if reloads {
-                format!("Moved to {name}. It reloads in that Space's profile.")
+                tf(
+                    || format!("已移至 {name}。将在该空间的配置文件中重新加载。"),
+                    || format!("Moved to {name}. It reloads in that Space's profile."),
+                )
             } else {
-                format!("Moved to {name}")
+                tf(|| format!("已移至 {name}"), || format!("Moved to {name}"))
             },
             cx,
         );
@@ -3128,7 +3172,10 @@ impl BrowserWindow {
             CommandBarEvent::SwitchToTab(id) => self.activate(*id, window, cx),
             CommandBarEvent::CopyAnswer(answer) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(answer.clone()));
-                self.show_toast(format!("Copied {answer}"), cx);
+                self.show_toast(
+                    tf(|| format!("已复制 {answer}"), || format!("Copied {answer}")),
+                    cx,
+                );
                 self.focus_page(window, cx);
             }
             CommandBarEvent::Run(action) => {
@@ -3153,7 +3200,13 @@ impl BrowserWindow {
 
     fn run_local_skill(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_page(window, cx);
-        self.show_toast(format!("Running skill '{name}'…"), cx);
+        self.show_toast(
+            tf(
+                || format!("正在运行技能“{name}”…"),
+                || format!("Running skill '{name}'…"),
+            ),
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let skill_name = name.clone();
             let output = cx
@@ -3175,24 +3228,42 @@ impl BrowserWindow {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
                         if let Some(ms) = val.get("duration_ms").and_then(|v| v.as_u64()) {
-                            format!("Skill '{name}' finished ({ms}ms)")
+                            tf(
+                                || format!("技能“{name}”已完成（{ms}ms）"),
+                                || format!("Skill '{name}' finished ({ms}ms)"),
+                            )
                         } else {
-                            format!("Skill '{name}' finished")
+                            tf(
+                                || format!("技能“{name}”已完成"),
+                                || format!("Skill '{name}' finished"),
+                            )
                         }
                     } else {
-                        format!("Skill '{name}' finished")
+                        tf(
+                            || format!("技能“{name}”已完成"),
+                            || format!("Skill '{name}' finished"),
+                        )
                     }
                 }
                 Ok(out) => {
                     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     if stderr.is_empty() {
-                        format!("Skill '{name}' failed (exit {})", out.status)
+                        tf(
+                            || format!("技能“{name}”失败（退出码 {}）", out.status),
+                            || format!("Skill '{name}' failed (exit {})", out.status),
+                        )
                     } else {
                         let first_line = stderr.lines().next().unwrap_or(&stderr);
-                        format!("Skill '{name}' failed: {first_line}")
+                        tf(
+                            || format!("技能“{name}”失败：{first_line}"),
+                            || format!("Skill '{name}' failed: {first_line}"),
+                        )
                     }
                 }
-                Err(err) => format!("Could not run skill '{name}': {err}"),
+                Err(err) => tf(
+                    || format!("无法运行技能“{name}”：{err}"),
+                    || format!("Could not run skill '{name}': {err}"),
+                ),
             };
             this.update(cx, |this, cx| {
                 this.show_toast(message, cx);
@@ -3313,9 +3384,9 @@ impl BrowserWindow {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.show_toast(
             if markdown {
-                "Copied as Markdown"
+                t("已复制为 Markdown", "Copied as Markdown")
             } else {
-                "Copied URL"
+                t("已复制网址", "Copied URL")
             },
             cx,
         );
@@ -3328,7 +3399,7 @@ impl BrowserWindow {
         let tab_title = tab.title(cx);
         let tab_url = tab.url(cx);
         let Some(webview) = tab.webview.clone() else {
-            self.show_toast("Open a web page first", cx);
+            self.show_toast(t("请先打开网页", "Open a web page first"), cx);
             return;
         };
         let (target_id, ffi, wv_url) = {
@@ -3336,7 +3407,7 @@ impl BrowserWindow {
             (wv.target_id(), wv.devtools_ffi(), wv.url())
         };
         let Some(target_id) = target_id else {
-            self.show_toast("Page is not ready yet", cx);
+            self.show_toast(t("页面尚未就绪", "Page is not ready yet"), cx);
             return;
         };
         let effective_url = if wv_url.is_empty() { tab_url } else { wv_url };
@@ -3361,13 +3432,25 @@ impl BrowserWindow {
                     let bytes = md.len();
                     cx.write_to_clipboard(ClipboardItem::new_string(md));
                     let msg = if bytes < 1024 {
-                        format!("Copied Markdown ({bytes} B)")
+                        tf(
+                            || format!("已复制 Markdown（{bytes} B）"),
+                            || format!("Copied Markdown ({bytes} B)"),
+                        )
                     } else {
-                        format!("Copied Markdown ({:.1} KB)", bytes as f64 / 1024.0)
+                        tf(
+                            || format!("已复制 Markdown（{:.1} KB）", bytes as f64 / 1024.0),
+                            || format!("Copied Markdown ({:.1} KB)", bytes as f64 / 1024.0),
+                        )
                     };
                     this.show_toast(msg, cx);
                 }
-                Err(()) => this.show_toast("Could not copy page as Markdown", cx),
+                Err(()) => this.show_toast(
+                    t(
+                        "无法将页面复制为 Markdown",
+                        "Could not copy page as Markdown",
+                    ),
+                    cx,
+                ),
             })
             .ok();
         })
@@ -3409,9 +3492,9 @@ impl BrowserWindow {
             crate::agent::pinned_context::toggle_pin(tab_id, win_handle, space_id, title, url, cx);
         self.show_toast(
             if pinned {
-                "Pinned for Agents (MCP)"
+                t("已为 Agent 固定（MCP）", "Pinned for Agents (MCP)")
             } else {
-                "Unpinned from Agents (MCP)"
+                t("已取消为 Agent 固定（MCP）", "Unpinned from Agents (MCP)")
             },
             cx,
         );
@@ -3620,9 +3703,9 @@ impl BrowserWindow {
             |this, _, cx| this.toggle_sidebar(cx),
         )
         .aria_label(if self.show_sidebar {
-            "Hide Sidebar"
+            t("隐藏边栏", "Hide Sidebar")
         } else {
-            "Show Sidebar"
+            t("显示边栏", "Show Sidebar")
         })
     }
 
@@ -3644,7 +3727,7 @@ impl BrowserWindow {
                 self.icon_button("back", "arrow-left", can_go_back, cx, |this, _, cx| {
                     this.navigate_page(cx, |page| page.go_back())
                 })
-                .aria_label("Back"),
+                .aria_label(t("后退", "Back")),
             )
             .child(
                 self.icon_button(
@@ -3654,7 +3737,7 @@ impl BrowserWindow {
                     cx,
                     |this, _, cx| this.navigate_page(cx, |page| page.go_forward()),
                 )
-                .aria_label("Forward"),
+                .aria_label(t("前进", "Forward")),
             )
             .child(self.render_reload_button(has_page, cx))
     }
@@ -3693,7 +3776,7 @@ impl BrowserWindow {
         let button = div()
             .id("reload")
             .role(Role::Button)
-            .aria_label("Reload")
+            .aria_label(t("重新加载", "Reload"))
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -3741,7 +3824,7 @@ impl BrowserWindow {
         let filter_toggle = div()
             .id("sidebar-filter-toggle")
             .role(Role::Button)
-            .aria_label("Filter tabs & history")
+            .aria_label(t("筛选标签页与历史记录", "Filter tabs & history"))
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -3803,7 +3886,7 @@ impl BrowserWindow {
             div()
                 .id("sidebar-filter-bar")
                 .role(Role::SearchInput)
-                .aria_label("Filter tabs and history")
+                .aria_label(t("筛选标签页和历史记录", "Filter tabs and history"))
                 .aria_value(SharedString::from(self.sidebar_filter.text.clone()))
                 .track_focus(&self.sidebar_filter_focus)
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -3838,13 +3921,13 @@ impl BrowserWindow {
                 .child(icon("search", rgba(colors().text_faint)))
                 .child(div().flex_1().min_w_0().child(Self::render_field_text(
                     &self.sidebar_filter,
-                    "Filter tabs & history...",
+                    t("筛选标签页与历史记录...", "Filter tabs & history..."),
                 )))
                 .child(
                     div()
                         .id("sidebar-filter-clear")
                         .role(Role::Button)
-                        .aria_label("Close filter")
+                        .aria_label(t("关闭筛选", "Close filter"))
                         .flex()
                         .flex_shrink_0()
                         .items_center()
@@ -3926,9 +4009,9 @@ impl BrowserWindow {
             .relative()
             .role(Role::Button)
             .aria_label(if empty {
-                SharedString::from("Search or enter address")
+                SharedString::from(t("搜索或输入网址", "Search or enter address"))
             } else {
-                SharedString::from(format!("Address: {url}"))
+                SharedString::from(tf(|| format!("网址：{url}"), || format!("Address: {url}")))
             })
             .group(ADDRESS_GROUP)
             .flex()
@@ -3964,11 +4047,17 @@ impl BrowserWindow {
         let tools = self.webmcp_tools.get(&tab_id).filter(|t| !t.is_empty())?;
         let count = tools.len();
         let label = if count == 1 {
-            "Agent-Ready · 1 tool".to_string()
+            t("Agent 就绪 · 1 个工具", "Agent-Ready · 1 tool").to_string()
         } else {
-            format!("Agent-Ready · {count} tools")
+            tf(
+                || format!("Agent 就绪 · {count} 个工具"),
+                || format!("Agent-Ready · {count} tools"),
+            )
         };
-        let summary = format!("WebMCP tools: {}", tools.join(", "));
+        let summary = tf(
+            || format!("WebMCP 工具：{}", tools.join(", ")),
+            || format!("WebMCP tools: {}", tools.join(", ")),
+        );
         Some(
             div()
                 .id("webmcp-badge")
@@ -4008,7 +4097,7 @@ impl BrowserWindow {
         let spaces_overview_button = div()
             .id("spaces-overview-button")
             .role(Role::Button)
-            .aria_label("Spaces Overview")
+            .aria_label(t("空间概览", "Spaces Overview"))
             .relative()
             .flex()
             .flex_shrink_0()
@@ -4260,7 +4349,7 @@ impl BrowserWindow {
                                     cx,
                                     move |this, window, cx| this.add_to_split(id, window, cx),
                                 )
-                                .aria_label("Add to Split View"),
+                                .aria_label(t("添加到分屏视图", "Add to Split View")),
                             )
                         })
                         .child(
@@ -4270,7 +4359,7 @@ impl BrowserWindow {
                                 cx,
                                 move |this, window, cx| this.close_tab(id, window, cx),
                             )
-                            .aria_label("Close Tab"),
+                            .aria_label(t("关闭标签页", "Close Tab")),
                         ),
                 )
             })
@@ -4303,7 +4392,7 @@ impl BrowserWindow {
                                         cx,
                                         move |this, window, cx| this.add_to_split(id, window, cx),
                                     )
-                                    .aria_label("Add to Split View"),
+                                    .aria_label(t("添加到分屏视图", "Add to Split View")),
                                 )
                             })
                             .when(loaded, |buttons| {
@@ -4314,7 +4403,7 @@ impl BrowserWindow {
                                         cx,
                                         move |this, window, cx| this.close_tab(id, window, cx),
                                     )
-                                    .aria_label("Unload Tab"),
+                                    .aria_label(t("休眠标签页", "Unload Tab")),
                                 )
                             })
                             .child(
@@ -4324,7 +4413,7 @@ impl BrowserWindow {
                                     cx,
                                     move |this, window, cx| this.remove_tab(id, window, cx),
                                 )
-                                .aria_label("Remove Pin"),
+                                .aria_label(t("取消固定", "Remove Pin")),
                             ),
                     )
                 },
@@ -4372,7 +4461,7 @@ impl BrowserWindow {
                         .border_color(rgba(colors().stroke))
                         .text_xs()
                         .text_color(rgba(colors().text_faint))
-                        .child("Drop here for Favorites"),
+                        .child(t("拖放到此处以添加到收藏夹", "Drop here for Favorites")),
                     DropSlot::FavoritesEnd,
                     cx,
                 )
@@ -4384,7 +4473,7 @@ impl BrowserWindow {
             div()
                 .id("favorites")
                 .role(Role::TabList)
-                .aria_label("Favorites")
+                .aria_label(t("收藏夹", "Favorites"))
                 .grid()
                 .grid_cols(columns)
                 .flex_shrink_0()
@@ -4509,11 +4598,11 @@ impl BrowserWindow {
             Vec::new()
         };
         let (remove_label, remove_danger): (&'static str, bool) = if favorite {
-            ("Remove Favorite", true)
+            (t("移除收藏", "Remove Favorite"), true)
         } else if pinned {
-            ("Remove Pin", true)
+            (t("取消固定", "Remove Pin"), true)
         } else {
-            ("Close Tab", false)
+            (t("关闭标签页", "Close Tab"), false)
         };
         let menu = menu_surface()
             .id("tab-menu")
@@ -4526,34 +4615,51 @@ impl BrowserWindow {
             }))
             .when(pinned && loaded, |menu| {
                 menu.child(
-                    menu_item("tab-menu-unload", "minus", "Unload Tab", false).on_click(action(
-                        |this, id, window, cx| this.close_tab(id, window, cx),
-                    )),
+                    menu_item(
+                        "tab-menu-unload",
+                        "minus",
+                        t("休眠标签页", "Unload Tab"),
+                        false,
+                    )
+                    .on_click(action(|this, id, window, cx| {
+                        this.close_tab(id, window, cx)
+                    })),
                 )
             })
             // A favorite is only an icon, so it has no name to show.
             .when(!favorite, |menu| {
                 menu.child(
-                    menu_item("tab-menu-rename", "pencil", "Rename", false).on_click(action(
-                        |this, id, window, cx| this.start_tab_rename(id, window, cx),
-                    )),
+                    menu_item("tab-menu-rename", "pencil", t("重命名", "Rename"), false).on_click(
+                        action(|this, id, window, cx| this.start_tab_rename(id, window, cx)),
+                    ),
                 )
                 .child(
-                    menu_item("tab-menu-favorite", "star", "Add to Favorites", false)
-                        .on_click(action(|this, id, _, cx| this.add_to_favorites(id, cx))),
+                    menu_item(
+                        "tab-menu-favorite",
+                        "star",
+                        t("添加到收藏夹", "Add to Favorites"),
+                        false,
+                    )
+                    .on_click(action(|this, id, _, cx| this.add_to_favorites(id, cx))),
                 )
             })
             .child(
-                menu_item("tab-menu-duplicate", "copy", "Duplicate Tab", false).on_click(action(
-                    |this, id, window, cx| this.duplicate_tab(id, window, cx),
-                )),
+                menu_item(
+                    "tab-menu-duplicate",
+                    "copy",
+                    t("复制标签页", "Duplicate Tab"),
+                    false,
+                )
+                .on_click(action(|this, id, window, cx| {
+                    this.duplicate_tab(id, window, cx)
+                })),
             )
             .when(can_split, |menu| {
                 menu.child(
                     menu_item(
                         "tab-menu-split",
                         "layout-columns",
-                        "Open in Split View",
+                        t("在分屏视图中打开", "Open in Split View"),
                         false,
                     )
                     .on_click(action(|this, id, window, cx| {
@@ -4566,7 +4672,7 @@ impl BrowserWindow {
                     menu_item(
                         "tab-menu-separate",
                         "layout-columns",
-                        "Separate Split View",
+                        t("拆分分屏视图", "Separate Split View"),
                         false,
                     )
                     .on_click(action(|this, id, _, cx| this.separate_split(id, cx))),
@@ -4574,15 +4680,26 @@ impl BrowserWindow {
             })
             .when(pinned && !favorite, |menu| {
                 menu.child(
-                    menu_item("tab-menu-folder", "folder", "New folder", false).on_click(action(
-                        |this, id, window, cx| this.new_folder_around(id, window, cx),
-                    )),
+                    menu_item(
+                        "tab-menu-folder",
+                        "folder",
+                        t("新建文件夹", "New folder"),
+                        false,
+                    )
+                    .on_click(action(|this, id, window, cx| {
+                        this.new_folder_around(id, window, cx)
+                    })),
                 )
             })
             .when(in_folder, |menu| {
                 menu.child(
-                    menu_item("tab-menu-unfile", "folder", "Move out of folder", false)
-                        .on_click(action(|this, id, _, cx| this.move_out_of_folder(id, cx))),
+                    menu_item(
+                        "tab-menu-unfile",
+                        "folder",
+                        t("移出文件夹", "Move out of folder"),
+                        false,
+                    )
+                    .on_click(action(|this, id, _, cx| this.move_out_of_folder(id, cx))),
                 )
             })
             .child(
@@ -4590,11 +4707,11 @@ impl BrowserWindow {
                     "tab-menu-pin",
                     "pin",
                     if favorite {
-                        "Move to Pinned"
+                        t("移至固定标签页", "Move to Pinned")
                     } else if pinned {
-                        "Unpin"
+                        t("取消固定", "Unpin")
                     } else {
-                        "Pin Tab"
+                        t("固定标签页", "Pin Tab")
                     },
                     false,
                 )
@@ -4607,9 +4724,9 @@ impl BrowserWindow {
                         "tab-menu-agent-pin",
                         "map-pin",
                         if agent_pinned {
-                            "Unpin from Agents"
+                            t("取消为 Agent 固定", "Unpin from Agents")
                         } else {
-                            "Pin for Agents"
+                            t("为 Agent 固定", "Pin for Agents")
                         },
                         false,
                     )
@@ -4626,7 +4743,7 @@ impl BrowserWindow {
                             .py(px(4.))
                             .text_xs()
                             .text_color(rgba(colors().text_faint))
-                            .child("Move to Space"),
+                            .child(t("移至空间", "Move to Space")),
                     )
                     .children(move_targets.into_iter().map(|(target_idx, name, accent)| {
                         div()
@@ -4635,7 +4752,10 @@ impl BrowserWindow {
                                 target_idx as u64,
                             ))
                             .role(Role::MenuItem)
-                            .aria_label(SharedString::from(format!("Move to {name}")))
+                            .aria_label(SharedString::from(tf(
+                                || format!("移至 {name}"),
+                                || format!("Move to {name}"),
+                            )))
                             .flex()
                             .items_center()
                             .gap(px(10.))
@@ -4837,7 +4957,7 @@ impl BrowserWindow {
                 div()
                     .id("recent-records-toggle")
                     .role(Role::Button)
-                    .aria_label("Toggle recent records")
+                    .aria_label(t("展开或收起最近记录", "Toggle recent records"))
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -4871,7 +4991,10 @@ impl BrowserWindow {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgba(colors().text_faint))
-                            .child(format!("Recent ({count})")),
+                            .child(tf(
+                                || format!("最近记录（{count}）"),
+                                || format!("Recent ({count})"),
+                            )),
                     ),
             )
             .when(expanded, |row| {
@@ -4879,7 +5002,7 @@ impl BrowserWindow {
                     div()
                         .id("recent-records-clear")
                         .role(Role::Button)
-                        .aria_label("Clear recent records")
+                        .aria_label(t("清除最近记录", "Clear recent records"))
                         .flex_shrink_0()
                         .px(px(6.))
                         .py(px(2.))
@@ -4897,7 +5020,7 @@ impl BrowserWindow {
                             cx.stop_propagation();
                             this.clear_recent_records(cx);
                         }))
-                        .child("Clear"),
+                        .child(t("清除", "Clear")),
                 )
             });
 
@@ -4953,7 +5076,7 @@ impl BrowserWindow {
         let tabs = div()
             .id("space-tabs")
             .role(Role::TabList)
-            .aria_label("Tabs")
+            .aria_label(t("标签页", "Tabs"))
             .overflow_y_scroll()
             .relative()
             .left(px(offset))
@@ -5003,7 +5126,7 @@ impl BrowserWindow {
                             .border_color(rgba(colors().stroke))
                             .text_xs()
                             .text_color(rgba(colors().text_faint))
-                            .child("Drop here to pin"),
+                            .child(t("拖放到此处以固定", "Drop here to pin")),
                         DropSlot::PinnedStart,
                         cx,
                     ))
@@ -5037,7 +5160,7 @@ impl BrowserWindow {
                 div()
                     .id("new-tab")
                     .role(Role::Button)
-                    .aria_label("New Tab")
+                    .aria_label(t("新建标签页", "New Tab"))
                     .mt(px(4.))
                     .flex()
                     .flex_shrink_0()
@@ -5099,7 +5222,11 @@ impl BrowserWindow {
             let badge =
                 agent_pip::space_badge_color(has_agent, needs_attention, space.delivered_unread);
             let label: SharedString = if space.name.trim().is_empty() {
-                format!("Space {}", index + 1).into()
+                tf(
+                    || format!("空间 {}", index + 1),
+                    || format!("Space {}", index + 1),
+                )
+                .into()
             } else {
                 space.name.clone().into()
             };
@@ -5184,7 +5311,7 @@ impl BrowserWindow {
                     div()
                         .id("sidebar-space-add")
                         .role(Role::Button)
-                        .aria_label("Spaces Overview")
+                        .aria_label(t("空间概览", "Spaces Overview"))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -5265,7 +5392,7 @@ impl BrowserWindow {
                     div()
                         .id("clear-today")
                         .role(Role::Button)
-                        .aria_label("Clear Today's Tabs")
+                        .aria_label(t("清除今日标签页", "Clear Today's Tabs"))
                         .text_xs()
                         .text_color(rgba(colors().text_faint))
                         .cursor_pointer()
@@ -5273,7 +5400,7 @@ impl BrowserWindow {
                         .on_click(
                             cx.listener(|this, _, window, cx| this.clear_unpinned(window, cx)),
                         )
-                        .child("↓ Clear"),
+                        .child(t("↓ 清除", "↓ Clear")),
                 )
             })
     }
@@ -5294,7 +5421,7 @@ impl BrowserWindow {
         if url.is_empty() {
             return text
                 .text_color(rgba(colors().text_faint))
-                .child("Search or Enter URL...");
+                .child(t("搜索或输入网址...", "Search or Enter URL..."));
         }
         let scheme = url
             .split_once(':')
@@ -5469,7 +5596,7 @@ impl BrowserWindow {
                 div()
                     .id("home-search-pill")
                     .role(Role::Button)
-                    .aria_label("Search or enter address")
+                    .aria_label(t("搜索或输入网址", "Search or enter address"))
                     .w(px(440.))
                     .max_w_full()
                     .h(px(42.))
@@ -5491,7 +5618,7 @@ impl BrowserWindow {
                         div()
                             .text_sm()
                             .text_color(rgba(colors().text_faint))
-                            .child("Search or enter address"),
+                            .child(t("搜索或输入网址", "Search or enter address")),
                     ),
             )
             .child(
@@ -5502,25 +5629,24 @@ impl BrowserWindow {
                     .justify_center()
                     .gap(px(8.))
                     .child(
-                        action_pill("home-spaces-overview", "Spaces Overview").on_click(
-                            cx.listener(|this, _, window, cx| {
+                        action_pill("home-spaces-overview", t("空间概览", "Spaces Overview"))
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_spaces_overview(window, cx);
+                            })),
+                    )
+                    .child(
+                        action_pill("home-split-view", t("分屏视图", "Split View")).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.set_layout_kind(split::LayoutKind::Columns2, window, cx);
                             }),
                         ),
                     )
                     .child(
-                        action_pill("home-split-view", "Split View").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.set_layout_kind(split::LayoutKind::Columns2, window, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        action_pill("home-import-data", "Import Data").on_click(cx.listener(
-                            |this, _, window, cx| {
+                        action_pill("home-import-data", t("导入数据", "Import Data")).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.open_settings_tab(Some("import"), window, cx);
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             )
             .child(
@@ -5591,7 +5717,7 @@ impl BrowserWindow {
         floating_glass()
             .id("find-bar")
             .role(Role::SearchInput)
-            .aria_label("Find in page")
+            .aria_label(t("在页面中查找", "Find in page"))
             .aria_value(SharedString::from(find.text.clone()))
             .track_focus(&self.find_focus)
             .on_key_down(cx.listener(Self::on_find_key))
@@ -5608,12 +5734,10 @@ impl BrowserWindow {
             .gap_2()
             .text_sm()
             .child(icon("search", rgba(colors().text_dim)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Self::render_field_text(find, "Find in page")),
-            )
+            .child(div().flex_1().min_w_0().child(Self::render_field_text(
+                find,
+                t("在页面中查找", "Find in page"),
+            )))
             .children(self.render_find_count(cx))
             .child(
                 self.icon_button(
@@ -5623,7 +5747,7 @@ impl BrowserWindow {
                     cx,
                     |this, _, cx| this.find_step(false, cx),
                 )
-                .aria_label("Previous Match"),
+                .aria_label(t("上一个匹配项", "Previous Match")),
             )
             .child(
                 self.icon_button(
@@ -5633,13 +5757,13 @@ impl BrowserWindow {
                     cx,
                     |this, _, cx| this.find_step(true, cx),
                 )
-                .aria_label("Next Match"),
+                .aria_label(t("下一个匹配项", "Next Match")),
             )
             .child(
                 self.icon_button("find-close", "x", true, cx, |this, window, cx| {
                     this.close_find(window, cx)
                 })
-                .aria_label("Close Find"),
+                .aria_label(t("关闭查找", "Close Find")),
             )
     }
 
