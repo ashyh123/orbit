@@ -255,7 +255,7 @@ impl BrowserWindow {
 
     /// The tabs of the person's own Spaces, for the per-tab timer, the cap
     /// and the archive. Agent Spaces only sleep as a whole, once cold.
-    fn tab_uses(&self, cx: &App) -> Vec<TabUse> {
+    fn tab_uses(&self, cx: &Context<Self>) -> Vec<TabUse> {
         let window_id = self.browser_window_id(cx);
         self.spaces
             .iter()
@@ -272,26 +272,13 @@ impl BrowserWindow {
             .collect()
     }
 
-    fn browser_window_id(&self, cx: &App) -> Option<gpui::WindowId> {
-        let mut borrowed = None;
-        let mut borrowed_count = 0usize;
-        for handle in cx.windows() {
-            let Some(browser) = handle.downcast::<BrowserWindow>() else {
-                continue;
-            };
-            match browser.read(cx) {
-                Ok(other) => {
-                    if std::ptr::eq(other, self) {
-                        return Some(handle.window_id());
-                    }
-                }
-                Err(_) => {
-                    borrowed = Some(handle.window_id());
-                    borrowed_count += 1;
-                }
-            }
-        }
-        (borrowed_count == 1).then_some(borrowed).flatten()
+    fn browser_window_id(&self, cx: &Context<Self>) -> Option<gpui::WindowId> {
+        let target = cx.entity_id();
+        cx.windows().into_iter().find_map(|handle| {
+            let browser = handle.downcast::<BrowserWindow>()?;
+            let entity = browser.entity(cx).ok()?;
+            (entity.entity_id() == target).then_some(handle.window_id())
+        })
     }
 
     fn tab_use(
@@ -352,14 +339,8 @@ impl BrowserWindow {
         let Some(hub) = self.space_hub(cx) else {
             return false;
         };
-        let hub = hub.read(cx);
-        if hub.holds_tab(window_id, tab.id, cx) {
-            return true;
-        }
-        tab.webview
-            .as_ref()
-            .and_then(|w| w.read(cx).target_id())
-            .is_some_and(|target| hub.holds_target(window_id, &target))
+        let target = tab.webview.as_ref().and_then(|w| w.read(cx).target_id());
+        hub.read(cx).holds_target(window_id, target.as_deref())
     }
 
     fn space_use(&self, index: usize, cx: &App) -> SpaceUse {
@@ -379,7 +360,7 @@ impl BrowserWindow {
     }
 
     /// The loaded tabs of every cold Space that may sleep now.
-    fn cold_space_tabs(&self, limit: Option<Duration>, now: u64, cx: &App) -> Vec<u64> {
+    fn cold_space_tabs(&self, limit: Option<Duration>, now: u64, cx: &Context<Self>) -> Vec<u64> {
         (0..self.spaces.len())
             .filter(|&index| is_cold(&self.space_use(index, cx), limit, now))
             .flat_map(|index| {

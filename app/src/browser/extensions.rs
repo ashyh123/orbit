@@ -1926,28 +1926,13 @@ impl Hub {
     }
 
     /// Whether an open extension side panel or active extension access holds
-    /// Orbit tab `tab_id` in `window_id` so idle freezing/sleeping skips it.
-    pub(in crate::browser) fn holds_tab(&self, window_id: WindowId, tab_id: u64, cx: &App) -> bool {
-        let Some((ext_window_id, handle)) = self
-            .windows
-            .iter()
-            .find(|(_, handle)| handle.window_id() == window_id)
-        else {
-            return false;
-        };
-        let ext_tab_id = handle.read(cx).ok().and_then(|browser| {
-            browser
-                .all_tabs()
-                .find(|t| t.id == tab_id)
-                .and_then(|t| t.webview.as_ref())
-                .and_then(|w| BrowserWindow::extension_tab_id(w.read(cx), &self.tab_ids))
-        });
-        self.panel_or_access_holds(*ext_window_id, ext_tab_id)
-    }
-
-    /// Same check as [`Self::holds_tab`], using a tab's Chromium `target_id`
-    /// when `BrowserWindow` is currently mutably borrowed.
-    pub(in crate::browser) fn holds_target(&self, window_id: WindowId, target_id: &str) -> bool {
+    /// a tab in `window_id` (optionally identified by Chromium `target_id`)
+    /// so idle freezing/sleeping skips it.
+    pub(in crate::browser) fn holds_target(
+        &self,
+        window_id: WindowId,
+        target_id: Option<&str>,
+    ) -> bool {
         let Some((ext_window_id, _)) = self
             .windows
             .iter()
@@ -1955,7 +1940,7 @@ impl Hub {
         else {
             return false;
         };
-        let ext_tab_id = self.tab_ids.get(target_id).copied();
+        let ext_tab_id = target_id.and_then(|id| self.tab_ids.get(id).copied());
         self.panel_or_access_holds(*ext_window_id, ext_tab_id)
     }
 
