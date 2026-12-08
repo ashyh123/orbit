@@ -32,6 +32,26 @@ pub fn status_dot(size_px: f32, color: u32) -> Div {
         .bg(rgba(color))
 }
 
+/// A compact numeric pill badge for tabs and section headers.
+pub fn count_badge(count: usize) -> Div {
+    div()
+        .px(px(5.))
+        .h(px(15.))
+        .min_w(px(16.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(rgba(colors().glass))
+        .border_1()
+        .border_color(rgba(colors().stroke))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgba(colors().text_dim))
+        .child(SharedString::from(format!("{count}")))
+}
+
 /// A square icon button with hover/active glass states when `enabled`.
 pub fn icon_btn(
     id: impl Into<ElementId>,
@@ -133,15 +153,6 @@ pub fn section_card() -> Div {
         .border_color(rgba(colors().stroke))
         .flex()
         .flex_col()
-}
-
-/// A small uppercase/semibold section title.
-pub fn section_title(label: &'static str) -> Div {
-    div()
-        .text_size(px(11.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgba(colors().text_dim))
-        .child(label)
 }
 
 /// Shared download row used by both the sidebar (`downloads_ui`) and Hub.

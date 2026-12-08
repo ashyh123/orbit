@@ -44,8 +44,8 @@ pub struct Palette {
 
 pub const DARK: Palette = Palette {
     glass: 0x262626ff,
-    glass_hover: 0x232323ff,
-    glass_active: 0x2a2a2aff,
+    glass_hover: 0x303030ff,
+    glass_active: 0x3a3a3aff,
     glass_over_page: 0x1f1f1ff5,
     menu: 0x262626ff,
     stroke: 0x2e2e2eff,
@@ -632,5 +632,19 @@ mod tests {
     fn mix_rgb_blends_each_channel() {
         assert_eq!(mix_rgb(0x000000, 0xff8040, 0.5), 0x804020);
         assert_eq!(mix_rgb(0x123456, 0xabcdef, 0.), 0x123456);
+    }
+
+    #[test]
+    fn dark_hover_and_active_lift_above_glass() {
+        let luminance = |rgba: u32| -> u32 {
+            let r = (rgba >> 24) & 0xff;
+            let g = (rgba >> 16) & 0xff;
+            let b = (rgba >> 8) & 0xff;
+            r + g + b
+        };
+        assert!(luminance(DARK.glass_hover) > luminance(DARK.glass));
+        assert!(luminance(DARK.glass_active) > luminance(DARK.glass_hover));
+        assert_ne!(LIGHT.glass_hover, LIGHT.glass);
+        assert_ne!(LIGHT.glass_active, LIGHT.glass_hover);
     }
 }
