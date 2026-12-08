@@ -232,19 +232,33 @@ pub fn browser_shortcuts() -> Vec<String> {
 
 /// Something the command bar can run.
 pub struct Command {
-    /// What it is called in the bar, and what `page.js` may ask for by name.
+    /// Canonical English ID, and what `page.js` may ask for by name.
     pub name: &'static str,
+    /// Simplified Chinese label shown when `UiLanguage::ZhCn` is active.
+    pub label_zh: &'static str,
     /// Other words for it, for finding it by.
     pub also: &'static str,
     pub icon: &'static str,
     pub action: fn() -> Box<dyn Action>,
 }
 
+impl Command {
+    /// Display label for the active UI language.
+    pub fn label(&self) -> &'static str {
+        if crate::i18n::is_zh() {
+            self.label_zh
+        } else {
+            self.name
+        }
+    }
+}
+
 /// Defines the command bar's commands from one table.
 macro_rules! commands {
-    ($(($name:expr, $also:literal, $icon:literal, $action:expr)),* $(,)?) => {
+    ($(($name:expr, $label_zh:expr, $also:literal, $icon:literal, $action:expr)),* $(,)?) => {
         pub const COMMANDS: &[Command] = &[$(Command {
             name: $name,
+            label_zh: $label_zh,
             also: $also,
             icon: $icon,
             action: || Box::new($action),
@@ -255,83 +269,147 @@ macro_rules! commands {
 commands![
     (
         "Install uBlock Origin Lite",
+        "安装 uBlock Origin Lite",
         "ublock block ads adblock",
         "puzzle",
         InstallUblockLite
     ),
-    ("Close Tab", "", "x", CloseTab),
-    ("Reopen Closed Tab", "undo", "refresh", ReopenClosedTab),
-    ("Pin Tab", "unpin", "pin", TogglePin),
-    ("Clear Today", "unpinned tabs", "trash", ClearUnpinnedTabs),
-    ("Duplicate Tab", "copy clone", "copy", DuplicateTab),
+    ("Close Tab", "关闭标签页", "", "x", CloseTab),
+    (
+        "Reopen Closed Tab",
+        "重新打开关闭的标签页",
+        "undo",
+        "refresh",
+        ReopenClosedTab
+    ),
+    ("Pin Tab", "固定标签页", "unpin", "pin", TogglePin),
+    (
+        "Clear Today",
+        "清除今日标签页",
+        "unpinned tabs",
+        "trash",
+        ClearUnpinnedTabs
+    ),
+    (
+        "Duplicate Tab",
+        "复制标签页",
+        "copy clone",
+        "copy",
+        DuplicateTab
+    ),
     (
         "Mute All Tabs",
+        "静音所有标签页",
         "sound silence quiet",
         "volume-3",
         MuteAllTabs
     ),
-    ("Unmute All Tabs", "sound", "volume", UnmuteAllTabs),
-    ("Copy URL", "address link", "code", CopyUrl),
+    (
+        "Unmute All Tabs",
+        "取消静音所有标签页",
+        "sound",
+        "volume",
+        UnmuteAllTabs
+    ),
+    ("Copy URL", "复制网址", "address link", "code", CopyUrl),
     (
         "Copy URL as Markdown",
+        "将网址复制为 Markdown",
         "address link",
         "code",
         CopyUrlAsMarkdown
     ),
     (
         "Copy Page as Markdown",
+        "将页面复制为 Markdown",
         "markdown article text copy",
         "copy",
         CopyPageAsMarkdown
     ),
     (
         "Pin Page for Agents (MCP)",
+        "为 Agent 固定页面 (MCP)",
         "agent context pin resource mcp",
         "pin",
         PinContextForAgent
     ),
-    ("Paste and Go", "clipboard open", "clipboard", PasteAndGo),
-    ("Reload", "refresh", "refresh", Reload),
-    ("Hard Reload", "refresh cache", "refresh", HardReload),
-    ("Back", "", "arrow-left", Back),
-    ("Forward", "", "arrow-right", Forward),
-    ("Find in Page", "search", "search", Find),
+    (
+        "Paste and Go",
+        "粘贴并前往",
+        "clipboard open",
+        "clipboard",
+        PasteAndGo
+    ),
+    ("Reload", "重新加载", "refresh", "refresh", Reload),
+    (
+        "Hard Reload",
+        "强制重新加载",
+        "refresh cache",
+        "refresh",
+        HardReload
+    ),
+    ("Back", "后退", "", "arrow-left", Back),
+    ("Forward", "前进", "", "arrow-right", Forward),
+    ("Find in Page", "在页面中查找", "search", "search", Find),
     (
         "Keyboard Hints",
+        "键盘提示",
         "vimium hint mode click links",
         "pointer",
         ToggleHintMode
     ),
-    ("Reader Mode", "article", "book", ReaderMode),
+    ("Reader Mode", "阅读模式", "article", "book", ReaderMode),
     (
         "Picture in Picture",
+        "画中画",
         "pip float video",
         "device-tv",
         PictureInPicture
     ),
     (
         "Toggle Agent PiP Monitor",
+        "切换 Agent 画中画监视器",
         "agent pip floating monitor",
         "device-tv",
         ToggleAgentPip
     ),
-    ("Developer Tools", "inspect devtools", "code", DevTools),
-    ("Zoom In", "bigger", "plus", ZoomIn),
-    ("Zoom Out", "smaller", "minus", ZoomOut),
-    ("Actual Size", "zoom reset", "search", ZoomReset),
+    (
+        "Developer Tools",
+        "开发者工具",
+        "inspect devtools",
+        "code",
+        DevTools
+    ),
+    ("Zoom In", "放大", "bigger", "plus", ZoomIn),
+    ("Zoom Out", "缩小", "smaller", "minus", ZoomOut),
+    ("Actual Size", "实际大小", "zoom reset", "search", ZoomReset),
     (
         "Toggle Sidebar",
+        "切换边栏",
         "hide show",
         "layout-sidebar-left-collapse",
         ToggleSidebar
     ),
-    ("New Space", "", "plus", NewSpace),
-    ("Edit Space", "rename theme", "pencil", EditSpace),
-    ("Next Space", "", "arrow-right", NextSpace),
-    ("Previous Space", "", "arrow-left", PreviousSpace),
-    ("New Window", "", "plus", NewWindow),
+    ("New Space", "新建空间", "", "plus", NewSpace),
+    (
+        "Edit Space",
+        "编辑空间",
+        "rename theme",
+        "pencil",
+        EditSpace
+    ),
+    ("Next Space", "下一个空间", "", "arrow-right", NextSpace),
+    (
+        "Previous Space",
+        "上一个空间",
+        "",
+        "arrow-left",
+        PreviousSpace
+    ),
+    ("New Window", "新建窗口", "", "plus", NewWindow),
     (
         "New Private Window",
+        "新建无痕窗口",
         "incognito",
         "eye-off",
         NewPrivateWindow
@@ -342,97 +420,131 @@ commands![
             crate::brand::short_name!(),
             " Your Default Browser"
         ),
+        concat!("将 ", crate::brand::short_name!(), " 设为默认浏览器"),
         "default",
         "world",
         MakeDefaultBrowser
     ),
     (
         concat!("About ", crate::brand::short_name!()),
+        concat!("关于 ", crate::brand::short_name!()),
         "version license credits",
         "world",
         ShowAbout
     ),
     (
         "Little Windows for Links from Other Apps",
+        "用小窗打开其他应用的链接",
         "peek",
         "world",
         ToggleLittleLinks
     ),
-    ("Settings", "preferences options", "settings", ShowSettings),
+    (
+        "Settings",
+        "设置",
+        "preferences options",
+        "settings",
+        ShowSettings
+    ),
     (
         "Import from Another Browser",
+        "从其他浏览器导入",
         "chrome arc safari edge brave firefox cookies bookmarks history migrate",
         "download",
         ShowImport
     ),
-    ("History", "visited", "history", ShowHistory),
-    ("Downloads", "files", "download", ShowDownloads),
+    ("History", "历史记录", "visited", "history", ShowHistory),
+    ("Downloads", "下载", "files", "download", ShowDownloads),
     (
         "Agent Activity",
+        "Agent 活动",
         "audit log calls",
         "code",
         ShowAgentActivity
     ),
     (
         "Passwords",
+        "密码",
         "saved logins sign-ins password manager",
         "key",
         ShowPasswords
     ),
     (
         "Site Info",
+        "网站信息",
         "connection certificate secure permissions camera microphone location",
         "adjustments-horizontal",
         ShowSiteInfo
     ),
     (
         "Extensions",
+        "扩展",
         "add-ons plugins list",
         "puzzle",
         ShowExtensions
     ),
     (
         "Manage Extensions",
+        "管理扩展",
         "add-ons plugins",
         "puzzle",
         ManageExtensions
     ),
     (
         "Add Extension from Folder",
+        "从文件夹添加扩展",
         "unpacked extensions",
         "puzzle",
         LoadUnpackedExtension
     ),
     (
         "Send Feedback",
+        "发送反馈",
         "report problem bug help mail",
         "message-circle",
         SendFeedback
     ),
     (
         "Known Issues",
+        "已知问题",
         "help problems bugs",
         "alert-triangle",
         ShowKnownIssues
     ),
     (
         concat!(crate::brand::short_name!(), " Website"),
+        concat!(crate::brand::short_name!(), " 网站"),
         "help home page",
         "world",
         ShowWebsite
     ),
-    ("Privacy Policy", "help data", "lock", ShowPrivacyPolicy),
+    (
+        "Privacy Policy",
+        "隐私政策",
+        "help data",
+        "lock",
+        ShowPrivacyPolicy
+    ),
 ];
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}')
+}
 
 /// How well a command fits what was typed, lower being better.
 fn command_fit(command: &Command, query: &str) -> Option<u8> {
     let name = command.name.to_lowercase();
+    let label_zh = command.label_zh.to_lowercase();
+    let has_cjk = query.chars().any(is_cjk);
     let word_starts = |text: &str| text.split_whitespace().any(|word| word.starts_with(query));
-    if name.starts_with(query) {
+    if label_zh.starts_with(query) || name.starts_with(query) {
         Some(0)
-    } else if word_starts(&name) {
+    } else if word_starts(&label_zh) || word_starts(&name) {
         Some(1)
-    } else if word_starts(command.also) || name.contains(query) && query.len() >= 4 {
+    } else if word_starts(command.also)
+        || (has_cjk && label_zh.contains(query))
+        || ((name.contains(query) || label_zh.contains(query)) && query.chars().count() >= 4)
+    {
         Some(2)
     } else {
         None
@@ -442,7 +554,7 @@ fn command_fit(command: &Command, query: &str) -> Option<u8> {
 /// The commands that fit what was typed, best first.
 pub fn matching_commands(query: &str) -> Vec<&'static Command> {
     let query = query.trim().to_lowercase();
-    if query.len() < 2 {
+    if query.is_empty() || (!query.chars().any(is_cjk) && query.chars().count() < 2) {
         return Vec::new();
     }
     let mut found: Vec<_> = COMMANDS
@@ -453,9 +565,11 @@ pub fn matching_commands(query: &str) -> Vec<&'static Command> {
     found.into_iter().map(|(_, command)| command).collect()
 }
 
-/// A command by its exact name.
+/// A command by its exact English or Chinese name.
 pub fn command_named(name: &str) -> Option<&'static Command> {
-    COMMANDS.iter().find(|command| command.name == name)
+    COMMANDS
+        .iter()
+        .find(|command| command.name == name || command.label_zh == name)
 }
 
 /// Whether the browser itself uses a keystroke.
@@ -540,15 +654,17 @@ pub fn on_webview_edit_actions(
 
 /// What right-clicking Orbit's icon in the Dock offers.
 pub fn dock_menu() -> Vec<MenuItem> {
+    use crate::i18n::t;
     vec![
-        MenuItem::action("New Window", NewWindow),
-        MenuItem::action("New Private Window", NewPrivateWindow),
+        MenuItem::action(t("新建窗口", "New Window"), NewWindow),
+        MenuItem::action(t("新建无痕窗口", "New Private Window"), NewPrivateWindow),
     ]
 }
 
 /// The menu bar. Each item shows its shortcut, which makes the bindings above
 /// discoverable.
 pub fn menus(recently_closed: &[String]) -> Vec<Menu> {
+    use crate::i18n::t;
     fn menu(name: &'static str, items: Vec<MenuItem>) -> Menu {
         Menu {
             name: name.into(),
@@ -557,10 +673,10 @@ pub fn menus(recently_closed: &[String]) -> Vec<Menu> {
         }
     }
     let mut history = vec![
-        MenuItem::action("Back", Back),
-        MenuItem::action("Forward", Forward),
+        MenuItem::action(t("后退", "Back"), Back),
+        MenuItem::action(t("前进", "Forward"), Forward),
         MenuItem::separator(),
-        MenuItem::action("Show All History", ShowHistory),
+        MenuItem::action(t("显示所有历史记录", "Show All History"), ShowHistory),
     ];
     let closed: Vec<MenuItem> = recently_closed
         .iter()
@@ -577,157 +693,208 @@ pub fn menus(recently_closed: &[String]) -> Vec<Menu> {
         .collect();
     if !closed.is_empty() {
         history.push(MenuItem::separator());
-        history.push(MenuItem::submenu(menu("Recently Closed", closed)));
+        history.push(MenuItem::submenu(menu(
+            t("最近关闭的标签页", "Recently Closed"),
+            closed,
+        )));
     }
 
     vec![
         menu(
             crate::brand::NAME,
             vec![
-                MenuItem::action(concat!("About ", crate::brand::short_name!()), ShowAbout),
-                MenuItem::separator(),
-                MenuItem::action("Check for Updates…", crate::updates::CheckForUpdates),
                 MenuItem::action(
-                    concat!(
-                        "Make ",
-                        crate::brand::short_name!(),
-                        " Your Default Browser…"
+                    t(
+                        concat!("关于 ", crate::brand::short_name!()),
+                        concat!("About ", crate::brand::short_name!()),
+                    ),
+                    ShowAbout,
+                ),
+                MenuItem::separator(),
+                MenuItem::action(
+                    t("检查更新…", "Check for Updates…"),
+                    crate::updates::CheckForUpdates,
+                ),
+                MenuItem::action(
+                    t(
+                        concat!("将 ", crate::brand::short_name!(), " 设为默认浏览器…"),
+                        concat!(
+                            "Make ",
+                            crate::brand::short_name!(),
+                            " Your Default Browser…"
+                        ),
                     ),
                     MakeDefaultBrowser,
                 ),
-                MenuItem::action("Settings…", ShowSettings),
-                MenuItem::action("Extensions…", ManageExtensions),
+                MenuItem::action(t("设置…", "Settings…"), ShowSettings),
+                MenuItem::action(t("扩展…", "Extensions…"), ManageExtensions),
                 MenuItem::separator(),
-                MenuItem::action(concat!("Hide ", crate::brand::name!()), Hide),
-                MenuItem::action("Hide Others", HideOthers),
+                MenuItem::action(
+                    t(
+                        concat!("隐藏 ", crate::brand::name!()),
+                        concat!("Hide ", crate::brand::name!()),
+                    ),
+                    Hide,
+                ),
+                MenuItem::action(t("隐藏其他", "Hide Others"), HideOthers),
                 MenuItem::separator(),
-                MenuItem::action(concat!("Quit ", crate::brand::name!()), Quit),
+                MenuItem::action(
+                    t(
+                        concat!("退出 ", crate::brand::name!()),
+                        concat!("Quit ", crate::brand::name!()),
+                    ),
+                    Quit,
+                ),
             ],
         ),
         menu(
-            "File",
+            t("文件", "File"),
             vec![
-                MenuItem::action("New Tab", NewTab),
-                MenuItem::action("New Window", NewWindow),
-                MenuItem::action("New Private Window", NewPrivateWindow),
-                MenuItem::action("Open Location…", FocusAddressBar),
+                MenuItem::action(t("新建标签页", "New Tab"), NewTab),
+                MenuItem::action(t("新建窗口", "New Window"), NewWindow),
+                MenuItem::action(t("新建无痕窗口", "New Private Window"), NewPrivateWindow),
+                MenuItem::action(t("打开位置…", "Open Location…"), FocusAddressBar),
                 MenuItem::separator(),
-                MenuItem::action("Close Tab", CloseTab),
-                MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
+                MenuItem::action(t("关闭标签页", "Close Tab"), CloseTab),
+                MenuItem::action(
+                    t("重新打开关闭的标签页", "Reopen Closed Tab"),
+                    ReopenClosedTab,
+                ),
                 MenuItem::separator(),
-                MenuItem::action("Import from Another Browser…", ShowImport),
+                MenuItem::action(
+                    t("从其他浏览器导入…", "Import from Another Browser…"),
+                    ShowImport,
+                ),
                 MenuItem::separator(),
-                MenuItem::action("Save as PDF…", SaveAsPdf),
-                MenuItem::action("Print…", Print),
+                MenuItem::action(t("存储为 PDF…", "Save as PDF…"), SaveAsPdf),
+                MenuItem::action(t("打印…", "Print…"), Print),
             ],
         ),
         menu(
-            "Edit",
+            t("编辑", "Edit"),
             vec![
-                MenuItem::os_action("Undo", Undo, OsAction::Undo),
-                MenuItem::os_action("Redo", Redo, OsAction::Redo),
+                MenuItem::os_action(t("撤销", "Undo"), Undo, OsAction::Undo),
+                MenuItem::os_action(t("重做", "Redo"), Redo, OsAction::Redo),
                 MenuItem::separator(),
-                MenuItem::os_action("Cut", Cut, OsAction::Cut),
-                MenuItem::os_action("Copy", Copy, OsAction::Copy),
-                MenuItem::os_action("Paste", Paste, OsAction::Paste),
-                MenuItem::action("Paste and Go", PasteAndGo),
-                MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                MenuItem::os_action(t("剪切", "Cut"), Cut, OsAction::Cut),
+                MenuItem::os_action(t("拷贝", "Copy"), Copy, OsAction::Copy),
+                MenuItem::os_action(t("粘贴", "Paste"), Paste, OsAction::Paste),
+                MenuItem::action(t("粘贴并前往", "Paste and Go"), PasteAndGo),
+                MenuItem::os_action(t("全选", "Select All"), SelectAll, OsAction::SelectAll),
                 MenuItem::separator(),
-                MenuItem::action("Find…", Find),
-                MenuItem::action("Find Next", FindNext),
-                MenuItem::action("Find Previous", FindPrevious),
+                MenuItem::action(t("查找…", "Find…"), Find),
+                MenuItem::action(t("查找下一个", "Find Next"), FindNext),
+                MenuItem::action(t("查找上一个", "Find Previous"), FindPrevious),
             ],
         ),
         menu(
-            "View",
+            t("显示", "View"),
             vec![
-                MenuItem::action("Toggle Sidebar", ToggleSidebar),
-                MenuItem::action("Split View", ToggleSplitView),
-                MenuItem::action("Show Extensions", ShowExtensions),
-                MenuItem::action("Downloads", ShowDownloads),
+                MenuItem::action(t("切换边栏", "Toggle Sidebar"), ToggleSidebar),
+                MenuItem::action(t("分屏视图", "Split View"), ToggleSplitView),
+                MenuItem::action(t("显示扩展", "Show Extensions"), ShowExtensions),
+                MenuItem::action(t("下载", "Downloads"), ShowDownloads),
                 MenuItem::separator(),
-                MenuItem::action("Reload Page", Reload),
-                MenuItem::action("Hard Reload", HardReload),
-                MenuItem::action("Stop Loading", StopLoading),
+                MenuItem::action(t("重新加载页面", "Reload Page"), Reload),
+                MenuItem::action(t("强制重新加载", "Hard Reload"), HardReload),
+                MenuItem::action(t("停止加载", "Stop Loading"), StopLoading),
                 MenuItem::separator(),
-                MenuItem::action("Reader Mode", ReaderMode),
-                MenuItem::action("Picture in Picture", PictureInPicture),
+                MenuItem::action(t("阅读模式", "Reader Mode"), ReaderMode),
+                MenuItem::action(t("画中画", "Picture in Picture"), PictureInPicture),
                 MenuItem::separator(),
-                MenuItem::action("Zoom In", ZoomIn),
-                MenuItem::action("Zoom Out", ZoomOut),
-                MenuItem::action("Actual Size", ZoomReset),
+                MenuItem::action(t("放大", "Zoom In"), ZoomIn),
+                MenuItem::action(t("缩小", "Zoom Out"), ZoomOut),
+                MenuItem::action(t("实际大小", "Actual Size"), ZoomReset),
                 MenuItem::separator(),
-                MenuItem::action("Enter Full Screen", ToggleFullscreen),
+                MenuItem::action(t("进入全屏幕", "Enter Full Screen"), ToggleFullscreen),
                 MenuItem::separator(),
                 // What is for people building pages and extensions, out of
                 // the way of everyone else.
                 MenuItem::submenu(menu(
-                    "Developer",
+                    t("开发者", "Developer"),
                     vec![
-                        MenuItem::action("Developer Tools", DevTools),
-                        MenuItem::action("View Page Source", ViewSource),
+                        MenuItem::action(t("开发者工具", "Developer Tools"), DevTools),
+                        MenuItem::action(t("查看页面源代码", "View Page Source"), ViewSource),
                         MenuItem::separator(),
-                        MenuItem::action("Add Extension from Folder…", LoadUnpackedExtension),
+                        MenuItem::action(
+                            t("从文件夹添加扩展…", "Add Extension from Folder…"),
+                            LoadUnpackedExtension,
+                        ),
                     ],
                 )),
             ],
         ),
         // Where a Mac's browsers have it: after View.
-        menu("History", history),
+        menu(t("历史记录", "History"), history),
         menu(
-            "Spaces",
+            t("空间", "Spaces"),
             vec![
-                MenuItem::action("New Space", NewSpace),
-                MenuItem::action("Edit Space…", EditSpace),
-                MenuItem::action("Delete Space…", DeleteSpace),
+                MenuItem::action(t("新建空间", "New Space"), NewSpace),
+                MenuItem::action(t("编辑空间…", "Edit Space…"), EditSpace),
+                MenuItem::action(t("删除空间…", "Delete Space…"), DeleteSpace),
                 MenuItem::separator(),
-                MenuItem::action("Next Space", NextSpace),
-                MenuItem::action("Previous Space", PreviousSpace),
+                MenuItem::action(t("下一个空间", "Next Space"), NextSpace),
+                MenuItem::action(t("上一个空间", "Previous Space"), PreviousSpace),
             ],
         ),
         menu(
-            "Tabs",
+            t("标签页", "Tabs"),
             vec![
-                MenuItem::action("Pin / Unpin Tab", TogglePin),
-                MenuItem::action("Duplicate Tab", DuplicateTab),
-                MenuItem::action("Copy URL", CopyUrl),
-                MenuItem::action("Copy URL as Markdown", CopyUrlAsMarkdown),
-                MenuItem::action("Copy Page as Markdown", CopyPageAsMarkdown),
-                MenuItem::action("Pin Page for Agents (MCP)", PinContextForAgent),
+                MenuItem::action(t("固定 / 取消固定标签页", "Pin / Unpin Tab"), TogglePin),
+                MenuItem::action(t("复制标签页", "Duplicate Tab"), DuplicateTab),
+                MenuItem::action(t("复制网址", "Copy URL"), CopyUrl),
+                MenuItem::action(
+                    t("将网址复制为 Markdown", "Copy URL as Markdown"),
+                    CopyUrlAsMarkdown,
+                ),
+                MenuItem::action(
+                    t("将页面复制为 Markdown", "Copy Page as Markdown"),
+                    CopyPageAsMarkdown,
+                ),
+                MenuItem::action(
+                    t("为 Agent 固定页面 (MCP)", "Pin Page for Agents (MCP)"),
+                    PinContextForAgent,
+                ),
                 MenuItem::separator(),
-                MenuItem::action("Next Tab", NextTab),
-                MenuItem::action("Previous Tab", PreviousTab),
-                MenuItem::action("Last Used Tab", RecentTab),
+                MenuItem::action(t("下一个标签页", "Next Tab"), NextTab),
+                MenuItem::action(t("上一个标签页", "Previous Tab"), PreviousTab),
+                MenuItem::action(t("上次使用的标签页", "Last Used Tab"), RecentTab),
                 MenuItem::separator(),
-                MenuItem::action("Mute All Tabs", MuteAllTabs),
-                MenuItem::action("Unmute All Tabs", UnmuteAllTabs),
+                MenuItem::action(t("静音所有标签页", "Mute All Tabs"), MuteAllTabs),
+                MenuItem::action(t("取消静音所有标签页", "Unmute All Tabs"), UnmuteAllTabs),
                 MenuItem::separator(),
-                MenuItem::action("Clear Unpinned Tabs", ClearUnpinnedTabs),
+                MenuItem::action(
+                    t("清除未固定的标签页", "Clear Unpinned Tabs"),
+                    ClearUnpinnedTabs,
+                ),
             ],
         ),
         // gpui hands the menu called Window to AppKit, which lists the open
         // windows at the end of it.
         menu(
-            "Window",
+            t("窗口", "Window"),
             vec![
-                MenuItem::action("Minimize", Minimize),
-                MenuItem::action("Zoom", ZoomWindow),
+                MenuItem::action(t("最小化", "Minimize"), Minimize),
+                MenuItem::action(t("缩放", "Zoom"), ZoomWindow),
                 MenuItem::separator(),
-                MenuItem::action("Bring All to Front", BringAllToFront),
+                MenuItem::action(t("前置全部窗口", "Bring All to Front"), BringAllToFront),
             ],
         ),
         // Last, where a Mac app has it, and macOS adds its search to it.
         menu(
-            "Help",
+            t("帮助", "Help"),
             vec![
-                MenuItem::action("Send Feedback…", SendFeedback),
-                MenuItem::action("Known Issues", ShowKnownIssues),
+                MenuItem::action(t("发送反馈…", "Send Feedback…"), SendFeedback),
+                MenuItem::action(t("已知问题", "Known Issues"), ShowKnownIssues),
                 MenuItem::separator(),
                 MenuItem::action(
-                    concat!(crate::brand::short_name!(), " Website"),
+                    t(
+                        concat!(crate::brand::short_name!(), " 网站"),
+                        concat!(crate::brand::short_name!(), " Website"),
+                    ),
                     ShowWebsite,
                 ),
-                MenuItem::action("Privacy Policy", ShowPrivacyPolicy),
+                MenuItem::action(t("隐私政策", "Privacy Policy"), ShowPrivacyPolicy),
             ],
         ),
     ]
@@ -818,15 +985,42 @@ mod tests {
 
     #[test]
     fn the_help_menu_comes_last_and_starts_with_feedback() {
-        let menus = menus(&[]);
-        let help = menus.last().unwrap();
-        assert_eq!(help.name.as_ref(), "Help");
-        let MenuItem::Action { name, .. } = &help.items[0] else {
-            panic!("the first item is not a command");
-        };
-        assert_eq!(name.as_ref(), "Send Feedback…");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let menus = menus(&[]);
+            let help = menus.last().unwrap();
+            assert_eq!(help.name.as_ref(), "Help");
+            let MenuItem::Action { name, .. } = &help.items[0] else {
+                panic!("the first item is not a command");
+            };
+            assert_eq!(name.as_ref(), "Send Feedback…");
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            let menus = menus(&[]);
+            let help = menus.last().unwrap();
+            assert_eq!(help.name.as_ref(), "帮助");
+            let MenuItem::Action { name, .. } = &help.items[0] else {
+                panic!("the first item is not a command");
+            };
+            assert_eq!(name.as_ref(), "发送反馈…");
+        });
         assert_eq!(names("feedback"), ["Send Feedback"]);
         assert_eq!(names("bug")[0], "Send Feedback");
+    }
+
+    #[test]
+    fn chinese_command_labels_and_matching_work() {
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            let settings = command_named("Settings").unwrap();
+            assert_eq!(settings.label(), "设置");
+            assert_eq!(command_named("设置").unwrap().name, "Settings");
+            assert_eq!(names("设")[0], "Settings");
+            assert_eq!(names("设置"), ["Settings"]);
+            assert!(names("标签").contains(&"Close Tab"));
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let settings = command_named("Settings").unwrap();
+            assert_eq!(settings.label(), "Settings");
+        });
     }
 
     #[test]

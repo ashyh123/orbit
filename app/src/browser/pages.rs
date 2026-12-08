@@ -357,9 +357,12 @@ fn on_page_request(request: &Value, cx: &mut App) {
         }
         ("settings", "open-at-login") => {
             let on = request["on"].as_bool().unwrap_or(false);
-            let error = crate::login_item::set(on)
-                .err()
-                .map(|error| format!("Could not change opening at login: {error}"));
+            let error = crate::login_item::set(on).err().map(|error| {
+                crate::i18n::tf(
+                    || format!("无法更改开机自启设置：{error}"),
+                    || format!("Could not change opening at login: {error}"),
+                )
+            });
             send_settings(error, cx);
         }
         ("settings", "site-forget") => {
@@ -459,14 +462,14 @@ fn on_import_request(target_page: &'static str, action: &str, request: &Value, c
         normal_browser_window(cx)
     };
     let Some(handle) = handle else {
-        let error = "Open a browser window first.";
+        let error = crate::i18n::t("请先打开一个浏览器窗口。", "Open a browser window first.");
         post(target_page, json!({ "import": { "error": error } }), cx);
         return;
     };
     let Ok(task) = handle.update(cx, |this, _, cx| {
         this.run_import(choice, Some(target_page), cx)
     }) else {
-        let error = "The window closed.";
+        let error = crate::i18n::t("窗口已关闭。", "The window closed.");
         post(target_page, json!({ "import": { "error": error } }), cx);
         return;
     };
@@ -484,7 +487,10 @@ fn on_import_request(target_page: &'static str, action: &str, request: &Value, c
         cx.update(|cx| {
             if target_page == "welcome" {
                 if let Some(why) = trouble.filter(|_| window_showing("welcome", cx).is_none()) {
-                    let text = format!("The import didn't all come over: {why}");
+                    let text = crate::i18n::tf(
+                        || format!("部分数据未能成功导入：{why}"),
+                        || format!("The import didn't all come over: {why}"),
+                    );
                     if let Some(front) = front_window(cx) {
                         front
                             .update(cx, |this, _, cx| this.show_toast(text, cx))
@@ -506,7 +512,7 @@ fn pick_custom_import_folder(cx: &mut App) {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some("Choose User Data Folder".into()),
+        prompt: Some(crate::i18n::t("选择用户数据文件夹", "Choose User Data Folder").into()),
     });
     cx.spawn(async move |cx| {
         let Ok(Ok(Some(folders))) = picked.await else {
@@ -547,7 +553,7 @@ fn import_safari(target_page: &'static str, cx: &mut App) {
         files: true,
         directories: false,
         multiple: false,
-        prompt: Some("Import".into()),
+        prompt: Some(crate::i18n::t("导入", "Import").into()),
     });
     cx.spawn(async move |cx| {
         let file = match picked.await {
@@ -564,12 +570,14 @@ fn import_safari(target_page: &'static str, cx: &mut App) {
             } else {
                 normal_browser_window(cx)
             }
-            .ok_or("Open a browser window first.")?;
+            .ok_or_else(|| {
+                crate::i18n::t("请先打开一个浏览器窗口。", "Open a browser window first.")
+            })?;
             let task = handle
                 .update(cx, |this, _, cx| {
                     this.run_safari_import(file, target_page, cx)
                 })
-                .map_err(|_| "The window closed.")?;
+                .map_err(|_| crate::i18n::t("窗口已关闭。", "The window closed."))?;
             post(target_page, json!({ "safari": { "running": true } }), cx);
             Ok::<_, &str>(task)
         });
@@ -719,7 +727,13 @@ fn show_notice(which: &str, cx: &mut App) {
     handle
         .update(cx, |this, window, cx| match path {
             Some(path) => this.open_tab(super::links::file_url(&path), window, cx),
-            None => this.show_toast(format!("This build has no {name}"), cx),
+            None => this.show_toast(
+                crate::i18n::tf(
+                    || format!("此版本不包含 {name}"),
+                    || format!("This build has no {name}"),
+                ),
+                cx,
+            ),
         })
         .ok();
 }
@@ -730,7 +744,7 @@ fn pick_downloads_folder(cx: &mut App) {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some("Choose".into()),
+        prompt: Some(crate::i18n::t("选择", "Choose").into()),
     });
     cx.spawn(async move |cx| {
         let Ok(Ok(Some(folders))) = picked.await else {
@@ -771,10 +785,13 @@ fn export(cx: &mut App) {
             .spawn(async move { prefs::write_atomic(&path, file.to_string().as_bytes()) })
             .await;
         cx.update(|cx| match written {
-            Ok(()) => toast("Exported", cx),
+            Ok(()) => toast(crate::i18n::t("已导出", "Exported"), cx),
             Err(error) => {
                 log::warn!("could not export: {error}");
-                send_settings(Some("That file could not be written".into()), cx);
+                send_settings(
+                    Some(crate::i18n::t("无法写入该文件", "That file could not be written").into()),
+                    cx,
+                );
             }
         });
     })
@@ -782,12 +799,20 @@ fn export(cx: &mut App) {
 }
 
 fn read_export(path: &std::path::Path) -> Result<String, String> {
-    let unreadable = |_| "That file could not be read".to_string();
+    let unreadable =
+        |_| crate::i18n::t("无法读取该文件", "That file could not be read").to_string();
     let length = std::fs::metadata(path).map_err(unreadable)?.len();
     if !sync::is_reasonable_size(length) {
-        return Err(concat!(
-            "That file is too big to be an export from ",
-            crate::brand::short_name!()
+        return Err(crate::i18n::t(
+            concat!(
+                "该文件过大，不是来自 ",
+                crate::brand::short_name!(),
+                " 的导出文件"
+            ),
+            concat!(
+                "That file is too big to be an export from ",
+                crate::brand::short_name!()
+            ),
         )
         .into());
     }
@@ -799,7 +824,7 @@ fn import(cx: &mut App) {
         files: true,
         directories: false,
         multiple: false,
-        prompt: Some("Import".into()),
+        prompt: Some(crate::i18n::t("导入", "Import").into()),
     });
     cx.spawn(async move |cx| {
         let Ok(Ok(Some(files))) = picked.await else {
@@ -831,7 +856,13 @@ fn import(cx: &mut App) {
 fn finish_import(imported: sync::Imported, cx: &mut App) {
     let Some(handle) = frontmost_window(cx) else {
         send_settings(
-            Some("Open one of your own windows, not a private one, to import into".into()),
+            Some(
+                crate::i18n::t(
+                    "请先打开一个普通窗口（非无痕窗口）以导入数据",
+                    "Open one of your own windows, not a private one, to import into",
+                )
+                .into(),
+            ),
             cx,
         );
         return;
@@ -839,9 +870,9 @@ fn finish_import(imported: sync::Imported, cx: &mut App) {
     let refused = handle
         .read(cx)
         .map(|this| this.refuses_import())
-        .unwrap_or(Some("The window closed."));
+        .unwrap_or_else(|_| Some(crate::i18n::t("窗口已关闭。", "The window closed.")));
     if let Some(why) = refused {
-        send_settings(Some(why.trim_end_matches('.').to_string()), cx);
+        send_settings(Some(why.trim_end_matches(['.', '。']).to_string()), cx);
         return;
     }
     settings::set(imported.settings);
@@ -854,7 +885,7 @@ fn finish_import(imported: sync::Imported, cx: &mut App) {
     handle
         .update(cx, |this, _, cx| {
             this.add_imported(spaces, favorites, cx);
-            this.show_toast("Imported", cx);
+            this.show_toast(crate::i18n::t("已导入", "Imported"), cx);
         })
         .ok();
 }
@@ -950,7 +981,13 @@ impl BrowserWindow {
                 cx.defer(move |cx| show_outside_private(url, cx))
             }
             Some(url) => self.show_page(url, window, cx),
-            None => self.show_toast(format!("There is no {}://{name}", crate::brand::SCHEME), cx),
+            None => self.show_toast(
+                crate::i18n::tf(
+                    || format!("不存在 {}://{name}", crate::brand::SCHEME),
+                    || format!("There is no {}://{name}", crate::brand::SCHEME),
+                ),
+                cx,
+            ),
         }
     }
 
@@ -963,16 +1000,31 @@ impl BrowserWindow {
         // The reader page lives in the main profile, out of reach from here,
         // and sending the article elsewhere would take it out of the window.
         if self.is_private() {
-            self.show_toast("Reader mode is not available in private windows", cx);
+            self.show_toast(
+                crate::i18n::t(
+                    "无痕窗口中不支持阅读模式",
+                    "Reader mode is not available in private windows",
+                ),
+                cx,
+            );
             return;
         }
         // Its page is one of Orbit's own, which an agent's window never has.
         if self.is_agent() {
-            self.show_toast("Reader mode is not available in an agent's window", cx);
+            self.show_toast(
+                crate::i18n::t(
+                    "Agent 窗口中不支持阅读模式",
+                    "Reader mode is not available in an agent's window",
+                ),
+                cx,
+            );
             return;
         }
         if !url.starts_with("https://") && !url.starts_with("http://") {
-            self.show_toast("Reader mode is for web pages", cx);
+            self.show_toast(
+                crate::i18n::t("阅读模式仅适用于网页", "Reader mode is for web pages"),
+                cx,
+            );
             return;
         }
         let nonce = crate::page_channel::new_token();
@@ -1018,7 +1070,13 @@ impl BrowserWindow {
         let url = tab.map(|tab| tab.url(cx)).unwrap_or_default();
         let article = finished.and_then(|text| reader::article(&text, &url));
         let (Some(page), Some(article)) = (page, article) else {
-            self.show_toast("There is no article on this page", cx);
+            self.show_toast(
+                crate::i18n::t(
+                    "此页面中没有可提取的文章",
+                    "There is no article on this page",
+                ),
+                cx,
+            );
             return;
         };
         let articles = cx.default_global::<Articles>();

@@ -29,19 +29,32 @@ thread_local! {
 /// configured either.
 fn check_config(feed: Option<&str>, key: Option<&str>) -> Result<(), &'static str> {
     let (Some(feed), Some(key)) = (feed, key) else {
-        return Err(concat!(
-            "This copy of ",
-            crate::brand::short_name!(),
-            " was built without updates, so it does not update itself. A release from the \
-             website does."
+        return Err(crate::i18n::t(
+            concat!(
+                "此版本的 ",
+                crate::brand::short_name!(),
+                " 未包含更新组件，因此无法自动更新。从官网下载的发行版支持自动更新。"
+            ),
+            concat!(
+                "This copy of ",
+                crate::brand::short_name!(),
+                " was built without updates, so it does not update itself. A release from the \
+                 website does."
+            ),
         ));
     };
     if !feed.starts_with("https://") {
-        return Err("The update feed is not https.");
+        return Err(crate::i18n::t(
+            "更新源未使用 https。",
+            "The update feed is not https.",
+        ));
     }
     let key = base64::engine::general_purpose::STANDARD.decode(key);
     if key.map(|key| key.len()) != Ok(32) {
-        return Err("The update key is not an EdDSA public key.");
+        return Err(crate::i18n::t(
+            "更新密钥不是有效的 EdDSA 公钥。",
+            "The update key is not an EdDSA public key.",
+        ));
     }
     Ok(())
 }
@@ -83,14 +96,17 @@ pub fn check_for_updates(_: &CheckForUpdates, cx: &mut App) {
     let can_move = crate::move_to_applications::misplaced()
         .is_some_and(|misplaced| misplaced.update_reason() == reason);
     let buttons: &[&str] = if can_move {
-        &["Not Now", "Move to Applications"]
+        &[
+            crate::i18n::t("暂不", "Not Now"),
+            crate::i18n::t("移至“应用程序”", "Move to Applications"),
+        ]
     } else {
-        &["OK"]
+        &[crate::i18n::t("好", "OK")]
     };
     let answer = window.update(cx, |_, window, cx| {
         window.prompt(
             PromptLevel::Info,
-            "Updates are off",
+            crate::i18n::t("更新已关闭", "Updates are off"),
             Some(reason),
             buttons,
             cx,
@@ -156,27 +172,27 @@ mod platform {
     }
 
     pub fn start() -> Result<(), &'static str> {
-        const MISSING: &str = "Sparkle is not in this build.";
-        let bundle = main_bundle().ok_or(MISSING)?;
-        let name = ns_string(c"Sparkle.framework").ok_or(MISSING)?;
+        let missing = crate::i18n::t("此版本未包含 Sparkle。", "Sparkle is not in this build.");
+        let bundle = main_bundle().ok_or(missing)?;
+        let name = ns_string(c"Sparkle.framework").ok_or(missing)?;
         // SAFETY: all receivers were checked, the controller is created on
         // the main thread as Sparkle requires, and gpui has finished launching
         // by now. The nil delegates are allowed by its header.
         unsafe {
             let frameworks: *mut AnyObject = msg_send![bundle, privateFrameworksPath];
-            let frameworks = frameworks.as_ref().ok_or(MISSING)?;
+            let frameworks = frameworks.as_ref().ok_or(missing)?;
             let path: *mut AnyObject = msg_send![frameworks, stringByAppendingPathComponent: name];
             let sparkle: *mut AnyObject = msg_send![
-                AnyClass::get(c"NSBundle").ok_or(MISSING)?,
+                AnyClass::get(c"NSBundle").ok_or(missing)?,
                 bundleWithPath: path
             ];
-            let sparkle = sparkle.as_ref().ok_or(MISSING)?;
+            let sparkle = sparkle.as_ref().ok_or(missing)?;
             let loaded: Bool = msg_send![sparkle, load];
+            let load_failed = crate::i18n::t("无法加载 Sparkle。", "Sparkle could not be loaded.");
             if !loaded.as_bool() {
-                return Err("Sparkle could not be loaded.");
+                return Err(load_failed);
             }
-            let class = AnyClass::get(c"SPUStandardUpdaterController")
-                .ok_or("Sparkle could not be loaded.")?;
+            let class = AnyClass::get(c"SPUStandardUpdaterController").ok_or(load_failed)?;
             let controller: *mut AnyObject = msg_send![class, alloc];
             let none: *mut AnyObject = ptr::null_mut();
             let controller: *mut AnyObject = msg_send![
@@ -186,7 +202,10 @@ mod platform {
                 userDriverDelegate: none
             ];
             if controller.is_null() {
-                return Err("Sparkle did not start.");
+                return Err(crate::i18n::t(
+                    "Sparkle 未能启动。",
+                    "Sparkle did not start.",
+                ));
             }
             CONTROLLER.set(controller);
         }
@@ -212,8 +231,10 @@ mod tests {
 
     #[test]
     fn a_dev_build_with_no_settings_stays_off_and_says_so() {
-        let reason = check_config(None, None).unwrap_err();
-        assert!(reason.contains("built without updates"), "{reason}");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let reason = check_config(None, None).unwrap_err();
+            assert!(reason.contains("built without updates"), "{reason}");
+        });
     }
 
     #[test]
@@ -224,8 +245,10 @@ mod tests {
 
     #[test]
     fn a_feed_anyone_can_rewrite_is_refused() {
-        let reason = check_config(Some("http://orbit.example/a.xml"), Some(KEY)).unwrap_err();
-        assert!(reason.contains("https"), "{reason}");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let reason = check_config(Some("http://orbit.example/a.xml"), Some(KEY)).unwrap_err();
+            assert!(reason.contains("https"), "{reason}");
+        });
     }
 
     #[test]
@@ -238,12 +261,14 @@ mod tests {
     #[test]
     fn a_disk_image_keeps_updates_off_and_says_why() {
         use crate::move_to_applications::Misplaced;
-        let reason = where_it_can_update(Some(Misplaced::DiskImage)).unwrap_err();
-        assert!(reason.contains("disk image"), "{reason}");
-        assert!(reason.contains("Applications"), "{reason}");
-        let reason = where_it_can_update(Some(Misplaced::Translocated)).unwrap_err();
-        assert!(reason.contains("Applications"), "{reason}");
-        assert_eq!(where_it_can_update(None), Ok(()));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let reason = where_it_can_update(Some(Misplaced::DiskImage)).unwrap_err();
+            assert!(reason.contains("disk image"), "{reason}");
+            assert!(reason.contains("Applications"), "{reason}");
+            let reason = where_it_can_update(Some(Misplaced::Translocated)).unwrap_err();
+            assert!(reason.contains("Applications"), "{reason}");
+            assert_eq!(where_it_can_update(None), Ok(()));
+        });
     }
 
     #[test]

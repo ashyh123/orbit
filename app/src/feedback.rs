@@ -50,35 +50,66 @@ enum Log {
 const SENT_LOG_NAME: &str = concat!(brand::name!(), " log.log");
 
 fn subject() -> String {
-    format!(
-        "{} {} feedback",
-        brand::SHORT_NAME,
-        env!("CARGO_PKG_VERSION")
+    crate::i18n::tf(
+        || format!("{} {} 反馈", brand::SHORT_NAME, env!("CARGO_PKG_VERSION")),
+        || {
+            format!(
+                "{} {} feedback",
+                brand::SHORT_NAME,
+                env!("CARGO_PKG_VERSION")
+            )
+        },
     )
 }
 
 fn body(system: &str, log: Log) -> String {
-    const WHAT: &str = concat!(
-        "what ",
-        brand::short_name!(),
-        " did lately (windows, extensions, downloads starting, errors) and which version \
-         ran on which Mac. It does not name the pages you visited."
+    let what = crate::i18n::t(
+        concat!(
+            brand::short_name!(),
+            " 近期运行情况（窗口、扩展、下载启动、错误等）以及所用版本和 Mac 机型信息，其中不包含您访问过的网页名称。"
+        ),
+        concat!(
+            "what ",
+            brand::short_name!(),
+            " did lately (windows, extensions, downloads starting, errors) and which version \
+             ran on which Mac. It does not name the pages you visited."
+        ),
     );
     let first = match log {
-        Log::Attached => format!(
-            "{}'s log is attached ({SENT_LOG_NAME}): {WHAT} Remove it from this mail if you \
-             would rather not send it.",
-            brand::SHORT_NAME
+        Log::Attached => crate::i18n::tf(
+            || {
+                format!("已附上 {} 的日志（{SENT_LOG_NAME}）：包含 {what} 如不想发送，可从邮件中移除该附件。", brand::SHORT_NAME)
+            },
+            || {
+                format!(
+                "{}'s log is attached ({SENT_LOG_NAME}): {what} Remove it from this mail if you \
+                 would rather not send it.",
+                brand::SHORT_NAME
+            )
+            },
         ),
-        Log::Shown => format!(
-            "{}'s log is shown in the Finder ({SENT_LOG_NAME}), for you to attach if you like: \
-             {WHAT}",
-            brand::SHORT_NAME
+        Log::Shown => crate::i18n::tf(
+            || {
+                format!("已在访达中显示 {} 的日志（{SENT_LOG_NAME}），您可根据需要手动添加附件：包含 {what}", brand::SHORT_NAME)
+            },
+            || {
+                format!(
+                    "{}'s log is shown in the Finder ({SENT_LOG_NAME}), for you to attach if you \
+                 like: {what}",
+                    brand::SHORT_NAME
+                )
+            },
         ),
-        Log::Missing => "There was no log to include.".to_string(),
+        Log::Missing => {
+            crate::i18n::t("没有可附带的日志。", "There was no log to include.").to_string()
+        }
     };
+    let prompt = crate::i18n::t(
+        "发生了什么问题？您原本期望它如何表现？",
+        "What happened, and what did you expect to happen?",
+    );
     format!(
-        "{first}\n\nWhat happened, and what did you expect to happen?\n\n\n\n\
+        "{first}\n\n{prompt}\n\n\n\n\
          ---\n{} {}\n{system}\n",
         brand::SHORT_NAME,
         env!("CARGO_PKG_VERSION"),
@@ -173,16 +204,18 @@ mod tests {
 
     #[test]
     fn the_mail_says_first_that_the_log_is_there_and_what_is_in_it() {
-        let attached = body("macOS 15.1, arm64, Apple M2", Log::Attached);
-        let first = attached.lines().next().unwrap();
-        assert!(first.contains("log is attached"), "{first}");
-        assert!(first.contains("Remove it"), "{first}");
-        assert!(first.contains("does not name the pages"), "{first}");
-        assert!(attached.contains(env!("CARGO_PKG_VERSION")));
-        assert!(attached.contains("macOS 15.1, arm64, Apple M2"));
-        let shown = body("macOS", Log::Shown);
-        assert!(shown.lines().next().unwrap().contains("Finder"));
-        assert!(body("macOS", Log::Missing).starts_with("There was no log"));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let attached = body("macOS 15.1, arm64, Apple M2", Log::Attached);
+            let first = attached.lines().next().unwrap();
+            assert!(first.contains("log is attached"), "{first}");
+            assert!(first.contains("Remove it"), "{first}");
+            assert!(first.contains("does not name the pages"), "{first}");
+            assert!(attached.contains(env!("CARGO_PKG_VERSION")));
+            assert!(attached.contains("macOS 15.1, arm64, Apple M2"));
+            let shown = body("macOS", Log::Shown);
+            assert!(shown.lines().next().unwrap().contains("Finder"));
+            assert!(body("macOS", Log::Missing).starts_with("There was no log"));
+        });
     }
 
     #[test]

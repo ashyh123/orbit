@@ -16,21 +16,39 @@ use crate::brand;
 pub const ADDRESS: &str = "";
 
 fn subject() -> String {
-    format!(
-        "{} {} crash report",
-        brand::SHORT_NAME,
-        env!("CARGO_PKG_VERSION")
+    crate::i18n::tf(
+        || {
+            format!(
+                "{} {} 崩溃报告",
+                brand::SHORT_NAME,
+                env!("CARGO_PKG_VERSION")
+            )
+        },
+        || {
+            format!(
+                "{} {} crash report",
+                brand::SHORT_NAME,
+                env!("CARGO_PKG_VERSION")
+            )
+        },
     )
 }
 
 fn body(system: &str, attached: bool) -> String {
     let attachment = if attached {
-        "The crash report is attached."
+        crate::i18n::t("已附上崩溃报告。", "The crash report is attached.")
     } else {
-        "There was no crash report to attach."
+        crate::i18n::t(
+            "没有可附带的崩溃报告。",
+            "There was no crash report to attach.",
+        )
     };
+    let prompt = crate::i18n::t(
+        "发生崩溃时您正在做什么？（选填）",
+        "What were you doing when it happened? (Optional)",
+    );
     format!(
-        "What were you doing when it happened? (Optional)\n\n\n\n\
+        "{prompt}\n\n\n\n\
          ---\n{attachment}\n{} {}\n{system}\n",
         brand::SHORT_NAME,
         env!("CARGO_PKG_VERSION"),
@@ -211,10 +229,12 @@ mod tests {
 
     #[test]
     fn the_body_says_whether_anything_is_attached_and_what_ran() {
-        let with = body("macOS 15.1, arm64", true);
-        assert!(with.contains("attached"));
-        assert!(with.contains(env!("CARGO_PKG_VERSION")));
-        assert!(with.contains("macOS 15.1, arm64"));
-        assert!(body("macOS", false).contains("no crash report"));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let with = body("macOS 15.1, arm64", true);
+            assert!(with.contains("attached"));
+            assert!(with.contains(env!("CARGO_PKG_VERSION")));
+            assert!(with.contains("macOS 15.1, arm64"));
+            assert!(body("macOS", false).contains("no crash report"));
+        });
     }
 }

@@ -33,11 +33,11 @@ impl SitePermission {
     /// What to call this in a list of a site's permissions.
     pub fn label(&self) -> String {
         match self.kind.as_str() {
-            "camera" => "Camera".into(),
-            "microphone" => "Microphone".into(),
-            "location" => "Location".into(),
-            "notifications" => "Notifications".into(),
-            "clipboard" => "Clipboard".into(),
+            "camera" => crate::i18n::t("摄像头", "Camera").into(),
+            "microphone" => crate::i18n::t("麦克风", "Microphone").into(),
+            "location" => crate::i18n::t("位置", "Location").into(),
+            "notifications" => crate::i18n::t("通知", "Notifications").into(),
+            "clipboard" => crate::i18n::t("剪贴板", "Clipboard").into(),
             words => {
                 let mut letters = words.chars();
                 letters.next().map_or_else(String::new, |first| {
@@ -336,6 +336,20 @@ mod tests {
         assert_eq!(verdict_for(saved, &midi), Verdict::Allow);
         let permissions = permissions_of(&sites["https://a.com/"]);
         assert_eq!(permissions[0].label(), "Use MIDI devices");
+    }
+
+    #[test]
+    fn known_permission_labels_localize_with_language() {
+        let camera = SitePermission {
+            kind: "camera".into(),
+            allowed: true,
+        };
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            assert_eq!(camera.label(), "摄像头");
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(camera.label(), "Camera");
+        });
     }
 
     #[test]
