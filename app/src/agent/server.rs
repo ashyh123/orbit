@@ -9,7 +9,6 @@
 use std::{
     collections::HashMap,
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -21,7 +20,7 @@ use std::{
 use futures::channel::mpsc::UnboundedSender;
 use orbit_agent::{
     protocol::{Error, Reply, Request, MAX_LINE},
-    socket::{stop_pair, Listener, Stop, Stopped},
+    socket::{stop_pair, Listener, Stop, Stopped, Stream},
 };
 
 use super::fast_router::FastRouter;
@@ -52,7 +51,7 @@ pub struct Serving {
     stop: Stop,
     accepting: Option<JoinHandle<()>>,
     /// Every open connection, to hang up on when serving stops.
-    open: Arc<Mutex<HashMap<u64, UnixStream>>>,
+    open: Arc<Mutex<HashMap<u64, Stream>>>,
 }
 
 /// Serves the socket at `path`, telling `inbound` what happens on it.
@@ -69,7 +68,7 @@ pub(crate) fn serve_with_router(
 ) -> io::Result<Serving> {
     let listener = Listener::bind(path)?;
     let (stop, stopped) = stop_pair()?;
-    let open: Arc<Mutex<HashMap<u64, UnixStream>>> = Arc::default();
+    let open: Arc<Mutex<HashMap<u64, Stream>>> = Arc::default();
     let accepting = {
         let open = open.clone();
         std::thread::Builder::new()
@@ -103,7 +102,7 @@ impl Serving {
 fn accept(
     listener: Listener,
     stopped: &Stopped,
-    open: &Arc<Mutex<HashMap<u64, UnixStream>>>,
+    open: &Arc<Mutex<HashMap<u64, Stream>>>,
     inbound: &UnboundedSender<Inbound>,
     fast_router: Option<&Arc<FastRouter>>,
 ) {
@@ -133,8 +132,8 @@ fn accept(
 
 fn start_connection(
     connection: u64,
-    stream: UnixStream,
-    open: &Arc<Mutex<HashMap<u64, UnixStream>>>,
+    stream: Stream,
+    open: &Arc<Mutex<HashMap<u64, Stream>>>,
     inbound: &UnboundedSender<Inbound>,
     fast_router: Option<Arc<FastRouter>>,
 ) -> io::Result<()> {
@@ -173,7 +172,7 @@ fn start_connection(
 
 fn read_requests(
     connection: u64,
-    stream: UnixStream,
+    stream: Stream,
     replies: &Replies,
     inbound: &UnboundedSender<Inbound>,
     fast_router: Option<&FastRouter>,
@@ -226,7 +225,7 @@ fn read_requests(
 
 /// Ends when everyone holding the connection's [`Replies`] has let go, or the
 /// connection breaks.
-fn write_replies(mut stream: UnixStream, outgoing: &mpsc::Receiver<String>) {
+fn write_replies(mut stream: Stream, outgoing: &mpsc::Receiver<String>) {
     for mut line in outgoing {
         line.push('\n');
         if stream.write_all(line.as_bytes()).is_err() {
@@ -245,9 +244,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use futures::channel::mpsc::{unbounded, UnboundedReceiver};
-    use orbit_agent::protocol::code;
+    use orbit_agent::{protocol::code, socket};
     use serde_json::json;
-    use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+    use std::{path::PathBuf, time::Duration};
 
     struct Folder(PathBuf);
 
@@ -257,7 +256,11 @@ mod tests {
                 std::env::temp_dir().join(format!("orbit-server-{name}-{}", std::process::id()));
             std::fs::remove_dir_all(&path).ok();
             std::fs::create_dir_all(&path).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
             Self(path)
         }
     }
@@ -280,7 +283,7 @@ mod tests {
         }
     }
 
-    fn read_line(stream: &UnixStream) -> String {
+    fn read_line(stream: &Stream) -> String {
         let mut line = String::new();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -296,7 +299,7 @@ mod tests {
         let (inbound, mut received) = unbounded();
         let serving = serve(&path, inbound).unwrap();
 
-        let mut client = UnixStream::connect(&path).unwrap();
+        let mut client = socket::connect(&path).unwrap();
         let Inbound::Opened {
             connection,
             replies,
@@ -334,7 +337,7 @@ mod tests {
         let path = folder.0.join("agent.sock");
         let (inbound, mut received) = unbounded();
         let serving = serve(&path, inbound).unwrap();
-        let mut client = UnixStream::connect(&path).unwrap();
+        let mut client = socket::connect(&path).unwrap();
         let _opened = next(&mut received);
         client.write_all(b"{\"id\": 7}\n").unwrap();
         let reply = Reply::from_line(read_line(&client).trim_end()).unwrap();
@@ -349,7 +352,7 @@ mod tests {
         let path = folder.0.join("agent.sock");
         let (inbound, mut received) = unbounded();
         let serving = serve(&path, inbound).unwrap();
-        let client = UnixStream::connect(&path).unwrap();
+        let client = socket::connect(&path).unwrap();
         let _opened = next(&mut received);
         serving.stop();
         let mut line = String::new();
@@ -361,6 +364,7 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn stopping_ends_even_if_the_socket_is_gone() {
         let folder = Folder::new("gone");

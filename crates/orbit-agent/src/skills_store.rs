@@ -77,6 +77,7 @@ pub fn skills_dir() -> Result<PathBuf, String> {
         }
     }
     let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "HOME environment variable is not set".to_string())?;

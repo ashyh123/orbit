@@ -1,19 +1,16 @@
-#![cfg(unix)]
-
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+use orbit_agent::socket::{stop_pair, Listener, Stream};
 use serde_json::{json, Value};
 
 struct TempDir {
@@ -66,7 +63,7 @@ fn run_orbit_json(args: &[&str], env_overrides: &[(&str, &str)]) -> Value {
     serde_json::from_slice(&out.stdout).expect("parse orbit json stdout")
 }
 
-fn handle_mock_cli_conn(stream: std::os::unix::net::UnixStream, version: &str) {
+fn handle_mock_cli_conn(stream: Stream, version: &str) {
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
@@ -100,7 +97,7 @@ fn handle_mock_cli_conn(stream: std::os::unix::net::UnixStream, version: &str) {
 fn skill_and_install_skill_round_trip() {
     let home = TempDir::new("orbit-dx-skill", None);
     let home_str = home.path().to_str().expect("utf8 home");
-    let env = [("HOME", home_str)];
+    let env = [("HOME", home_str), ("USERPROFILE", home_str)];
 
     let payload = run_orbit_json(&["skill", "--json"], &env);
     assert_eq!(payload["name"], "sedna-browser");
@@ -164,14 +161,22 @@ fn install_cli_and_setup_mcp_isolated() {
     let home = TempDir::new("orbit-dx-setup", None);
     let home_str = home.path().to_str().expect("utf8 home");
     let bin_dir = home.path().join("bin");
-    let link_path = bin_dir.join("sedna");
+    let link_name = if cfg!(windows) { "sedna.exe" } else { "sedna" };
+    let link_path = bin_dir.join(link_name);
     let link_str = link_path.to_str().expect("utf8 link");
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let env = [("HOME", home_str), ("PATH", path_env.as_str())];
+    let mut path_entries = vec![bin_dir.clone()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let path_env = std::env::join_paths(path_entries)
+        .expect("join PATH")
+        .into_string()
+        .expect("utf8 PATH");
+    let env = [
+        ("HOME", home_str),
+        ("USERPROFILE", home_str),
+        ("PATH", path_env.as_str()),
+    ];
 
     let inst = run_orbit_json(
         &[
@@ -240,37 +245,34 @@ fn install_cli_and_setup_mcp_isolated() {
 
 #[test]
 fn doctor_and_status_against_mock_cli_socket() {
+    #[cfg(unix)]
     let base = TempDir::new("orbit-dx-doc", Some(Path::new("/tmp")));
+    #[cfg(not(unix))]
+    let base = TempDir::new("orbit-dx-doc", None);
+    #[cfg(unix)]
+    fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700)).expect("chmod base");
     let base_str = base.path().to_str().expect("utf8 base");
     let cli_sock = base.path().join("cli.sock");
     let agent_sock = base.path().join("agent.sock");
     fs::write(&agent_sock, b"").expect("create dummy agent sock");
+    #[cfg(unix)]
     fs::set_permissions(&agent_sock, fs::Permissions::from_mode(0o600)).expect("chmod agent sock");
 
-    let skill_info = run_orbit_json(&["skill", "--json"], &[("HOME", base_str)]);
+    let skill_info = run_orbit_json(
+        &["skill", "--json"],
+        &[("HOME", base_str), ("USERPROFILE", base_str)],
+    );
     let version = skill_info["version"]
         .as_str()
         .expect("version string")
         .to_string();
 
-    let listener = UnixListener::bind(&cli_sock).expect("bind mock cli socket");
-    fs::set_permissions(&cli_sock, fs::Permissions::from_mode(0o600)).expect("chmod cli sock");
-    listener.set_nonblocking(true).expect("set nonblocking");
+    let listener = Listener::bind(&cli_sock).expect("bind mock cli socket");
+    let (stop, stopped) = stop_pair().expect("stop pair");
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_srv = Arc::clone(&stop);
     let handle = thread::spawn(move || {
-        while !stop_srv.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    handle_mock_cli_conn(stream, &version);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
+        while let Ok(Some(stream)) = listener.accept_until(&stopped) {
+            handle_mock_cli_conn(stream, &version);
         }
     });
 
@@ -278,6 +280,7 @@ fn doctor_and_status_against_mock_cli_socket() {
     let agent_sock_str = agent_sock.to_str().expect("utf8 agent sock");
     let env = [
         ("HOME", base_str),
+        ("USERPROFILE", base_str),
         ("ORBIT_DEV_CLI_SOCKET", cli_sock_str),
         ("ORBIT_DEV_AGENT_SOCKET", agent_sock_str),
     ];
@@ -290,7 +293,7 @@ fn doctor_and_status_against_mock_cli_socket() {
     let st = run_orbit_json(&["status", "--json"], &env);
     assert_eq!(st["orbit_status"]["windows"], 1);
 
-    stop.store(true, Ordering::Relaxed);
+    stop.stop();
     let _ = handle.join();
 }
 
@@ -300,7 +303,11 @@ fn audit_cli_handles_missing_and_filtered_logs() {
     let dir_str = dir.path().to_str().expect("utf8 dir");
     let sock_path = dir.path().join("agent.sock");
     let sock_str = sock_path.to_str().expect("utf8 sock");
-    let env = [("HOME", dir_str), ("ORBIT_DEV_AGENT_SOCKET", sock_str)];
+    let env = [
+        ("HOME", dir_str),
+        ("USERPROFILE", dir_str),
+        ("ORBIT_DEV_AGENT_SOCKET", sock_str),
+    ];
 
     // Missing log file exits 0 in both text and JSON modes.
     let missing_text = run_orbit(&["audit"], &env);

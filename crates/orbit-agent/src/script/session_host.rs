@@ -7,7 +7,6 @@
 use std::{
     fs::{self, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::{fs::OpenOptionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -17,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -25,7 +27,7 @@ use crate::{
     protocol::{
         code, fnv1a64, short_folder, Error, LOCK_SUFFIX, MAX_LINE, MAX_SOCKET_PATH, SOCKET_OVERRIDE,
     },
-    socket::{self, check_private_folder, connect, Listener},
+    socket::{self, check_private_folder, connect, Listener, Stream},
 };
 
 use super::{ScriptOutput, ScriptRequest, SessionManager, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
@@ -194,14 +196,14 @@ fn spawn_session_host(orbit_socket: &Path, session_id: &str) -> Result<(), Error
 }
 
 fn open_session_log(log_path: &Path) -> io::Result<fs::File> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(log_path)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(log_path)
 }
 
-fn wait_for_session_socket(sock_path: &Path, timeout: Duration) -> Result<UnixStream, Error> {
+fn wait_for_session_socket(sock_path: &Path, timeout: Duration) -> Result<Stream, Error> {
     let deadline = Instant::now() + timeout;
     loop {
         match connect(sock_path) {
@@ -223,7 +225,7 @@ fn wait_for_session_socket(sock_path: &Path, timeout: Duration) -> Result<UnixSt
     }
 }
 
-fn exchange_ndjson(mut stream: UnixStream, request: &Value) -> Result<Value, Error> {
+fn exchange_ndjson(mut stream: Stream, request: &Value) -> Result<Value, Error> {
     let mut line = request.to_string();
     line.push('\n');
     stream
@@ -436,21 +438,19 @@ fn write_meta_file(
         "socket": sock_path.to_string_lossy(),
         "orbit_socket": orbit_socket.to_string_lossy(),
     });
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(meta_path)
-        .map_err(|err| {
-            Error::new(
-                code::FAILED,
-                format!(
-                    "Couldn't write session metadata {}: {err}",
-                    meta_path.display()
-                ),
-            )
-        })?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(meta_path).map_err(|err| {
+        Error::new(
+            code::FAILED,
+            format!(
+                "Couldn't write session metadata {}: {err}",
+                meta_path.display()
+            ),
+        )
+    })?;
     file.write_all(meta.to_string().as_bytes()).map_err(|err| {
         Error::new(
             code::FAILED,
@@ -465,7 +465,7 @@ fn write_meta_file(
 
 /// Handles one client connection. Returns `true` if the session daemon should exit.
 fn handle_connection(
-    stream: UnixStream,
+    stream: Stream,
     orbit_socket: &Path,
     session_id: &str,
     sessions: &SessionManager,
@@ -599,7 +599,7 @@ fn get_or_connect_client(
     Ok(client)
 }
 
-fn write_reply(writer: &mut UnixStream, value: &Value) -> io::Result<()> {
+fn write_reply(writer: &mut Stream, value: &Value) -> io::Result<()> {
     let mut line = value.to_string();
     line.push('\n');
     writer.write_all(line.as_bytes())?;
@@ -699,6 +699,7 @@ pub fn list_sessions(orbit_socket: &Path) -> Vec<SessionInfo> {
     sessions
 }
 
+#[cfg(unix)]
 fn pid_is_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -709,6 +710,36 @@ fn pid_is_alive(pid: u32) -> bool {
         return true;
     }
     io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn pid_is_alive(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    const STILL_ACTIVE: u32 = 259;
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: opens process handle solely to query its exit code, then closes it.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut code = 0u32;
+    // SAFETY: `handle` is a valid process handle from `OpenProcess`.
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    // SAFETY: `handle` is owned by this function.
+    unsafe {
+        CloseHandle(handle);
+    }
+    ok != 0 && code == STILL_ACTIVE
+}
+
+#[cfg(not(any(unix, windows)))]
+fn pid_is_alive(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -779,6 +810,7 @@ mod tests {
         while !sess_meta.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
+        #[cfg(unix)]
         assert!(sess_sock.exists(), "session socket should exist");
         assert!(sess_meta.exists(), "session meta should exist");
 
@@ -844,8 +876,6 @@ mod tests {
 
     #[test]
     fn log_path_and_permissions_are_0600() {
-        use std::os::unix::fs::PermissionsExt;
-
         let folder = Folder::new("sess-log");
         let sock = folder.0.join("orbit-js-0123456789abcdef.sock");
         let log = log_path_for(&sock);
@@ -853,7 +883,11 @@ mod tests {
 
         let file = open_session_log(&log).unwrap();
         drop(file);
-        let mode = fs::metadata(&log).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

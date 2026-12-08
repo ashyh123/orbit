@@ -9,7 +9,6 @@
 use std::{
     collections::HashMap,
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::{
     protocol::{self, code, Error, Reply, Request, MAX_LINE},
-    socket,
+    socket::{self, Stream},
 };
 
 type ReplyCallback = Box<dyn FnOnce(Result<Value, Error>) + Send>;
@@ -30,7 +29,7 @@ type Waiting = Arc<Mutex<HashMap<u64, ReplyCallback>>>;
 
 /// See the module documentation.
 pub struct Client {
-    writer: Mutex<UnixStream>,
+    writer: Mutex<Stream>,
     waiting: Waiting,
     next_id: AtomicU64,
     open: Arc<AtomicBool>,
@@ -52,8 +51,8 @@ impl Client {
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) && should_auto_launch(path) =>
             {
-                if let Some(app) = find_orbit_app_bundle() {
-                    if launch_orbit_in_background(&app).is_ok() {
+                if let Some(target) = find_orbit_launch_target() {
+                    if launch_orbit_in_background(&target).is_ok() {
                         wait_for_socket(path, AUTO_LAUNCH_TIMEOUT)
                             .map_err(|err| not_reachable(path, &err))?
                     } else {
@@ -273,7 +272,7 @@ impl Drop for Client {
     }
 }
 
-fn read_replies(stream: UnixStream, waiting: &Waiting, open: &AtomicBool) {
+fn read_replies(stream: Stream, waiting: &Waiting, open: &AtomicBool) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     loop {
@@ -335,7 +334,12 @@ fn should_auto_launch_for(
     has_explicit_app: bool,
     default_path: Option<&Path>,
 ) -> bool {
-    if cfg!(not(target_os = "macos")) || opt_out {
+    if cfg!(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows"
+    ))) || opt_out
+    {
         return false;
     }
     if path.file_name().and_then(|n| n.to_str()) == Some(protocol::CLI_SOCKET_NAME) {
@@ -372,6 +376,7 @@ fn app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
         .then(|| bundle_dir.to_path_buf())
 }
 
+#[cfg(target_os = "macos")]
 fn find_orbit_app_bundle() -> Option<PathBuf> {
     for var in ["SEDNA_AUTO_LAUNCH_APP", "ORBIT_AUTO_LAUNCH_APP"] {
         if let Some(path) = std::env::var_os(var) {
@@ -390,6 +395,12 @@ fn find_orbit_app_bundle() -> Option<PathBuf> {
     installed.exists().then_some(installed)
 }
 
+#[cfg(target_os = "macos")]
+fn find_orbit_launch_target() -> Option<PathBuf> {
+    find_orbit_app_bundle()
+}
+
+#[cfg(target_os = "macos")]
 fn launch_orbit_in_background(app: &Path) -> io::Result<()> {
     std::process::Command::new("/usr/bin/open")
         .args(["-g", "-j", "-a"])
@@ -399,7 +410,124 @@ fn launch_orbit_in_background(app: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn wait_for_socket(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+#[cfg(target_os = "linux")]
+fn find_orbit_binary() -> Option<PathBuf> {
+    for var in ["SEDNA_AUTO_LAUNCH_APP", "ORBIT_AUTO_LAUNCH_APP"] {
+        if let Some(path) = std::env::var_os(var) {
+            let candidate = PathBuf::from(path);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("orbit-browser");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let local = home.join(".local/bin/orbit-browser");
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    for sys in ["/usr/local/bin/orbit-browser", "/usr/bin/orbit-browser"] {
+        let candidate = PathBuf::from(sys);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join("orbit-browser");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_orbit_launch_target() -> Option<PathBuf> {
+    find_orbit_binary()
+}
+
+#[cfg(target_os = "linux")]
+fn launch_orbit_in_background(bin: &Path) -> io::Result<()> {
+    use std::process::Stdio;
+    std::process::Command::new(bin)
+        .arg("--background")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn find_orbit_binary() -> Option<PathBuf> {
+    for var in ["SEDNA_AUTO_LAUNCH_APP", "ORBIT_AUTO_LAUNCH_APP"] {
+        if let Some(path) = std::env::var_os(var) {
+            let candidate = PathBuf::from(path);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("orbit-browser.exe");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let installed = local_app_data
+            .join("Programs")
+            .join("Sedna")
+            .join("orbit-browser.exe");
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn find_orbit_launch_target() -> Option<PathBuf> {
+    find_orbit_binary()
+}
+
+#[cfg(target_os = "windows")]
+fn launch_orbit_in_background(bin: &Path) -> io::Result<()> {
+    use std::{os::windows::process::CommandExt, process::Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    std::process::Command::new(bin)
+        .arg("--background")
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn find_orbit_launch_target() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn launch_orbit_in_background(_target: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "auto-launch is not supported on this platform",
+    ))
+}
+
+fn wait_for_socket(path: &Path, timeout: Duration) -> io::Result<Stream> {
     let deadline = Instant::now() + timeout;
     loop {
         match socket::connect(path) {
@@ -626,7 +754,11 @@ mod tests {
             true,
             Some(default_sock)
         ));
-        if cfg!(target_os = "macos") {
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows"
+        )) {
             assert!(should_auto_launch_for(
                 default_sock,
                 false,

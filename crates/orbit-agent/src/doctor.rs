@@ -2,10 +2,12 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -268,7 +270,9 @@ pub fn collect_report() -> DoctorReport {
         .and_then(|s| s.agent_socket.clone())
         .or_else(protocol::socket_path);
     let agent_socket_mode = agent_socket_path.as_deref().and_then(read_socket_mode);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     let mcp_clients = home
         .as_deref()
         .map(setup::detect_clients)
@@ -452,6 +456,28 @@ fn evaluate_agent_socket_check(
         };
     };
 
+    if cfg!(windows) && mode.is_none() {
+        let pipe = crate::socket::pipe_name_for_path(path);
+        let agents_on = live.is_some_and(|s| s.agents_enabled);
+        return if agents_on {
+            CheckItem {
+                id: "agent_socket",
+                label: "Agent socket (Named Pipe)",
+                state: CheckState::Ok,
+                detail: format!("{pipe} (owner-only ACL)"),
+                hint: None,
+            }
+        } else {
+            CheckItem {
+                id: "agent_socket",
+                label: "Agent socket (Named Pipe)",
+                state: CheckState::Warn,
+                detail: format!("not listening ({pipe})"),
+                hint: Some("Turn on Settings › Experimental › Let agents use Orbit.".to_string()),
+            }
+        };
+    }
+
     match mode {
         Some(0o600) => CheckItem {
             id: "agent_socket",
@@ -588,10 +614,16 @@ fn query_cli_status() -> Result<OrbitLiveStatus, String> {
     Ok(OrbitLiveStatus::from_rpc(&val))
 }
 
+#[cfg(unix)]
 fn read_socket_mode(path: &Path) -> Option<u32> {
     fs::symlink_metadata(path)
         .ok()
         .map(|m| m.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn read_socket_mode(_path: &Path) -> Option<u32> {
+    None
 }
 
 #[cfg(test)]

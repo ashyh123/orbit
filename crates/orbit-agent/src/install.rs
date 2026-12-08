@@ -4,21 +4,51 @@
 //! resolve the exact same binary, symlink destination, and safety checks.
 
 use std::{
-    ffi::{CString, OsStr},
-    fs,
+    ffi::OsStr,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+#[cfg(unix)]
+use std::{
+    ffi::CString,
     os::unix::{
         ffi::OsStrExt,
         fs::{symlink, MetadataExt},
     },
-    path::{Path, PathBuf},
 };
 
 use serde_json::{json, Value};
 
-/// Standard macOS bundle path for the `sedna` CLI binary.
+/// Standard bundle/system path for the `sedna` CLI binary.
+#[cfg(target_os = "macos")]
 pub const DEFAULT_APP_ORBIT_PATH: &str = "/Applications/Sedna.app/Contents/MacOS/sedna";
+/// Standard system path for the `sedna` CLI binary on Linux.
+#[cfg(target_os = "linux")]
+pub const DEFAULT_APP_ORBIT_PATH: &str = "/usr/local/bin/sedna";
+/// Standard executable name for the `sedna` CLI binary on Windows.
+#[cfg(target_os = "windows")]
+pub const DEFAULT_APP_ORBIT_PATH: &str = "sedna.exe";
+/// Fallback path on other platforms.
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub const DEFAULT_APP_ORBIT_PATH: &str = "/usr/local/bin/sedna";
+
 /// Preferred system-wide symlink destination when writable.
 pub const SYSTEM_BIN_DIR: &str = "/usr/local/bin";
+
+fn cli_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "sedna.exe"
+    } else {
+        "sedna"
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
 
 /// Current installation status of the `orbit` CLI symlink.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +117,7 @@ pub fn resolve_orbit_binary(explicit_source: Option<&Path>) -> Result<PathBuf, S
 }
 
 fn resolve_from_exe(exe: &Path, app_orbit: &Path) -> Result<PathBuf, String> {
-    let sibling = exe.with_file_name("sedna");
+    let sibling = exe.with_file_name(cli_exe_name());
     let in_bundle = exe
         .ancestors()
         .any(|p| p.extension().is_some_and(|ext| ext == "app"));
@@ -117,13 +147,13 @@ fn resolve_from_exe(exe: &Path, app_orbit: &Path) -> Result<PathBuf, String> {
 /// Returns the default destination symlink path (`/usr/local/bin/orbit` if
 /// writable, otherwise `~/.local/bin/orbit`).
 pub fn default_link_path() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = home_dir();
     default_link_path_with(Path::new(SYSTEM_BIN_DIR), home.as_deref())
 }
 
 fn default_link_path_with(system_bin_dir: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
     if is_dir_writable(system_bin_dir) {
-        return Ok(system_bin_dir.join("sedna"));
+        return Ok(system_bin_dir.join(cli_exe_name()));
     }
     let Some(home) = home else {
         return Err(format!(
@@ -131,9 +161,10 @@ fn default_link_path_with(system_bin_dir: &Path, home: Option<&Path>) -> Result<
             system_bin_dir.display()
         ));
     };
-    Ok(home.join(".local").join("bin").join("sedna"))
+    Ok(home.join(".local").join("bin").join(cli_exe_name()))
 }
 
+#[cfg(unix)]
 fn is_dir_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
@@ -143,6 +174,11 @@ fn is_dir_writable(dir: &Path) -> bool {
     };
     // SAFETY: `cstr` is a valid NUL-terminated path string; `access(W_OK)` only checks permissions.
     unsafe { libc::access(cstr.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_dir_writable(dir: &Path) -> bool {
+    dir.is_dir() && !fs::metadata(dir).is_ok_and(|m| m.permissions().readonly())
 }
 
 /// Checks whether `dir` is present in `PATH`.
@@ -164,7 +200,7 @@ pub fn dir_in_path(dir: Option<&Path>, path_env: Option<&OsStr>) -> bool {
 
 /// Returns the current CLI symlink installation status.
 pub fn cli_install_status() -> CliInstallStatus {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = home_dir();
     let path_env = std::env::var_os("PATH");
     let source = resolve_orbit_binary(None).ok();
     cli_install_status_with(
@@ -243,22 +279,49 @@ pub fn cli_install_status_with(
 }
 
 fn find_existing_install(system_bin_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let sys = system_bin_dir.join("sedna");
+    let sys = system_bin_dir.join(cli_exe_name());
     if fs::symlink_metadata(&sys).is_ok() {
         return Some(sys);
     }
-    let user = home?.join(".local").join("bin").join("sedna");
+    let user = home?.join(".local").join("bin").join(cli_exe_name());
     if fs::symlink_metadata(&user).is_ok() {
         return Some(user);
     }
     None
 }
 
+#[cfg(unix)]
 fn same_inode(a: &Path, b: &Path) -> bool {
     let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
         return false;
     };
     ma.dev() == mb.dev() && ma.ino() == mb.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) else {
+        return false;
+    };
+    ca == cb
+}
+
+#[cfg(unix)]
+fn create_symlink(source: &Path, dest: &Path) -> io::Result<()> {
+    symlink(source, dest)
+}
+
+#[cfg(windows)]
+fn create_symlink(source: &Path, dest: &Path) -> io::Result<()> {
+    std::os::windows::fs::symlink_file(source, dest)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_symlink(_source: &Path, _dest: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "symlinks are not supported on this platform",
+    ))
 }
 
 /// Installs the `orbit` CLI symlink at `dest` (or the default destination).
@@ -330,7 +393,7 @@ pub fn install_cli_at(
             .map_err(|err| format!("Failed to create directory {}: {err}", parent.display()))?;
     }
 
-    symlink(&canonical_source, dest)
+    create_symlink(&canonical_source, dest)
         .map_err(|err| format!("Failed to create symlink {}: {err}", dest.display()))?;
 
     Ok(InstallResult {
@@ -343,7 +406,7 @@ pub fn install_cli_at(
 
 /// Removes the `orbit` CLI symlink at `dest` (or the detected default destination).
 pub fn uninstall_cli(explicit_dest: Option<&Path>) -> Result<InstallResult, String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = home_dir();
     let path_env = std::env::var_os("PATH");
     uninstall_cli_with(
         explicit_dest,
@@ -474,6 +537,6 @@ mod tests {
         let dir = Folder::new("cli-fallback");
         let missing_sys = dir.0.join("no-such-usr-local-bin");
         let path = default_link_path_with(&missing_sys, Some(&dir.0)).unwrap();
-        assert_eq!(path, dir.0.join(".local").join("bin").join("sedna"));
+        assert_eq!(path, dir.0.join(".local").join("bin").join(cli_exe_name()));
     }
 }
