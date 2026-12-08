@@ -180,7 +180,7 @@ impl TabUse {
 /// going to sleep, and each look asks again, as it may be done by now.
 fn to_archive(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
     tabs.iter()
-        .filter(|tab| !tab.pinned && !tab.in_use && !tab.in_call)
+        .filter(|tab| !tab.pinned && !tab.in_use && !tab.in_call && !tab.held)
         .filter(|tab| tab.unused_for(limit, now))
         .map(|tab| tab.id)
         .collect()
@@ -256,6 +256,7 @@ impl BrowserWindow {
     /// The tabs of the person's own Spaces, for the per-tab timer, the cap
     /// and the archive. Agent Spaces only sleep as a whole, once cold.
     fn tab_uses(&self, cx: &App) -> Vec<TabUse> {
+        let window_id = self.browser_window_id(cx);
         self.spaces
             .iter()
             .enumerate()
@@ -266,12 +267,40 @@ impl BrowserWindow {
                     .favorites
                     .iter()
                     .chain(&space.tabs)
-                    .map(move |tab| self.tab_use(tab, in_active_space, cx))
+                    .map(move |tab| self.tab_use(tab, in_active_space, window_id, cx))
             })
             .collect()
     }
 
-    fn tab_use(&self, tab: &Tab, in_active_space: bool, cx: &App) -> TabUse {
+    fn browser_window_id(&self, cx: &App) -> Option<gpui::WindowId> {
+        let mut borrowed = None;
+        let mut borrowed_count = 0usize;
+        for handle in cx.windows() {
+            let Some(browser) = handle.downcast::<BrowserWindow>() else {
+                continue;
+            };
+            match browser.read(cx) {
+                Ok(other) => {
+                    if std::ptr::eq(other, self) {
+                        return Some(handle.window_id());
+                    }
+                }
+                Err(_) => {
+                    borrowed = Some(handle.window_id());
+                    borrowed_count += 1;
+                }
+            }
+        }
+        (borrowed_count == 1).then_some(borrowed).flatten()
+    }
+
+    fn tab_use(
+        &self,
+        tab: &Tab,
+        in_active_space: bool,
+        window_id: Option<gpui::WindowId>,
+        cx: &App,
+    ) -> TabUse {
         TabUse {
             id: tab.id,
             pinned: tab.pinned,
@@ -291,7 +320,7 @@ impl BrowserWindow {
                 })
             }),
             crashed: tab.crashed.is_some(),
-            held: Self::agent_holds(tab, cx),
+            held: Self::agent_holds(tab, cx) || self.extension_holds(tab, window_id, cx),
             frozen: tab
                 .webview
                 .as_ref()
@@ -312,6 +341,25 @@ impl BrowserWindow {
                     .target_id()
                     .is_some_and(|target| crate::agent::page::Page::has_live_state(&target))
             })
+    }
+
+    /// Whether an open extension side panel or active extension access holds
+    /// this tab so idle freezing/sleeping skips it.
+    fn extension_holds(&self, tab: &Tab, window_id: Option<gpui::WindowId>, cx: &App) -> bool {
+        let Some(window_id) = window_id else {
+            return false;
+        };
+        let Some(hub) = self.space_hub(cx) else {
+            return false;
+        };
+        let hub = hub.read(cx);
+        if hub.holds_tab(window_id, tab.id, cx) {
+            return true;
+        }
+        tab.webview
+            .as_ref()
+            .and_then(|w| w.read(cx).target_id())
+            .is_some_and(|target| hub.holds_target(window_id, &target))
     }
 
     fn space_use(&self, index: usize, cx: &App) -> SpaceUse {
@@ -337,11 +385,12 @@ impl BrowserWindow {
             .flat_map(|index| {
                 let space = &self.spaces[index];
                 let in_active_space = index == self.current;
+                let window_id = self.browser_window_id(cx);
                 let tabs: Vec<TabUse> = space
                     .favorites
                     .iter()
                     .chain(&space.tabs)
-                    .map(|tab| self.tab_use(tab, in_active_space, cx))
+                    .map(|tab| self.tab_use(tab, in_active_space, window_id, cx))
                     .collect();
                 to_sleep_cold(&tabs)
             })
@@ -612,11 +661,12 @@ impl BrowserWindow {
                 self.clear_space_previews_if_not_overview(cx);
             }
             crate::memory_pressure::Level::Critical => {
+                let window_id = self.browser_window_id(cx);
                 let mut ids = Vec::new();
                 for (index, space) in self.spaces.iter().enumerate() {
                     let in_active_space = index == self.current;
                     for tab in space.favorites.iter().chain(&space.tabs) {
-                        let use_info = self.tab_use(tab, in_active_space, cx);
+                        let use_info = self.tab_use(tab, in_active_space, window_id, cx);
                         if use_info.loaded
                             && !use_info.in_use
                             && !use_info.in_call
@@ -1061,5 +1111,23 @@ mod tests {
         let script = gpui_cef::post_message_script(&script);
         assert!(script.starts_with("console.debug(\"gpui-cef:message:\""));
         assert!(script.contains("\"orbit-idle:\" + (() =>"));
+    }
+
+    #[test]
+    fn held_tabs_are_protected_from_freezing_and_sleeping() {
+        let mut held_tab = tab(1, 1000);
+        held_tab.held = true;
+        held_tab.in_active_space = true;
+
+        let mut unheld_tab = tab(2, 1000);
+        unheld_tab.in_active_space = true;
+
+        let tabs = [held_tab, unheld_tab];
+        assert!(!can_freeze(&tabs[0]));
+        assert_eq!(
+            to_freeze(&tabs, TAB_FREEZE_DELAY, SPACE_FREEZE_DELAY, NOW),
+            [2]
+        );
+        assert_eq!(over_the_cap_with_limit(&tabs, 0), [2]);
     }
 }

@@ -35,10 +35,10 @@ use std::{
 
 use base64::Engine as _;
 use gpui::{
-    div, img, point, prelude::*, px, rgba, size, AnyElement, App, Bounds, Context, Entity,
-    FocusHandle, Focusable, FontWeight, Global, Keystroke, MouseButton, Pixels, Point, RenderImage,
-    Role, SharedString, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions,
+    div, img, point, prelude::*, px, rgba, size, AnyElement, App, Bounds, Context, DisplayId,
+    Entity, FocusHandle, Focusable, FontWeight, Global, Keystroke, MouseButton, Pixels,
+    RenderImage, Role, SharedString, Size, Subscription, Task, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
 };
 use gpui_cef::{Webview, WebviewEvent, WebviewOptions};
 use serde_json::{json, Value};
@@ -47,7 +47,7 @@ use self::{
     menus::update_menus,
     windows::{PageWindow, PanelKey, SidePanel},
 };
-use super::BrowserWindow;
+use super::{BrowserWindow, SIDEBAR_PAD_X};
 use crate::{
     extensions::{
         self,
@@ -87,6 +87,106 @@ const MAX_CALL_ID: usize = 128;
 /// What a badge can show: Chrome stops at about this many characters too.
 const MAX_BADGE: usize = 4;
 
+/// Margin kept between an extension popup and the display's work area edges.
+const POPUP_MARGIN: f32 = 8.;
+/// Minimum usable height before a bottom-clamped popup shifts upward.
+const POPUP_MIN_USABLE_HEIGHT: f32 = 160.;
+
+/// Anchor and work-area context for positioning an extension popup in GPUI
+/// display-relative coordinates.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::browser) struct PopupAnchor {
+    pub(in crate::browser) anchor_x: Pixels,
+    pub(in crate::browser) anchor_y: Pixels,
+    pub(in crate::browser) align_right: bool,
+    pub(in crate::browser) display_id: Option<DisplayId>,
+    pub(in crate::browser) work_area: Bounds<Pixels>,
+}
+
+impl PopupAnchor {
+    pub(in crate::browser) fn for_window(
+        window: &Window,
+        cx: &App,
+        anchor_x: Pixels,
+        anchor_y: Pixels,
+        align_right: bool,
+    ) -> Self {
+        let display = window.display(cx);
+        let display_id = display.as_ref().map(|d| d.id());
+        let work_area = display
+            .as_ref()
+            .map(|d| {
+                if window.is_fullscreen() {
+                    d.bounds()
+                } else {
+                    d.visible_bounds()
+                }
+            })
+            .unwrap_or_else(|| window.bounds());
+        Self {
+            anchor_x,
+            anchor_y,
+            align_right,
+            display_id,
+            work_area,
+        }
+    }
+}
+
+/// Computes display-relative popup bounds clamped to `anchor.work_area`.
+pub(in crate::browser) fn compute_popup_bounds(
+    anchor: PopupAnchor,
+    content_size: Size<Pixels>,
+) -> Bounds<Pixels> {
+    let wa_left = f32::from(anchor.work_area.origin.x);
+    let wa_top = f32::from(anchor.work_area.origin.y);
+    let wa_width = f32::from(anchor.work_area.size.width);
+    let wa_height = f32::from(anchor.work_area.size.height);
+    let wa_right = wa_left + wa_width;
+    let wa_bottom = wa_top + wa_height;
+
+    let raw_w = f32::from(content_size.width);
+    let raw_h = f32::from(content_size.height);
+    let raw_w = if raw_w.is_finite() { raw_w } else { POPUP_MIN };
+    let raw_h = if raw_h.is_finite() { raw_h } else { POPUP_MIN };
+
+    let max_w = POPUP_MAX_WIDTH.min((wa_width - 2. * POPUP_MARGIN).max(POPUP_MIN));
+    let width = raw_w.clamp(POPUP_MIN, max_w);
+
+    let avail_h = (wa_height - 2. * POPUP_MARGIN).max(POPUP_MIN);
+    let max_h = POPUP_MAX_HEIGHT.min(avail_h);
+    let mut height = raw_h.clamp(POPUP_MIN, max_h);
+
+    let raw_x = if anchor.align_right {
+        f32::from(anchor.anchor_x) - width
+    } else {
+        f32::from(anchor.anchor_x)
+    };
+    let min_x = wa_left + POPUP_MARGIN;
+    let max_x = (wa_right - POPUP_MARGIN - width).max(min_x);
+    let x = raw_x.clamp(min_x, max_x);
+
+    let min_y = wa_top + POPUP_MARGIN;
+    let mut y = f32::from(anchor.anchor_y).max(min_y);
+    let remaining = wa_bottom - POPUP_MARGIN - y;
+    if remaining < height {
+        if remaining >= POPUP_MIN_USABLE_HEIGHT {
+            height = remaining.max(POPUP_MIN);
+        } else {
+            let desired = height.min(avail_h);
+            let min_usable = POPUP_MIN_USABLE_HEIGHT.min(desired);
+            y = (wa_bottom - POPUP_MARGIN - desired).max(min_y);
+            let new_remaining = (wa_bottom - POPUP_MARGIN - y).max(POPUP_MIN);
+            height = height.min(new_remaining).max(min_usable.min(new_remaining));
+        }
+    }
+
+    Bounds {
+        origin: point(px(x), px(y)),
+        size: size(px(width), px(height)),
+    }
+}
+
 /// Reports the page's natural size whenever it changes. Popups have no size
 /// of their own: Chrome shrinks them to their content.
 const POPUP_SIZE_SCRIPT: &str = r#"if (!window.__orbitSized) {
@@ -99,7 +199,16 @@ const POPUP_SIZE_SCRIPT: &str = r#"if (!window.__orbitSized) {
     const { width, height } = root.getBoundingClientRect();
     console.debug('gpui-cef:message:orbit-popup-size:' + JSON.stringify([Math.ceil(width), Math.ceil(height)]));
   };
-  new ResizeObserver(report).observe(root);
+  const observer = new ResizeObserver(report);
+  observer.observe(root);
+  if (document.body) {
+    observer.observe(document.body);
+  } else {
+    window.addEventListener('DOMContentLoaded', () => {
+      if (document.body) observer.observe(document.body);
+      report();
+    }, { once: true });
+  }
   report();
 }"#;
 
@@ -108,6 +217,8 @@ struct Extension {
     info: Info,
     /// Stays open as long as the extension is loaded.
     host: Entity<Webview>,
+    /// Set when the host page crashes so re-enable can reload it.
+    host_broken: bool,
     _subscriptions: [Subscription; 2],
 }
 
@@ -895,7 +1006,8 @@ impl Hub {
             if let Some(name) = press {
                 this.update(cx, |this, cx| {
                     if let Some(id) = find(this, &name) {
-                        this.press(&id, point(px(120.), px(120.)), cx);
+                        let anchor = this.default_anchor(cx);
+                        this.press(&id, anchor, cx);
                     }
                 })
                 .ok();
@@ -979,11 +1091,22 @@ impl Hub {
             return;
         }
         let extension = id.clone();
+        let ext_broken = id.clone();
         let messages = cx.subscribe(
             &host,
             move |this, host, event: &WebviewEvent, cx| match event {
-                WebviewEvent::Message(message) => this.on_call(&extension, message, cx),
-                WebviewEvent::Crashed(_) => restart_host(&host, cx),
+                WebviewEvent::Message(message) => {
+                    if let Some(ext) = this.extensions.iter_mut().find(|e| e.id == ext_broken) {
+                        ext.host_broken = false;
+                    }
+                    this.on_call(&extension, message, cx);
+                }
+                WebviewEvent::Crashed(_) => {
+                    if let Some(ext) = this.extensions.iter_mut().find(|e| e.id == ext_broken) {
+                        ext.host_broken = true;
+                    }
+                    restart_host(&host, cx);
+                }
                 _ => {}
             },
         );
@@ -992,6 +1115,7 @@ impl Hub {
             id,
             info,
             host,
+            host_broken: false,
             _subscriptions: [messages, keep_home],
         });
         self.extensions
@@ -1052,7 +1176,12 @@ impl Hub {
             } else if let Some(extension) = self.extension(id) {
                 // Its page opened while it was still off, and found nothing.
                 let url = format!("chrome-extension://{id}/orbit_bridge/host.html");
-                extension.host.read(cx).load_url(&url);
+                let host = extension.host.read(cx);
+                let current = host.url();
+                let current_page = current.split(['#', '?']).next().unwrap_or_default();
+                if current_page != url || extension.host_broken {
+                    host.load_url(&url);
+                }
             }
         } else if message.get("history").is_some() {
             // Each profile has its own, and answers for its own.
@@ -1336,7 +1465,7 @@ impl Hub {
 
     /// Tells an extension its call is kept for later, so it waits longer.
     fn hold(&self, extension: &str, call: &str, cx: &App) {
-        let script = format!("__orbitHold({})", Value::from(call));
+        let script = format!("window.__orbitHold?.({})", Value::from(call));
         if let Some(extension) = self.extension(extension) {
             extension.host.read(cx).eval(&script);
         }
@@ -1347,7 +1476,10 @@ impl Hub {
             Ok(value) => (value, Value::Null),
             Err(error) => (Value::Null, Value::String(error)),
         };
-        let script = format!("__orbitReply({}, {value}, {error})", Value::from(call));
+        let script = format!(
+            "window.__orbitReply?.({}, {value}, {error})",
+            Value::from(call)
+        );
         if let Some(extension) = self.extension(extension) {
             extension.host.read(cx).eval(&script);
         }
@@ -1505,6 +1637,9 @@ impl Hub {
         }
         match call.method.as_str() {
             "state" => {
+                if let Some(active) = self.active_tab_id(cx) {
+                    self.unfreeze_tab(active, cx);
+                }
                 let snapshot = self.snapshot(cx);
                 let granted = self.granted_tabs(extension);
                 let tabs: Vec<_> = snapshot
@@ -1539,6 +1674,7 @@ impl Hub {
             // reloading a tab, going back or forward in it, unloading it.
             "tabs.mayChange" => {
                 let id = first.as_i64().ok_or("no tab id")?;
+                self.unfreeze_tab(id, cx);
                 match self.holds_welcome(id, cx) {
                     true => Err(windows::NOT_YET.into()),
                     false => done(Value::Null),
@@ -1546,6 +1682,7 @@ impl Hub {
             }
             "tabs.update" => {
                 let id = first.as_i64().ok_or("no tab id")?;
+                self.unfreeze_tab(id, cx);
                 self.update_tab(extension, id, second, cx)
                     .map(Outcome::Done)
             }
@@ -1631,6 +1768,9 @@ impl Hub {
                 if self.first_run_in_front(cx) {
                     return Err(windows::NOT_YET.into());
                 }
+                if let Some(tab_id) = first["tabId"].as_i64().or_else(|| self.active_tab_id(cx)) {
+                    self.unfreeze_tab(tab_id, cx);
+                }
                 self.open_panel(extension, first, cx)?;
                 done(Value::Null)
             }
@@ -1639,6 +1779,9 @@ impl Hub {
                 done(Value::Null)
             }
             "sidePanel.setOptions" => {
+                if let Some(tab_id) = first["tabId"].as_i64() {
+                    self.unfreeze_tab(tab_id, cx);
+                }
                 self.set_panel_options(extension, first, cx)?;
                 done(Value::Null)
             }
@@ -1765,6 +1908,70 @@ impl Hub {
         })
     }
 
+    /// Resumes a frozen Chromium tab before an extension acts on it.
+    fn unfreeze_tab(&self, id: i64, cx: &App) {
+        let Some((handle, tab)) = self.find_tab(id, cx) else {
+            return;
+        };
+        let Ok(browser) = handle.read(cx) else {
+            return;
+        };
+        if let Some(webview) = browser
+            .all_tabs()
+            .find(|t| t.id == tab)
+            .and_then(|t| t.webview.as_ref())
+        {
+            webview.read(cx).unfreeze();
+        }
+    }
+
+    /// Whether an open extension side panel or active extension access holds
+    /// Orbit tab `tab_id` in `window_id` so idle freezing/sleeping skips it.
+    pub(in crate::browser) fn holds_tab(&self, window_id: WindowId, tab_id: u64, cx: &App) -> bool {
+        let Some((ext_window_id, handle)) = self
+            .windows
+            .iter()
+            .find(|(_, handle)| handle.window_id() == window_id)
+        else {
+            return false;
+        };
+        let ext_tab_id = handle.read(cx).ok().and_then(|browser| {
+            browser
+                .all_tabs()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.webview.as_ref())
+                .and_then(|w| BrowserWindow::extension_tab_id(w.read(cx), &self.tab_ids))
+        });
+        self.panel_or_access_holds(*ext_window_id, ext_tab_id)
+    }
+
+    /// Same check as [`Self::holds_tab`], using a tab's Chromium `target_id`
+    /// when `BrowserWindow` is currently mutably borrowed.
+    pub(in crate::browser) fn holds_target(&self, window_id: WindowId, target_id: &str) -> bool {
+        let Some((ext_window_id, _)) = self
+            .windows
+            .iter()
+            .find(|(_, handle)| handle.window_id() == window_id)
+        else {
+            return false;
+        };
+        let ext_tab_id = self.tab_ids.get(target_id).copied();
+        self.panel_or_access_holds(*ext_window_id, ext_tab_id)
+    }
+
+    fn panel_or_access_holds(&self, ext_window_id: i64, ext_tab_id: Option<i64>) -> bool {
+        let panel_holds = self.panels.keys().any(|key| {
+            key.window_id == ext_window_id
+                && (key.tab_id.is_none() || (ext_tab_id.is_some() && key.tab_id == ext_tab_id))
+        });
+        let access_holds = ext_tab_id.is_some_and(|tid| {
+            self.active_tabs
+                .values()
+                .any(|tabs| tabs.contains_key(&tid))
+        });
+        panel_holds || access_holds
+    }
+
     /// Closes the tab extensions call `id`. Says no, closing nothing, for a
     /// first run's welcome page: it is all its window has.
     fn close_tab(&mut self, id: i64, cx: &mut Context<Self>) -> bool {
@@ -1852,6 +2059,7 @@ impl Hub {
             .find(|tab| tab["active"] == true && tab["windowId"] == window_id)
             .ok_or("No active tab")?;
         let id = tab["id"].as_i64().ok_or("No active tab")?;
+        self.unfreeze_tab(id, cx);
         let url = tab["url"].as_str().unwrap_or_default();
         let allowed = self.granted_tabs(extension).contains(&id)
             || (self.access_of(extension).captures_everywhere()
@@ -2139,7 +2347,7 @@ impl Hub {
     }
 
     /// A click on an extension's button: its popup, or else its own handler.
-    pub(super) fn press(&mut self, extension: &str, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(super) fn press(&mut self, extension: &str, anchor: PopupAnchor, cx: &mut Context<Self>) {
         let just_closed = self
             .popup_closed
             .as_ref()
@@ -2182,12 +2390,32 @@ impl Hub {
         tab.map(|tab| self.tab_seen_by(extension, tab))
     }
 
-    /// Top left, for popups an extension asks for itself.
-    fn default_anchor(&self, cx: &mut App) -> Point<Pixels> {
+    /// Top-right toolbar anchor, for popups an extension asks for itself.
+    pub(super) fn default_anchor(&self, cx: &mut App) -> PopupAnchor {
         self.focused_window(cx)
-            .and_then(|(_, handle)| handle.update(cx, |_, window, _| window.bounds()).ok())
-            .map_or(point(px(100.), px(100.)), |bounds| {
-                bounds.origin + point(px(12.), px(80.))
+            .and_then(|(_, handle)| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        let bounds = window.bounds();
+                        PopupAnchor::for_window(
+                            window,
+                            cx,
+                            bounds.origin.x + bounds.size.width - px(SIDEBAR_PAD_X),
+                            bounds.origin.y + px(TITLEBAR_HEIGHT + 4.),
+                            true,
+                        )
+                    })
+                    .ok()
+            })
+            .unwrap_or_else(|| PopupAnchor {
+                anchor_x: px(420.),
+                anchor_y: px(80.),
+                align_right: true,
+                display_id: None,
+                work_area: Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(1280.), px(800.)),
+                },
             })
     }
 
@@ -2195,7 +2423,7 @@ impl Hub {
         &mut self,
         extension: &str,
         page: &str,
-        anchor: Point<Pixels>,
+        anchor: PopupAnchor,
         cx: &mut Context<Self>,
     ) {
         self.close_popup(cx);
@@ -2206,11 +2434,10 @@ impl Hub {
         };
         let url = format!("chrome-extension://{extension}/{page}");
         let hub = cx.entity();
+        let initial_bounds = compute_popup_bounds(anchor, size(px(320.), px(120.)));
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: anchor,
-                size: size(px(320.), px(120.)),
-            })),
+            window_bounds: Some(WindowBounds::Windowed(initial_bounds)),
+            display_id: anchor.display_id,
             titlebar: None,
             // Background launches and test runs must not steal the keyboard.
             focus: !crate::launch_in_background(),
@@ -2239,7 +2466,7 @@ impl Hub {
             });
             window.focus(&page.focus_handle(cx), cx);
             made = Some(page.clone());
-            cx.new(|cx| PopupWindow::new(owner, page, hub, window, cx))
+            cx.new(|cx| PopupWindow::new(owner, page, hub, anchor, window, cx))
         });
         match (opened, made) {
             (Ok(window), Some(page)) => {
@@ -2815,6 +3042,7 @@ fn changes(old: &Snapshot, new: &Snapshot) -> Vec<(&'static str, Value)> {
 /// the page and gone when it loses focus.
 struct PopupWindow {
     page: Entity<Webview>,
+    anchor: PopupAnchor,
     /// Whether it has faded in: see [`PopupWindow::show`].
     shown: bool,
     _subscriptions: Vec<Subscription>,
@@ -2825,6 +3053,7 @@ impl PopupWindow {
         extension: String,
         page: Entity<Webview>,
         hub: Entity<Hub>,
+        anchor: PopupAnchor,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -2841,6 +3070,12 @@ impl PopupWindow {
             this.update_in(cx, |this, window, _| this.show(window)).ok();
         })
         .detach();
+        {
+            let page_ref = page.read(cx);
+            if !page_ref.is_loading() && page_ref.url().starts_with(&own) {
+                page_ref.eval(POPUP_SIZE_SCRIPT);
+            }
+        }
         let subscriptions = vec![
             cx.observe_window_activation(window, move |_, window, cx| {
                 if !window.is_window_active() {
@@ -2864,11 +3099,14 @@ impl PopupWindow {
                             .strip_prefix(POPUP_SIZE_PREFIX)
                             .and_then(|size| serde_json::from_str::<[f32; 2]>(size).ok());
                         if let Some([width, height]) = reported {
-                            window.resize(size(
-                                px(width.clamp(POPUP_MIN, POPUP_MAX_WIDTH)),
-                                px(height.clamp(POPUP_MIN, POPUP_MAX_HEIGHT)),
-                            ));
-                            this.show(window);
+                            let zoom = page.read(cx).zoom_factor() as f32;
+                            let next_bounds = compute_popup_bounds(
+                                this.anchor,
+                                size(px(width * zoom), px(height * zoom)),
+                            );
+                            let reveal = !this.shown;
+                            this.shown = true;
+                            crate::window_chrome::set_popup_frame(window, next_bounds, reveal, cx);
                         }
                     }
                     other => hub.update(cx, |hub, cx| {
@@ -2879,6 +3117,7 @@ impl PopupWindow {
         ];
         Self {
             page,
+            anchor,
             shown: false,
             _subscriptions: subscriptions,
         }
@@ -3191,10 +3430,16 @@ impl BrowserWindow {
             .unwrap_or_else(|| SharedString::from("Extension"));
         let press = {
             let hub = hub_entity.clone();
-            cx.listener(move |_this, event: &gpui::ClickEvent, window, cx| {
+            cx.listener(move |_this, _event: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
-                let left = (event.position().x - px(28.)).max(px(8.));
-                let anchor = window.bounds().origin + point(left, px(TITLEBAR_HEIGHT + 4.));
+                let bounds = window.bounds();
+                let anchor = PopupAnchor::for_window(
+                    window,
+                    cx,
+                    bounds.origin.x + bounds.size.width - px(SIDEBAR_PAD_X),
+                    bounds.origin.y + px(TITLEBAR_HEIGHT + 4.),
+                    true,
+                );
                 let (hub, id) = (hub.clone(), id.clone());
                 cx.defer(move |cx| hub.update(cx, |hub, cx| hub.press(&id, anchor, cx)));
             })
@@ -3970,5 +4215,152 @@ mod tests {
             optional_tab_event_args(first, Some(tab.clone())),
             json!(["open-panel", tab])
         );
+    }
+
+    fn test_anchor(
+        anchor_x: f32,
+        anchor_y: f32,
+        align_right: bool,
+        work_area: Bounds<Pixels>,
+    ) -> PopupAnchor {
+        PopupAnchor {
+            anchor_x: px(anchor_x),
+            anchor_y: px(anchor_y),
+            align_right,
+            display_id: None,
+            work_area,
+        }
+    }
+
+    #[test]
+    fn compute_popup_bounds_right_edge_window() {
+        // 1280x832 window on 1440x900 display, 316x476 popup right-aligned to toolbar.
+        let work_area = Bounds {
+            origin: point(px(0.), px(25.)),
+            size: size(px(1440.), px(832.)),
+        };
+        let anchor = test_anchor(
+            1280. - SIDEBAR_PAD_X,
+            25. + TITLEBAR_HEIGHT + 4.,
+            true,
+            work_area,
+        );
+        let bounds = compute_popup_bounds(anchor, size(px(316.), px(476.)));
+        assert_eq!(bounds.size, size(px(316.), px(476.)));
+        assert_eq!(bounds.origin.x, px(1280. - SIDEBAR_PAD_X - 316.));
+        assert_eq!(bounds.origin.y, px(25. + TITLEBAR_HEIGHT + 4.));
+    }
+
+    #[test]
+    fn compute_popup_bounds_extensions_popover_anchor() {
+        let work_area = Bounds {
+            origin: point(px(0.), px(25.)),
+            size: size(px(1280.), px(800.)),
+        };
+        let anchor = test_anchor(
+            1280. - SIDEBAR_PAD_X,
+            25. + TITLEBAR_HEIGHT + 4.,
+            true,
+            work_area,
+        );
+        let bounds = compute_popup_bounds(anchor, size(px(360.), px(420.)));
+        assert!(f32::from(bounds.origin.x) >= POPUP_MARGIN);
+        assert!(f32::from(bounds.origin.x + bounds.size.width) <= 1280. - POPUP_MARGIN);
+        assert_eq!(bounds.origin.x, px(1280. - SIDEBAR_PAD_X - 360.));
+    }
+
+    #[test]
+    fn compute_popup_bounds_dynamic_expand_and_shrink() {
+        let work_area = Bounds {
+            origin: point(px(0.), px(25.)),
+            size: size(px(1440.), px(850.)),
+        };
+        let anchor = test_anchor(1270., 67., true, work_area);
+
+        let initial = compute_popup_bounds(anchor, size(px(316.), px(300.)));
+        assert_eq!(initial.size, size(px(316.), px(300.)));
+        assert_eq!(initial.origin.x, px(1270. - 316.));
+
+        let expanded = compute_popup_bounds(anchor, size(px(600.), px(500.)));
+        assert_eq!(expanded.size, size(px(600.), px(500.)));
+        assert_eq!(expanded.origin.x, px(1270. - 600.));
+
+        let shrunk = compute_popup_bounds(anchor, size(px(316.), px(240.)));
+        assert_eq!(shrunk.size, size(px(316.), px(240.)));
+        assert_eq!(shrunk.origin.x, px(1270. - 316.));
+    }
+
+    #[test]
+    fn compute_popup_bounds_bottom_and_dock_clamping() {
+        // Dock takes bottom 70px -> work_area bottom is 830.
+        let work_area = Bounds {
+            origin: point(px(0.), px(25.)),
+            size: size(px(1440.), px(805.)),
+        };
+        // Remaining below y=500 is 830 - 8 - 500 = 322 (>= 160), so height clamps to 322 without shifting y.
+        let anchor_mid = test_anchor(1200., 500., true, work_area);
+        let clamped = compute_popup_bounds(anchor_mid, size(px(360.), px(500.)));
+        assert_eq!(clamped.origin.y, px(500.));
+        assert_eq!(clamped.size.height, px(322.));
+
+        // Remaining below y=750 is 830 - 8 - 750 = 72 (< 160), so y shifts upward within work_area.
+        let anchor_low = test_anchor(1200., 750., true, work_area);
+        let shifted = compute_popup_bounds(anchor_low, size(px(360.), px(400.)));
+        assert!(f32::from(shifted.origin.y) >= 25. + POPUP_MARGIN);
+        assert!(f32::from(shifted.origin.y + shifted.size.height) <= 830. - POPUP_MARGIN);
+        assert!(f32::from(shifted.size.height) >= POPUP_MIN_USABLE_HEIGHT);
+    }
+
+    #[test]
+    fn compute_popup_bounds_narrow_and_short_screen() {
+        let work_area = Bounds {
+            origin: point(px(0.), px(25.)),
+            size: size(px(320.), px(220.)),
+        };
+        let anchor = test_anchor(310., 60., true, work_area);
+        let bounds = compute_popup_bounds(anchor, size(px(500.), px(500.)));
+        assert_eq!(bounds.size.width, px(320. - 2. * POPUP_MARGIN));
+        assert!(f32::from(bounds.size.height) <= 220. - 2. * POPUP_MARGIN);
+        assert!(f32::from(bounds.origin.x) >= POPUP_MARGIN);
+        assert!(f32::from(bounds.origin.y) >= 25. + POPUP_MARGIN);
+    }
+
+    #[test]
+    fn compute_popup_bounds_nonzero_visible_bounds_origin() {
+        // Secondary display or left-side Dock: visible_bounds.origin = (70, 38).
+        let work_area = Bounds {
+            origin: point(px(70.), px(38.)),
+            size: size(px(1200.), px(780.)),
+        };
+        let anchor = test_anchor(90., 70., true, work_area);
+        let bounds = compute_popup_bounds(anchor, size(px(300.), px(200.)));
+        assert_eq!(bounds.origin.x, px(70. + POPUP_MARGIN));
+        assert_eq!(bounds.origin.y, px(70.));
+    }
+
+    #[test]
+    fn compute_popup_bounds_fullscreen_display_bounds() {
+        // Fullscreen uses display.bounds() starting at (0, 0).
+        let work_area = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1440.), px(900.)),
+        };
+        let anchor = test_anchor(1440. - SIDEBAR_PAD_X, TITLEBAR_HEIGHT + 4., true, work_area);
+        let bounds = compute_popup_bounds(anchor, size(px(360.), px(500.)));
+        assert_eq!(bounds.origin.x, px(1440. - SIDEBAR_PAD_X - 360.));
+        assert_eq!(bounds.origin.y, px(TITLEBAR_HEIGHT + 4.));
+    }
+
+    #[test]
+    fn compute_popup_bounds_scales_with_zoom_factor() {
+        let work_area = Bounds {
+            origin: point(px(0.), px(25.)),
+            size: size(px(1440.), px(832.)),
+        };
+        let anchor = test_anchor(1270., 67., true, work_area);
+        let zoom = 1.5_f32;
+        let bounds = compute_popup_bounds(anchor, size(px(300. * zoom), px(200. * zoom)));
+        assert_eq!(bounds.size, size(px(450.), px(300.)));
+        assert_eq!(bounds.origin.x, px(1270. - 450.));
     }
 }
