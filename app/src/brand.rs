@@ -69,6 +69,7 @@ fn logs_dir_in(home: &Path) -> PathBuf {
     library(home).join("Logs").join(NAME)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn non_empty_path(path: Option<&Path>) -> Option<&Path> {
     path.filter(|path| !path.as_os_str().is_empty())
 }
@@ -89,6 +90,7 @@ fn home() -> Option<PathBuf> {
 
 /// The Linux profile folder: `$XDG_DATA_HOME/sedna` if non-empty, else
 /// `$HOME/.local/share/sedna`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn profile_dir_linux(
     xdg_data_home: Option<&Path>,
     home: Option<&Path>,
@@ -101,6 +103,7 @@ pub(crate) fn profile_dir_linux(
 
 /// The Linux logs folder: `$XDG_STATE_HOME/sedna/logs` if non-empty, else
 /// `$HOME/.local/state/sedna/logs`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn logs_dir_linux(
     xdg_state_home: Option<&Path>,
     home: Option<&Path>,
@@ -113,6 +116,7 @@ pub(crate) fn logs_dir_linux(
 
 /// The Windows profile folder: `%LOCALAPPDATA%\Sedna` if non-empty, else
 /// `%USERPROFILE%\AppData\Local\Sedna`.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn profile_dir_windows(
     local_app_data: Option<&Path>,
     user_profile: Option<&Path>,
@@ -125,6 +129,7 @@ pub(crate) fn profile_dir_windows(
 
 /// The Windows logs folder: `%LOCALAPPDATA%\Sedna\Logs` if non-empty, else
 /// `%USERPROFILE%\AppData\Local\Sedna\Logs`.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn logs_dir_windows(
     local_app_data: Option<&Path>,
     user_profile: Option<&Path>,
