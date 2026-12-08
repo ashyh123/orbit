@@ -11,9 +11,8 @@ use std::{
 };
 
 use gpui::{
-    div, img, point, prelude::*, px, rgba, AnyElement, App, Context, ElementId, EventEmitter,
-    FocusHandle, FontWeight, KeyDownEvent, MouseButton, RenderImage, Role, SharedString,
-    Subscription, Window,
+    div, img, prelude::*, px, rgba, AnyElement, App, Context, ElementId, EventEmitter, FocusHandle,
+    FontWeight, KeyDownEvent, MouseButton, RenderImage, Role, SharedString, Subscription, Window,
 };
 
 use super::{Hub, MAX_PINNED};
@@ -445,11 +444,13 @@ impl BrowserWindow {
                                 this.focus_page(window, cx);
                                 let id = id.clone();
                                 let bounds = window.bounds();
-                                let anchor = bounds.origin
-                                    + point(
-                                        (bounds.size.width - px(SIDEBAR_PAD_X + 68.)).max(px(8.)),
-                                        px(TITLEBAR_HEIGHT + 4.),
-                                    );
+                                let anchor = super::PopupAnchor::for_window(
+                                    window,
+                                    cx,
+                                    bounds.origin.x + bounds.size.width - px(SIDEBAR_PAD_X),
+                                    bounds.origin.y + px(TITLEBAR_HEIGHT + 4.),
+                                    true,
+                                );
                                 if let Some(hub_entity) = this.space_hub(cx) {
                                     cx.defer(move |cx| {
                                         hub_entity.update(cx, |hub: &mut Hub, cx| {

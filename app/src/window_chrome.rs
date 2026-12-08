@@ -237,6 +237,63 @@ pub fn set_shown(window: &Window, shown: bool) {
     }
 }
 
+/// Moves and resizes a popup window to GPUI display-relative `bounds`,
+/// optionally revealing it (`alpha = 1.0`, shadow invalidated) in the same
+/// run-loop turn.
+///
+/// Runs on the next foreground turn via `on_next_turn` so AppKit's synchronous
+/// `windowDidMove:` / `setFrameSize:` notifications never re-enter GPUI while
+/// `App` is borrowed.
+pub fn set_popup_frame(
+    window: &Window,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    reveal: bool,
+    cx: &gpui::App,
+) {
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let x = f64::from(f32::from(bounds.origin.x));
+    let y = f64::from(f32::from(bounds.origin.y));
+    let w = f64::from(f32::from(bounds.size.width));
+    let h = f64::from(f32::from(bounds.size.height));
+
+    on_next_turn(
+        window,
+        cx,
+        |_| {},
+        move |ns_window| unsafe {
+            let mut screen: *mut AnyObject = msg_send![ns_window, screen];
+            if screen.is_null() {
+                if let Some(ns_screen_cls) = objc2::runtime::AnyClass::get(c"NSScreen") {
+                    screen = msg_send![ns_screen_cls, mainScreen];
+                    if screen.is_null() {
+                        let screens: *mut AnyObject = msg_send![ns_screen_cls, screens];
+                        if !screens.is_null() {
+                            let count: usize = msg_send![screens, count];
+                            if count > 0 {
+                                screen = msg_send![screens, objectAtIndex: 0usize];
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(screen) = screen.as_ref() else {
+                return;
+            };
+            let screen_frame: NSRect = msg_send![screen, frame];
+            let appkit_x = screen_frame.origin.x + x;
+            let appkit_y = screen_frame.origin.y + screen_frame.size.height - y - h;
+            let frame = NSRect::new(NSPoint::new(appkit_x, appkit_y), NSSize::new(w, h));
+            let _: () = msg_send![ns_window, setFrame: frame, display: Bool::YES];
+            if reveal {
+                let _: () = msg_send![ns_window, setHasShadow: Bool::YES];
+                let _: () = msg_send![ns_window, setAlphaValue: 1.0f64];
+                let _: () = msg_send![ns_window, invalidateShadow];
+            }
+        },
+    );
+}
+
 /// Where a window is on the screen, as AppKit has it.
 #[derive(Clone, Copy)]
 pub struct ScreenFrame(objc2_foundation::NSRect);
