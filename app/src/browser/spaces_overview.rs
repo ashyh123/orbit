@@ -189,7 +189,10 @@ impl BrowserWindow {
         let presets_len = crate::style::theme_presets().len().max(1);
         let space = Space::new(
             crate::prefs::new_space_id(),
-            format!("Space {}", new_idx + 1),
+            crate::i18n::tf(
+                || format!("空间 {}", new_idx + 1),
+                || format!("Space {}", new_idx + 1),
+            ),
             "",
             crate::style::theme_preset(new_idx % presets_len),
         );
@@ -206,7 +209,10 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = self.spaces.len();
-        let title = format!("{count} {}", if count == 1 { "Space" } else { "Spaces" });
+        let title = crate::i18n::tf(
+            || format!("{count} 个空间"),
+            || format!("{count} {}", if count == 1 { "Space" } else { "Spaces" }),
+        );
         let layout = compute_overview_layout(f32::from(window.viewport_size().width), count);
 
         let header = div()
@@ -339,7 +345,7 @@ impl BrowserWindow {
             }
         });
         let space_name = if space.name.is_empty() {
-            "Space"
+            crate::i18n::t("空间", "Space")
         } else {
             space.name.as_str()
         };
@@ -348,7 +354,12 @@ impl BrowserWindow {
             .as_ref()
             .and_then(|c| c.bound_space.as_ref())
             .map(|b| b.name.as_str())
-            .unwrap_or_else(|| space.profile.as_deref().unwrap_or("Personal"));
+            .unwrap_or_else(|| {
+                space
+                    .profile
+                    .as_deref()
+                    .unwrap_or_else(|| crate::i18n::t("个人", "Personal"))
+            });
         let group_name = SharedString::from(format!("space-overview-card-{}", space.id));
 
         let thumbnail = div()
@@ -469,7 +480,7 @@ impl BrowserWindow {
                         host
                     }
                 })
-                .unwrap_or_else(|| "New Tab".to_string());
+                .unwrap_or_else(|| crate::i18n::t("新标签页", "New Tab").to_string());
 
             let mini_content = match active_tab {
                 Some(tab) => {
@@ -527,7 +538,7 @@ impl BrowserWindow {
                         div()
                             .text_size(px(10.))
                             .text_color(rgba(colors().text_faint))
-                            .child("New Tab"),
+                            .child(crate::i18n::t("新标签页", "New Tab")),
                     ),
             };
 
@@ -660,7 +671,7 @@ impl BrowserWindow {
         div()
             .id("spaces-overview-add")
             .role(Role::Button)
-            .aria_label("New Space")
+            .aria_label(crate::i18n::t("新建空间", "New Space"))
             .group(ADD_CARD_GROUP)
             .w(px(card_w))
             .h(px(card_h))

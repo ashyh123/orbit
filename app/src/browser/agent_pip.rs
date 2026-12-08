@@ -248,7 +248,11 @@ impl AgentPipWindow {
                     .as_ref()
                     .is_some_and(|w| w.read(cx).is_windowed()),
             ),
-            None => ("No active tab".to_string(), String::new(), false),
+            None => (
+                crate::i18n::t("无活动标签页", "No active tab").to_string(),
+                String::new(),
+                false,
+            ),
         };
 
         let space_label = super::space_names(cx)
@@ -278,7 +282,7 @@ impl AgentPipWindow {
         Some(PipSnapshot {
             space_index,
             space_name: if space.name.trim().is_empty() {
-                "Agent Space".to_string()
+                crate::i18n::t("智能体空间", "Agent Space").to_string()
             } else {
                 space.name.clone()
             },
@@ -332,7 +336,7 @@ impl Render for AgentPipWindow {
                     .justify_center()
                     .text_xs()
                     .text_color(rgba(colors().text_dim))
-                    .child("Agent Space closed"),
+                    .child(crate::i18n::t("智能体空间已关闭", "Agent Space closed")),
             );
         };
 
@@ -413,7 +417,7 @@ impl Render for AgentPipWindow {
                     "agent-pip-header-close",
                     22.,
                     11.,
-                    "Close PiP",
+                    crate::i18n::t("关闭画中画", "Close PiP"),
                     true,
                 ))
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -446,14 +450,14 @@ impl Render for AgentPipWindow {
                 .into_any_element()
         } else {
             let url_line = if snap.tab_url.is_empty() {
-                "Waiting for page…".to_string()
+                crate::i18n::t("正在等待页面…", "Waiting for page…").to_string()
             } else {
                 snap.tab_url.clone()
             };
             let mode_badge = if snap.is_windowed {
-                "Windowed tab (live view)"
+                crate::i18n::t("窗口化标签页（实时视图）", "Windowed tab (live view)")
             } else {
-                "OSR background tab"
+                crate::i18n::t("后台渲染标签页", "OSR background tab")
             };
             div()
                 .flex_1()
@@ -496,15 +500,22 @@ impl Render for AgentPipWindow {
                         .text_xs()
                         .text_color(rgba(colors().text_faint))
                         .child(mode_badge)
-                        .child(SharedString::from(format!("{} tab(s)", snap.tab_count))),
+                        .child(SharedString::from(crate::i18n::tf(
+                            || format!("{} 个标签页", snap.tab_count),
+                            || format!("{} tab(s)", snap.tab_count),
+                        ))),
                 )
                 .into_any_element()
         };
 
-        let pause_label = if snap.paused { "Resume" } else { "Pause" };
-        let activity_text = snap
-            .latest_activity
-            .unwrap_or_else(|| "Idle — no recent tool calls".to_string());
+        let pause_label = if snap.paused {
+            crate::i18n::t("继续", "Resume")
+        } else {
+            crate::i18n::t("暂停", "Pause")
+        };
+        let activity_text = snap.latest_activity.unwrap_or_else(|| {
+            crate::i18n::t("空闲 — 暂无最近工具调用", "Idle — no recent tool calls").to_string()
+        });
 
         let footer = div()
             .flex()
@@ -537,21 +548,25 @@ impl Render for AgentPipWindow {
                         )
                     })
                     .child(
-                        pip_button("agent-pip-focus", "Focus Space", false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this.browser_window.update(cx, |browser, window, cx| {
-                                    window.activate_window();
-                                    browser.enter_space(space_index, None, window, cx);
-                                });
-                            }))
-                            .child("Focus Space"),
+                        pip_button(
+                            "agent-pip-focus",
+                            crate::i18n::t("切换到此空间", "Focus Space"),
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.browser_window.update(cx, |browser, window, cx| {
+                                window.activate_window();
+                                browser.enter_space(space_index, None, window, cx);
+                            });
+                        }))
+                        .child(crate::i18n::t("切换到此空间", "Focus Space")),
                     )
                     .child(
-                        pip_button("agent-pip-close", "Close", false)
+                        pip_button("agent-pip-close", crate::i18n::t("关闭", "Close"), false)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.close_self(window, cx);
                             }))
-                            .child("Close"),
+                            .child(crate::i18n::t("关闭", "Close")),
                     ),
             );
 
@@ -616,7 +631,13 @@ impl BrowserWindow {
                 .map(|s| s.id)
         };
         let Some(space_id) = target else {
-            self.show_toast("No active agent Space to monitor", cx);
+            self.show_toast(
+                crate::i18n::t(
+                    "没有可监视的活跃智能体空间",
+                    "No active agent Space to monitor",
+                ),
+                cx,
+            );
             return;
         };
         self.open_agent_pip(space_id, window, cx);

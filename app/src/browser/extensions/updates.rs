@@ -18,12 +18,25 @@ const CHECK_EVERY: Duration = Duration::from_secs(5 * 60 * 60);
 fn check_note(updating: usize, failed: usize) -> String {
     let plural = |count| if count == 1 { "" } else { "s" };
     match (updating, failed) {
-        (0, 0) => "Everything is up to date".to_string(),
-        (0, failed) => format!("Could not update {failed} extension{}", plural(failed)),
-        (updating, 0) => format!("Updating {updating} extension{}", plural(updating)),
-        (updating, failed) => format!(
-            "Updating {updating} extension{}, could not update {failed}",
-            plural(updating)
+        (0, 0) => {
+            crate::i18n::t("所有扩展程序均已是最新版本", "Everything is up to date").to_string()
+        }
+        (0, failed) => crate::i18n::tf(
+            || format!("无法更新 {failed} 个扩展程序"),
+            || format!("Could not update {failed} extension{}", plural(failed)),
+        ),
+        (updating, 0) => crate::i18n::tf(
+            || format!("正在更新 {updating} 个扩展程序"),
+            || format!("Updating {updating} extension{}", plural(updating)),
+        ),
+        (updating, failed) => crate::i18n::tf(
+            || format!("正在更新 {updating} 个扩展程序，{failed} 个无法更新"),
+            || {
+                format!(
+                    "Updating {updating} extension{}, could not update {failed}",
+                    plural(updating)
+                )
+            },
         ),
     }
 }
@@ -122,7 +135,7 @@ impl Hub {
             }
             Err(error) => {
                 log::warn!("could not check for updates: {error}");
-                "Could not check for updates".to_string()
+                crate::i18n::t("无法检查更新", "Could not check for updates").to_string()
             }
         };
         if by_hand {
@@ -206,12 +219,14 @@ mod tests {
 
     #[test]
     fn a_failed_download_is_not_up_to_date() {
-        assert_eq!(check_note(0, 0), "Everything is up to date");
-        assert_eq!(check_note(0, 2), "Could not update 2 extensions");
-        assert_eq!(check_note(1, 0), "Updating 1 extension");
-        assert_eq!(
-            check_note(2, 1),
-            "Updating 2 extensions, could not update 1"
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(check_note(0, 0), "Everything is up to date");
+            assert_eq!(check_note(0, 2), "Could not update 2 extensions");
+            assert_eq!(check_note(1, 0), "Updating 1 extension");
+            assert_eq!(
+                check_note(2, 1),
+                "Updating 2 extensions, could not update 1"
+            );
+        });
     }
 }

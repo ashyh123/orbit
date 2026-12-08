@@ -163,7 +163,10 @@ impl BrowserWindow {
                 // Said here, the install itself being quiet when asked for.
                 if added > 0 {
                     this.update(cx, |this, cx| {
-                        this.show_toast("Added uBlock Origin Lite", cx)
+                        this.show_toast(
+                            crate::i18n::t("已添加 uBlock Origin Lite", "Added uBlock Origin Lite"),
+                            cx,
+                        )
                     })
                     .ok();
                 }
@@ -171,7 +174,10 @@ impl BrowserWindow {
             }
             log::warn!("could not add the ad blocker: {failed:?}");
             this.update(cx, |this, cx| {
-                let later = "The ad blocker could not be added. Try Block Ads in the command bar.";
+                let later = crate::i18n::t(
+                    "无法添加广告拦截器。请在命令栏中尝试“拦截广告”。",
+                    "The ad blocker could not be added. Try Block Ads in the command bar.",
+                );
                 this.show_toast(later, cx);
             })
             .ok();

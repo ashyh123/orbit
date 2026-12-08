@@ -67,10 +67,20 @@ impl BrowserWindow {
                 }
                 Err(error) => fail(
                     &this,
-                    format!(
-                        "{} was copied to Applications but could not be opened from there \
-                         ({error}). Quit, then open it from Applications.",
-                        crate::brand::SHORT_NAME
+                    crate::i18n::tf(
+                        || {
+                            format!(
+                                "{} 已复制到“应用程序”，但无法从该位置打开（{error}）。请退出后从“应用程序”中打开。",
+                                crate::brand::SHORT_NAME
+                            )
+                        },
+                        || {
+                            format!(
+                                "{} was copied to Applications but could not be opened from there \
+                                 ({error}). Quit, then open it from Applications.",
+                                crate::brand::SHORT_NAME
+                            )
+                        },
                     ),
                     cx,
                 ),
@@ -104,34 +114,54 @@ impl BrowserWindow {
         let (heading, detail, buttons) = match offer {
             MoveOffer::Asking(misplaced) => (
                 misplaced.message().to_string(),
-                Some("Move it to Applications so it can update?".to_string()),
+                Some(
+                    crate::i18n::t(
+                        "是否将其移至“应用程序”以便接收更新？",
+                        "Move it to Applications so it can update?",
+                    )
+                    .to_string(),
+                ),
                 vec![
-                    dismiss("Not Now"),
-                    super::notice::button("move-offer-move", "Move to Applications", true)
-                        .on_click(cx.listener(|this, _, _, cx| this.move_to_applications(cx)))
-                        .into_any_element(),
+                    dismiss(crate::i18n::t("暂不", "Not Now")),
+                    super::notice::button(
+                        "move-offer-move",
+                        crate::i18n::t("移至“应用程序”", "Move to Applications"),
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.move_to_applications(cx)))
+                    .into_any_element(),
                 ],
             ),
             MoveOffer::Moving => (
-                "Moving to Applications…".to_string(),
-                Some(format!(
-                    "{} will open again from there.",
-                    crate::brand::SHORT_NAME
+                crate::i18n::t("正在移至“应用程序”…", "Moving to Applications…").to_string(),
+                Some(crate::i18n::tf(
+                    || format!("{} 将从该位置重新打开。", crate::brand::SHORT_NAME),
+                    || format!("{} will open again from there.", crate::brand::SHORT_NAME),
                 )),
                 Vec::new(),
             ),
             MoveOffer::Copied => (
-                "Copied to Applications".to_string(),
-                Some(format!(
-                    "Quit {} when the downloads are done, then open it from Applications.",
-                    crate::brand::SHORT_NAME
+                crate::i18n::t("已复制到“应用程序”", "Copied to Applications").to_string(),
+                Some(crate::i18n::tf(
+                    || {
+                        format!(
+                            "请在下载完成后退出 {}，然后从“应用程序”中打开。",
+                            crate::brand::SHORT_NAME
+                        )
+                    },
+                    || {
+                        format!(
+                            "Quit {} when the downloads are done, then open it from Applications.",
+                            crate::brand::SHORT_NAME
+                        )
+                    },
                 )),
-                vec![dismiss("OK")],
+                vec![dismiss(crate::i18n::t("好", "OK"))],
             ),
             MoveOffer::Failed(why) => (
-                "Could not move to Applications".to_string(),
+                crate::i18n::t("无法移至“应用程序”", "Could not move to Applications").to_string(),
                 Some(why.clone()),
-                vec![dismiss("OK")],
+                vec![dismiss(crate::i18n::t("好", "OK"))],
             ),
         };
         Some(

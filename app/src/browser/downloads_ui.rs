@@ -45,21 +45,21 @@ impl BrowserWindow {
                     this.control_download(key, action, cx)
                 })
                 .aria_label(if paused {
-                    "Resume Download"
+                    crate::i18n::t("继续下载", "Resume Download")
                 } else {
-                    "Pause Download"
+                    crate::i18n::t("暂停下载", "Pause Download")
                 }),
                 self.icon_button(id("cancel"), "x", true, cx, move |this, _, cx| {
                     this.control_download(key, DownloadAction::Cancel, cx)
                 })
-                .aria_label("Cancel Download"),
+                .aria_label(crate::i18n::t("取消下载", "Cancel Download")),
             ]
         } else {
             vec![self
                 .icon_button(id("reveal"), "folder", true, cx, move |_, _, cx| {
                     Downloads::global(cx).read(cx).reveal(key, cx)
                 })
-                .aria_label("Show in Finder")]
+                .aria_label(crate::i18n::t("在访达中显示", "Show in Finder"))]
         };
         crate::ui::render_download_row(
             id("row"),
@@ -92,7 +92,12 @@ impl BrowserWindow {
 
 fn notice_text(notice: &Notice) -> String {
     match notice {
-        Notice::Finished(name) => format!("{name} downloaded"),
-        Notice::Failed(name) => format!("{name} failed to download"),
+        Notice::Finished(name) => {
+            crate::i18n::tf(|| format!("{name} 已下载"), || format!("{name} downloaded"))
+        }
+        Notice::Failed(name) => crate::i18n::tf(
+            || format!("{name} 下载失败"),
+            || format!("{name} failed to download"),
+        ),
     }
 }

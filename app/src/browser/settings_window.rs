@@ -73,7 +73,7 @@ pub(super) fn show(url: String, around: Option<(Bounds<Pixels>, Option<DisplayId
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: around.and_then(|(_, display)| display),
         titlebar: Some(TitlebarOptions {
-            title: Some("Settings".into()),
+            title: Some(crate::i18n::t("设置", "Settings").into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(13.), px(12.))),
         }),
@@ -184,7 +184,7 @@ impl Render for SettingsWindow {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgba(colors().text_dim))
             .on_mouse_down(MouseButton::Left, window_drag_handle)
-            .child("Settings");
+            .child(crate::i18n::t("设置", "Settings"));
         let el = div()
             .id("settings-window")
             .size_full()

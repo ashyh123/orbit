@@ -16,10 +16,23 @@ const PASSWORDS_URL: &str = "chrome://password-manager/passwords";
 
 /// What the strip asks, for a sign-in at `host`.
 fn question(prompt: &PasswordPrompt, host: &str) -> String {
-    let verb = if prompt.is_update { "Update" } else { "Save" };
-    match prompt.username.as_str() {
-        "" => format!("{verb} the password for {host}?"),
-        username => format!("{verb} the password for {username} on {host}?"),
+    match (prompt.is_update, prompt.username.as_str()) {
+        (true, "") => crate::i18n::tf(
+            || format!("要更新 {host} 的密码吗？"),
+            || format!("Update the password for {host}?"),
+        ),
+        (false, "") => crate::i18n::tf(
+            || format!("要保存 {host} 的密码吗？"),
+            || format!("Save the password for {host}?"),
+        ),
+        (true, username) => crate::i18n::tf(
+            || format!("要更新 {host} 上 {username} 的密码吗？"),
+            || format!("Update the password for {username} on {host}?"),
+        ),
+        (false, username) => crate::i18n::tf(
+            || format!("要保存 {host} 上 {username} 的密码吗？"),
+            || format!("Save the password for {username} on {host}?"),
+        ),
     }
 }
 
@@ -27,12 +40,24 @@ impl BrowserWindow {
     /// Chromium's own page for the saved passwords of this window's profile.
     pub(super) fn open_passwords(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !gpui_cef::saves_passwords() {
-            self.show_toast("This build does not save passwords", cx);
+            self.show_toast(
+                crate::i18n::t(
+                    "当前版本不支持保存密码",
+                    "This build does not save passwords",
+                ),
+                cx,
+            );
             return;
         }
         // A private window keeps none, and has nothing of its own to list.
         if self.is_private() {
-            self.show_toast("Private windows do not save passwords", cx);
+            self.show_toast(
+                crate::i18n::t(
+                    "无痕窗口不会保存密码",
+                    "Private windows do not save passwords",
+                ),
+                cx,
+            );
             return;
         }
         self.show_page(PASSWORDS_URL.into(), window, cx);
@@ -81,7 +106,7 @@ impl BrowserWindow {
             div()
                 .id(ElementId::NamedInteger("password-close".into(), id as u64))
                 .role(Role::Button)
-                .aria_label("Close")
+                .aria_label(crate::i18n::t("关闭", "Close"))
                 .flex()
                 .flex_shrink_0()
                 .items_center()
@@ -96,15 +121,28 @@ impl BrowserWindow {
         };
         let host = display_host(&prompt.origin);
         // Never is for a site with nothing saved yet.
-        let never =
-            (!prompt.is_update).then(|| button("password-never", "Never", PasswordAnswer::Never));
+        let never = (!prompt.is_update).then(|| {
+            button(
+                "password-never",
+                crate::i18n::t("永不", "Never"),
+                PasswordAnswer::Never,
+            )
+        });
         let buttons = never
             .into_iter()
             .chain([
-                button("password-later", "Not Now", PasswordAnswer::NotNow),
+                button(
+                    "password-later",
+                    crate::i18n::t("暂不", "Not Now"),
+                    PasswordAnswer::NotNow,
+                ),
                 button(
                     "password-save",
-                    if prompt.is_update { "Update" } else { "Save" },
+                    if prompt.is_update {
+                        crate::i18n::t("更新", "Update")
+                    } else {
+                        crate::i18n::t("保存", "Save")
+                    },
                     PasswordAnswer::Save,
                 ),
             ])
@@ -147,17 +185,19 @@ mod tests {
 
     #[test]
     fn the_strip_names_who_signs_in_where() {
-        assert_eq!(
-            question(&prompt("ada", false), "example.com"),
-            "Save the password for ada on example.com?"
-        );
-        assert_eq!(
-            question(&prompt("ada", true), "example.com"),
-            "Update the password for ada on example.com?"
-        );
-        assert_eq!(
-            question(&prompt("", false), "example.com"),
-            "Save the password for example.com?"
-        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(
+                question(&prompt("ada", false), "example.com"),
+                "Save the password for ada on example.com?"
+            );
+            assert_eq!(
+                question(&prompt("ada", true), "example.com"),
+                "Update the password for ada on example.com?"
+            );
+            assert_eq!(
+                question(&prompt("", false), "example.com"),
+                "Save the password for example.com?"
+            );
+        });
     }
 }

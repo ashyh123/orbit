@@ -107,7 +107,7 @@ fn post_steps(target_page: Option<&'static str>, steps: &[StepProgress], cx: &gp
         .iter()
         .find(|s| s.state == "running")
         .map(|s| format!("{}: {}", s.label, s.detail))
-        .unwrap_or_else(|| "Bringing it over…".to_string());
+        .unwrap_or_else(|| crate::i18n::t("正在导入…", "Bringing it over…").to_string());
     let payload: Vec<Value> = steps.iter().map(StepProgress::to_json).collect();
     super::pages::post_import_progress(page, &active_text, payload, cx);
 }
@@ -137,8 +137,10 @@ impl Done {
         if self.warnings.len() > MAX_WARNINGS {
             let more = self.warnings.len() - (MAX_WARNINGS - 1);
             self.warnings.truncate(MAX_WARNINGS - 1);
-            self.warnings
-                .push(format!("And {more} more things that stay behind."));
+            self.warnings.push(crate::i18n::tf(
+                || format!("另有 {more} 项未能导入。"),
+                || format!("And {more} more things that stay behind."),
+            ));
         }
         json!({
             "cookies": self.cookies,
@@ -270,9 +272,15 @@ impl BrowserWindow {
     /// what little it has.
     pub(crate) fn refuses_import(&self) -> Option<&'static str> {
         if self.is_private() {
-            Some("Import from a normal window, not a private one.")
+            Some(crate::i18n::t(
+                "请在普通窗口中导入，而非无痕窗口。",
+                "Import from a normal window, not a private one.",
+            ))
         } else if self.is_agent() {
-            Some("Import from one of your own windows, not an agent's.")
+            Some(crate::i18n::t(
+                "请在您自己的窗口中导入，而非智能体窗口。",
+                "Import from one of your own windows, not an agent's.",
+            ))
         } else {
             None
         }
@@ -312,7 +320,11 @@ impl BrowserWindow {
         if let Err(error) = self.write_spaces(cx) {
             self.undo_import(added);
             log::warn!("could not save the import: {error}");
-            return Err("Couldn't save, so nothing changed.".to_string());
+            return Err(crate::i18n::t(
+                "无法保存，因此未做任何更改。",
+                "Couldn't save, so nothing changed.",
+            )
+            .to_string());
         }
         done.created_space_id = added.spaces.first().copied();
         cx.notify();
@@ -347,7 +359,11 @@ impl BrowserWindow {
             return Task::ready(Err(why.into()));
         }
         if IMPORTING.swap(true, Ordering::SeqCst) {
-            return Task::ready(Err("An import is already under way.".into()));
+            return Task::ready(Err(crate::i18n::t(
+                "已有导入任务正在进行中。",
+                "An import is already under way.",
+            )
+            .into()));
         }
         let task = self.import_chosen(choice, target_page, cx);
         cx.spawn(async move |_, _| {
@@ -375,22 +391,30 @@ impl BrowserWindow {
             if wants_cookies {
                 steps.push(StepProgress::new(
                     "cookies",
-                    "Login Sessions (Cookies)",
-                    "Preparing…",
+                    crate::i18n::t("登录会话 (Cookie)", "Login Sessions (Cookies)"),
+                    crate::i18n::t("准备中…", "Preparing…"),
                 ));
             }
             if wants_bookmarks || placement == ImportPlacement::NewSpacePerProfile {
                 steps.push(StepProgress::new(
                     "bookmarks",
-                    "Bookmarks & Spaces",
-                    "Queued",
+                    crate::i18n::t("书签与空间", "Bookmarks & Spaces"),
+                    crate::i18n::t("排队中", "Queued"),
                 ));
             }
             if wants_history {
-                steps.push(StepProgress::new("history", "Browsing History", "Queued"));
+                steps.push(StepProgress::new(
+                    "history",
+                    crate::i18n::t("浏览历史", "Browsing History"),
+                    crate::i18n::t("排队中", "Queued"),
+                ));
             }
             if wants_extensions {
-                steps.push(StepProgress::new("extensions", "Extensions", "Queued"));
+                steps.push(StepProgress::new(
+                    "extensions",
+                    crate::i18n::t("扩展程序", "Extensions"),
+                    crate::i18n::t("排队中", "Queued"),
+                ));
             }
             cx.update(|cx| post_steps(target_page, &steps, cx));
 
@@ -420,7 +444,7 @@ impl BrowserWindow {
             // cookies land in the exact Orbit profile chosen by the user.
             let mut plan = this
                 .update(cx, |this, _| this.build_plan(&read, &placement))
-                .map_err(|_| "The window closed.".to_string())??;
+                .map_err(|_| crate::i18n::t("窗口已关闭。", "The window closed.").to_string())??;
 
             let default_profile = this
                 .update(cx, |this, _| {
@@ -430,7 +454,7 @@ impl BrowserWindow {
                         .get(existing.current)
                         .and_then(|s| s.profile.clone())
                 })
-                .map_err(|_| "The window closed.".to_string())?;
+                .map_err(|_| crate::i18n::t("窗口已关闭。", "The window closed.").to_string())?;
 
             let arc_profiles_map = plan.arc_profiles.clone();
             let source_profiles_map = plan.source_profiles.clone();
@@ -453,14 +477,22 @@ impl BrowserWindow {
             // -----------------------------------------------------------------
             if wants_cookies {
                 if read.cookies.is_empty() {
-                    set_step(&mut steps, "cookies", "done", "No cookies found in selection");
+                    set_step(
+                        &mut steps,
+                        "cookies",
+                        "done",
+                        crate::i18n::t("所选内容中未找到 Cookie", "No cookies found in selection"),
+                    );
                     cx.update(|cx| post_steps(target_page, &steps, cx));
                 } else {
                     set_step(
                         &mut steps,
                         "cookies",
                         "running",
-                        "Waiting for macOS Keychain access…",
+                        crate::i18n::t(
+                            "正在等待 macOS 钥匙串访问权限…",
+                            "Waiting for macOS Keychain access…",
+                        ),
                     );
                     cx.update(|cx| post_steps(target_page, &steps, cx));
 
@@ -518,9 +550,19 @@ impl BrowserWindow {
                                             }
                                         }
                                         Err(error) => {
-                                            warnings.push(format!(
-                                                "Cookies from {} couldn't be read: {error}",
-                                                src.label
+                                            warnings.push(crate::i18n::tf(
+                                                || {
+                                                    format!(
+                                                        "无法读取来自 {} 的 Cookie：{error}",
+                                                        src.label
+                                                    )
+                                                },
+                                                || {
+                                                    format!(
+                                                        "Cookies from {} couldn't be read: {error}",
+                                                        src.label
+                                                    )
+                                                },
                                             ));
                                         }
                                     }
@@ -536,13 +578,33 @@ impl BrowserWindow {
                                             cookies::derive_chromium_key(&secret).map(Some)
                                         }
                                         Ok(None) => Ok(None),
-                                        Err(KeychainError::UserDenied) => Err(format!(
-                                            "Skipped cookies from {}: macOS Keychain access was denied.",
-                                            src.browser_name
+                                        Err(KeychainError::UserDenied) => Err(crate::i18n::tf(
+                                            || {
+                                                format!(
+                                                    "已跳过来自 {} 的 Cookie：macOS 钥匙串访问被拒绝。",
+                                                    src.browser_name
+                                                )
+                                            },
+                                            || {
+                                                format!(
+                                                    "Skipped cookies from {}: macOS Keychain access was denied.",
+                                                    src.browser_name
+                                                )
+                                            },
                                         )),
-                                        Err(KeychainError::OsStatus(code)) => Err(format!(
-                                            "Couldn't unlock {} Keychain item (status {code}).",
-                                            src.browser_name
+                                        Err(KeychainError::OsStatus(code)) => Err(crate::i18n::tf(
+                                            || {
+                                                format!(
+                                                    "无法解锁 {} 钥匙串项目（状态码 {code}）。",
+                                                    src.browser_name
+                                                )
+                                            },
+                                            || {
+                                                format!(
+                                                    "Couldn't unlock {} Keychain item (status {code}).",
+                                                    src.browser_name
+                                                )
+                                            },
                                         )),
                                     }
                                 });
@@ -561,17 +623,37 @@ impl BrowserWindow {
                                                 }
                                             }
                                             Err(error) => {
-                                                warnings.push(format!(
-                                                    "Cookies from {} couldn't be read: {error}",
-                                                    src.label
+                                                warnings.push(crate::i18n::tf(
+                                                    || {
+                                                        format!(
+                                                            "无法读取来自 {} 的 Cookie：{error}",
+                                                            src.label
+                                                        )
+                                                    },
+                                                    || {
+                                                        format!(
+                                                            "Cookies from {} couldn't be read: {error}",
+                                                            src.label
+                                                        )
+                                                    },
                                                 ));
                                             }
                                         }
                                     }
                                     Ok(None) => {
-                                        warnings.push(format!(
-                                            "No Keychain key found for {} ({service}), so its cookies were skipped.",
-                                            src.label
+                                        warnings.push(crate::i18n::tf(
+                                            || {
+                                                format!(
+                                                    "未找到 {} ({service}) 的钥匙串密钥，已跳过其 Cookie。",
+                                                    src.label
+                                                )
+                                            },
+                                            || {
+                                                format!(
+                                                    "No Keychain key found for {} ({service}), so its cookies were skipped.",
+                                                    src.label
+                                                )
+                                            },
                                         ));
                                     }
                                     Err(msg) => {
@@ -590,7 +672,12 @@ impl BrowserWindow {
                     done.warnings.extend(cookie_warnings);
 
                     if !batches.is_empty() {
-                        set_step(&mut steps, "cookies", "running", "Injecting login sessions…");
+                        set_step(
+                            &mut steps,
+                            "cookies",
+                            "running",
+                            crate::i18n::t("正在导入登录会话…", "Injecting login sessions…"),
+                        );
                         cx.update(|cx| post_steps(target_page, &steps, cx));
 
                         // Wait for any target per-space profiles to finish initializing.
@@ -619,8 +706,9 @@ impl BrowserWindow {
                                     }
                                     Err(error) => {
                                         skipped += total;
-                                        done.warnings.push(format!(
-                                            "Couldn't inject cookies from {label}: {error}"
+                                        done.warnings.push(crate::i18n::tf(
+                                            || format!("无法导入来自 {label} 的 Cookie：{error}"),
+                                            || format!("Couldn't inject cookies from {label}: {error}"),
                                         ));
                                     }
                                 }
@@ -631,14 +719,20 @@ impl BrowserWindow {
                     done.cookies_skipped = skipped;
                     let detail = if done.cookies > 0 {
                         if skipped > 0 {
-                            format!("{} imported ({skipped} skipped)", done.cookies)
+                            crate::i18n::tf(
+                                || format!("已导入 {} 项（跳过 {skipped} 项）", done.cookies),
+                                || format!("{} imported ({skipped} skipped)", done.cookies),
+                            )
                         } else {
-                            format!("{} imported", done.cookies)
+                            crate::i18n::tf(
+                                || format!("已导入 {} 项", done.cookies),
+                                || format!("{} imported", done.cookies),
+                            )
                         }
                     } else if had_cookie_warnings {
-                        "Skipped (see warnings)".into()
+                        crate::i18n::t("已跳过（详见警告）", "Skipped (see warnings)").into()
                     } else {
-                        "No active cookies found".into()
+                        crate::i18n::t("未找到有效 Cookie", "No active cookies found").into()
                     };
                     set_step(
                         &mut steps,
@@ -658,17 +752,31 @@ impl BrowserWindow {
             // Step 2: Bookmarks & Spaces (commit planned Spaces + pins)
             // -----------------------------------------------------------------
             if wants_bookmarks || placement == ImportPlacement::NewSpacePerProfile {
-                set_step(&mut steps, "bookmarks", "running", "Saving to sidebar…");
+                set_step(
+                    &mut steps,
+                    "bookmarks",
+                    "running",
+                    crate::i18n::t("正在保存到侧边栏…", "Saving to sidebar…"),
+                );
                 cx.update(|cx| post_steps(target_page, &steps, cx));
 
                 this.update(cx, |this, cx| this.commit_plan(&mut plan, &mut done, cx))
-                    .map_err(|_| "The window closed.".to_string())??;
+                    .map_err(|_| crate::i18n::t("窗口已关闭。", "The window closed.").to_string())??;
 
                 let detail = match (done.spaces, done.bookmarks) {
-                    (0, 0) => "Nothing new to add".into(),
-                    (s, 0) => format!("{s} space(s) created"),
-                    (0, b) => format!("{b} bookmarks added"),
-                    (s, b) => format!("{s} space(s), {b} bookmarks added"),
+                    (0, 0) => crate::i18n::t("没有需要添加的新内容", "Nothing new to add").into(),
+                    (s, 0) => crate::i18n::tf(
+                        || format!("已创建 {s} 个空间"),
+                        || format!("{s} space(s) created"),
+                    ),
+                    (0, b) => crate::i18n::tf(
+                        || format!("已添加 {b} 个书签"),
+                        || format!("{b} bookmarks added"),
+                    ),
+                    (s, b) => crate::i18n::tf(
+                        || format!("已创建 {s} 个空间，已添加 {b} 个书签"),
+                        || format!("{s} space(s), {b} bookmarks added"),
+                    ),
                 };
                 set_step(&mut steps, "bookmarks", "done", detail);
                 cx.update(|cx| post_steps(target_page, &steps, cx));
@@ -692,10 +800,20 @@ impl BrowserWindow {
                     })
                     .collect();
                 if history_sources.is_empty() {
-                    set_step(&mut steps, "history", "done", "No history found");
+                    set_step(
+                        &mut steps,
+                        "history",
+                        "done",
+                        crate::i18n::t("未找到浏览历史", "No history found"),
+                    );
                     cx.update(|cx| post_steps(target_page, &steps, cx));
                 } else {
-                    set_step(&mut steps, "history", "running", "Indexing browsing history…");
+                    set_step(
+                        &mut steps,
+                        "history",
+                        "running",
+                        crate::i18n::t("正在索引浏览历史…", "Indexing browsing history…"),
+                    );
                     cx.update(|cx| post_steps(target_page, &steps, cx));
                     let outcome = cx
                         .background_executor()
@@ -704,9 +822,19 @@ impl BrowserWindow {
                     done.history = outcome.visits;
                     let had_fail = !outcome.failed.is_empty();
                     if had_fail {
-                        done.warnings.push(format!(
-                            "The history from {} couldn't be read. Quit it and import again: nothing gets doubled.",
-                            outcome.failed.join(", ")
+                        done.warnings.push(crate::i18n::tf(
+                            || {
+                                format!(
+                                    "无法读取来自 {} 的浏览历史。请退出该浏览器后重新导入：不会重复导入。",
+                                    outcome.failed.join(", ")
+                                )
+                            },
+                            || {
+                                format!(
+                                    "The history from {} couldn't be read. Quit it and import again: nothing gets doubled.",
+                                    outcome.failed.join(", ")
+                                )
+                            },
                         ));
                     }
                     set_step(
@@ -717,7 +845,10 @@ impl BrowserWindow {
                         } else {
                             "done"
                         },
-                        format!("{} visits indexed", done.history),
+                        crate::i18n::tf(
+                            || format!("已索引 {} 条访问记录", done.history),
+                            || format!("{} visits indexed", done.history),
+                        ),
                     );
                     cx.update(|cx| post_steps(target_page, &steps, cx));
                 }
@@ -728,7 +859,12 @@ impl BrowserWindow {
             // -----------------------------------------------------------------
             if wants_extensions {
                 if read.extensions.is_empty() {
-                    set_step(&mut steps, "extensions", "done", "No Web Store extensions found");
+                    set_step(
+                        &mut steps,
+                        "extensions",
+                        "done",
+                        crate::i18n::t("未找到应用商店扩展程序", "No Web Store extensions found"),
+                    );
                     cx.update(|cx| post_steps(target_page, &steps, cx));
                 } else {
                     let ids = read.extensions.clone();
@@ -736,7 +872,10 @@ impl BrowserWindow {
                         &mut steps,
                         "extensions",
                         "running",
-                        format!("Installing {} extension(s)…", ids.len()),
+                        crate::i18n::tf(
+                            || format!("正在安装 {} 个扩展程序…", ids.len()),
+                            || format!("Installing {} extension(s)…", ids.len()),
+                        ),
                     );
                     cx.update(|cx| post_steps(target_page, &steps, cx));
                     match cx.update(|cx| super::extensions::import_from_store(ids, cx)) {
@@ -753,14 +892,26 @@ impl BrowserWindow {
                                 } else {
                                     "done"
                                 },
-                                format!("{count} installed"),
+                                crate::i18n::tf(
+                                    || format!("已安装 {count} 个"),
+                                    || format!("{count} installed"),
+                                ),
                             );
                         }
                         None => {
                             done.warnings.push(
-                                "Extensions couldn't be added yet. Try again in a moment.".into(),
+                                crate::i18n::t(
+                                    "暂时无法添加扩展程序，请稍后再试。",
+                                    "Extensions couldn't be added yet. Try again in a moment.",
+                                )
+                                .into(),
                             );
-                            set_step(&mut steps, "extensions", "warning", "Unavailable right now");
+                            set_step(
+                                &mut steps,
+                                "extensions",
+                                "warning",
+                                crate::i18n::t("当前不可用", "Unavailable right now"),
+                            );
                         }
                     }
                     cx.update(|cx| post_steps(target_page, &steps, cx));
@@ -809,7 +960,7 @@ impl BrowserWindow {
                     this.commit_plan(&mut plan, &mut done, cx)?;
                     Ok::<_, String>(profile_key(this.space().profile.as_deref()))
                 })
-                .map_err(|_| "The window closed.".to_string())??;
+                .map_err(|_| crate::i18n::t("窗口已关闭。", "The window closed.").to_string())??;
 
             let pages = export.history;
             if !pages.is_empty() {
@@ -817,7 +968,7 @@ impl BrowserWindow {
                     super::pages::post_import_step(
                         target_page,
                         "safari",
-                        "Bringing over your history…",
+                        crate::i18n::t("正在导入浏览历史…", "Bringing over your history…"),
                         cx,
                     )
                 });
@@ -830,8 +981,11 @@ impl BrowserWindow {
                     Err(error) => {
                         log::warn!("could not import Safari's history: {error}");
                         done.warnings.push(
-                            "Safari's history couldn't be saved. Import the file again: nothing gets doubled."
-                                .into(),
+                            crate::i18n::t(
+                                "无法保存 Safari 浏览历史。请重新导入该文件：不会重复导入。",
+                                "Safari's history couldn't be saved. Import the file again: nothing gets doubled.",
+                            )
+                            .into(),
                         );
                     }
                 }
