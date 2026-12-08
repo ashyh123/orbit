@@ -85,6 +85,14 @@
   channel.onmessage = ({ data }) => {
     if (data.kind === 'hello') {
       for (const name of events.keys()) channel.postMessage({ kind: 'listen', name });
+      // `host.html` just loaded or reloaded with a fresh `seen` set; retry
+      // every in-flight call immediately so previously-`ack`ed calls that lost
+      // their reply during reload do not hang until timeout.
+      for (const entry of pending.values()) {
+        clearInterval(entry.resend);
+        entry.resend = setInterval(() => channel.postMessage(entry.message), 200);
+        channel.postMessage(entry.message);
+      }
       return;
     }
     const call = pending.get(data.id);
@@ -114,7 +122,7 @@
     new Promise((resolve, reject) => {
       const id = `${prefix}:${++nextCall}`;
       const message = { kind: 'call', id, method, args };
-      const entry = { resolve, reject };
+      const entry = { resolve, reject, message };
       entry.resend = setInterval(() => channel.postMessage(message), 200);
       entry.expire = () => {
         pending.delete(id);
