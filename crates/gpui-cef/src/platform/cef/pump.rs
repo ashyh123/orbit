@@ -29,20 +29,13 @@
 
 use std::{
     cell::{Cell, RefCell},
-    ffi::c_void,
     rc::Rc,
-    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
-};
-
-use core_foundation::{
-    base::TCFType,
-    date::CFAbsoluteTimeGetCurrent,
-    runloop::{
-        kCFRunLoopCommonModes, CFRunLoop, CFRunLoopGetMain, CFRunLoopTimer, CFRunLoopTimerContext,
-        CFRunLoopTimerGetNextFireDate, CFRunLoopTimerRef, CFRunLoopTimerSetNextFireDate,
-        CFRunLoopWakeUp,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
     },
 };
+
 use gpui::{AnyWindowHandle, AppContext as _, AsyncApp, WeakEntity};
 
 use super::{
@@ -73,8 +66,16 @@ const IDLE_INTERVAL: f64 = 1. / 30.;
 /// How long after the last sign of work the pump keeps its full pace.
 const IDLE_AFTER: f64 = 1.;
 
-/// When work was last asked for, as `CFAbsoluteTime` bits. Written from any
-/// thread by [`schedule`].
+fn now_secs() -> f64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+}
+
+/// When work was last asked for, as monotonic seconds since [`now_secs`]
+/// initialized. Written from any thread by [`schedule`].
 static LAST_WORK: AtomicU64 = AtomicU64::new(0);
 
 fn note_work(now: f64) {
@@ -93,10 +94,6 @@ fn last_work() -> f64 {
 /// Faster than this (4ms was tried) wedges Chromium's frame scheduler: it stops
 /// producing frames altogether while the window keeps resizing.
 const CATCH_UP_INTERVAL: f64 = 0.008;
-
-/// The pump's timer, so it can be pulled forward from any thread. Set once
-/// when the pump starts; the timer lives for the rest of the process.
-static TIMER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Gets rid of a closed page's native view on the next tick.
 pub(crate) fn dispose(view: NativeView) {
@@ -126,31 +123,11 @@ enum Disposal {
 /// resize wants handling right away: each hop that waits for the regular
 /// 16ms tick shows up as the page lagging behind the window edge.
 pub(crate) fn schedule(delay: f64) {
-    let timer = TIMER.load(Ordering::Acquire) as CFRunLoopTimerRef;
-    if timer.is_null() {
-        return;
-    }
-    // Never later than the regular tick would have run anyway: an idle tick
-    // at the latest, and a busy one is never further out than this.
     let delay = delay.clamp(0., IDLE_INTERVAL);
-    // SAFETY: the timer is never released, and CFRunLoop's timer and wake-up
-    // calls are thread-safe.
-    unsafe {
-        let now = CFAbsoluteTimeGetCurrent();
-        // Work for now keeps the pump at full pace for a while. Work CEF has
-        // put off is only a time to wake at.
-        if delay <= INTERVAL {
-            note_work(now);
-        }
-        let wanted = now + delay;
-        // Only ever pull the tick earlier. CEF asks constantly, and pushing
-        // the fire date out on every request postpones the tick indefinitely:
-        // CEF then stops painting until it goes quiet.
-        if wanted < CFRunLoopTimerGetNextFireDate(timer) {
-            CFRunLoopTimerSetNextFireDate(timer, wanted);
-            CFRunLoopWakeUp(CFRunLoopGetMain());
-        }
+    if delay <= INTERVAL {
+        note_work(now_secs());
     }
+    driver::schedule(delay);
 }
 
 /// Hears what happens to the browser as a whole, from the pump.
@@ -171,6 +148,8 @@ pub(crate) fn set_runtime_listener(listener: RuntimeListener) {
 /// The application, for checking on gpui after a caught panic when no page
 /// is open. Set when the runtime starts.
 pub(crate) fn set_app(cx: AsyncApp) {
+    #[cfg(target_os = "linux")]
+    driver::set_executor(cx.foreground_executor().clone());
     APP.with(|slot| *slot.borrow_mut() = Some(cx));
 }
 
@@ -201,9 +180,7 @@ pub(crate) fn begin_quit(finished: fn()) {
     QUIT_FINISHED.with(|slot| slot.set(Some(finished)));
     QUIT.with(|quit| {
         if quit.get() == Quit::Running {
-            quit.set(Quit::Closing {
-                since: unsafe { CFAbsoluteTimeGetCurrent() },
-            });
+            quit.set(Quit::Closing { since: now_secs() });
         }
     });
     if PUMP.with(|slot| slot.borrow().is_none()) {
@@ -277,9 +254,7 @@ struct PumpState {
 }
 
 struct Pump {
-    // The timer is never removed, but keep it so its lifetime is explicit.
-    _timer: CFRunLoopTimer,
-    // What the timer's context points at. Has to outlive the timer.
+    _driver: driver::Handle,
     state: Rc<PumpState>,
 }
 
@@ -346,10 +321,59 @@ pub(crate) fn register(
 impl Pump {
     fn start() -> Self {
         let state = Rc::new(PumpState::default());
+        let driver = driver::start(&state);
+        Self {
+            _driver: driver,
+            state,
+        }
+    }
+}
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn run_tick() {
+    PUMP.with(|slot| {
+        if let Ok(slot) = slot.try_borrow() {
+            if let Some(pump) = slot.as_ref() {
+                tick(&pump.state);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+mod driver {
+    use std::{
+        ffi::c_void,
+        rc::Rc,
+        sync::atomic::{AtomicPtr, Ordering},
+    };
+
+    use core_foundation::{
+        base::TCFType,
+        date::CFAbsoluteTimeGetCurrent,
+        runloop::{
+            kCFRunLoopCommonModes, CFRunLoop, CFRunLoopGetMain, CFRunLoopTimer,
+            CFRunLoopTimerContext, CFRunLoopTimerGetNextFireDate, CFRunLoopTimerRef,
+            CFRunLoopTimerSetNextFireDate, CFRunLoopWakeUp,
+        },
+    };
+
+    use super::{
+        last_work, note_work, now_secs, tick, PumpState, IDLE_AFTER, IDLE_INTERVAL, INTERVAL,
+    };
+
+    /// The pump's timer, so it can be pulled forward from any thread. Set once
+    /// when the pump starts; the timer lives for the rest of the process.
+    static TIMER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    pub(super) struct Handle {
+        _timer: CFRunLoopTimer,
+    }
+
+    pub(super) fn start(state: &Rc<PumpState>) -> Handle {
         let mut context = CFRunLoopTimerContext {
             version: 0,
-            info: Rc::as_ptr(&state) as *mut c_void,
+            info: Rc::as_ptr(state) as *mut c_void,
             retain: None,
             release: None,
             copyDescription: None,
@@ -366,11 +390,259 @@ impl Pump {
             Ordering::Release,
         );
 
-        Self {
-            _timer: timer,
-            state,
+        Handle { _timer: timer }
+    }
+
+    pub(super) fn schedule(delay: f64) {
+        let timer = TIMER.load(Ordering::Acquire) as CFRunLoopTimerRef;
+        if timer.is_null() {
+            return;
+        }
+        // SAFETY: the timer is never released, and CFRunLoop's timer and wake-up
+        // calls are thread-safe.
+        unsafe {
+            let now = CFAbsoluteTimeGetCurrent();
+            let wanted = now + delay;
+            // Only ever pull the tick earlier. CEF asks constantly, and pushing
+            // the fire date out on every request postpones the tick indefinitely:
+            // CEF then stops painting until it goes quiet.
+            if wanted < CFRunLoopTimerGetNextFireDate(timer) {
+                CFRunLoopTimerSetNextFireDate(timer, wanted);
+                CFRunLoopWakeUp(CFRunLoopGetMain());
+            }
         }
     }
+
+    pub(super) fn slow_down_when_idle() {
+        let timer = TIMER.load(Ordering::Acquire) as CFRunLoopTimerRef;
+        if timer.is_null() {
+            return;
+        }
+        // SAFETY: as in `schedule`.
+        unsafe {
+            let now_cf = CFAbsoluteTimeGetCurrent();
+            let seen = last_work();
+            if now_secs() - seen < IDLE_AFTER {
+                return;
+            }
+            let next = now_cf + IDLE_INTERVAL;
+            if CFRunLoopTimerGetNextFireDate(timer) < next {
+                CFRunLoopTimerSetNextFireDate(timer, next);
+            }
+            // Work asked for from another thread in the meantime must not wait
+            // for the slow tick.
+            if last_work() != seen {
+                note_work(now_secs());
+                CFRunLoopTimerSetNextFireDate(timer, now_cf);
+            }
+        }
+    }
+
+    extern "C" fn on_tick(_timer: CFRunLoopTimerRef, info: *mut c_void) {
+        if info.is_null() {
+            return;
+        }
+        let state = unsafe { &*(info as *const PumpState) };
+        tick(state);
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod driver {
+    use std::{
+        ffi::c_void,
+        rc::Rc,
+        sync::atomic::{AtomicPtr, Ordering},
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, PostMessageW, RegisterClassExW, SetTimer,
+            HWND_MESSAGE, WM_APP, WM_TIMER, WNDCLASSEXW,
+        },
+    };
+
+    use super::{last_work, now_secs, run_tick, PumpState, IDLE_AFTER, IDLE_INTERVAL, INTERVAL};
+
+    const TIMER_ID: usize = 1;
+    const WM_APP_SCHEDULE: u32 = WM_APP + 1;
+
+    static PUMP_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    pub(super) struct Handle {
+        _hwnd: HWND,
+    }
+
+    fn interval_ms(secs: f64) -> u32 {
+        (secs * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32
+    }
+
+    pub(super) fn start(_state: &Rc<PumpState>) -> Handle {
+        let class_name: Vec<u16> = "OrbitCefPumpWindow\0".encode_utf16().collect();
+        unsafe {
+            let hinstance = GetModuleHandleW(std::ptr::null());
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: class_name.as_ptr(),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            );
+            if !hwnd.is_null() {
+                PUMP_HWND.store(hwnd, Ordering::Release);
+                SetTimer(hwnd, TIMER_ID, interval_ms(INTERVAL), None);
+            }
+            Handle { _hwnd: hwnd }
+        }
+    }
+
+    pub(super) fn schedule(delay: f64) {
+        let hwnd = PUMP_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        let delay_ms = (delay * 1000.0).round().clamp(0.0, u32::MAX as f64) as usize;
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_SCHEDULE, delay_ms, 0);
+        }
+    }
+
+    pub(super) fn slow_down_when_idle() {
+        let hwnd = PUMP_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        if now_secs() - last_work() < IDLE_AFTER {
+            return;
+        }
+        unsafe {
+            SetTimer(hwnd, TIMER_ID, interval_ms(IDLE_INTERVAL), None);
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_TIMER if wparam == TIMER_ID => {
+                run_tick();
+                0
+            }
+            WM_APP_SCHEDULE => {
+                if wparam == 0 {
+                    run_tick();
+                    SetTimer(hwnd, TIMER_ID, interval_ms(INTERVAL), None);
+                } else {
+                    SetTimer(hwnd, TIMER_ID, (wparam as u32).max(1), None);
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod driver {
+    use std::{
+        rc::Rc,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Condvar, Mutex, OnceLock,
+        },
+        time::{Duration, Instant},
+    };
+
+    use gpui::ForegroundExecutor;
+
+    use super::{last_work, now_secs, run_tick, PumpState, IDLE_AFTER, IDLE_INTERVAL, INTERVAL};
+
+    static FG_EXEC: OnceLock<ForegroundExecutor> = OnceLock::new();
+    static WAKEUP: OnceLock<(Mutex<Option<Instant>>, Condvar)> = OnceLock::new();
+    static DISPATCH_PENDING: AtomicBool = AtomicBool::new(false);
+
+    pub(super) struct Handle;
+
+    pub(super) fn set_executor(exec: ForegroundExecutor) {
+        let _ = FG_EXEC.set(exec);
+    }
+
+    pub(super) fn start(_state: &Rc<PumpState>) -> Handle {
+        let pair = WAKEUP.get_or_init(|| (Mutex::new(None), Condvar::new()));
+        let _ = std::thread::Builder::new()
+            .name("cef-pump".into())
+            .spawn(move || {
+                let (lock, cvar) = pair;
+                loop {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let fallback = if now_secs() - last_work() < IDLE_AFTER {
+                        Duration::from_secs_f64(INTERVAL)
+                    } else {
+                        Duration::from_secs_f64(IDLE_INTERVAL)
+                    };
+                    let wait = match *guard {
+                        Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                        None => fallback,
+                    };
+                    if !wait.is_zero() {
+                        let (new_guard, _) = cvar
+                            .wait_timeout(guard, wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = new_guard;
+                    }
+                    let should_tick = match *guard {
+                        Some(deadline) => Instant::now() >= deadline,
+                        None => true,
+                    };
+                    if should_tick {
+                        *guard = None;
+                        drop(guard);
+                        if let Some(exec) = FG_EXEC.get() {
+                            if !DISPATCH_PENDING.swap(true, Ordering::AcqRel) {
+                                exec.spawn(async move {
+                                    DISPATCH_PENDING.store(false, Ordering::Release);
+                                    run_tick();
+                                })
+                                .detach();
+                            }
+                        }
+                    }
+                }
+            });
+        Handle
+    }
+
+    pub(super) fn schedule(delay: f64) {
+        let Some((lock, cvar)) = WAKEUP.get() else {
+            return;
+        };
+        let wanted = Instant::now() + Duration::from_secs_f64(delay);
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(guard.map_or(wanted, |cur| cur.min(wanted)));
+        cvar.notify_one();
+    }
+
+    pub(super) fn slow_down_when_idle() {}
 }
 
 fn flush_pending_native(state: &PumpState) -> usize {
@@ -397,12 +669,7 @@ fn flush_pending_native(state: &PumpState) -> usize {
     count
 }
 
-extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info: *mut c_void) {
-    if info.is_null() {
-        return;
-    }
-    let state = unsafe { &*(info as *const PumpState) };
-
+fn tick(state: &PumpState) {
     if quit_finished() {
         return;
     }
@@ -481,7 +748,7 @@ extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info:
     let views_ms = native_flush_ms + views_start.elapsed().as_secs_f64() * 1000.0;
 
     if !frames_wanted {
-        slow_down_when_idle();
+        driver::slow_down_when_idle();
     }
 
     let total_ms = tick_start.elapsed().as_secs_f64() * 1000.0;
@@ -551,33 +818,6 @@ fn gpui_still_runs(cx: &AsyncApp) -> bool {
     asked.is_ok() && ran.get()
 }
 
-/// Lets the regular tick fall back to [`IDLE_INTERVAL`] once nothing has
-/// asked for work in a while. Set from inside the tick, CFRunLoop keeps the
-/// new date instead of adding the timer's own interval.
-fn slow_down_when_idle() {
-    let timer = TIMER.load(Ordering::Acquire) as CFRunLoopTimerRef;
-    if timer.is_null() {
-        return;
-    }
-    // SAFETY: as in `schedule`.
-    unsafe {
-        let now = CFAbsoluteTimeGetCurrent();
-        let seen = last_work();
-        if now - seen < IDLE_AFTER {
-            return;
-        }
-        let next = now + IDLE_INTERVAL;
-        if CFRunLoopTimerGetNextFireDate(timer) < next {
-            CFRunLoopTimerSetNextFireDate(timer, next);
-        }
-        // Work asked for from another thread in the meantime must not wait
-        // for the slow tick.
-        if last_work() != seen {
-            CFRunLoopTimerSetNextFireDate(timer, now);
-        }
-    }
-}
-
 /// Quitting: tells each browser to go, then waits for them to. What a page
 /// has waiting is answered here, while CEF can still take it, and after the
 /// close: a "Leave site?" turned down once a close is forced lets it through.
@@ -589,7 +829,7 @@ fn tick_quitting(state: &PumpState, since: f64) {
             view.page.cancel_all();
         }
     }
-    let waited = unsafe { CFAbsoluteTimeGetCurrent() } - since;
+    let waited = now_secs() - since;
     if super::handlers::live_browsers() == 0 || waited > QUIT_TIMEOUT {
         if waited > QUIT_TIMEOUT {
             log::warn!("browsers did not close in time; shutting down regardless");

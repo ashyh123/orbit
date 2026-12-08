@@ -8,19 +8,10 @@
 
 use std::{
     collections::VecDeque,
-    ffi::c_void,
-    ptr,
     sync::{Arc, Mutex, OnceLock},
 };
 
-use core_foundation::{
-    base::{kCFAllocatorDefault, CFRelease, CFTypeRef, TCFType},
-    data::{CFDataCreateMutable, CFDataGetBytePtr, CFDataGetLength, CFMutableDataRef},
-    dictionary::CFDictionary,
-    number::CFNumber,
-    string::{CFString, CFStringRef},
-};
-use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+use gpui::RenderImage;
 use image::{
     codecs::{
         jpeg::JpegEncoder,
@@ -31,105 +22,219 @@ use image::{
 
 use crate::CapturedImage;
 
-#[allow(deprecated)]
-use io_surface::{
-    IOSurface, IOSurfaceGetBaseAddress, IOSurfaceGetBytesPerRow, IOSurfaceGetHeight,
-    IOSurfaceGetWidth, IOSurfaceLock, IOSurfaceLockOptions, IOSurfaceRef, IOSurfaceUnlock,
-};
+#[cfg(target_os = "macos")]
+mod macos_io {
+    use std::{ffi::c_void, ptr};
 
-#[link(name = "CoreVideo", kind = "framework")]
-extern "C" {
+    pub(super) use core_foundation::{
+        base::{kCFAllocatorDefault, CFRelease, CFTypeRef, TCFType},
+        data::{CFDataCreateMutable, CFDataGetBytePtr, CFDataGetLength, CFMutableDataRef},
+        dictionary::CFDictionary,
+        number::CFNumber,
+        string::{CFString, CFStringRef},
+    };
+    pub(super) use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
     #[allow(deprecated)]
-    fn CVPixelBufferGetIOSurface(pixel_buffer: CVPixelBufferRef) -> IOSurfaceRef;
-}
+    pub(super) use io_surface::{
+        IOSurface, IOSurfaceGetBaseAddress, IOSurfaceGetBytesPerRow, IOSurfaceGetHeight,
+        IOSurfaceGetWidth, IOSurfaceLock, IOSurfaceLockOptions, IOSurfaceRef, IOSurfaceUnlock,
+    };
 
-#[link(name = "IOSurface", kind = "framework")]
-extern "C" {
-    #[allow(deprecated)]
-    fn IOSurfaceGetID(buffer: IOSurfaceRef) -> u32;
-    #[allow(deprecated)]
-    fn IOSurfaceGetSeed(buffer: IOSurfaceRef) -> u32;
-}
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        #[allow(deprecated)]
+        pub(super) fn CVPixelBufferGetIOSurface(pixel_buffer: CVPixelBufferRef) -> IOSurfaceRef;
+    }
 
-type CGColorSpaceRef = *const c_void;
-type CGDataProviderRef = *const c_void;
-type CGImageRef = *const c_void;
-type CGImageDestinationRef = *const c_void;
+    #[link(name = "IOSurface", kind = "framework")]
+    extern "C" {
+        #[allow(deprecated)]
+        pub(super) fn IOSurfaceGetID(buffer: IOSurfaceRef) -> u32;
+        #[allow(deprecated)]
+        pub(super) fn IOSurfaceGetSeed(buffer: IOSurfaceRef) -> u32;
+    }
 
-const K_CG_BITMAP_BYTE_ORDER_DEFAULT: u32 = 0;
-const K_CG_IMAGE_ALPHA_NONE: u32 = 0;
-const K_CG_RENDERING_INTENT_DEFAULT: u32 = 0;
+    type CGColorSpaceRef = *const c_void;
+    type CGDataProviderRef = *const c_void;
+    type CGImageRef = *const c_void;
+    type CGImageDestinationRef = *const c_void;
 
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
-    fn CGDataProviderCreateWithData(
-        info: *mut c_void,
-        data: *const c_void,
-        size: usize,
-        release_data: Option<unsafe extern "C" fn(*mut c_void, *const c_void, usize)>,
-    ) -> CGDataProviderRef;
-    fn CGImageCreate(
-        width: usize,
-        height: usize,
-        bits_per_component: usize,
-        bits_per_pixel: usize,
-        bytes_per_row: usize,
-        space: CGColorSpaceRef,
-        bitmap_info: u32,
-        provider: CGDataProviderRef,
-        decode: *const f64,
-        should_interpolate: bool,
-        intent: u32,
-    ) -> CGImageRef;
-}
+    const K_CG_BITMAP_BYTE_ORDER_DEFAULT: u32 = 0;
+    const K_CG_IMAGE_ALPHA_NONE: u32 = 0;
+    const K_CG_RENDERING_INTENT_DEFAULT: u32 = 0;
 
-#[link(name = "ImageIO", kind = "framework")]
-extern "C" {
-    static kCGImageDestinationLossyCompressionQuality: CFStringRef;
-    fn CGImageDestinationCreateWithData(
-        data: CFMutableDataRef,
-        type_: CFStringRef,
-        count: usize,
-        options: *const c_void,
-    ) -> CGImageDestinationRef;
-    fn CGImageDestinationAddImage(
-        dest: CGImageDestinationRef,
-        image: CGImageRef,
-        properties: *const c_void,
-    );
-    fn CGImageDestinationFinalize(dest: CGImageDestinationRef) -> bool;
-}
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+        fn CGDataProviderCreateWithData(
+            info: *mut c_void,
+            data: *const c_void,
+            size: usize,
+            release_data: Option<unsafe extern "C" fn(*mut c_void, *const c_void, usize)>,
+        ) -> CGDataProviderRef;
+        fn CGImageCreate(
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bits_per_pixel: usize,
+            bytes_per_row: usize,
+            space: CGColorSpaceRef,
+            bitmap_info: u32,
+            provider: CGDataProviderRef,
+            decode: *const f64,
+            should_interpolate: bool,
+            intent: u32,
+        ) -> CGImageRef;
+    }
 
-/// RAII guard that calls `CFRelease` on an owned CoreFoundation object when dropped.
-struct CfOwned(CFTypeRef);
+    #[link(name = "ImageIO", kind = "framework")]
+    extern "C" {
+        static kCGImageDestinationLossyCompressionQuality: CFStringRef;
+        fn CGImageDestinationCreateWithData(
+            data: CFMutableDataRef,
+            type_: CFStringRef,
+            count: usize,
+            options: *const c_void,
+        ) -> CGImageDestinationRef;
+        fn CGImageDestinationAddImage(
+            dest: CGImageDestinationRef,
+            image: CGImageRef,
+            properties: *const c_void,
+        );
+        fn CGImageDestinationFinalize(dest: CGImageDestinationRef) -> bool;
+    }
 
-impl CfOwned {
-    /// Wraps a newly created CoreFoundation object pointer, returning `None` if null.
-    ///
-    /// # Safety
-    /// `ptr` must either be null or a valid retained CoreFoundation object owned by the caller.
-    unsafe fn from_raw(ptr: CFTypeRef) -> Option<Self> {
-        if ptr.is_null() {
-            None
-        } else {
-            Some(Self(ptr))
+    /// RAII guard that calls `CFRelease` on an owned CoreFoundation object when dropped.
+    struct CfOwned(CFTypeRef);
+
+    impl CfOwned {
+        /// Wraps a newly created CoreFoundation object pointer, returning `None` if null.
+        ///
+        /// # Safety
+        /// `ptr` must either be null or a valid retained CoreFoundation object owned by the caller.
+        unsafe fn from_raw(ptr: CFTypeRef) -> Option<Self> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self(ptr))
+            }
+        }
+
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
         }
     }
 
-    fn as_ptr(&self) -> CFTypeRef {
-        self.0
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a non-null owned CoreFoundation object.
+            unsafe {
+                CFRelease(self.0);
+            }
+        }
     }
-}
 
-impl Drop for CfOwned {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a non-null owned CoreFoundation object.
+    /// RAII guard that unlocks a read-locked `IOSurface` as soon as it is dropped.
+    pub(super) struct SurfaceReadGuard {
+        #[allow(deprecated)]
+        pub(super) surface: IOSurfaceRef,
+    }
+
+    impl Drop for SurfaceReadGuard {
+        fn drop(&mut self) {
+            let mut seed: u32 = 0;
+            // SAFETY: `self.surface` was successfully locked read-only when this
+            // guard was constructed and remains retained by `OsrFrameHandle`.
+            #[allow(deprecated)]
+            unsafe {
+                IOSurfaceUnlock(
+                    self.surface,
+                    IOSurfaceLockOptions::kIOSurfaceLockReadOnly,
+                    &mut seed,
+                );
+            }
+        }
+    }
+
+    /// Encodes packed RGB888 bytes into a JPEG using Apple's `CoreGraphics` +
+    /// `ImageIO` hardware/SIMD encoder, returning `None` if ImageIO cannot encode.
+    pub(super) fn encode_jpeg_imageio(
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        quality: u8,
+    ) -> Option<Vec<u8>> {
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(3)?;
+        if width == 0 || height == 0 || rgb.len() < expected_len {
+            return None;
+        }
+
+        // SAFETY: `rgb` remains borrowed and immutable for the entire function scope,
+        // outliving `provider` and `cg_image` which are released by `CfOwned` drops.
         unsafe {
-            CFRelease(self.0);
+            let color_space = CfOwned::from_raw(CGColorSpaceCreateDeviceRGB())?;
+            let provider = CfOwned::from_raw(CGDataProviderCreateWithData(
+                ptr::null_mut(),
+                rgb.as_ptr().cast::<c_void>(),
+                expected_len,
+                None,
+            ))?;
+            let cg_image = CfOwned::from_raw(CGImageCreate(
+                width as usize,
+                height as usize,
+                8,
+                24,
+                width as usize * 3,
+                color_space.as_ptr(),
+                K_CG_BITMAP_BYTE_ORDER_DEFAULT | K_CG_IMAGE_ALPHA_NONE,
+                provider.as_ptr(),
+                ptr::null(),
+                false,
+                K_CG_RENDERING_INTENT_DEFAULT,
+            ))?;
+
+            let out_data = CfOwned::from_raw(CFDataCreateMutable(kCFAllocatorDefault, 0).cast())?;
+            let jpeg_uti = CFString::new("public.jpeg");
+            let dest = CfOwned::from_raw(CGImageDestinationCreateWithData(
+                out_data.as_ptr() as CFMutableDataRef,
+                jpeg_uti.as_concrete_TypeRef(),
+                1,
+                ptr::null(),
+            ))?;
+
+            let q_f64 = f64::from(quality.clamp(1, 100)) / 100.0;
+            let q_num = CFNumber::from(q_f64);
+            let quality_key =
+                CFString::wrap_under_get_rule(kCGImageDestinationLossyCompressionQuality);
+            let props =
+                CFDictionary::from_CFType_pairs(&[(quality_key.as_CFType(), q_num.as_CFType())]);
+
+            CGImageDestinationAddImage(
+                dest.as_ptr(),
+                cg_image.as_ptr(),
+                props.as_concrete_TypeRef().cast(),
+            );
+            if !CGImageDestinationFinalize(dest.as_ptr()) {
+                return None;
+            }
+
+            let len = CFDataGetLength(out_data.as_ptr() as CFMutableDataRef);
+            if len <= 0 {
+                return None;
+            }
+            let ptr = CFDataGetBytePtr(out_data.as_ptr() as CFMutableDataRef);
+            if ptr.is_null() {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+use macos_io::*;
 
 type FrameCacheKey = (u32, u32, bool, bool, u8);
 type FrameCache = Mutex<VecDeque<(FrameCacheKey, Arc<CapturedImage>)>>;
@@ -161,45 +266,39 @@ fn cache_insert(key: FrameCacheKey, image: Arc<CapturedImage>) {
     cache.push_back((key, image));
 }
 
-/// A retained handle to an off-screen frame's `IOSurface`, safe to move to a
-/// background thread for readback and image encoding.
-pub struct OsrFrameHandle {
+enum OsrFrameBacking {
+    #[cfg(target_os = "macos")]
     #[allow(deprecated)]
-    surface: IOSurface,
+    IoSurface(IOSurface),
+    Cpu(Arc<RenderImage>),
+}
+
+/// A retained handle to an off-screen frame (`IOSurface` on macOS or CPU
+/// `RenderImage` on all platforms), safe to move to a background thread for
+/// readback and image encoding.
+pub struct OsrFrameHandle {
+    backing: OsrFrameBacking,
     scale_factor: f32,
 }
 
 // SAFETY: `IOSurface` is a kernel-backed CoreFoundation object. Retaining and
 // releasing it (`CFRetain` / `CFRelease`) and locking it read-only
 // (`IOSurfaceLock` / `IOSurfaceUnlock` with `kIOSurfaceLockReadOnly`) are
-// thread-safe across threads.
+// thread-safe across threads. `Arc<RenderImage>` is `Send + Sync`.
 unsafe impl Send for OsrFrameHandle {}
 
-/// RAII guard that unlocks a read-locked `IOSurface` as soon as it is dropped.
-struct SurfaceReadGuard {
-    #[allow(deprecated)]
-    surface: IOSurfaceRef,
-}
-
-impl Drop for SurfaceReadGuard {
-    fn drop(&mut self) {
-        let mut seed: u32 = 0;
-        // SAFETY: `self.surface` was successfully locked read-only when this
-        // guard was constructed and remains retained by `OsrFrameHandle`.
-        #[allow(deprecated)]
-        unsafe {
-            IOSurfaceUnlock(
-                self.surface,
-                IOSurfaceLockOptions::kIOSurfaceLockReadOnly,
-                &mut seed,
-            );
+impl OsrFrameHandle {
+    /// Wraps a CPU-backed [`RenderImage`] for off-main-thread encoding.
+    pub(crate) fn from_render_image(image: Arc<RenderImage>, scale_factor: f32) -> Self {
+        Self {
+            backing: OsrFrameBacking::Cpu(image),
+            scale_factor,
         }
     }
-}
 
-impl OsrFrameHandle {
     /// Retains the `IOSurface` backing `pixel_buffer` in O(1). Returns `None`
     /// if the pixel buffer is not IOSurface-backed.
+    #[cfg(target_os = "macos")]
     pub(crate) fn from_pixel_buffer(
         pixel_buffer: &CVPixelBuffer,
         scale_factor: f32,
@@ -216,26 +315,40 @@ impl OsrFrameHandle {
             IOSurface::wrap_under_get_rule(raw)
         };
         Some(Self {
-            surface,
+            backing: OsrFrameBacking::IoSurface(surface),
             scale_factor,
         })
     }
 
-    /// Returns the kernel `IOSurfaceID` for this frame's backing surface.
+    /// Returns the kernel `IOSurfaceID` for this frame's backing surface, or
+    /// `0` for CPU-backed frames.
     pub fn surface_id(&self) -> u32 {
-        // SAFETY: `self.surface` is a valid retained `IOSurface`.
-        #[allow(deprecated)]
-        unsafe {
-            IOSurfaceGetID(self.surface.as_concrete_TypeRef())
+        match &self.backing {
+            #[cfg(target_os = "macos")]
+            OsrFrameBacking::IoSurface(surface) => {
+                // SAFETY: `surface` is a valid retained `IOSurface`.
+                #[allow(deprecated)]
+                unsafe {
+                    IOSurfaceGetID(surface.as_concrete_TypeRef())
+                }
+            }
+            OsrFrameBacking::Cpu(_) => 0,
         }
     }
 
-    /// Returns the mutation seed of this frame's backing `IOSurface`.
+    /// Returns the mutation seed of this frame's backing `IOSurface`, or `0`
+    /// for CPU-backed frames.
     pub fn seed(&self) -> u32 {
-        // SAFETY: `self.surface` is a valid retained `IOSurface`.
-        #[allow(deprecated)]
-        unsafe {
-            IOSurfaceGetSeed(self.surface.as_concrete_TypeRef())
+        match &self.backing {
+            #[cfg(target_os = "macos")]
+            OsrFrameBacking::IoSurface(surface) => {
+                // SAFETY: `surface` is a valid retained `IOSurface`.
+                #[allow(deprecated)]
+                unsafe {
+                    IOSurfaceGetSeed(surface.as_concrete_TypeRef())
+                }
+            }
+            OsrFrameBacking::Cpu(_) => 0,
         }
     }
 
@@ -276,63 +389,86 @@ impl OsrFrameHandle {
         format_jpeg: bool,
         quality: u8,
     ) -> Result<CapturedImage, String> {
-        let (rgb, out_w, out_h) = {
-            #[allow(deprecated)]
-            let surf_ref = self.surface.as_concrete_TypeRef();
-            let mut seed: u32 = 0;
-            // SAFETY: `surf_ref` is retained by `self.surface`. Locking
-            // read-only synchronizes any pending GPU blit before CPU readback.
-            #[allow(deprecated)]
-            let status = unsafe {
-                IOSurfaceLock(
-                    surf_ref,
-                    IOSurfaceLockOptions::kIOSurfaceLockReadOnly,
-                    &mut seed,
-                )
-            };
-            if status != 0 {
-                return Err(format!("IOSurfaceLock failed with status {status}"));
+        let (rgb, out_w, out_h) = match self.backing {
+            #[cfg(target_os = "macos")]
+            OsrFrameBacking::IoSurface(surface) => {
+                #[allow(deprecated)]
+                let surf_ref = surface.as_concrete_TypeRef();
+                let mut seed: u32 = 0;
+                // SAFETY: `surf_ref` is retained by `surface`. Locking
+                // read-only synchronizes any pending GPU blit before CPU readback.
+                #[allow(deprecated)]
+                let status = unsafe {
+                    IOSurfaceLock(
+                        surf_ref,
+                        IOSurfaceLockOptions::kIOSurfaceLockReadOnly,
+                        &mut seed,
+                    )
+                };
+                if status != 0 {
+                    return Err(format!("IOSurfaceLock failed with status {status}"));
+                }
+                let _guard = SurfaceReadGuard { surface: surf_ref };
+
+                // SAFETY: The surface is locked read-only for the duration of this block.
+                #[allow(deprecated)]
+                let (width, height, bytes_per_row, base) = unsafe {
+                    (
+                        IOSurfaceGetWidth(surf_ref),
+                        IOSurfaceGetHeight(surf_ref),
+                        IOSurfaceGetBytesPerRow(surf_ref),
+                        IOSurfaceGetBaseAddress(surf_ref) as *const u8,
+                    )
+                };
+
+                if width == 0 || height == 0 || base.is_null() {
+                    return Err("IOSurface has empty dimensions or null base address".into());
+                }
+                if bytes_per_row < width.saturating_mul(4) {
+                    return Err(format!(
+                        "IOSurface bytes_per_row ({bytes_per_row}) is smaller than row width ({})",
+                        width * 4
+                    ));
+                }
+
+                let byte_len = height
+                    .checked_mul(bytes_per_row)
+                    .ok_or_else(|| "IOSurface byte size overflow".to_string())?;
+                // SAFETY: `base` points to `height * bytes_per_row` readable bytes
+                // while the surface is locked read-only.
+                let bgra = unsafe { std::slice::from_raw_parts(base, byte_len) };
+
+                bgra_to_rgb(
+                    bgra,
+                    width,
+                    height,
+                    bytes_per_row,
+                    scale_css,
+                    self.scale_factor,
+                )?
             }
-            let _guard = SurfaceReadGuard { surface: surf_ref };
-
-            // SAFETY: The surface is locked read-only for the duration of this block.
-            #[allow(deprecated)]
-            let (width, height, bytes_per_row, base) = unsafe {
-                (
-                    IOSurfaceGetWidth(surf_ref),
-                    IOSurfaceGetHeight(surf_ref),
-                    IOSurfaceGetBytesPerRow(surf_ref),
-                    IOSurfaceGetBaseAddress(surf_ref) as *const u8,
-                )
-            };
-
-            if width == 0 || height == 0 || base.is_null() {
-                return Err("IOSurface has empty dimensions or null base address".into());
+            OsrFrameBacking::Cpu(image) => {
+                let size = image.size(0);
+                let width = usize::try_from(size.width.0)
+                    .map_err(|_| "CPU RenderImage has negative width".to_string())?;
+                let height = usize::try_from(size.height.0)
+                    .map_err(|_| "CPU RenderImage has negative height".to_string())?;
+                let bgra = image
+                    .as_bytes(0)
+                    .ok_or_else(|| "CPU RenderImage has no frame 0 bytes".to_string())?;
+                let bytes_per_row = width
+                    .checked_mul(4)
+                    .ok_or_else(|| "CPU RenderImage row size overflow".to_string())?;
+                bgra_to_rgb(
+                    bgra,
+                    width,
+                    height,
+                    bytes_per_row,
+                    scale_css,
+                    self.scale_factor,
+                )?
             }
-            if bytes_per_row < width.saturating_mul(4) {
-                return Err(format!(
-                    "IOSurface bytes_per_row ({bytes_per_row}) is smaller than row width ({})",
-                    width * 4
-                ));
-            }
-
-            let byte_len = height
-                .checked_mul(bytes_per_row)
-                .ok_or_else(|| "IOSurface byte size overflow".to_string())?;
-            // SAFETY: `base` points to `height * bytes_per_row` readable bytes
-            // while the surface is locked read-only.
-            let bgra = unsafe { std::slice::from_raw_parts(base, byte_len) };
-
-            bgra_to_rgb(
-                bgra,
-                width,
-                height,
-                bytes_per_row,
-                scale_css,
-                self.scale_factor,
-            )?
         };
-        // `_guard` has been dropped and `IOSurface` is now unlocked before encoding.
 
         encode_rgb(&rgb, out_w, out_h, format_jpeg, quality)
     }
@@ -419,76 +555,6 @@ pub(crate) fn bgra_to_rgb(
     Ok((rgb, width as u32, height as u32))
 }
 
-/// Encodes packed RGB888 bytes into a JPEG using Apple's `CoreGraphics` +
-/// `ImageIO` hardware/SIMD encoder, returning `None` if ImageIO cannot encode.
-fn encode_jpeg_imageio(rgb: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
-    let expected_len = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(3)?;
-    if width == 0 || height == 0 || rgb.len() < expected_len {
-        return None;
-    }
-
-    // SAFETY: `rgb` remains borrowed and immutable for the entire function scope,
-    // outliving `provider` and `cg_image` which are released by `CfOwned` drops.
-    unsafe {
-        let color_space = CfOwned::from_raw(CGColorSpaceCreateDeviceRGB())?;
-        let provider = CfOwned::from_raw(CGDataProviderCreateWithData(
-            ptr::null_mut(),
-            rgb.as_ptr().cast::<c_void>(),
-            expected_len,
-            None,
-        ))?;
-        let cg_image = CfOwned::from_raw(CGImageCreate(
-            width as usize,
-            height as usize,
-            8,
-            24,
-            width as usize * 3,
-            color_space.as_ptr(),
-            K_CG_BITMAP_BYTE_ORDER_DEFAULT | K_CG_IMAGE_ALPHA_NONE,
-            provider.as_ptr(),
-            ptr::null(),
-            false,
-            K_CG_RENDERING_INTENT_DEFAULT,
-        ))?;
-
-        let out_data = CfOwned::from_raw(CFDataCreateMutable(kCFAllocatorDefault, 0).cast())?;
-        let jpeg_uti = CFString::new("public.jpeg");
-        let dest = CfOwned::from_raw(CGImageDestinationCreateWithData(
-            out_data.as_ptr() as CFMutableDataRef,
-            jpeg_uti.as_concrete_TypeRef(),
-            1,
-            ptr::null(),
-        ))?;
-
-        let q_f64 = f64::from(quality.clamp(1, 100)) / 100.0;
-        let q_num = CFNumber::from(q_f64);
-        let quality_key = CFString::wrap_under_get_rule(kCGImageDestinationLossyCompressionQuality);
-        let props =
-            CFDictionary::from_CFType_pairs(&[(quality_key.as_CFType(), q_num.as_CFType())]);
-
-        CGImageDestinationAddImage(
-            dest.as_ptr(),
-            cg_image.as_ptr(),
-            props.as_concrete_TypeRef().cast(),
-        );
-        if !CGImageDestinationFinalize(dest.as_ptr()) {
-            return None;
-        }
-
-        let len = CFDataGetLength(out_data.as_ptr() as CFMutableDataRef);
-        if len <= 0 {
-            return None;
-        }
-        let ptr = CFDataGetBytePtr(out_data.as_ptr() as CFMutableDataRef);
-        if ptr.is_null() {
-            return None;
-        }
-        Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
-    }
-}
-
 /// Encodes packed RGB888 bytes into a JPEG or PNG [`CapturedImage`].
 pub(crate) fn encode_rgb(
     rgb: &[u8],
@@ -499,7 +565,11 @@ pub(crate) fn encode_rgb(
 ) -> Result<CapturedImage, String> {
     if format_jpeg {
         let q = quality.clamp(1, 100);
-        let bytes = match encode_jpeg_imageio(rgb, width, height, q) {
+        #[cfg(target_os = "macos")]
+        let encoded = encode_jpeg_imageio(rgb, width, height, q);
+        #[cfg(not(target_os = "macos"))]
+        let encoded: Option<Vec<u8>> = None;
+        let bytes = match encoded {
             Some(encoded) => encoded,
             None => {
                 let mut fallback = Vec::new();
@@ -610,6 +680,7 @@ mod tests {
         assert_eq!((decoded_png.width(), decoded_png.height()), (4, 4));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn imageio_jpeg_header_and_decode_roundtrip_verifies_dimensions_and_pixels() {
         let width = 8u32;
@@ -665,5 +736,32 @@ mod tests {
         // clear_cache empties everything immediately.
         OsrFrameHandle::clear_cache();
         assert!(cache_lookup((17, 100, true, true, 85)).is_none());
+    }
+
+    #[test]
+    fn cpu_render_image_encodes_to_jpeg_and_png() {
+        let width = 8u32;
+        let height = 6u32;
+        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            // BGRA: B=40, G=220, R=20, A=255
+            bgra.extend_from_slice(&[40, 220, 20, 255]);
+        }
+        let buffer = image::ImageBuffer::from_raw(width, height, bgra).unwrap();
+        let render_image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+
+        let jpeg_handle = OsrFrameHandle::from_render_image(Arc::clone(&render_image), 2.0);
+        assert_eq!(jpeg_handle.surface_id(), 0);
+        assert_eq!(jpeg_handle.seed(), 0);
+        let jpeg = jpeg_handle.encode(true, true, 90).unwrap();
+        assert_eq!(jpeg.mime, "image/jpeg");
+        assert_eq!((jpeg.width, jpeg.height), (4, 3));
+        assert!(jpeg.bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let png_handle = OsrFrameHandle::from_render_image(render_image, 1.0);
+        let png = png_handle.encode(false, false, 0).unwrap();
+        assert_eq!(png.mime, "image/png");
+        assert_eq!((png.width, png.height), (8, 6));
+        assert!(png.bytes.starts_with(&[0x89, b'P', b'N', b'G']));
     }
 }

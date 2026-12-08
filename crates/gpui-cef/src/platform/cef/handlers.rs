@@ -10,7 +10,9 @@
 use std::rc::Rc;
 
 use cef::{rc::Rc as _, *};
+#[cfg(target_os = "macos")]
 use core_foundation::base::TCFType;
+#[cfg(target_os = "macos")]
 use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{px, size, Bounds, CursorStyle, RenderImage};
 
@@ -326,6 +328,7 @@ wrap_render_handler! {
 
         /// The GPU path: take the shared IOSurface CEF drew into and wrap it in a
         /// `CVPixelBuffer`, ready for gpui's `surface()`. No pixels are copied.
+        #[cfg(target_os = "macos")]
         fn on_accelerated_paint(
             &self,
             _browser: Option<&mut Browser>,

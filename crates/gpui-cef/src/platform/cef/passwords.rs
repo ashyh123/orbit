@@ -8,9 +8,10 @@
 //!
 //! Only who is signing in where crosses over. The password stays in Chromium.
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
 use std::{
-    ffi::{c_char, c_int, c_void, CStr, CString},
-    os::unix::ffi::OsStrExt as _,
+    ffi::{c_char, c_int, c_void, CStr},
     path::Path,
     sync::{Mutex, OnceLock},
 };
@@ -99,13 +100,14 @@ unsafe extern "C" fn on_prompt_gone(_user_data: *mut c_void, browser: c_int, id:
 
 /// Looks `name` up in the framework CEF's loader opened. That was a local
 /// load, so the process-wide lookup does not see into it.
+#[cfg(unix)]
 pub(crate) fn symbol(framework: &Path, name: &CStr) -> Option<*mut c_void> {
     let canonical = framework.canonicalize().ok();
     let found = [Some(framework), canonical.as_deref()]
         .into_iter()
         .flatten()
         .find_map(|path| {
-            let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
             // SAFETY: only finds what is loaded already. The handle is never
             // closed, and the framework stays for the life of the process.
             let handle =
@@ -118,6 +120,25 @@ pub(crate) fn symbol(framework: &Path, name: &CStr) -> Option<*mut c_void> {
             (!found.is_null()).then_some(found)
         });
     found
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn symbol(framework: &Path, name: &CStr) -> Option<*mut c_void> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    let candidates = [Some(framework.as_os_str()), framework.file_name()];
+    for candidate in candidates.into_iter().flatten() {
+        let wide: Vec<u16> = candidate.encode_wide().chain(std::iter::once(0)).collect();
+        let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        if handle.is_null() {
+            continue;
+        }
+        if let Some(proc) = unsafe { GetProcAddress(handle, name.as_ptr().cast()) } {
+            return Some(proc as *mut c_void);
+        }
+    }
+    None
 }
 
 /// Asks the CEF in `framework` to hand its save prompts over, and says

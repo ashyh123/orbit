@@ -20,6 +20,7 @@ pub use adblock::{
     set_adblock_custom_rules_path,
 };
 pub mod capture;
+#[cfg(target_os = "macos")]
 mod copy;
 pub mod devtools_ffi;
 pub mod devtools_pipe;
@@ -29,7 +30,9 @@ mod ime;
 mod input;
 mod media;
 mod native;
+#[cfg(target_os = "macos")]
 mod nsapp;
+#[cfg(target_os = "macos")]
 mod objc_util;
 pub mod overlay;
 mod page;
@@ -37,7 +40,9 @@ pub mod passwords;
 mod pump;
 pub mod renderer_bridge;
 mod shared;
+#[cfg(target_os = "macos")]
 mod swipe;
+#[cfg(target_os = "macos")]
 mod webkit;
 
 use std::{
@@ -67,16 +72,20 @@ pub(crate) fn input_trace(message: impl std::fmt::Display) {
     }
 }
 
+#[cfg(target_os = "macos")]
+use cef::library_loader::LibraryLoader;
 use cef::{
-    browser_host_create_browser_sync, execute_process, initialize, library_loader::LibraryLoader,
-    rc::Rc as _, request_context_create_context, wrap_request_context_handler, Browser,
-    BrowserHost, BrowserSettings, CefString, ImplBrowser, ImplBrowserHost, ImplFrame,
-    ImplRequestContext, ImplRequestContextHandler, RequestContext, RequestContextHandler,
-    RequestContextSettings, Settings, WindowInfo, WrapRequestContextHandler, ZoomCommand,
+    browser_host_create_browser_sync, execute_process, initialize, rc::Rc as _,
+    request_context_create_context, wrap_request_context_handler, Browser, BrowserHost,
+    BrowserSettings, CefString, ImplBrowser, ImplBrowserHost, ImplFrame, ImplRequestContext,
+    ImplRequestContextHandler, RequestContext, RequestContextHandler, RequestContextSettings,
+    Settings, WindowInfo, WrapRequestContextHandler, ZoomCommand,
 };
+#[cfg(target_os = "macos")]
+use gpui::surface;
 use gpui::{
-    div, point, prelude::FluentBuilder as _, px, relative, surface, AnyElement, App, Bounds,
-    Context, Element, ElementId, Focusable, GlobalElementId, Hitbox, HitboxBehavior, ImageSource,
+    div, point, prelude::FluentBuilder as _, px, relative, AnyElement, App, Bounds, Context,
+    Element, ElementId, Focusable, GlobalElementId, Hitbox, HitboxBehavior, ImageSource,
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
     Render, ScrollDelta, ScrollWheelEvent, Style, Styled, StyledImage, Window,
@@ -112,6 +121,7 @@ pub struct Runtime(Rc<RuntimeInner>);
 
 struct RuntimeInner {
     // Handle to the dlopen'd framework. Dropping it takes CEF down with it.
+    #[cfg(target_os = "macos")]
     _loader: LibraryLoader,
     app: RefCell<cef::App>,
     options: RuntimeOptions,
@@ -133,11 +143,14 @@ impl Runtime {
 
         // Retrofit CefAppProtocol onto gpui's NSApplication subclass. Without
         // this, a CHECK inside cef_initialize takes the process down.
-        if let Err(err) = nsapp::adopt_cef_app_protocol() {
-            return Err(Error::Backend(err.to_string()));
-        }
-        if let Err(err) = nsapp::hold_termination() {
-            return Err(Error::Backend(err.to_string()));
+        #[cfg(target_os = "macos")]
+        {
+            if let Err(err) = nsapp::adopt_cef_app_protocol() {
+                return Err(Error::Backend(err.to_string()));
+            }
+            if let Err(err) = nsapp::hold_termination() {
+                return Err(Error::Backend(err.to_string()));
+            }
         }
 
         let args = CommandLineArgs::new(self.0.options.ignore_command_line);
@@ -171,9 +184,14 @@ impl Runtime {
             let languages = self.0.options.accept_languages.join(",");
             settings.accept_language_list = languages.as_str().into();
         }
+        #[cfg(target_os = "macos")]
         if let Some((service, account)) = &self.0.options.keychain_item {
             settings.keychain_service_name = service.as_str().into();
             settings.keychain_account_name = account.as_str().into();
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Some(helper) = sibling_helper_path() {
+            settings.browser_subprocess_path = helper.to_string_lossy().as_ref().into();
         }
 
         let mut app = self.0.app.borrow_mut();
@@ -196,9 +214,20 @@ impl Runtime {
 
         // Now that CEF is up: a CEF built with our patches hands over the
         // password manager's save prompt, and any other has nothing to find.
+        #[cfg(target_os = "macos")]
         let framework = std::env::current_exe()
             .ok()
             .and_then(|exe| framework_binary(&exe));
+        #[cfg(target_os = "linux")]
+        let framework = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("libcef.so")))
+            .filter(|path| path.exists());
+        #[cfg(target_os = "windows")]
+        let framework = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("libcef.dll")))
+            .filter(|path| path.exists());
         if let Some(framework) = framework {
             passwords::connect(&framework);
             float::connect(&framework);
@@ -369,7 +398,9 @@ pub fn init(options: RuntimeOptions) -> crate::Result<Runtime> {
     // missing framework, it stops the process — and an app run with
     // `cargo run`, outside its bundle, should get an error it can carry on
     // without rather than a crash at launch.
+    #[cfg(target_os = "macos")]
     let exe = std::env::current_exe().map_err(|e| Error::LibraryLoad(e.to_string()))?;
+    #[cfg(target_os = "macos")]
     if framework_binary(&exe).is_none() {
         return Err(Error::LibraryLoad(exe.display().to_string()));
     }
@@ -386,10 +417,14 @@ pub fn init(options: RuntimeOptions) -> crate::Result<Runtime> {
         devtools_pipe::open().map_err(Error::Backend)?;
     }
 
-    let loader = LibraryLoader::new(&exe, false);
-    if !loader.load() {
-        return Err(Error::LibraryLoad(exe.display().to_string()));
-    }
+    #[cfg(target_os = "macos")]
+    let loader = {
+        let loader = LibraryLoader::new(&exe, false);
+        if !loader.load() {
+            return Err(Error::LibraryLoad(exe.display().to_string()));
+        }
+        loader
+    };
 
     // Pin the API version. This has to happen before any handler is registered.
     let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
@@ -426,6 +461,7 @@ pub fn init(options: RuntimeOptions) -> crate::Result<Runtime> {
     DOWNLOAD_DIR.with(|dir| *dir.borrow_mut() = options.download_dir.clone());
 
     Ok(Runtime(Rc::new(RuntimeInner {
+        #[cfg(target_os = "macos")]
         _loader: loader,
         app: RefCell::new(app),
         options,
@@ -436,12 +472,14 @@ pub fn init(options: RuntimeOptions) -> crate::Result<Runtime> {
 /// The browser process's command line as Chromium is given it: all of it,
 /// or with [`RuntimeOptions::ignore_command_line`] only the program's path.
 /// `main_args` points into the two lists, so they live as long as it does.
+#[cfg(unix)]
 struct CommandLineArgs {
     _strings: Vec<std::ffi::CString>,
     _pointers: Vec<*mut std::ffi::c_char>,
     main_args: cef::MainArgs,
 }
 
+#[cfg(unix)]
 impl CommandLineArgs {
     fn new(program_only: bool) -> Self {
         use std::os::unix::ffi::OsStringExt as _;
@@ -469,6 +507,24 @@ impl CommandLineArgs {
 
     fn as_main_args(&self) -> &cef::MainArgs {
         &self.main_args
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct CommandLineArgs {
+    args: cef::args::Args,
+}
+
+#[cfg(target_os = "windows")]
+impl CommandLineArgs {
+    fn new(_program_only: bool) -> Self {
+        Self {
+            args: cef::args::Args::new(),
+        }
+    }
+
+    fn as_main_args(&self) -> &cef::MainArgs {
+        self.args.as_main_args()
     }
 }
 
@@ -717,6 +773,7 @@ pub(crate) fn popup_created(shared: &Rc<Shared>, browser: &mut Browser) {
             Some(view) => {
                 view.set_hidden(true);
                 shared.set_native_view(view);
+                #[cfg(target_os = "macos")]
                 swipe::register(shared);
             }
             None => log::error!("CEF created no native view for a popup"),
@@ -795,13 +852,15 @@ impl Webview {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
         if options.engine == crate::Engine::WebKit {
             if let Some(webkit) = Self::new_webkit(&shared, parent_view, &options, window, cx) {
                 return webkit;
             }
             log::error!("no WebKit page could be made; the page is Chromium's instead");
         }
-        let accelerated = options.accelerated && parent_view.is_none();
+        let accelerated = cfg!(target_os = "macos") && options.accelerated && parent_view.is_none();
+        #[cfg(target_os = "macos")]
         let window_info = match parent_view {
             Some(parent_view) => {
                 let size = window.viewport_size();
@@ -828,6 +887,12 @@ impl Webview {
                 external_begin_frame_enabled: accelerated as _,
                 ..Default::default()
             },
+        };
+        #[cfg(not(target_os = "macos"))]
+        let window_info = WindowInfo {
+            windowless_rendering_enabled: 1,
+            runtime_style: cef::RuntimeStyle::ALLOY,
+            ..Default::default()
         };
         shared.set_reserved_shortcuts(
             options
@@ -906,6 +971,7 @@ impl Webview {
                     // window.
                     view.set_hidden(options.hidden);
                     shared.set_native_view(view);
+                    #[cfg(target_os = "macos")]
                     swipe::register(&shared);
                     // Out of sight until its first document is in: see
                     // `Shared::veil`. Never for long, whatever happens.
@@ -940,6 +1006,7 @@ impl Webview {
     /// the same clip, and the pump lays it out and follows what it shows.
     /// There is no browser of CEF's behind it, so what is asked of one does
     /// nothing. `None` if it could not be made, with `shared` untouched.
+    #[cfg(target_os = "macos")]
     fn new_webkit(
         shared: &Rc<Shared>,
         parent_view: Option<*mut std::ffi::c_void>,
@@ -1151,6 +1218,7 @@ impl Webview {
 
     /// Navigates to another URL.
     pub fn load_url(&self, url: &str) {
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.webkit() {
             return page.load_url(url);
         }
@@ -1161,6 +1229,7 @@ impl Webview {
 
     /// Reloads the current page.
     pub fn reload(&self) {
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.webkit() {
             return page.reload(false);
         }
@@ -1171,6 +1240,7 @@ impl Webview {
 
     /// Goes back in history.
     pub fn go_back(&self) {
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.webkit() {
             return page.go_back();
         }
@@ -1181,6 +1251,7 @@ impl Webview {
 
     /// Goes forward in history.
     pub fn go_forward(&self) {
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.webkit() {
             return page.go_forward();
         }
@@ -1191,10 +1262,11 @@ impl Webview {
 
     /// Which engine the page is in.
     pub fn engine(&self) -> crate::Engine {
-        match self.shared.webkit() {
-            Some(_) => crate::Engine::WebKit,
-            None => crate::Engine::Chromium,
+        #[cfg(target_os = "macos")]
+        if self.shared.webkit().is_some() {
+            return crate::Engine::WebKit;
         }
+        crate::Engine::Chromium
     }
 
     /// The current page title.
@@ -1230,6 +1302,7 @@ impl Webview {
     /// Runs JavaScript in the page.
     pub fn eval(&self, script: &str) {
         self.unfreeze();
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.webkit() {
             return page.eval(script);
         }
@@ -1272,6 +1345,7 @@ impl Webview {
 
     /// Stops the current load.
     pub fn stop(&self) {
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.webkit() {
             return page.stop();
         }
@@ -1282,6 +1356,7 @@ impl Webview {
 
     /// Reloads the current page, bypassing the cache.
     pub fn reload_ignoring_cache(&self) {
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.webkit() {
             return page.reload(true);
         }
@@ -1293,6 +1368,7 @@ impl Webview {
     /// Steps the page zoom the way Chrome's Cmd-+, Cmd-- and Cmd-0 do.
     /// The page's zoom as a factor of its normal size: 1 is 100%.
     pub fn zoom_factor(&self) -> f64 {
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.webkit() {
             return page.magnification();
         }
@@ -1303,6 +1379,7 @@ impl Webview {
     /// Zooms the page to `factor` of its normal size: below 1 lays it out in
     /// more CSS pixels than it has room for, and shrinks it to fit.
     pub fn set_zoom_factor(&self, factor: f64) {
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.webkit() {
             return page.set_magnification(factor.clamp(0.25, 5.));
         }
@@ -1312,6 +1389,7 @@ impl Webview {
     }
 
     pub fn zoom(&self, zoom: crate::Zoom) {
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.webkit() {
             let now = page.magnification();
             return page.set_magnification(match zoom {
@@ -1612,6 +1690,7 @@ impl Webview {
 
     /// Asks V8 to release as much JS heap memory as possible without unloading the page.
     pub fn purge_js_memory(&self) {
+        #[cfg(target_os = "macos")]
         if self.shared.webkit().is_some() {
             return;
         }
@@ -1627,7 +1706,11 @@ impl Webview {
     /// Freezes a background Chromium page via `Page.setWebLifecycleState("frozen")`
     /// after purging JS memory. Returns `false` if already frozen, WebKit, or no host.
     pub fn freeze(&self) -> bool {
-        if self.shared.webkit().is_some() || self.shared.is_frozen() {
+        #[cfg(target_os = "macos")]
+        if self.shared.webkit().is_some() {
+            return false;
+        }
+        if self.shared.is_frozen() {
             return false;
         }
         self.purge_js_memory();
@@ -1650,6 +1733,7 @@ impl Webview {
 
     fn set_web_lifecycle_state(&self, state: &str) -> bool {
         use cef::ImplDictionaryValue as _;
+        #[cfg(target_os = "macos")]
         if self.shared.webkit().is_some() {
             return false;
         }
@@ -1684,20 +1768,26 @@ impl Webview {
         }
     }
 
-    /// Retains the current off-screen accelerated frame's `IOSurface` in O(1)
-    /// for zero-copy background encoding. Returns `None` if this view is
-    /// windowed or has not received an accelerated frame yet.
+    /// Retains the current off-screen frame (`IOSurface` on macOS or CPU
+    /// `RenderImage` on all platforms) in O(1) for background encoding. Returns
+    /// `None` if this view is windowed or has not received a frame yet.
     pub fn capture_osr_frame(&self) -> Option<capture::OsrFrameHandle> {
         if self.shared.is_windowed() {
             return None;
         }
         let scale = self.shared.scale_factor();
-        self.shared.with_frame(|frame| match frame {
+        #[cfg(target_os = "macos")]
+        if let Some(handle) = self.shared.with_frame(|frame| match frame {
             Some(Frame::Accelerated(pixel_buffer)) => {
                 capture::OsrFrameHandle::from_pixel_buffer(pixel_buffer, scale)
             }
             _ => None,
-        })
+        }) {
+            return Some(handle);
+        }
+        self.shared
+            .current_cpu_frame()
+            .map(|image| capture::OsrFrameHandle::from_render_image(image, scale))
     }
 
     /// Marks the off-screen view active, wakes it from hidden state if needed,
@@ -1946,6 +2036,7 @@ impl Drop for Webview {
         }
         // A WebKit page has no browser of CEF's to close, and nothing later
         // that would take its view away: it goes here.
+        #[cfg(target_os = "macos")]
         if let Some(page) = self.shared.take_webkit() {
             if let Some(view) = self.shared.take_native_view() {
                 view.dispose();
@@ -2051,6 +2142,7 @@ impl WebviewSurface {
     fn page_element(&self, frame: &Frame) -> AnyElement {
         let scale = self.shared.scale_factor().max(1.);
         let (pixel_width, pixel_height) = match frame {
+            #[cfg(target_os = "macos")]
             Frame::Accelerated(buffer) => (buffer.get_width() as f32, buffer.get_height() as f32),
             Frame::Cpu(image) => {
                 let size = image.size(0);
@@ -2123,6 +2215,7 @@ fn frame_element(
         }
     }
     match frame {
+        #[cfg(target_os = "macos")]
         Frame::Accelerated(buffer) => style(
             surface(buffer.clone()).object_fit(ObjectFit::Fill),
             corner_radius,
@@ -2205,6 +2298,7 @@ impl Element for WebviewSurface {
         }
         if log::log_enabled!(target: "perf", log::Level::Debug) {
             let drawn = self.shared.with_frame(|frame| match frame {
+                #[cfg(target_os = "macos")]
                 Some(Frame::Accelerated(buffer)) => (buffer.get_width(), buffer.get_height()),
                 Some(Frame::Cpu(image)) => {
                     let size = image.size(0);
@@ -2297,8 +2391,21 @@ fn cef_cookie(spec: &crate::CookieSpec) -> cef::Cookie {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn sibling_helper_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    #[cfg(target_os = "windows")]
+    let name = "orbit-browser_helper.exe";
+    #[cfg(not(target_os = "windows"))]
+    let name = "orbit-browser_helper";
+    let helper = dir.join(name);
+    helper.exists().then_some(helper)
+}
+
 /// Where CEF's loader will look for the framework binary, if it is there:
 /// `Contents/Frameworks` beside the executable's `Contents/MacOS`.
+#[cfg(target_os = "macos")]
 fn framework_binary(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     let binary = exe
         .parent()?
@@ -2308,8 +2415,11 @@ fn framework_binary(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{framework_binary, PopupSeed, PopupTemplate, Shared};
+    #[cfg(target_os = "macos")]
+    use super::framework_binary;
+    use super::{PopupSeed, PopupTemplate, Shared};
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_framework_is_found_only_where_the_bundle_keeps_it() {
         let root = std::env::temp_dir().join(format!("gpui-cef-framework-{}", std::process::id()));

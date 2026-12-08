@@ -93,6 +93,7 @@ pub(crate) fn typed_into_a_page() {
 /// The most recent frame handed over by CEF.
 pub(crate) enum Frame {
     /// From `on_accelerated_paint`: a GPU texture referenced in place.
+    #[cfg(target_os = "macos")]
     Accelerated(core_video::pixel_buffer::CVPixelBuffer),
     /// From `on_paint`: BGRA pixels copied on the CPU.
     Cpu(Arc<RenderImage>),
@@ -253,6 +254,7 @@ pub(crate) struct Shared {
     /// When CEF was last asked to capture again, to pace those requests.
     last_capture_refresh: Cell<Option<std::time::Instant>>,
     /// Copies accelerated frames out of CEF's surface pool. Made on first use.
+    #[cfg(target_os = "macos")]
     copier: RefCell<Option<super::copy::SurfaceCopier>>,
     /// Windowed mode: CEF's own view, and changes to it waiting for the pump
     /// (see `apply_native`).
@@ -275,6 +277,7 @@ pub(crate) struct Shared {
     message_source: RefCell<Option<String>>,
     pending_shortcuts: RefCell<Vec<gpui::Keystroke>>,
     /// The page's view when it is WebKit's and not Chromium's.
+    #[cfg(target_os = "macos")]
     webkit: Cell<Option<super::webkit::WebKitPage>>,
     /// Windowed mode: a click moved the keyboard into the page.
     page_got_focus: Cell<bool>,
@@ -775,6 +778,7 @@ impl Shared {
         // One line in the log is enough to tell which path is live.
         if !self.received_frame.replace(true) {
             match &frame {
+                #[cfg(target_os = "macos")]
                 Frame::Accelerated(buffer) => log::info!(
                     "first frame via shared IOSurface: {}x{}",
                     buffer.get_width(),
@@ -825,6 +829,13 @@ impl Shared {
 
     pub(crate) fn with_frame<R>(&self, f: impl FnOnce(Option<&Frame>) -> R) -> R {
         f(self.view.frame.borrow().as_ref())
+    }
+
+    pub(crate) fn current_cpu_frame(&self) -> Option<Arc<RenderImage>> {
+        match self.view.frame.borrow().as_ref() {
+            Some(Frame::Cpu(image)) => Some(Arc::clone(image)),
+            _ => None,
+        }
     }
 
     /// Runs `f` with the popup frame and its rect, but only while it is showing.
@@ -1062,6 +1073,7 @@ impl Shared {
 
     /// Copies a CEF frame into a buffer that stays valid after the paint
     /// callback returns. See [`super::copy`].
+    #[cfg(target_os = "macos")]
     pub(crate) fn copy_accelerated_frame(
         &self,
         source: &core_video::pixel_buffer::CVPixelBuffer,
@@ -1296,16 +1308,19 @@ impl Shared {
     /// Has the pump repaint the application soon, for state kept outside
     /// this struct (see `media`).
     /// Makes this a WebKit page.
+    #[cfg(target_os = "macos")]
     pub(crate) fn set_webkit(&self, page: super::webkit::WebKitPage) {
         self.webkit.set(Some(page));
     }
 
     /// The WebKit page this is, if it is one.
+    #[cfg(target_os = "macos")]
     pub(crate) fn webkit(&self) -> Option<super::webkit::WebKitPage> {
         self.webkit.get()
     }
 
     /// Gives up the WebKit page, for good.
+    #[cfg(target_os = "macos")]
     pub(crate) fn take_webkit(&self) -> Option<super::webkit::WebKitPage> {
         self.webkit.take()
     }
@@ -1315,6 +1330,7 @@ impl Shared {
     /// handler to call with these as Chromium does, so they are looked at
     /// on every pass of the pump, which is cheap, and only a change is
     /// passed on.
+    #[cfg(target_os = "macos")]
     pub(crate) fn follow_webkit(&self) {
         let Some(page) = self.webkit.get() else {
             return;
@@ -1335,6 +1351,9 @@ impl Shared {
             self.set_load_state(now.loading, now.can_go_back, now.can_go_forward);
         }
     }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn follow_webkit(&self) {}
 
     pub(crate) fn mark_dirty(&self) {
         self.dirty.set(true);
