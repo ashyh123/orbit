@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="en" data-page="settings">
+<html lang="zh-CN" data-page="settings">
 <head>
 <meta charset="utf-8">
-<title>Settings</title>
+<title data-i18n="title">设置</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239a9a9e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0 -8'/%3E%3Cpath d='M12 3v3m0 12v3m-9 -9h3m12 0h3m-3.6 -6.4l-2.1 2.1m-6.6 6.6l-2.1 2.1m0 -10.8l2.1 2.1m6.6 6.6l2.1 2.1'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="page.css">
 <link rel="stylesheet" href="settings.css">
@@ -10,42 +10,42 @@
 <script src="settings.js" defer></script>
 </head>
 <body>
-<nav class="tabs" role="tablist" aria-label="Settings">
+<nav class="tabs" role="tablist" aria-label="设置" data-i18n-aria="title">
   <button role="tab" id="tab-general" data-tab="general" aria-controls="pane-general" aria-selected="true">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065"/><path d="M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"/></svg>
-    <span>General</span>
+    <span data-i18n="tabGeneral">常规</span>
   </button>
   <button role="tab" id="tab-search" data-tab="search" aria-controls="pane-search" aria-selected="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/></svg>
-    <span>Search</span>
+    <span data-i18n="tabSearch">搜索</span>
   </button>
   <button role="tab" id="tab-tabs" data-tab="tabs" aria-controls="pane-tabs" aria-selected="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z"/><path d="M4 9h16"/><path d="M9 4v5"/></svg>
-    <span>Tabs</span>
+    <span data-i18n="tabTabs">标签页</span>
   </button>
   <button role="tab" id="tab-links" data-tab="links" aria-controls="pane-links" aria-selected="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15l6 -6"/><path d="M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464"/><path d="M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"/></svg>
-    <span>Links</span>
+    <span data-i18n="tabLinks">链接</span>
   </button>
   <button role="tab" id="tab-privacy" data-tab="privacy" aria-controls="pane-privacy" aria-selected="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3"/></svg>
-    <span>Privacy</span>
+    <span data-i18n="tabPrivacy">隐私</span>
   </button>
   <button role="tab" id="tab-agents" data-tab="agents" aria-controls="pane-agents" aria-selected="false" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8h10a2 2 0 0 1 2 2v7a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-7a2 2 0 0 1 2 -2z"/><path d="M12 4v4"/><path d="M9.5 12.5v1"/><path d="M14.5 12.5v1"/><path d="M10 16h4"/></svg>
-    <span>Agents</span>
+    <span data-i18n="tabAgents">智能体</span>
   </button>
   <button role="tab" id="tab-import" data-tab="import" aria-controls="pane-import" aria-selected="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2"/><path d="M7 11l5 5l5 -5"/><path d="M12 4l0 12"/></svg>
-    <span>Import</span>
+    <span data-i18n="tabImport">导入</span>
   </button>
   <button role="tab" id="tab-data" data-tab="data" aria-controls="pane-data" aria-selected="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0"/><path d="M4 6v6a8 3 0 0 0 16 0v-6"/><path d="M4 12v6a8 3 0 0 0 16 0v-6"/></svg>
-    <span>Data</span>
+    <span data-i18n="tabData">数据</span>
   </button>
   <button role="tab" id="tab-experimental" data-tab="experimental" aria-controls="pane-experimental" aria-selected="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6"/><path d="M10 9h4"/><path d="M10 3v6l-4 11a.7 .7 0 0 0 .5 1h11a.7 .7 0 0 0 .5 -1l-4 -11v-6"/></svg>
-    <span>Experimental</span>
+    <span data-i18n="tabExperimental">实验性功能</span>
   </button>
 </nav>
 <div class="panes">
@@ -56,54 +56,61 @@
   <section class="card">
     <div class="row">
       <div>
-        Default browser
+        <label for="ui-language" data-i18n="uiLanguage">界面语言</label>
+        <p class="note" data-i18n="uiLanguageNote">立即生效，无需重启。</p>
+      </div>
+      <select id="ui-language" data-i18n-aria="uiLanguage" aria-label="界面语言"></select>
+    </div>
+    <div class="row">
+      <div>
+        <span data-i18n="defaultBrowser">默认浏览器</span>
         <p class="note" id="default-note"></p>
       </div>
-      <button id="default-browser">Make Default</button>
+      <button id="default-browser" data-i18n="makeDefault">设为默认</button>
     </div>
     <div class="row">
       <div>
-        Open {{short_name}} when you log in
-        <p class="note">You can also change this in System Settings, under Login Items.</p>
+        <span data-i18n="openAtLogin">登录时打开 {{short_name}}</span>
+        <p class="note" data-i18n="openAtLoginNote">也可以在“系统设置 › 登录项”中更改。</p>
       </div>
-      <label class="switch"><input type="checkbox" id="open-at-login" aria-label="Open {{short_name}} when you log in"><span></span></label>
+      <label class="switch"><input type="checkbox" id="open-at-login" data-i18n-aria="openAtLogin" aria-label="登录时打开 {{short_name}}"><span></span></label>
     </div>
     <div class="row">
       <div>
-        Downloads folder
-        <p class="note"><span id="downloads-dir"></span>. Takes effect after a restart.</p>
+        <span data-i18n="downloadsDir">下载文件夹</span>
+        <p class="note"><span id="downloads-dir"></span><span data-i18n="downloadsDirNote">。重启后生效。</span></p>
       </div>
-      <button id="downloads-pick">Change</button>
+      <button id="downloads-pick" data-i18n="change">更改</button>
     </div>
     <div class="row" id="passwords-row" hidden>
       <div>
-        Passwords
-        <p class="note">The sign-ins you chose to save, to look at, change, delete or import. Each profile keeps its own: this opens the list of the Space in front.</p>
+        <span data-i18n="passwords">密码</span>
+        <p class="note" data-i18n="passwordsNote">管理你保存的登录凭据（查看、修改、删除或导入）。每个配置文件相互独立：此处将打开当前前置空间的密码列表。</p>
       </div>
-      <button id="passwords">Open</button>
+      <button id="passwords" data-i18n="open">打开</button>
     </div>
     <div class="row">
       <div>
-        <label for="languages">Languages</label>
-        <p class="note">For websites and spell check, in order, like en-US, sv-SE. Takes effect after a restart.</p>
+        <label for="languages" data-i18n="languages">网页语言</label>
+        <p class="note" data-i18n="languagesNote">用于网站显示与拼写检查，按优先级排列，例如 zh-CN, en-US。重启后生效。</p>
       </div>
-      <input type="text" id="languages" placeholder="en-US, sv-SE" size="18">
+      <input type="text" id="languages" placeholder="zh-CN, en-US" size="18">
     </div>
     <div class="row">
       <div>
-        Translating pages
-        <p class="note">{{short_name}} has no translator of its own. Immersive Translate does whole pages. Google Translate's extension only does selected text.</p>
+        <span data-i18n="translating">网页翻译</span>
+        <p class="note" data-i18n="translatingNote">{{short_name}} 未内置翻译功能。推荐使用“沉浸式翻译”翻译整页；Google 翻译扩展仅支持划词翻译。</p>
       </div>
-      <a href="https://chromewebstore.google.com/detail/bpoadfkcbjbfhfodiogcnhhhpibjhbnh">Get Immersive Translate</a>
+      <a href="https://chromewebstore.google.com/detail/bpoadfkcbjbfhfodiogcnhhhpibjhbnh" data-i18n="getImmersive">获取沉浸式翻译</a>
     </div>
   </section>
 
-  <h2 class="group" id="app-icon-title">App icon</h2>
+  <h2 class="group" id="app-icon-title" data-i18n="appIconTitle">应用图标</h2>
   <section class="card">
     <div class="row">
       <div>
         <div class="icons" id="app-icons" role="radiogroup" aria-labelledby="app-icon-title"></div>
-        <p class="note">On the Dock while {{short_name}} is open. Finder, and the Dock once you quit, show the first one.</p>
+        <p class="note" data-i18n="appIconNote">{{short_name}} 运行期间在程序坞中显示所选图标；“访达”中以及退出后的程序坞仍显示第一个图标。</p>
       </div>
     </div>
   </section>
@@ -112,37 +119,37 @@
   <section class="pane" id="pane-search" role="tabpanel" aria-labelledby="tab-search" hidden>
   <section class="card">
     <div class="row">
-      <div><label for="engine">Search engine</label></div>
+      <div><label for="engine" data-i18n="searchEngine">搜索引擎</label></div>
       <select id="engine"></select>
     </div>
     <div class="row" id="custom-row">
       <div>
-        <label for="custom-template">Custom engine</label>
-        <p class="note">Its address, with %s where the search goes.</p>
+        <label for="custom-template" data-i18n="customEngine">自定义引擎</label>
+        <p class="note" data-i18n="customEngineNote">输入搜索网址，并用 %s 代替搜索词。</p>
       </div>
-      <input type="text" id="custom-name" placeholder="Name" aria-label="Custom engine name" size="10">
+      <input type="text" id="custom-name" placeholder="名称" aria-label="自定义引擎名称" data-i18n-placeholder="customNamePh" data-i18n-aria="customNameAria" size="10">
       <input type="text" id="custom-template" placeholder="https://example.com/?q=%s" size="24">
-      <button id="custom-save">Save</button>
+      <button id="custom-save" data-i18n="save">保存</button>
     </div>
     <div class="row">
       <div>
-        Search suggestions
-        <p class="note">Sends what you type in the command bar to your search engine. Addresses and keyword searches are never sent.</p>
+        <span data-i18n="suggestions">搜索建议</span>
+        <p class="note" data-i18n="suggestionsNote">将命令栏中输入的内容发送至搜索引擎以获取建议。网址与关键词搜索不会被发送。</p>
       </div>
-      <label class="switch"><input type="checkbox" data-setting="suggestions" aria-label="Search suggestions"><span></span></label>
+      <label class="switch"><input type="checkbox" data-setting="suggestions" data-i18n-aria="suggestions" aria-label="搜索建议"><span></span></label>
     </div>
     <div class="row">
       <div>
-        Keyword searches
-        <p class="note">Type the keyword, a space, then what to look for: "gh rust" searches GitHub.</p>
+        <span data-i18n="keywords">关键词搜索</span>
+        <p class="note" data-i18n="keywordsNote">输入关键词、空格及搜索内容即可直达，例如“gh rust”将在 GitHub 搜索。</p>
         <div id="keywords"></div>
       </div>
     </div>
     <div class="row">
-      <input type="text" id="keyword-word" placeholder="gh" aria-label="Keyword" size="5">
-      <input type="text" id="keyword-name" placeholder="GitHub" aria-label="Keyword search name" size="10">
-      <input type="text" id="keyword-template" placeholder="https://github.com/search?q=%s" aria-label="Keyword search address" size="24">
-      <button id="keyword-add">Add</button>
+      <input type="text" id="keyword-word" placeholder="gh" aria-label="关键词" data-i18n-aria="kwWordAria" size="5">
+      <input type="text" id="keyword-name" placeholder="GitHub" aria-label="关键词搜索名称" data-i18n-aria="kwNameAria" size="10">
+      <input type="text" id="keyword-template" placeholder="https://github.com/search?q=%s" aria-label="关键词搜索网址" data-i18n-aria="kwTemplateAria" size="24">
+      <button id="keyword-add" data-i18n="add">添加</button>
     </div>
   </section>
   </section>
@@ -150,26 +157,26 @@
   <section class="pane" id="pane-tabs" role="tabpanel" aria-labelledby="tab-tabs" hidden>
   <section class="card">
     <div class="row">
-      <div><label for="today-archive">Archive Today tabs after</label></div>
+      <div><label for="today-archive" data-i18n="todayArchive">自动归档“今日”标签页</label></div>
       <select id="today-archive" data-choice="today_archive_hours"></select>
     </div>
     <div class="row">
-      <div><label for="tab-sleep">Put idle tabs to sleep after</label></div>
+      <div><label for="tab-sleep" data-i18n="tabSleep">闲置标签页休眠时间</label></div>
       <select id="tab-sleep" data-choice="tab_sleep_minutes"></select>
     </div>
     <div class="row">
       <div>
-        <label for="space-sleep">Put a Space to sleep after</label>
-        <p class="note">Once you have left a Space and no agent is at work in it, its tabs sleep after this long. Tabs playing sound, in a call, with typed text or from sites that notify stay awake.</p>
+        <label for="space-sleep" data-i18n="spaceSleep">闲置空间休眠时间</label>
+        <p class="note" data-i18n="spaceSleepNote">离开某个空间且其中没有智能体工作时，空间内的标签页将在该时间后休眠。正在播放音频、通话中、有未提交输入或来自开启通知网站的标签页会保持唤醒。</p>
       </div>
       <select id="space-sleep" data-choice="space_sleep_minutes"></select>
     </div>
     <div class="row">
       <div>
-        Picture in Picture
-        <p class="note">A video you are watching floats above your other windows when you leave its tab, and goes back in when you return.</p>
+        <span data-i18n="pip">画中画</span>
+        <p class="note" data-i18n="pipNote">离开正在播放视频的标签页时自动悬浮播放，切回标签页时自动恢复。</p>
       </div>
-      <label class="switch"><input type="checkbox" data-setting="float_videos" aria-label="Picture in Picture when leaving a tab"><span></span></label>
+      <label class="switch"><input type="checkbox" data-setting="float_videos" data-i18n-aria="pipAria" aria-label="离开标签页时启用画中画"><span></span></label>
     </div>
   </section>
   </section>
@@ -178,194 +185,194 @@
   <section class="card">
     <div class="row">
       <div>
-        Auto-route in-app new-tab links
-        <p class="note">Links clicked inside a page that open in a new tab also route to their matching Space.</p>
+        <span data-i18n="routeInApp">自动路由页内新标签页链接</span>
+        <p class="note" data-i18n="routeInAppNote">在网页中点击并在新标签页打开的链接，也会自动路由到匹配的空间。</p>
       </div>
-      <label class="switch"><input type="checkbox" data-setting="route_in_app_links" aria-label="Auto-route in-app new-tab links"><span></span></label>
+      <label class="switch"><input type="checkbox" data-setting="route_in_app_links" data-i18n-aria="routeInApp" aria-label="自动路由页内新标签页链接"><span></span></label>
     </div>
     <div class="row">
       <div>
-        Spaces for sites
-        <p class="note">A link from Mail, Slack or anywhere else opens in the space you are in. A site listed here opens in its own space instead: github.com takes all of GitHub, github.com/acme only what is under it.</p>
+        <span data-i18n="routes">指定网站的打开空间</span>
+        <p class="note" data-i18n="routesNote">来自“邮件”、Slack 等其他应用的链接默认在当前空间打开。添加于此的网站将在指定空间打开：例如 github.com 匹配整个 GitHub，github.com/acme 仅匹配该路径。</p>
         <div id="routes"></div>
       </div>
     </div>
     <div class="row">
-      <input type="text" id="route-site" placeholder="github.com/acme" aria-label="Site" size="24">
-      <select id="route-space" aria-label="Space"></select>
-      <button id="route-add">Add</button>
+      <input type="text" id="route-site" placeholder="github.com/acme" aria-label="网站" data-i18n-aria="routeSiteAria" size="24">
+      <select id="route-space" aria-label="空间" data-i18n-aria="routeSpaceAria"></select>
+      <button id="route-add" data-i18n="add">添加</button>
     </div>
   </section>
   </section>
 
   <section class="pane" id="pane-privacy" role="tabpanel" aria-labelledby="tab-privacy" hidden>
   <section class="card">
-    <div class="row"><div><p class="note">The two switches below only reach the Main profile. A Space with its own profile keeps its own cookie rules and sends no Do Not Track.</p></div></div>
+    <div class="row"><div><p class="note" data-i18n="privacyScope">以下两个开关仅作用于主配置。拥有独立配置的空间会保留各自的 Cookie 规则，且不发送“请勿跟踪”请求。</p></div></div>
     <div class="row">
       <div>
-        Block third-party cookies
-        <p class="note">Some sign-ins and embedded services stop working with this on.</p>
+        <span data-i18n="block3p">阻止第三方 Cookie</span>
+        <p class="note" data-i18n="block3pNote">开启后可能导致部分网站登录或嵌入式服务无法正常使用。</p>
       </div>
-      <label class="switch"><input type="checkbox" data-setting="block_third_party_cookies" aria-label="Block third-party cookies"><span></span></label>
+      <label class="switch"><input type="checkbox" data-setting="block_third_party_cookies" data-i18n-aria="block3p" aria-label="阻止第三方 Cookie"><span></span></label>
     </div>
     <div class="row">
       <div>
-        Send Do Not Track
-        <p class="note">Asks websites not to track you. They are free to ignore it.</p>
+        <span data-i18n="dnt">发送“请勿跟踪”请求</span>
+        <p class="note" data-i18n="dntNote">向网站请求不要跟踪你的浏览行为，但网站可自行决定是否遵守。</p>
       </div>
-      <label class="switch"><input type="checkbox" data-setting="do_not_track" aria-label="Send Do Not Track"><span></span></label>
+      <label class="switch"><input type="checkbox" data-setting="do_not_track" data-i18n-aria="dnt" aria-label="发送“请勿跟踪”请求"><span></span></label>
     </div>
     <div class="row">
       <div>
-        Block ads and trackers
-        <p class="note">Filters known ad and tracker requests on Chromium's IO thread. Always bypasses localhost, extensions, and internal pages; can be toggled per Space.</p>
+        <span data-i18n="adblock">拦截广告与跟踪器</span>
+        <p class="note" data-i18n="adblockNote">在 Chromium IO 线程中过滤已知广告与跟踪器请求。始终跳过 localhost、扩展与内置页面，并可按空间单独开关。</p>
       </div>
-      <label class="switch"><input type="checkbox" data-setting="adblock" aria-label="Block ads and trackers"><span></span></label>
+      <label class="switch"><input type="checkbox" data-setting="adblock" data-i18n-aria="adblock" aria-label="拦截广告与跟踪器"><span></span></label>
     </div>
     <div class="row" id="adblock-allowlist-row" hidden>
       <div>
-        Paused on these sites
+        <span data-i18n="adblockAllowlist">已在以下网站暂停拦截</span>
         <div id="adblock-allowlist"></div>
       </div>
     </div>
     <div class="row" id="usage-row" hidden>
       <div>
-        Send anonymous usage counts
-        <p class="note">Once when installed and at most once a day: only {{short_name}}'s and macOS's versions and the kind of processor. No ID, no IP address kept, nothing about the sites you visit. Crash reports are always asked about separately. <a href="{{website_url}}/privacy">Exactly what's sent</a></p>
+        <span data-i18n="usageCounts">发送匿名用量统计</span>
+        <p class="note"><span data-i18n="usageCountsNote">安装时发送一次，此后每天至多一次：仅包含 {{short_name}} 与 macOS 版本号以及处理器类型。不保留 ID 或 IP 地址，不包含任何访问记录。崩溃报告始终单独征求同意。</span><a href="{{website_url}}/privacy" data-i18n="usageDetails">查看发送内容详情</a></p>
       </div>
-      <label class="switch"><input type="checkbox" data-setting="usage_counts" aria-label="Send anonymous usage counts"><span></span></label>
+      <label class="switch"><input type="checkbox" data-setting="usage_counts" data-i18n-aria="usageCounts" aria-label="发送匿名用量统计"><span></span></label>
     </div>
     <div class="row">
       <div>
-        Phishing and malware
-        <p class="note">{{short_name}} does not check pages against Google Safe Browsing: that needs an API key it does not have, so nothing warns you about a dangerous site. uBlock Origin Lite blocks many known bad sites. A filtering DNS such as Quad9, set in System Settings, helps too.</p>
+        <span data-i18n="phishing">钓鱼与恶意软件防护</span>
+        <p class="note" data-i18n="phishingNote">{{short_name}} 不使用 Google 安全浏览检查网页（需专用 API 密钥），因此不会弹出危险网站警告。uBlock Origin Lite 可拦截许多已知恶意网站，在“系统设置”中配置 Quad9 等过滤型 DNS 也有助于防护。</p>
       </div>
-      <a href="https://chromewebstore.google.com/detail/ddkjiahejlhfcafbddmgiahcphecmpfh">Get uBlock Origin Lite</a>
+      <a href="https://chromewebstore.google.com/detail/ddkjiahejlhfcafbddmgiahcphecmpfh" data-i18n="getUblock">获取 uBlock Origin Lite</a>
     </div>
   </section>
 
   <section id="sites-section" hidden>
-    <h2 class="group">Site permissions</h2>
+    <h2 class="group" data-i18n="sitePermissions">网站权限</h2>
     <div class="card" id="sites"></div>
   </section>
   </section>
 
   <section class="pane" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
   <section class="card">
-    <div class="row"><div><p class="note">An agent is an AI tool you run on this Mac, such as Claude Code. {{short_name}} has no AI of its own and sends nothing anywhere: what an agent reads goes wherever that agent sends it. An agent creates a space in your {{short_name}} window (or works in your existing spaces) and browses there. You can see what it does and take over at any time. To stop agents altogether, turn them off under Experimental.</p></div></div>
+    <div class="row"><div><p class="note" data-i18n="agentsIntro">智能体指你在本机运行的 AI 工具（如 Claude Code）。{{short_name}} 本身不含任何 AI，也不会向任何地方上传数据；智能体读取的内容仅发送至你所用的智能体工具。智能体可在 {{short_name}} 窗口中新建空间（或在现有空间中工作）进行浏览，你可以随时查看其操作并接管。如需彻底停用，请在“实验性功能”中关闭。</p></div></div>
     <div class="row" id="agent-setup">
       <div>
-        <label for="agent-kind">Connect an agent</label>
+        <label for="agent-kind" data-i18n="connectAgent">连接智能体</label>
         <p class="note" id="agent-how"></p>
       </div>
-      <select id="agent-kind" aria-label="In which form">
-        <option value="config">MCP config</option>
+      <select id="agent-kind" data-i18n-aria="agentKindAria" aria-label="连接方式">
+        <option value="config" data-i18n="agentOptConfig">MCP 配置</option>
         <option value="claude">Claude Code</option>
         <option value="codex">Codex</option>
       </select>
-      <button id="agent-copy">Copy</button>
+      <button id="agent-copy" data-i18n="copy">复制</button>
       <code class="command" id="agent-command"></code>
     </div>
     <div class="row" id="agent-cli-row">
       <div>
-        Command-line tool (<code>sedna</code>)
-        <p class="note" id="agent-cli-status">Checking…</p>
+        <span data-i18n="cliTool">命令行工具</span> (<code>sedna</code>)
+        <p class="note" id="agent-cli-status">正在检查…</p>
       </div>
-      <button id="agent-cli-action" type="button">Install CLI</button>
+      <button id="agent-cli-action" type="button">安装命令行工具</button>
     </div>
     <div class="row">
       <div>
-        <label>Run agents silently in the background</label>
-        <p class="note">Never switch your active space or tab, or bring windows in front while an agent works. When an agent needs you, Sedna highlights the toolbar indicator and lets the agent notify you.</p>
+        <label data-i18n="agentsQuiet">在后台静默运行智能体</label>
+        <p class="note" data-i18n="agentsQuietNote">智能体工作时绝不切换你当前所在的空间或标签页，也不会将窗口前置。当智能体需要你介入时，Sedna 会高亮工具栏指示器并允许其向你发送通知。</p>
       </div>
-      <label class="switch"><input type="checkbox" data-setting="agents_quiet" aria-label="Run agents silently in the background"><span></span></label>
+      <label class="switch"><input type="checkbox" data-setting="agents_quiet" data-i18n-aria="agentsQuiet" aria-label="在后台静默运行智能体"><span></span></label>
     </div>
   </section>
 
-  <h2 class="group" id="agent-spaces-title">Spaces agents can use</h2>
+  <h2 class="group" id="agent-spaces-title" data-i18n="agentSpacesTitle">智能体可使用的空间</h2>
   <section class="card">
-    <div class="row"><div><p class="note">By default, agents open in your Main profile—signed in as you are—unless an agent requests an isolated or ephemeral session or switches to the Agents space. While Agents is enabled, all of your Spaces are open to agents.</p></div></div>
+    <div class="row"><div><p class="note" data-i18n="agentSpacesNote">默认情况下，智能体会在你的主配置（保持你当前的登录状态）中打开页面，除非其主动请求独立或临时会话，或切换到 Agents 空间。启用“智能体”期间，所有空间均对智能体开放。</p></div></div>
     <div id="agent-spaces"></div>
   </section>
   </section>
 
   <section class="pane" id="pane-import" role="tabpanel" aria-labelledby="tab-import" hidden>
   <div class="group-bar">
-    <h2 class="group">Source browsers</h2>
+    <h2 class="group" data-i18n="importSourceTitle">来源浏览器</h2>
     <div class="group-actions">
-      <button id="import-rescan" type="button">Rescan</button>
-      <button id="import-pick-folder" type="button">Choose Folder…</button>
+      <button id="import-rescan" type="button" data-i18n="rescan">重新扫描</button>
+      <button id="import-pick-folder" type="button" data-i18n="pickFolder">选择文件夹…</button>
     </div>
   </div>
   <section class="card" id="import-sources-card">
-    <div class="row" id="import-scanning"><div><p class="note">Looking for browsers on this Mac…</p></div></div>
+    <div class="row" id="import-scanning"><div><p class="note" data-i18n="importScanning">正在查找此 Mac 上的浏览器…</p></div></div>
     <div id="import-sources"></div>
     <div class="row" id="import-more-row" hidden>
       <div><button id="import-more-toggle" type="button" class="link-btn"></button></div>
     </div>
     <div id="import-safari-guide" class="safari-guide" hidden>
-      <p class="note">Safari keeps its data private. Export a .zip from Safari first:</p>
+      <p class="note" data-i18n="importSafariIntro">Safari 浏览器会保护其数据隐私，请先从 Safari 导出 .zip 文件：</p>
       <ol class="safari-steps">
-        <li>Open <b>Safari</b> → <b>File</b> → <b>Export Browsing Data to File…</b></li>
-        <li>Save the <b>.zip</b> file, then choose it below</li>
+        <li><span data-i18n="importSafariS1a">打开 </span><b>Safari 浏览器</b> → <b data-i18n="importSafariS1b">文件</b> → <b data-i18n="importSafariS1c">将浏览数据导出到文件…</b></li>
+        <li><span data-i18n="importSafariS2a">保存生成的 </span><b>.zip</b><span data-i18n="importSafariS2b"> 文件，然后在下方选择</span></li>
       </ol>
       <div class="safari-actions">
-        <button id="import-safari-choose" type="button" class="primary">Choose .zip File…</button>
+        <button id="import-safari-choose" type="button" class="primary" data-i18n="importSafariChoose">选择 .zip 文件…</button>
         <span id="import-safari-status" class="note"></span>
       </div>
       <ul id="import-safari-warnings" class="import-warnings" hidden></ul>
     </div>
   </section>
 
-  <h2 class="group">What to import</h2>
+  <h2 class="group" data-i18n="whatToImport">导入内容</h2>
   <section class="card">
     <div class="row">
       <div>
-        Login sessions (Cookies) <span class="badge">Keychain</span>
-        <p class="note">Stay signed in on websites immediately without restarting. macOS asks for your Keychain password once per source browser; decrypted locally and never uploaded.</p>
+        <span data-i18n="importCookies">登录状态（Cookie）</span> <span class="badge" data-i18n="keychainBadge">钥匙串</span>
+        <p class="note" data-i18n="importCookiesNote">无需重新登录即可保持网站登录状态。macOS 会为每个来源浏览器请求一次钥匙串密码；数据仅在本地解密，绝不上传。</p>
       </div>
-      <label class="switch"><input type="checkbox" id="import-opt-cookies" checked aria-label="Import login sessions and cookies"><span></span></label>
+      <label class="switch"><input type="checkbox" id="import-opt-cookies" checked data-i18n-aria="importCookiesAria" aria-label="导入登录状态与 Cookie"><span></span></label>
     </div>
     <div class="row">
       <div>
-        Bookmarks &amp; Pinned Tabs
-        <p class="note">Added as collapsed folders (or Arc Spaces &amp; Favorites). Duplicates already in Sedna are skipped.</p>
+        <span data-i18n="importBookmarks">书签与固定标签页</span>
+        <p class="note" data-i18n="importBookmarksNote">将作为折叠文件夹导入（或导入为 Arc 空间与个人收藏），自动跳过 Sedna 中已有的重复项。</p>
       </div>
-      <label class="switch"><input type="checkbox" id="import-opt-bookmarks" checked aria-label="Import bookmarks"><span></span></label>
+      <label class="switch"><input type="checkbox" id="import-opt-bookmarks" checked data-i18n-aria="importBookmarksAria" aria-label="导入书签"><span></span></label>
     </div>
     <div class="row">
       <div>
-        Browsing history
-        <p class="note">Searchable right away in the Command Bar (⌘T).</p>
+        <span data-i18n="importHistory">浏览历史记录</span>
+        <p class="note" data-i18n="importHistoryNote">导入后即可在命令栏（⌘T）中直接搜索。</p>
       </div>
-      <label class="switch"><input type="checkbox" id="import-opt-history" checked aria-label="Import browsing history"><span></span></label>
+      <label class="switch"><input type="checkbox" id="import-opt-history" checked data-i18n-aria="importHistoryAria" aria-label="导入浏览历史记录"><span></span></label>
     </div>
     <div class="row">
       <div>
-        Extensions
-        <p class="note">Installs matching Chrome Web Store (MV3) extensions.</p>
+        <span data-i18n="importExtensions">扩展</span>
+        <p class="note" data-i18n="importExtensionsNote">自动安装对应的 Chrome 应用商店（MV3）扩展。</p>
       </div>
-      <label class="switch"><input type="checkbox" id="import-opt-extensions" checked aria-label="Import extensions"><span></span></label>
+      <label class="switch"><input type="checkbox" id="import-opt-extensions" checked data-i18n-aria="importExtensionsAria" aria-label="导入扩展"><span></span></label>
     </div>
     <div class="row" id="import-passwords-hint" hidden>
       <div>
-        Passwords
-        <p class="note">Export passwords as CSV from your other browser and import them in Sedna's Passwords manager.</p>
+        <span data-i18n="passwords">密码</span>
+        <p class="note" data-i18n="importPasswordsNote">请从原浏览器将密码导出为 CSV 文件，再在 Sedna 的密码管理器中导入。</p>
       </div>
-      <button id="import-open-passwords" type="button">Open Passwords…</button>
+      <button id="import-open-passwords" type="button" data-i18n="openPasswords">打开密码管理…</button>
     </div>
   </section>
 
-  <h2 class="group">Destination in Sedna</h2>
+  <h2 class="group" data-i18n="importDestTitle">导入到 Sedna 中的位置</h2>
   <section class="card">
     <div class="row">
       <div>
-        <label for="import-placement">Put imported data in</label>
-        <p class="note">Arc spaces keep their own layout. Other browsers follow this choice.</p>
+        <label for="import-placement" data-i18n="importPlacement">将导入的数据放入</label>
+        <p class="note" data-i18n="importPlacementNote">Arc 空间会保留其原有布局，其他浏览器将遵循此选择。</p>
       </div>
-      <select id="import-placement" aria-label="Destination Space in Sedna">
-        <option value="current">Current Space</option>
-        <option value="new-space">New Space per profile (isolated sign-ins)</option>
+      <select id="import-placement" data-i18n-aria="importDestTitle" aria-label="导入到 Sedna 中的位置">
+        <option value="current">当前空间</option>
+        <option value="new-space">为每个配置新建空间（独立登录状态）</option>
       </select>
     </div>
   </section>
@@ -376,61 +383,61 @@
     <p id="import-error" class="error" hidden></p>
     <ul id="import-warnings" class="import-warnings" hidden></ul>
     <div id="import-done-actions" class="import-done-actions" hidden>
-      <button id="import-open-space" type="button" class="primary" hidden>Open Imported Space</button>
+      <button id="import-open-space" type="button" class="primary" hidden data-i18n="openImportedSpace">打开已导入的空间</button>
     </div>
   </section>
 
   <div class="import-footer">
-    <p class="note" id="import-selection-note">Your original browser is never modified.</p>
-    <button id="import-run-btn" type="button" class="primary" disabled>Import Data</button>
+    <p class="note" id="import-selection-note">原浏览器数据不会被修改。</p>
+    <button id="import-run-btn" type="button" class="primary" disabled data-i18n="importRunBtn">导入数据</button>
   </div>
   </section>
 
   <section class="pane" id="pane-data" role="tabpanel" aria-labelledby="tab-data" hidden>
-  <h2 class="group">Clear browsing data</h2>
+  <h2 class="group" data-i18n="clearTitle">清除浏览数据</h2>
   <section class="card">
     <div class="row">
-      <div><label for="clear-range">From</label></div>
+      <div><label for="clear-range" data-i18n="clearFrom">时间范围</label></div>
       <select id="clear-range">
-        <option value="1">The last hour</option>
-        <option value="24">The last day</option>
-        <option value="168">The last week</option>
-        <option value="672">The last four weeks</option>
-        <option value="0">All time</option>
+        <option value="1" data-i18n="range1h">过去 1 小时</option>
+        <option value="24" data-i18n="range24h">过去 24 小时</option>
+        <option value="168" data-i18n="range7d">过去 7 天</option>
+        <option value="672" data-i18n="range4w">过去 4 周</option>
+        <option value="0" data-i18n="rangeAll">全部时间</option>
       </select>
     </div>
-    <div class="row"><div>History<p class="note">Also what came from Arc, and the Downloads list. Downloads from before this launch only go with All time.</p></div><label class="switch"><input type="checkbox" data-clear="history" aria-label="Clear history" checked><span></span></label></div>
-    <div class="row"><div>Cookies</div><label class="switch"><input type="checkbox" data-clear="cookies" aria-label="Clear cookies"><span></span></label></div>
-    <div class="row"><div>Site data<p class="note">Local storage, databases and service workers.</p></div><label class="switch"><input type="checkbox" data-clear="site" aria-label="Clear site data"><span></span></label></div>
-    <div class="row"><div>Cache</div><label class="switch"><input type="checkbox" data-clear="cache" aria-label="Clear cache" checked><span></span></label></div>
+    <div class="row"><div><span data-i18n="clearHistory">历史记录</span><p class="note" data-i18n="clearHistoryNote">同时清除从 Arc 导入的历史及下载列表；本次启动前的下载记录仅在选择“全部时间”时清除。</p></div><label class="switch"><input type="checkbox" data-clear="history" data-i18n-aria="clearHistoryAria" aria-label="清除历史记录" checked><span></span></label></div>
+    <div class="row"><div>Cookie</div><label class="switch"><input type="checkbox" data-clear="cookies" data-i18n-aria="clearCookiesAria" aria-label="清除 Cookie"><span></span></label></div>
+    <div class="row"><div><span data-i18n="clearSiteData">网站数据</span><p class="note" data-i18n="clearSiteDataNote">本地存储、数据库与 Service Worker。</p></div><label class="switch"><input type="checkbox" data-clear="site" data-i18n-aria="clearSiteDataAria" aria-label="清除网站数据"><span></span></label></div>
+    <div class="row"><div><span data-i18n="clearCache">缓存</span></div><label class="switch"><input type="checkbox" data-clear="cache" data-i18n-aria="clearCacheAria" aria-label="清除缓存" checked><span></span></label></div>
     <div class="row">
-      <div><p class="note" id="clear-note">Clearing cookies signs you out of websites. This clears the Main profile only: Spaces with their own profile keep their data.</p></div>
-      <button id="clear">Clear Data</button>
+      <div><p class="note" id="clear-note" data-i18n="clearNote">清除 Cookie 会使你退出各网站登录。此操作仅清除主配置：拥有独立配置的空间会保留其数据。</p></div>
+      <button id="clear" data-i18n="clearBtn">清除数据</button>
     </div>
   </section>
 
-  <h2 class="group">Move to another Mac</h2>
+  <h2 class="group" data-i18n="moveMacTitle">迁移至另一台 Mac</h2>
   <section class="card">
     <div class="row">
       <div>
-        Spaces, pins and settings
-        <p class="note">As a file. Importing adds to what is here. Passwords, cookies and history do not come along.</p>
+        <span data-i18n="moveMacItem">空间、固定标签页与设置</span>
+        <p class="note" data-i18n="moveMacNote">导出为文件。导入时将合并到当前数据中；密码、Cookie 与历史记录不会随文件迁移。</p>
       </div>
-      <button id="import">Import</button>
-      <button id="export">Export</button>
+      <button id="import" data-i18n="importBtn">导入</button>
+      <button id="export" data-i18n="exportBtn">导出</button>
     </div>
   </section>
   </section>
 
   <section class="pane" id="pane-experimental" role="tabpanel" aria-labelledby="tab-experimental" hidden>
   <section class="card">
-    <div class="row"><div><p class="note">These work, but may change or break. Tell us what you find.</p></div></div>
+    <div class="row"><div><p class="note" data-i18n="expNote">这些功能已可正常使用，但未来仍可能调整或出现异常。欢迎向我们反馈问题。</p></div></div>
     <div class="row">
       <div>
-        Let agents use {{short_name}}
-        <p class="note">AI tools you run on this Mac, such as Claude Code, can browse in spaces inside {{short_name}}. Set them up under Agents once this is on.</p>
+        <span data-i18n="agentsEnable">允许智能体使用 {{short_name}}</span>
+        <p class="note" data-i18n="agentsEnableNote">允许你在本机运行的 AI 工具（如 Claude Code）在 {{short_name}} 的空间中浏览网页。开启后可在“智能体”标签页中进行配置。</p>
       </div>
-      <label class="switch"><input type="checkbox" data-setting="agents" aria-label="Let agents use {{short_name}}"><span></span></label>
+      <label class="switch"><input type="checkbox" data-setting="agents" data-i18n-aria="agentsEnable" aria-label="允许智能体使用 {{short_name}}"><span></span></label>
     </div>
   </section>
   </section>

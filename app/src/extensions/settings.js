@@ -3,11 +3,160 @@
 // extension page can ask Chromium for it.
 const element = (id) => document.getElementById(id);
 const CHOICE_LABELS = {
-  today_archive_hours: (hours) => (hours < 48 ? `${hours} hours` : `${hours / 24} days`),
-  tab_sleep_minutes: (minutes) => (minutes < 120 ? `${minutes} minutes` : `${minutes / 60} hours`),
-  space_sleep_minutes: (minutes) => (minutes < 60 ? `${minutes} minutes` : `${minutes / 60} hour`),
+  today_archive_hours: (hours) => (hours < 48
+    ? orbit.t(`${hours} 小时`, `${hours} hours`)
+    : orbit.t(`${hours / 24} 天`, `${hours / 24} days`)),
+  tab_sleep_minutes: (minutes) => (minutes < 120
+    ? orbit.t(`${minutes} 分钟`, `${minutes} minutes`)
+    : orbit.t(`${minutes / 60} 小时`, `${minutes / 60} hours`)),
+  space_sleep_minutes: (minutes) => (minutes < 60
+    ? orbit.t(`${minutes} 分钟`, `${minutes} minutes`)
+    : orbit.t(`${minutes / 60} 小时`, `${minutes / 60} hour`)),
 };
 let current;
+let lastPayload;
+
+const I18N = {
+  title: ['设置', 'Settings'],
+  tabGeneral: ['常规', 'General'],
+  tabSearch: ['搜索', 'Search'],
+  tabTabs: ['标签页', 'Tabs'],
+  tabLinks: ['链接', 'Links'],
+  tabPrivacy: ['隐私', 'Privacy'],
+  tabAgents: ['智能体', 'Agents'],
+  tabImport: ['导入', 'Import'],
+  tabData: ['数据', 'Data'],
+  tabExperimental: ['实验性功能', 'Experimental'],
+  uiLanguage: ['界面语言', 'Interface language'],
+  uiLanguageNote: ['立即生效，无需重启。', 'Takes effect immediately, no restart needed.'],
+  defaultBrowser: ['默认浏览器', 'Default browser'],
+  makeDefault: ['设为默认', 'Make Default'],
+  openAtLogin: ['登录时打开 {{short_name}}', 'Open {{short_name}} when you log in'],
+  openAtLoginNote: ['也可以在“系统设置 › 登录项”中更改。', 'You can also change this in System Settings, under Login Items.'],
+  downloadsDir: ['下载文件夹', 'Downloads folder'],
+  downloadsDirNote: ['。重启后生效。', '. Takes effect after a restart.'],
+  change: ['更改', 'Change'],
+  passwords: ['密码', 'Passwords'],
+  passwordsNote: ['管理你保存的登录凭据（查看、修改、删除或导入）。每个配置文件相互独立：此处将打开当前前置空间的密码列表。', 'The sign-ins you chose to save, to look at, change, delete or import. Each profile keeps its own: this opens the list of the Space in front.'],
+  open: ['打开', 'Open'],
+  languages: ['网页语言', 'Languages'],
+  languagesNote: ['用于网站显示与拼写检查，按优先级排列，例如 zh-CN, en-US。重启后生效。', 'For websites and spell check, in order, like en-US, sv-SE. Takes effect after a restart.'],
+  translating: ['网页翻译', 'Translating pages'],
+  translatingNote: ['{{short_name}} 未内置翻译功能。推荐使用“沉浸式翻译”翻译整页；Google 翻译扩展仅支持划词翻译。', "{{short_name}} has no translator of its own. Immersive Translate does whole pages. Google Translate's extension only does selected text."],
+  getImmersive: ['获取沉浸式翻译', 'Get Immersive Translate'],
+  appIconTitle: ['应用图标', 'App icon'],
+  appIconNote: ['{{short_name}} 运行期间在程序坞中显示所选图标；“访达”中以及退出后的程序坞仍显示第一个图标。', 'On the Dock while {{short_name}} is open. Finder, and the Dock once you quit, show the first one.'],
+  searchEngine: ['搜索引擎', 'Search engine'],
+  customEngine: ['自定义引擎', 'Custom engine'],
+  customEngineNote: ['输入搜索网址，并用 %s 代替搜索词。', 'Its address, with %s where the search goes.'],
+  customNamePh: ['名称', 'Name'],
+  customNameAria: ['自定义引擎名称', 'Custom engine name'],
+  save: ['保存', 'Save'],
+  suggestions: ['搜索建议', 'Search suggestions'],
+  suggestionsNote: ['将命令栏中输入的内容发送至搜索引擎以获取建议。网址与关键词搜索不会被发送。', 'Sends what you type in the command bar to your search engine. Addresses and keyword searches are never sent.'],
+  keywords: ['关键词搜索', 'Keyword searches'],
+  keywordsNote: ['输入关键词、空格及搜索内容即可直达，例如“gh rust”将在 GitHub 搜索。', 'Type the keyword, a space, then what to look for: "gh rust" searches GitHub.'],
+  kwWordAria: ['关键词', 'Keyword'],
+  kwNameAria: ['关键词搜索名称', 'Keyword search name'],
+  kwTemplateAria: ['关键词搜索网址', 'Keyword search address'],
+  add: ['添加', 'Add'],
+  todayArchive: ['自动归档“今日”标签页', 'Archive Today tabs after'],
+  tabSleep: ['闲置标签页休眠时间', 'Put idle tabs to sleep after'],
+  spaceSleep: ['闲置空间休眠时间', 'Put a Space to sleep after'],
+  spaceSleepNote: ['离开某个空间且其中没有智能体工作时，空间内的标签页将在该时间后休眠。正在播放音频、通话中、有未提交输入或来自开启通知网站的标签页会保持唤醒。', 'Once you have left a Space and no agent is at work in it, its tabs sleep after this long. Tabs playing sound, in a call, with typed text or from sites that notify stay awake.'],
+  pip: ['画中画', 'Picture in Picture'],
+  pipNote: ['离开正在播放视频的标签页时自动悬浮播放，切回标签页时自动恢复。', 'A video you are watching floats above your other windows when you leave its tab, and goes back in when you return.'],
+  pipAria: ['离开标签页时启用画中画', 'Picture in Picture when leaving a tab'],
+  routeInApp: ['自动路由页内新标签页链接', 'Auto-route in-app new-tab links'],
+  routeInAppNote: ['在网页中点击并在新标签页打开的链接，也会自动路由到匹配的空间。', 'Links clicked inside a page that open in a new tab also route to their matching Space.'],
+  routes: ['指定网站的打开空间', 'Spaces for sites'],
+  routesNote: ['来自“邮件”、Slack 等其他应用的链接默认在当前空间打开。添加于此的网站将在指定空间打开：例如 github.com 匹配整个 GitHub，github.com/acme 仅匹配该路径。', 'A link from Mail, Slack or anywhere else opens in the space you are in. A site listed here opens in its own space instead: github.com takes all of GitHub, github.com/acme only what is under it.'],
+  routeSiteAria: ['网站', 'Site'],
+  routeSpaceAria: ['空间', 'Space'],
+  privacyScope: ['以下两个开关仅作用于主配置。拥有独立配置的空间会保留各自的 Cookie 规则，且不发送“请勿跟踪”请求。', 'The two switches below only reach the Main profile. A Space with its own profile keeps its own cookie rules and sends no Do Not Track.'],
+  block3p: ['阻止第三方 Cookie', 'Block third-party cookies'],
+  block3pNote: ['开启后可能导致部分网站登录或嵌入式服务无法正常使用。', 'Some sign-ins and embedded services stop working with this on.'],
+  dnt: ['发送“请勿跟踪”请求', 'Send Do Not Track'],
+  dntNote: ['向网站请求不要跟踪你的浏览行为，但网站可自行决定是否遵守。', 'Asks websites not to track you. They are free to ignore it.'],
+  adblock: ['拦截广告与跟踪器', 'Block ads and trackers'],
+  adblockNote: ['在 Chromium IO 线程中过滤已知广告与跟踪器请求。始终跳过 localhost、扩展与内置页面，并可按空间单独开关。', "Filters known ad and tracker requests on Chromium's IO thread. Always bypasses localhost, extensions, and internal pages; can be toggled per Space."],
+  adblockAllowlist: ['已在以下网站暂停拦截', 'Paused on these sites'],
+  usageCounts: ['发送匿名用量统计', 'Send anonymous usage counts'],
+  usageCountsNote: ['安装时发送一次，此后每天至多一次：仅包含 {{short_name}} 与 macOS 版本号以及处理器类型。不保留 ID 或 IP 地址，不包含任何访问记录。崩溃报告始终单独征求同意。', "Once when installed and at most once a day: only {{short_name}}'s and macOS's versions and the kind of processor. No ID, no IP address kept, nothing about the sites you visit. Crash reports are always asked about separately. "],
+  usageDetails: ['查看发送内容详情', "Exactly what's sent"],
+  phishing: ['钓鱼与恶意软件防护', 'Phishing and malware'],
+  phishingNote: ['{{short_name}} 不使用 Google 安全浏览检查网页（需专用 API 密钥），因此不会弹出危险网站警告。uBlock Origin Lite 可拦截许多已知恶意网站，在“系统设置”中配置 Quad9 等过滤型 DNS 也有助于防护。', '{{short_name}} does not check pages against Google Safe Browsing: that needs an API key it does not have, so nothing warns you about a dangerous site. uBlock Origin Lite blocks many known bad sites. A filtering DNS such as Quad9, set in System Settings, helps too.'],
+  getUblock: ['获取 uBlock Origin Lite', 'Get uBlock Origin Lite'],
+  sitePermissions: ['网站权限', 'Site permissions'],
+  agentsIntro: ['智能体指你在本机运行的 AI 工具（如 Claude Code）。{{short_name}} 本身不含任何 AI，也不会向任何地方上传数据；智能体读取的内容仅发送至你所用的智能体工具。智能体可在 {{short_name}} 窗口中新建空间（或在现有空间中工作）进行浏览，你可以随时查看其操作并接管。如需彻底停用，请在“实验性功能”中关闭。', 'An agent is an AI tool you run on this Mac, such as Claude Code. {{short_name}} has no AI of its own and sends nothing anywhere: what an agent reads goes wherever that agent sends it. An agent creates a space in your {{short_name}} window (or works in your existing spaces) and browses there. You can see what it does and take over at any time. To stop agents altogether, turn them off under Experimental.'],
+  connectAgent: ['连接智能体', 'Connect an agent'],
+  agentKindAria: ['连接方式', 'In which form'],
+  agentOptConfig: ['MCP 配置', 'MCP config'],
+  copy: ['复制', 'Copy'],
+  cliTool: ['命令行工具', 'Command-line tool'],
+  agentsQuiet: ['在后台静默运行智能体', 'Run agents silently in the background'],
+  agentsQuietNote: ['智能体工作时绝不切换你当前所在的空间或标签页，也不会将窗口前置。当智能体需要你介入时，Sedna 会高亮工具栏指示器并允许其向你发送通知。', 'Never switch your active space or tab, or bring windows in front while an agent works. When an agent needs you, Sedna highlights the toolbar indicator and lets the agent notify you.'],
+  agentSpacesTitle: ['智能体可使用的空间', 'Spaces agents can use'],
+  agentSpacesNote: ['默认情况下，智能体会在你的主配置（保持你当前的登录状态）中打开页面，除非其主动请求独立或临时会话，或切换到 Agents 空间。启用“智能体”期间，所有空间均对智能体开放。', 'By default, agents open in your Main profile—signed in as you are—unless an agent requests an isolated or ephemeral session or switches to the Agents space. While Agents is enabled, all of your Spaces are open to agents.'],
+  importSourceTitle: ['来源浏览器', 'Source browsers'],
+  rescan: ['重新扫描', 'Rescan'],
+  pickFolder: ['选择文件夹…', 'Choose Folder…'],
+  importScanning: ['正在查找此 Mac 上的浏览器…', 'Looking for browsers on this Mac…'],
+  importSafariIntro: ['Safari 浏览器会保护其数据隐私，请先从 Safari 导出 .zip 文件：', 'Safari keeps its data private. Export a .zip from Safari first:'],
+  importSafariS1a: ['打开 ', 'Open '],
+  importSafariS1b: ['文件', 'File'],
+  importSafariS1c: ['将浏览数据导出到文件…', 'Export Browsing Data to File…'],
+  importSafariS2a: ['保存生成的 ', 'Save the '],
+  importSafariS2b: [' 文件，然后在下方选择', ' file, then choose it below'],
+  importSafariChoose: ['选择 .zip 文件…', 'Choose .zip File…'],
+  whatToImport: ['导入内容', 'What to import'],
+  keychainBadge: ['钥匙串', 'Keychain'],
+  importCookies: ['登录状态（Cookie）', 'Login sessions (Cookies)'],
+  importCookiesNote: ['无需重新登录即可保持网站登录状态。macOS 会为每个来源浏览器请求一次钥匙串密码；数据仅在本地解密，绝不上传。', 'Stay signed in on websites immediately without restarting. macOS asks for your Keychain password once per source browser; decrypted locally and never uploaded.'],
+  importCookiesAria: ['导入登录状态与 Cookie', 'Import login sessions and cookies'],
+  importBookmarks: ['书签与固定标签页', 'Bookmarks & Pinned Tabs'],
+  importBookmarksNote: ['将作为折叠文件夹导入（或导入为 Arc 空间与个人收藏），自动跳过 Sedna 中已有的重复项。', 'Added as collapsed folders (or Arc Spaces & Favorites). Duplicates already in Sedna are skipped.'],
+  importBookmarksAria: ['导入书签', 'Import bookmarks'],
+  importHistory: ['浏览历史记录', 'Browsing history'],
+  importHistoryNote: ['导入后即可在命令栏（⌘T）中直接搜索。', 'Searchable right away in the Command Bar (⌘T).'],
+  importHistoryAria: ['导入浏览历史记录', 'Import browsing history'],
+  importExtensions: ['扩展', 'Extensions'],
+  importExtensionsNote: ['自动安装对应的 Chrome 应用商店（MV3）扩展。', 'Installs matching Chrome Web Store (MV3) extensions.'],
+  importExtensionsAria: ['导入扩展', 'Import extensions'],
+  importPasswordsNote: ['请从原浏览器将密码导出为 CSV 文件，再在 Sedna 的密码管理器中导入。', "Export passwords as CSV from your other browser and import them in Sedna's Passwords manager."],
+  openPasswords: ['打开密码管理…', 'Open Passwords…'],
+  importDestTitle: ['导入到 Sedna 中的位置', 'Destination in Sedna'],
+  importPlacement: ['将导入的数据放入', 'Put imported data in'],
+  importPlacementNote: ['Arc 空间会保留其原有布局，其他浏览器将遵循此选择。', 'Arc spaces keep their own layout. Other browsers follow this choice.'],
+  openImportedSpace: ['打开已导入的空间', 'Open Imported Space'],
+  importRunBtn: ['导入数据', 'Import Data'],
+  clearTitle: ['清除浏览数据', 'Clear browsing data'],
+  clearFrom: ['时间范围', 'From'],
+  range1h: ['过去 1 小时', 'The last hour'],
+  range24h: ['过去 24 小时', 'The last day'],
+  range7d: ['过去 7 天', 'The last week'],
+  range4w: ['过去 4 周', 'The last four weeks'],
+  rangeAll: ['全部时间', 'All time'],
+  clearHistory: ['历史记录', 'History'],
+  clearHistoryNote: ['同时清除从 Arc 导入的历史及下载列表；本次启动前的下载记录仅在选择“全部时间”时清除。', 'Also what came from Arc, and the Downloads list. Downloads from before this launch only go with All time.'],
+  clearHistoryAria: ['清除历史记录', 'Clear history'],
+  clearCookiesAria: ['清除 Cookie', 'Clear cookies'],
+  clearSiteData: ['网站数据', 'Site data'],
+  clearSiteDataNote: ['本地存储、数据库与 Service Worker。', 'Local storage, databases and service workers.'],
+  clearSiteDataAria: ['清除网站数据', 'Clear site data'],
+  clearCache: ['缓存', 'Cache'],
+  clearCacheAria: ['清除缓存', 'Clear cache'],
+  clearNote: ['清除 Cookie 会使你退出各网站登录。此操作仅清除主配置：拥有独立配置的空间会保留其数据。', 'Clearing cookies signs you out of websites. This clears the Main profile only: Spaces with their own profile keep their data.'],
+  clearBtn: ['清除数据', 'Clear Data'],
+  moveMacTitle: ['迁移至另一台 Mac', 'Move to another Mac'],
+  moveMacItem: ['空间、固定标签页与设置', 'Spaces, pins and settings'],
+  moveMacNote: ['导出为文件。导入时将合并到当前数据中；密码、Cookie 与历史记录不会随文件迁移。', 'As a file. Importing adds to what is here. Passwords, cookies and history do not come along.'],
+  importBtn: ['导入', 'Import'],
+  exportBtn: ['导出', 'Export'],
+  expNote: ['这些功能已可正常使用，但未来仍可能调整或出现异常。欢迎向我们反馈问题。', 'These work, but may change or break. Tell us what you find.'],
+  agentsEnable: ['允许智能体使用 {{short_name}}', 'Let agents use {{short_name}}'],
+  agentsEnableNote: ['允许你在本机运行的 AI 工具（如 Claude Code）在 {{short_name}} 的空间中浏览网页。开启后可在“智能体”标签页中进行配置。', 'AI tools you run on this Mac, such as Claude Code, can browse in spaces inside {{short_name}}. Set them up under Agents once this is on.'],
+};
 
 const set = (key, value) => orbit.send('set', { key, value });
 
@@ -25,7 +174,7 @@ const fill = (field, value) => {
 const showEngines = (settings, engines) => {
   const custom = settings.custom_engine_template;
   const names = engines.map(({ id, name }) => option(id, name));
-  if (custom) names.push(option('custom', settings.custom_engine_name || 'Custom'));
+  if (custom) names.push(option('custom', settings.custom_engine_name || orbit.t('自定义', 'Custom')));
   element('engine').replaceChildren(...names);
   element('engine').value = settings.search_engine;
   fill(element('custom-name'), settings.custom_engine_name);
@@ -35,7 +184,7 @@ const showEngines = (settings, engines) => {
 const showKeywords = ({ keywords }) => {
   element('keywords').replaceChildren(...keywords.map((keyword, index) => {
     const row = orbit.node('p', 'note', `${keyword.keyword}: ${keyword.name} `);
-    const remove = orbit.node('button', '', 'Remove');
+    const remove = orbit.node('button', '', orbit.t('移除', 'Remove'));
     remove.onclick = () => set('keywords', keywords.filter((_, other) => other !== index));
     row.append(remove);
     return row;
@@ -46,7 +195,7 @@ const showAdblockAllowlist = ({ adblock_allowlist: allowlist = [] }) => {
   element('adblock-allowlist-row').hidden = allowlist.length === 0;
   element('adblock-allowlist').replaceChildren(...allowlist.map((host) => {
     const row = orbit.node('p', 'note', `${host} `);
-    const remove = orbit.node('button', '', 'Remove');
+    const remove = orbit.node('button', '', orbit.t('移除', 'Remove'));
     remove.onclick = () => set('adblock_allowlist', allowlist.filter((other) => other !== host));
     row.append(remove);
     return row;
@@ -55,11 +204,12 @@ const showAdblockAllowlist = ({ adblock_allowlist: allowlist = [] }) => {
 
 // Links from other apps: which site opens in which space.
 const showRoutes = ({ link_routes: routes }, spaces) => {
-  const names = new Map(spaces.map(({ id, name }) => [id, name || 'Untitled']));
+  const untitled = orbit.t('未命名空间', 'Untitled');
+  const names = new Map(spaces.map(({ id, name }) => [id, name || untitled]));
   element('routes').replaceChildren(...routes.map((route, index) => {
-    const space = names.get(route.space) ?? 'a space that is gone';
+    const space = names.get(route.space) ?? orbit.t('已删除的空间', 'a space that is gone');
     const row = orbit.node('p', 'note', `${route.site}: ${space} `);
-    const remove = orbit.node('button', '', 'Remove');
+    const remove = orbit.node('button', '', orbit.t('移除', 'Remove'));
     remove.onclick = () => set('link_routes', routes.filter((_, other) => other !== index));
     row.append(remove);
     return row;
@@ -73,11 +223,20 @@ const showRoutes = ({ link_routes: routes }, spaces) => {
 const showChoices = (settings, choices) => {
   for (const select of document.querySelectorAll('[data-choice]')) {
     const key = select.dataset.choice;
-    const list = [option('', 'Never')];
+    const list = [option('', orbit.t('从不', 'Never'))];
     for (const value of choices[key]) list.push(option(value, CHOICE_LABELS[key](value)));
     select.replaceChildren(...list);
     select.value = settings[key] ?? '';
   }
+};
+
+const showUiLanguages = (settings, choices) => {
+  const list = choices?.uiLanguages?.length
+    ? choices.uiLanguages
+    : [{ id: 'zh-CN', name: '简体中文' }, { id: 'en', name: 'English' }];
+  const select = element('ui-language');
+  select.replaceChildren(...list.map(({ id, name }) => option(id, name)));
+  select.value = settings.ui_language || orbit.lang();
 };
 
 // The app's icon: one button for each, the chosen one marked.
@@ -100,8 +259,9 @@ const showSites = (sites) => {
   element('sites').replaceChildren(...sites.map(({ host, kind, permission, allowed }) => {
     const row = orbit.node('div', 'row');
     const about = orbit.node('div', '', host);
-    about.append(orbit.node('p', 'note', `${permission}: ${allowed ? 'allowed' : 'blocked'}`));
-    const forget = orbit.node('button', '', 'Forget');
+    const statusText = allowed ? orbit.t('已允许', 'allowed') : orbit.t('已阻止', 'blocked');
+    about.append(orbit.node('p', 'note', `${permission}: ${statusText}`));
+    const forget = orbit.node('button', '', orbit.t('清除记录', 'Forget'));
     forget.onclick = () => orbit.send('site-forget', { host, kind });
     row.append(about, forget);
     return row;
@@ -114,7 +274,10 @@ const showSites = (sites) => {
 // the form nearly every agent reads; two have a command that writes it.
 const AGENT_SETUPS = {
   config: {
-    how: 'The standard form: Cursor, Claude Desktop, VS Code, Windsurf and most other agents take this in their MCP settings or config file. If there are servers there already, add sedna beside them.',
+    how: () => orbit.t(
+      '通用格式：Cursor、Claude Desktop、VS Code、Windsurf 等大多数智能体均在 MCP 设置或配置文件中使用此格式。若已有其他服务器，请将 sedna 并列加入。',
+      'The standard form: Cursor, Claude Desktop, VS Code, Windsurf and most other agents take this in their MCP settings or config file. If there are servers there already, add sedna beside them.'
+    ),
     text: (tool) => `{
   "mcpServers": {
     "sedna": {
@@ -125,18 +288,18 @@ const AGENT_SETUPS = {
 }`,
   },
   claude: {
-    how: 'Run this once in Terminal.',
+    how: () => orbit.t('在“终端”中运行一次以下命令。', 'Run this once in Terminal.'),
     text: (tool) => `claude mcp add sedna -- "${tool}" mcp`,
   },
   codex: {
-    how: 'Run this once in Terminal.',
+    how: () => orbit.t('在“终端”中运行一次以下命令。', 'Run this once in Terminal.'),
     text: (tool) => `codex mcp add sedna -- "${tool}" mcp`,
   },
 };
 let agentTool;
 const showAgentSetup = () => {
   const setup = AGENT_SETUPS[element('agent-kind').value] ?? AGENT_SETUPS.config;
-  element('agent-how').textContent = setup.how;
+  element('agent-how').textContent = setup.how();
   element('agent-command').textContent = agentTool ? setup.text(agentTool) : '';
 };
 // The Agents tab is there only while Agents is enabled.
@@ -148,22 +311,61 @@ const showAgents = ({ agents: on }, spaces, tool, cli) => {
   const cliStatus = element('agent-cli-status');
   const cliAction = element('agent-cli-action');
   if (cli?.installed) {
-    const pathNote = cli.inPath ? ' (in PATH)' : ' (directory not in PATH)';
-    cliStatus.textContent = `Installed at ${cli.linkPath}${pathNote}`;
-    cliAction.textContent = 'Uninstall';
+    const pathNote = cli.inPath
+      ? orbit.t('（已在 PATH 中）', ' (in PATH)')
+      : orbit.t('（所在目录不在 PATH 中）', ' (directory not in PATH)');
+    cliStatus.textContent = orbit.t(`已安装于 ${cli.linkPath}${pathNote}`, `Installed at ${cli.linkPath}${pathNote}`);
+    cliAction.textContent = orbit.t('卸载', 'Uninstall');
     cliAction.onclick = () => orbit.send('agent-cli-uninstall');
   } else {
     cliStatus.textContent = cli?.linkPath
-      ? `Not installed (will link ${cli.linkPath})`
-      : 'Not installed in PATH.';
-    cliAction.textContent = 'Install CLI';
+      ? orbit.t(`未安装（将链接至 ${cli.linkPath}）`, `Not installed (will link ${cli.linkPath})`)
+      : orbit.t('未在 PATH 中安装。', 'Not installed in PATH.');
+    cliAction.textContent = orbit.t('安装命令行工具', 'Install CLI');
     cliAction.onclick = () => orbit.send('agent-cli-install');
   }
   element('agent-spaces').replaceChildren(...spaces.map(({ name }) => {
     const row = orbit.node('div', 'row');
-    row.append(orbit.node('div', '', name || 'Untitled'), orbit.node('span', 'note', 'Allowed'));
+    row.append(
+      orbit.node('div', '', name || orbit.t('未命名空间', 'Untitled')),
+      orbit.node('span', 'note', orbit.t('已允许', 'Allowed')),
+    );
     return row;
   }));
+};
+
+const renderSettings = (message) => {
+  const { settings, choices, defaultBrowser, openAtLogin, savesPasswords, usageCounts, error, sites, spaces, agentSpaces, agentTool: tool, agentCli } = message;
+  const messageEl = element('error');
+  messageEl.hidden = !error;
+  messageEl.textContent = error ?? '';
+  if (!settings) return;
+  current = settings;
+  showUiLanguages(settings, choices);
+  showEngines(settings, choices.engines);
+  showKeywords(settings);
+  showAdblockAllowlist(settings);
+  showRoutes(settings, spaces ?? []);
+  updateImportSpaces(spaces ?? []);
+  showChoices(settings, choices);
+  showIcons(settings, choices.app_icons);
+  showSites(sites ?? []);
+  showAgents(settings, agentSpaces ?? [], tool, agentCli);
+  for (const toggle of document.querySelectorAll('[data-setting]')) {
+    toggle.checked = settings[toggle.dataset.setting];
+  }
+  fill(element('languages'), settings.languages.join(', '));
+  element('downloads-dir').textContent = settings.downloads_dir ?? '~/Downloads';
+  element('default-note').textContent = defaultBrowser
+    ? orbit.t('{{short_name}} 已设为默认浏览器。', '{{short_name}} is your default browser.')
+    : orbit.t('来自其他应用的链接目前会在其他浏览器中打开。', 'Links from other apps open somewhere else.');
+  element('default-browser').disabled = defaultBrowser;
+  element('passwords-row').hidden = !savesPasswords;
+  element('import-passwords-hint').hidden = !savesPasswords;
+  // Only an official release can send them; elsewhere there is nothing to turn on.
+  element('usage-row').hidden = !usageCounts;
+  // Asked of macOS each time, since System Settings can change it too.
+  element('open-at-login').checked = openAtLogin;
 };
 
 orbit.listen((message) => {
@@ -180,42 +382,15 @@ orbit.listen((message) => {
     handleSafariMessage(message.safari);
     return;
   }
-  const { settings, choices, defaultBrowser, openAtLogin, savesPasswords, usageCounts, error, sites, spaces, agentSpaces, agentTool: tool, agentCli } = message;
   // Word of the spaces alone: one was added, renamed or removed.
-  if (!settings && spaces) {
-    if (current) showRoutes(current, spaces);
-    updateImportSpaces(spaces);
+  if (!message.settings && message.spaces) {
+    if (lastPayload) lastPayload.spaces = message.spaces;
+    if (current) showRoutes(current, message.spaces);
+    updateImportSpaces(message.spaces);
     return;
   }
-  const messageEl = element('error');
-  messageEl.hidden = !error;
-  messageEl.textContent = error ?? '';
-  if (!settings) return;
-  current = settings;
-  showEngines(settings, choices.engines);
-  showKeywords(settings);
-  showAdblockAllowlist(settings);
-  showRoutes(settings, spaces ?? []);
-  updateImportSpaces(spaces ?? []);
-  showChoices(settings, choices);
-  showIcons(settings, choices.app_icons);
-  showSites(sites ?? []);
-  showAgents(settings, agentSpaces ?? [], tool, agentCli);
-  for (const toggle of document.querySelectorAll('[data-setting]')) {
-    toggle.checked = settings[toggle.dataset.setting];
-  }
-  fill(element('languages'), settings.languages.join(', '));
-  element('downloads-dir').textContent = settings.downloads_dir ?? '~/Downloads';
-  element('default-note').textContent = defaultBrowser
-    ? '{{short_name}} is your default browser.'
-    : 'Links from other apps open somewhere else.';
-  element('default-browser').disabled = defaultBrowser;
-  element('passwords-row').hidden = !savesPasswords;
-  element('import-passwords-hint').hidden = !savesPasswords;
-  // Only an official release can send them; elsewhere there is nothing to turn on.
-  element('usage-row').hidden = !usageCounts;
-  // Asked of macOS each time, since System Settings can change it too.
-  element('open-at-login').checked = openAtLogin;
+  lastPayload = message;
+  renderSettings(message);
 });
 
 for (const toggle of document.querySelectorAll('[data-setting]')) {
@@ -224,6 +399,11 @@ for (const toggle of document.querySelectorAll('[data-setting]')) {
 for (const select of document.querySelectorAll('[data-choice]')) {
   select.onchange = () => set(select.dataset.choice, select.value ? Number(select.value) : null);
 }
+element('ui-language').onchange = () => {
+  const value = element('ui-language').value;
+  set('ui_language', value);
+  orbit.setLang(value);
+};
 element('engine').onchange = () => set('search_engine', element('engine').value);
 element('custom-save').onclick = () => set('custom_engine', {
   name: element('custom-name').value,
@@ -253,8 +433,8 @@ element('open-at-login').onchange = () => {
 element('agent-kind').onchange = showAgentSetup;
 element('agent-copy').onclick = async () => {
   await navigator.clipboard.writeText(element('agent-command').textContent);
-  element('agent-copy').textContent = 'Copied';
-  setTimeout(() => { element('agent-copy').textContent = 'Copy'; }, 1500);
+  element('agent-copy').textContent = orbit.t('已复制', 'Copied');
+  setTimeout(() => { element('agent-copy').textContent = orbit.t('复制', 'Copy'); }, 1500);
 };
 element('default-browser').onclick = () => orbit.send('default-browser');
 element('downloads-pick').onclick = () => orbit.send('pick-downloads');
@@ -279,19 +459,24 @@ const whatToClear = () => {
   };
 };
 
-orbit.confirmed(element('clear'), 'Really clear?', async () => {
-  const hours = Number(element('clear-range').value);
-  const since = hours ? Date.now() - hours * 3600000 : 0;
-  const note = element('clear-note');
-  try {
-    await chrome.browsingData.remove({ since }, whatToClear());
-    note.textContent = 'Cleared from the Main profile.';
-    if (whatToClear().history) orbit.send('history-cleared', { hours });
-    orbit.send('history-changed');
-  } catch (error) {
-    note.textContent = `Could not clear: ${error.message}`;
-  }
-});
+const bindClearConfirm = () => {
+  const btn = element('clear');
+  if (btn.classList.contains('armed')) return;
+  orbit.confirmed(btn, orbit.t('确定清除？', 'Really clear?'), async () => {
+    const hours = Number(element('clear-range').value);
+    const since = hours ? Date.now() - hours * 3600000 : 0;
+    const note = element('clear-note');
+    try {
+      await chrome.browsingData.remove({ since }, whatToClear());
+      note.textContent = orbit.t('已从主配置中清除。', 'Cleared from the Main profile.');
+      if (whatToClear().history) orbit.send('history-cleared', { hours });
+      orbit.send('history-changed');
+    } catch (error) {
+      note.textContent = orbit.t(`清除失败：${error.message}`, `Could not clear: ${error.message}`);
+    }
+  });
+};
+bindClearConfirm();
 
 // ---------------------------------------------------------------------------
 // Import from another browser (Settings › Import tab)
@@ -306,17 +491,17 @@ let importShowMore = false;
 let importSafariOpen = false;
 let importCreatedSpaceId = null;
 
-const importPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const importPlural = (n, zhUnit, one, many) => orbit.t(`${n} ${zhUnit}`, `${n} ${n === 1 ? one : many}`);
 const isPngDataUrl = (icon) => typeof icon === 'string' && icon.startsWith('data:image/png;base64,');
 
 const describeSource = (source) => {
   const parts = [];
-  if (source.spaces > 0) parts.push(importPlural(source.spaces, 'space', 'spaces'));
-  if (source.bookmarks > 0) parts.push(importPlural(source.bookmarks, 'bookmark', 'bookmarks'));
-  if (source.history) parts.push('history');
-  if (source.cookies) parts.push('cookies');
-  if (source.extensions > 0) parts.push(importPlural(source.extensions, 'ext', 'ext'));
-  return parts.join(' · ') || 'No data found';
+  if (source.spaces > 0) parts.push(importPlural(source.spaces, '个空间', 'space', 'spaces'));
+  if (source.bookmarks > 0) parts.push(importPlural(source.bookmarks, '条书签', 'bookmark', 'bookmarks'));
+  if (source.history) parts.push(orbit.t('历史记录', 'history'));
+  if (source.cookies) parts.push('Cookie');
+  if (source.extensions > 0) parts.push(importPlural(source.extensions, '个扩展', 'ext', 'ext'));
+  return parts.join(' · ') || orbit.t('未发现数据', 'No data found');
 };
 
 const updateImportSpaces = (spaces) => {
@@ -324,11 +509,12 @@ const updateImportSpaces = (spaces) => {
   if (!select) return;
   const previous = select.value;
   const options = [
-    option('current', 'Current Space'),
-    option('new-space', 'New Space per profile (isolated sign-ins)'),
+    option('current', orbit.t('当前空间', 'Current Space')),
+    option('new-space', orbit.t('为每个配置新建空间（独立登录状态）', 'New Space per profile (isolated sign-ins)')),
   ];
+  const untitled = orbit.t('未命名空间', 'Untitled');
   for (const { id, name } of spaces) {
-    options.push(option(`space:${id}`, `Existing Space: ${name || 'Untitled'}`));
+    options.push(option(`space:${id}`, orbit.t(`现有空间：${name || untitled}`, `Existing Space: ${name || untitled}`)));
   }
   select.replaceChildren(...options);
   if ([...select.options].some((o) => o.value === previous)) {
@@ -342,8 +528,11 @@ const updateImportButton = () => {
   const count = importSelected.size;
   element('import-run-btn').disabled = importRunning || count === 0 || !anyType;
   element('import-selection-note').textContent = count > 0
-    ? `${importPlural(count, 'profile', 'profiles')} selected. Your original browser is never modified.`
-    : 'Your original browser is never modified.';
+    ? orbit.t(
+        `已选择 ${count} 个配置。原浏览器数据不会被修改。`,
+        `${importPlural(count, '个配置', 'profile', 'profiles')} selected. Your original browser is never modified.`,
+      )
+    : orbit.t('原浏览器数据不会被修改。', 'Your original browser is never modified.');
 };
 
 const renderImportSources = () => {
@@ -373,7 +562,7 @@ const renderImportSources = () => {
 
   const container = element('import-sources');
   if (visible.length === 0) {
-    container.replaceChildren(orbit.node('div', 'row', 'No other browsers were found on this Mac.'));
+    container.replaceChildren(orbit.node('div', 'row', orbit.t('未在此 Mac 上找到其他浏览器。', 'No other browsers were found on this Mac.')));
     element('import-more-row').hidden = true;
     updateImportButton();
     return;
@@ -392,7 +581,7 @@ const renderImportSources = () => {
     }
     head.append(orbit.node('span', 'import-browser-name', group.name));
     if (group.guided) {
-      const btn = orbit.node('button', '', importSafariOpen ? 'Hide Guide' : 'Import .zip…');
+      const btn = orbit.node('button', '', importSafariOpen ? orbit.t('收起引导', 'Hide Guide') : orbit.t('导入 .zip…', 'Import .zip…'));
       btn.type = 'button';
       btn.onclick = () => {
         importSafariOpen = !importSafariOpen;
@@ -404,18 +593,18 @@ const renderImportSources = () => {
       return wrap;
     }
     if (group.profiles.some((p) => p.permissionDenied)) {
-      head.append(orbit.node('span', 'badge', 'Permission needed'));
-      const btn = orbit.node('button', '', 'Open Privacy Settings…');
+      head.append(orbit.node('span', 'badge', orbit.t('需要权限', 'Permission needed')));
+      const btn = orbit.node('button', '', orbit.t('打开隐私设置…', 'Open Privacy Settings…'));
       btn.type = 'button';
       btn.onclick = () => orbit.send('import-open-privacy');
       head.append(btn);
       wrap.append(head);
       const hint = orbit.node('div', 'import-profile-list');
-      hint.append(orbit.node('p', 'note', 'macOS blocked reading this browser\'s data. Grant Full Disk Access to Sedna in System Settings, then click Rescan.'));
+      hint.append(orbit.node('p', 'note', orbit.t('macOS 阻止了读取该浏览器的数据。请在“系统设置”中为 Sedna 授予“完全磁盘访问权限”，然后点击“重新扫描”。', "macOS blocked reading this browser's data. Grant Full Disk Access to Sedna in System Settings, then click Rescan.")));
       wrap.append(hint);
       return wrap;
     }
-    head.append(orbit.node('span', 'import-browser-meta', importPlural(group.profiles.length, 'profile', 'profiles')));
+    head.append(orbit.node('span', 'import-browser-meta', importPlural(group.profiles.length, '个配置', 'profile', 'profiles')));
     wrap.append(head);
 
     const list = orbit.node('div', 'import-profile-list');
@@ -446,8 +635,11 @@ const renderImportSources = () => {
   if (extra.length > 0 && primary.length > 0) {
     moreRow.hidden = false;
     element('import-more-toggle').textContent = importShowMore
-      ? 'Show fewer browsers'
-      : `Show ${extra.length} more ${extra.length === 1 ? 'browser' : 'browsers'} (${extra.map((g) => g.name).join(', ')})`;
+      ? orbit.t('收起其他浏览器', 'Show fewer browsers')
+      : orbit.t(
+          `显示另外 ${extra.length} 款浏览器（${extra.map((g) => g.name).join('、')}）`,
+          `Show ${extra.length} more ${extra.length === 1 ? 'browser' : 'browsers'} (${extra.map((g) => g.name).join(', ')})`,
+        );
   } else {
     moreRow.hidden = true;
   }
@@ -507,22 +699,22 @@ const handleImportMessage = (state) => {
   if (state.error) {
     const err = element('import-error');
     err.hidden = false;
-    err.textContent = `Import failed: ${state.error}`;
+    err.textContent = orbit.t(`导入失败：${state.error}`, `Import failed: ${state.error}`);
     return;
   }
   if (state.done) {
     const d = state.done;
     const parts = [];
-    if (d.cookies) parts.push(importPlural(d.cookies, 'cookie', 'cookies'));
-    if (d.spaces) parts.push(importPlural(d.spaces, 'space', 'spaces'));
-    if (d.bookmarks) parts.push(importPlural(d.bookmarks, 'bookmark', 'bookmarks'));
-    if (d.history) parts.push(importPlural(d.history, 'history visit', 'history visits'));
-    if (d.extensions) parts.push(importPlural(d.extensions, 'extension', 'extensions'));
+    if (d.cookies) parts.push(importPlural(d.cookies, '条 Cookie', 'cookie', 'cookies'));
+    if (d.spaces) parts.push(importPlural(d.spaces, '个空间', 'space', 'spaces'));
+    if (d.bookmarks) parts.push(importPlural(d.bookmarks, '条书签', 'bookmark', 'bookmarks'));
+    if (d.history) parts.push(importPlural(d.history, '条历史记录', 'history visit', 'history visits'));
+    if (d.extensions) parts.push(importPlural(d.extensions, '个扩展', 'extension', 'extensions'));
     const summary = element('import-summary');
     summary.hidden = false;
     summary.textContent = parts.length
-      ? `Imported ${parts.join(', ')}.`
-      : 'Nothing new was imported.';
+      ? orbit.t(`已导入 ${parts.join('、')}。`, `Imported ${parts.join(', ')}.`)
+      : orbit.t('没有可导入的新内容。', 'Nothing new was imported.');
     const warnings = d.warnings ?? [];
     element('import-warnings').hidden = warnings.length === 0;
     element('import-warnings').replaceChildren(...warnings.map((w) => orbit.node('li', '', w)));
@@ -537,18 +729,20 @@ const handleSafariMessage = (state) => {
   const btn = element('import-safari-choose');
   btn.disabled = Boolean(state.running);
   if (state.running) {
-    statusEl.textContent = state.step ?? 'Importing Safari export…';
+    statusEl.textContent = state.step ?? orbit.t('正在导入 Safari 导出文件…', 'Importing Safari export…');
     return;
   }
   if (state.error) {
-    statusEl.textContent = `Failed: ${state.error}`;
+    statusEl.textContent = orbit.t(`导入失败：${state.error}`, `Failed: ${state.error}`);
     return;
   }
   if (state.done) {
     const parts = [];
-    if (state.done.bookmarks) parts.push(importPlural(state.done.bookmarks, 'bookmark', 'bookmarks'));
-    if (state.done.history) parts.push(importPlural(state.done.history, 'history visit', 'history visits'));
-    statusEl.textContent = parts.length ? `Imported ${parts.join(', ')}.` : 'Nothing new in that file.';
+    if (state.done.bookmarks) parts.push(importPlural(state.done.bookmarks, '条书签', 'bookmark', 'bookmarks'));
+    if (state.done.history) parts.push(importPlural(state.done.history, '条历史记录', 'history visit', 'history visits'));
+    statusEl.textContent = parts.length
+      ? orbit.t(`已导入 ${parts.join('、')}。`, `Imported ${parts.join(', ')}.`)
+      : orbit.t('该文件中没有新内容。', 'Nothing new in that file.');
     const warnings = state.done.warnings ?? [];
     element('import-safari-warnings').hidden = warnings.length === 0;
     element('import-safari-warnings').replaceChildren(...warnings.map((w) => orbit.node('li', '', w)));
@@ -640,5 +834,13 @@ tabs.forEach((tab) => {
   };
 });
 showTab(wantedTab, false);
+
+orbit.onLang(() => {
+  orbit.applyI18n(I18N);
+  bindClearConfirm();
+  if (lastPayload) renderSettings(lastPayload);
+  if (importSources.length) renderImportSources();
+  else updateImportButton();
+});
 
 orbit.send('load');

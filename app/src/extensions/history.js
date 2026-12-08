@@ -12,13 +12,20 @@ let shown = [];
 let generation = 0;
 let timer;
 
+const I18N = {
+  title: ['历史记录', 'History'],
+  search: ['搜索历史记录', 'Search history'],
+  empty: ['暂无历史记录。', 'Nothing here.'],
+  more: ['显示更多', 'Show More'],
+};
+
 const dayName = (date) => {
   const today = new Date();
   const yesterday = new Date(today);
   yesterday.setDate(today.getDate() - 1);
-  if (date.toDateString() === today.toDateString()) return 'Today';
-  if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
-  return date.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+  if (date.toDateString() === today.toDateString()) return orbit.t('今天', 'Today');
+  if (date.toDateString() === yesterday.toDateString()) return orbit.t('昨天', 'Yesterday');
+  return date.toLocaleDateString(orbit.isZh() ? 'zh-CN' : 'en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
 };
 
 const host = (url) => {
@@ -31,13 +38,13 @@ const host = (url) => {
 
 const row = (item) => {
   const node = orbit.node('div', 'row');
-  const time = new Date(item.lastVisitTime).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  const time = new Date(item.lastVisitTime).toLocaleTimeString(orbit.isZh() ? 'zh-CN' : 'en-US', { hour: 'numeric', minute: '2-digit' });
   const about = orbit.node('div');
   const title = item.title || item.url;
   const link = orbit.node(orbit.isWeb(item.url) ? 'a' : 'span', 'title', title);
   if (orbit.isWeb(item.url)) link.href = item.url;
-  about.append(link, orbit.node('p', 'note', `${time}, ${host(item.url)}`));
-  const remove = orbit.node('button', '', 'Delete');
+  about.append(link, orbit.node('p', 'note', `${time} · ${host(item.url)}`));
+  const remove = orbit.node('button', '', orbit.t('删除', 'Delete'));
   remove.onclick = async () => {
     await chrome.history.deleteUrl({ url: item.url });
     shown = shown.filter((other) => other !== item);
@@ -85,5 +92,9 @@ search.oninput = () => {
   clearTimeout(timer);
   timer = setTimeout(() => load(true), SEARCH_DELAY);
 };
+orbit.onLang(() => {
+  orbit.applyI18n(I18N);
+  if (shown.length) render();
+});
 more.onclick = () => load(false);
 load(true);
