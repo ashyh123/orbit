@@ -205,7 +205,7 @@ pub enum McpMode {
 pub fn micro_tool() -> Value {
     json!({
         "name": "script",
-        "description": "Run async JS in Orbit Browser; call orbit.help(topic?) for API.",
+        "description": "Run async JS in Sedna; call orbit.help(topic?) for API.",
         "inputSchema": {
             "type": "object",
             "properties": {

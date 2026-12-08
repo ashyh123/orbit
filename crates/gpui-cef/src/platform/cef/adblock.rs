@@ -297,6 +297,7 @@ pub(crate) fn should_bypass(url: &str) -> bool {
     }
 
     const BYPASS_SCHEMES: &[&str] = &[
+        "sedna://",
         "orbit://",
         "chrome-extension://",
         "chrome://",
@@ -777,6 +778,7 @@ mod tests {
         let _guard = ALLOWLIST_TEST_LOCK.lock().unwrap();
         set_adblock_allowlist(std::iter::empty());
 
+        assert_eq!(cosmetic_css_for_url("sedna://settings"), None);
         assert_eq!(cosmetic_css_for_url("orbit://settings"), None);
         assert_eq!(cosmetic_css_for_url("http://localhost:3000/"), None);
 

@@ -368,10 +368,10 @@ fn parse_session_args(args: &[&str]) -> Result<SessionCommand, String> {
 
 #[derive(Parser)]
 #[command(
-    name = "orbit",
+    name = "sedna",
     version,
-    about = "Command-line interface for Orbit Browser.",
-    after_help = "For `orbit import`, Orbit Browser only needs to be running (Experimental Agents is not required).\nFor `orbit mcp` / `orbit run` / `orbit call`, turn on Settings › Experimental › Let agents use Orbit."
+    about = "Command-line interface for Sedna.",
+    after_help = "For `sedna import`, Sedna only needs to be running (Experimental Agents is not required).\nFor `sedna mcp` / `sedna run` / `sedna call`, turn on Settings › Experimental › Let agents use Sedna."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -387,7 +387,7 @@ enum Command {
         #[arg(long, conflicts_with = "slim")]
         micro: bool,
     },
-    /// Run a JavaScript workflow in Orbit's embedded QuickJS-NG runtime
+    /// Run a JavaScript workflow in Sedna's embedded QuickJS-NG runtime
     Run(RunArgs),
     /// Manage persistent script sessions
     Session(SessionArgs),
@@ -401,7 +401,7 @@ enum Command {
     },
     /// List the agent tools
     Tools,
-    /// Install or remove the `orbit` symlink in PATH
+    /// Install or remove the `sedna` symlink in PATH
     #[command(name = "install-cli")]
     InstallCli(InstallCliArgs),
     /// Configure MCP clients (defaults to --slim)
@@ -411,22 +411,22 @@ enum Command {
     Skill(SkillCliArgs),
     /// Record GUI browser interactions into a local QuickJS skill
     Record(RecordArgs),
-    /// Install or remove the built-in Orbit Browser skill
+    /// Install or remove the built-in Sedna skill
     #[command(name = "install-skill")]
     InstallSkill(InstallSkillArgs),
-    /// Check Orbit CLI, sockets, sessions, and MCP client setup
+    /// Check Sedna CLI, sockets, sessions, and MCP client setup
     Doctor {
         #[arg(long)]
         json: bool,
     },
-    /// Show live Orbit Browser & agent status
+    /// Show live Sedna & agent status
     Status {
         #[arg(long)]
         json: bool,
     },
     /// Inspect the local JSONL agent tool call audit log
     Audit(AuditArgs),
-    /// Import data from other browsers into the running Orbit Browser
+    /// Import data from other browsers into the running Sedna
     #[command(disable_help_flag = true)]
     Import {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -496,7 +496,7 @@ fn connect_cli() -> Result<Client, ExitCode> {
     let path = cli_socket()?;
     Client::connect(&path, "orbit import", env!("CARGO_PKG_VERSION")).map_err(|error| {
         eprintln!(
-            "orbit import: could not reach Orbit Browser ({}). Make sure Orbit Browser is running.",
+            "sedna import: could not reach Sedna ({}). Make sure Sedna is running.",
             error.message
         );
         ExitCode::FAILURE
@@ -611,7 +611,7 @@ fn print_import_list(answer: &Value) {
         let key = src["key"].as_str().unwrap_or("-");
         if src["permissionDenied"].as_bool().unwrap_or(false) {
             println!(
-                "{:<14} {:<18} {:<20} macOS blocked access (grant Full Disk Access to Orbit Browser in System Settings)",
+                "{:<14} {:<18} {:<20} macOS blocked access (grant Full Disk Access to Sedna in System Settings)",
                 key, "-", "Permission needed"
             );
             continue;
@@ -1491,7 +1491,7 @@ fn run_record_cli(opts: RecordArgs) -> ExitCode {
     };
     let saved_path = skills_store::skills_dir()
         .map(|d| d.join(format!("{}.js", entry.name)).display().to_string())
-        .unwrap_or_else(|_| format!("~/.orbit/skills/{}.js", entry.name));
+        .unwrap_or_else(|_| format!("~/.sedna/skills/{}.js", entry.name));
 
     if opts.json_out {
         print_json_pretty(&json!({

@@ -193,7 +193,7 @@ impl DoctorReport {
         match &self.live {
             Ok(live) => {
                 lines.push(format!(
-                    "Orbit Browser: running (v{}, {} window(s))",
+                    "Sedna: running (v{}, {} window(s))",
                     live.orbit_version.as_deref().unwrap_or("unknown"),
                     live.windows
                 ));
@@ -212,7 +212,7 @@ impl DoctorReport {
                 ));
             }
             Err(err) => {
-                lines.push(format!("Orbit Browser: not running ({err})"));
+                lines.push(format!("Sedna: not running ({err})"));
             }
         }
 
@@ -384,32 +384,32 @@ fn evaluate_orbit_check(cli_version: &str, live: &Result<OrbitLiveStatus, String
         Ok(status) => match status.orbit_version.as_deref() {
             Some(ver) if ver == cli_version => CheckItem {
                 id: "orbit_rpc",
-                label: "Orbit Browser (cli.sock)",
+                label: "Sedna (cli.sock)",
                 state: CheckState::Ok,
                 detail: format!("running v{ver}, {} window(s)", status.windows),
                 hint: None,
             },
             Some(ver) => CheckItem {
                 id: "orbit_rpc",
-                label: "Orbit Browser (cli.sock)",
+                label: "Sedna (cli.sock)",
                 state: CheckState::Fail,
-                detail: format!("version mismatch (Orbit v{ver} vs orbit CLI v{cli_version})"),
-                hint: Some("Update Orbit Browser and re-run `orbit install-cli`.".to_string()),
+                detail: format!("version mismatch (Sedna v{ver} vs sedna CLI v{cli_version})"),
+                hint: Some("Update Sedna and re-run `sedna install-cli`.".to_string()),
             },
             None => CheckItem {
                 id: "orbit_rpc",
-                label: "Orbit Browser (cli.sock)",
+                label: "Sedna (cli.sock)",
                 state: CheckState::Warn,
-                detail: "connected, but Orbit did not report a version".to_string(),
+                detail: "connected, but Sedna did not report a version".to_string(),
                 hint: None,
             },
         },
         Err(err) => CheckItem {
             id: "orbit_rpc",
-            label: "Orbit Browser (cli.sock)",
+            label: "Sedna (cli.sock)",
             state: CheckState::Fail,
             detail: format!("not reachable ({err})"),
-            hint: Some("Launch Orbit Browser and try again.".to_string()),
+            hint: Some("Launch Sedna and try again.".to_string()),
         },
     }
 }
@@ -431,8 +431,8 @@ fn evaluate_agents_setting_check(status: &OrbitLiveStatus) -> CheckItem {
             id: "agents_setting",
             label: "Experimental Agents",
             state: CheckState::Warn,
-            detail: "disabled (orbit import works; orbit mcp/run require enabling it)".to_string(),
-            hint: Some("Enable Settings › Experimental › Let agents use Orbit.".to_string()),
+            detail: "disabled (sedna import works; sedna mcp/run require enabling it)".to_string(),
+            hint: Some("Enable Settings › Experimental › Let agents use Sedna.".to_string()),
         }
     }
 }
@@ -469,8 +469,7 @@ fn evaluate_agent_socket_check(
                 path.display()
             ),
             hint: Some(
-                "Restart Orbit Browser so it recreates agent.sock with 0600 permissions."
-                    .to_string(),
+                "Restart Sedna so it recreates agent.sock with 0600 permissions.".to_string(),
             ),
         },
         None => {
@@ -603,11 +602,11 @@ mod tests {
     fn sample_cli_status(installed: bool, in_path: bool) -> CliInstallStatus {
         CliInstallStatus {
             installed,
-            link_path: installed.then(|| PathBuf::from("/usr/local/bin/orbit")),
+            link_path: installed.then(|| PathBuf::from("/usr/local/bin/sedna")),
             target: installed
-                .then(|| PathBuf::from("/Applications/Orbit Browser.app/Contents/MacOS/orbit")),
+                .then(|| PathBuf::from("/Applications/Sedna.app/Contents/MacOS/sedna")),
             source: Some(PathBuf::from(
-                "/Applications/Orbit Browser.app/Contents/MacOS/orbit",
+                "/Applications/Sedna.app/Contents/MacOS/sedna",
             )),
             in_path,
             points_to_source: installed,
@@ -642,7 +641,7 @@ mod tests {
                 detected: true,
                 configured: true,
                 config_path: PathBuf::from("/tmp/.claude.json"),
-                command: Some("/usr/local/bin/orbit".to_string()),
+                command: Some("/usr/local/bin/sedna".to_string()),
                 error: None,
             }],
             #[cfg(feature = "script")]
@@ -657,7 +656,7 @@ mod tests {
         assert_eq!(json["orbit_status"]["active_agents"], json!(1));
         assert_eq!(json["agent_socket"]["mode"], json!("0600"));
         assert!(report.format_doctor().contains("[OK]"));
-        assert!(report.format_status().contains("Orbit Browser: running"));
+        assert!(report.format_status().contains("Sedna: running"));
     }
 
     #[test]

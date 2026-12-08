@@ -363,7 +363,7 @@ def sample_orbit_resources(root_pid: int | None) -> dict[str, Any]:
         cmd = parts[3]
         procs[pid] = (ppid, rss_kb, cmd)
         children.setdefault(ppid, []).append(pid)
-        if "__session-host" in cmd and "orbit" in cmd:
+        if "__session-host" in cmd and ("sedna" in cmd or "orbit" in cmd):
             orphan_session_hosts += 1
 
     if root_pid is None:
@@ -403,14 +403,14 @@ def default_seed_files() -> dict[str, str]:
 
 
 def _locate_cli(bundle: pathlib.Path) -> pathlib.Path:
-    for path in (bundle.resolve() / "Contents/MacOS/orbit", ROOT / "target/debug/orbit"):
+    for path in (bundle.resolve() / "Contents/MacOS/sedna", ROOT / "target/debug/sedna"):
         if path.exists():
             return path
-    which = shutil.which("orbit")
+    which = shutil.which("sedna")
     if which:
         return pathlib.Path(which)
     raise HarnessError(
-        f"Orbit CLI not found in {bundle.resolve() / 'Contents/MacOS/orbit'} or {ROOT / 'target/debug/orbit'}. Run `just bundle` first."
+        f"Sedna CLI not found in {bundle.resolve() / 'Contents/MacOS/sedna'} or {ROOT / 'target/debug/sedna'}. Run `just bundle` first."
     )
 
 
@@ -2123,20 +2123,20 @@ try {{
         if any(isinstance(s, dict) and s.get("name") == "sum-skill" for s in (after_entries or [])):
             raise CheckFailed(f"sum-skill still present after orbit skill rm: {list_after!r}")
 
-    # 5. MCP Resources protocol (`resources/list` & `resources/read` for `orbit://context/pinned`)
+    # 5. MCP Resources protocol (`resources/list` & `resources/read` for `sedna://context/pinned`)
     res_list_msg, _, _ = ctx.mcp.request("resources/list", {})
     res_list = (res_list_msg.get("result") or {}).get("resources")
     if not isinstance(res_list, list) or not any(
-        isinstance(item, dict) and item.get("uri") == "orbit://context/pinned" for item in res_list
+        isinstance(item, dict) and item.get("uri") == "sedna://context/pinned" for item in res_list
     ):
-        raise CheckFailed(f"MCP resources/list missing orbit://context/pinned: {res_list_msg!r}")
+        raise CheckFailed(f"MCP resources/list missing sedna://context/pinned: {res_list_msg!r}")
 
-    res_read_msg, _, _ = ctx.mcp.request("resources/read", {"uri": "orbit://context/pinned"})
+    res_read_msg, _, _ = ctx.mcp.request("resources/read", {"uri": "sedna://context/pinned"})
     contents = (res_read_msg.get("result") or {}).get("contents")
     if (
         not isinstance(contents, list)
         or not contents
-        or contents[0].get("uri") != "orbit://context/pinned"
+        or contents[0].get("uri") != "sedna://context/pinned"
         or contents[0].get("mimeType") != "text/markdown"
         or not str(contents[0].get("text") or "").strip()
     ):

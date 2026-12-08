@@ -112,7 +112,7 @@ mod tests {
 
     fn full() -> String {
         format!(
-            r#"{{"feed_url": "https://x/a.xml", "public_key": "{KEY}", "team_id": "Q2DQ63L368"}}"#
+            r#"{{"feed_url": "https://x/a.xml", "public_key": "{KEY}", "team_id": "TEAM123456"}}"#
         )
     }
 
@@ -155,14 +155,14 @@ mod tests {
     fn a_feed_needs_the_team_it_is_for() {
         let text = format!(r#"{{"feed_url": "https://x/a.xml", "public_key": "{KEY}"}}"#);
         assert!(parse(&text).unwrap_err().to_string().contains("team_id"));
-        let text = full().replace("Q2DQ63L368", "Q2DQ");
+        let text = full().replace("TEAM123456", "TEAM");
         assert!(parse(&text).is_err());
     }
 
     #[test]
     fn only_a_release_signed_by_that_team_gets_the_updater() {
         let ours = || parse(&full()).unwrap();
-        assert!(decide(ours(), &Signing::Team("Q2DQ63L368".into()))
+        assert!(decide(ours(), &Signing::Team("TEAM123456".into()))
             .0
             .is_some());
         let (given, line) = decide(ours(), &Signing::Team("ABCDE12345".into()));

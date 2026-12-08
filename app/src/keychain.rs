@@ -21,14 +21,17 @@
 
 use std::path::Path;
 
-/// Orbit's own item. Changing either name signs everyone out: the key stays
+/// Sedna's own item. Changing either name signs everyone out: the key stays
 /// behind under the old one.
-const SERVICE: &str = "Orbit Browser Safe Storage";
-const ACCOUNT: &str = "Orbit Browser";
+const SERVICE: &str = "Sedna Safe Storage";
+const ACCOUNT: &str = "Sedna";
 
-/// The item Chromium uses when it is not told, and Orbit did up to 0.1.0.
-const OLD_SERVICE: &str = "Chromium Safe Storage";
-const OLD_ACCOUNT: &str = "Chromium";
+/// Prior Keychain items, newest first: Orbit Browser before the rename to
+/// Sedna, and Chromium's shared default used up to 0.1.0.
+const OLD_ITEMS: &[(&str, &str)] = &[
+    ("Orbit Browser Safe Storage", "Orbit Browser"),
+    ("Chromium Safe Storage", "Chromium"),
+];
 
 /// What Chromium writes in a profile on its first run, so a profile that has
 /// it has been used.
@@ -69,8 +72,29 @@ fn old_key_wanted(profile_used: bool, has_new_key: bool) -> bool {
     profile_used && !has_new_key
 }
 
-/// Copies the key of a profile from before Orbit had a Keychain item of its
-/// own to that item. Has to run before the engine starts, which makes a new
+/// Looks up the first existing prior Keychain secret in [`OLD_ITEMS`] order.
+/// Stops without falling through if reading an item returns an OS error (such
+/// as the user denying the Keychain prompt), so an unrelated fallback key is
+/// never copied by mistake.
+fn read_old_key(
+    mut read: impl FnMut(&'static str, &'static str) -> Result<Option<Vec<u8>>, i32>,
+) -> Option<(&'static str, Vec<u8>)> {
+    for &(service, account) in OLD_ITEMS {
+        match read(service, account) {
+            Ok(Some(key)) => return Some((service, key)),
+            // A profile that never used this Keychain item, such as a development one.
+            Ok(None) => continue,
+            Err(status) => {
+                log::warn!("could not read the key in {service}: status {status}");
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Copies the key of a profile from an earlier Keychain item ([`OLD_ITEMS`])
+/// to Sedna's own item. Has to run before the engine starts, which makes a new
 /// key the moment it finds none.
 ///
 /// Whatever goes wrong is logged and left: the engine then does what it
@@ -90,14 +114,11 @@ pub fn bring_key_over(profile: &Path) {
     if !old_key_wanted(profile_used, has_new_key) {
         return;
     }
-    match store::read(OLD_SERVICE, OLD_ACCOUNT) {
-        Ok(Some(key)) => match store::add(SERVICE, ACCOUNT, &key) {
-            Ok(()) => log::info!("brought the profile's key over to {SERVICE}"),
+    if let Some((from_service, key)) = read_old_key(store::read) {
+        match store::add(SERVICE, ACCOUNT, &key) {
+            Ok(()) => log::info!("brought the profile's key over from {from_service} to {SERVICE}"),
             Err(status) => log::warn!("could not save the key as {SERVICE}: status {status}"),
-        },
-        // A profile that never used the Keychain, such as a development one.
-        Ok(None) => {}
-        Err(status) => log::warn!("could not read the key in {OLD_SERVICE}: status {status}"),
+        }
     }
 }
 
@@ -270,12 +291,58 @@ mod tests {
     fn the_item_is_not_the_one_every_chromium_shares() {
         assert_eq!(
             item(),
-            (
-                "Orbit Browser Safe Storage".to_string(),
-                "Orbit Browser".to_string()
-            )
+            ("Sedna Safe Storage".to_string(), "Sedna".to_string())
         );
-        assert_ne!(SERVICE, OLD_SERVICE);
+        for &(old_service, _) in OLD_ITEMS {
+            assert_ne!(SERVICE, old_service);
+        }
+    }
+
+    #[test]
+    fn old_key_prefers_orbit_before_chromium_and_stops_on_error() {
+        let mut tried = Vec::new();
+        let found = read_old_key(|service, account| {
+            tried.push((service, account));
+            Ok(Some(b"orbit-key".to_vec()))
+        });
+        assert_eq!(
+            found,
+            Some(("Orbit Browser Safe Storage", b"orbit-key".to_vec()))
+        );
+        assert_eq!(tried, vec![("Orbit Browser Safe Storage", "Orbit Browser")]);
+
+        let mut tried = Vec::new();
+        let found = read_old_key(|service, account| {
+            tried.push((service, account));
+            if service == "Chromium Safe Storage" {
+                Ok(Some(b"chromium-key".to_vec()))
+            } else {
+                Ok(None)
+            }
+        });
+        assert_eq!(
+            found,
+            Some(("Chromium Safe Storage", b"chromium-key".to_vec()))
+        );
+        assert_eq!(
+            tried,
+            vec![
+                ("Orbit Browser Safe Storage", "Orbit Browser"),
+                ("Chromium Safe Storage", "Chromium"),
+            ]
+        );
+
+        let mut tried = Vec::new();
+        let found = read_old_key(|service, account| {
+            tried.push((service, account));
+            if service == "Orbit Browser Safe Storage" {
+                Err(-128)
+            } else {
+                Ok(Some(b"chromium-key".to_vec()))
+            }
+        });
+        assert_eq!(found, None);
+        assert_eq!(tried, vec![("Orbit Browser Safe Storage", "Orbit Browser")]);
     }
 
     #[test]
@@ -297,8 +364,8 @@ mod tests {
     #[test]
     #[ignore = "writes to the login keychain"]
     fn an_item_made_here_reads_back() {
-        let service = format!("Orbit Browser Test Storage {}", std::process::id());
-        let account = "Orbit Browser Test";
+        let service = format!("Sedna Test Storage {}", std::process::id());
+        let account = "Sedna Test";
         assert_eq!(store::exists(&service, account), Ok(false));
         assert_eq!(store::read(&service, account), Ok(None));
         store::add(&service, account, b"a key").unwrap();

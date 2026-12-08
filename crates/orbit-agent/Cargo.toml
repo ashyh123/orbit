@@ -10,7 +10,7 @@ publish = false
 path = "src/lib.rs"
 
 [[bin]]
-name = "orbit"
+name = "sedna"
 path = "src/bin/orbit.rs"
 
 [features]

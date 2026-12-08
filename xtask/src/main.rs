@@ -34,11 +34,11 @@ use sign::Signer;
 /// The executable, which CEF also derives the helper names from.
 pub const EXECUTABLE: &str = "orbit-browser";
 pub const HELPER: &str = "orbit-browser_helper";
-/// `orbit`, which agents run to reach the browser (`crates/orbit-agent`). It
+/// `sedna`, which agents run to reach the browser (`crates/orbit-agent`). It
 /// sits beside the main executable, in `Contents/MacOS`.
-pub const AGENT_CLI: &str = "orbit";
-pub const APP_NAME: &str = "Orbit Browser";
-pub const IDENTIFIER: &str = "com.browsewithorbit.app";
+pub const AGENT_CLI: &str = "sedna";
+pub const APP_NAME: &str = "Sedna";
+pub const IDENTIFIER: &str = "io.github.ashyh123.sedna";
 /// The workspace version, which the app shares.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

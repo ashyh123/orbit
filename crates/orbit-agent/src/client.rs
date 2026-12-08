@@ -38,8 +38,8 @@ pub struct Client {
     pub orbit: Value,
 }
 
-/// What a call is told when Orbit goes away before answering.
-pub const ORBIT_LEFT: &str = "Orbit closed the connection: it quit, or agents were turned off.";
+/// What a call is told when Sedna goes away before answering.
+pub const ORBIT_LEFT: &str = "Sedna closed the connection: it quit, or agents were turned off.";
 
 impl Client {
     /// Connects to the socket at `path` and says hello as `name` `version`.
@@ -313,15 +313,15 @@ fn fail_all_waiting(waiting: &Waiting) {
 fn not_reachable(path: &Path, error: &io::Error) -> Error {
     let message = match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-            "Orbit isn't running, or agents are turned off. Ask the person to open Orbit and \
-             turn on Settings › Experimental › Let agents use Orbit."
+            "Sedna isn't running, or agents are turned off. Ask the person to open Sedna and \
+             turn on Settings › Experimental › Let agents use Sedna."
                 .to_string()
         }
         io::ErrorKind::PermissionDenied => format!(
-            "Orbit's socket at {} belongs to someone else, so it wasn't used: {error}",
+            "Sedna's socket at {} belongs to someone else, so it wasn't used: {error}",
             path.display()
         ),
-        _ => format!("Couldn't reach Orbit at {}: {error}", path.display()),
+        _ => format!("Couldn't reach Sedna at {}: {error}", path.display()),
     };
     Error::new(code::FAILED, message)
 }
@@ -350,8 +350,10 @@ fn should_auto_launch_for(
 fn should_auto_launch(path: &Path) -> bool {
     should_auto_launch_for(
         path,
-        std::env::var_os("ORBIT_NO_AUTO_LAUNCH").is_some(),
-        std::env::var_os("ORBIT_AUTO_LAUNCH_APP").is_some(),
+        std::env::var_os("SEDNA_NO_AUTO_LAUNCH").is_some()
+            || std::env::var_os("ORBIT_NO_AUTO_LAUNCH").is_some(),
+        std::env::var_os("SEDNA_AUTO_LAUNCH_APP").is_some()
+            || std::env::var_os("ORBIT_AUTO_LAUNCH_APP").is_some(),
         protocol::socket_path().as_deref(),
     )
 }
@@ -371,10 +373,12 @@ fn app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
 }
 
 fn find_orbit_app_bundle() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("ORBIT_AUTO_LAUNCH_APP") {
-        let candidate = PathBuf::from(path);
-        if candidate.exists() {
-            return Some(candidate);
+    for var in ["SEDNA_AUTO_LAUNCH_APP", "ORBIT_AUTO_LAUNCH_APP"] {
+        if let Some(path) = std::env::var_os(var) {
+            let candidate = PathBuf::from(path);
+            if candidate.exists() {
+                return Some(candidate);
+            }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -382,7 +386,7 @@ fn find_orbit_app_bundle() -> Option<PathBuf> {
             return Some(bundle);
         }
     }
-    let installed = PathBuf::from("/Applications/Orbit Browser.app");
+    let installed = PathBuf::from("/Applications/Sedna.app");
     installed.exists().then_some(installed)
 }
 
@@ -651,12 +655,12 @@ mod tests {
 
     #[test]
     fn find_orbit_app_from_exe_inside_bundle() {
-        let exe = Path::new("/Applications/Orbit Browser.app/Contents/MacOS/orbit");
+        let exe = Path::new("/Applications/Sedna.app/Contents/MacOS/sedna");
         assert_eq!(
             app_bundle_from_exe(exe),
-            Some(PathBuf::from("/Applications/Orbit Browser.app"))
+            Some(PathBuf::from("/Applications/Sedna.app"))
         );
-        let dev_exe = Path::new("/repo/target/debug/orbit");
+        let dev_exe = Path::new("/repo/target/debug/sedna");
         assert_eq!(app_bundle_from_exe(dev_exe), None);
     }
 }

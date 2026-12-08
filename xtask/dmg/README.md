@@ -13,19 +13,19 @@ left and the Applications folder on its right.
 `xtask` puts `DS_Store` and `background.tiff` into every image as `.DS_Store`
 and `.background.tiff` (`xtask/src/dmg.rs`). It does not run `dmgbuild`.
 
-`DS_Store` names the bundle, `Orbit Browser.app`, and finds the picture on a
-volume called `Orbit Browser`. Changing the picture alone needs only
+`DS_Store` names the bundle, `Sedna.app`, and finds the picture on a
+volume called `Sedna`. Changing the picture alone needs only
 `render.sh`. Make `DS_Store` again after changing `settings.py`, or the
 name of the app:
 
 ```sh
 python3 -m venv /tmp/dmgbuild && /tmp/dmgbuild/bin/pip install dmgbuild
-mkdir -p "/tmp/dmgbuild/Orbit Browser.app/Contents"
+mkdir -p "/tmp/dmgbuild/Sedna.app/Contents"
 /tmp/dmgbuild/bin/dmgbuild -s xtask/dmg/settings.py -D here="$PWD/xtask/dmg" \
-  -D app="/tmp/dmgbuild/Orbit Browser.app" "Orbit Browser" /tmp/dmgbuild/template.dmg
+  -D app="/tmp/dmgbuild/Sedna.app" "Sedna" /tmp/dmgbuild/template.dmg
 hdiutil attach -nobrowse -readonly /tmp/dmgbuild/template.dmg   # says where
-cp "/Volumes/Orbit Browser/.DS_Store" xtask/dmg/DS_Store
-hdiutil detach "/Volumes/Orbit Browser"
+cp "/Volumes/Sedna/.DS_Store" xtask/dmg/DS_Store
+hdiutil detach "/Volumes/Sedna"
 ```
 
 Then make a test image and open it: Finder is the only thing that can say

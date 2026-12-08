@@ -294,11 +294,12 @@ fn read_text(path: &Path) -> anyhow::Result<String> {
 fn sections(root: &Path, framework: &Path, sparkle: Option<&Path>) -> anyhow::Result<Vec<Section>> {
     let mut sections = vec![
         Section {
-            title: format!("{APP_NAME}, and gpui-cef, which it started from"),
+            title: format!("{APP_NAME}, Orbit Browser, and gpui-cef"),
             body: format!(
                 "{APP_NAME}'s own code is under the GNU General Public License,\n\
-                 version 3 (https://www.gnu.org/licenses/gpl-3.0.html). Its engine layer,\n\
-                 crates/gpui-cef, started from bokuweb/gpui-cef\n\
+                 version 3 (https://www.gnu.org/licenses/gpl-3.0.html), forked from\n\
+                 Orbit Browser (https://github.com/emilnator/orbit, GPL-3.0). Its engine\n\
+                 layer, crates/gpui-cef, started from bokuweb/gpui-cef\n\
                  (https://github.com/bokuweb/gpui-cef), which is under MIT OR Apache-2.0.\n\
                  The MIT license it came under:\n\n{}",
                 read_text(&root.join("licenses/gpui-cef/LICENSE-MIT"))?

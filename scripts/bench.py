@@ -130,7 +130,7 @@ class Orbit(Browser):
     name = "Orbit"
 
     def prepare(self, scratch):
-        support = scratch / "Library" / "Application Support" / "Orbit Browser"
+        support = scratch / "Library" / "Application Support" / "Sedna"
         support.mkdir(parents=True)
         # The welcome page is not part of what is being measured.
         (support / "settings.json").write_text('{"onboarded": true}')

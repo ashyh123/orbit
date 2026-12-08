@@ -26,7 +26,7 @@ from _harness_common import (  # noqa: E402
 )
 
 ROOT = SCRIPTS_DIR.parent
-SUPPORT_DIR = pathlib.Path("Library/Application Support/Orbit Browser")
+SUPPORT_DIR = pathlib.Path("Library/Application Support/Sedna")
 DEFAULT_BUNDLE = ROOT / "target/bundle/orbit-browser.app"
 
 _TAB_ID_RE = re.compile(r"\b((?:w\d+-)?t\d+)\b")
@@ -316,9 +316,9 @@ class OrbitAppRunner:
     ) -> None:
         self.bundle = bundle.resolve()
         self.executable = self.bundle / "Contents/MacOS/orbit-browser"
-        self.cli = self.bundle / "Contents/MacOS/orbit"
+        self.cli = self.bundle / "Contents/MacOS/sedna"
         if not self.cli.exists():
-            fallback = ROOT / "target/debug/orbit"
+            fallback = ROOT / "target/debug/sedna"
             if fallback.exists():
                 self.cli = fallback
         if not self.executable.exists():

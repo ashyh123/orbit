@@ -421,6 +421,7 @@ mod renderer {
                 "",
                 "chrome://settings",
                 "chrome-extension://abcdef/popup.html",
+                "sedna://history",
                 "orbit://history",
                 "file:///tmp/a.html",
                 "data:text/html,hi",

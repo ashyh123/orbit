@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn an_address_that_is_no_site_asks_for_no_engine() {
-        for url in ["", "about:blank", "orbit://settings", "file:///tmp/a.html"] {
+        for url in ["", "about:blank", "sedna://settings", "file:///tmp/a.html"] {
             assert_eq!(engine_for(url), None, "{url}");
         }
         assert_eq!(

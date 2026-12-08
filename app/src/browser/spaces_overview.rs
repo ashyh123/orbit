@@ -521,7 +521,7 @@ impl BrowserWindow {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgba(colors().text_dim))
-                            .child("Orbit"),
+                            .child(crate::brand::SHORT_NAME),
                     )
                     .child(
                         div()

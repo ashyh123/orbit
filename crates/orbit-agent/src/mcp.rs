@@ -217,7 +217,7 @@ impl<W: Write + Send + 'static> Server<W> {
                     "resources": { "subscribe": true, "listChanged": false },
                 },
                 "serverInfo": {
-                    "name": "orbit",
+                    "name": "sedna",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
             });
@@ -236,8 +236,8 @@ impl<W: Write + Send + 'static> Server<W> {
                 "resources": { "subscribe": true, "listChanged": false },
             },
             "serverInfo": {
-                "name": "orbit",
-                "title": "Orbit",
+                "name": "sedna",
+                "title": "Sedna",
                 "version": env!("CARGO_PKG_VERSION"),
             },
             "instructions": instructions,
@@ -419,9 +419,9 @@ impl<W: Write + Send + 'static> Server<W> {
 
 fn static_pinned_resource_descriptor() -> Value {
     json!({
-        "uri": "orbit://context/pinned",
+        "uri": "sedna://context/pinned",
         "name": "Pinned Browser Context",
-        "description": "Live Markdown snapshot of tabs pinned for agent context in Orbit.",
+        "description": "Live Markdown snapshot of tabs pinned for agent context in Sedna.",
         "mimeType": "text/markdown",
     })
 }
@@ -565,7 +565,7 @@ mod tests {
         );
         let init = &answers["1"]["result"];
         assert_eq!(init["protocolVersion"], "2025-06-18");
-        assert_eq!(init["serverInfo"]["name"], "orbit");
+        assert_eq!(init["serverInfo"]["name"], "sedna");
         assert!(init["instructions"].as_str().unwrap().contains("snapshot"));
         assert_eq!(
             answers["2"]["result"]["tools"].as_array().unwrap().len(),
@@ -1212,7 +1212,7 @@ mod tests {
         );
         let resources = answers["1"]["result"]["resources"].as_array().unwrap();
         assert_eq!(resources.len(), 1);
-        assert_eq!(resources[0]["uri"], "orbit://context/pinned");
+        assert_eq!(resources[0]["uri"], "sedna://context/pinned");
         assert_eq!(resources[0]["mimeType"], "text/markdown");
     }
 
@@ -1238,7 +1238,7 @@ mod tests {
                             "resources": [
                                 static_pinned_resource_descriptor(),
                                 {
-                                    "uri": "orbit://context/pinned/7",
+                                    "uri": "sedna://context/pinned/7",
                                     "name": "Example Tab",
                                     "description": "Live Markdown from https://example.com",
                                     "mimeType": "text/markdown",
@@ -1275,18 +1275,18 @@ mod tests {
                 request(
                     3,
                     "resources/read",
-                    json!({ "uri": "orbit://context/pinned/7" }),
+                    json!({ "uri": "sedna://context/pinned/7" }),
                 ),
                 request(4, "resources/read", json!({})),
                 request(
                     5,
                     "resources/subscribe",
-                    json!({ "uri": "orbit://context/pinned" }),
+                    json!({ "uri": "sedna://context/pinned" }),
                 ),
                 request(
                     6,
                     "resources/unsubscribe",
-                    json!({ "uri": "orbit://context/pinned" }),
+                    json!({ "uri": "sedna://context/pinned" }),
                 ),
                 request(7, "resources/subscribe", json!({})),
             ],
@@ -1295,7 +1295,7 @@ mod tests {
 
         let listed = answers["2"]["result"]["resources"].as_array().unwrap();
         assert_eq!(listed.len(), 2);
-        assert_eq!(listed[1]["uri"], "orbit://context/pinned/7");
+        assert_eq!(listed[1]["uri"], "sedna://context/pinned/7");
 
         assert_eq!(
             answers["3"]["result"]["contents"][0]["text"],

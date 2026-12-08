@@ -1622,16 +1622,16 @@ mod tests {
         );
         assert_eq!(
             own_address_in(&core, &url).as_deref(),
-            Some("orbit://history")
+            Some("sedna://history")
         );
         let url = page_url_in(&core, "extensions").unwrap();
         assert_eq!(
             own_address_in(&core, &url).as_deref(),
-            Some("orbit://extensions")
+            Some("sedna://extensions")
         );
         assert_eq!(
             display_url(&page_url_in(CORE_ID, "about").unwrap()),
-            "orbit://about"
+            "sedna://about"
         );
     }
 
@@ -1679,14 +1679,14 @@ mod tests {
             )),
             current("reader.html?id=3#top")
         );
-        assert_eq!(current_address("bark://history"), current("history.html"));
-        assert_eq!(current_address("orbit://about"), current("about.html"));
+        assert_eq!(current_address("orbit://history"), current("history.html"));
+        assert_eq!(current_address("sedna://about"), current("about.html"));
         for kept in [
             format!("chrome-extension://{old}/orbit_bridge/host.html"),
             format!("chrome-extension://{old}/popup.html"),
             "chrome-extension://short/orbit_bridge/settings.html".to_string(),
             "https://example.com/orbit_bridge/settings.html".to_string(),
-            "orbit://nonsense".to_string(),
+            "sedna://nonsense".to_string(),
         ] {
             assert_eq!(current_address(&kept), kept);
         }
@@ -1709,7 +1709,7 @@ mod tests {
         assert!(url.ends_with("reader.html?id=3"));
         assert_eq!(
             own_address_in(&core, &url).as_deref(),
-            Some("orbit://reader")
+            Some("sedna://reader")
         );
     }
 

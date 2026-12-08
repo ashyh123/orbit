@@ -1,4 +1,4 @@
-//! Local compiled skill store (`~/.orbit/skills`, or `ORBIT_SKILLS_DIR`).
+//! Local compiled skill store (`~/.sedna/skills`, or `SEDNA_SKILLS_DIR` / `ORBIT_SKILLS_DIR`).
 //!
 //! Each skill is stored as two `0600` files in a `0700` directory:
 //! - `<name>.js`: JavaScript body executed with `(params, orbit)`
@@ -66,19 +66,21 @@ impl LoadedSkill {
     }
 }
 
-/// Returns the skills directory (`ORBIT_SKILLS_DIR` when non-empty, else `~/.orbit/skills`).
+/// Returns the skills directory (`SEDNA_SKILLS_DIR` / `ORBIT_SKILLS_DIR` when non-empty, else `~/.sedna/skills`).
 pub fn skills_dir() -> Result<PathBuf, String> {
-    if let Ok(override_dir) = std::env::var("ORBIT_SKILLS_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+    for var in ["SEDNA_SKILLS_DIR", "ORBIT_SKILLS_DIR"] {
+        if let Ok(override_dir) = std::env::var(var) {
+            let trimmed = override_dir.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed));
+            }
         }
     }
     let home = std::env::var("HOME")
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "HOME environment variable is not set".to_string())?;
-    Ok(PathBuf::from(home).join(".orbit").join("skills"))
+    Ok(PathBuf::from(home).join(".sedna").join("skills"))
 }
 
 /// Validates a skill name: 1..=64 chars, starts with `[a-z0-9]`, rest `[a-z0-9_-]`.

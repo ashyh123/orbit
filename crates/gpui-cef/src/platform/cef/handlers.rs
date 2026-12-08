@@ -134,8 +134,8 @@ wrap_app! {
                 // such as Google's own popup or redirect.
                 super::devtools_pipe::disable_feature(command_line, "FedCm");
 
-                let enable_skia_graphite = super::dev_switch("GPUI_CEF_SKIA_GRAPHITE");
-                for feature in memory_diet_disabled_features(enable_skia_graphite) {
+                let disable_skia_graphite = super::dev_switch("GPUI_CEF_DISABLE_SKIA_GRAPHITE");
+                for feature in memory_diet_disabled_features(disable_skia_graphite) {
                     super::devtools_pipe::disable_feature(command_line, feature);
                 }
                 command_line.append_switch(Some(
@@ -158,7 +158,11 @@ wrap_app! {
 
 /// Chromium features disabled in the browser process to trim idle renderer,
 /// component extension, and GPU memory.
-fn memory_diet_disabled_features(enable_skia_graphite: bool) -> Vec<&'static str> {
+///
+/// `SkiaGraphite` stays enabled by default: on Chromium 158 / Apple Silicon,
+/// disabling it breaks Apple VideoToolbox hardware video decode, removing
+/// HEVC support and forcing H.264 onto software FFmpeg decoding.
+fn memory_diet_disabled_features(disable_skia_graphite: bool) -> Vec<&'static str> {
     let mut features = vec![
         "Glic",
         "GlicRollout",
@@ -171,7 +175,7 @@ fn memory_diet_disabled_features(enable_skia_graphite: bool) -> Vec<&'static str
         "DialMediaRouteProvider",
         "BackForwardCache",
     ];
-    if !enable_skia_graphite {
+    if disable_skia_graphite {
         features.push("SkiaGraphite");
     }
     features
@@ -1367,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_diet_disabled_features_disables_skia_graphite_by_default() {
+    fn memory_diet_disabled_features_keeps_skia_graphite_enabled_by_default() {
         let features = memory_diet_disabled_features(false);
         for expected in [
             "Glic",
@@ -1380,19 +1384,19 @@ mod tests {
             "MediaRouter",
             "DialMediaRouteProvider",
             "BackForwardCache",
-            "SkiaGraphite",
         ] {
             assert!(
                 features.contains(&expected),
                 "missing {expected} in {features:?}"
             );
         }
+        assert!(!features.contains(&"SkiaGraphite"));
     }
 
     #[test]
-    fn memory_diet_disabled_features_keeps_skia_graphite_when_opted_in() {
+    fn memory_diet_disabled_features_disables_skia_graphite_when_opted_out() {
         let features = memory_diet_disabled_features(true);
-        assert!(!features.contains(&"SkiaGraphite"));
+        assert!(features.contains(&"SkiaGraphite"));
         assert!(features.contains(&"Glic"));
         assert!(features.contains(&"SpareRendererForSitePerProcess"));
     }

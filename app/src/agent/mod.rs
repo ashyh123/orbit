@@ -697,13 +697,13 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
     })
 }
 
-/// Where `orbit` is, the program an agent runs to reach this Orbit, for
+/// Where `sedna` is, the program an agent runs to reach Sedna, for
 /// Settings › Agents to write each agent's setup with. It sits beside the
 /// browser in the app. `None` where there is no such file, as when run
 /// outside a bundle.
 pub fn tool_path() -> Option<String> {
-    let orbit = std::env::current_exe().ok()?.with_file_name("orbit");
-    orbit.is_file().then(|| orbit.display().to_string())
+    let cli = std::env::current_exe().ok()?.with_file_name("sedna");
+    cli.is_file().then(|| cli.display().to_string())
 }
 
 /// Each of the person's spaces with the level agents have in it, for

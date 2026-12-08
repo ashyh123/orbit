@@ -15,8 +15,8 @@ path = "src/bin/helper.rs"
 
 [package.metadata.cef.bundle]
 helper_name = "orbit-browser_helper"
-identifier = "com.browsewithorbit.app"
-display-name = "Orbit Browser"
+identifier = "io.github.ashyh123.sedna"
+display-name = "Sedna"
 
 [dependencies]
 gpui-cef = { path = "../crates/gpui-cef" }

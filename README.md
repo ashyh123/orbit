@@ -1,15 +1,16 @@
-# Orbit Browser
+# Sedna
 
-A macOS browser, free to [download](https://browsewithorbit.com), with a Rust + [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui)
+A macOS browser (`Sedna.app`) with a Rust + [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 shell over Chromium, embedded through CEF 158. Each page is Chromium's own native
 view inside a gpui window, so scrolling, resizing, input and rendering are
 Chromium's, and the sidebar and everything around the page are gpui's.
 
-Started from [bokuweb/gpui-cef](https://github.com/bokuweb/gpui-cef) (MIT OR Apache-2.0).
+Forked and evolved from [emilnator/orbit](https://github.com/emilnator/orbit) (GPL-3.0),
+which started from [bokuweb/gpui-cef](https://github.com/bokuweb/gpui-cef) (MIT OR Apache-2.0).
 Icons are [Tabler Icons](https://tabler.io/icons) v3.49.0 (MIT, see `app/assets/icons/LICENSE`).
 
 - [docs/agents.md](docs/agents.md): MCP server, 43 agent tools, embedded QuickJS-NG
-  script runtime, and `orbit` CLI.
+  script runtime, and `sedna` CLI.
 - [docs/benchmarks/README.md](docs/benchmarks/README.md): browser and agent
   benchmarks.
 - [docs/release.md](docs/release.md): release builds, signing, notarizing, the
@@ -57,18 +58,18 @@ Peek. Pinned tabs show the unread count a web app puts in its title, the command
 bar answers sums, and copied links leave their tracking parameters behind.
 
 A built-in **Agent MCP & QuickJS Script Runtime** (enabled by default under
-Settings › Experimental › Let agents use Orbit, with `agents_quiet: true`) lets
-external agents drive Orbit silently in the background through a 43-tool MCP
-server (`orbit mcp`, `orbit mcp --slim` for the 7-tool Script-First surface
-defaulted by `orbit setup-mcp`, or `orbit mcp --micro` for the 1-tool `script`
+Settings › Experimental › Let agents use Sedna, with `agents_quiet: true`) lets
+external agents drive Sedna silently in the background through a 43-tool MCP
+server (`sedna mcp`, `sedna mcp --slim` for the 7-tool Script-First surface
+defaulted by `sedna setup-mcp`, or `sedna mcp --micro` for the 1-tool `script`
 Code Mode surface with >100x schema compression) and an embedded QuickJS-NG (`rquickjs`) script
-engine (`orbit run`, `orbit session`, and the MCP `script` tool) — including
-silent macOS cold-start (`--background`, opt-out `ORBIT_NO_AUTO_LAUNCH=1`),
+engine (`sedna run`, `sedna session`, and the MCP `script` tool) — including
+silent macOS cold-start (`--background`, opt-out `SEDNA_NO_AUTO_LAUNCH=1`),
 explicit Dispose vs. Deliver TaskSpace lifecycle (`release({ keep, name, present })`
 where delivered Spaces sleep when idle and never auto-destroy), `snapshot`
 compression (`compact`, `fold_lists`, `max_bytes`), native CEF IO-thread
-`adblock-rust` (`orbit://settings` toggle + `<profile>/adblock-rules.txt`),
-`0600` JSONL audit logging (`orbit audit`), direct semantic locators,
+`adblock-rust` (`sedna://settings` toggle + `<profile>/adblock-rules.txt`),
+`0600` JSONL audit logging (`sedna audit`), direct semantic locators,
 unrestricted `cdp`, `cookies` / `storageState`, `pdf`, `set_audio_muted`,
 persistent `task` spaces, network mocking/HAR, `wait` visibility states and
 `waitForFunction`, cancellation propagation, Main profile default for `open` with
@@ -76,25 +77,25 @@ optional `ephemeral` / `isolated` profile isolation, unrestricted Space access
 by default, and opt-in agent-declared guardrails (`open` with
 `allowed_domains` / `read_only`); see [docs/agents.md](docs/agents.md).
 
-### The `orbit` CLI
+### The `sedna` CLI
 
-Bundled at `Contents/MacOS/orbit`:
+Bundled at `Contents/MacOS/sedna`:
 
 ```sh
-orbit mcp [--slim | --micro]               # MCP server on stdin/stdout (43 tools full; --slim: 7-tool; --micro: 1-tool Code Mode)
-orbit run [-e <code> | <file>] [options]   # run a JavaScript workflow (--session, --reset, --timeout-ms, --json)
-orbit session <list | close <id>>          # manage persistent script sessions
-orbit call <tool> [json]                   # single agent tool call
-orbit tools                                # list MCP agent tools
-orbit install-cli [--path <dest>] [--uninstall] [--json]   # symlink `orbit` into PATH
-orbit setup-mcp [--client <name>] [--slim | --micro | --full] [--dry-run] [--json]  # configure MCP clients (defaults to --slim)
-orbit skill [--json]                       # print the built-in Orbit Browser SKILL.md
-orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>]  # install SKILL.md for agent clients
-orbit doctor [--json]                      # check CLI, sockets, sessions, and MCP setup
-orbit status [--json]                      # show live Orbit Browser & agent status
-orbit audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--json]    # inspect local 0600 JSONL agent audit log
-orbit import list [--data-path <dir>]      # list detected browsers and profiles (uses cli.sock; no Agents switch needed)
-orbit import --browser <name> [...]        # import cookies, bookmarks, history, extensions
+sedna mcp [--slim | --micro]               # MCP server on stdin/stdout (43 tools full; --slim: 7-tool; --micro: 1-tool Code Mode)
+sedna run [-e <code> | <file>] [options]   # run a JavaScript workflow (--session, --reset, --timeout-ms, --json)
+sedna session <list | close <id>>          # manage persistent script sessions
+sedna call <tool> [json]                   # single agent tool call
+sedna tools                                # list MCP agent tools
+sedna install-cli [--path <dest>] [--uninstall] [--json]   # symlink `sedna` into PATH
+sedna setup-mcp [--client <name>] [--slim | --micro | --full] [--dry-run] [--json]  # configure MCP clients (defaults to --slim)
+sedna skill [--json]                       # print the built-in Sedna SKILL.md
+sedna install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>]  # install SKILL.md for agent clients
+sedna doctor [--json]                      # check CLI, sockets, sessions, and MCP setup
+sedna status [--json]                      # show live Sedna & agent status
+sedna audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--json]    # inspect local 0600 JSONL agent audit log
+sedna import list [--data-path <dir>]      # list detected browsers and profiles (uses cli.sock; no Agents switch needed)
+sedna import --browser <name> [...]        # import cookies, bookmarks, history, extensions
 ```
 
 Other work is landing quickly, so `git log` and the checks in
@@ -134,15 +135,10 @@ Chromium switches on its own command line too, such as `--remote-debugging-port`
 or `--load-extension`: anyone able to start the app could otherwise read every
 session in the profile. `app/src/dev.rs` decides.
 
-The profile lives in `~/Library/Application Support/Orbit Browser/`.
-The browser was called Bark Browser before. The first launch under the new
-name moves `Bark Browser` there, and `~/Library/Logs/Bark Browser` to
-`Orbit Browser`, as long as nothing has the new name yet (`app/src/brand.rs`).
-One thing is lost in the move: an extension added from a folder whose manifest
-has no `key` gets its id from the path it is loaded from, so it comes up under
-a new id with empty storage (`chrome.storage`, IndexedDB), and has to be set
-up again. Extensions from the Chrome Web Store and ones with a `key` keep
-theirs.
+The profile lives in `~/Library/Application Support/Sedna/`.
+The upstream browser was called Bark Browser before moving to Orbit Browser, and
+Sedna keeps its own `Sedna` profile folder so it does not collide with an
+existing Orbit Browser installation (`app/src/brand.rs`).
 
 ## Extensions
 

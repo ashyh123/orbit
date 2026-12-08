@@ -67,7 +67,7 @@ pub fn for_build(config: Option<TelemetryConfig>, signing: &Signing) -> Option<T
 mod tests {
     use super::*;
 
-    const TEAM: &str = r#""team_id": "Q2DQ63L368""#;
+    const TEAM: &str = r#""team_id": "TEAM123456""#;
 
     fn config(key: &str, host: &str) -> String {
         format!(r#"{{"posthog_key": "{key}", "posthog_host": "{host}", {TEAM}}}"#)
@@ -84,7 +84,7 @@ mod tests {
         assert!(parse(&config("phc_x", "http://x")).is_err());
         let config = parse(&config("phc_x", "https://x")).unwrap().unwrap();
         assert_eq!(config.key, "phc_x");
-        assert_eq!(config.team_id, "Q2DQ63L368");
+        assert_eq!(config.team_id, "TEAM123456");
     }
 
     #[test]
@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn only_a_release_signed_by_that_team_gets_the_key() {
         let ours = || parse(&config("phc_x", "https://x")).unwrap();
-        let (given, line) = decide(ours(), &Signing::Team("Q2DQ63L368".into()));
+        let (given, line) = decide(ours(), &Signing::Team("TEAM123456".into()));
         assert!(given.is_some(), "{line}");
         let (given, line) = decide(ours(), &Signing::Team("ABCDE12345".into()));
         assert!(given.is_none());
@@ -112,10 +112,12 @@ mod tests {
 
     #[test]
     fn the_checked_in_config_is_usable() {
-        let config = configured().unwrap().unwrap();
-        assert_eq!(
-            config.team_id,
-            crate::updates::configured().unwrap().unwrap().team_id()
-        );
+        let config = configured().unwrap();
+        if let Some(config) = config {
+            assert_eq!(
+                config.team_id,
+                crate::updates::configured().unwrap().unwrap().team_id()
+            );
+        }
     }
 }

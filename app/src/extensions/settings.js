@@ -114,10 +114,10 @@ const showSites = (sites) => {
 // the form nearly every agent reads; two have a command that writes it.
 const AGENT_SETUPS = {
   config: {
-    how: 'The standard form: Cursor, Claude Desktop, VS Code, Windsurf and most other agents take this in their MCP settings or config file. If there are servers there already, add orbit beside them.',
+    how: 'The standard form: Cursor, Claude Desktop, VS Code, Windsurf and most other agents take this in their MCP settings or config file. If there are servers there already, add sedna beside them.',
     text: (tool) => `{
   "mcpServers": {
-    "orbit": {
+    "sedna": {
       "command": ${JSON.stringify(tool)},
       "args": ["mcp"]
     }
@@ -126,11 +126,11 @@ const AGENT_SETUPS = {
   },
   claude: {
     how: 'Run this once in Terminal.',
-    text: (tool) => `claude mcp add orbit -- "${tool}" mcp`,
+    text: (tool) => `claude mcp add sedna -- "${tool}" mcp`,
   },
   codex: {
     how: 'Run this once in Terminal.',
-    text: (tool) => `codex mcp add orbit -- "${tool}" mcp`,
+    text: (tool) => `codex mcp add sedna -- "${tool}" mcp`,
   },
 };
 let agentTool;
@@ -411,7 +411,7 @@ const renderImportSources = () => {
       head.append(btn);
       wrap.append(head);
       const hint = orbit.node('div', 'import-profile-list');
-      hint.append(orbit.node('p', 'note', 'macOS blocked reading this browser\'s data. Grant Full Disk Access to Orbit Browser in System Settings, then click Rescan.'));
+      hint.append(orbit.node('p', 'note', 'macOS blocked reading this browser\'s data. Grant Full Disk Access to Sedna in System Settings, then click Rescan.'));
       wrap.append(hint);
       return wrap;
     }

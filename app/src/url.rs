@@ -796,19 +796,19 @@ mod tests {
 
     #[test]
     fn own_addresses_name_their_page() {
-        assert_eq!(own_page("orbit://history"), Some("history"));
-        assert_eq!(own_page(" ORBIT://settings/ "), Some("settings"));
-        assert_eq!(own_page("orbit://"), None);
-        assert_eq!(own_page("https://orbit.example"), None);
-        assert_eq!(own_page("orbit"), None);
-        assert_eq!(own_page("orbité://x"), None);
+        assert_eq!(own_page("sedna://history"), Some("history"));
+        assert_eq!(own_page(" SEDNA://settings/ "), Some("settings"));
+        assert_eq!(own_page("sedna://"), None);
+        assert_eq!(own_page("https://sedna.example"), None);
+        assert_eq!(own_page("sedna"), None);
+        assert_eq!(own_page("sednaé://x"), None);
     }
 
     #[test]
     fn the_old_name_s_addresses_still_work() {
-        assert_eq!(own_page("bark://history"), Some("history"));
-        assert_eq!(own_page(" BARK://settings/ "), Some("settings"));
-        assert_eq!(own_page("bark://"), None);
+        assert_eq!(own_page("orbit://history"), Some("history"));
+        assert_eq!(own_page(" ORBIT://settings/ "), Some("settings"));
+        assert_eq!(own_page("orbit://"), None);
         assert_eq!(own_page("https://orbit.example"), None);
     }
 

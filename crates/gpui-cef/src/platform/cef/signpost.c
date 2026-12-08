@@ -8,7 +8,7 @@ static os_log_t orbit_perf_log(void) {
     static os_log_t log = NULL;
     static dispatch_once_t once_token;
     dispatch_once(&once_token, ^{
-        log = os_log_create("com.browsewithorbit.app", "perf");
+        log = os_log_create("io.github.ashyh123.sedna", "perf");
     });
     return log;
 }

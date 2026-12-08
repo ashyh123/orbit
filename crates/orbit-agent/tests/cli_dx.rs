@@ -46,7 +46,7 @@ impl Drop for TempDir {
 }
 
 fn run_orbit(args: &[&str], env_overrides: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sedna"));
     cmd.args(args);
     for (key, value) in env_overrides {
         cmd.env(key, value);
@@ -103,11 +103,11 @@ fn skill_and_install_skill_round_trip() {
     let env = [("HOME", home_str)];
 
     let payload = run_orbit_json(&["skill", "--json"], &env);
-    assert_eq!(payload["name"], "orbit-browser");
+    assert_eq!(payload["name"], "sedna-browser");
     let content = payload["content"].as_str().expect("skill content string");
     for required in [
-        "name: orbit-browser",
-        "[orbit-browser:skill] end of guide",
+        "name: sedna-browser",
+        "[sedna-browser:skill] end of guide",
         "ephemeral",
         "window_id",
         "space_id",
@@ -123,7 +123,7 @@ fn skill_and_install_skill_round_trip() {
     let installed = run_orbit_json(&["install-skill", "--dir", dest_str, "--json"], &env);
     assert_eq!(installed[0]["action"], "installed");
 
-    let skill_file = dest_dir.join("orbit-browser").join("SKILL.md");
+    let skill_file = dest_dir.join("sedna-browser").join("SKILL.md");
     assert!(skill_file.is_file());
 
     let uninstalled = run_orbit_json(
@@ -141,7 +141,7 @@ fn skill_and_install_skill_round_trip() {
         .join(".gemini")
         .join("config")
         .join("skills")
-        .join("orbit-browser")
+        .join("sedna-browser")
         .join("SKILL.md");
     assert!(gemini_file.is_file());
 
@@ -164,7 +164,7 @@ fn install_cli_and_setup_mcp_isolated() {
     let home = TempDir::new("orbit-dx-setup", None);
     let home_str = home.path().to_str().expect("utf8 home");
     let bin_dir = home.path().join("bin");
-    let link_path = bin_dir.join("orbit");
+    let link_path = bin_dir.join("sedna");
     let link_str = link_path.to_str().expect("utf8 link");
     let path_env = format!(
         "{}:{}",
@@ -177,7 +177,7 @@ fn install_cli_and_setup_mcp_isolated() {
         &[
             "install-cli",
             "--source",
-            env!("CARGO_BIN_EXE_orbit"),
+            env!("CARGO_BIN_EXE_sedna"),
             "--path",
             link_str,
             "--json",
@@ -221,7 +221,7 @@ fn install_cli_and_setup_mcp_isolated() {
     assert!(home.path().join(".claude.json").is_file());
     let codex_toml =
         fs::read_to_string(home.path().join(".codex").join("config.toml")).expect("codex toml");
-    assert!(codex_toml.contains("[mcp_servers.orbit]"));
+    assert!(codex_toml.contains("[mcp_servers.sedna]"));
 
     let _unsetup = run_orbit_json(
         &["setup-mcp", "--client", "all", "--uninstall", "--json"],
@@ -229,7 +229,7 @@ fn install_cli_and_setup_mcp_isolated() {
     );
     let codex_after =
         fs::read_to_string(home.path().join(".codex").join("config.toml")).expect("codex toml");
-    assert!(!codex_after.contains("[mcp_servers.orbit]"));
+    assert!(!codex_after.contains("[mcp_servers.sedna]"));
 
     let _uninst = run_orbit_json(
         &["install-cli", "--path", link_str, "--uninstall", "--json"],
@@ -390,7 +390,7 @@ fn audit_cli_handles_missing_and_filtered_logs() {
 
 #[test]
 fn mcp_slim_exposes_seven_core_tools_under_12kb() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_orbit"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sedna"))
         .args(["mcp", "--slim"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -451,7 +451,7 @@ fn mcp_slim_exposes_seven_core_tools_under_12kb() {
 
 #[test]
 fn mcp_micro_exposes_single_script_tool_under_480_bytes() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_orbit"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sedna"))
         .args(["mcp", "--micro"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

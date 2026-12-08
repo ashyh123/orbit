@@ -19,6 +19,8 @@ use crate::url::display_host;
 const WATCH: Duration = Duration::from_millis(250);
 /// How long macOS takes to go fullscreen. It ignores a toggle until then.
 const WINDOW_TRANSITION: Duration = Duration::from_secs(1);
+/// How long to wait for macOS to enter native fullscreen before giving up.
+const ENTER_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the card naming the page stays up.
 const NOTICE_FOR: Duration = Duration::from_secs(4);
 
@@ -74,6 +76,17 @@ impl WindowFullscreen {
         let left = self.reached && !fullscreen;
         self.reached |= fullscreen;
         left
+    }
+
+    /// Takes in whether the window is fullscreen now and how long ago the page
+    /// asked for it, and says whether the page should exit fullscreen: either
+    /// because the window left native fullscreen after reaching it, or because
+    /// the window never entered native fullscreen before [`ENTER_TIMEOUT`].
+    fn left_or_timed_out(&mut self, fullscreen: bool, elapsed: Duration) -> bool {
+        if self.left(fullscreen) {
+            return true;
+        }
+        !self.reached && !fullscreen && elapsed >= ENTER_TIMEOUT
     }
 
     /// Whether the window is fullscreen because of the page alone.
@@ -162,14 +175,18 @@ impl BrowserWindow {
         )
     }
 
-    /// The window left fullscreen by some other way, like its green button:
-    /// the page goes with it.
+    /// The window left fullscreen by some other way, like its green button,
+    /// or never entered native fullscreen before [`ENTER_TIMEOUT`]: the page
+    /// goes with it.
     fn watch_window_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fullscreen = window.is_fullscreen();
         let Some(state) = self.links.fullscreen.as_mut() else {
             return;
         };
-        if state.window.left(fullscreen) {
+        if state
+            .window
+            .left_or_timed_out(fullscreen, state.since.elapsed())
+        {
             let tab = state.tab;
             self.links.fullscreen = None;
             self.exit_page_fullscreen(tab, cx);
@@ -275,5 +292,27 @@ mod tests {
         assert!(!WindowFullscreen::new(true).owed_back(true));
         // Already out, by some other way.
         assert!(!WindowFullscreen::new(false).owed_back(false));
+    }
+
+    #[test]
+    fn page_fullscreen_times_out_when_native_fullscreen_is_never_reached() {
+        let mut window = WindowFullscreen::new(false);
+        assert!(!window.left_or_timed_out(false, Duration::ZERO));
+        assert!(!window.left_or_timed_out(false, Duration::from_millis(250)));
+        assert!(!window.left_or_timed_out(false, ENTER_TIMEOUT - Duration::from_millis(1)));
+        assert!(window.left_or_timed_out(false, ENTER_TIMEOUT));
+        assert!(window.left_or_timed_out(false, ENTER_TIMEOUT + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn page_fullscreen_does_not_time_out_once_native_fullscreen_is_reached() {
+        let mut window = WindowFullscreen::new(false);
+        assert!(!window.left_or_timed_out(true, Duration::from_millis(500)));
+        assert!(!window.left_or_timed_out(true, ENTER_TIMEOUT + Duration::from_secs(10)));
+        assert!(window.left_or_timed_out(false, ENTER_TIMEOUT + Duration::from_secs(11)));
+
+        let mut at_deadline = WindowFullscreen::new(false);
+        assert!(!at_deadline.left_or_timed_out(true, ENTER_TIMEOUT));
+        assert!(!at_deadline.left_or_timed_out(true, ENTER_TIMEOUT + Duration::from_secs(1)));
     }
 }

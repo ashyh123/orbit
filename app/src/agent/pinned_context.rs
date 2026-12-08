@@ -1,4 +1,4 @@
-//! Live MCP Resource registry (`orbit://context/pinned`) backed by `dirty_epoch` caching.
+//! Live MCP Resource registry (`sedna://context/pinned`) backed by `dirty_epoch` caching.
 
 use std::{
     collections::HashMap,
@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-pub const PINNED_URI: &str = "orbit://context/pinned";
+pub const PINNED_URI: &str = "sedna://context/pinned";
 
 const EVAL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -133,7 +133,7 @@ fn prune_closed(cx: &mut App) {
 }
 
 /// Lists MCP resource descriptors for pinned browser context. Always includes
-/// `orbit://context/pinned` and one `orbit://context/pinned/<tab_id>` per
+/// `sedna://context/pinned` and one `sedna://context/pinned/<tab_id>` per
 /// currently pinned tab after pruning closed tabs.
 pub fn list_descriptors(cx: &mut App) -> Vec<Value> {
     init(cx);
@@ -143,7 +143,7 @@ pub fn list_descriptors(cx: &mut App) -> Vec<Value> {
     out.push(json!({
         "uri": PINNED_URI,
         "name": "Pinned Browser Context",
-        "description": "Live Markdown snapshot of tabs pinned for agent context in Orbit.",
+        "description": "Live Markdown snapshot of tabs pinned for agent context in Sedna.",
         "mimeType": "text/markdown",
     }));
     for entry in entries {
@@ -172,7 +172,7 @@ fn parse_uri(uri: &str) -> Option<ResourceTarget> {
     if uri == PINNED_URI {
         return Some(ResourceTarget::All);
     }
-    let rest = uri.strip_prefix("orbit://context/pinned/")?;
+    let rest = uri.strip_prefix("sedna://context/pinned/")?;
     if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -181,7 +181,7 @@ fn parse_uri(uri: &str) -> Option<ResourceTarget> {
 
 fn empty_instructions_markdown() -> String {
     "# Pinned Context\n\n\
-     No tabs are currently pinned for agent context in Orbit.\n\n\
+     No tabs are currently pinned for agent context in Sedna.\n\n\
      To pin a tab, open the Command Bar (`Cmd+K`) and run **Pin Page for Agents (MCP)**, \
      or right-click a tab in the sidebar.\n"
         .to_string()
@@ -218,7 +218,7 @@ fn format_combined_markdown(target: ResourceTarget, items: &[(u64, String)]) -> 
     }
 }
 
-/// Reads `orbit://context/pinned` or `orbit://context/pinned/<tab_id>`,
+/// Reads `sedna://context/pinned` or `sedna://context/pinned/<tab_id>`,
 /// returning cached Markdown when `dirty_epoch` and `url` match, or evaluating
 /// silently via stealth-safe `DevToolsFfi` `Runtime.evaluate`.
 pub fn read_resource(uri: &str, cx: &mut App) -> Task<Result<Value, Error>> {
@@ -431,15 +431,15 @@ mod tests {
     #[test]
     fn parse_uri_accepts_pinned_root_and_tab_ids() {
         assert_eq!(
-            parse_uri("orbit://context/pinned"),
+            parse_uri("sedna://context/pinned"),
             Some(ResourceTarget::All)
         );
         assert_eq!(
-            parse_uri("orbit://context/pinned/42"),
+            parse_uri("sedna://context/pinned/42"),
             Some(ResourceTarget::Tab(42))
         );
-        assert_eq!(parse_uri("orbit://context/pinned/"), None);
-        assert_eq!(parse_uri("orbit://context/pinned/abc"), None);
-        assert_eq!(parse_uri("orbit://other"), None);
+        assert_eq!(parse_uri("sedna://context/pinned/"), None);
+        assert_eq!(parse_uri("sedna://context/pinned/abc"), None);
+        assert_eq!(parse_uri("sedna://other"), None);
     }
 }

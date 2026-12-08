@@ -674,7 +674,7 @@ mod tests {
     fn web_url_and_adblock_status_text() {
         assert!(is_web_url("https://example.com/path"));
         assert!(is_web_url("http://news.example.org"));
-        assert!(!is_web_url("orbit://settings"));
+        assert!(!is_web_url("sedna://settings"));
         assert!(!is_web_url("file:///tmp/index.html"));
         assert!(!is_web_url("about:blank"));
         assert!(!is_web_url(""));

@@ -751,7 +751,7 @@ mod tests {
     #[test]
     fn socket_path_is_deterministic_and_within_limit() {
         let orbit_sock =
-            PathBuf::from("/Users/someone/Library/Application Support/Orbit Browser/agent.sock");
+            PathBuf::from("/Users/someone/Library/Application Support/Sedna/agent.sock");
         let p1 = session_socket_path(&orbit_sock, "my-session");
         let p2 = session_socket_path(&orbit_sock, "my-session");
         let p3 = session_socket_path(&orbit_sock, "other-session");

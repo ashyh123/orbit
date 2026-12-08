@@ -12,8 +12,8 @@ use gpui::App;
 
 use crate::brand;
 
-/// Where reports go.
-pub const ADDRESS: &str = "hello@browsewithorbit.com";
+/// Where reports go (empty opens GitHub issues instead of email).
+pub const ADDRESS: &str = "";
 
 fn subject() -> String {
     format!(
@@ -39,6 +39,13 @@ fn body(system: &str, attached: bool) -> String {
 
 /// Starts a report, with `report` attached if there is one.
 pub fn compose(report: Option<&Path>, cx: &App) {
+    if ADDRESS.is_empty() {
+        cx.open_url(&format!("{}/issues", brand::WEBSITE_URL));
+        if let Some(report) = report {
+            cx.reveal_path(report);
+        }
+        return;
+    }
     let system = platform::system_description();
     let body = body(&system, report.is_some());
     if platform::compose_in_mail(ADDRESS, &subject(), &body, report) {

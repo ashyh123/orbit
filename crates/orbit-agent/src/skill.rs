@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 const RAW_SKILL_MD: &str = include_str!("../assets/SKILL.md");
 
 /// Skill directory name under `~/.agents/skills/`, `~/.claude/skills/`, etc.
-pub const SKILL_DIR_NAME: &str = "orbit-browser";
+pub const SKILL_DIR_NAME: &str = "sedna-browser";
 
 /// Supported skill installation targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -215,12 +215,12 @@ mod tests {
     #[test]
     fn embedded_skill_has_frontmatter_and_version() {
         let md = skill_markdown();
-        assert!(md.starts_with("---\nname: orbit-browser\n"));
+        assert!(md.starts_with("---\nname: sedna-browser\n"));
         assert!(md.contains(env!("CARGO_PKG_VERSION")));
         assert!(!md.contains("{{VERSION}}"));
         assert!(md
             .trim_end()
-            .ends_with("[orbit-browser:skill] end of guide"));
+            .ends_with("[sedna-browser:skill] end of guide"));
     }
 
     #[test]
@@ -237,8 +237,8 @@ mod tests {
             "concurrency",
             "page.watch",
             "wait(for=\"watch\")",
-            "~/.orbit/skills/",
-            "orbit skill save|list|run|rm",
+            "~/.sedna/skills/",
+            "sedna skill save|list|run|rm",
             "orbit.skill(",
             "orbit.skills",
             "navigator.modelContext",

@@ -1,6 +1,6 @@
 # What backup-profile.sh and restore-profile.sh share. Sourced, not run.
 
-NAME="Orbit Browser"
+NAME="Sedna"
 # What the browser was called before. Its folders move to the new name the
 # first time the new build starts; until then they are the ones to use.
 OLD_NAME="Bark Browser"

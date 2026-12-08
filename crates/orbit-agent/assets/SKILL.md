@@ -1,31 +1,31 @@
 ---
-name: orbit-browser
+name: sedna-browser
 description: >
   Use by default whenever a task on macOS needs a live browser: opening or
   operating websites, filling forms, uploading or downloading files, taking
   screenshots, extracting page data, running logged-in workflows, web app
-  QA/debugging, or collaborating with the user on an open tab. Orbit Browser
+  QA/debugging, or collaborating with the user on an open tab. Sedna
   is a native macOS browser with zero built-in AI, 0.13ms SHM accessibility
   snapshots, silent background execution (`agents_quiet` never switches the
   user's space/tab or raises windows), and QuickJS-NG multi-step batching
-  (`orbit run`).
+  (`sedna run`).
 metadata:
   version: "{{VERSION}}"
 ---
 
-# Orbit Browser (`orbit` v{{VERSION}})
+# Sedna (`sedna` v{{VERSION}})
 
-Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts, enabled by default via `agents: true` in **Settings › Experimental › Let agents use Orbit**; `cli.sock` for `orbit import`, `orbit status`, and `orbit doctor`). If Orbit isn't running yet on macOS, `orbit` automatically launches it silently in the background (`--background`, opt out with `ORBIT_NO_AUTO_LAUNCH=1`) without stealing focus.
+Sedna is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts, enabled by default via `agents: true` in **Settings › Experimental › Let agents use Sedna**; `cli.sock` for `sedna import`, `sedna status`, and `sedna doctor`). If Sedna isn't running yet on macOS, `sedna` automatically launches it silently in the background (`--background`, opt out with `SEDNA_NO_AUTO_LAUNCH=1` or `ORBIT_NO_AUTO_LAUNCH=1`) without stealing focus.
 
-> **Version Freshness & Truncation Guard**: `orbit skill` prints the version-matched guide ending with `[orbit-browser:skill] end of guide`. If `orbit --version` differs from `{{VERSION}}` or that sentinel line is missing, run `orbit skill` (or `orbit skill > "$TMPDIR/orbit-browser-skill.md"` and read in slices) before continuing.
+> **Version Freshness & Truncation Guard**: `sedna skill` prints the version-matched guide ending with `[sedna-browser:skill] end of guide`. If `sedna --version` differs from `{{VERSION}}` or that sentinel line is missing, run `sedna skill` (or `sedna skill > "$TMPDIR/sedna-browser-skill.md"` and read in slices) before continuing.
 
 ## Fast Decision Trees
 
 ### 1. Execution Surface
-- **Default for any multi-step work: one `script` call (MCP) or `orbit run --session <id>` (CLI)**: Execute open, act, wait, and snapshot in **one call** without LLM round-trips; branch with `if`/loops on what the page shows instead of returning to you between steps. The `script` tool description lists the full SDK as TypeScript declarations. Persistent sessions keep top-level bindings and `Page` handles across invocations; clean up with `orbit session close <id>`. A failure names the script line and the Orbit calls that completed first, so fix that line and rerun. Return only what you need: results over 32 KB of JSON are cut off.
-- **Single `orbit mcp` tools (43 full / 7 `--slim` / 1-tool `--micro`)**: `orbit setup-mcp` defaults to `--slim` (`script`, `open`, `snapshot`, `read`, `hand_off`, `wait_for_control`, `release` — cutting `tools/list` schema overhead by >70% while `script` retains full SDK access); `--micro` exposes only `script` (>100x handshake compression, call `orbit.help(topic?)` for API). For exploring an unknown page, take a `snapshot` (pass `{ compact: true }` on list-heavy pages to fold repeating rows/cards); once you know the page, switch back to `script`.
-- **`orbit audit [--tail N] [--since 1h] [--tool <name>] [--json]`**: Inspect the local `0600` redacted JSONL agent audit log (`<profile>/agent-audit.jsonl`).
-- **`orbit call <tool> '{...}'`**: One-off CLI invocation for a single tool without MCP or a script file.
+- **Default for any multi-step work: one `script` call (MCP) or `sedna run --session <id>` (CLI)**: Execute open, act, wait, and snapshot in **one call** without LLM round-trips; branch with `if`/loops on what the page shows instead of returning to you between steps. The `script` tool description lists the full SDK as TypeScript declarations. Persistent sessions keep top-level bindings and `Page` handles across invocations; clean up with `sedna session close <id>`. A failure names the script line and the Sedna calls that completed first, so fix that line and rerun. Return only what you need: results over 32 KB of JSON are cut off.
+- **Single `sedna mcp` tools (43 full / 7 `--slim` / 1-tool `--micro`)**: `sedna setup-mcp` defaults to `--slim` (`script`, `open`, `snapshot`, `read`, `hand_off`, `wait_for_control`, `release` — cutting `tools/list` schema overhead by >70% while `script` retains full SDK access); `--micro` exposes only `script` (>100x handshake compression, call `orbit.help(topic?)` for API). For exploring an unknown page, take a `snapshot` (pass `{ compact: true }` on list-heavy pages to fold repeating rows/cards); once you know the page, switch back to `script`.
+- **`sedna audit [--tail N] [--since 1h] [--tool <name>] [--json]`**: Inspect the local `0600` redacted JSONL agent audit log (`<profile>/agent-audit.jsonl`).
+- **`sedna call <tool> '{...}'`**: One-off CLI invocation for a single tool without MCP or a script file.
 
 ### 2. Profile & Space Model
 - **Default `open`** → **Main profile** (signed-in user profile in a new quiet TaskSpace; never steals focus or switches the user's Space). Pass `profile: "ephemeral"` or `profile: "isolated"` (or `profile_mode: "ephemeral"`) for a clean, logged-out ephemeral session with zero cookie leakage.
@@ -33,12 +33,12 @@ Orbit is a local-first macOS desktop browser with **zero built-in AI**. Agents c
   - **Dispose (no user handoff needed)**: call `release({ summary })` (default `keep: []`) to close agent tabs and destroy the temporary Space with zero residue in `ui-preferences.json` / `session.json`.
   - **Deliver (hand results to the user)**: call `release({ keep: ["t2"] | "all", name: "Order Review", present: "notify" | "switch" | "silent", summary })` to drop noise tabs, promote kept tabs to a persistent user Space (default `present: "notify"` adds a sidebar badge without stealing focus), and preserve it across disconnects (it sleeps when idle instead of auto-destroying).
 - **Safe logged-in copy (`profile_mode: "clone_space"`, `source_space_id`)**: Clones cookies from a user Space into an isolated ephemeral Space without touching the user's live session.
-- **Any user Space (`spaces` → `switch_space(space, reason)` or `open({ url, space })`)**: All Spaces and windows (including private windows) are open to agents by default without `No access` or `Ask` gates. `switch_space` and `open({ space })` attach directly and open tabs in the target Space (no duplicate domain-named space; `orbit call open '{"url":"...","space":"..."}'` preserves the tab in that Space on exit), auto-detaching any prior workspace without closing user tabs.
-- **Live human window (`spaces` → `take_over({ reason, window_id?, space_id?, tab_id? })`)**: Attaches directly to any open user window/Space (including private windows) with Orbit's native CoreAnimation HUD, auto-detaching any prior workspace without closing user tabs.
+- **Any user Space (`spaces` → `switch_space(space, reason)` or `open({ url, space })`)**: All Spaces and windows (including private windows) are open to agents by default without `No access` or `Ask` gates. `switch_space` and `open({ space })` attach directly and open tabs in the target Space (no duplicate domain-named space; `sedna call open '{"url":"...","space":"..."}'` preserves the tab in that Space on exit), auto-detaching any prior workspace without closing user tabs.
+- **Live human window (`spaces` → `take_over({ reason, window_id?, space_id?, tab_id? })`)**: Attaches directly to any open user window/Space (including private windows) with Sedna's native CoreAnimation HUD, auto-detaching any prior workspace without closing user tabs.
 
-## QuickJS-NG SDK (`orbit run`)
+## QuickJS-NG SDK (`sedna run`)
 
-Run inline (`-e`), from a file (`orbit run workflow.js`), or via stdin (`orbit run --session work`). Global helpers: `OrbitError`, `sleep(ms)`, `console.*`, `fs.{readText, writeText, readJson, writeJson, exists, mkdir, list}`, `env`, `cwd`, `btoa`/`atob`, `URL`/`URLSearchParams`, `findRef(snap, query)`, `findRefs(snap, query)`.
+Run inline (`-e`), from a file (`sedna run workflow.js`), or via stdin (`sedna run --session work`). Global helpers: `OrbitError`, `sleep(ms)`, `console.*`, `fs.{readText, writeText, readJson, writeJson, exists, mkdir, list}`, `env`, `cwd`, `btoa`/`atob`, `URL`/`URLSearchParams`, `findRef(snap, query)`, `findRefs(snap, query)`.
 
 ```js
 // Open ephemeral page, snapshot viewport, act with string ref or semantic locator
@@ -87,10 +87,10 @@ await orbit.release({ summary: "Completed checkout", keep: [p.id], name: "Order 
 - **Multi-field atomic form fills & batching**: `page.fill({ "css:#email": "...", "css:#role": ["admin"] }, { submit: "css:#submit", then_snapshot: true })` and `page.batch(steps, opts)` run atomically with `mode: "auto" | "trusted" | "fast"` (`click`/`type`/`fill`/`batch`).
 - **Passive API discovery + parallel turbo fetch**: `page.apis()` / `network(action="apis")` surfaces observed endpoints (headers redacted); pass URLs to `page.fetchAll(requests, { concurrency })` to bypass UI pagination while staying in the real authenticated session.
 - **Multi-condition zero-poll reactive waits**: `page.watch([{ kind: "network", value: "..." }, { kind: "selector", value: "...", state: "visible" }], { timeoutMs })` / `wait(for="watch")` races conditions without polling.
-- **Zero-LLM local compiled skills (`~/.orbit/skills/`)**: manage saved JS skills with `orbit skill save|list|run|rm`, and invoke or manage them in-process via `await orbit.skill(name, params)` and `orbit.skills`.
+- **Zero-LLM local compiled skills (`~/.sedna/skills/`)**: manage saved JS skills with `sedna skill save|list|run|rm`, and invoke or manage them in-process via `await orbit.skill(name, params)` and `orbit.skills`.
 - **WebMCP (`navigator.modelContext`)**: watch for `[webmcp: ...]` in the `snapshot` header and call `page.webmcp.list()` / `page.webmcp.call(name, args)`.
 
-## Complete 43-Tool Reference (`orbit mcp` / `orbit call`)
+## Complete 43-Tool Reference (`sedna mcp` / `sedna call`)
 
 | Group | Tools & Key Parameters |
 | :--- | :--- |
@@ -103,8 +103,8 @@ await orbit.release({ summary: "Completed checkout", keep: [p.id], name: "Order 
 
 ## Quiet Background Mode & Human-in-the-Loop Protocol
 
-- **`agents_quiet` is ON by default** (and `--background` launches silently): Orbit never switches the user's active Space or tab and never raises windows during background work.
-- **Amber Toolbar Indicator Rule**: Whenever you call `hand_off` for a CAPTCHA, 2FA challenge, or login wall, **explicitly tell the user in chat/terminal to click Orbit's amber toolbar indicator** to review or take control.
+- **`agents_quiet` is ON by default** (and `--background` launches silently): Sedna never switches the user's active Space or tab and never raises windows during background work.
+- **Amber Toolbar Indicator Rule**: Whenever you call `hand_off` for a CAPTCHA, 2FA challenge, or login wall, **explicitly tell the user in chat/terminal to click Sedna's amber toolbar indicator** to review or take control.
 - **Hard Guardrails**: NEVER attempt to bypass CAPTCHAs, anti-bot challenges, or payment/checkout gates; hand off to the user and wait via `wait_for_control` (or resume after confirmation).
 
 ## Unrestricted Tool Capabilities & Error Recovery
@@ -121,10 +121,10 @@ await orbit.release({ summary: "Completed checkout", keep: [p.id], name: "Order 
   - `refused`: Operation could not be completed on a missing or closed target.
   - `dialog` blocking clicks: Inspect `receipt.dialog` and resolve with `dialog({ accept: true|false, prompt_text? })`.
   - `stopped`: User closed the Space or disconnected.
-  - `not_yet` / `bad_request` / `unknown_method` / `failed`: Check parameters, readiness, or `orbit doctor`.
+  - `not_yet` / `bad_request` / `unknown_method` / `failed`: Check parameters, readiness, or `sedna doctor`.
 - **Diagnostics & Setup**:
-  - `orbit doctor` / `orbit status` — check `orbit` PATH, `cli.sock`, `agent.sock` (`0600`), MCP configs, and `session-host` `.log` files.
-  - `orbit install-cli` / `orbit setup-mcp` / `orbit install-skill` — wire CLI symlink, MCP clients, and skills.
-  - `orbit import list` / `orbit import --browser chrome --only cookies,bookmarks` — works whenever Orbit is running.
+  - `sedna doctor` / `sedna status` — check `sedna` PATH, `cli.sock`, `agent.sock` (`0600`), MCP configs, and `session-host` `.log` files.
+  - `sedna install-cli` / `sedna setup-mcp` / `sedna install-skill` — wire CLI symlink, MCP clients, and skills.
+  - `sedna import list` / `sedna import --browser chrome --only cookies,bookmarks` — works whenever Sedna is running.
 
-[orbit-browser:skill] end of guide
+[sedna-browser:skill] end of guide

@@ -232,14 +232,14 @@ pub fn inspect_client(client: McpClient, home: &Path) -> ClientStatus {
         Ok(val) => {
             let cmd = val
                 .get("mcpServers")
-                .and_then(|s| s.get("orbit"))
+                .and_then(|s| s.get("sedna"))
                 .and_then(|o| o.get("command"))
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             ClientStatus {
                 client,
                 detected,
-                configured: val.get("mcpServers").and_then(|s| s.get("orbit")).is_some(),
+                configured: val.get("mcpServers").and_then(|s| s.get("sedna")).is_some(),
                 config_path,
                 command: cmd,
                 error: None,
@@ -484,12 +484,12 @@ fn update_json_mcp(
         .as_object_mut()
         .ok_or_else(|| format!("`mcpServers` in {} is not an object", path.display()))?;
 
-    let unchanged = servers.get("orbit").is_some_and(|v| v == &desired);
+    let unchanged = servers.get("sedna").is_some_and(|v| v == &desired);
     if unchanged {
         return Ok((existing.unwrap_or_default().to_string(), false));
     }
 
-    servers.insert("orbit".to_string(), desired);
+    servers.insert("sedna".to_string(), desired);
     let mut rendered = serde_json::to_string_pretty(&root)
         .map_err(|err| format!("Failed to serialize JSON for {}: {err}", path.display()))?;
     rendered.push('\n');
@@ -518,7 +518,7 @@ fn remove_json_mcp(existing: &str, path: &Path) -> Result<(String, bool), String
     else {
         return Ok((existing.to_string(), false));
     };
-    if servers.remove("orbit").is_none() {
+    if servers.remove("sedna").is_none() {
         return Ok((existing.to_string(), false));
     }
     let mut rendered = serde_json::to_string_pretty(&root)
@@ -549,7 +549,7 @@ fn codex_orbit_section(command: &str, mode: McpMode) -> Vec<String> {
         McpMode::Micro => "[\"mcp\", \"--micro\"]",
     };
     vec![
-        "[mcp_servers.orbit]".to_string(),
+        "[mcp_servers.sedna]".to_string(),
         format!("command = \"{}\"", toml_escape_string(command)),
         format!("args = {args}"),
     ]
@@ -581,7 +581,7 @@ fn find_toml_section_bounds(lines: &[&str], section: &str) -> Option<(usize, usi
 
 fn read_codex_orbit_command(raw: &str) -> Option<String> {
     let lines: Vec<&str> = raw.lines().collect();
-    let (start, end) = find_toml_section_bounds(&lines, "mcp_servers.orbit")?;
+    let (start, end) = find_toml_section_bounds(&lines, "mcp_servers.sedna")?;
     for line in &lines[start + 1..end] {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("command") {
@@ -613,7 +613,7 @@ fn update_codex_toml(existing: Option<&str>, command: &str, mode: McpMode) -> (S
 
     let lines: Vec<&str> = raw.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 4);
-    if let Some((start, end)) = find_toml_section_bounds(&lines, "mcp_servers.orbit") {
+    if let Some((start, end)) = find_toml_section_bounds(&lines, "mcp_servers.sedna") {
         for line in &lines[..start] {
             out.push((*line).to_string());
         }
@@ -642,7 +642,7 @@ fn update_codex_toml(existing: Option<&str>, command: &str, mode: McpMode) -> (S
 
 fn remove_codex_toml(raw: &str) -> (String, bool) {
     let lines: Vec<&str> = raw.lines().collect();
-    let Some((start, end)) = find_toml_section_bounds(&lines, "mcp_servers.orbit") else {
+    let Some((start, end)) = find_toml_section_bounds(&lines, "mcp_servers.sedna") else {
         return (raw.to_string(), false);
     };
 
@@ -724,9 +724,9 @@ mod tests {
             let parsed: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
             assert_eq!(parsed["theme"], json!("dark"));
             assert_eq!(parsed["mcpServers"]["other"]["command"], json!("npx"));
-            assert_eq!(parsed["mcpServers"]["orbit"]["command"], json!(cmd));
+            assert_eq!(parsed["mcpServers"]["sedna"]["command"], json!(cmd));
             assert_eq!(
-                parsed["mcpServers"]["orbit"]["args"],
+                parsed["mcpServers"]["sedna"]["args"],
                 json!(["mcp", "--slim"])
             );
 
@@ -736,7 +736,7 @@ mod tests {
             assert_eq!(full[0].action, "updated");
             let parsed_full: Value =
                 serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
-            assert_eq!(parsed_full["mcpServers"]["orbit"]["args"], json!(["mcp"]));
+            assert_eq!(parsed_full["mcpServers"]["sedna"]["args"], json!(["mcp"]));
 
             // --micro switches to 1-tool Code Mode args.
             let micro =
@@ -745,16 +745,16 @@ mod tests {
             let parsed_micro: Value =
                 serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
             assert_eq!(
-                parsed_micro["mcpServers"]["orbit"]["args"],
+                parsed_micro["mcpServers"]["sedna"]["args"],
                 json!(["mcp", "--micro"])
             );
 
-            // Uninstall removes only `orbit`.
+            // Uninstall removes only `sedna`.
             let removed = uninstall_clients(&home.0, &[client], false).unwrap();
             assert_eq!(removed[0].action, "removed");
             let after: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
             assert_eq!(after["mcpServers"]["other"]["command"], json!("npx"));
-            assert!(after["mcpServers"].get("orbit").is_none());
+            assert!(after["mcpServers"].get("sedna").is_none());
         }
     }
 
@@ -783,13 +783,13 @@ mod tests {
     fn codex_toml_preserves_comments_other_sections_and_uninstalls_cleanly() {
         let home = Folder::new("mcp-codex");
         let cfg = McpClient::Codex.config_path(&home.0);
-        let cmd = "/Applications/Orbit Browser.app/Contents/MacOS/orbit";
+        let cmd = "/Applications/Sedna.app/Contents/MacOS/sedna";
 
         // Fresh create.
         let res = setup_clients(&home.0, &[McpClient::Codex], cmd, false).unwrap();
         assert_eq!(res[0].action, "created");
         let first_text = fs::read_to_string(&cfg).unwrap();
-        assert!(first_text.contains("[mcp_servers.orbit]"));
+        assert!(first_text.contains("[mcp_servers.sedna]"));
         assert!(first_text.contains("args = [\"mcp\", \"--slim\"]"));
 
         // Idempotent.
@@ -813,15 +813,15 @@ args = [\"serve\"]
         let updated_text = fs::read_to_string(&cfg).unwrap();
         assert!(updated_text.contains("# Codex config"));
         assert!(updated_text.contains("[mcp_servers.other]"));
-        assert!(updated_text.contains("[mcp_servers.orbit]"));
+        assert!(updated_text.contains("[mcp_servers.sedna]"));
 
-        // Uninstall removes only [mcp_servers.orbit].
+        // Uninstall removes only [mcp_servers.sedna].
         let removed = uninstall_clients(&home.0, &[McpClient::Codex], false).unwrap();
         assert_eq!(removed[0].action, "removed");
         let final_text = fs::read_to_string(&cfg).unwrap();
         assert!(final_text.contains("# Codex config"));
         assert!(final_text.contains("[mcp_servers.other]"));
-        assert!(!final_text.contains("[mcp_servers.orbit]"));
+        assert!(!final_text.contains("[mcp_servers.sedna]"));
 
         // --micro writes ["mcp", "--micro"] to Codex TOML.
         let micro =

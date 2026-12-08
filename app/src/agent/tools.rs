@@ -7693,6 +7693,7 @@ mod tests {
             "javascript:alert(1)",
             "data:text/html,hi",
             "about:blank",
+            "sedna://history",
             "orbit://history",
             "view-source:https://example.com/",
             "devtools://devtools/bundled/inspector.html",

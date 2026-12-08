@@ -195,8 +195,8 @@ UUID: 7f2e1e9c-8a3b-3d5c-9e0f-1a2b3c4d5e6f (arm64) /r/0.1.2/dSYMs/orbit-browser.
     #[test]
     fn the_helper_is_found_in_its_plain_helper_app() {
         let [main, helper, cli] = sources(Path::new("/t/release"), Path::new("/b/X.app"));
-        assert_eq!(cli.1, Path::new("/t/release/orbit.dSYM"));
-        assert_eq!(cli.2, Path::new("/b/X.app/Contents/MacOS/orbit"));
+        assert_eq!(cli.1, Path::new("/t/release/sedna.dSYM"));
+        assert_eq!(cli.2, Path::new("/b/X.app/Contents/MacOS/sedna"));
         assert_eq!(main.1, Path::new("/t/release/orbit-browser.dSYM"));
         assert_eq!(main.2, Path::new("/b/X.app/Contents/MacOS/orbit-browser"));
         assert_eq!(helper.1, Path::new("/t/release/orbit-browser_helper.dSYM"));

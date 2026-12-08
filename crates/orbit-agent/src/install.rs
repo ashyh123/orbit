@@ -15,8 +15,8 @@ use std::{
 
 use serde_json::{json, Value};
 
-/// Standard macOS bundle path for the `orbit` CLI binary.
-pub const DEFAULT_APP_ORBIT_PATH: &str = "/Applications/Orbit Browser.app/Contents/MacOS/orbit";
+/// Standard macOS bundle path for the `sedna` CLI binary.
+pub const DEFAULT_APP_ORBIT_PATH: &str = "/Applications/Sedna.app/Contents/MacOS/sedna";
 /// Preferred system-wide symlink destination when writable.
 pub const SYSTEM_BIN_DIR: &str = "/usr/local/bin";
 
@@ -87,7 +87,7 @@ pub fn resolve_orbit_binary(explicit_source: Option<&Path>) -> Result<PathBuf, S
 }
 
 fn resolve_from_exe(exe: &Path, app_orbit: &Path) -> Result<PathBuf, String> {
-    let sibling = exe.with_file_name("orbit");
+    let sibling = exe.with_file_name("sedna");
     let in_bundle = exe
         .ancestors()
         .any(|p| p.extension().is_some_and(|ext| ext == "app"));
@@ -109,7 +109,7 @@ fn resolve_from_exe(exe: &Path, app_orbit: &Path) -> Result<PathBuf, String> {
             .map_err(|err| format!("Failed to resolve {}: {err}", app_orbit.display()));
     }
     Err(format!(
-        "Could not locate the `orbit` binary near {}",
+        "Could not locate the `sedna` binary near {}",
         exe.display()
     ))
 }
@@ -123,7 +123,7 @@ pub fn default_link_path() -> Result<PathBuf, String> {
 
 fn default_link_path_with(system_bin_dir: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
     if is_dir_writable(system_bin_dir) {
-        return Ok(system_bin_dir.join("orbit"));
+        return Ok(system_bin_dir.join("sedna"));
     }
     let Some(home) = home else {
         return Err(format!(
@@ -131,7 +131,7 @@ fn default_link_path_with(system_bin_dir: &Path, home: Option<&Path>) -> Result<
             system_bin_dir.display()
         ));
     };
-    Ok(home.join(".local").join("bin").join("orbit"))
+    Ok(home.join(".local").join("bin").join("sedna"))
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -243,11 +243,11 @@ pub fn cli_install_status_with(
 }
 
 fn find_existing_install(system_bin_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let sys = system_bin_dir.join("orbit");
+    let sys = system_bin_dir.join("sedna");
     if fs::symlink_metadata(&sys).is_ok() {
         return Some(sys);
     }
-    let user = home?.join(".local").join("bin").join("orbit");
+    let user = home?.join(".local").join("bin").join("sedna");
     if fs::symlink_metadata(&user).is_ok() {
         return Some(user);
     }
@@ -414,9 +414,9 @@ mod tests {
     fn install_is_idempotent_and_uninstalls_cleanly() {
         let dir = Folder::new("cli-install");
         let bin_dir = dir.0.join("bin");
-        let source = dir.0.join("orbit-real");
-        fs::write(&source, b"#!/bin/sh\necho orbit\n").unwrap();
-        let dest = bin_dir.join("orbit");
+        let source = dir.0.join("sedna-real");
+        fs::write(&source, b"#!/bin/sh\necho sedna\n").unwrap();
+        let dest = bin_dir.join("sedna");
 
         let path_env = OsStr::new(bin_dir.to_str().unwrap());
 
@@ -455,9 +455,9 @@ mod tests {
     #[test]
     fn refuses_to_overwrite_or_remove_unrelated_regular_file() {
         let dir = Folder::new("cli-refuse");
-        let source = dir.0.join("orbit-real");
-        fs::write(&source, b"orbit").unwrap();
-        let dest = dir.0.join("orbit");
+        let source = dir.0.join("sedna-real");
+        fs::write(&source, b"sedna").unwrap();
+        let dest = dir.0.join("sedna");
         fs::write(&dest, b"unrelated tool").unwrap();
 
         let err = install_cli_at(&source, &dest, None).unwrap_err();
@@ -474,6 +474,6 @@ mod tests {
         let dir = Folder::new("cli-fallback");
         let missing_sys = dir.0.join("no-such-usr-local-bin");
         let path = default_link_path_with(&missing_sys, Some(&dir.0)).unwrap();
-        assert_eq!(path, dir.0.join(".local").join("bin").join("orbit"));
+        assert_eq!(path, dir.0.join(".local").join("bin").join("sedna"));
     }
 }

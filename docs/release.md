@@ -1,4 +1,6 @@
-# Releasing Orbit
+# Releasing Sedna
+
+> **Note:** Official upstream `browsewithorbit.com` / `emilnator/orbit-releases` / `Q2DQ63L368` values have been cleared from `xtask/updates.json` and `xtask/telemetry.json`. Fill in your own Apple Team ID, Sparkle feed URL/key, and optional telemetry config before publishing signed releases.
 
 Everything here runs on a Mac. Signing, notarization, the disk image, the feed
 and a delta update were proven by 0.1.0 and 0.1.1, published this way and checked

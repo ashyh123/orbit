@@ -13,14 +13,14 @@ use crate::logging::early;
 /// The full name: the app, its menu, its folders.
 macro_rules! name {
     () => {
-        "Orbit Browser"
+        "Sedna"
     };
 }
 
-/// The name in a sentence: "Orbit crashed last time."
+/// The name in a sentence: "Sedna crashed last time."
 macro_rules! short_name {
     () => {
-        "Orbit"
+        "Sedna"
     };
 }
 
@@ -36,19 +36,17 @@ pub(crate) use {name, old_name, short_name};
 pub const NAME: &str = name!();
 pub const SHORT_NAME: &str = short_name!();
 
-/// The scheme of the browser's own pages: `orbit://settings`.
-pub const SCHEME: &str = "orbit";
+/// The scheme of the browser's own pages: `sedna://settings`.
+pub const SCHEME: &str = "sedna";
 
 /// What the browser was called before. Only read, to move its folders and to
 /// take the old scheme in addresses saved under it.
 pub const OLD_NAME: &str = old_name!();
-pub const OLD_SCHEME: &str = "bark";
+pub const OLD_SCHEME: &str = "orbit";
 
-/// Where the source and the website are. There is no public repository yet,
-/// and the About page leaves its row out while this is None: set it to the
-/// repository's address when it is public.
-pub const SOURCE_URL: Option<&str> = Some("https://github.com/emilnator/orbit");
-pub const WEBSITE_URL: &str = "https://browsewithorbit.com";
+/// Where the source and the website are.
+pub const SOURCE_URL: Option<&str> = Some("https://github.com/ashyh123/orbit");
+pub const WEBSITE_URL: &str = "https://github.com/ashyh123/orbit";
 
 /// The license the browser's own code is under.
 pub const LICENSE: &str = "GPL-3.0";
@@ -280,12 +278,9 @@ mod tests {
         let home = Path::new("/Users/me");
         assert_eq!(
             profile_dir_in(home),
-            Path::new("/Users/me/Library/Application Support/Orbit Browser")
+            Path::new("/Users/me/Library/Application Support/Sedna")
         );
-        assert_eq!(
-            logs_dir_in(home),
-            Path::new("/Users/me/Library/Logs/Orbit Browser")
-        );
+        assert_eq!(logs_dir_in(home), Path::new("/Users/me/Library/Logs/Sedna"));
     }
 
     #[test]

@@ -465,7 +465,7 @@ mod tests {
         );
         assert_eq!(
             Profile::Release.app_path(target),
-            Path::new("/t/release-bundle/Orbit Browser.app")
+            Path::new("/t/release-bundle/Sedna.app")
         );
         assert_eq!(Profile::Dev.binaries(target), Path::new("/t/debug"));
         assert_eq!(Profile::Release.binaries(target), Path::new("/t/release"));
@@ -473,14 +473,14 @@ mod tests {
 
     #[test]
     fn only_the_official_team_gets_the_official_keys() {
-        let ours = "Developer ID Application: Orbit (Q2DQ63L368)";
+        let ours = "Developer ID Application: Sedna (TEAM123456)";
         let fork = "Developer ID Application: Someone Else (ABCDE12345)";
-        assert_eq!(Signing::of(true, Some(ours)).refusal("Q2DQ63L368"), None);
-        let refused = Signing::of(true, Some(fork)).refusal("Q2DQ63L368").unwrap();
+        assert_eq!(Signing::of(true, Some(ours)).refusal("TEAM123456"), None);
+        let refused = Signing::of(true, Some(fork)).refusal("TEAM123456").unwrap();
         assert!(refused.contains("ABCDE12345"), "{refused}");
         assert_eq!(Signing::of(false, Some(ours)), Signing::Unsigned);
-        assert!(Signing::Unsigned.refusal("Q2DQ63L368").is_some());
-        assert!(Signing::Unknown.refusal("Q2DQ63L368").is_some());
+        assert!(Signing::Unsigned.refusal("TEAM123456").is_some());
+        assert!(Signing::Unknown.refusal("TEAM123456").is_some());
     }
 
     #[test]
@@ -488,15 +488,15 @@ mod tests {
         let hash = "0123456789ABCDEF0123456789ABCDEF01234567";
         let listing = format!(
             "  1) FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF \"Apple Development: Me (ZZZZZZZZZZ)\"\n  \
-             2) {hash} \"Developer ID Application: Orbit (Q2DQ63L368)\"\n     \
+             2) {hash} \"Developer ID Application: Sedna (TEAM123456)\"\n     \
              2 valid identities found\n"
         );
         assert_eq!(
             team_of_hash(&hash.to_lowercase(), &listing).as_deref(),
-            Some("Q2DQ63L368")
+            Some("TEAM123456")
         );
         assert_eq!(
-            team_of_hash("Developer ID Application: Orbit", &listing),
+            team_of_hash("Developer ID Application: Sedna", &listing),
             None
         );
         assert_eq!(team_of_hash(&"1".repeat(40), &listing), None);

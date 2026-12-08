@@ -512,13 +512,34 @@ fn sidebar_toggle_left(fullscreen: bool) -> f32 {
     }
 }
 
-/// Whether the native macOS traffic light buttons should be hidden.
+/// Unified visibility of browser-level window chrome derived from window and
+/// fullscreen state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChromeVisibility {
+    show_toolbar: bool,
+    allow_sidebar: bool,
+    hide_traffic_lights: bool,
+}
+
+/// Computes toolbar, sidebar/hover-peek, and native macOS traffic-light
+/// visibility from one place so transitional or non-native page fullscreen
+/// never leaves traffic lights floating over borderless page content.
 ///
-/// Only the frameless onboarding window hides them. In fullscreen, AppKit
-/// moves those three standard buttons into its auto-hiding fullscreen titlebar,
-/// so hiding them leaves the revealed fullscreen titlebar empty.
-fn should_hide_traffic_lights(onboarding: bool, fullscreen: bool) -> bool {
-    onboarding && !fullscreen
+/// In native fullscreen, AppKit moves the three standard buttons into its
+/// auto-hiding fullscreen titlebar, so `hide_traffic_lights` stays `false`
+/// there to avoid leaving the revealed fullscreen titlebar empty.
+fn chrome_visibility(
+    onboarding: bool,
+    is_agent: bool,
+    page_fullscreen: bool,
+    native_fullscreen: bool,
+) -> ChromeVisibility {
+    let normal_chrome = !onboarding && !is_agent && !page_fullscreen;
+    ChromeVisibility {
+        show_toolbar: normal_chrome,
+        allow_sidebar: normal_chrome,
+        hide_traffic_lights: (onboarding || page_fullscreen) && !native_fullscreen,
+    }
 }
 
 /// The address pill's hover group: what shows only while the pointer is on
@@ -1150,6 +1171,16 @@ impl BrowserWindow {
         self.onboarding || self.is_agent()
     }
 
+    /// Unified chrome visibility for this window.
+    fn chrome_visibility(&self, native_fullscreen: bool) -> ChromeVisibility {
+        chrome_visibility(
+            self.onboarding,
+            self.is_agent(),
+            self.is_page_fullscreen(),
+            native_fullscreen,
+        )
+    }
+
     /// Floats the hidden sidebar out over the page, or puts it back, with
     /// the same slide as Cmd-S. The page stays where it is.
     fn set_peeking(&mut self, peeking: bool, cx: &mut Context<Self>) {
@@ -1176,14 +1207,10 @@ impl BrowserWindow {
     /// a moment, so brushing past the edge does nothing and the sidebar does
     /// not flicker.
     fn peek_on_mouse_move(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_no_sidebar() {
+        if !self.chrome_visibility(window.is_fullscreen()).allow_sidebar {
             return;
         }
-        if self.show_sidebar
-            || self.sidebar_drag.is_some()
-            || self.dragging_tab.is_some()
-            || self.is_page_fullscreen()
-        {
+        if self.show_sidebar || self.sidebar_drag.is_some() || self.dragging_tab.is_some() {
             return;
         }
         let peeking = self.peeking;
@@ -1237,7 +1264,7 @@ impl BrowserWindow {
     /// How far the sidebar is out, from 0 (hidden) to 1 (shown), and whether
     /// it is still moving.
     fn sidebar_progress(&self) -> (f32, bool) {
-        if self.is_page_fullscreen() || self.has_no_sidebar() {
+        if !self.chrome_visibility(false).allow_sidebar {
             return (0., false);
         }
         // Peeking in or out, with the page staying put: no Cmd-S slide of
@@ -1262,7 +1289,7 @@ impl BrowserWindow {
     /// the window, and a peeking sidebar floats over it) to 1 (kept open
     /// beside it), and whether that is still changing.
     fn dock_progress(&self) -> (f32, bool) {
-        if self.is_page_fullscreen() || self.has_no_sidebar() {
+        if !self.chrome_visibility(false).allow_sidebar {
             return (0., false);
         }
         Self::slide_progress(
@@ -3134,9 +3161,9 @@ impl BrowserWindow {
                 .spawn(async move {
                     let bin = std::env::current_exe()
                         .ok()
-                        .and_then(|p| p.parent().map(|dir| dir.join("orbit")))
+                        .and_then(|p| p.parent().map(|dir| dir.join("sedna")))
                         .filter(|p| p.is_file())
-                        .unwrap_or_else(|| std::path::PathBuf::from("orbit"));
+                        .unwrap_or_else(|| std::path::PathBuf::from("sedna"));
                     std::process::Command::new(bin)
                         .args(["skill", "run", &skill_name, "--json"])
                         .output()
@@ -5436,7 +5463,7 @@ impl BrowserWindow {
                     .text_2xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgba(colors().text))
-                    .child("Orbit"),
+                    .child(crate::brand::SHORT_NAME),
             )
             .child(
                 div()
@@ -5730,6 +5757,7 @@ impl BrowserWindow {
         // Kept open, the page moves aside for it; peeking, it floats over the
         // page like a sheet.
         let fullscreen = window.is_fullscreen();
+        let chrome = self.chrome_visibility(fullscreen);
         self.visible_sidebar_width = self.sidebar_width.min(Self::sidebar_max_width(window));
         let sidebar_width = self.visible_sidebar_width;
         let windowed = self.page_is_windowed(cx);
@@ -5803,9 +5831,10 @@ impl BrowserWindow {
             log::debug!(target: "input", "slide: out {shown:.2}, docked {docked:.2}, floating {floating}, windowed {windowed}");
         }
         // Keep traffic lights visible in docked sidebar, collapsed sidebar
-        // (sitting in the top toolbar left), Spaces Overview, and fullscreen
-        // (where AppKit hosts them in its auto-hiding fullscreen titlebar).
-        let hide_traffic_lights = should_hide_traffic_lights(onboarding, fullscreen);
+        // (sitting in the top toolbar left), Spaces Overview, and native
+        // fullscreen (where AppKit hosts them in its auto-hiding titlebar).
+        // Hide them during frameless onboarding and non-native page fullscreen.
+        let hide_traffic_lights = chrome.hide_traffic_lights;
         if hide_traffic_lights != self.traffic_lights_hidden {
             self.traffic_lights_hidden = hide_traffic_lights;
             crate::window_chrome::set_traffic_lights_hidden(window, hide_traffic_lights);
@@ -6206,10 +6235,9 @@ impl BrowserWindow {
                             )
                         })
                         // Full-width 44px top toolbar above the page area.
-                        .when(
-                            !onboarding && !self.is_agent() && !self.is_page_fullscreen(),
-                            |area| area.child(self.render_top_toolbar(fullscreen, cx)),
-                        )
+                        .when(chrome.show_toolbar, |area| {
+                            area.child(self.render_top_toolbar(fullscreen, cx))
+                        })
                         // Minimal draggable titlebar for dedicated agent windows only.
                         .children(self.render_agent_titlebar(cx))
                         .children(find_strip)
@@ -6471,10 +6499,106 @@ mod tests {
     }
 
     #[test]
-    fn traffic_lights_stay_unhidden_in_fullscreen() {
-        assert!(!should_hide_traffic_lights(false, false));
-        assert!(!should_hide_traffic_lights(false, true));
-        assert!(should_hide_traffic_lights(true, false));
-        assert!(!should_hide_traffic_lights(true, true));
+    fn chrome_visibility_normal_and_page_fullscreen_states() {
+        assert_eq!(
+            chrome_visibility(false, false, false, false),
+            ChromeVisibility {
+                show_toolbar: true,
+                allow_sidebar: true,
+                hide_traffic_lights: false,
+            }
+        );
+        assert_eq!(
+            chrome_visibility(false, false, false, true),
+            ChromeVisibility {
+                show_toolbar: true,
+                allow_sidebar: true,
+                hide_traffic_lights: false,
+            }
+        );
+        // Non-native page fullscreen hides toolbar, sidebar, and traffic lights together.
+        assert_eq!(
+            chrome_visibility(false, false, true, false),
+            ChromeVisibility {
+                show_toolbar: false,
+                allow_sidebar: false,
+                hide_traffic_lights: true,
+            }
+        );
+        // Once macOS native fullscreen is active, AppKit owns the auto-hiding titlebar lights.
+        assert_eq!(
+            chrome_visibility(false, false, true, true),
+            ChromeVisibility {
+                show_toolbar: false,
+                allow_sidebar: false,
+                hide_traffic_lights: false,
+            }
+        );
+        assert_eq!(
+            chrome_visibility(true, false, false, false),
+            ChromeVisibility {
+                show_toolbar: false,
+                allow_sidebar: false,
+                hide_traffic_lights: true,
+            }
+        );
+        assert_eq!(
+            chrome_visibility(true, false, false, true),
+            ChromeVisibility {
+                show_toolbar: false,
+                allow_sidebar: false,
+                hide_traffic_lights: false,
+            }
+        );
+        assert_eq!(
+            chrome_visibility(false, true, false, false),
+            ChromeVisibility {
+                show_toolbar: false,
+                allow_sidebar: false,
+                hide_traffic_lights: false,
+            }
+        );
+    }
+
+    #[test]
+    fn chrome_visibility_state_matrix_invariants() {
+        for onboarding in [false, true] {
+            for is_agent in [false, true] {
+                for page_fullscreen in [false, true] {
+                    for native_fullscreen in [false, true] {
+                        let vis = chrome_visibility(
+                            onboarding,
+                            is_agent,
+                            page_fullscreen,
+                            native_fullscreen,
+                        );
+                        // AppKit fullscreen titlebar invariant.
+                        if native_fullscreen {
+                            assert!(
+                                !vis.hide_traffic_lights,
+                                "traffic lights must stay unhidden in native fullscreen: ({onboarding}, {is_agent}, {page_fullscreen}, {native_fullscreen})"
+                            );
+                        }
+                        // Borderless non-agent windows outside native fullscreen never show traffic lights.
+                        if !vis.show_toolbar && !is_agent && !native_fullscreen {
+                            assert!(
+                                vis.hide_traffic_lights,
+                                "traffic lights must hide when toolbar is hidden outside native fullscreen: ({onboarding}, {is_agent}, {page_fullscreen}, {native_fullscreen})"
+                            );
+                        }
+                        // Toolbar and sidebar visibility always stay in lockstep.
+                        let normal = !onboarding && !is_agent && !page_fullscreen;
+                        assert_eq!(vis.show_toolbar, normal);
+                        assert_eq!(vis.allow_sidebar, normal);
+                        // Page fullscreen always suppresses toolbar and sidebar.
+                        if page_fullscreen {
+                            assert!(!vis.show_toolbar);
+                            assert!(!vis.allow_sidebar);
+                            assert_eq!(vis.hide_traffic_lights, !native_fullscreen);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

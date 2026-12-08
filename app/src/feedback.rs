@@ -31,11 +31,11 @@ fn open(url: String, cx: &mut App) {
 }
 
 fn known_issues_url() -> String {
-    format!("{}/#known-issues", brand::WEBSITE_URL)
+    format!("{}/issues", brand::WEBSITE_URL)
 }
 
 fn privacy_url() -> String {
-    format!("{}/privacy", brand::WEBSITE_URL)
+    format!("{}/blob/main/README.md", brand::WEBSITE_URL)
 }
 
 /// What the mail says about the log.
@@ -134,8 +134,15 @@ fn write_log_to_send() -> Option<PathBuf> {
 /// `mailto:` link opens whatever handles mail and the log is shown in the
 /// Finder.
 fn send_feedback(cx: &mut App) {
-    let system = logging::system();
     let log = write_log_to_send();
+    if crash_report::ADDRESS.is_empty() {
+        cx.open_url(&known_issues_url());
+        if let Some(log) = log.as_deref() {
+            cx.reveal_path(log);
+        }
+        return;
+    }
+    let system = logging::system();
     let attached = if log.is_some() {
         Log::Attached
     } else {
@@ -206,7 +213,10 @@ mod tests {
     #[test]
     fn the_help_pages_are_on_the_website() {
         assert!(known_issues_url().starts_with(brand::WEBSITE_URL));
-        assert!(known_issues_url().ends_with("/#known-issues"));
-        assert_eq!(privacy_url(), format!("{}/privacy", brand::WEBSITE_URL));
+        assert!(known_issues_url().ends_with("/issues"));
+        assert_eq!(
+            privacy_url(),
+            format!("{}/blob/main/README.md", brand::WEBSITE_URL)
+        );
     }
 }
