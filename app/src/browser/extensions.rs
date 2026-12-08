@@ -3133,7 +3133,10 @@ impl PopupWindow {
 
 impl Render for PopupWindow {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.page.clone())
+        crate::actions::on_webview_edit_actions(
+            div().size_full().child(self.page.clone()),
+            self.page.clone(),
+        )
     }
 }
 

@@ -7,9 +7,9 @@
 | ID | 状态 | 标题 | 涉及模块 | 发现日期 |
 |---|---|---|---|---|
 | [BUG-001](#bug-001) | 已修复 | 网页全屏未进入原生全屏时永久卡死（顶栏消失、悬停侧边栏失效、交通灯叠字） | `app/src/browser/fullscreen.rs`, `app/src/browser.rs` | 2026-12-07 |
-| [BUG-002](#bug-002) | 待修复 | 拓展区（Extension Side Panel）运行一段时间后无法连接本地网页且读不到网页内容 | `crates/gpui-cef/`, `app/src/browser/idle.rs`, `app/src/browser/extensions.rs`, `app/src/extensions/{shim,host}.js` | 2026-12-08 |
-| [BUG-003](#bug-003) | 待修复 | 在拓展内使用 Typeless 语音输入时，光标可见但文字无法输入到输入框 | `app/src/browser/extensions/windows.rs`, `app/src/browser/extensions.rs`, `app/src/browser.rs`, `crates/gpui-cef/src/platform/cef/native.rs` | 2026-12-08 |
-| [BUG-004](#bug-004) | 待修复 | 扩展弹窗（`PopupWindow`）打开后无法自适应当前窗口与屏幕边界（右侧溢出裁切、动态尺寸不重定位） | `app/src/browser/extensions.rs`, `app/src/browser/extensions/popover.rs`, `app/src/browser/extensions/menus.rs`, `app/src/window_chrome.rs` | 2026-12-08 |
+| [BUG-002](#bug-002) | 部分修复 | 拓展区（Extension Side Panel）运行一段时间后无法连接本地网页且读不到网页内容 | `crates/gpui-cef/`, `app/src/browser/idle.rs`, `app/src/browser/extensions.rs`, `app/src/extensions/{shim,host}.js` | 2026-12-08 |
+| [BUG-003](#bug-003) | 已修复 | 在拓展内使用 Typeless 语音输入时，光标可见但文字无法输入到输入框 | `app/src/browser/extensions/windows.rs`, `app/src/browser/extensions.rs`, `app/src/browser.rs`, `crates/gpui-cef/src/platform/cef/native.rs` | 2026-12-08 |
+| [BUG-004](#bug-004) | 已修复 | 扩展弹窗（`PopupWindow`）打开后无法自适应当前窗口与屏幕边界（右侧溢出裁切、动态尺寸不重定位） | `app/src/browser/extensions.rs`, `app/src/browser/extensions/popover.rs`, `app/src/browser/extensions/menus.rs`, `app/src/window_chrome.rs` | 2026-12-08 |
 
 ---
 
@@ -57,8 +57,9 @@
 <a id="bug-002"></a>
 ## BUG-002：拓展区（Extension Side Panel）运行一段时间后无法连接本地网页且读不到网页内容
 
-- **状态**：`待修复`
+- **状态**：`部分修复`（应用层根因 B/C 已修：`e070513`、`11ddae6`；根因 A 为预编译 CEF 158 C++ `browser_info_manager.cc:853` Alloy `OffscreenDocument` 10s 超时，Rust 侧 `Settings`/`ImplBrowserProcessHandler`/`ImplRequestContextHandler`/`ImplClient` 无可用开关或回调可绕过，需后续升级或补丁 CEF C++）
 - **发现日期**：2026-12-08
+- **修复日期**：2026-12-08
 - **涉及模块**：`crates/gpui-cef/`、`app/src/browser/idle.rs`、`app/src/browser/extensions.rs`、`app/src/extensions/shim.js`、`app/src/extensions/host.js`、`app/src/extensions/access.rs`
 
 ### 现象与复现线索
@@ -111,8 +112,9 @@
 <a id="bug-003"></a>
 ## BUG-003：在拓展内使用 Typeless 时光标可见但文字无法输入到输入框
 
-- **状态**：`待修复`
+- **状态**：`已修复`（`e070513`、`c348f3f` + `PopupWindow::render` 跨线接线；已通过 `on_webview_edit_actions` 与 `take_keyboard` 单测）
 - **发现日期**：2026-12-08
+- **修复日期**：2026-12-08
 - **涉及模块**：`app/src/browser/extensions/windows.rs`、`app/src/browser/extensions.rs`、`app/src/browser.rs`、`app/src/actions.rs`、`crates/gpui-cef/src/platform/cef/native.rs`
 
 ### 现象与复现线索
@@ -152,8 +154,9 @@ macOS 上 Typeless 等语音输入工具主要通过三种途径写入文字：�
 <a id="bug-004"></a>
 ## BUG-004：扩展弹窗（`PopupWindow`）打开后无法自适应当前窗口与屏幕边界
 
-- **状态**：`待修复`
+- **状态**：`已修复`（`11ddae6`、`c348f3f`；已通过 8 项 `compute_popup_bounds` 单测及 `ExtensionWindow` `a_window_is_clamped_to_stay_fully_inside_its_screen` 单测）
 - **发现日期**：2026-12-08
+- **修复日期**：2026-12-08
 - **涉及模块**：`app/src/browser/extensions.rs`、`app/src/browser/extensions/popover.rs`、`app/src/browser/extensions/menus.rs`、`app/src/window_chrome.rs`（P2 关联：`app/src/browser/extensions/windows.rs`）
 
 ### 现象与复现线索
