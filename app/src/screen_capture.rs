@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 //! What macOS has to offer for sharing: screens, windows and small pictures of
 //! them. What this reports is shown in the picker, and the id of what was
 //! picked goes to Chromium, which does the capturing itself.

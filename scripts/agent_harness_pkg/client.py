@@ -26,7 +26,12 @@ from _harness_common import (  # noqa: E402
 )
 
 ROOT = SCRIPTS_DIR.parent
-SUPPORT_DIR = pathlib.Path("Library/Application Support/Sedna")
+if sys.platform == "darwin":
+    SUPPORT_DIR = pathlib.Path("Library/Application Support/Sedna")
+elif sys.platform == "win32":
+    SUPPORT_DIR = pathlib.Path("AppData/Local/Sedna")
+else:
+    SUPPORT_DIR = pathlib.Path(".local/share/sedna")
 DEFAULT_BUNDLE = ROOT / "target/bundle/orbit-browser.app"
 
 _TAB_ID_RE = re.compile(r"\b((?:w\d+-)?t\d+)\b")
@@ -315,10 +320,20 @@ class OrbitAppRunner:
         seed_files: dict[str, str] | None = None,
     ) -> None:
         self.bundle = bundle.resolve()
-        self.executable = self.bundle / "Contents/MacOS/orbit-browser"
-        self.cli = self.bundle / "Contents/MacOS/sedna"
+        exe_name = "orbit-browser.exe" if sys.platform == "win32" else "orbit-browser"
+        cli_name = "sedna.exe" if sys.platform == "win32" else "sedna"
+        if self.bundle.is_file():
+            base_dir = self.bundle.parent
+            self.executable = self.bundle
+        elif (self.bundle / "Contents/MacOS" / exe_name).exists():
+            base_dir = self.bundle / "Contents/MacOS"
+            self.executable = base_dir / exe_name
+        else:
+            base_dir = self.bundle
+            self.executable = base_dir / exe_name
+        self.cli = base_dir / cli_name
         if not self.cli.exists():
-            fallback = ROOT / "target/debug/sedna"
+            fallback = ROOT / "target/debug" / cli_name
             if fallback.exists():
                 self.cli = fallback
         if not self.executable.exists():

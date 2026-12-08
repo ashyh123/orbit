@@ -12,15 +12,18 @@ use crate::{AGENT_CLI, EXECUTABLE, HELPER};
 
 const REQUIRED_CEF_FILES: &[&str] = &[
     "libcef.so",
-    "libEGL.so",
-    "libGLESv2.so",
     "libvk_swiftshader.so",
     "vk_swiftshader_icd.json",
     "icudtl.dat",
     "v8_context_snapshot.bin",
 ];
 
-const OPTIONAL_CEF_FILES: &[&str] = &["chrome-sandbox"];
+const OPTIONAL_CEF_FILES: &[&str] = &[
+    "libEGL.so",
+    "libGLESv2.so",
+    "libvulkan.so.1",
+    "chrome-sandbox",
+];
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn assemble(release: bool, no_build: bool, target: &Path) -> anyhow::Result<PathBuf> {

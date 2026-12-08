@@ -958,6 +958,7 @@ mod macos {
 pub(crate) use macos::*;
 
 #[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
 mod stub {
     use std::ffi::c_void;
 
@@ -966,7 +967,7 @@ mod stub {
     pub(crate) struct LooseView;
 
     impl LooseView {
-        pub(crate) fn hold(_page: *mut c_void) -> Option<Self> {
+        pub(crate) fn hold(_page: cef::sys::cef_window_handle_t) -> Option<Self> {
             None
         }
 
@@ -981,7 +982,10 @@ mod stub {
     pub(crate) struct NativeView;
 
     impl NativeView {
-        pub(crate) fn wrap(_page: *mut c_void, _corner_radius: f32) -> Option<Self> {
+        pub(crate) fn wrap(
+            _page: cef::sys::cef_window_handle_t,
+            _corner_radius: f32,
+        ) -> Option<Self> {
             None
         }
 

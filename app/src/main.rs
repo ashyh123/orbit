@@ -669,6 +669,11 @@ fn main() {
     let chosen = settings::current();
     startup_mark("files in place");
 
+    #[cfg(unix)]
+    if let Some(profile) = brand::profile_dir() {
+        brand::ensure_private_profile_dir(&profile);
+    }
+
     // Only a signed release has a stable identity for the Keychain to
     // trust. See docs/release.md before changing who gets this.
     let use_keychain = option_env!("ORBIT_SIGNED_RELEASE").is_some();

@@ -518,6 +518,20 @@ pub(crate) struct DisplayState {
     pub(crate) media: Rc<super::media::MediaState>,
 }
 
+#[cfg(target_os = "macos")]
+type CefCursorHandle = *mut u8;
+#[cfg(target_os = "linux")]
+type CefCursorHandle = ::std::os::raw::c_ulong;
+#[cfg(target_os = "windows")]
+type CefCursorHandle = cef::sys::HCURSOR;
+
+#[cfg(target_os = "macos")]
+type CefOsEvent<'a> = *mut u8;
+#[cfg(target_os = "linux")]
+type CefOsEvent<'a> = Option<&'a mut cef::sys::_XEvent>;
+#[cfg(target_os = "windows")]
+type CefOsEvent<'a> = Option<&'a mut cef::sys::MSG>;
+
 wrap_display_handler! {
     pub(crate) struct GpuiCefDisplayHandler {
         state: DisplayState,
@@ -647,7 +661,7 @@ wrap_display_handler! {
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
-            _cursor: *mut u8,
+            _cursor: CefCursorHandle,
             type_: CursorType,
             _custom_cursor_info: Option<&CursorInfo>,
         ) -> ::std::os::raw::c_int {
@@ -829,7 +843,7 @@ wrap_keyboard_handler! {
             &self,
             browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
-            _os_event: *mut u8,
+            _os_event: CefOsEvent<'_>,
             _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let Some(event) = event else { return 0 };
@@ -949,7 +963,18 @@ fn configure_popup_window_info(
     template: Option<&super::PopupTemplate>,
 ) -> bool {
     if let Some(parent) = parent {
-        window_info.parent_view = parent.cast();
+        #[cfg(target_os = "macos")]
+        {
+            window_info.parent_view = parent.cast();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            window_info.parent_window = parent as usize as _;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            window_info.parent_window = parent.cast();
+        }
         window_info.runtime_style = cef::RuntimeStyle::ALLOY;
         window_info.bounds = cef::Rect {
             x: 0,
@@ -1322,7 +1347,12 @@ mod tests {
         assert_eq!(info.windowless_rendering_enabled, 1);
         assert_eq!(info.shared_texture_enabled, 1);
         assert_eq!(info.external_begin_frame_enabled, 1);
+        #[cfg(target_os = "macos")]
         assert!(info.parent_view.is_null());
+        #[cfg(target_os = "linux")]
+        assert_eq!(info.parent_window, 0);
+        #[cfg(target_os = "windows")]
+        assert!(info.parent_window.is_null());
     }
 
     #[test]
@@ -1337,7 +1367,12 @@ mod tests {
         assert_eq!(info.windowless_rendering_enabled, 1);
         assert_eq!(info.shared_texture_enabled, 0);
         assert_eq!(info.external_begin_frame_enabled, 0);
+        #[cfg(target_os = "macos")]
         assert!(info.parent_view.is_null());
+        #[cfg(target_os = "linux")]
+        assert_eq!(info.parent_window, 0);
+        #[cfg(target_os = "windows")]
+        assert!(info.parent_window.is_null());
     }
 
     #[test]
@@ -1351,7 +1386,15 @@ mod tests {
             Some(parent),
             Some(&template)
         ));
+        #[cfg(target_os = "macos")]
         assert_eq!(info.parent_view, parent.cast());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            info.parent_window,
+            parent as usize as cef::sys::cef_window_handle_t
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(info.parent_window, parent.cast());
         assert_eq!(info.runtime_style, cef::RuntimeStyle::ALLOY);
         assert_eq!(info.bounds.width, 800);
         assert_eq!(info.bounds.height, 600);

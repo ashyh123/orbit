@@ -362,6 +362,7 @@ fn should_auto_launch(path: &Path) -> bool {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
     let macos_dir = exe.parent()?;
     if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {

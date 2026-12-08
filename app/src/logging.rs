@@ -52,6 +52,7 @@ pub fn previous_file() -> Option<PathBuf> {
 static EARLY: Mutex<Option<Vec<(log::Level, String)>>> = Mutex::new(Some(Vec::new()));
 
 /// Logs `message`, now or, before [`init`], as soon as the log is open.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn early(level: log::Level, message: String) {
     let mut early = EARLY
         .lock()

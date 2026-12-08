@@ -544,7 +544,12 @@ class TestSite:
 # Orbit's own files. The names and shapes are from app/src/session.rs,
 # app/src/prefs.rs and app/src/settings.rs.
 
-SUPPORT_DIR = "Library/Application Support/Sedna"
+if sys.platform == "darwin":
+    SUPPORT_DIR = "Library/Application Support/Sedna"
+elif sys.platform == "win32":
+    SUPPORT_DIR = "AppData/Local/Sedna"
+else:
+    SUPPORT_DIR = ".local/share/sedna"
 EXTENSIONS_DIR = "Extensions"
 SESSION_FILE = "session.json"
 PREFS_FILE = "ui-preferences.json"
@@ -2354,7 +2359,7 @@ def main(argv=None):
 
     if not arguments.attach:
         bundle = arguments.bundle
-        if not (bundle / "Contents/Info.plist").is_file():
+        if not bundle_executable(bundle).is_file():
             return startup_failure(f"{bundle} is not a bundle, build it first", out)
         if screen_is_locked():
             return startup_failure(

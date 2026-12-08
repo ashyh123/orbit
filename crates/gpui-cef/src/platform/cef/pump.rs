@@ -155,6 +155,7 @@ pub(crate) fn set_app(cx: AsyncApp) {
 
 /// Where the process is on its way out. See [`begin_quit`].
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Quit {
     Running,
     /// Every browser has been told to close; waiting for them to finish.
@@ -176,6 +177,7 @@ const QUIT_TIMEOUT: f64 = 3.;
 /// `applicationWillTerminate`, without returning to `main`, so `cef_shutdown`
 /// there would never run. Cookies and history would then not be flushed, and
 /// the profile lock would stay behind.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn begin_quit(finished: fn()) {
     QUIT_FINISHED.with(|slot| slot.set(Some(finished)));
     QUIT.with(|quit| {
@@ -331,13 +333,14 @@ impl Pump {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn run_tick() {
-    PUMP.with(|slot| {
-        if let Ok(slot) = slot.try_borrow() {
-            if let Some(pump) = slot.as_ref() {
-                tick(&pump.state);
-            }
-        }
+    let state = PUMP.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|pump| Rc::clone(&pump.state)))
     });
+    if let Some(state) = state {
+        tick(&state);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -570,6 +573,7 @@ mod driver {
             atomic::{AtomicBool, Ordering},
             Condvar, Mutex, OnceLock,
         },
+        task::{Poll, Waker},
         time::{Duration, Instant},
     };
 
@@ -577,14 +581,61 @@ mod driver {
 
     use super::{last_work, now_secs, run_tick, PumpState, IDLE_AFTER, IDLE_INTERVAL, INTERVAL};
 
-    static FG_EXEC: OnceLock<ForegroundExecutor> = OnceLock::new();
+    struct TickSignal {
+        pending: AtomicBool,
+        waker: Mutex<Option<Waker>>,
+    }
+
+    impl TickSignal {
+        const fn new() -> Self {
+            Self {
+                pending: AtomicBool::new(false),
+                waker: Mutex::new(None),
+            }
+        }
+
+        fn notify(&self) {
+            self.pending.store(true, Ordering::Release);
+            if let Some(waker) = self.waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                waker.wake();
+            }
+        }
+
+        async fn wait(&self) {
+            std::future::poll_fn(|cx| {
+                if self.pending.swap(false, Ordering::AcqRel) {
+                    Poll::Ready(())
+                } else {
+                    *self.waker.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(cx.waker().clone());
+                    if self.pending.swap(false, Ordering::AcqRel) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            })
+            .await
+        }
+    }
+
+    static TICK_SIGNAL: TickSignal = TickSignal::new();
+    static EXECUTOR_STARTED: AtomicBool = AtomicBool::new(false);
     static WAKEUP: OnceLock<(Mutex<Option<Instant>>, Condvar)> = OnceLock::new();
-    static DISPATCH_PENDING: AtomicBool = AtomicBool::new(false);
 
     pub(super) struct Handle;
 
     pub(super) fn set_executor(exec: ForegroundExecutor) {
-        let _ = FG_EXEC.set(exec);
+        if EXECUTOR_STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        exec.spawn(async move {
+            loop {
+                TICK_SIGNAL.wait().await;
+                run_tick();
+            }
+        })
+        .detach();
     }
 
     pub(super) fn start(_state: &Rc<PumpState>) -> Handle {
@@ -617,15 +668,7 @@ mod driver {
                     if should_tick {
                         *guard = None;
                         drop(guard);
-                        if let Some(exec) = FG_EXEC.get() {
-                            if !DISPATCH_PENDING.swap(true, Ordering::AcqRel) {
-                                exec.spawn(async move {
-                                    DISPATCH_PENDING.store(false, Ordering::Release);
-                                    run_tick();
-                                })
-                                .detach();
-                            }
-                        }
+                        TICK_SIGNAL.notify();
                     }
                 }
             });

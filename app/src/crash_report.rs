@@ -232,12 +232,16 @@ mod platform {
                     }
                 }
             }
-            return format!("Linux, {arch}");
+            format!("Linux, {arch}")
         }
         #[cfg(target_os = "windows")]
-        return format!("Windows, {arch}");
+        {
+            format!("Windows, {arch}")
+        }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        format!("{}, {arch}", std::env::consts::OS)
+        {
+            format!("{}, {arch}", std::env::consts::OS)
+        }
     }
 
     pub fn compose_in_mail(

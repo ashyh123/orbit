@@ -610,6 +610,7 @@ impl BrowserWindow {
 
     /// Responds to a macOS memory-pressure notification by freezing/purging
     /// background tabs on `Warning` or immediately sleeping them on `Critical`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn on_memory_pressure(
         &mut self,
         level: crate::memory_pressure::Level,

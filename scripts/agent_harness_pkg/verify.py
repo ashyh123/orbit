@@ -403,14 +403,21 @@ def default_seed_files() -> dict[str, str]:
 
 
 def _locate_cli(bundle: pathlib.Path) -> pathlib.Path:
-    for path in (bundle.resolve() / "Contents/MacOS/sedna", ROOT / "target/debug/sedna"):
+    resolved = bundle.resolve()
+    cli_name = "sedna.exe" if sys.platform == "win32" else "sedna"
+    candidates = (
+        resolved.parent / cli_name if resolved.is_file() else resolved / cli_name,
+        resolved / "Contents/MacOS" / cli_name,
+        ROOT / "target/debug" / cli_name,
+    )
+    for path in candidates:
         if path.exists():
             return path
-    which = shutil.which("sedna")
+    which = shutil.which(cli_name)
     if which:
         return pathlib.Path(which)
     raise HarnessError(
-        f"Sedna CLI not found in {bundle.resolve() / 'Contents/MacOS/sedna'} or {ROOT / 'target/debug/sedna'}. Run `just bundle` first."
+        f"Sedna CLI not found in {candidates[0]} or {ROOT / 'target/debug' / cli_name}. Run `just bundle` first."
     )
 
 

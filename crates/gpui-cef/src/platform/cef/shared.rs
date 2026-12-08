@@ -563,7 +563,10 @@ impl Shared {
     pub(crate) fn release_osr_buffers(&self) {
         self.view.clear();
         self.popup.clear();
-        *self.copier.borrow_mut() = None;
+        #[cfg(target_os = "macos")]
+        {
+            *self.copier.borrow_mut() = None;
+        }
         if self.view.stale_cpu.borrow().is_some() || self.popup.stale_cpu.borrow().is_some() {
             self.dirty.set(true);
         }
@@ -865,11 +868,13 @@ impl Shared {
     }
 
     /// Windowed mode: CEF's own view of the page.
+    #[cfg(target_os = "macos")]
     pub(crate) fn native_page_ptr(&self) -> Option<*mut std::ffi::c_void> {
         self.native_view.get().map(|view| view.page_ptr())
     }
 
     /// Whether the page has history to go to, forward or back.
+    #[cfg(target_os = "macos")]
     pub(crate) fn can_navigate(&self, forward: bool) -> bool {
         self.browser.borrow().as_ref().is_some_and(|browser| {
             let can = if forward {
@@ -883,6 +888,7 @@ impl Shared {
 
     /// Goes forward or back in the page's history, if it can. Says whether
     /// it went.
+    #[cfg(target_os = "macos")]
     pub(crate) fn navigate_history(&self, forward: bool) -> bool {
         if !self.can_navigate(forward) {
             return false;

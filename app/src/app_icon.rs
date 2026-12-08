@@ -341,6 +341,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn an_icon_kept_on_a_bundle_is_marked_and_can_be_taken_away() {
         let bundle = std::env::temp_dir().join(format!("orbit-icon-{}.app", std::process::id()));
         let _ = std::fs::remove_dir_all(&bundle);

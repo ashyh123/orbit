@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 //! macOS system memory pressure listener (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
 //!
 //! Listens to GCD memory-pressure events on a background queue, rate-limits

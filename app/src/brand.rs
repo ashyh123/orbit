@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "macos", test))]
 use crate::logging::early;
 
 /// The full name: the app, its menu, its folders.
@@ -163,6 +164,32 @@ pub fn profile_dir() -> Option<PathBuf> {
     }
 }
 
+/// Ensures `dir` exists as a real directory (not a symlink) owned by the current
+/// user with no group/other write bits (`0o700` on creation or tightened via
+/// `mode & !0o022`) so `agent.sock` and `cli.sock` bind cleanly under `umask 0002`.
+#[cfg(unix)]
+pub fn ensure_private_profile_dir(dir: &Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if dir.symlink_metadata().is_err() {
+        if std::fs::create_dir_all(dir).is_ok() {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_dir()
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o022 != 0
+        {
+            let _ = std::fs::set_permissions(
+                dir,
+                std::fs::Permissions::from_mode(meta.mode() & !0o022),
+            );
+        }
+    }
+}
+
 /// Where crash logs go.
 pub fn logs_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
@@ -249,6 +276,7 @@ pub fn move_folders_from_old_name() -> Moved {
 
 /// How moving the old name's folders went.
 #[derive(Debug, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum Moved {
     /// Moved, or nothing to move.
     Done,
@@ -321,6 +349,7 @@ fn lock_holder(target: &str) -> Option<i32> {
 /// what SQLite leaves beside it. The import is gone and nothing reads or
 /// clears the file any more, so it goes too, rather than outlive "Clear
 /// browsing data".
+#[cfg(any(target_os = "macos", test))]
 const ARC_HISTORY: [&str; 4] = [
     "Arc History.sqlite",
     "Arc History.sqlite-journal",

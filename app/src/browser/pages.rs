@@ -72,6 +72,7 @@ pub(crate) fn browser_windows_front_first(
     cx: &App,
 ) -> impl Iterator<Item = WindowHandle<BrowserWindow>> {
     cx.window_stack()
+        .filter(|stack| !stack.is_empty())
         .unwrap_or_else(|| cx.windows())
         .into_iter()
         .filter_map(|window| window.downcast::<BrowserWindow>())
