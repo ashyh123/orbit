@@ -1,6 +1,6 @@
 //! The top-right Browser Hub popover: a unified control center for profile
-//! & Google Account access, Space switching, live/recent downloads, page
-//! quick controls, common destinations, and local BYO-Agent bridge status.
+//! & Space switching, live/recent downloads, page quick controls, common
+//! destinations, and local BYO-Agent bridge status.
 //!
 //! Rendered as a transparent `WindowKind::PopUp` laid over the browser window
 //! (like `site_info`), because GPUI cannot draw over CEF's windowed NSView.
@@ -27,7 +27,6 @@ use crate::{
 
 const HUB_WIDTH: f32 = 380.;
 const HUB_RECENT_DOWNLOAD_LIMIT: usize = 10;
-const HUB_OVERVIEW_SPACES_LIMIT: usize = 4;
 const HUB_ACTIVITY_LIMIT: usize = 200;
 const HUB_ACTIVITY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(220);
@@ -51,7 +50,6 @@ pub(super) enum ActivityFilter {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum HubAction {
-    OpenGoogleAccount,
     SwitchSpace(usize),
     EditCurrentSpace,
     NewSpace,
@@ -63,6 +61,7 @@ pub(super) enum HubAction {
     ToggleSplitView,
     StartReaderMode,
     OpenSiteInfo,
+    FindInPage,
     PinContextForAgent,
     OpenHistory,
     OpenDownloadsPage,
@@ -101,25 +100,14 @@ pub(super) fn format_zoom_percent(factor: f64) -> String {
     format!("{pct}%")
 }
 
-/// True when `url` is a Google Account sign-in or account management host.
-pub(super) fn is_google_account_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
-        return false;
+/// Routes `Config` in Agent Bridge to the dedicated `agents` settings tab
+/// when agents are enabled, falling back to `experimental` when disabled.
+pub(super) fn agents_settings_tab(agents_enabled: bool) -> &'static str {
+    if agents_enabled {
+        "agents"
+    } else {
+        "experimental"
     }
-    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host_port
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    matches!(
-        host.as_str(),
-        "accounts.google.com" | "myaccount.google.com"
-    )
 }
 
 /// Priority color for the subtle status dot on `#browser-hub-button`:
@@ -539,23 +527,6 @@ impl BrowserHub {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(4.))
-                    .child(
-                        pill_button("hub-header-google", "Google Account")
-                            .px(px(8.))
-                            .h(px(26.))
-                            .gap(px(5.))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.trigger(HubAction::OpenGoogleAccount, true, window, cx);
-                            }))
-                            .child(icon("brand-google", rgba(colors().text)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgba(colors().text))
-                                    .child("Google"),
-                            ),
-                    )
                     .when(!snap.is_private, |row| {
                         row.child(
                             pill_button("hub-header-edit-space", "Edit Space & Profile")
@@ -566,7 +537,16 @@ impl BrowserHub {
                                 }))
                                 .child(icon("adjustments-horizontal", rgba(colors().text_dim))),
                         )
-                    }),
+                    })
+                    .child(
+                        pill_button("hub-header-private", "New Private Window")
+                            .size(px(26.))
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger(HubAction::NewPrivateWindow, true, window, cx);
+                            }))
+                            .child(icon("eye-off", rgba(colors().text_dim))),
+                    ),
             )
     }
 
@@ -580,21 +560,24 @@ impl BrowserHub {
     ) -> impl IntoElement {
         let tab_pill = |id: &'static str,
                         tab: HubTab,
-                        label: String,
+                        label: &'static str,
+                        count: usize,
                         dot_color: Option<u32>,
                         cx: &mut Context<Self>| {
             let active = self.active_tab == tab;
             div()
                 .id(id)
                 .role(Role::Tab)
-                .aria_label(SharedString::from(label.clone()))
+                .aria_label(label)
                 .flex_1()
+                .min_w_0()
                 .h(px(24.))
+                .px(px(4.))
                 .rounded(px(7.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.))
+                .gap(px(4.))
                 .cursor_pointer()
                 .text_xs()
                 .font_weight(if active {
@@ -614,29 +597,14 @@ impl BrowserHub {
                     this.sync_activity_polling(cx);
                     cx.notify();
                 }))
-                .child(SharedString::from(label))
+                .child(div().truncate().child(label))
+                .when(count > 0, |el| el.child(crate::ui::count_badge(count)))
                 .when_some(dot_color, |el, color| {
                     el.child(crate::ui::status_dot(5., color))
                 })
         };
 
-        let agents_label = if agent_spaces_count > 0 {
-            format!("Agents ({agent_spaces_count})")
-        } else {
-            "Agents".to_string()
-        };
-        let agents_dot = if agent_needs_attention {
-            Some(AGENT_WAIT)
-        } else if agent_spaces_count > 0 {
-            Some(AGENT_AURORA_A)
-        } else {
-            None
-        };
-        let downloads_label = if active_downloads > 0 {
-            format!("Downloads ({active_downloads})")
-        } else {
-            "Downloads".to_string()
-        };
+        let agents_dot = agent_needs_attention.then_some(AGENT_WAIT);
 
         div().px_3().pb_2().child(
             div()
@@ -651,40 +619,39 @@ impl BrowserHub {
                 .child(tab_pill(
                     "hub-tab-overview",
                     HubTab::Overview,
-                    "Hub".into(),
+                    "Hub",
+                    0,
                     None,
                     cx,
                 ))
                 .child(tab_pill(
                     "hub-tab-spaces",
                     HubTab::Spaces,
-                    "Spaces".into(),
+                    "Spaces",
+                    0,
                     has_space_alert.then_some(AGENT_AURORA_A),
                     cx,
                 ))
                 .child(tab_pill(
                     "hub-tab-agents",
                     HubTab::Agents,
-                    agents_label,
+                    "Agents",
+                    agent_spaces_count,
                     agents_dot,
                     cx,
                 ))
                 .child(tab_pill(
                     "hub-tab-downloads",
                     HubTab::Downloads,
-                    downloads_label,
-                    (active_downloads > 0).then_some(colors().accent),
+                    "Downloads",
+                    active_downloads,
+                    None,
                     cx,
                 )),
         )
     }
 
-    fn render_overview_tab(
-        &self,
-        snap: &HubSnapshot,
-        downloads: &[DownloadItem],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_overview_tab(&self, snap: &HubSnapshot, cx: &mut Context<Self>) -> impl IntoElement {
         let adblock_label = if snap.adblock_enabled {
             if snap.adblock_blocked > 0 {
                 format!("Adblock · {}", snap.adblock_blocked)
@@ -713,11 +680,7 @@ impl BrowserHub {
                             .rounded(px(7.))
                             .bg(rgba(colors().glass))
                             .border_1()
-                            .border_color(rgba(if snap.is_private {
-                                colors().stroke
-                            } else {
-                                agent::with_alpha(snap.current_space_accent, 0x99)
-                            }))
+                            .border_color(rgba(colors().stroke))
                             .child(
                                 small_action("hub-zoom-out", "Zoom Out", snap.has_page)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -834,126 +797,22 @@ impl BrowserHub {
                                 }),
                             ))
                             .child("Site Info"),
+                    )
+                    .child(
+                        chip_button("hub-find-in-page", "Find in Page", false, snap.has_page)
+                            .flex_1()
+                            .justify_center()
+                            .when(snap.has_page, |el| {
+                                el.on_click(cx.listener(|this, _, window, cx| {
+                                    this.trigger(HubAction::FindInPage, true, window, cx);
+                                }))
+                            })
+                            .child(icon("search", rgba(colors().text_dim)))
+                            .child("Find"),
                     ),
-            )
-            .child(
-                chip_button(
-                    "hub-pin-context",
-                    if snap.pinned_for_agents {
-                        "Unpin from Agents (MCP)"
-                    } else {
-                        "Pin for Agents (MCP)"
-                    },
-                    snap.pinned_for_agents,
-                    snap.has_page && !snap.is_private,
-                )
-                .w_full()
-                .justify_center()
-                .when(snap.has_page && !snap.is_private, |el| {
-                    el.on_click(cx.listener(|this, _, window, cx| {
-                        this.trigger(HubAction::PinContextForAgent, true, window, cx);
-                    }))
-                })
-                .child(icon(
-                    "map-pin",
-                    rgba(if snap.pinned_for_agents {
-                        colors().accent
-                    } else {
-                        colors().text_dim
-                    }),
-                ))
-                .child(if snap.pinned_for_agents {
-                    "Pinned for Agents (MCP)"
-                } else {
-                    "Pin for Agents (MCP)"
-                }),
             );
 
-        let spaces_section = (!snap.is_private || snap.spaces.len() > 1).then(|| {
-            let mut preview: Vec<&HubSpaceSummary> = snap.spaces.iter().collect();
-            preview.sort_by_key(|s| {
-                (
-                    !s.is_active,
-                    !s.needs_attention,
-                    !s.delivered_unread,
-                    s.index,
-                )
-            });
-            preview.truncate(HUB_OVERVIEW_SPACES_LIMIT);
-
-            section_card()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(section_title("Spaces"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(link_text("hub-spaces-all", "All →").on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.active_tab = HubTab::Spaces;
-                                        cx.notify();
-                                    },
-                                )))
-                                .child(link_text("hub-spaces-overview", "Overview").on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.trigger(
-                                            HubAction::OpenSpacesOverview,
-                                            true,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )),
-                        ),
-                )
-                .children(
-                    preview
-                        .into_iter()
-                        .map(|space| self.render_space_row(space, true, cx)),
-                )
-        });
-
-        let downloads_preview =
-            section_card()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(section_title("Downloads"))
-                        .child(link_text("hub-downloads-more", "View all →").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.active_tab = HubTab::Downloads;
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(match downloads.first() {
-                    Some(item) => self.render_download_row(item, true, cx),
-                    None => div()
-                        .py(px(2.))
-                        .text_xs()
-                        .text_color(rgba(colors().text_faint))
-                        .child("No recent downloads")
-                        .into_any_element(),
-                });
-
         let quick_tiles = [
-            QuickTile {
-                id: "hub-quick-google",
-                icon_name: "brand-google",
-                label: "Google Account",
-                shortcut: None,
-                enabled: true,
-                action: HubAction::OpenGoogleAccount,
-            },
             QuickTile {
                 id: "hub-quick-history",
                 icon_name: "history",
@@ -961,6 +820,14 @@ impl BrowserHub {
                 shortcut: Some("⌘Y"),
                 enabled: true,
                 action: HubAction::OpenHistory,
+            },
+            QuickTile {
+                id: "hub-quick-downloads",
+                icon_name: "download",
+                label: "Downloads",
+                shortcut: Some("⌘⇧J"),
+                enabled: true,
+                action: HubAction::OpenDownloadsPage,
             },
             QuickTile {
                 id: "hub-quick-passwords",
@@ -995,7 +862,7 @@ impl BrowserHub {
                 action: HubAction::OpenImport,
             },
         ];
-        let quick_grid = div().flex().flex_wrap().gap(px(6.)).children(
+        let quick_grid = div().grid().grid_cols(2).gap(px(6.)).children(
             quick_tiles
                 .into_iter()
                 .map(|tile| self.quick_tile(tile, cx)),
@@ -1011,79 +878,114 @@ impl BrowserHub {
             "Ready".to_string()
         };
 
-        let agent_strip = section_card().child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(crate::ui::status_dot(
-                            7.,
-                            if snap.agents_enabled {
-                                AGENT_AURORA_A
-                            } else {
-                                colors().text_faint
-                            },
-                        ))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgba(colors().text))
-                                .child("Agent Bridge"),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgba(colors().text_faint))
-                                .child(SharedString::from(agent_status)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(4.))
-                        .when(snap.agents_enabled, |row| {
-                            row.child(
-                                chip_button(
-                                    "hub-agent-quiet",
-                                    "Toggle Quiet Mode",
-                                    snap.agents_quiet,
-                                    true,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.trigger(HubAction::ToggleAgentsQuiet, false, window, cx);
-                                }))
-                                .child("Quiet"),
-                            )
-                        })
-                        .child(
-                            link_text("hub-agent-configure", "Config").on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.trigger(HubAction::OpenAgentsSettings, true, window, cx);
+        let agent_strip = section_card()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(crate::ui::status_dot(
+                                7.,
+                                if snap.agents_enabled {
+                                    AGENT_AURORA_A
+                                } else {
+                                    colors().text_faint
                                 },
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(colors().text))
+                                    .child("Agent Bridge"),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgba(colors().text_faint))
+                                    .child(SharedString::from(agent_status)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(snap.agents_enabled, |row| {
+                                row.child(
+                                    chip_button(
+                                        "hub-agent-quiet",
+                                        "Toggle Quiet Mode",
+                                        snap.agents_quiet,
+                                        true,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger(
+                                            HubAction::ToggleAgentsQuiet,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Quiet"),
+                                )
+                            })
+                            .child(link_text("hub-agent-configure", "Config").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.trigger(HubAction::OpenAgentsSettings, true, window, cx);
+                                }),
                             )),
-                        ),
-                ),
-        );
+                    ),
+            )
+            .when(snap.has_page && !snap.is_private, |card| {
+                card.child(
+                    chip_button(
+                        "hub-pin-context",
+                        if snap.pinned_for_agents {
+                            "Unpin from Agents (MCP)"
+                        } else {
+                            "Pin for Agents (MCP)"
+                        },
+                        snap.pinned_for_agents,
+                        true,
+                    )
+                    .w_full()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.trigger(HubAction::PinContextForAgent, true, window, cx);
+                    }))
+                    .child(icon(
+                        "map-pin",
+                        rgba(if snap.pinned_for_agents {
+                            colors().accent
+                        } else {
+                            colors().text_dim
+                        }),
+                    ))
+                    .child(if snap.pinned_for_agents {
+                        "Pinned for Agents (MCP)"
+                    } else {
+                        "Pin for Agents (MCP)"
+                    }),
+                )
+            });
 
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
             .child(page_controls)
-            .children(spaces_section)
-            .child(downloads_preview)
             .child(quick_grid)
             .child(agent_strip)
     }
@@ -1756,7 +1658,7 @@ impl BrowserHub {
             .id(id)
             .role(Role::Button)
             .aria_label(label)
-            .w(px(155.))
+            .w_full()
             .px(px(10.))
             .py(px(8.))
             .rounded(px(9.))
@@ -1907,9 +1809,7 @@ impl Render for BrowserHub {
         let max_h = hub_panel_max_height(f32::from(window.viewport_size().height));
 
         let body = match self.active_tab {
-            HubTab::Overview => self
-                .render_overview_tab(&snap, &recent_downloads, cx)
-                .into_any_element(),
+            HubTab::Overview => self.render_overview_tab(&snap, cx).into_any_element(),
             HubTab::Spaces => self.render_spaces_tab(&snap, cx).into_any_element(),
             HubTab::Agents => self.render_agents_tab(&snap, cx).into_any_element(),
             HubTab::Downloads => self
@@ -1966,9 +1866,7 @@ struct QuickTile {
     action: HubAction,
 }
 
-use crate::ui::{
-    chip_btn as chip_button, icon_btn, pill_btn as pill_button, section_card, section_title,
-};
+use crate::ui::{chip_btn as chip_button, icon_btn, pill_btn as pill_button, section_card};
 
 fn small_action(id: impl Into<ElementId>, label: &'static str, enabled: bool) -> Stateful<Div> {
     icon_btn(id, 20., 5., label, enabled)
@@ -2164,7 +2062,6 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         match action {
-            HubAction::OpenGoogleAccount => self.open_google_account(window, cx),
             HubAction::SwitchSpace(index) => {
                 if index < self.spaces.len() {
                     self.enter_space(index, None, window, cx);
@@ -2184,6 +2081,7 @@ impl BrowserWindow {
             HubAction::ToggleSplitView => self.toggle_split(window, cx),
             HubAction::StartReaderMode => self.start_reader(cx),
             HubAction::OpenSiteInfo => self.open_site_info(window, cx),
+            HubAction::FindInPage => self.open_find(window, cx),
             HubAction::PinContextForAgent => self.toggle_pin_context_for_agent(window, cx),
             HubAction::OpenHistory => self.open_own_page("history", window, cx),
             HubAction::OpenDownloadsPage => self.open_own_page("downloads", window, cx),
@@ -2198,7 +2096,8 @@ impl BrowserWindow {
             },
             HubAction::ToggleAgentsQuiet => self.toggle_agents_quiet(cx),
             HubAction::OpenAgentsSettings => {
-                self.open_settings_tab(Some("experimental"), window, cx)
+                let tab = agents_settings_tab(settings::current().agents);
+                self.open_settings_tab(Some(tab), window, cx);
             }
             HubAction::ToggleAgentPause(space_id) => {
                 self.toggle_agent_pause_for_space(space_id, cx);
@@ -2228,27 +2127,15 @@ impl BrowserWindow {
         if closed
             && !matches!(
                 action,
-                HubAction::OpenSiteInfo | HubAction::EditCurrentSpace | HubAction::NewSpace
+                HubAction::OpenSiteInfo
+                    | HubAction::EditCurrentSpace
+                    | HubAction::NewSpace
+                    | HubAction::FindInPage
             )
         {
             self.focus_page(window, cx);
         }
         cx.notify();
-    }
-
-    fn open_google_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let existing = self
-            .space()
-            .tabs
-            .iter()
-            .chain(self.space().favorites.iter())
-            .find(|tab| is_google_account_url(&tab.url(cx)))
-            .map(|tab| tab.id);
-        if let Some(tab_id) = existing {
-            self.activate(tab_id, window, cx);
-        } else {
-            self.show_page("https://accounts.google.com/".to_string(), window, cx);
-        }
     }
 
     fn toggle_agents_quiet(&mut self, cx: &mut Context<Self>) {
@@ -2279,20 +2166,9 @@ mod tests {
     }
 
     #[test]
-    fn google_account_url_matches_exact_google_hosts_only() {
-        assert!(is_google_account_url("https://accounts.google.com/"));
-        assert!(is_google_account_url(
-            "https://myaccount.google.com/personal-info"
-        ));
-        assert!(is_google_account_url(
-            "HTTPS://Accounts.Google.com:443/ServiceLogin"
-        ));
-        assert!(!is_google_account_url("https://evil-accounts.google.com/"));
-        assert!(!is_google_account_url(
-            "https://accounts.google.com.evil.example/"
-        ));
-        assert!(!is_google_account_url("https://mail.google.com/"));
-        assert!(!is_google_account_url("file:///accounts.google.com"));
+    fn agents_settings_tab_routes_based_on_flag() {
+        assert_eq!(agents_settings_tab(true), "agents");
+        assert_eq!(agents_settings_tab(false), "experimental");
     }
 
     #[test]
