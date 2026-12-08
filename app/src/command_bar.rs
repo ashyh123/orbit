@@ -329,7 +329,13 @@ impl CommandBar {
         };
         let input = cx.new(|cx| {
             let engine = settings::current().engine();
-            let mut input = TextInput::new(format!("Search {} or enter address", engine.name), cx);
+            let mut input = TextInput::new(
+                crate::i18n::tf(
+                    || format!("搜索 {} 或输入网址", engine.name),
+                    || format!("Search {} or enter address", engine.name),
+                ),
+                cx,
+            );
             // Selected, so typing replaces the current address outright.
             input.set_text(text, true, cx);
             // The caret and the selection are the space's.
@@ -698,23 +704,26 @@ impl CommandBar {
                     icon("clipboard", rgba(colors().text_dim)).into_any_element(),
                     format!("= {answer}"),
                     None,
-                    "Copy".to_string(),
+                    crate::i18n::t("复制", "Copy").to_string(),
                 ),
                 Suggestion::Go(url) => (
                     icon("world", rgba(colors().text_dim)).into_any_element(),
                     display_host(url),
                     Some(url.clone()),
                     if self.new_tab {
-                        "Open in New Tab".to_string()
+                        crate::i18n::t("在新标签页中打开", "Open in New Tab").to_string()
                     } else {
-                        "Open".to_string()
+                        crate::i18n::t("打开", "Open").to_string()
                     },
                 ),
                 Suggestion::Search(query) => (
                     icon("search", rgba(colors().text_dim)).into_any_element(),
                     query.clone(),
                     None,
-                    format!("Search {}", settings::current().engine().name),
+                    crate::i18n::tf(
+                        || format!("使用 {} 搜索", settings::current().engine().name),
+                        || format!("Search {}", settings::current().engine().name),
+                    ),
                 ),
                 Suggestion::Keyword { name, query, .. } => (
                     icon("search", rgba(colors().text_dim)).into_any_element(),
@@ -740,7 +749,7 @@ impl CommandBar {
                 ),
                 Suggestion::Command(command) => (
                     icon(command.icon, rgba(colors().text_dim)).into_any_element(),
-                    command.name.to_string(),
+                    command.label().to_string(),
                     None,
                     String::new(),
                 ),
@@ -752,7 +761,7 @@ impl CommandBar {
                     } else {
                         Some(skill.description.clone())
                     },
-                    "Skill".to_string(),
+                    crate::i18n::t("技能", "Skill").to_string(),
                 ),
                 Suggestion::Tab(tab) => (
                     match &tab.favicon {
@@ -764,7 +773,7 @@ impl CommandBar {
                     },
                     tab.title.clone(),
                     Some(display_host(&tab.url)),
-                    "Switch to Tab".to_string(),
+                    crate::i18n::t("切换到标签页", "Switch to Tab").to_string(),
                 ),
                 Suggestion::Archived(tab) => (
                     icon("bookmark", rgba(colors().text_dim)).into_any_element(),
@@ -774,7 +783,7 @@ impl CommandBar {
                         tab.title.clone()
                     },
                     Some(display_host(&tab.url)),
-                    "Reopen from Archive".to_string(),
+                    crate::i18n::t("从归档中重新打开", "Reopen from Archive").to_string(),
                 ),
             };
 
@@ -851,7 +860,7 @@ impl CommandBar {
                     div()
                         .id(("forget", index))
                         .role(Role::Button)
-                        .aria_label("Remove from History")
+                        .aria_label(crate::i18n::t("从历史记录中移除", "Remove from History"))
                         // It acts on the press, so a screen reader's click
                         // needs its own way in.
                         .on_a11y_action(gpui::AccessibleAction::Click, {
@@ -1140,10 +1149,13 @@ impl Render for CommandBar {
                     // The field's address, where the field has it.
                     .when(likeness_opacity > 0., |field| {
                         let empty = self.likeness.is_none();
-                        let (text, bold) = self
-                            .likeness
-                            .clone()
-                            .unwrap_or_else(|| ("Search or Enter URL...".to_string(), false));
+                        let (text, bold) = self.likeness.clone().unwrap_or_else(|| {
+                            (
+                                crate::i18n::t("搜索或输入网址…", "Search or Enter URL...")
+                                    .to_string(),
+                                false,
+                            )
+                        });
                         field.relative().child(
                             div()
                                 .absolute()
@@ -1198,7 +1210,7 @@ impl Render for CommandBar {
                             div()
                                 .id("suggestions")
                                 .role(Role::ListBox)
-                                .aria_label("Suggestions")
+                                .aria_label(crate::i18n::t("建议", "Suggestions"))
                                 .flex()
                                 .flex_col()
                                 .flex_1()

@@ -133,11 +133,14 @@ fn ask_about_downloads(
 ) -> futures::channel::oneshot::Receiver<usize> {
     window.prompt(
         gpui::PromptLevel::Warning,
-        "Quit while downloads are in progress?",
+        crate::i18n::t(
+            "下载仍在进行中，确定要退出吗？",
+            "Quit while downloads are in progress?",
+        ),
         Some(&downloads::quit_warning(running)),
         &[
-            gpui::PromptButton::new("Cancel"),
-            gpui::PromptButton::new("Quit"),
+            gpui::PromptButton::new(crate::i18n::t("取消", "Cancel")),
+            gpui::PromptButton::new(crate::i18n::t("退出", "Quit")),
         ],
         cx,
     )
@@ -171,7 +174,10 @@ fn window_options(start: &WindowStart, cx: &App) -> WindowOptions {
         (bounds, display_id)
     };
     let title = if start.is_private() {
-        concat!("Private – ", brand::name!())
+        crate::i18n::t(
+            concat!("无痕 – ", brand::name!()),
+            concat!("Private – ", brand::name!()),
+        )
     } else if start.is_agent() {
         concat!("Agent – ", brand::name!())
     } else {

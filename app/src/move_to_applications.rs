@@ -40,13 +40,19 @@ impl Misplaced {
     /// What the card says.
     pub fn message(self) -> &'static str {
         match self {
-            Self::DiskImage => concat!(
-                crate::brand::short_name!(),
-                " is running from the disk image."
+            Self::DiskImage => crate::i18n::t(
+                concat!(crate::brand::short_name!(), " 正在从磁盘映像运行。"),
+                concat!(
+                    crate::brand::short_name!(),
+                    " is running from the disk image."
+                ),
             ),
-            Self::Translocated => concat!(
-                crate::brand::short_name!(),
-                " is not in your Applications folder."
+            Self::Translocated => crate::i18n::t(
+                concat!(crate::brand::short_name!(), " 不在“应用程序”文件夹中。"),
+                concat!(
+                    crate::brand::short_name!(),
+                    " is not in your Applications folder."
+                ),
             ),
         }
     }
@@ -54,15 +60,27 @@ impl Misplaced {
     /// Why Check for Updates cannot.
     pub fn update_reason(self) -> &'static str {
         match self {
-            Self::DiskImage => concat!(
-                crate::brand::short_name!(),
-                " is running from the disk image, where it cannot update itself. Move it to \
-                 Applications, and it will."
+            Self::DiskImage => crate::i18n::t(
+                concat!(
+                    crate::brand::short_name!(),
+                    " 正在从磁盘映像运行，无法自行更新。请将其移至“应用程序”文件夹后再试。"
+                ),
+                concat!(
+                    crate::brand::short_name!(),
+                    " is running from the disk image, where it cannot update itself. Move it to \
+                     Applications, and it will."
+                ),
             ),
-            Self::Translocated => concat!(
-                crate::brand::short_name!(),
-                " is running from where it was downloaded, where it cannot update itself. Move \
-                 it to Applications, and it will."
+            Self::Translocated => crate::i18n::t(
+                concat!(
+                    crate::brand::short_name!(),
+                    " 正在从下载位置运行，无法自行更新。请将其移至“应用程序”文件夹后再试。"
+                ),
+                concat!(
+                    crate::brand::short_name!(),
+                    " is running from where it was downloaded, where it cannot update itself. Move \
+                     it to Applications, and it will."
+                ),
             ),
         }
     }
@@ -79,22 +97,45 @@ pub enum MoveError {
 impl MoveError {
     pub fn message(&self) -> String {
         match self {
-            Self::NotWritable => concat!(
-                crate::brand::short_name!(),
-                " cannot write to the Applications folder. Drag it there in the Finder, then \
-                 open it from there."
+            Self::NotWritable => crate::i18n::t(
+                concat!(
+                    crate::brand::short_name!(),
+                    " 无法写入“应用程序”文件夹。请在访达中手动将其拖入“应用程序”，然后从那里打开。"
+                ),
+                concat!(
+                    crate::brand::short_name!(),
+                    " cannot write to the Applications folder. Drag it there in the Finder, then \
+                     open it from there."
+                ),
             )
             .to_string(),
-            Self::OldCopyRunning => concat!(
-                "An older copy of ",
-                crate::brand::short_name!(),
-                " in Applications is still open. Quit it, then try again."
+            Self::OldCopyRunning => crate::i18n::t(
+                concat!(
+                    "“应用程序”中仍有旧版 ",
+                    crate::brand::short_name!(),
+                    " 正在运行。请先退出旧版后再试。"
+                ),
+                concat!(
+                    "An older copy of ",
+                    crate::brand::short_name!(),
+                    " in Applications is still open. Quit it, then try again."
+                ),
             )
             .to_string(),
-            Self::Failed(why) => format!(
-                "{} could not be copied to Applications: {why}. Drag it there in the Finder \
-                 instead.",
-                crate::brand::short_name!()
+            Self::Failed(why) => crate::i18n::tf(
+                || {
+                    format!(
+                        "无法将 {} 复制到“应用程序”：{why}。请在访达中手动将其拖入“应用程序”。",
+                        crate::brand::short_name!()
+                    )
+                },
+                || {
+                    format!(
+                        "{} could not be copied to Applications: {why}. Drag it there in the \
+                         Finder instead.",
+                        crate::brand::short_name!()
+                    )
+                },
             ),
         }
     }
@@ -453,7 +494,10 @@ mod tests {
         let applications = dir.join("Applications");
         let refused = move_bundle(&bundle, &applications, |_| false, |_| false, copy_tree);
         assert_eq!(refused, Err(MoveError::NotWritable));
-        assert!(refused.unwrap_err().message().contains("cannot write"));
+        let err = refused.unwrap_err();
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert!(err.message().contains("cannot write"));
+        });
         assert_eq!(fs::read_dir(&applications).unwrap().count(), 0);
         fs::remove_dir_all(&dir).ok();
     }
