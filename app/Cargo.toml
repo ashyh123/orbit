@@ -23,10 +23,6 @@ gpui-cef = { path = "../crates/gpui-cef" }
 # The agent socket's protocol and checks, shared with `orbit mcp`.
 orbit-agent = { path = "../crates/orbit-agent", default-features = false }
 gpui.workspace = true
-# runtime_shaders: hand the shader source to Metal at runtime instead of
-# compiling it with `xcrun metal` at build time, which removes the need for a
-# full Xcode.app install.
-gpui_platform = { workspace = true, features = ["runtime_shaders"] }
 log.workspace = true
 env_logger = "0.11"
 unicode-segmentation = "1"
@@ -43,10 +39,6 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # macOS reports on notifications from threads of its own.
 futures = "0.3"
-# Reading other browsers' history and keeping what came of it for the command
-# bar. The SQLite that comes with macOS, so nothing has to be compiled or
-# shipped.
-rusqlite = "0.32"
 
 [dev-dependencies]
 # Signing test packages: `ring` can check an RSA signature but not make a key.
@@ -55,6 +47,14 @@ rand = "0.8"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# runtime_shaders: hand the shader source to Metal at runtime instead of
+# compiling it with `xcrun metal` at build time, which removes the need for a
+# full Xcode.app install.
+gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
+# Reading other browsers' history and keeping what came of it for the command
+# bar. The SQLite that comes with macOS, so nothing has to be compiled or
+# shipped.
+rusqlite = "0.32"
 cef = { workspace = true, features = ["build-util"] }
 # Hiding the traffic lights along with the sidebar.
 objc2 = "0.6"
@@ -66,3 +66,12 @@ objc2-user-notifications = "0.3"
 # The screen share picker: listing windows and drawing their thumbnails.
 core-foundation = "0.10"
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform = { workspace = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }

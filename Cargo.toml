@@ -27,7 +27,7 @@ license = "GPL-3.0-only"
 # `patches/gpui-bgra-surfaces.patch`, `patches/gpui-ztracing-stub.patch` and
 # `patches/gpui-bare-popups.patch` (pop-ups with no title bar at all).
 gpui = { path = "vendor/zed/crates/gpui" }
-gpui_platform = { path = "vendor/zed/crates/gpui_platform", features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { path = "vendor/zed/crates/gpui_platform" }
 cef = "158"
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 log = "0.4"

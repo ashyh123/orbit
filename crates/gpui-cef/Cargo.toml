@@ -1,6 +1,6 @@
 [package]
 name = "gpui-cef"
-description = "Embed Chromium (CEF) on macOS into gpui"
+description = "Embed Chromium (CEF) into gpui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,16 +9,15 @@ license.workspace = true
 gpui.workspace = true
 log.workspace = true
 serde_json = "1"
-
-[dev-dependencies]
-# The usage example in the crate docs starts the app the way an app does.
-gpui_platform.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
 adblock.workspace = true
 cef.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+raw-window-handle = "0.6"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 core-video = { version = "0.5.2", features = ["metal"] }
 io-surface = "0.16"
 objc2 = "0.6"
@@ -28,7 +27,16 @@ core-foundation = "0.10"
 metal = "0.33"
 foreign-types = "0.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["alloc", "std", "objc2-core-foundation", "NSGeometry"] }
-raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
+
+# The usage example in the crate docs starts the app the way an app does.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui_platform = { workspace = true }

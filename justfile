@@ -13,25 +13,30 @@
 
 set positional-arguments
 
-sdk := `xcrun --show-sdk-path 2>/dev/null || echo ""`
+sdk := if os() == "macos" { `xcrun --show-sdk-path 2>/dev/null || echo ""` } else { "" }
 
 # The codec build from docs/codecs.md is used when it is there, so a rebuild
 # does not quietly go back to a CEF without H.264.
 default_cef := `test -d "$HOME/.local/share/cef-codecs" && echo "$HOME/.local/share/cef-codecs" || echo "$HOME/.local/share/cef"`
 export CEF_PATH := env_var_or_default("CEF_PATH", default_cef)
-export CXXFLAGS := "-nostdinc++ -isystem " + sdk + "/usr/include/c++/v1"
+export CXXFLAGS := if sdk != "" { "-nostdinc++ -isystem " + sdk + "/usr/include/c++/v1" } else { env_var_or_default("CXXFLAGS", "") }
 
 # Check that the prerequisites are in place
 doctor:
-    @echo "xcode-select: $(xcode-select -p)"
-    @xcrun -f metal >/dev/null 2>&1 \
-      && echo "metal:       ok" \
-      || echo "metal:       not found (only needed without gpui's runtime_shaders feature)"
-    @test -f "{{sdk}}/usr/include/c++/v1/atomic" \
-      && echo "libc++:      ok ({{sdk}})" \
-      || echo "libc++:      NOT FOUND in the SDK"
-    @command -v ninja >/dev/null && echo "ninja:       ok" || echo "ninja:       missing — brew install ninja"
-    @command -v cmake >/dev/null && echo "cmake:       ok" || echo "cmake:       missing — brew install cmake"
+    @if [ "$(uname -s)" = "Darwin" ]; then \
+        echo "xcode-select: $(xcode-select -p)"; \
+        xcrun -f metal >/dev/null 2>&1 \
+          && echo "metal:       ok" \
+          || echo "metal:       not found (only needed without gpui's runtime_shaders feature)"; \
+        test -f "{{sdk}}/usr/include/c++/v1/atomic" \
+          && echo "libc++:      ok ({{sdk}})" \
+          || echo "libc++:      NOT FOUND in the SDK"; \
+        command -v ninja >/dev/null && echo "ninja:       ok" || echo "ninja:       missing — brew install ninja"; \
+        command -v cmake >/dev/null && echo "cmake:       ok" || echo "cmake:       missing — brew install cmake"; \
+    else \
+        command -v ninja >/dev/null && echo "ninja:       ok" || echo "ninja:       missing"; \
+        command -v cmake >/dev/null && echo "cmake:       ok" || echo "cmake:       missing"; \
+    fi
 
 check:
     cargo check --workspace
