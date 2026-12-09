@@ -272,13 +272,8 @@ impl BrowserWindow {
             .collect()
     }
 
-    fn browser_window_id(&self, cx: &Context<Self>) -> Option<gpui::WindowId> {
-        let target = cx.entity_id();
-        cx.windows().into_iter().find_map(|handle| {
-            let browser = handle.downcast::<BrowserWindow>()?;
-            let entity = browser.entity(cx).ok()?;
-            (entity.entity_id() == target).then_some(handle.window_id())
-        })
+    fn browser_window_id(&self, _cx: &Context<Self>) -> Option<gpui::WindowId> {
+        self.window_id
     }
 
     fn tab_use(

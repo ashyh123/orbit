@@ -256,7 +256,7 @@ fn note_call(connection: u64, cx: &mut App) {
     }
 }
 
-/// Handles [`super::server::Inbound::TouchCall`] from [`super::fast_router::FastRouter`],
+/// Handles a touch call from [`super::fast_router::FastRouter`],
 /// refreshing `last_call` and syncing `paused` state without blocking the fast reply.
 pub(super) fn touch_call_from_fast_router(connection: u64, cx: &mut App) {
     if let Some(agents) = cx.try_global::<Agents>() {

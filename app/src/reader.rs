@@ -1,4 +1,4 @@
-//! Reader mode's article, on its way from a web page to `orbit://reader`.
+//! Reader mode's article, on its way from a web page to `sedna://reader`.
 //!
 //! The script in `page_scripts/reader.js` runs inside the page, so a hostile
 //! page can send anything at all. What it sends becomes a short list of plain
