@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn crud_roundtrip_and_unix_permissions() {
-        with_temp_skills_dir("crud", |dir| {
+        with_temp_skills_dir("crud", |_dir| {
             assert_eq!(list_skills().unwrap(), Vec::new());
 
             let saved = save_skill(
@@ -372,14 +372,14 @@ mod tests {
 
             #[cfg(unix)]
             {
-                let dir_mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+                let dir_mode = fs::metadata(_dir).unwrap().permissions().mode() & 0o777;
                 assert_eq!(dir_mode, 0o700);
-                let js_mode = fs::metadata(dir.join("hn-top.js"))
+                let js_mode = fs::metadata(_dir.join("hn-top.js"))
                     .unwrap()
                     .permissions()
                     .mode()
                     & 0o777;
-                let meta_mode = fs::metadata(dir.join("hn-top.meta.json"))
+                let meta_mode = fs::metadata(_dir.join("hn-top.meta.json"))
                     .unwrap()
                     .permissions()
                     .mode()
