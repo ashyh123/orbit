@@ -323,7 +323,7 @@ class OrbitAppRunner:
         self.bundle = bundle.resolve()
         exe_name = "orbit-browser.exe" if sys.platform == "win32" else "orbit-browser"
         cli_name = "sedna.exe" if sys.platform == "win32" else "sedna"
-        if self.bundle.is_file():
+        if self.bundle.is_file() or self.bundle.name == exe_name:
             base_dir = self.bundle.parent
             self.executable = self.bundle
         elif (self.bundle / "Contents/MacOS" / exe_name).exists():

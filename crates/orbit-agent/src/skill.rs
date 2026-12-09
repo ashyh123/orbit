@@ -92,7 +92,9 @@ impl SkillOutcome {
 
 /// Returns the built-in `SKILL.md` stamped with the current crate version.
 pub fn skill_markdown() -> String {
-    RAW_SKILL_MD.replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+    RAW_SKILL_MD
+        .replace("\r\n", "\n")
+        .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Installs `SKILL.md` into `dir` (if provided) or the selected/detected client directories.
