@@ -547,7 +547,7 @@ mod tests {
             custom_engine_template: "https://example.com/?q=%s".into(),
             suggestions: false,
             keywords: Vec::new(),
-            downloads_dir: Some("/Users/me/Stuff".into()),
+            downloads_dir: Some(std::env::temp_dir().join("orbit-downloads-test")),
             languages: vec!["sv-SE".into(), "en".into()],
             block_third_party_cookies: true,
             do_not_track: true,

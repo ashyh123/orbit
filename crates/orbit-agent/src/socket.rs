@@ -415,8 +415,9 @@ mod imp {
         },
         System::{
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE,
-                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+                ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
+                PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+                PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
             },
             Threading::{
                 CreateEventW, GetCurrentProcess, SetEvent, WaitForMultipleObjects, INFINITE,
@@ -522,11 +523,14 @@ mod imp {
         /// Marks the stream closed and wakes/cancels any pending or future I/O.
         pub fn shutdown(&self, _how: Shutdown) -> io::Result<()> {
             self.closed.store(true, Ordering::SeqCst);
-            // SAFETY: `self.shutdown_event.0` is a valid manual-reset Win32 event and
-            // `CancelIoEx` cancels any pending I/O on `self.handle.0`.
+            // SAFETY: `self.shutdown_event.0` is a valid manual-reset Win32 event,
+            // `CancelIoEx` cancels any pending I/O on `self.handle.0`, and
+            // `DisconnectNamedPipe` notifies the peer on server handles even if
+            // cloned writer handles are still open.
             unsafe {
                 SetEvent(self.shutdown_event.0);
                 CancelIoEx(self.handle.0, std::ptr::null());
+                DisconnectNamedPipe(self.handle.0);
             }
             Ok(())
         }
