@@ -2244,7 +2244,7 @@ def check_agent_security_policy(ctx: VerifyContext) -> None:
                     raise CheckFailed(f"Missing untrusted data boundary in read output: {read_txt!r}")
 
             # 5. agent-audit.jsonl contains entries with integer peer_pid and non-empty peer_exe_path
-            audit_path = runner.profile / "agent-audit.jsonl"
+            audit_path = runner.sock_path.parent / "agent-audit.jsonl"
             if not audit_path.exists():
                 raise CheckFailed(f"Expected audit log at {audit_path}")
             lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
