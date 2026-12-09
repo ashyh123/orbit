@@ -14,12 +14,18 @@ const REQUIRED_CEF_FILES: &[&str] = &[
     "libcef.dll",
     "chrome_elf.dll",
     "d3dcompiler_47.dll",
-    "libEGL.dll",
-    "libGLESv2.dll",
     "vk_swiftshader.dll",
     "vk_swiftshader_icd.json",
     "icudtl.dat",
     "v8_context_snapshot.bin",
+];
+
+const OPTIONAL_CEF_FILES: &[&str] = &[
+    "libEGL.dll",
+    "libGLESv2.dll",
+    "dxcompiler.dll",
+    "dxil.dll",
+    "vulkan-1.dll",
 ];
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -121,6 +127,20 @@ pub fn assemble_flat_bundle(
         let dst = out_dir.join(name);
         fs::copy(&src, &dst)
             .with_context(|| format!("could not copy {} to {}", src.display(), dst.display()))?;
+    }
+
+    for name in OPTIONAL_CEF_FILES {
+        let src = if bin_src.join(name).is_file() {
+            bin_src.join(name)
+        } else {
+            res_src.join(name)
+        };
+        if src.is_file() {
+            let dst = out_dir.join(name);
+            fs::copy(&src, &dst).with_context(|| {
+                format!("could not copy {} to {}", src.display(), dst.display())
+            })?;
+        }
     }
 
     copy_pak_files(&res_src, out_dir)?;
