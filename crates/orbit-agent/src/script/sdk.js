@@ -360,6 +360,43 @@
     }
   }
 
+  // A Page keeps the url and title from the last reply that carried them,
+  // so `page.url` follows the tab instead of the moment the handle was made.
+  function _absorbMeta(page, res) {
+    if (!res || typeof res !== "object") return res;
+    if (typeof res.url === "string") page.url = res.url;
+    if (typeof res.title === "string") page.title = res.title;
+    // navigate replies: "Now at t21: Title\nhttps://..."
+    const m = typeof res.text === "string" ? res.text.match(/^Now at \S+: (.*)\n/) : null;
+    if (m && m[1] !== "(no title)") page.title = m[1];
+    return res;
+  }
+
+  // snapshot and read text open with "title\nurl\n".
+  function _absorbHeader(page, text) {
+    const lines = text.split("\n", 2);
+    if (lines.length === 2 && /^[a-z][a-z0-9+.-]*:\S*$/i.test(lines[1])) {
+      page.title = lines[0];
+      page.url = lines[1];
+    }
+    return text;
+  }
+
+  async function _refreshMeta(page) {
+    const res = await _call("tabs", {});
+    const tab = (res && Array.isArray(res.tabs))
+      ? res.tabs.find((t) => (t.tab || t.id) === page.id)
+      : null;
+    if (tab) _absorbMeta(page, tab);
+  }
+
+  // These waits usually follow a navigation, so pick up where the tab landed.
+  async function _waitThenRefresh(page, kind, value, timeoutMs) {
+    const res = await _waitKind(page, kind, value, timeoutMs);
+    await _refreshMeta(page);
+    return res;
+  }
+
   class Page {
     constructor(id, meta = {}) {
       this.id = id;
@@ -372,18 +409,18 @@
       }
     }
 
-    goto(url) {
-      return _call("navigate", { tab: this.id, url: String(url) });
+    async goto(url) {
+      return _absorbMeta(this, await _call("navigate", { tab: this.id, url: String(url) }));
     }
 
-    back() { return _call("navigate", { tab: this.id, action: "back" }); }
-    forward() { return _call("navigate", { tab: this.id, action: "forward" }); }
-    reload() { return _call("navigate", { tab: this.id, action: "reload" }); }
+    async back() { return _absorbMeta(this, await _call("navigate", { tab: this.id, action: "back" })); }
+    async forward() { return _absorbMeta(this, await _call("navigate", { tab: this.id, action: "forward" })); }
+    async reload() { return _absorbMeta(this, await _call("navigate", { tab: this.id, action: "reload" })); }
     close() { return _call("close_tab", { tab: this.id }); }
 
     async snapshot(opts = {}) {
       const res = await _call("snapshot", { tab: this.id, ...opts });
-      return (res && res.text !== undefined) ? res.text : String(res);
+      return (res && res.text !== undefined) ? _absorbHeader(this, res.text) : String(res);
     }
 
     diff(opts = {}) {
@@ -392,7 +429,7 @@
 
     async read() {
       const res = await _call("read", { tab: this.id });
-      return (res && res.text !== undefined) ? res.text : String(res);
+      return (res && res.text !== undefined) ? _absorbHeader(this, res.text) : String(res);
     }
 
     click(target, opts = {}) {
@@ -613,9 +650,9 @@
       else if (opts && typeof opts === "object") Object.assign(params, opts);
       return this.wait(params);
     }
-    waitForUrl(value, timeoutMs) { return _waitKind(this, "url", value, timeoutMs); }
-    waitForNetworkIdle(timeoutMs) { return _waitKind(this, "networkidle", undefined, timeoutMs); }
-    waitForLoad(timeoutMs) { return _waitKind(this, "load", undefined, timeoutMs); }
+    waitForUrl(value, timeoutMs) { return _waitThenRefresh(this, "url", value, timeoutMs); }
+    waitForNetworkIdle(timeoutMs) { return _waitThenRefresh(this, "networkidle", undefined, timeoutMs); }
+    waitForLoad(timeoutMs) { return _waitThenRefresh(this, "load", undefined, timeoutMs); }
 
     watch(conditions, opts = {}) {
       const list = Array.isArray(conditions) ? conditions : [conditions];
