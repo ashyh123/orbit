@@ -1,7 +1,8 @@
 //! Diagnostics (`orbit doctor`) and live status (`orbit status`) for Orbit CLI & agents.
 
+#[cfg(unix)]
+use std::fs;
 use std::{
-    fs,
     path::{Path, PathBuf},
     time::Duration,
 };
