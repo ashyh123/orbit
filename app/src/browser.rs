@@ -5321,7 +5321,8 @@ impl BrowserWindow {
                                 ))
                                 .with_max_fps(PULSE_FPS),
                                 |dot, delta| {
-                                    let cycle = gpui::ease_in_out((delta * DELIVERED_PULSES).fract());
+                                    let cycle =
+                                        gpui::ease_in_out((delta * DELIVERED_PULSES).fract());
                                     let dip = 1. - (2. * cycle - 1.).abs();
                                     dot.opacity(1. - 0.6 * dip)
                                 },

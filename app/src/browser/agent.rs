@@ -2616,7 +2616,7 @@ impl BrowserWindow {
                 Animation::new(Duration::from_millis(1800))
                     .repeat()
                     .with_easing(gpui::ease_in_out)
-                        .with_max_fps(super::MOTION_FPS),
+                    .with_max_fps(super::MOTION_FPS),
                 |arrow, delta| {
                     // Up and down a couple of points, there and back.
                     let lift = 1. - (2. * delta - 1.).abs();

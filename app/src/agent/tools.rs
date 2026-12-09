@@ -2149,11 +2149,9 @@ async fn navigate(
     let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let tab = ph.tab;
     let bridge = ph.bridge;
-    let before = off_main(cx, move || {
-        attach(&ph.target, ph.ffi)?.document().map_err(failed)
-    })
-    .await
-    .ok();
+    let before = off_main(cx, move || document_baseline(&attach(&ph.target, ph.ffi)?))
+        .await
+        .ok();
     acting(connection, cancel.as_ref(), cx)?;
     let went = window
         .update(cx, |this, window, cx| {
@@ -2184,18 +2182,35 @@ async fn navigate(
     describe_tab(window, space_id, tab, "Now at", loaded, cx)
 }
 
+/// Where a tab was before it was sent somewhere: the document showing and
+/// how many same-document navigations its main frame had made. [`arrive`]
+/// waits for either to move.
+struct DocumentBaseline {
+    document: String,
+    same_document_seq: u64,
+}
+
+/// Takes a [`DocumentBaseline`] of `page`. Call it before the navigation is
+/// issued, so a fast same-document navigation is not missed.
+fn document_baseline(page: &Page) -> Result<DocumentBaseline, Error> {
+    let same_document_seq = page.same_document_seq();
+    let document = page.document().map_err(failed)?;
+    Ok(DocumentBaseline {
+        document,
+        same_document_seq,
+    })
+}
+
 /// The document showing in the agent's tab, if it has a page to ask.
 async fn current_document(
     connection: u64,
     cancel: Option<&Arc<AtomicBool>>,
     cx: &mut AsyncApp,
-) -> Option<String> {
+) -> Option<DocumentBaseline> {
     let ph = page_of(connection, &Value::Null, cancel, cx).await.ok()?;
-    off_main(cx, move || {
-        attach(&ph.target, ph.ffi)?.document().map_err(failed)
-    })
-    .await
-    .ok()
+    off_main(cx, move || document_baseline(&attach(&ph.target, ph.ffi)?))
+        .await
+        .ok()
 }
 
 /// Maps an error string from `Page::wait_cancellable` / `Page::wait_for_function`
@@ -2209,12 +2224,13 @@ fn wait_error(message: String) -> Error {
 }
 
 /// Waits for a tab to have gone where it was sent and loaded: a document
-/// other than `before`, if there was one, and then that document complete.
+/// other than `before`, if there was one (or a navigation within it), and
+/// then that document complete.
 /// Says whether it loaded in time.
 async fn arrive(
     connection: u64,
     tab: u64,
-    before: Option<String>,
+    before: Option<DocumentBaseline>,
     cancel: Option<&Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<bool, Error> {
@@ -2225,11 +2241,17 @@ async fn arrive(
         check_cancel(cancel_bg.as_ref())?;
         let page = attach(&ph.target, ph.ffi)?;
         let until = std::time::Instant::now() + LOAD;
-        // Going back within a page changes no document, so this only waits
-        // a little for one.
-        if let Some(before) = before.as_deref() {
-            page.wait_for_loader_change(before, Duration::from_secs(3), cancel_bg.as_ref())
-                .map_err(wait_error)?;
+        // Going back within a page changes no document, but does count as a
+        // same-document navigation, which ends this wait as well. The 3 s cap
+        // is only for a navigation that did nothing at all.
+        if let Some(before) = before.as_ref() {
+            page.wait_for_loader_change(
+                &before.document,
+                before.same_document_seq,
+                Duration::from_secs(3),
+                cancel_bg.as_ref(),
+            )
+            .map_err(wait_error)?;
         }
         let left = until.saturating_duration_since(std::time::Instant::now());
         let loaded = page
