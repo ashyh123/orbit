@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
@@ -40,6 +40,34 @@ const CUSTOM_ENGINE: &str = "custom";
 /// The schema version of `settings.json` this build writes. See
 /// [`crate::prefs::write_versioned`] for a file from a newer one.
 const VERSION: u64 = 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSecurityMode {
+    #[default]
+    Balanced,
+    Strict,
+    Unrestricted,
+}
+
+impl AgentSecurityMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Strict => "strict",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "balanced" => Some(Self::Balanced),
+            "strict" => Some(Self::Strict),
+            "unrestricted" => Some(Self::Unrestricted),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Settings {
@@ -78,6 +106,18 @@ pub struct Settings {
     /// Whether agents run silently in the background without stealing focus,
     /// switching spaces/tabs, or raising windows.
     pub agents_quiet: bool,
+    /// Security mode governing what pages and actions agents may perform.
+    /// Kept local to this Mac across sync via [`Settings::keep_experimental`].
+    pub agent_security_mode: AgentSecurityMode,
+    /// Whether agents may access private windows.
+    /// Kept local to this Mac across sync via [`Settings::keep_experimental`].
+    pub agent_allow_private_windows: bool,
+    /// Normalized lowercase domains blocked from agent access.
+    /// Kept local to this Mac across sync via [`Settings::keep_experimental`].
+    pub agent_blocked_domains: Vec<String>,
+    /// Normalized lowercase domains requiring confirmation before agent access.
+    /// Kept local to this Mac across sync via [`Settings::keep_experimental`].
+    pub agent_confirm_domains: Vec<String>,
     /// Sites whose links from other apps open in a space of their own.
     pub link_routes: Vec<LinkRoute>,
     /// Whether links opened in a new tab inside a page also follow `link_routes`.
@@ -117,6 +157,10 @@ impl Default for Settings {
             float_videos: true,
             agents: true,
             agents_quiet: true,
+            agent_security_mode: AgentSecurityMode::Balanced,
+            agent_allow_private_windows: false,
+            agent_blocked_domains: Vec::new(),
+            agent_confirm_domains: Vec::new(),
             link_routes: Vec::new(),
             route_in_app_links: false,
             onboarded: false,
@@ -210,6 +254,28 @@ fn is_engine(id: &str) -> bool {
     id == CUSTOM_ENGINE || SearchEngine::built_in(id).is_some()
 }
 
+fn normalize_domains<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let domain = item.trim().to_ascii_lowercase();
+        if !domain.is_empty() && !out.contains(&domain) {
+            out.push(domain);
+        }
+    }
+    out
+}
+
+fn domain_list_from(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::Array(items) => {
+            let strs: Option<Vec<&str>> = items.iter().map(|v| v.as_str()).collect();
+            strs.map(|s| normalize_domains(s.into_iter()))
+        }
+        Value::String(s) => Some(normalize_domains(s.split([',', '\n', '\r']))),
+        _ => None,
+    }
+}
+
 impl Settings {
     /// Settings from a parsed file. What is missing or unusable is its default.
     pub fn from_json(value: &Value) -> Self {
@@ -269,6 +335,22 @@ impl Settings {
         settings.float_videos = boolean("float_videos", settings.float_videos);
         settings.agents = boolean("agents", settings.agents);
         settings.agents_quiet = boolean("agents_quiet", settings.agents_quiet);
+        if let Some(mode) = value["agent_security_mode"]
+            .as_str()
+            .and_then(AgentSecurityMode::parse)
+        {
+            settings.agent_security_mode = mode;
+        }
+        settings.agent_allow_private_windows = boolean(
+            "agent_allow_private_windows",
+            settings.agent_allow_private_windows,
+        );
+        if let Some(domains) = domain_list_from(&value["agent_blocked_domains"]) {
+            settings.agent_blocked_domains = domains;
+        }
+        if let Some(domains) = domain_list_from(&value["agent_confirm_domains"]) {
+            settings.agent_confirm_domains = domains;
+        }
         if let Some(routes) = routes_from(&value["link_routes"]) {
             settings.link_routes = routes;
         }
@@ -362,6 +444,19 @@ impl Settings {
             "float_videos" => next.float_videos = flag()?,
             "agents" => next.agents = flag()?,
             "agents_quiet" => next.agents_quiet = flag()?,
+            "agent_security_mode" => {
+                next.agent_security_mode = value
+                    .as_str()
+                    .and_then(AgentSecurityMode::parse)
+                    .ok_or_else(invalid)?;
+            }
+            "agent_allow_private_windows" => next.agent_allow_private_windows = flag()?,
+            "agent_blocked_domains" => {
+                next.agent_blocked_domains = domain_list_from(value).ok_or_else(invalid)?;
+            }
+            "agent_confirm_domains" => {
+                next.agent_confirm_domains = domain_list_from(value).ok_or_else(invalid)?;
+            }
             "usage_counts" => next.usage_counts = Some(flag()?),
             "app_icon" => {
                 let icon = value.as_str().and_then(crate::app_icon::find);
@@ -388,6 +483,10 @@ impl Settings {
     /// from somewhere else.
     pub fn keep_experimental(&mut self, here: &Settings) {
         self.agents = here.agents;
+        self.agent_security_mode = here.agent_security_mode;
+        self.agent_allow_private_windows = here.agent_allow_private_windows;
+        self.agent_blocked_domains = here.agent_blocked_domains.clone();
+        self.agent_confirm_domains = here.agent_confirm_domains.clone();
     }
 
     /// The engine searches go to.
@@ -559,6 +658,10 @@ mod tests {
             float_videos: false,
             agents: true,
             agents_quiet: false,
+            agent_security_mode: AgentSecurityMode::Strict,
+            agent_allow_private_windows: true,
+            agent_blocked_domains: vec!["bank.example".into()],
+            agent_confirm_domains: vec!["github.com".into()],
             link_routes: vec![LinkRoute {
                 site: "github.com/acme".into(),
                 space: 1_730_000_000_000,
@@ -930,5 +1033,114 @@ mod tests {
 
         assert!(defaults.with_change("ui_language", &json!("ja")).is_err());
         assert!(defaults.with_change("ui_language", &json!(123)).is_err());
+    }
+
+    #[test]
+    fn agent_security_defaults_roundtrip_and_normalize() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.agent_security_mode, AgentSecurityMode::Balanced);
+        assert!(!defaults.agent_allow_private_windows);
+        assert!(defaults.agent_blocked_domains.is_empty());
+        assert!(defaults.agent_confirm_domains.is_empty());
+
+        let parsed_empty = Settings::from_json(&json!({}));
+        assert_eq!(
+            parsed_empty.agent_security_mode,
+            AgentSecurityMode::Balanced
+        );
+        assert!(!parsed_empty.agent_allow_private_windows);
+        assert!(parsed_empty.agent_blocked_domains.is_empty());
+        assert!(parsed_empty.agent_confirm_domains.is_empty());
+
+        let updated = defaults
+            .with_change("agent_security_mode", &json!("strict"))
+            .unwrap()
+            .with_change("agent_allow_private_windows", &json!(true))
+            .unwrap()
+            .with_change(
+                "agent_blocked_domains",
+                &json!(" Bank.Example , , MAIL.example\nBank.Example \n"),
+            )
+            .unwrap()
+            .with_change(
+                "agent_confirm_domains",
+                &json!([" GitHub.com ", "", "stripe.com", "github.com"]),
+            )
+            .unwrap();
+
+        assert_eq!(updated.agent_security_mode, AgentSecurityMode::Strict);
+        assert!(updated.agent_allow_private_windows);
+        assert_eq!(
+            updated.agent_blocked_domains,
+            vec!["bank.example".to_string(), "mail.example".to_string()]
+        );
+        assert_eq!(
+            updated.agent_confirm_domains,
+            vec!["github.com".to_string(), "stripe.com".to_string()]
+        );
+
+        let roundtrip = Settings::from_json(&updated.to_json());
+        assert_eq!(roundtrip.agent_security_mode, AgentSecurityMode::Strict);
+        assert!(roundtrip.agent_allow_private_windows);
+        assert_eq!(
+            roundtrip.agent_blocked_domains,
+            updated.agent_blocked_domains
+        );
+        assert_eq!(
+            roundtrip.agent_confirm_domains,
+            updated.agent_confirm_domains
+        );
+
+        let unrestricted = updated
+            .with_change("agent_security_mode", &json!("unrestricted"))
+            .unwrap();
+        assert_eq!(
+            unrestricted.agent_security_mode,
+            AgentSecurityMode::Unrestricted
+        );
+    }
+
+    #[test]
+    fn agent_security_settings_stay_local_on_sync() {
+        let local = Settings::default()
+            .with_change("agent_security_mode", &json!("strict"))
+            .unwrap()
+            .with_change("agent_allow_private_windows", &json!(true))
+            .unwrap()
+            .with_change("agent_blocked_domains", &json!(["bank.example"]))
+            .unwrap()
+            .with_change("agent_confirm_domains", &json!(["github.com"]))
+            .unwrap();
+        let mut synced = Settings::default()
+            .with_change("agent_security_mode", &json!("unrestricted"))
+            .unwrap();
+        synced.keep_experimental(&local);
+        assert_eq!(synced.agent_security_mode, AgentSecurityMode::Strict);
+        assert!(synced.agent_allow_private_windows);
+        assert_eq!(
+            synced.agent_blocked_domains,
+            vec!["bank.example".to_string()]
+        );
+        assert_eq!(synced.agent_confirm_domains, vec!["github.com".to_string()]);
+    }
+
+    #[test]
+    fn agent_security_rejects_invalid_values() {
+        let defaults = Settings::default();
+        assert!(defaults
+            .with_change("agent_security_mode", &json!("permissive"))
+            .is_err());
+        assert!(defaults
+            .with_change("agent_security_mode", &json!(1))
+            .is_err());
+        assert!(defaults
+            .with_change("agent_allow_private_windows", &json!("yes"))
+            .is_err());
+        assert!(defaults
+            .with_change("agent_blocked_domains", &json!(123))
+            .is_err());
+        assert!(defaults
+            .with_change("agent_confirm_domains", &json!([123]))
+            .is_err());
     }
 }

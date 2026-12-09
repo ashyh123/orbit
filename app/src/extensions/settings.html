@@ -287,6 +287,42 @@
       </div>
       <label class="switch"><input type="checkbox" data-setting="agents_quiet" data-i18n-aria="agentsQuiet" aria-label="在后台静默运行智能体"><span></span></label>
     </div>
+    <div class="row">
+      <div>
+        <label for="agent-security-mode" data-i18n="agentSecurityMode">安全模式</label>
+        <p class="note" data-i18n="agentSecurityModeNote">控制智能体可访问的页面范围及敏感操作前的确认策略。</p>
+      </div>
+      <select id="agent-security-mode" data-i18n-aria="agentSecurityMode" aria-label="安全模式">
+        <option value="balanced" data-i18n="agentModeBalanced">标准防护（默认）</option>
+        <option value="strict" data-i18n="agentModeStrict">严格限制</option>
+        <option value="unrestricted" data-i18n="agentModeUnrestricted">完全开放</option>
+      </select>
+    </div>
+    <div class="row">
+      <div>
+        <details id="agent-advanced-security">
+          <summary style="cursor: pointer; user-select: none;" data-i18n="agentAdvancedSecurity">高级安全规则</summary>
+          <div class="row">
+            <div>
+              <label for="agent-allow-private-windows" data-i18n="agentAllowPrivateWindows">允许智能体访问隐私窗口</label>
+            </div>
+            <label class="switch"><input type="checkbox" id="agent-allow-private-windows" data-setting="agent_allow_private_windows" data-i18n-aria="agentAllowPrivateWindows" aria-label="允许智能体访问隐私窗口"><span></span></label>
+          </div>
+          <div class="row">
+            <div>
+              <label for="agent-blocked-domains" data-i18n="agentBlockedDomains">禁止访问的敏感域名（逗号分隔）</label>
+            </div>
+            <input type="text" id="agent-blocked-domains" placeholder="bank.example, mail.example" size="24" data-i18n-aria="agentBlockedDomains" aria-label="禁止访问的敏感域名（逗号分隔）">
+          </div>
+          <div class="row">
+            <div>
+              <label for="agent-confirm-domains" data-i18n="agentConfirmDomains">需确认的敏感域名（逗号分隔）</label>
+            </div>
+            <input type="text" id="agent-confirm-domains" placeholder="github.com, stripe.com" size="24" data-i18n-aria="agentConfirmDomains" aria-label="需确认的敏感域名（逗号分隔）">
+          </div>
+        </details>
+      </div>
+    </div>
   </section>
 
   <h2 class="group" id="agent-spaces-title" data-i18n="agentSpacesTitle">智能体可使用的空间</h2>

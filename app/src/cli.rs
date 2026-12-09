@@ -85,6 +85,7 @@ fn receive(message: Inbound, cx: &mut App) {
         Inbound::Opened {
             connection,
             replies,
+            ..
         } => {
             if cx.has_global::<CliServer>() {
                 cx.global_mut::<CliServer>()
@@ -229,6 +230,7 @@ fn status_payload(
         "protocol": PROTOCOL,
         "agents_enabled": settings.agents,
         "agents_quiet": settings.agents_quiet,
+        "agent_security_mode": settings.agent_security_mode.as_str(),
         "agent_socket": agent_socket.map(|p| p.display().to_string()),
         "cli_socket": cli_socket.map(|p| p.display().to_string()),
         "windows": windows,
@@ -818,6 +820,10 @@ mod tests {
         assert_eq!(payload["protocol"], json!(PROTOCOL));
         assert_eq!(payload["agents_enabled"], json!(settings.agents));
         assert_eq!(payload["agents_quiet"], json!(settings.agents_quiet));
+        assert_eq!(
+            payload["agent_security_mode"],
+            json!(settings.agent_security_mode.as_str())
+        );
         assert_eq!(payload["agent_socket"], json!("/tmp/agent.sock"));
         assert_eq!(payload["cli_socket"], json!("/tmp/cli.sock"));
         assert_eq!(payload["windows"], json!(2));

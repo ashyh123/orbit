@@ -22,7 +22,9 @@ pub(crate) mod fast_router;
 mod native_tools;
 pub mod page;
 pub mod pinned_context;
+pub(crate) mod policy;
 pub mod replies;
+pub(crate) mod sanitizer;
 mod scroll_settle;
 pub mod server;
 pub mod snapshot;
@@ -32,9 +34,10 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use futures::{channel::mpsc, StreamExt};
@@ -78,6 +81,13 @@ struct Agent {
     /// Tabs a call of its found asleep and so loaded afresh, to be told once,
     /// in the next result (`receipt.woke_from_sleep`).
     woke: Vec<u64>,
+    /// OS peer process ID resolved from the Unix domain socket at connect time.
+    pub(crate) peer_pid: Option<u32>,
+    /// OS peer executable path resolved from the Unix domain socket at connect time.
+    pub(crate) peer_exe_path: Option<String>,
+    /// Per-connection 16-char lowercase hex nonce generated at connect time.
+    #[allow(dead_code)]
+    pub(crate) nonce: String,
 }
 
 impl Drop for Agent {
@@ -296,6 +306,26 @@ fn teardown_agent_window(agent: &Agent, cx: &mut App) {
     }
 }
 
+fn generate_nonce() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    format!("{mixed:016x}")
+}
+
+/// Returns the per-connection 16-char lowercase hex nonce, or a fresh fallback nonce if missing.
+#[allow(dead_code)]
+pub(crate) fn connection_nonce(connection: u64, cx: &App) -> String {
+    cx.try_global::<Agents>()
+        .and_then(|agents| agents.agents.get(&connection))
+        .map(|agent| agent.nonce.clone())
+        .unwrap_or_else(generate_nonce)
+}
+
 /// Whether a call from `connection` is under way, which keeps its Space from
 /// counting as idle however long the call takes (`crate::browser::idle`).
 pub(crate) fn has_call_in_flight(connection: u64, cx: &App) -> bool {
@@ -436,9 +466,12 @@ fn receive(message: Inbound, cx: &mut App) {
         Inbound::Opened {
             connection,
             replies,
+            peer,
         } => {
             let refs = Arc::new(Mutex::new(HashMap::new()));
             let live = Live::new();
+            let peer_exe_path = peer.exe_path.as_ref().map(|p| p.display().to_string());
+            let nonce = generate_nonce();
             let agents = cx.global_mut::<Agents>();
             agents.fast_router.register_conn(
                 connection,
@@ -460,6 +493,9 @@ fn receive(message: Inbound, cx: &mut App) {
                     live,
                     scope: Scope::default(),
                     woke: Vec::new(),
+                    peer_pid: peer.pid,
+                    peer_exe_path,
+                    nonce,
                 },
             );
         }

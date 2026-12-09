@@ -96,6 +96,15 @@ const I18N = {
   cliTool: ['命令行工具', 'Command-line tool'],
   agentsQuiet: ['在后台静默运行智能体', 'Run agents silently in the background'],
   agentsQuietNote: ['智能体工作时绝不切换你当前所在的空间或标签页，也不会将窗口前置。当智能体需要你介入时，Sedna 会高亮工具栏指示器并允许其向你发送通知。', 'Never switch your active space or tab, or bring windows in front while an agent works. When an agent needs you, Sedna highlights the toolbar indicator and lets the agent notify you.'],
+  agentSecurityMode: ['安全模式', 'Security mode'],
+  agentSecurityModeNote: ['控制智能体可访问的页面范围及敏感操作前的确认策略。', 'Controls which pages agents can access and when confirmation is required for sensitive actions.'],
+  agentModeBalanced: ['标准防护（默认）', 'Balanced (Default)'],
+  agentModeStrict: ['严格限制', 'Strict'],
+  agentModeUnrestricted: ['完全开放', 'Unrestricted'],
+  agentAdvancedSecurity: ['高级安全规则', 'Advanced Security Rules'],
+  agentAllowPrivateWindows: ['允许智能体访问隐私窗口', 'Allow agents to access private windows'],
+  agentBlockedDomains: ['禁止访问的敏感域名（逗号分隔）', 'Blocked sensitive domains (comma-separated)'],
+  agentConfirmDomains: ['需确认的敏感域名（逗号分隔）', 'Domains requiring confirmation (comma-separated)'],
   agentSpacesTitle: ['智能体可使用的空间', 'Spaces agents can use'],
   agentSpacesNote: ['默认情况下，智能体会在你的主配置（保持你当前的登录状态）中打开页面，除非其主动请求独立或临时会话，或切换到 Agents 空间。启用“智能体”期间，所有空间均对智能体开放。', 'By default, agents open in your Main profile—signed in as you are—unless an agent requests an isolated or ephemeral session or switches to the Agents space. While Agents is enabled, all of your Spaces are open to agents.'],
   importSourceTitle: ['来源浏览器', 'Source browsers'],
@@ -354,6 +363,9 @@ const renderSettings = (message) => {
   for (const toggle of document.querySelectorAll('[data-setting]')) {
     toggle.checked = settings[toggle.dataset.setting];
   }
+  element('agent-security-mode').value = settings.agent_security_mode || 'balanced';
+  fill(element('agent-blocked-domains'), (settings.agent_blocked_domains ?? []).join(', '));
+  fill(element('agent-confirm-domains'), (settings.agent_confirm_domains ?? []).join(', '));
   fill(element('languages'), settings.languages.join(', '));
   element('downloads-dir').textContent = settings.downloads_dir ?? '~/Downloads';
   element('default-note').textContent = defaultBrowser
@@ -431,6 +443,21 @@ element('open-at-login').onchange = () => {
   orbit.send('open-at-login', { on: element('open-at-login').checked });
 };
 element('agent-kind').onchange = showAgentSetup;
+element('agent-security-mode').onchange = () => {
+  set('agent_security_mode', element('agent-security-mode').value);
+};
+for (const [id, key] of [
+  ['agent-blocked-domains', 'agent_blocked_domains'],
+  ['agent-confirm-domains', 'agent_confirm_domains'],
+]) {
+  element(id).onchange = () => {
+    const domains = element(id).value
+      .split(/[,\n]/)
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean);
+    set(key, domains);
+  };
+}
 element('agent-copy').onclick = async () => {
   await navigator.clipboard.writeText(element('agent-command').textContent);
   element('agent-copy').textContent = orbit.t('已复制', 'Copied');
