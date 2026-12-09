@@ -101,6 +101,14 @@ pub fn run(root: &Path, target: &Path) -> anyhow::Result<()> {
             .current_dir(root)
             .args(["test", "--workspace"]),
     )?;
+    step("cargo doc");
+    // As CI checks it: a broken doc link fails the macOS job.
+    cmd::run(
+        Command::new("cargo")
+            .current_dir(root)
+            .env("RUSTDOCFLAGS", "-D warnings")
+            .args(["doc", "--workspace", "--no-deps"]),
+    )?;
     step("python tests");
     cmd::run(Command::new("python3").current_dir(root).args([
         "-m",

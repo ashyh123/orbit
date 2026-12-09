@@ -84,7 +84,8 @@ cargo run -p xtask -- publish
 The continuous checks never start the app, so a change that only breaks at run
 time can reach a tag: 0.3.4 shipped a panic that way. `just preflight` (`xtask
 preflight`) runs, on a clean tree and in this order: `cargo fmt --check`,
-clippy with `-D warnings`, the Rust and Python tests, a dev bundle, the smoke
+clippy with `-D warnings`, the Rust and Python tests, `cargo doc` with
+`-D warnings` (as CI runs it), a dev bundle, the smoke
 test, and the agent checks `tools-and-core`, `quiet-space-handoff`,
 `isolation-guardrails` and `cycle-leak-probe` (`AGENT_CHECKS` in
 `xtask/src/preflight.rs`). If all of it passes and HEAD has not moved, it writes
