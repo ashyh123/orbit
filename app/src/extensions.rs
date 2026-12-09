@@ -378,7 +378,7 @@ fn rename_old_bridge(dir: &Path) -> Result<(), String> {
         let renamed = Path::new(&worker).with_file_name(WORKER_WRAPPER);
         fs::write(dir.join(&renamed), body.replace(&old_shim, &shim))
             .map_err(|error| error.to_string())?;
-        manifest["background"]["service_worker"] = renamed.to_string_lossy().into_owned().into();
+        manifest["background"]["service_worker"] = manifest_relative_path(&renamed).into();
         fs::write(
             dir.join("manifest.json"),
             Value::Object(manifest).to_string(),
@@ -864,6 +864,14 @@ fn manifest_path(path: &str) -> Option<String> {
     clean_path(path.trim_start_matches('/'))
 }
 
+/// Formats a relative path for `manifest.json` using forward slashes on all platforms.
+fn manifest_relative_path(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// A manifest string may name a message in the extension's translations.
 fn localized(dir: &Path, manifest: &Map<String, Value>, text: &str) -> String {
     let Some(key) = text
@@ -1163,7 +1171,7 @@ fn add_bridge(dir: &Path, key: Option<&str>) -> Result<(), String> {
             fs::write(dir.join(&wrapper_path), wrapper).map_err(|error| error.to_string())?;
             background.insert(
                 "service_worker".into(),
-                wrapper_path.to_string_lossy().into_owned().into(),
+                manifest_relative_path(&wrapper_path).into(),
             );
         }
     }

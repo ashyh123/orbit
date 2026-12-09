@@ -1468,6 +1468,7 @@ fn a_running_firefox_is_read_from_a_copy_with_its_log_and_left_untouched() {
 
 /// A .zip of these entries, stored as they are, written by hand so that a
 /// test can give an entry any name at all.
+#[cfg(unix)]
 fn zip_of(entries: &[(&str, &str)]) -> Vec<u8> {
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = !0u32;
@@ -1702,6 +1703,7 @@ fn safari_history_becomes_pages_with_their_times_once_each() {
 
 /// Writes a .zip into a scratch folder and reads it as Safari's export,
 /// unpacking inside that folder.
+#[cfg(unix)]
 fn read_safari(
     support: &Support,
     entries: &[(&str, &str)],
@@ -1717,6 +1719,7 @@ fn read_safari(
     read
 }
 
+#[cfg(unix)]
 #[test]
 fn a_safari_export_brings_bookmarks_and_history_and_points_to_the_passwords() {
     let support = Support::new("safari-export");
@@ -1755,6 +1758,7 @@ fn a_safari_export_brings_bookmarks_and_history_and_points_to_the_passwords() {
     assert_eq!(export.bookmarks.count, 4);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_zip_that_is_not_a_safari_export_is_an_error() {
     let support = Support::new("safari-not");
@@ -1774,6 +1778,7 @@ fn a_zip_that_is_not_a_safari_export_is_an_error() {
     assert!(safari::read_export_in(&support.0.join("missing.zip"), true, &support.0).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn entries_that_point_out_of_the_zip_are_never_read_or_written() {
     let support = Support::new("safari-escape");
