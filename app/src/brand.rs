@@ -233,10 +233,13 @@ fn lock_holder(target: &str) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
 
     use super::*;
 
+    /// Only the lock test, which needs Unix symlinks, uses a scratch folder.
+    #[cfg(unix)]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("brand-{name}-{}", std::process::id()));
         fs::remove_dir_all(&dir).ok();
