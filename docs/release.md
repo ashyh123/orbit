@@ -74,8 +74,30 @@ fill in `xtask/updates.json` ([Updates](#updates)) before the first release.
 Then, for every release, bump `version` in `[workspace.package]`, commit, and:
 
 ```sh
+just preflight
+just tag
 cargo run -p xtask -- publish
 ```
+
+### Preflight
+
+The continuous checks never start the app, so a change that only breaks at run
+time can reach a tag: 0.3.4 shipped a panic that way. `just preflight` (`xtask
+preflight`) runs, on a clean tree and in this order: `cargo fmt --check`,
+clippy with `-D warnings`, the Rust and Python tests, a dev bundle, the smoke
+test, and the agent checks `tools-and-core`, `quiet-space-handoff`,
+`isolation-guardrails` and `cycle-leak-probe` (`AGENT_CHECKS` in
+`xtask/src/preflight.rs`). If all of it passes and HEAD has not moved, it writes
+`target/preflight/<commit>.ok`, with the logs beside it in
+`target/preflight/<commit>/`.
+
+`release`, `release --signed`, `tag` and `publish` refuse a HEAD without that
+mark. A new commit, even one that only bumps the version, needs preflight again.
+`--skip-preflight` goes on without it and says so on stderr; use it only where
+the app cannot run, and say why in the release notes.
+
+`just tag` makes an annotated `vX.Y.Z` tag for the workspace version on HEAD and
+pushes nothing.
 
 0.1.0 and 0.1.1 went out this way. Each step stops the run if it fails, and says
 what it was doing. The checks marked *new* below were added after 0.1.1 and have
@@ -210,6 +232,7 @@ try out before publishing. These write to `target/updates/`, keep no dSYMs and
 make no feed:
 
 ```sh
+just preflight
 cargo run -p xtask -- release
 python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app"
 cargo run -p xtask -- release --signed
