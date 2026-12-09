@@ -913,6 +913,8 @@ pub struct BrowserWindow {
     toast_generation: u64,
     /// Calls in progress, and the one shown in the sidebar.
     calls: meeting::Calls,
+    /// Cached GPUI window ID for non-reentrant window lookups (e.g. idle checks).
+    window_id: Option<gpui::WindowId>,
     /// Floating Agent PiP monitor window, and the space id it tracks.
     agent_pip: Option<(u64, WindowHandle<agent_pip::AgentPipWindow>)>,
     /// Top-center Liquid Glass Dynamic Island control pill window.
@@ -1066,6 +1068,7 @@ impl BrowserWindow {
             toast: None,
             toast_generation: 0,
             calls: Default::default(),
+            window_id: None,
             agent_pip: None,
             agent_island: None,
             agent_island_opening: false,
@@ -1116,6 +1119,7 @@ impl BrowserWindow {
     pub fn open(&mut self, start: WindowStart, window: &mut Window, cx: &mut Context<Self>) {
         let this = self;
         this.opening = false;
+        this.window_id = Some(window.window_handle().window_id());
         // Light or dark, as the system is, and again whenever it changes.
         crate::style::set_appearance(window.appearance());
         cx.observe_window_appearance(window, |_, window, cx| {
