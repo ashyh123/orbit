@@ -492,3 +492,336 @@ pub fn set_ground(window: &Window, color: Option<u32>) {
         COVERS.with(|covers| covers.borrow_mut().insert(view as usize, cover as usize));
     }
 }
+
+/// Retained handle to a parent `NSWindow` for asynchronous floating-island
+/// synchronization across run-loop turns.
+#[allow(dead_code)]
+pub struct ParentWindowRef(objc2::rc::Retained<AnyObject>);
+
+impl Clone for ParentWindowRef {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+/// Captures a retained reference to `window`'s underlying `NSWindow`.
+#[allow(dead_code)]
+pub fn capture_parent_window(window: &Window) -> Option<ParentWindowRef> {
+    let ns_window = ns_window_ptr(window)?;
+    // SAFETY: `ns_window_ptr` returns a valid `NSWindow` pointer for `window` on the main thread.
+    let retained = unsafe { objc2::rc::Retained::retain(ns_window) }?;
+    Some(ParentWindowRef(retained))
+}
+
+/// Computes the AppKit bottom-left screen rect `(x, y, width, height)` for a
+/// floating pill centered horizontally inside `page_area` (with an 8pt side
+/// margin) and placed `top_offset` below `page_area.y`.
+#[allow(dead_code)]
+pub(crate) fn island_screen_rect(
+    content_rect: (f64, f64, f64, f64),
+    page_area: (f64, f64, f64, f64),
+    pill_width: f64,
+    pill_height: f64,
+    top_offset: f64,
+) -> (f64, f64, f64, f64) {
+    const SIDE_MARGIN: f64 = 8.0;
+    let (content_x, content_y, _content_w, content_h) = content_rect;
+    let (page_x, page_y, page_w, _page_h) = page_area;
+
+    let max_width = (page_w - SIDE_MARGIN * 2.0).max(0.0);
+    let width = pill_width.max(0.0).min(max_width);
+    let height = pill_height.max(0.0);
+
+    let centered_x = page_x + (page_w - width) / 2.0;
+    let min_x = page_x + SIDE_MARGIN;
+    let max_x = (page_x + page_w - SIDE_MARGIN - width).max(min_x);
+    let local_x = centered_x.clamp(min_x, max_x);
+
+    let screen_x = content_x + local_x;
+    let screen_y = content_y + content_h - (page_y + top_offset + height);
+    (screen_x, screen_y, width, height)
+}
+
+#[allow(dead_code)]
+const ISLAND_BACKDROP_IDENTIFIER: &str = "orbit.liquid_glass_backdrop";
+
+/// Configures `island` as a transparent, non-movable floating Liquid Glass
+/// window (macOS 26+ `NSGlassEffectView` with `NSVisualEffectView` fallback on
+/// macOS 13-15). Safe to call repeatedly; reuses any existing backdrop subview.
+#[allow(dead_code)]
+pub fn configure_liquid_glass_island(island: &Window, corner_radius: f64, dark: bool) {
+    use objc2_foundation::{NSRect, NSString};
+
+    /// `NSViewWidthSizable | NSViewHeightSizable`.
+    const FILLS_ITS_PARENT: usize = 2 | 16;
+    /// `NSWindowBelow`.
+    const BELOW: isize = -1;
+
+    let Some(ns_window) = ns_window_ptr(island) else {
+        return;
+    };
+
+    // SAFETY: AppKit messages to gpui's own window/view on the main thread.
+    unsafe {
+        let ns_window = &*ns_window;
+        let clear_color: *mut AnyObject = msg_send![objc2::class!(NSColor), clearColor];
+        let _: () = msg_send![ns_window, setOpaque: Bool::NO];
+        let _: () = msg_send![ns_window, setBackgroundColor: clear_color];
+        let _: () = msg_send![ns_window, setHasShadow: Bool::YES];
+        let _: () = msg_send![ns_window, setMovable: Bool::NO];
+        let _: () = msg_send![ns_window, setIgnoresMouseEvents: Bool::NO];
+
+        let content_view: *mut AnyObject = msg_send![ns_window, contentView];
+        let Some(content_view) = content_view.as_ref() else {
+            return;
+        };
+
+        let continuous_curve = NSString::from_str("continuous");
+        let _: () = msg_send![content_view, setWantsLayer: Bool::YES];
+        let content_layer: *mut AnyObject = msg_send![content_view, layer];
+        if let Some(layer) = content_layer.as_ref() {
+            let _: () = msg_send![layer, setCornerRadius: corner_radius];
+            let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+            let _: () = msg_send![layer, setCornerCurve: &*continuous_curve];
+        }
+
+        let backdrop_id = NSString::from_str(ISLAND_BACKDROP_IDENTIFIER);
+        let glass_cls = objc2::runtime::AnyClass::get(c"NSGlassEffectView");
+        let target_cls = glass_cls.unwrap_or_else(|| objc2::class!(NSVisualEffectView));
+
+        // Reuse an existing tagged backdrop subview if present.
+        let subviews: *mut AnyObject = msg_send![content_view, subviews];
+        let mut existing: *mut AnyObject = std::ptr::null_mut();
+        if !subviews.is_null() {
+            let count: usize = msg_send![subviews, count];
+            for i in 0..count {
+                let subview: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+                if subview.is_null() {
+                    continue;
+                }
+                let ident: *mut AnyObject = msg_send![&*subview, identifier];
+                if !ident.is_null() {
+                    let is_match: Bool = msg_send![&*ident, isEqualToString: &*backdrop_id];
+                    if is_match.as_bool() {
+                        let is_kind: Bool = msg_send![&*subview, isKindOfClass: target_cls];
+                        if is_kind.as_bool() {
+                            existing = subview;
+                        } else {
+                            let _: () = msg_send![&*subview, removeFromSuperview];
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let bounds: NSRect = msg_send![content_view, bounds];
+        let (backdrop, newly_created) = if !existing.is_null() {
+            let _: () = msg_send![&*existing, setFrame: bounds];
+            (existing, false)
+        } else {
+            let alloced: *mut AnyObject = msg_send![target_cls, alloc];
+            let view: *mut AnyObject = msg_send![alloced, initWithFrame: bounds];
+            if view.is_null() {
+                return;
+            }
+            let _: () = msg_send![&*view, setIdentifier: &*backdrop_id];
+            (view, true)
+        };
+
+        let _: () = msg_send![&*backdrop, setAutoresizingMask: FILLS_ITS_PARENT];
+
+        if glass_cls.is_some() {
+            let has_corner_radius: Bool =
+                msg_send![&*backdrop, respondsToSelector: objc2::sel!(setCornerRadius:)];
+            if has_corner_radius.as_bool() {
+                let _: () = msg_send![&*backdrop, setCornerRadius: corner_radius];
+            }
+            let appearance_name = if dark {
+                NSString::from_str("NSAppearanceNameVibrantDark")
+            } else {
+                NSString::from_str("NSAppearanceNameVibrantLight")
+            };
+            if let Some(ns_appearance_cls) = objc2::runtime::AnyClass::get(c"NSAppearance") {
+                let appearance: *mut AnyObject =
+                    msg_send![ns_appearance_cls, appearanceNamed: &*appearance_name];
+                if !appearance.is_null() {
+                    let _: () = msg_send![&*backdrop, setAppearance: appearance];
+                }
+            }
+        } else {
+            // NSVisualEffectBlendingModeBehindWindow = 0, NSVisualEffectStateActive = 1
+            // NSVisualEffectMaterialHUDWindow = 13, NSVisualEffectMaterialPopover = 6
+            let _: () = msg_send![&*backdrop, setBlendingMode: 0isize];
+            let _: () = msg_send![&*backdrop, setState: 1isize];
+            let material: isize = if dark { 13 } else { 6 };
+            let _: () = msg_send![&*backdrop, setMaterial: material];
+            let _: () = msg_send![&*backdrop, setWantsLayer: Bool::YES];
+            let layer: *mut AnyObject = msg_send![&*backdrop, layer];
+            if let Some(layer) = layer.as_ref() {
+                let _: () = msg_send![layer, setCornerRadius: corner_radius];
+                let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+                let _: () = msg_send![layer, setCornerCurve: &*continuous_curve];
+            }
+        }
+
+        if newly_created {
+            let subviews: *mut AnyObject = msg_send![content_view, subviews];
+            let count: usize = if subviews.is_null() {
+                0
+            } else {
+                msg_send![subviews, count]
+            };
+            if count > 0 {
+                let first: *mut AnyObject = msg_send![subviews, objectAtIndex: 0usize];
+                let _: () = msg_send![
+                    content_view,
+                    addSubview: backdrop,
+                    positioned: BELOW,
+                    relativeTo: first
+                ];
+            } else {
+                let _: () = msg_send![content_view, addSubview: backdrop];
+            }
+            let _: () = msg_send![backdrop, release];
+        }
+    }
+}
+
+/// Synchronizes `island`'s screen frame and child-window attachment with
+/// `parent` on the next foreground run-loop turn.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn sync_floating_island(
+    island: &Window,
+    parent: &ParentWindowRef,
+    page_area: gpui::Bounds<gpui::Pixels>,
+    pill_width: f64,
+    pill_height: f64,
+    top_offset: f64,
+    visible: bool,
+    cx: &gpui::App,
+) {
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let page_rect = (
+        f64::from(f32::from(page_area.origin.x)),
+        f64::from(f32::from(page_area.origin.y)),
+        f64::from(f32::from(page_area.size.width)),
+        f64::from(f32::from(page_area.size.height)),
+    );
+    let parent = parent.clone();
+
+    on_next_turn(
+        island,
+        cx,
+        |_| {},
+        move |ns_island| unsafe {
+            let parent_win = &*parent.0;
+            let parent_frame: NSRect = msg_send![parent_win, frame];
+            let content_rect: NSRect = msg_send![parent_win, contentRectForFrameRect: parent_frame];
+            let (x, y, w, h) = island_screen_rect(
+                (
+                    content_rect.origin.x,
+                    content_rect.origin.y,
+                    content_rect.size.width,
+                    content_rect.size.height,
+                ),
+                page_rect,
+                pill_width,
+                pill_height,
+                top_offset,
+            );
+            let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+            let _: () = msg_send![ns_island, setFrame: frame, display: Bool::YES];
+            let _: () = msg_send![ns_island, invalidateShadow];
+
+            let parent_ptr = parent_win as *const AnyObject as *mut AnyObject;
+            let current_parent: *mut AnyObject = msg_send![ns_island, parentWindow];
+            if visible {
+                if current_parent != parent_ptr {
+                    /// `NSWindowAbove`.
+                    const ABOVE: isize = 1;
+                    let _: () = msg_send![parent_win, addChildWindow: ns_island, ordered: ABOVE];
+                }
+                let _: () = msg_send![ns_island, orderFront: std::ptr::null_mut::<AnyObject>()];
+            } else {
+                if current_parent == parent_ptr {
+                    let _: () = msg_send![parent_win, removeChildWindow: ns_island];
+                }
+                let _: () = msg_send![ns_island, orderOut: std::ptr::null_mut::<AnyObject>()];
+            }
+        },
+    );
+}
+
+/// Immediately detaches `island` from `parent` and orders it out.
+#[allow(dead_code)]
+pub fn detach_floating_island(island: &Window, parent: &ParentWindowRef) {
+    let Some(ns_island) = ns_window_ptr(island) else {
+        return;
+    };
+    // SAFETY: AppKit messages on the main thread; `parent.0` is a retained `NSWindow`.
+    unsafe {
+        let ns_island = &*ns_island;
+        let parent_win = &*parent.0;
+        let parent_ptr = parent_win as *const AnyObject as *mut AnyObject;
+        let current_parent: *mut AnyObject = msg_send![ns_island, parentWindow];
+        if current_parent == parent_ptr {
+            let _: () = msg_send![parent_win, removeChildWindow: ns_island];
+        }
+        let _: () = msg_send![ns_island, orderOut: std::ptr::null_mut::<AnyObject>()];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::island_screen_rect;
+
+    #[test]
+    fn island_screen_rect_centers_horizontally_in_page_area() {
+        let content = (100.0, 200.0, 1200.0, 800.0);
+        let page = (200.0, 0.0, 1000.0, 800.0);
+        let (x, y, w, h) = island_screen_rect(content, page, 400.0, 44.0, 12.0);
+        // page center: 200 + (1000 - 400) / 2 = 500; screen x = 100 + 500 = 600
+        assert_eq!(x, 600.0);
+        // AppKit y: 200 + 800 - (0 + 12 + 44) = 944
+        assert_eq!(y, 944.0);
+        assert_eq!(w, 400.0);
+        assert_eq!(h, 44.0);
+    }
+
+    #[test]
+    fn island_screen_rect_inverts_cocoa_y_with_nonzero_page_origin() {
+        let content = (0.0, 50.0, 1000.0, 700.0);
+        let page = (0.0, 38.0, 1000.0, 662.0);
+        let (x, y, w, h) = island_screen_rect(content, page, 300.0, 40.0, 10.0);
+        assert_eq!(x, 350.0);
+        // AppKit y: 50 + 700 - (38 + 10 + 40) = 662
+        assert_eq!(y, 662.0);
+        assert_eq!(w, 300.0);
+        assert_eq!(h, 40.0);
+    }
+
+    #[test]
+    fn island_screen_rect_clamps_width_on_narrow_viewport() {
+        let content = (100.0, 100.0, 500.0, 600.0);
+        let page = (150.0, 0.0, 350.0, 600.0);
+        let (x, y, w, h) = island_screen_rect(content, page, 500.0, 44.0, 8.0);
+        // Max width is 350 - 16 = 334, placed at page_x + 8 = 158 -> screen_x = 258
+        assert_eq!(x, 258.0);
+        assert_eq!(y, 648.0);
+        assert_eq!(w, 334.0);
+        assert_eq!(h, 44.0);
+    }
+
+    #[test]
+    fn island_screen_rect_handles_ultra_narrow_viewport_without_panicking() {
+        let content = (0.0, 0.0, 200.0, 400.0);
+        let page = (20.0, 10.0, 10.0, 390.0);
+        let (x, y, w, h) = island_screen_rect(content, page, 200.0, 40.0, 10.0);
+        assert_eq!(x, 28.0);
+        assert_eq!(y, 340.0);
+        assert_eq!(w, 0.0);
+        assert_eq!(h, 40.0);
+    }
+}
