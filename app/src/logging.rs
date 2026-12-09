@@ -13,7 +13,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
 use crate::brand;
@@ -46,29 +45,9 @@ pub fn previous_file() -> Option<PathBuf> {
     brand::logs_dir().map(|dir| previous_in(&dir))
 }
 
-/// What there was to say before the log was open, and whether it is open
-/// yet. The folders of the old name move before anything makes the new ones,
-/// the log's own among them, so that move cannot log as it goes.
-static EARLY: Mutex<Option<Vec<(log::Level, String)>>> = Mutex::new(Some(Vec::new()));
-
-/// Logs `message`, now or, before [`init`], as soon as the log is open.
-pub fn early(level: log::Level, message: String) {
-    let mut early = EARLY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match early.as_mut() {
-        Some(waiting) => waiting.push((level, message)),
-        None => log::log!(level, "{message}"),
-    }
-}
-
 /// Starts logging: to the file, and to stderr in a dev build. Without a
 /// logs folder it falls back to stderr alone. The first line says what is
 /// running, so each launch in the file starts with it.
-///
-/// This makes the logs folder, so it comes after
-/// `brand::move_folders_from_old_name`, which moves nothing to where a
-/// folder already is.
 pub fn init() {
     let mut builder =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_FILTER));
@@ -92,13 +71,6 @@ pub fn init() {
     // Foundation for the macOS version leaves objects to release.
     let system = objc2::rc::autoreleasepool(|_| system());
     log::info!("{}", launch_line(&system));
-    let waiting = EARLY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
-    for (level, message) in waiting.into_iter().flatten() {
-        log::log!(level, "{message}");
-    }
 }
 
 /// What a launch says first: what is running, and on what.

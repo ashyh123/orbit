@@ -8,8 +8,6 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::logging::early;
-
 /// The full name: the app, its menu, its folders.
 macro_rules! name {
     () => {
@@ -24,14 +22,7 @@ macro_rules! short_name {
     };
 }
 
-/// [`OLD_NAME`], for `concat!`.
-macro_rules! old_name {
-    () => {
-        "Bark Browser"
-    };
-}
-
-pub(crate) use {name, old_name, short_name};
+pub(crate) use {name, short_name};
 
 pub const NAME: &str = name!();
 pub const SHORT_NAME: &str = short_name!();
@@ -39,9 +30,8 @@ pub const SHORT_NAME: &str = short_name!();
 /// The scheme of the browser's own pages: `sedna://settings`.
 pub const SCHEME: &str = "sedna";
 
-/// What the browser was called before. Only read, to move its folders and to
-/// take the old scheme in addresses saved under it.
-pub const OLD_NAME: &str = old_name!();
+/// The scheme of the browser's own pages before the rename, still taken in
+/// addresses saved under it: `orbit://settings`.
 pub const OLD_SCHEME: &str = "orbit";
 
 /// Where the source and the website are.
@@ -81,94 +71,6 @@ pub fn logs_dir() -> Option<PathBuf> {
     home().map(|home| logs_dir_in(&home))
 }
 
-/// Moves the folders an earlier name left behind to this name, once: only
-/// while the new one does not exist, so nothing is ever merged or written
-/// over. Has to run before CEF starts, which creates the new profile folder,
-/// and before the log opens, which creates the new logs folder: so what it
-/// has to say goes through [`early`], and is logged once the log is open.
-/// Cookies and saved passwords are encrypted with a key in the Keychain that
-/// does not depend on the folder, so they come along readable.
-///
-/// One thing does not survive: an extension added from a folder whose
-/// manifest has no `key` gets its id from the path it is loaded from, so it
-/// has a new id after the move and starts with empty storage. Its old data
-/// stays in the profile under the old id, unread.
-///
-/// Not while the old app is running: it has another bundle id, so both can
-/// be open at once, and the profile would move out from under it. Nor can
-/// this launch go on without it, or it would make a new profile, and with
-/// that in the way the old one would never move: see [`Moved::OldIsRunning`].
-pub fn move_folders_from_old_name() -> Moved {
-    let Some(home) = home() else {
-        return Moved::Done;
-    };
-    let folders = old_and_new_folders(&home);
-    let (old_profile, new_profile) = &folders[0];
-    let would_move = old_profile.is_dir() && new_profile.symlink_metadata().is_err();
-    if would_move && profile_in_use(old_profile) {
-        early(
-            log::Level::Warn,
-            format!("{OLD_NAME} is running; its profile moves once it has quit"),
-        );
-        return Moved::OldIsRunning;
-    }
-    let mut moved = Moved::Done;
-    for (old, new) in &folders {
-        if let Err(error) = move_once(old, new) {
-            early(
-                log::Level::Error,
-                format!(
-                    "could not move {} to {}: {error}",
-                    old.display(),
-                    new.display()
-                ),
-            );
-            if !matches!(moved, Moved::Failed(_)) {
-                moved = Moved::Failed(old.clone());
-            }
-        }
-    }
-    remove_arc_history(&profile_dir_in(&home));
-    moved
-}
-
-/// How moving the old name's folders went.
-#[derive(Debug, PartialEq)]
-pub enum Moved {
-    /// Moved, or nothing to move.
-    Done,
-    /// The old app has its profile open, and nothing was moved. The launch
-    /// has to wait: see [`ask_to_quit_the_old_app`].
-    OldIsRunning,
-    /// This folder could not be moved, and is still where it was.
-    Failed(PathBuf),
-}
-
-/// Asks for the old app to be quit, and ends this launch: the next one
-/// moves its profile. There is no window to ask in yet, as in
-/// `crash::fail_to_start`.
-pub fn ask_to_quit_the_old_app() -> ! {
-    let script = concat!(
-        "display alert \"Quit ",
-        old_name!(),
-        " first\" message \"",
-        name!(),
-        " brings over your tabs, sign-ins and settings from it, which it can't do while it is open. Quit it, then open ",
-        name!(),
-        " again.\""
-    );
-    if let Err(error) = std::process::Command::new("osascript")
-        .args(["-e", script])
-        .status()
-    {
-        early(
-            log::Level::Warn,
-            format!("could not ask for {OLD_NAME} to be quit: {error}"),
-        );
-    }
-    std::process::exit(0);
-}
-
 /// Whether a browser has the Chromium profile in `dir` open: its
 /// `SingletonLock`, a link to `<host>-<pid>`, names a process that is alive.
 /// A lock left by one that is gone names nobody.
@@ -188,64 +90,6 @@ pub fn profile_in_use(dir: &Path) -> bool {
 fn lock_holder(target: &str) -> Option<i32> {
     let pid = target.rsplit('-').next()?.parse::<i32>().ok()?;
     (pid > 0).then_some(pid)
-}
-
-/// The copy of Arc's history that the Arc import kept in the profile, and
-/// what SQLite leaves beside it. The import is gone and nothing reads or
-/// clears the file any more, so it goes too, rather than outlive "Clear
-/// browsing data".
-const ARC_HISTORY: [&str; 4] = [
-    "Arc History.sqlite",
-    "Arc History.sqlite-journal",
-    "Arc History.sqlite-wal",
-    "Arc History.sqlite-shm",
-];
-
-fn remove_arc_history(profile: &Path) {
-    for name in ARC_HISTORY {
-        let file = profile.join(name);
-        match std::fs::remove_file(&file) {
-            Ok(()) => early(log::Level::Info, format!("removed {}", file.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => early(
-                log::Level::Warn,
-                format!("could not remove {}: {error}", file.display()),
-            ),
-        }
-    }
-}
-
-/// In the order they have to move: the extensions' folder is in the
-/// profile.
-fn old_and_new_folders(home: &Path) -> [(PathBuf, PathBuf); 3] {
-    let library = library(home);
-    let profile = profile_dir_in(home);
-    [
-        (
-            library.join("Application Support").join(OLD_NAME),
-            profile.clone(),
-        ),
-        (library.join("Logs").join(OLD_NAME), logs_dir_in(home)),
-        (
-            profile.join(crate::extensions::OLD_ROOT_DIR),
-            profile.join(crate::extensions::ROOT_DIR),
-        ),
-    ]
-}
-
-/// Renames `old` to `new` if `old` is a folder and nothing is at `new`. Says
-/// whether it moved anything.
-fn move_once(old: &Path, new: &Path) -> std::io::Result<bool> {
-    // `symlink_metadata`: a dangling link at `new` still counts as something.
-    if !old.is_dir() || new.symlink_metadata().is_ok() {
-        return Ok(false);
-    }
-    std::fs::rename(old, new)?;
-    early(
-        log::Level::Info,
-        format!("moved {} to {}", old.display(), new.display()),
-    );
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -284,26 +128,6 @@ mod tests {
     }
 
     #[test]
-    fn an_old_profile_moves_to_the_new_name() {
-        let home = scratch("move");
-        let [(old, new), (old_logs, new_logs), (old_extensions, new_extensions)] =
-            old_and_new_folders(&home);
-        fs::create_dir_all(old.join("Bark Extensions/bark-core")).unwrap();
-        fs::write(old.join("settings.json"), "{}").unwrap();
-        fs::create_dir_all(&old_logs).unwrap();
-        for (old, new) in old_and_new_folders(&home) {
-            assert!(move_once(&old, &new).unwrap(), "{}", old.display());
-        }
-        assert_eq!(fs::read_to_string(new.join("settings.json")).unwrap(), "{}");
-        assert!(!old.exists() && new_logs.is_dir());
-        assert!(!old_extensions.exists());
-        assert!(new_extensions.join("bark-core").is_dir());
-        // Once moved there is nothing left to move.
-        assert!(!move_once(&old, &new).unwrap());
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
     fn a_lock_names_its_process_after_the_last_dash() {
         assert_eq!(lock_holder("Emils-MacBook-Pro.local-4242"), Some(4242));
         assert_eq!(lock_holder("host-0"), None);
@@ -323,54 +147,5 @@ mod tests {
         std::os::unix::fs::symlink("here-2000000000", &lock).unwrap();
         assert!(!profile_in_use(&dir));
         fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_arc_history_left_in_a_profile_is_removed() {
-        let profile = scratch("arc");
-        for name in ARC_HISTORY {
-            fs::write(profile.join(name), "visits").unwrap();
-        }
-        fs::write(profile.join("settings.json"), "{}").unwrap();
-        remove_arc_history(&profile);
-        let left: Vec<_> = fs::read_dir(&profile)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(left, ["settings.json"]);
-        // Nothing to remove is not an error.
-        remove_arc_history(&profile);
-        fs::remove_dir_all(&profile).ok();
-    }
-
-    #[test]
-    fn a_new_profile_that_exists_is_never_written_over() {
-        let home = scratch("keep");
-        let [(old, new), ..] = old_and_new_folders(&home);
-        fs::create_dir_all(&old).unwrap();
-        fs::write(old.join("settings.json"), "old").unwrap();
-        fs::create_dir_all(&new).unwrap();
-        fs::write(new.join("settings.json"), "new").unwrap();
-        assert!(!move_once(&old, &new).unwrap());
-        assert_eq!(
-            fs::read_to_string(new.join("settings.json")).unwrap(),
-            "new"
-        );
-        assert_eq!(
-            fs::read_to_string(old.join("settings.json")).unwrap(),
-            "old"
-        );
-        fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn a_file_where_the_old_folder_was_is_left_alone() {
-        let home = scratch("file");
-        let [(old, new), ..] = old_and_new_folders(&home);
-        fs::create_dir_all(old.parent().unwrap()).unwrap();
-        fs::write(&old, "not a folder").unwrap();
-        assert!(!move_once(&old, &new).unwrap());
-        assert!(!new.exists());
-        fs::remove_dir_all(&home).ok();
     }
 }

@@ -135,10 +135,11 @@ Chromium switches on its own command line too, such as `--remote-debugging-port`
 or `--load-extension`: anyone able to start the app could otherwise read every
 session in the profile. `app/src/dev.rs` decides.
 
-The profile lives in `~/Library/Application Support/Sedna/`.
-The upstream browser was called Bark Browser before moving to Orbit Browser, and
-Sedna keeps its own `Sedna` profile folder so it does not collide with an
-existing Orbit Browser installation (`app/src/brand.rs`).
+The profile lives in `~/Library/Application Support/Sedna/`. Sedna is its own
+product: it never moves or reads the folders, Keychain items or settings of
+Orbit Browser or the earlier Bark Browser, so both can be installed side by
+side (`app/src/brand.rs`). Bringing data over from them goes through the
+importer, like any other browser.
 
 ## Extensions
 

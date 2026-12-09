@@ -231,8 +231,6 @@ pub struct Info {
 
 /// The folder in the profile that installed extensions are in.
 pub const ROOT_DIR: &str = "Extensions";
-/// What it was called before, which `brand.rs` moves it from.
-pub const OLD_ROOT_DIR: &str = "Bark Extensions";
 
 fn root() -> Option<PathBuf> {
     Some(crate::prefs::profile_dir()?.join(ROOT_DIR))

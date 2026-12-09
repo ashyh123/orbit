@@ -288,14 +288,13 @@ With the mock, cookies on disk are encrypted with a fixed key. `main.rs` sets
 passes to the compiler. Dev and ad-hoc builds never use the real Keychain, as an
 unstable signature would prompt on every launch.
 
-The secret is kept in an item of Orbit's own, "Orbit Browser Safe Storage"
+The secret is kept in an item of Sedna's own, "Sedna Safe Storage"
 (`app/src/keychain.rs`, through CEF's `keychain_service_name` setting). Chromium's
 default, "Chromium Safe Storage", is shared by every unbranded Chromium on the Mac,
-and where another app had made it first, macOS asked on Orbit's first launch
-whether it may read that app's item. Up to 0.1.0 Orbit used the default; a profile
-from then has its key copied to the new item the first time a later build starts.
-Do not rename the item: the key stays behind under the old name and everyone is
-signed out.
+and where another app had made it first, macOS would ask on first launch whether
+it may read that app's item. Sedna never reads or copies the items of Orbit
+Browser or of Chromium's default. Do not rename the item: the key stays behind
+under the old name and everyone is signed out.
 
 **Moving to the real Keychain makes existing cookies unreadable.** The first signed
 launch creates a new secret, and everything encrypted under the old fixed key can
