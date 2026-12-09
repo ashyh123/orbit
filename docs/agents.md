@@ -342,7 +342,7 @@ configures it) can scope itself by passing either option to `open`:
   Entries may carry a scheme, port or path, which are ignored; a leading `*.`
   is accepted but not needed; give internationalized names in punycode.
   `about:blank` is always allowed; every other non-web address (`file:`,
-  `data:`, `javascript:`, `orbit://`, `chrome://`, extension pages) is
+  `data:`, `javascript:`, `sedna://`, `chrome://`, extension pages) is
   refused. Enforced at three points:
   1. `open`, `navigate` (`url`), `fetch` (absolute `url`) and `cdp`
      (`params.url`) are refused before anything happens, naming the host and
@@ -450,5 +450,5 @@ Settled:
 
 ## MCP Resources & Agent Activity Drawer
 
-- **Live Pinned Context (`orbit://context/pinned`)**: `orbit mcp` (Full, Slim, and Micro modes) advertises MCP `resources` (`resources/list`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`). Users can press `Cmd+Shift+M` (`Copy Page as Markdown`) or use `Cmd+K` (`Pin Page for Agents (MCP)`) / the Hub Overview toggle / tab context menu to pin tabs for agents. Reads are cached by `dirty_epoch` + `url` and refresh silently on page changes without stealing focus.
+- **Live Pinned Context (`sedna://context/pinned`)**: `orbit mcp` (Full, Slim, and Micro modes) advertises MCP `resources` (`resources/list`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`). Users can press `Cmd+Shift+M` (`Copy Page as Markdown`) or use `Cmd+K` (`Pin Page for Agents (MCP)`) / the Hub Overview toggle / tab context menu to pin tabs for agents. Reads are cached by `dirty_epoch` + `url` and refresh silently on page changes without stealing focus.
 - **UI Agent Activity Drawer**: Browser Hub includes an `Agents` tab (`Cmd+K` → `Agent Activity`, or the `Activity` pill in the Agent Dock) backed by an in-memory 200-entry ring buffer unified across main-thread and `FastRouter` tool calls, with `All` / `Errors` / `This Space` filters and inline Pause/Resume/Stop controls.

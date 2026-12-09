@@ -30,10 +30,6 @@ pub const SHORT_NAME: &str = short_name!();
 /// The scheme of the browser's own pages: `sedna://settings`.
 pub const SCHEME: &str = "sedna";
 
-/// The scheme of the browser's own pages before the rename, still taken in
-/// addresses saved under it: `orbit://settings`.
-pub const OLD_SCHEME: &str = "orbit";
-
 /// Where the source and the website are.
 pub const SOURCE_URL: Option<&str> = Some("https://github.com/ashyh123/orbit");
 pub const WEBSITE_URL: &str = "https://github.com/ashyh123/orbit";

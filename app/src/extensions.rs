@@ -117,7 +117,7 @@ const PAGE_FILES: &[(&str, &str)] = &[
     ("about.js", include_str!("extensions/about.js")),
     ("probe.html", PROBE_PAGE),
 ];
-/// Orbit's pages: what follows `orbit://`, and the page's own file.
+/// Sedna's pages: what follows `sedna://`, and the page's own file.
 const PAGES: &[(&str, &str)] = &[
     ("extensions", "manage.html"),
     ("settings", "settings.html"),
@@ -484,8 +484,8 @@ fn page_url_in(core: &str, name: &str) -> Option<String> {
     ))
 }
 
-/// The real address of one of Orbit's pages: `page_url("history")` is what
-/// `orbit://history` shows. `None` until orbit-core has loaded, or if there is
+/// The real address of one of Sedna's pages: `page_url("history")` is what
+/// `sedna://history` shows. `None` until orbit-core has loaded, or if there is
 /// no such page. A query after the name goes along with it.
 pub fn page_url(name: &str) -> Option<String> {
     CORE_LOADED.get()?;
@@ -521,7 +521,7 @@ fn own_address_in(core: &str, url: &str) -> Option<String> {
     Some(format!("{}://{name}", crate::brand::SCHEME))
 }
 
-/// What to show for an address: the `orbit://` name of Orbit's own pages, and
+/// What to show for an address: the `sedna://` name of Sedna's own pages, and
 /// anything else as it is.
 pub fn display_url(url: &str) -> String {
     own_address_in(CORE_ID, url).unwrap_or_else(|| url.to_string())
@@ -530,7 +530,7 @@ pub fn display_url(url: &str) -> String {
 /// An address saved by an earlier version, as this one would save it. Orbit's
 /// own extension had an id made from its folder's path until it had a key,
 /// so its pages' addresses in pins and sessions have the old id in them; and
-/// an `orbit://` or `bark://` name stands for the page's real address.
+/// a `sedna://` name stands for the page's real address.
 /// Anything else is left as it is.
 pub fn current_address(url: &str) -> String {
     let named = crate::url::own_page(url).and_then(|name| page_url_in(CORE_ID, name));
@@ -1678,7 +1678,7 @@ mod tests {
             )),
             current("reader.html?id=3#top")
         );
-        assert_eq!(current_address("orbit://history"), current("history.html"));
+        assert_eq!(current_address("sedna://history"), current("history.html"));
         assert_eq!(current_address("sedna://about"), current("about.html"));
         for kept in [
             format!("chrome-extension://{old}/orbit_bridge/host.html"),
@@ -1686,6 +1686,7 @@ mod tests {
             "chrome-extension://short/orbit_bridge/settings.html".to_string(),
             "https://example.com/orbit_bridge/settings.html".to_string(),
             "sedna://nonsense".to_string(),
+            "orbit://history".to_string(),
         ] {
             assert_eq!(current_address(&kept), kept);
         }

@@ -165,7 +165,7 @@ current window, and `action.onClicked` never fires.
   each change).
 - `app/src/extensions/manage.*` is the Manage Extensions page. `chrome://extensions`
   is blocked in Alloy, so this is a page of Orbit's own `orbit-core` extension in
-  an ordinary tab, shown as `orbit://extensions`. It talks to the hub through
+  an ordinary tab, shown as `sedna://extensions`. It talks to the hub through
   `core.js`.
 - Each space on a profile of its own has its own extensions, with their own
   data, as in Arc. `Extensions/spaces.json` says which profiles have

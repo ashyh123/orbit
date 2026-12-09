@@ -1,4 +1,4 @@
-//! The settings someone chooses on `orbit://settings`, kept as JSON next to the
+//! The settings someone chooses on `sedna://settings`, kept as JSON next to the
 //! browser profile.
 //!
 //! Reading never fails: anything missing or unusable in the file becomes its
