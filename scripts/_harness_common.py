@@ -34,23 +34,53 @@ def clean_proxy_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return {k: v for k, v in source.items() if k not in PROXY_ENV_VARS}
 
 
+def new_session_kwargs() -> dict[str, Any]:
+    """Return Popen keyword args to isolate a child into its own process group."""
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
 def end_process_group(proc: subprocess.Popen[Any] | None, grace: float = 3.0) -> None:
-    """Terminate `proc`'s process group with SIGTERM, escalating to SIGKILL after `grace`s."""
+    """Terminate `proc`'s process group gracefully, escalating to a hard kill after `grace`s."""
     if proc is None:
+        return
+    if sys.platform == "win32":
+        if proc.poll() is None:
+            if grace > 0:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=grace)
+                    return
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
         return
     try:
         pgid = os.getpgid(proc.pid)
     except OSError:
         return
     if proc.poll() is None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            pass
+        if grace > 0:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                pass
     try:
         os.killpg(pgid, signal.SIGKILL)
     except OSError:

@@ -205,6 +205,27 @@ class HarnessCommonTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             _harness_common.poll_until(lambda: False, bool, timeout=0.05, interval=0.01, label="never")
 
+    def test_new_session_kwargs_and_win32_teardown(self) -> None:
+        with unittest.mock.patch.object(_harness_common.sys, "platform", "linux"):
+            self.assertEqual(_harness_common.new_session_kwargs(), {"start_new_session": True})
+
+        with unittest.mock.patch.object(_harness_common.sys, "platform", "win32"):
+            kwargs = _harness_common.new_session_kwargs()
+            self.assertIn("creationflags", kwargs)
+            self.assertNotIn("start_new_session", kwargs)
+
+            fake_proc = unittest.mock.MagicMock()
+            fake_proc.pid = 4242
+            fake_proc.poll.return_value = None
+            with unittest.mock.patch.object(_harness_common.subprocess, "run") as mock_run:
+                _harness_common.end_process_group(fake_proc, grace=0.0)
+                fake_proc.terminate.assert_not_called()
+                mock_run.assert_called_once_with(
+                    ["taskkill", "/T", "/F", "/PID", "4242"],
+                    capture_output=True,
+                    timeout=10,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

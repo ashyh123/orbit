@@ -45,7 +45,10 @@ import http.server
 import json
 import os
 import pathlib
-import pwd
+try:
+    import pwd
+except ImportError:  # Windows has no pwd module.
+    pwd = None  # type: ignore[assignment]
 import plistlib
 import re
 import shutil
@@ -64,7 +67,15 @@ _SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from _harness_common import PROXY_ENV_VARS as _PROXY_ENV_VARS, clean_proxy_env, screen_is_locked  # noqa: E402
+from _harness_common import (  # noqa: E402
+    PROXY_ENV_VARS as _PROXY_ENV_VARS,
+    clean_proxy_env,
+    end_process_group,
+    new_session_kwargs,
+    screen_is_locked,
+)
+
+FORCE_KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -1094,7 +1105,8 @@ def check_download_and_page(ctx):
         found = sorted(entry.name for entry in pathlib.Path(ctx.downloads).iterdir())
         said = [line for line in ctx.app_log().splitlines() if "download" in line.lower()]
         # Chromium's own path ignores both the fake HOME and Orbit's folder.
-        real = pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir) / "Downloads"
+        home_dir = pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir) if pwd else pathlib.Path.home()
+        real = home_dir / "Downloads"
         strays = sorted(entry.name for entry in real.glob("*.bin"))
         raise Failed(
             f"nothing complete in the scratch Downloads, which holds {found}; "
@@ -1463,7 +1475,7 @@ def check_second_launch(ctx):
         seconds = time.monotonic() - started
     finally:
         # Whatever it put up, an alert of its own included, goes with it.
-        end_group(second, signal.SIGKILL)
+        end_group(second, FORCE_KILL_SIGNAL)
     if not ctx.app_alive():
         raise Failed("the running app went down when a second one was started")
     refused = lines_of(log, ("could not start",))
@@ -1619,7 +1631,7 @@ def check_link_route(ctx):
         return "a link to a routed site opened in its space, and the window changed to it"
     finally:
         if second:
-            end_group(second, signal.SIGKILL)
+            end_group(second, FORCE_KILL_SIGNAL)
         try:
             ctx.page_request("settings", "set", key="link_routes", value=[])
             # A failure can leave the window on the empty space, where the
@@ -2108,6 +2120,10 @@ def bundle_executable(bundle):
 
 def end_group(process, how):
     """Signals a process started in a session of its own, and its children."""
+    if sys.platform == "win32":
+        grace = 0.0 if how == FORCE_KILL_SIGNAL else 10.0
+        end_process_group(process, grace=grace)
+        return
     try:
         os.killpg(process.pid, how)
     except (ProcessLookupError, PermissionError):
@@ -2183,7 +2199,7 @@ class App:
             env=dict(self.environment, ORBIT_DEBUG_PORT=str(port)),
             stdout=self.log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **new_session_kwargs(),
         )
 
     def launch_again(self, arguments, log_path):
@@ -2195,12 +2211,12 @@ class App:
                 env=dict(self.environment, ORBIT_DEBUG_PORT=str(self.port)),
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                **new_session_kwargs(),
             )
 
     def kill(self):
         """Ends the app with no warning, helpers and all, as a crash would."""
-        end_group(self.process, signal.SIGKILL)
+        end_group(self.process, FORCE_KILL_SIGNAL)
 
     def ask_to_quit(self):
         """Asks the app to quit the way the Dock's Quit does, which is what
@@ -2251,13 +2267,7 @@ class App:
         return None
 
     def stop(self):
-        try:
-            os.killpg(self.process.pid, signal.SIGTERM)
-            self.process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            end_group(self.process, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        end_process_group(self.process, grace=10.0)
         self.log.close()
 
     def collect_diagnostics(self):

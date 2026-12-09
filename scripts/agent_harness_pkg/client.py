@@ -22,6 +22,7 @@ from _harness_common import (  # noqa: E402
     PROXY_ENV_VARS,
     clean_proxy_env,
     end_process_group,
+    new_session_kwargs,
     poll_until,
 )
 
@@ -397,7 +398,7 @@ class OrbitAppRunner:
                 env=self.env,
                 stdout=self.log_file,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                **new_session_kwargs(),
             )
 
             def _check_ready() -> bool:
