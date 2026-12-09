@@ -491,7 +491,7 @@ mod tests {
         assert!(manifest.contains(&format!("display-name = \"{APP_NAME}\"")));
         // The app's own name for itself, which its menus, folders and pages
         // take from `brand.rs`.
-        let brand = include_str!("../../app/src/brand.rs");
+        let brand = include_str!("../../app/src/brand.rs").replace("\r\n", "\n");
         assert!(brand.contains(&format!("\n        \"{APP_NAME}\"\n")));
     }
 }

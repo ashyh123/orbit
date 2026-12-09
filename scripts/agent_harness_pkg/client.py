@@ -407,6 +407,13 @@ class OrbitAppRunner:
                     raise HarnessError(
                         f"Orbit exited prematurely with code {self.proc.returncode}. See {self.out_dir / 'app.log'}"
                     )
+                if sys.platform == "win32":
+                    log_path = self.out_dir / "app.log"
+                    if not log_path.exists():
+                        return False
+                    return "agents: listening at " in log_path.read_text(
+                        encoding="utf-8", errors="replace"
+                    )
                 return self.sock_path.exists()
 
             poll_until(
