@@ -34,6 +34,7 @@ pub(super) enum AgentIslandMode {
     TakenOver,
     NeedsUser,
     Finished,
+    Confirming,
 }
 
 impl AgentIslandMode {
@@ -52,6 +53,7 @@ impl AgentIslandMode {
             Self::TakenOver => 220.0,
             Self::NeedsUser => 236.0,
             Self::Finished => 252.0,
+            Self::Confirming => 340.0,
         }
     }
 
@@ -61,6 +63,7 @@ impl AgentIslandMode {
             Self::TakenOver => t("已接管", "Taken Over"),
             Self::NeedsUser => t("需要你操作", "Your Turn"),
             Self::Finished => t("已完成", "Done"),
+            Self::Confirming => t("需要确认", "Confirm Action"),
         }
     }
 
@@ -69,14 +72,28 @@ impl AgentIslandMode {
             Self::Working => t("接管", "Take Over"),
             Self::TakenOver | Self::NeedsUser => t("交回 Agent", "Resume Agent"),
             Self::Finished => t("在我的窗口打开", "Open Here"),
+            Self::Confirming => t("允许本次", "Allow Once"),
         }
     }
+}
+
+pub(super) fn should_show_agent_island(browser: &BrowserWindow) -> bool {
+    browser.any_pending_approval().is_some() || browser.active_space_agent().is_some()
+}
+
+fn island_mode_for_browser(browser: &BrowserWindow) -> Option<AgentIslandMode> {
+    if browser.any_pending_approval().is_some() {
+        return Some(AgentIslandMode::Confirming);
+    }
+    let agent = browser.active_space_agent()?;
+    Some(AgentIslandMode::from_state(agent.state, agent.needs_user))
 }
 
 pub(super) struct AgentIslandWindow {
     browser: WeakEntity<BrowserWindow>,
     browser_window: WindowHandle<BrowserWindow>,
     parent_ref: ParentWindowRef,
+    last_mode: Option<AgentIslandMode>,
     nudge_until: Option<Instant>,
     nudge_seq: u64,
     _observe: Subscription,
@@ -106,6 +123,7 @@ impl AgentIslandWindow {
             browser: browser.downgrade(),
             browser_window,
             parent_ref,
+            last_mode: None,
             nudge_until: None,
             nudge_seq: 0,
             _observe: observe,
@@ -151,6 +169,14 @@ impl AgentIslandWindow {
             });
         }
 
+        let mode = self.current_mode(cx);
+        if mode != self.last_mode {
+            self.last_mode = mode;
+            let _ = self
+                .browser_window
+                .update(cx, |this, window, cx| this.sync_agent_island(window, cx));
+        }
+
         if let Some(until) = self.nudge_until {
             if Instant::now() >= until {
                 self.nudge_until = None;
@@ -162,8 +188,19 @@ impl AgentIslandWindow {
 
     fn current_mode(&self, cx: &gpui::App) -> Option<AgentIslandMode> {
         let browser = self.browser.upgrade()?;
-        let agent = browser.read(cx).active_space_agent()?;
-        Some(AgentIslandMode::from_state(agent.state, agent.needs_user))
+        let guard = browser.read(cx);
+        if !should_show_agent_island(guard) {
+            return None;
+        }
+        island_mode_for_browser(guard)
+    }
+
+    fn pending_summary(&self, cx: &gpui::App) -> Option<gpui::SharedString> {
+        let browser = self.browser.upgrade()?;
+        let guard = browser.read(cx);
+        guard
+            .any_pending_approval()
+            .map(|pending| pending.summary.clone())
     }
 }
 
@@ -238,50 +275,171 @@ impl gpui::Render for AgentIslandWindow {
                 .justify_center()
                 .child(div().size(px(8.)).rounded_full().bg(rgba(0x34D399FF)))
                 .into_any_element(),
+            AgentIslandMode::Confirming => div()
+                .flex_none()
+                .size(px(24.))
+                .rounded_full()
+                .bg(rgba(with_alpha(AGENT_WAIT, 0x2E)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("island-confirm-pulse")
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(rgba(AGENT_WAIT))
+                        .with_animation(
+                            "island-confirm-pulse",
+                            Animation::new(Duration::from_millis(1200))
+                                .repeat()
+                                .with_easing(gpui::ease_in_out),
+                            |dot, delta| {
+                                let pulse = 1. - (2. * delta - 1.).abs();
+                                dot.opacity(0.45 + 0.55 * pulse)
+                            },
+                        ),
+                )
+                .into_any_element(),
         };
 
         let browser_window = self.browser_window;
-        let button_label = mode.button_label();
+        let title_text: gpui::SharedString = if mode == AgentIslandMode::Confirming {
+            self.pending_summary(cx)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| mode.title().into())
+        } else {
+            mode.title().into()
+        };
 
-        let action_btn = div()
-            .id("agent-island-action")
-            .role(Role::Button)
-            .aria_label(button_label)
-            .flex_none()
-            .h(px(30.))
-            .px(px(12.))
-            .rounded_full()
-            .bg(rgba(inner_btn_bg))
-            .border_1()
-            .border_color(rgba(inner_btn_border))
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .cursor_pointer()
-            .hover(move |btn| btn.bg(rgba(inner_btn_hover)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |_, _, _, cx| {
-                    cx.stop_propagation();
-                    let _ = browser_window.update(cx, |browser, _, cx| match mode {
-                        AgentIslandMode::Working => browser.agent_stop(cx),
-                        AgentIslandMode::TakenOver | AgentIslandMode::NeedsUser => {
-                            browser.agent_resume(cx)
-                        }
-                        AgentIslandMode::Finished => browser.agent_page_to_person(cx),
-                    });
-                }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(text_color))
-                    .child(button_label),
-            )
-            .when(mode == AgentIslandMode::Working, |btn| {
-                btn.child(div().text_xs().text_color(rgba(muted_color)).child("ESC"))
-            });
+        let trailing: AnyElement = if mode == AgentIslandMode::Confirming {
+            let allow_label = t("允许本次", "Allow Once");
+            let deny_label = t("拒绝", "Deny");
+            let allow_bg = if dark { 0xF59E0B38 } else { 0xF59E0B2E };
+            let allow_hover = if dark { 0xF59E0B52 } else { 0xF59E0B44 };
+            let allow_border = if dark { 0xFBBF2466 } else { 0xD9770666 };
+
+            let allow_btn = div()
+                .id("agent-island-allow")
+                .role(Role::Button)
+                .aria_label(allow_label)
+                .flex_none()
+                .h(px(28.))
+                .px(px(10.))
+                .rounded_full()
+                .bg(rgba(allow_bg))
+                .border_1()
+                .border_color(rgba(allow_border))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(move |btn| btn.bg(rgba(allow_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        let _ = browser_window.update(cx, |browser, window, cx| {
+                            browser.agent_resolve_approval(true, cx);
+                            browser.sync_agent_island(window, cx);
+                        });
+                    }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(text_color))
+                        .child(allow_label),
+                );
+
+            let deny_btn = div()
+                .id("agent-island-deny")
+                .role(Role::Button)
+                .aria_label(deny_label)
+                .flex_none()
+                .h(px(28.))
+                .px(px(10.))
+                .rounded_full()
+                .bg(rgba(inner_btn_bg))
+                .border_1()
+                .border_color(rgba(inner_btn_border))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .hover(move |btn| btn.bg(rgba(inner_btn_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        let _ = browser_window.update(cx, |browser, window, cx| {
+                            browser.agent_resolve_approval(false, cx);
+                            browser.sync_agent_island(window, cx);
+                        });
+                    }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(text_color))
+                        .child(deny_label),
+                )
+                .child(div().text_xs().text_color(rgba(muted_color)).child("ESC"));
+
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(allow_btn)
+                .child(deny_btn)
+                .into_any_element()
+        } else {
+            let button_label = mode.button_label();
+
+            div()
+                .id("agent-island-action")
+                .role(Role::Button)
+                .aria_label(button_label)
+                .flex_none()
+                .h(px(30.))
+                .px(px(12.))
+                .rounded_full()
+                .bg(rgba(inner_btn_bg))
+                .border_1()
+                .border_color(rgba(inner_btn_border))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .cursor_pointer()
+                .hover(move |btn| btn.bg(rgba(inner_btn_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        let _ = browser_window.update(cx, |browser, _, cx| match mode {
+                            AgentIslandMode::Working => browser.agent_stop(cx),
+                            AgentIslandMode::TakenOver | AgentIslandMode::NeedsUser => {
+                                browser.agent_resume(cx)
+                            }
+                            AgentIslandMode::Finished => browser.agent_page_to_person(cx),
+                            AgentIslandMode::Confirming => browser.agent_resolve_approval(true, cx),
+                        });
+                    }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(text_color))
+                        .child(button_label),
+                )
+                .when(mode == AgentIslandMode::Working, |btn| {
+                    btn.child(div().text_xs().text_color(rgba(muted_color)).child("ESC"))
+                })
+                .into_any_element()
+        };
 
         div()
             .id("agent-liquid-glass-island")
@@ -312,10 +470,10 @@ impl gpui::Render for AgentIslandWindow {
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgba(text_color))
-                            .child(mode.title()),
+                            .child(title_text),
                     ),
             )
-            .child(action_btn)
+            .child(trailing)
     }
 }
 
@@ -353,9 +511,11 @@ impl BrowserWindow {
             return;
         };
 
-        let mode = self
-            .active_space_agent()
-            .map(|agent| AgentIslandMode::from_state(agent.state, agent.needs_user));
+        let mode = if should_show_agent_island(self) {
+            island_mode_for_browser(self)
+        } else {
+            None
+        };
 
         let Some(mode) = mode else {
             if let Some(island) = self.agent_island {
@@ -495,7 +655,30 @@ mod tests {
             AgentIslandMode::Finished
         );
         assert_eq!(AgentIslandMode::Working.width(), 268.0);
+        assert_eq!(AgentIslandMode::Confirming.width(), 340.0);
         assert!(AgentIslandMode::TakenOver.width() < AgentIslandMode::Working.width());
+    }
+
+    #[test]
+    fn pending_approval_drop_is_fail_closed() {
+        let (tx, mut rx) = futures::channel::oneshot::channel::<bool>();
+        let pending = super::super::agent::PendingApproval::new(
+            "Navigate to bank.example.com",
+            "Blocked domain check",
+            tx,
+        );
+        drop(pending);
+        assert_eq!(rx.try_recv(), Ok(Some(false)));
+    }
+
+    #[test]
+    fn pending_approval_resolve_sends_decision_once() {
+        let (tx, mut rx) = futures::channel::oneshot::channel::<bool>();
+        let mut pending =
+            super::super::agent::PendingApproval::new("Click Submit", "Requires confirmation", tx);
+        pending.resolve(true);
+        drop(pending);
+        assert_eq!(rx.try_recv(), Ok(Some(true)));
     }
 
     #[test]

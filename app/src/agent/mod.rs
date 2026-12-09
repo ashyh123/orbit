@@ -86,7 +86,6 @@ struct Agent {
     /// OS peer executable path resolved from the Unix domain socket at connect time.
     pub(crate) peer_exe_path: Option<String>,
     /// Per-connection 16-char lowercase hex nonce generated at connect time.
-    #[allow(dead_code)]
     pub(crate) nonce: String,
 }
 
@@ -318,7 +317,6 @@ fn generate_nonce() -> String {
 }
 
 /// Returns the per-connection 16-char lowercase hex nonce, or a fresh fallback nonce if missing.
-#[allow(dead_code)]
 pub(crate) fn connection_nonce(connection: u64, cx: &App) -> String {
     cx.try_global::<Agents>()
         .and_then(|agents| agents.agents.get(&connection))

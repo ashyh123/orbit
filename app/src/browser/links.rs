@@ -393,7 +393,7 @@ pub(super) fn adopted_in_bounds(
 }
 
 impl BrowserWindow {
-    pub(super) fn is_private(&self) -> bool {
+    pub(crate) fn is_private(&self) -> bool {
         self.links.private.is_some()
     }
 

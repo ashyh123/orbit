@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Security policy evaluation for Orbit browser agents.
 //!
 //! Pure policy module (no GPUI or CEF dependencies) that decides whether an
@@ -68,6 +67,7 @@ const DENIED_EXACT_FILENAMES: &[&str] = &[
     "known_hosts",
 ];
 
+#[allow(dead_code)]
 const HIGH_RISK_KEYWORDS: &[&str] = &[
     "pay",
     "payment",
@@ -479,6 +479,7 @@ pub fn is_dangerous_cdp_method(method: &str) -> bool {
 }
 
 /// Returns `true` if `label` contains payment, deletion, transfer, or OAuth keywords (EN/ZH).
+#[allow(dead_code)]
 pub fn is_high_risk_action_label(label: &str) -> bool {
     let lower = label.to_ascii_lowercase();
     HIGH_RISK_KEYWORDS.iter().any(|kw| lower.contains(kw))

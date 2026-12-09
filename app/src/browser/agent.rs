@@ -83,6 +83,45 @@ pub(crate) const GLIDE: Duration = Duration::from_millis(420);
 /// How long the ring it leaves there takes to spread and go.
 const RIPPLE: Duration = Duration::from_millis(420);
 
+/// Pending high-risk action approval requested by an agent.
+///
+/// Fail-closed: if dropped without an explicit resolution, `Drop` sends `false`
+/// on the oneshot channel so the waiting tool call is always denied.
+pub(super) struct PendingApproval {
+    pub(super) summary: SharedString,
+    #[allow(dead_code)]
+    pub(super) detail: SharedString,
+    tx: Option<futures::channel::oneshot::Sender<bool>>,
+}
+
+impl PendingApproval {
+    pub(super) fn new(
+        summary: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        tx: futures::channel::oneshot::Sender<bool>,
+    ) -> Self {
+        Self {
+            summary: summary.into(),
+            detail: detail.into(),
+            tx: Some(tx),
+        }
+    }
+
+    pub(super) fn resolve(&mut self, allow: bool) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(allow);
+        }
+    }
+}
+
+impl Drop for PendingApproval {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(false);
+        }
+    }
+}
+
 /// What an agent's window knows of its agent.
 pub(super) struct AgentMark {
     /// Who the agent says it is. Its own word: shown, never trusted.
@@ -93,6 +132,8 @@ pub(super) struct AgentMark {
     /// True when the agent explicitly handed off for user intervention
     /// (as opposed to the user manually pressing Esc / Take over).
     pub(super) needs_user: bool,
+    /// Pending confirmation prompt for a high-risk action.
+    pub(super) pending_approval: Option<PendingApproval>,
     /// The color of its arrow: each agent's window has its own, so two at
     /// work are told apart at a glance.
     color: u32,
@@ -115,6 +156,7 @@ impl AgentMark {
             doing: SharedString::default(),
             state: AgentState::Working,
             needs_user: false,
+            pending_approval: None,
             color,
             cursor: None,
             borrowed,
@@ -229,9 +271,10 @@ pub(super) struct SpaceControl {
     pub(super) temp_profile_dir: Option<PathBuf>,
     /// Default profile name restored when switching back from a bound user space.
     pub(super) default_profile: Option<String>,
-    /// The `allowed_domains` the agent declared, and the filter that holds
-    /// its tabs here to them: see [`BrowserWindow::agent_hold_to_domains`].
-    pub(super) allowed_domains: Option<(DomainAllowlist, NavigationFilter)>,
+    /// The `allowed_domains` and `blocked_domains` the agent/policy declared,
+    /// and the filter that holds its tabs here to them: see
+    /// [`BrowserWindow::agent_hold_to_domains`].
+    pub(super) allowed_domains: Option<(Option<DomainAllowlist>, Vec<String>, NavigationFilter)>,
 }
 
 impl Drop for SpaceControl {
@@ -580,6 +623,99 @@ impl BrowserWindow {
                     tab_id,
                 )
             })
+    }
+
+    /// Returns any pending approval across all agent-controlled spaces or the
+    /// window-level fallback agent mark.
+    pub(super) fn any_pending_approval(&self) -> Option<&PendingApproval> {
+        self.spaces
+            .iter()
+            .find_map(|space| {
+                space
+                    .control
+                    .as_ref()
+                    .and_then(|control| control.mark.pending_approval.as_ref())
+            })
+            .or_else(|| {
+                self.links
+                    .agent
+                    .as_ref()
+                    .and_then(|mark| mark.pending_approval.as_ref())
+            })
+    }
+
+    fn approval_target_mark_mut(&mut self, space_id: Option<u64>) -> Option<&mut AgentMark> {
+        if let Some(idx) = space_id.and_then(|sid| self.space_index_of(sid)) {
+            if self.spaces[idx].control.is_some() {
+                return self.spaces[idx]
+                    .control
+                    .as_mut()
+                    .map(|control| &mut control.mark);
+            }
+        }
+        if self
+            .spaces
+            .get(self.current)
+            .is_some_and(|space| space.control.is_some())
+        {
+            return self.spaces[self.current]
+                .control
+                .as_mut()
+                .map(|control| &mut control.mark);
+        }
+        if let Some(idx) = self.spaces.iter().position(|space| space.control.is_some()) {
+            return self.spaces[idx]
+                .control
+                .as_mut()
+                .map(|control| &mut control.mark);
+        }
+        self.links.agent.as_mut()
+    }
+
+    /// Requests user approval for a high-risk agent action, surfacing the
+    /// confirmation prompt in the Liquid Glass Dynamic Island.
+    pub(crate) fn agent_request_approval(
+        &mut self,
+        space_id: Option<u64>,
+        summary: String,
+        detail: String,
+        tx: futures::channel::oneshot::Sender<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mark) = self.approval_target_mark_mut(space_id) else {
+            let _ = tx.send(false);
+            return;
+        };
+        mark.pending_approval = Some(PendingApproval::new(summary, detail, tx));
+        self.sync_agent_island(window, cx);
+        cx.notify();
+    }
+
+    /// Resolves any active pending approval across all spaces (or the fallback
+    /// window-level agent mark).
+    pub(crate) fn agent_resolve_approval(&mut self, allow: bool, cx: &mut Context<Self>) {
+        let mut resolved = false;
+        for space in &mut self.spaces {
+            if let Some(control) = space.control.as_mut() {
+                if let Some(mut pending) = control.mark.pending_approval.take() {
+                    pending.resolve(allow);
+                    resolved = true;
+                    break;
+                }
+            }
+        }
+        if !resolved {
+            if let Some(mark) = self.links.agent.as_mut() {
+                if let Some(mut pending) = mark.pending_approval.take() {
+                    pending.resolve(allow);
+                    resolved = true;
+                }
+            }
+        }
+        if resolved {
+            cx.notify();
+        }
     }
 
     /// The active `AgentMark` for the currently viewed space (either this
@@ -1343,18 +1479,19 @@ impl BrowserWindow {
         Some(id)
     }
 
-    /// Holds the agent's own tabs in `space_id` to `allowed` (`None` lets
-    /// them go anywhere): a main frame going elsewhere is stopped, whether a
-    /// link, a script or a redirect sends it, and so is a popup, while the
-    /// agent drives. Tabs made later take the filter as their page is built
-    /// ([`Self::agent_nav_filter_for_tab`]), and popups from their opener.
-    /// The person's own tabs in a space the agent took over are not held.
-    /// A fallback agent window (`space_id` `None`) is not held either: the
-    /// agent's calls are still checked.
+    /// Holds the agent's own tabs in `space_id` to `allowed` and `blocked`
+    /// (`None` / empty lets them go anywhere): a main frame going elsewhere is
+    /// stopped, whether a link, a script or a redirect sends it, and so is a
+    /// popup, while the agent drives. Tabs made later take the filter as their
+    /// page is built ([`Self::agent_nav_filter_for_tab`]), and popups from
+    /// their opener. The person's own tabs in a space the agent took over are
+    /// not held. A fallback agent window (`space_id` `None`) is not held
+    /// either: the agent's calls are still checked.
     pub(crate) fn agent_hold_to_domains(
         &mut self,
         space_id: Option<u64>,
         allowed: Option<&DomainAllowlist>,
+        blocked: &[String],
         cx: &mut Context<Self>,
     ) {
         let Some(idx) = space_id.and_then(|sid| self.space_index_of(sid)) else {
@@ -1364,24 +1501,44 @@ impl BrowserWindow {
         let Some(control) = space.control.as_mut() else {
             return;
         };
-        let unchanged = match (&control.allowed_domains, allowed) {
-            (None, None) => true,
-            (Some((held, _)), Some(allowed)) => held == allowed,
+        let needs_filter = allowed.is_some() || !blocked.is_empty();
+        let unchanged = match (&control.allowed_domains, needs_filter) {
+            (None, false) => true,
+            (Some((held_allowed, held_blocked, _)), true) => {
+                held_allowed.as_ref() == allowed && held_blocked.as_slice() == blocked
+            }
             _ => false,
         };
         if !unchanged {
-            control.allowed_domains = allowed.map(|allowed| {
+            control.allowed_domains = if needs_filter {
                 let driving = Rc::clone(&control.mark.driving);
-                let domains = allowed.clone();
-                let filter: NavigationFilter =
-                    Rc::new(move |url: &str| !driving.get() || domains.allows(url));
-                (allowed.clone(), filter)
-            });
+                let domains = allowed.cloned();
+                let blocked_list = blocked.to_vec();
+                let filter: NavigationFilter = Rc::new(move |url: &str| {
+                    if !driving.get() {
+                        return true;
+                    }
+                    if !blocked_list.is_empty()
+                        && crate::agent::policy::host_matches(url, &blocked_list)
+                    {
+                        return false;
+                    }
+                    if let Some(ref allow) = domains {
+                        if !allow.allows(url) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                Some((allowed.cloned(), blocked.to_vec(), filter))
+            } else {
+                None
+            };
         }
         let filter = control
             .allowed_domains
             .as_ref()
-            .map(|(_, filter)| Rc::clone(filter));
+            .map(|(_, _, filter)| Rc::clone(filter));
         for tab in &space.tabs {
             if tab.origin != TabOrigin::Agent {
                 continue;
@@ -1400,7 +1557,7 @@ impl BrowserWindow {
         if space.tabs.get(tab_idx)?.origin != TabOrigin::Agent {
             return None;
         }
-        let (_, filter) = space.control.as_ref()?.allowed_domains.as_ref()?;
+        let (_, _, filter) = space.control.as_ref()?.allowed_domains.as_ref()?;
         Some(Rc::clone(filter))
     }
 
@@ -2022,6 +2179,7 @@ impl BrowserWindow {
     /// Take over, or Esc: the current space/window is the person's until they
     /// hand it back, and the agent's calls are told so.
     pub(super) fn agent_stop(&mut self, cx: &mut Context<Self>) {
+        self.agent_resolve_approval(false, cx);
         if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::Working {
                 agent.set_state(AgentState::TakenOver);
@@ -2370,10 +2528,18 @@ impl BrowserWindow {
     /// Esc in an agent's window takes it over from the agent, before the
     /// page hears the key.
     pub(super) fn agent_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let held = event.keystroke.modifiers;
+        if !held.modified()
+            && event.keystroke.key == "escape"
+            && self.any_pending_approval().is_some()
+        {
+            self.agent_resolve_approval(false, cx);
+            cx.stop_propagation();
+            return;
+        }
         if !self.should_guard_agent_input() {
             return;
         }
-        let held = event.keystroke.modifiers;
         if !held.modified() && event.keystroke.key == "escape" {
             self.agent_stop(cx);
             cx.stop_propagation();
@@ -3126,6 +3292,7 @@ mod tests {
             borrowed,
             overlay: None,
             driving: Rc::new(Cell::new(state == AgentState::Working)),
+            pending_approval: None,
         }
     }
 

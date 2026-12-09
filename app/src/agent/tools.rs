@@ -15,6 +15,7 @@ use std::{
 };
 
 use base64::Engine as _;
+use futures::FutureExt as _;
 use gpui::{App, AsyncApp, Entity, WindowHandle};
 use gpui_cef::{devtools::DevToolsFfi, DownloadState, RendererBridge, Webview};
 use orbit_agent::{
@@ -444,10 +445,11 @@ fn hold_to_guardrails(connection: u64, cx: &mut App) {
     };
     let (window, space_id) = (agent.window, agent.space_id);
     let allowed = agent.scope.allowed_domains.clone();
+    let blocked = crate::agent::policy::effective_blocked_domains(&crate::settings::current());
     if let Some(window) = window {
         window
             .update(cx, |this, _, cx| {
-                this.agent_hold_to_domains(space_id, allowed.as_ref(), cx)
+                this.agent_hold_to_domains(space_id, allowed.as_ref(), &blocked, cx)
             })
             .ok();
     }
@@ -753,6 +755,38 @@ fn live_target_for_call(connection: u64, params: &Value, cx: &mut AsyncApp) -> O
         .flatten()
 }
 
+fn current_page_url_for_call(connection: u64, params: &Value, cx: &mut AsyncApp) -> Option<String> {
+    let named = named_tab(params).ok()?;
+    let (window, space_id) = cx.update(|cx| workspace_of(connection, cx))?;
+    window
+        .update(cx, |this, _, cx| {
+            let tab = this.agent_tab(space_id, named)?;
+            this.agent_tab_address(space_id, tab, cx)
+        })
+        .ok()
+        .flatten()
+        .filter(|url| !url.is_empty())
+}
+
+fn sanitize_json_strings(value: &mut Value, mode: crate::settings::AgentSecurityMode, nonce: &str) {
+    match value {
+        Value::String(s) => {
+            *s = crate::agent::sanitizer::sanitize_page_output(s, mode, nonce, false);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_json_strings(item, mode, nonce);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                sanitize_json_strings(v, mode, nonce);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn run(
     connection: u64,
     method: &str,
@@ -763,6 +797,70 @@ async fn run(
     // Here, not in `start`, so each of a batch's steps is checked too.
     let guardrails = cx.update(|cx| guardrails_of(connection, cx));
     check_guardrails(&guardrails, method, params)?;
+    let settings = crate::settings::current();
+    let current_page_url = current_page_url_for_call(connection, params, cx);
+    match crate::agent::policy::evaluate_tool_call(
+        &settings,
+        method,
+        params,
+        current_page_url.as_deref(),
+    ) {
+        crate::agent::policy::PolicyDecision::Allow => {}
+        crate::agent::policy::PolicyDecision::Deny { message, .. } => {
+            return Err(Error::new(code::REFUSED, message));
+        }
+        crate::agent::policy::PolicyDecision::Confirm {
+            summary, detail, ..
+        } => {
+            let target_window = cx.update(|cx| {
+                workspace_of(connection, cx)
+                    .or_else(|| crate::browser::frontmost_window(cx).map(|w| (w, None)))
+            });
+            let Some((window, space_id)) = target_window else {
+                return Err(Error::new(
+                    code::REFUSED,
+                    "Approval required but no browser window is available.",
+                ));
+            };
+            let (tx, rx) = futures::channel::oneshot::channel::<bool>();
+            if window
+                .update(cx, |bw, win, cx| {
+                    bw.agent_request_approval(space_id, summary, detail, tx, win, cx);
+                })
+                .is_err()
+            {
+                return Err(Error::new(
+                    code::REFUSED,
+                    "Approval required but no browser window is available.",
+                ));
+            }
+            let mut rx = rx.fuse();
+            let mut timer = cx
+                .background_executor()
+                .timer(Duration::from_secs(60))
+                .fuse();
+            let approved = loop {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break false;
+                }
+                let mut tick = cx
+                    .background_executor()
+                    .timer(Duration::from_millis(200))
+                    .fuse();
+                futures::select_biased! {
+                    res = rx => break res.unwrap_or(false),
+                    _ = timer => break false,
+                    _ = tick => continue,
+                }
+            };
+            if !approved {
+                return Err(Error::new(
+                    code::REFUSED,
+                    "Action denied or approval timed out.",
+                ));
+            }
+        }
+    }
     if hits_page_while_dialog_open(method, params) {
         if let Some(target) = live_target_for_call(connection, params, cx) {
             refuse_while_dialog_open(&target)?;
@@ -778,10 +876,20 @@ async fn run(
             let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
             refuse_while_dialog_open(&ph.target)?;
             let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
-            off_main(cx, move || {
+            let mut val = off_main(cx, move || {
                 run_read_blocking(ph.tab, &ph.target, ph.ffi, &live)
             })
-            .await
+            .await?;
+            let nonce = cx.update(|cx| super::connection_nonce(connection, cx));
+            let mode = crate::settings::current().agent_security_mode;
+            if mode != crate::settings::AgentSecurityMode::Unrestricted {
+                if let Some(text) = val.get("text").and_then(Value::as_str) {
+                    val["text"] = Value::String(crate::agent::sanitizer::sanitize_page_output(
+                        text, mode, &nonce, true,
+                    ));
+                }
+            }
+            Ok(val)
         }
         "click" => click(connection, params, cancel, cx).await,
         "type" => type_text(connection, params, cancel, cx).await,
@@ -1240,6 +1348,7 @@ fn find_human_window(
     caller_connection: Option<u64>,
     cx: &mut App,
 ) -> Option<(WindowHandle<BrowserWindow>, u64, String, Option<String>)> {
+    let allow_private = crate::agent::policy::allow_private_windows(&crate::settings::current());
     cx.window_stack()
         .unwrap_or_else(|| cx.windows())
         .into_iter()
@@ -1247,6 +1356,9 @@ fn find_human_window(
         .find_map(|window| {
             window
                 .update(cx, |this, win, _| {
+                    if !allow_private && this.is_private() {
+                        return None;
+                    }
                     let win_num = crate::window_chrome::window_number(win);
                     if let Some(target_num) = window_number_filter {
                         if win_num != Some(target_num) {
@@ -1541,6 +1653,7 @@ fn find_switch_space_in_windows(
     caller_connection: u64,
     cx: &mut App,
 ) -> WindowSpaceLookup {
+    let allow_private = crate::agent::policy::allow_private_windows(&crate::settings::current());
     let mut busy: Option<String> = None;
     let windows = cx.window_stack().unwrap_or_else(|| cx.windows());
     for window in windows
@@ -1548,6 +1661,9 @@ fn find_switch_space_in_windows(
         .filter_map(|w| w.downcast::<BrowserWindow>())
     {
         let Ok(check) = window.update(cx, |this, _, _| {
+            if !allow_private && this.is_private() {
+                return Ok(None);
+            }
             this.check_switch_space_target(wanted, caller_connection)
                 .into_claim_result()
         }) else {
@@ -2034,7 +2150,7 @@ async fn open(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let profile = params
+    let mut profile = params
         .get("profile")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -2053,6 +2169,16 @@ async fn open(
         profile.as_deref(),
         profile_mode.is_some(),
     )?;
+    if profile.is_none()
+        && profile_mode.is_none()
+        && space_arg
+            .as_deref()
+            .is_none_or(|s| s.eq_ignore_ascii_case("agents"))
+        && crate::settings::current().agent_security_mode
+            == crate::settings::AgentSecurityMode::Strict
+    {
+        profile = Some("ephemeral".to_string());
+    }
 
     // Guardrails are taken on before anything opens, and kept even if this
     // address is refused.
@@ -3135,10 +3261,20 @@ async fn snapshot(
         })
         .ok_or_else(gone)?;
     let params = params.clone();
-    off_main(cx, move || {
+    let mut val = off_main(cx, move || {
         run_snapshot_with_refs(&refs, tab, &target, ffi, bridge, &live, &params)
     })
-    .await
+    .await?;
+    let nonce = cx.update(|cx| super::connection_nonce(connection, cx));
+    let mode = crate::settings::current().agent_security_mode;
+    if mode != crate::settings::AgentSecurityMode::Unrestricted {
+        if let Some(text) = val.get("text").and_then(Value::as_str) {
+            val["text"] = Value::String(crate::agent::sanitizer::sanitize_page_output(
+                text, mode, &nonce, true,
+            ));
+        }
+    }
+    Ok(val)
 }
 
 pub(super) fn run_snapshot_with_refs(
@@ -4772,7 +4908,13 @@ async fn console_tool(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    Ok(json!({ "text": text, "entries": entries }))
+    let mut val = json!({ "text": text, "entries": entries });
+    let nonce = cx.update(|cx| super::connection_nonce(connection, cx));
+    let mode = crate::settings::current().agent_security_mode;
+    if mode != crate::settings::AgentSecurityMode::Unrestricted {
+        sanitize_json_strings(&mut val, mode, &nonce);
+    }
+    Ok(val)
 }
 
 #[derive(Debug, PartialEq)]
@@ -5070,10 +5212,16 @@ async fn network_tool(
     match action {
         NetworkAction::List { .. } | NetworkAction::Body { .. } | NetworkAction::Apis { .. } => {
             let params = params.clone();
-            off_main(cx, move || {
+            let mut val = off_main(cx, move || {
                 run_network_list_or_body_blocking(&ph.target, ph.ffi, &live, &params)
             })
-            .await
+            .await?;
+            let nonce = cx.update(|cx| super::connection_nonce(connection, cx));
+            let mode = crate::settings::current().agent_security_mode;
+            if mode != crate::settings::AgentSecurityMode::Unrestricted {
+                sanitize_json_strings(&mut val, mode, &nonce);
+            }
+            Ok(val)
         }
         NetworkAction::Har { save_as } => {
             let har = off_main(cx, move || {
@@ -5089,7 +5237,13 @@ async fn network_tool(
                 }))
             } else {
                 let text = serde_json::to_string(&har).unwrap_or_else(|_| har.to_string());
-                Ok(json!({ "text": text, "har": har }))
+                let mut val = json!({ "text": text, "har": har });
+                let nonce = cx.update(|cx| super::connection_nonce(connection, cx));
+                let mode = crate::settings::current().agent_security_mode;
+                if mode != crate::settings::AgentSecurityMode::Unrestricted {
+                    sanitize_json_strings(&mut val, mode, &nonce);
+                }
+                Ok(val)
             }
         }
         NetworkAction::Block { urls } => {

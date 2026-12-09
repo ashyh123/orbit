@@ -346,7 +346,8 @@ class OrbitAppRunner:
         self.profile = self.home / SUPPORT_DIR
         self.profile.mkdir(parents=True, exist_ok=True)
         (self.profile / "settings.json").write_text(
-            json.dumps({"onboarded": True, "agents": True}), encoding="utf-8"
+            json.dumps({"onboarded": True, "agents": True, "agent_security_mode": "unrestricted"}),
+            encoding="utf-8",
         )
         if seed_files:
             for rel_name, content in seed_files.items():
