@@ -41,6 +41,7 @@ use crate::{
 };
 
 mod agent;
+mod agent_island;
 mod agent_pip;
 mod audio;
 mod downloads_ui;
@@ -914,6 +915,10 @@ pub struct BrowserWindow {
     calls: meeting::Calls,
     /// Floating Agent PiP monitor window, and the space id it tracks.
     agent_pip: Option<(u64, WindowHandle<agent_pip::AgentPipWindow>)>,
+    /// Top-center Liquid Glass Dynamic Island control pill window.
+    agent_island: Option<WindowHandle<agent_island::AgentIslandWindow>>,
+    agent_island_opening: bool,
+    parent_window_ref: Option<crate::window_chrome::ParentWindowRef>,
     /// Who page scripts have said hello from.
     /// Sites waiting on the strip about notifications.
     asking: notifications::Asking,
@@ -1062,6 +1067,9 @@ impl BrowserWindow {
             toast_generation: 0,
             calls: Default::default(),
             agent_pip: None,
+            agent_island: None,
+            agent_island_opening: false,
+            parent_window_ref: None,
             asking: Default::default(),
             sharing: Default::default(),
             store_pages: Default::default(),
@@ -1115,6 +1123,10 @@ impl BrowserWindow {
                 cx.refresh_windows();
             }
             cx.notify();
+        })
+        .detach();
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.sync_agent_island(window, cx);
         })
         .detach();
         // Spaces and their pins, not loaded until opened, then whatever the
@@ -6388,9 +6400,7 @@ impl BrowserWindow {
                                             .into_any_element(),
                                     ),
                                 ),
-                        )
-                        // Single centered bottom dock while an agent is attached.
-                        .children(self.render_agent_dock(cx)),
+                        ),
                 )
                 .children(self.render_extension_panel(window, cx))
                 // After the page, so it is on top of it while floating.
