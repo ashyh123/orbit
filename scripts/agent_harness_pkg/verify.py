@@ -1011,6 +1011,35 @@ try {{
 # ---------------------------------------------------------------------------
 
 
+def _session_host_alive(session_id: str) -> bool:
+    if sys.platform == "win32":
+        ps_cmd = (
+            "if (Get-CimInstance Win32_Process -Filter \"Name='sedna.exe'\" "
+            f"| Where-Object {{ $_.CommandLine -like '*__session-host*{session_id}*' }}) "
+            "{ exit 0 } else { exit 1 }"
+        )
+        try:
+            return (
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps_cmd],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                ).returncode
+                == 0
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return (
+        subprocess.run(
+            ["pgrep", "-f", f"__session-host.*{session_id}"],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
 def check_script_sessions(ctx: VerifyContext) -> None:
     # 1. MCP `script` tool running Promise.all across 4 tabs
     urls = [ctx.srv.url("/basic"), ctx.srv.url("/page2"), ctx.srv.url("/spa"), ctx.srv.url("/long")]
@@ -1078,13 +1107,12 @@ try {{
         )
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
-            chk = subprocess.run(["pgrep", "-f", f"__session-host.*{session_id}"], capture_output=True, text=True, check=False)
-            if chk.returncode != 0:
+            if not _session_host_alive(session_id):
                 break
             time.sleep(0.05)
         if close_res.returncode != 0:
             raise CheckFailed(f"`orbit session close` failed: {close_res.stderr.strip() or close_res.stdout.strip()}")
-        if subprocess.run(["pgrep", "-f", f"__session-host.*{session_id}"], capture_output=True, check=False).returncode == 0:
+        if _session_host_alive(session_id):
             raise CheckFailed(f"Orphan __session-host process remained for {session_id}")
 
 
@@ -1342,9 +1370,10 @@ def check_isolation_guardrails(ctx: VerifyContext) -> None:
         audit_path = pathlib.Path(sock_path).parent / "agent-audit.jsonl"
         if not audit_path.exists():
             raise CheckFailed(f"Expected audit log at {audit_path}")
-        mode = stat.S_IMODE(audit_path.stat().st_mode)
-        if mode != 0o600:
-            raise CheckFailed(f"Expected 0600 permissions on {audit_path}, got {oct(mode)}")
+        if sys.platform != "win32":
+            mode = stat.S_IMODE(audit_path.stat().st_mode)
+            if mode != 0o600:
+                raise CheckFailed(f"Expected 0600 permissions on {audit_path}, got {oct(mode)}")
         raw_lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         if not raw_lines:
             raise CheckFailed(f"Audit log {audit_path} is empty")

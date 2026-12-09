@@ -455,7 +455,7 @@ mod driver {
     use std::{
         ffi::c_void,
         rc::Rc,
-        sync::atomic::{AtomicPtr, Ordering},
+        sync::atomic::{AtomicBool, AtomicPtr, Ordering},
     };
 
     use windows_sys::Win32::{
@@ -473,6 +473,7 @@ mod driver {
     const WM_APP_SCHEDULE: u32 = WM_APP + 1;
 
     static PUMP_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static SCHEDULE_ZERO_PENDING: AtomicBool = AtomicBool::new(false);
 
     pub(super) struct Handle {
         _hwnd: HWND,
@@ -520,8 +521,13 @@ mod driver {
             return;
         }
         let delay_ms = (delay * 1000.0).round().clamp(0.0, u32::MAX as f64) as usize;
+        if delay_ms == 0 && SCHEDULE_ZERO_PENDING.swap(true, Ordering::AcqRel) {
+            return;
+        }
         unsafe {
-            let _ = PostMessageW(hwnd, WM_APP_SCHEDULE, delay_ms, 0);
+            if PostMessageW(hwnd, WM_APP_SCHEDULE, delay_ms, 0) == 0 && delay_ms == 0 {
+                SCHEDULE_ZERO_PENDING.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -551,6 +557,7 @@ mod driver {
             }
             WM_APP_SCHEDULE => {
                 if wparam == 0 {
+                    SCHEDULE_ZERO_PENDING.store(false, Ordering::Release);
                     run_tick();
                     SetTimer(hwnd, TIMER_ID, interval_ms(INTERVAL), None);
                 } else {

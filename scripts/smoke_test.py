@@ -1031,8 +1031,8 @@ def check_target_blank(ctx):
 def check_cmd_click(ctx):
     page = ctx.page()
     url = page.url()
-    # The same click is Ctrl in a browser attached to on Linux.
-    modifiers = 2 if ctx.attached else 4
+    # The same click is Ctrl on Windows/Linux and in attached Chrome.
+    modifiers = 2 if (ctx.attached or sys.platform != "darwin") else 4
     page.click("#plain", modifiers=modifiers)
     target = ctx.new_target("from=cmd")
     if not target:
@@ -1146,13 +1146,16 @@ def check_fullscreen(ctx):
 
     def full_chrome_hidden():
         metrics = page.peek(
-            "[window.innerWidth, window.innerHeight, window.outerWidth, window.outerHeight]"
+            "[window.innerWidth, window.innerHeight, window.outerWidth, window.outerHeight, screen.width, screen.height]"
         )
         if not metrics:
             return None
-        iw, ih, ow, oh = metrics
-        if iw > before[0] and ih > before[1] and (ow - iw) <= 2 and (oh - ih) <= 2:
-            return metrics
+        iw, ih, ow, oh, sw, sh = metrics
+        if iw > before[0] and ih > before[1] and (
+            ((ow - iw) <= 2 and (oh - ih) <= 2)
+            or (sys.platform == "win32" and iw >= sw and ih >= sh)
+        ):
+            return metrics[:4]
         return None
 
     metrics = wait_until(full_chrome_hidden, 5, 0.2)

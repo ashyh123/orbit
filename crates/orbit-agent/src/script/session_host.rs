@@ -178,20 +178,26 @@ fn spawn_session_host(orbit_socket: &Path, session_id: &str) -> Result<(), Error
             format!("Couldn't locate orbit binary to spawn session host: {err}"),
         )
     })?;
-    Command::new(exe)
-        .arg("__session-host")
+    let mut cmd = Command::new(exe);
+    cmd.arg("__session-host")
         .arg(session_id)
         .env(SOCKET_OVERRIDE, orbit_socket)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(stderr)
-        .spawn()
-        .map_err(|err| {
-            Error::new(
-                code::FAILED,
-                format!("Couldn't spawn session host for '{session_id}': {err}"),
-            )
-        })?;
+        .stderr(stderr);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn().map_err(|err| {
+        Error::new(
+            code::FAILED,
+            format!("Couldn't spawn session host for '{session_id}': {err}"),
+        )
+    })?;
     Ok(())
 }
 

@@ -520,8 +520,14 @@ mod imp {
         None
     }
     pub fn lay_over(_panel: &Window, _over: Option<ScreenFrame>, _cx: &gpui::App) {}
-    pub fn window_number(_window: &Window) -> Option<isize> {
-        None
+    pub fn window_number(window: &Window) -> Option<isize> {
+        Some(
+            window
+                .window_handle()
+                .window_id()
+                .as_u64()
+                .saturating_add(1) as isize,
+        )
     }
     pub fn show_behind(_window: &Window, _front: Option<isize>, _cx: &gpui::App) {}
     pub fn show_in_front_quietly(_window: &Window, _cx: &gpui::App) {}
