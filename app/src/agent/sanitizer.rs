@@ -16,7 +16,6 @@ use crate::settings::AgentSecurityMode;
 const REDACTED_SECRET: &str = "[REDACTED_SECRET]";
 
 /// Generates a 16-character lowercase hexadecimal nonce for untrusted data boundaries.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn generate_nonce() -> String {
     let mut bytes = [0u8; 8];
     if SystemRandom::new().fill(&mut bytes).is_err() {
