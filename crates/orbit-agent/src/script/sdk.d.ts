@@ -25,7 +25,7 @@ declare const orbit: {
   call(tool: string, args?: Opts): Promise<any>;
 };
 declare class Page { // methods return Promise
-  id: string; title?: string; url?: string;
+  id: string; title?: string; url?: string; // as of the last goto/back/forward/reload, snapshot, read or waitForLoad/Url/NetworkIdle
   goto(url: string); back(); forward(); reload(); close();
   snapshot(opts?: { diff?: boolean; compact?: boolean; fold_lists?: boolean; max_bytes?: number } & Opts): Promise<string>; diff(opts?: Opts): Promise<string>;
   read(): Promise<string>;

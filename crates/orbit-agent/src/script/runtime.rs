@@ -1467,6 +1467,28 @@ mod tests {
                             "text": "button \"Sign in\" [ref=e1]\nlink \"Docs\" [ref=e2]",
                         }),
                     ),
+                    "navigate" => Reply::ok(
+                        req.id,
+                        json!({
+                            "text": "Now at t42: Next Page\nhttps://example.com/next",
+                            "tab": "t42",
+                            "url": "https://example.com/next",
+                            "loaded": true,
+                        }),
+                    ),
+                    "read" => Reply::ok(
+                        req.id,
+                        json!({ "text": "Read Page\nhttps://example.com/read\n\nBody text" }),
+                    ),
+                    "tabs" => Reply::ok(
+                        req.id,
+                        json!({
+                            "tabs": [
+                                { "tab": "t7", "url": "https://other.example/", "title": "Other" },
+                                { "tab": "t42", "url": "https://example.com/landed", "title": "Landed" },
+                            ],
+                        }),
+                    ),
                     "click" => Reply::ok(
                         req.id,
                         json!({
@@ -2634,6 +2656,64 @@ mod tests {
             !err.message.contains("throw new Error"),
             "must not attribute to run 1's source: {}",
             err.message
+        );
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn page_url_and_title_follow_the_tab() {
+        let (_folder, client, server) = connect_mock("page-url");
+        let mgr = SessionManager::new();
+
+        let out = run_once(
+            &mgr,
+            &client,
+            r#"
+                const p = orbit.page("t42");
+                const seen = (label) => ({ label, url: p.url ?? null, title: p.title ?? null });
+                const steps = [seen("handle")];
+                await p.waitForLoad(100);
+                steps.push(seen("waitForLoad"));
+                await p.goto("https://example.com/next");
+                steps.push(seen("goto"));
+                await p.read();
+                steps.push(seen("read"));
+                await p.snapshot();
+                steps.push(seen("snapshot without a header"));
+                return steps;
+            "#,
+            5_000,
+        )
+        .unwrap();
+
+        let seen = |i: usize| {
+            (
+                out.value[i]["url"].as_str().unwrap_or("<none>").to_string(),
+                out.value[i]["title"]
+                    .as_str()
+                    .unwrap_or("<none>")
+                    .to_string(),
+            )
+        };
+        assert_eq!(seen(0), ("<none>".into(), "<none>".into()));
+        assert_eq!(
+            seen(1),
+            ("https://example.com/landed".into(), "Landed".into())
+        );
+        assert_eq!(
+            seen(2),
+            ("https://example.com/next".into(), "Next Page".into())
+        );
+        assert_eq!(
+            seen(3),
+            ("https://example.com/read".into(), "Read Page".into())
+        );
+        assert_eq!(
+            seen(4),
+            ("https://example.com/read".into(), "Read Page".into())
         );
 
         mgr.close_all();
