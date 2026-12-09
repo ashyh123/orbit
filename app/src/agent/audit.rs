@@ -614,7 +614,7 @@ fn rotate_if_needed(path: &Path, max_bytes: u64) -> std::io::Result<()> {
 }
 
 /// Appends one JSONL audit entry to `path`, rotating at `max_bytes` and enforcing `0o600`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn write_entry_to_path(path: &Path, entry: &Value, max_bytes: u64) -> std::io::Result<()> {
     let _guard = lock_mutex(&AUDIT_WRITE_LOCK);
 

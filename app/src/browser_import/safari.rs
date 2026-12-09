@@ -307,10 +307,10 @@ impl Unpacked {
         let number = NEXT_FOLDER.fetch_add(1, Ordering::Relaxed);
         let dir = inside.join(format!(".orbit-safari-{}-{number}", std::process::id()));
         // Only this user can look in, and a folder already there is not ours.
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(&dir)?;
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        #[cfg(not(unix))]
+        fs::DirBuilder::new().create(&dir)?;
         Ok(Self(dir))
     }
 
