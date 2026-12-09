@@ -973,7 +973,7 @@ fn configure_popup_window_info(
         }
         #[cfg(target_os = "windows")]
         {
-            window_info.parent_window = parent.cast();
+            window_info.parent_window = cef::sys::HWND(parent.cast());
         }
         window_info.runtime_style = cef::RuntimeStyle::ALLOY;
         window_info.bounds = cef::Rect {
@@ -1352,7 +1352,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert_eq!(info.parent_window, 0);
         #[cfg(target_os = "windows")]
-        assert!(info.parent_window.is_null());
+        assert!(info.parent_window.0.is_null());
     }
 
     #[test]
@@ -1372,7 +1372,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert_eq!(info.parent_window, 0);
         #[cfg(target_os = "windows")]
-        assert!(info.parent_window.is_null());
+        assert!(info.parent_window.0.is_null());
     }
 
     #[test]
@@ -1394,7 +1394,7 @@ mod tests {
             parent as usize as cef::sys::cef_window_handle_t
         );
         #[cfg(target_os = "windows")]
-        assert_eq!(info.parent_window, parent.cast());
+        assert_eq!(info.parent_window, cef::sys::HWND(parent.cast()));
         assert_eq!(info.runtime_style, cef::RuntimeStyle::ALLOY);
         assert_eq!(info.bounds.width, 800);
         assert_eq!(info.bounds.height, 600);
