@@ -298,7 +298,13 @@ jobs:
 
       - run: rustup component add clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - name: Run workspace tests
+        run: |
+          cef_so=$(find "$CEF_PATH" target/debug -name libcef.so 2>/dev/null | head -n 1 || true)
+          if [ -n "$cef_so" ]; then
+            export LD_LIBRARY_PATH="$(dirname "$cef_so")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          fi
+          cargo test --workspace
 
       - name: Build workspace binaries
         run: cargo build --workspace --bins
@@ -373,8 +379,9 @@ jobs:
 
       - run: rustup component add clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: |
-          cef_dll=$(find "$CEF_PATH" -name libcef.dll 2>/dev/null | head -n 1 || true)
+      - name: Run workspace tests
+        run: |
+          cef_dll=$(find "$CEF_PATH" target/debug -name libcef.dll 2>/dev/null | head -n 1 || true)
           if [ -n "$cef_dll" ]; then
             export PATH="$(dirname "$cef_dll"):$PATH"
           fi

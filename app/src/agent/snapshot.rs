@@ -277,7 +277,7 @@ impl RendererExtract {
     }
 }
 
-/// Decoded per-frame extraction payload passed to [`build_from_renderer`].
+/// Decoded per-frame extraction payload passed to `build_from_renderer`.
 #[derive(Debug, Clone)]
 pub struct RendererFrameInput {
     pub frame_id: String,
