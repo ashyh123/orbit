@@ -77,13 +77,23 @@ test:
     cargo test --workspace
     python3 -m unittest discover -s scripts -p 'test_*.py'
 
+# Local macOS gate before any release or tag: on a clean tree, runs fmt,
+# clippy, tests, bundle, smoke and a few agent checks, then marks HEAD as
+# passed in target/preflight/. release, tag and publish refuse an unmarked HEAD.
+preflight:
+    cargo run -p xtask -- preflight
+
 # A release-profile bundle in target/release-bundle, ad-hoc signed
-release:
-    cargo run -p xtask -- release
+release *ARGS:
+    cargo run -p xtask -- release "$@"
 
 # The same, built for the Keychain and signed with ORBIT_SIGN_IDENTITY
-release-signed:
-    cargo run -p xtask -- release --signed
+release-signed *ARGS:
+    cargo run -p xtask -- release --signed "$@"
+
+# Tag HEAD as vVERSION once it has passed preflight. Pushes nothing.
+tag *ARGS:
+    cargo run -p xtask -- tag "$@"
 
 # Send the signed release to Apple and staple the ticket
 notarize:

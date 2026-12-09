@@ -609,6 +609,7 @@ fn pip_button(id: &'static str, label: &'static str, active: bool) -> gpui::Stat
 
 impl BrowserWindow {
     /// Returns whether the floating Agent PiP monitor is currently open for `space_id`.
+    #[allow(dead_code)]
     pub(super) fn is_agent_pip_open_for(&self, space_id: u64) -> bool {
         self.agent_pip
             .as_ref()

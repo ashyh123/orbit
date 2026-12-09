@@ -354,16 +354,14 @@ pub fn parse_suggestions(body: &str) -> Result<Vec<String>, String> {
 }
 
 /// The name of the browser's own page an address asks for: "history" for
-/// `orbit://history`. The scheme of the browser's old name is taken too, as
-/// pins and links saved under it may hold it.
+/// `sedna://history`. Only Sedna's own scheme: `orbit://` and `bark://` from
+/// the upstream browser are not taken.
 pub fn own_page(input: &str) -> Option<&str> {
     let trimmed = input.trim();
-    [crate::brand::SCHEME, crate::brand::OLD_SCHEME]
-        .into_iter()
-        .find_map(|scheme| {
-            let (given, rest) = trimmed.split_once("://")?;
-            given.eq_ignore_ascii_case(scheme).then_some(rest)
-        })
+    let (given, rest) = trimmed.split_once("://")?;
+    given
+        .eq_ignore_ascii_case(crate::brand::SCHEME)
+        .then_some(rest)
         .map(|name| name.trim_end_matches('/'))
         .filter(|name| !name.is_empty())
 }
@@ -841,11 +839,10 @@ mod tests {
     }
 
     #[test]
-    fn the_old_name_s_addresses_still_work() {
-        assert_eq!(own_page("orbit://history"), Some("history"));
-        assert_eq!(own_page(" ORBIT://settings/ "), Some("settings"));
-        assert_eq!(own_page("orbit://"), None);
-        assert_eq!(own_page("https://orbit.example"), None);
+    fn the_upstream_schemes_are_not_own_pages() {
+        assert_eq!(own_page("orbit://history"), None);
+        assert_eq!(own_page(" ORBIT://settings/ "), None);
+        assert_eq!(own_page("bark://extensions"), None);
     }
 
     #[test]

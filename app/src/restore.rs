@@ -167,31 +167,19 @@ pub struct Notice {
     /// Where the last run's windows were set aside, when a launch could
     /// not start with them.
     pub set_aside: Option<PathBuf>,
-    /// A folder of the browser's old name that could not be moved to the
-    /// new one, and is still there (see `brand::move_folders_from_old_name`).
-    pub not_moved: Option<PathBuf>,
 }
 
 impl Notice {
     /// Whether there is anything to say. `restored` is whether any window
     /// came back with something in it.
-    pub fn new(
-        crash: Option<crate::crash::Notice>,
-        plan: &Plan,
-        restored: bool,
-        not_moved: Option<PathBuf>,
-    ) -> Option<Self> {
+    pub fn new(crash: Option<crate::crash::Notice>, plan: &Plan, restored: bool) -> Option<Self> {
         let notice = Self {
             crash,
             tabs_waiting: plan.asleep && restored,
             offer_fresh_start: plan.offer_fresh_start && restored,
             set_aside: plan.set_aside.clone(),
-            not_moved,
         };
-        let something = notice.crash.is_some()
-            || notice.tabs_waiting
-            || notice.set_aside.is_some()
-            || notice.not_moved.is_some();
+        let something = notice.crash.is_some() || notice.tabs_waiting || notice.set_aside.is_some();
         something.then_some(notice)
     }
 
@@ -202,7 +190,6 @@ impl Notice {
             tabs_waiting: false,
             offer_fresh_start: false,
             set_aside: None,
-            not_moved: None,
         }
     }
 
@@ -210,16 +197,9 @@ impl Notice {
     pub fn heading(&self) -> &'static str {
         match &self.crash {
             Some(crash) => crash.message,
-            None if self.tabs_waiting || self.set_aside.is_some() => {
-                concat!(
-                    crate::brand::short_name!(),
-                    " didn't quit normally last time"
-                )
-            }
             None => concat!(
-                "Your ",
-                crate::brand::old_name!(),
-                " profile wasn't brought over"
+                crate::brand::short_name!(),
+                " didn't quit normally last time"
             ),
         }
     }
@@ -227,14 +207,6 @@ impl Notice {
     /// What the card says about the tabs, before anything about a report.
     pub fn about_tabs(&self) -> Option<String> {
         let mut said = Vec::new();
-        if let Some(left) = &self.not_moved {
-            said.push(format!(
-                "Your tabs, sign-ins and settings from {} could not be moved here, and are \
-                 still in {}. The log says why.",
-                crate::brand::OLD_NAME,
-                shown_path(left)
-            ));
-        }
         if let Some(at) = &self.set_aside {
             said.push(format!(
                 "{} could not start with your windows from last time, so they were set \
@@ -392,26 +364,18 @@ mod tests {
 
     #[test]
     fn a_clean_exit_with_nothing_to_report_says_nothing() {
-        assert_eq!(Notice::new(None, &Plan::default(), true, None), None);
+        assert_eq!(Notice::new(None, &Plan::default(), true), None);
     }
 
     #[test]
     fn sleeping_tabs_are_mentioned_only_when_there_are_some() {
         let (plan, _) = decide(false, 1);
-        assert_eq!(Notice::new(None, &plan, false, None), None);
-        let notice = Notice::new(None, &plan, true, None).unwrap();
+        assert_eq!(Notice::new(None, &plan, false), None);
+        let notice = Notice::new(None, &plan, true).unwrap();
         let said = notice.about_tabs().unwrap();
         assert!(said.contains("not loaded"));
         assert!(said.contains("Start Without Restoring"));
         assert!(notice.heading().starts_with(crate::brand::SHORT_NAME));
-    }
-
-    #[test]
-    fn a_profile_left_under_the_old_name_is_said_alone() {
-        let notice = Notice::new(None, &Plan::default(), true, Some("/x/Bark Browser".into()));
-        let notice = notice.unwrap();
-        assert!(notice.heading().contains(crate::brand::OLD_NAME));
-        assert!(notice.about_tabs().unwrap().contains("/x/Bark Browser"));
     }
 
     #[test]
@@ -422,7 +386,7 @@ mod tests {
             set_aside: Some(at),
             ..Plan::default()
         };
-        let said = Notice::new(None, &plan, false, None)
+        let said = Notice::new(None, &plan, false)
             .unwrap()
             .about_tabs()
             .unwrap();

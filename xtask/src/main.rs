@@ -29,6 +29,8 @@ mod notarize;
 #[cfg(target_os = "macos")]
 mod notices;
 #[cfg(target_os = "macos")]
+mod preflight;
+#[cfg(target_os = "macos")]
 mod provisioning;
 #[cfg(target_os = "macos")]
 mod publish;
@@ -59,6 +61,9 @@ const ALLOW_STOCK_FLAG: &str = cef_kind::ALLOW_STOCK_FLAG;
 #[cfg(not(target_os = "macos"))]
 const ALLOW_STOCK_FLAG: &str = "--allow-stock-cef";
 
+/// Builds, tags or publishes without a preflight mark (see `preflight.rs`).
+const SKIP_PREFLIGHT: &str = "--skip-preflight";
+
 /// The executable, which CEF also derives the helper names from.
 pub const EXECUTABLE: &str = "orbit-browser";
 pub const HELPER: &str = "orbit-browser_helper";
@@ -79,14 +84,20 @@ usage: cargo run -p xtask -- [task]
 
   bundle [--no-build]  build the dev profile into target/bundle (the default);
                        --no-build assembles from already-built binaries
-  release [--signed] [--allow-stock-cef]
+  preflight            on a clean tree: fmt, clippy, tests, bundle, smoke
+                       test and agent checks, then mark HEAD as passed
+  release [--signed] [--allow-stock-cef] [--skip-preflight]
                        build the release profile into target/release-bundle;
-                       a signed one refuses stock CEF unless allowed
+                       refuses a HEAD that has not passed preflight, and a
+                       signed one refuses stock CEF unless allowed
+  tag [--skip-preflight]
+                       tag HEAD as vVERSION once it has passed preflight;
+                       pushes nothing
   sign [--ad-hoc] [APP]
                        sign a bundle inside-out with ORBIT_SIGN_IDENTITY
   notarize [APP]       send a signed bundle to Apple, staple it, zip it, and
                        make a signed and notarized disk image of it
-  publish [--skip-smoke] [--offline]
+  publish [--skip-smoke] [--offline] [--skip-preflight]
                        check, build, sign, smoke test, notarize, keep the
                        dSYMs and generate the feed in ORBIT_RELEASES_DIR, then
                        say what to upload. Uploads nothing itself. --offline
@@ -98,12 +109,33 @@ APP defaults to the release bundle. See docs/release.md.";
 
 #[derive(Debug, PartialEq)]
 enum Task {
-    Bundle { no_build: bool },
-    Release { signed: bool, allow_stock_cef: bool },
-    Sign { ad_hoc: bool, app: Option<PathBuf> },
-    Notarize { app: Option<PathBuf> },
-    Publish { skip_smoke: bool, offline: bool },
-    Install { app: Option<PathBuf> },
+    Bundle {
+        no_build: bool,
+    },
+    Preflight,
+    Release {
+        signed: bool,
+        allow_stock_cef: bool,
+        skip_preflight: bool,
+    },
+    Tag {
+        skip_preflight: bool,
+    },
+    Sign {
+        ad_hoc: bool,
+        app: Option<PathBuf>,
+    },
+    Notarize {
+        app: Option<PathBuf>,
+    },
+    Publish {
+        skip_smoke: bool,
+        offline: bool,
+        skip_preflight: bool,
+    },
+    Install {
+        app: Option<PathBuf>,
+    },
     Sparkle,
 }
 
@@ -136,12 +168,25 @@ fn parse(args: &[String]) -> anyhow::Result<Task> {
                 no_build: flags.contains(&"--no-build"),
             })
         }
+        "preflight" => {
+            allow_flags(&[])?;
+            no_path()?;
+            Ok(Task::Preflight)
+        }
         "release" => {
-            allow_flags(&["--signed", ALLOW_STOCK_FLAG])?;
+            allow_flags(&["--signed", ALLOW_STOCK_FLAG, SKIP_PREFLIGHT])?;
             no_path()?;
             Ok(Task::Release {
                 signed: flags.contains(&"--signed"),
                 allow_stock_cef: flags.contains(&ALLOW_STOCK_FLAG),
+                skip_preflight: flags.contains(&SKIP_PREFLIGHT),
+            })
+        }
+        "tag" => {
+            allow_flags(&[SKIP_PREFLIGHT])?;
+            no_path()?;
+            Ok(Task::Tag {
+                skip_preflight: flags.contains(&SKIP_PREFLIGHT),
             })
         }
         "sign" => {
@@ -156,11 +201,12 @@ fn parse(args: &[String]) -> anyhow::Result<Task> {
             Ok(Task::Notarize { app })
         }
         "publish" => {
-            allow_flags(&["--skip-smoke", "--offline"])?;
+            allow_flags(&["--skip-smoke", "--offline", SKIP_PREFLIGHT])?;
             no_path()?;
             Ok(Task::Publish {
                 skip_smoke: flags.contains(&"--skip-smoke"),
                 offline: flags.contains(&"--offline"),
+                skip_preflight: flags.contains(&SKIP_PREFLIGHT),
             })
         }
         "install" => {
@@ -264,12 +310,19 @@ fn main() -> anyhow::Result<()> {
                 let app = bundle::assemble(Profile::Dev, false, false, no_build, &target)?;
                 println!("{}", app.display());
             }
+            Task::Preflight => preflight::run(&workspace_root(), &target)?,
             Task::Release {
                 signed,
                 allow_stock_cef,
+                skip_preflight,
             } => {
+                preflight::require(&workspace_root(), &target, skip_preflight)?;
                 let app = release(signed, allow_stock_cef, &env, &target)?;
                 println!("{}", app.display());
+            }
+            Task::Tag { skip_preflight } => {
+                let tag = preflight::tag(&workspace_root(), &target, VERSION, skip_preflight)?;
+                println!("tagged {tag}; push it with `git push origin {tag}`");
             }
             Task::Sign { ad_hoc, app } => {
                 let signer = sign::signer(ad_hoc, env(sign::IDENTITY_VAR))?;
@@ -296,7 +349,11 @@ fn main() -> anyhow::Result<()> {
             Task::Publish {
                 skip_smoke,
                 offline,
-            } => publish::publish(skip_smoke, offline, &env, &target)?,
+                skip_preflight,
+            } => {
+                preflight::require(&workspace_root(), &target, skip_preflight)?;
+                publish::publish(skip_smoke, offline, &env, &target)?
+            }
             Task::Install { app } => {
                 let installed = install::install(&existing_app(app)?)
                     .context("could not install the bundle")?;
@@ -321,12 +378,14 @@ fn main() -> anyhow::Result<()> {
                 let out = bundle_linux::assemble(true, false, &target)?;
                 println!("{}", out.display());
             }
-            Task::Sign { .. }
+            Task::Preflight
+            | Task::Tag { .. }
+            | Task::Sign { .. }
             | Task::Notarize { .. }
             | Task::Publish { .. }
             | Task::Install { .. }
             | Task::Sparkle => {
-                bail!("macOS-only subcommands (sign, notarize, publish, install, sparkle) are not supported on Linux");
+                bail!("macOS-only subcommands (preflight, tag, sign, notarize, publish, install, sparkle) are not supported on Linux");
             }
         }
         Ok(())
@@ -346,12 +405,14 @@ fn main() -> anyhow::Result<()> {
                 let out = bundle_windows::assemble(true, false, &target)?;
                 println!("{}", out.display());
             }
-            Task::Sign { .. }
+            Task::Preflight
+            | Task::Tag { .. }
+            | Task::Sign { .. }
             | Task::Notarize { .. }
             | Task::Publish { .. }
             | Task::Install { .. }
             | Task::Sparkle => {
-                bail!("macOS-only subcommands (sign, notarize, publish, install, sparkle) are not supported on Windows");
+                bail!("macOS-only subcommands (preflight, tag, sign, notarize, publish, install, sparkle) are not supported on Windows");
             }
         }
         Ok(())
@@ -405,14 +466,16 @@ mod tests {
             parse(&args(&["release"])).unwrap(),
             Task::Release {
                 signed: false,
-                allow_stock_cef: false
+                allow_stock_cef: false,
+                skip_preflight: false
             }
         );
         assert_eq!(
             parse(&args(&["release", "--signed"])).unwrap(),
             Task::Release {
                 signed: true,
-                allow_stock_cef: false
+                allow_stock_cef: false,
+                skip_preflight: false
             }
         );
     }
@@ -423,7 +486,8 @@ mod tests {
             parse(&args(&["release", "--signed", "--allow-stock-cef"])).unwrap(),
             Task::Release {
                 signed: true,
-                allow_stock_cef: true
+                allow_stock_cef: true,
+                skip_preflight: false
             }
         );
         assert!(parse(&args(&["bundle", "--allow-stock-cef"])).is_err());
@@ -446,25 +510,63 @@ mod tests {
             parse(&args(&["publish"])).unwrap(),
             Task::Publish {
                 skip_smoke: false,
-                offline: false
+                offline: false,
+                skip_preflight: false
             }
         );
         assert_eq!(
             parse(&args(&["publish", "--skip-smoke"])).unwrap(),
             Task::Publish {
                 skip_smoke: true,
-                offline: false
+                offline: false,
+                skip_preflight: false
             }
         );
         assert_eq!(
             parse(&args(&["publish", "--offline", "--skip-smoke"])).unwrap(),
             Task::Publish {
                 skip_smoke: true,
-                offline: true
+                offline: true,
+                skip_preflight: false
             }
         );
         assert!(parse(&args(&["publish", "Some.app"])).is_err());
         assert!(parse(&args(&["publish", "--signed"])).is_err());
+    }
+
+    #[test]
+    fn release_tag_and_publish_skip_preflight_only_when_told() {
+        assert_eq!(
+            parse(&args(&["release", "--signed", "--skip-preflight"])).unwrap(),
+            Task::Release {
+                signed: true,
+                allow_stock_cef: false,
+                skip_preflight: true
+            }
+        );
+        assert_eq!(
+            parse(&args(&["tag"])).unwrap(),
+            Task::Tag {
+                skip_preflight: false
+            }
+        );
+        assert_eq!(
+            parse(&args(&["tag", "--skip-preflight"])).unwrap(),
+            Task::Tag {
+                skip_preflight: true
+            }
+        );
+        assert_eq!(
+            parse(&args(&["publish", "--skip-preflight"])).unwrap(),
+            Task::Publish {
+                skip_smoke: false,
+                offline: false,
+                skip_preflight: true
+            }
+        );
+        assert_eq!(parse(&args(&["preflight"])).unwrap(), Task::Preflight);
+        assert!(parse(&args(&["preflight", "--skip-preflight"])).is_err());
+        assert!(parse(&args(&["bundle", "--skip-preflight"])).is_err());
     }
 
     #[test]

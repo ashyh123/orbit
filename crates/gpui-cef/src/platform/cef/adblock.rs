@@ -298,7 +298,6 @@ pub(crate) fn should_bypass(url: &str) -> bool {
 
     const BYPASS_SCHEMES: &[&str] = &[
         "sedna://",
-        "orbit://",
         "chrome-extension://",
         "chrome://",
         "devtools://",
@@ -638,7 +637,7 @@ mod tests {
             "http://sub.localhost/doubleclick.net/tracker.js",
             "http://[::1]:9222/ads/pixel.gif",
             "chrome-extension://abcdef123456/ads/banner.js",
-            "orbit://settings/ads/analytics.js",
+            "sedna://settings/ads/analytics.js",
             "chrome://inspect/ads/test.js",
             "devtools://devtools/ads/test.js",
             "about:blank",
@@ -779,7 +778,6 @@ mod tests {
         set_adblock_allowlist(std::iter::empty());
 
         assert_eq!(cosmetic_css_for_url("sedna://settings"), None);
-        assert_eq!(cosmetic_css_for_url("orbit://settings"), None);
         assert_eq!(cosmetic_css_for_url("http://localhost:3000/"), None);
 
         let css = cosmetic_css_for_url("https://news.example.com/story")

@@ -1,6 +1,6 @@
 //! Downloads, for the whole browser: they outlive the tab that started them.
 //!
-//! The list here is what the sidebar and `orbit://downloads` show. What is
+//! The list here is what the sidebar and `sedna://downloads` show. What is
 //! finished is kept between launches. File names and addresses come from
 //! websites, so they are only ever shown, and what the pages ask for is looked
 //! up here by our own key: no page ever names a path.

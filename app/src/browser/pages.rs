@@ -165,7 +165,7 @@ pub(super) fn post_settings_tab(tab: &str, cx: &App) {
     post("settings", json!({ "openTab": tab }), cx);
 }
 
-/// Tells `orbit://downloads` the list as it is now.
+/// Tells `sedna://downloads` the list as it is now.
 pub(crate) fn send_downloads_to_page(downloads: Value, cx: &App) {
     post("downloads", json!({ "downloads": downloads }), cx);
 }
@@ -970,7 +970,7 @@ impl BrowserWindow {
         cx.defer(move |cx| super::settings_window::show(url, Some(around), cx));
     }
 
-    /// Shows `orbit://<name>`, in the tab already on it if there is one.
+    /// Shows `sedna://<name>`, in the tab already on it if there is one.
     pub(super) fn open_own_page(
         &mut self,
         name: &str,

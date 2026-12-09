@@ -42,4 +42,7 @@ Run `just doctor` once on a fresh macOS setup.
 3. **Agent/Space/OSR E2E (local macOS; requires bundle)**:
    - `just verify` — runs all 12 Agent/Space/OSR E2E checks (including `cycle-leak-probe`; `--only`, `--leak`, `--live`; `just verify --leak` runs the leak check).
 
+4. **Release preflight (local macOS; before any release or tag)**:
+   - `just preflight` — runs tiers 1–2 plus the `tools-and-core`, `quiet-space-handoff`, `isolation-guardrails` and `cycle-leak-probe` agent checks on a clean tree, then marks HEAD in `target/preflight/`. `xtask release`/`tag`/`publish` refuse an unmarked HEAD (`--skip-preflight` overrides with a warning). See `docs/release.md#preflight`.
+
 - **Testing & harness authoring rules**: Follow `.agents/rules/testing-and-harness.md` whenever adding or modifying tests, harnesses, fixtures, benchmarks, or CI workflows.

@@ -19,8 +19,7 @@ use std::{
 
 use gpui::{
     div, point, prelude::*, px, rgba, size, svg, Animation, AnimationExt, AnyElement, App,
-    BoxShadow, Context, Entity, FontWeight, KeyDownEvent, MouseButton, Role, SharedString,
-    Transformation, Window,
+    BoxShadow, Context, Entity, KeyDownEvent, MouseButton, SharedString, Transformation, Window,
 };
 use gpui_cef::{NavigationFilter, Webview};
 use orbit_agent::scope::DomainAllowlist;
@@ -28,7 +27,7 @@ use orbit_agent::scope::DomainAllowlist;
 pub(crate) use super::profiles::AgentProfileMode;
 use super::{profiles, BrowserWindow, Space, SpaceTheme, Tab, TabOrigin, ThemeColor};
 use crate::style::{
-    colors, glass, icon, rail_bg, window_drag_handle, TITLEBAR_HEIGHT, TRAFFIC_LIGHTS_WIDTH,
+    colors, glass, icon, window_drag_handle, TITLEBAR_HEIGHT, TRAFFIC_LIGHTS_WIDTH,
 };
 
 /// Style A ambient aura endpoints while the agent is actively driving the page.
@@ -90,10 +89,10 @@ pub(super) struct AgentMark {
     name: SharedString,
     /// Brief handoff message when the agent asks the person to intervene.
     doing: SharedString,
-    state: AgentState,
+    pub(super) state: AgentState,
     /// True when the agent explicitly handed off for user intervention
     /// (as opposed to the user manually pressing Esc / Take over).
-    needs_user: bool,
+    pub(super) needs_user: bool,
     /// The color of its arrow: each agent's window has its own, so two at
     /// work are told apart at a glance.
     color: u32,
@@ -102,7 +101,7 @@ pub(super) struct AgentMark {
     /// owning a dedicated agent window.
     borrowed: bool,
     /// Native macOS CoreAnimation HUD overlay when active over a windowed page.
-    overlay: Option<gpui_cef::TakeOverOverlay>,
+    pub(super) overlay: Option<gpui_cef::TakeOverOverlay>,
     /// Whether the agent is the one driving its pages now: `Working`, with a
     /// connection. Shared with its tabs' navigation filters, which let the
     /// person go anywhere while they have taken over.
@@ -1728,6 +1727,7 @@ impl BrowserWindow {
                 overlay.detach();
             }
         }
+        self.close_agent_island(cx);
         window.remove_window();
     }
 
@@ -1782,12 +1782,14 @@ impl BrowserWindow {
 
     /// Detaches an agent from this borrowed human window without closing the
     /// window or any of its tabs.
+    #[allow(dead_code)]
     pub(crate) fn agent_detach_borrowed(&mut self, cx: &mut Context<Self>) {
         if let Some(mut agent) = self.links.agent.take() {
             if let Some(mut overlay) = agent.overlay.take() {
                 overlay.detach();
             }
         }
+        self.close_agent_island(cx);
         cx.notify();
     }
 
@@ -1944,6 +1946,7 @@ impl BrowserWindow {
     }
 
     /// The dot color and calm status label shown in the bottom control dock.
+    #[cfg(test)]
     fn agent_status(agent: &AgentMark) -> (u32, SharedString) {
         match agent.state {
             AgentState::Working => (AGENT_AURORA_A, "Agent 正在操控中".into()),
@@ -2018,7 +2021,7 @@ impl BrowserWindow {
 
     /// Take over, or Esc: the current space/window is the person's until they
     /// hand it back, and the agent's calls are told so.
-    fn agent_stop(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn agent_stop(&mut self, cx: &mut Context<Self>) {
         if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::Working {
                 agent.set_state(AgentState::TakenOver);
@@ -2099,7 +2102,7 @@ impl BrowserWindow {
     }
 
     /// The person hands the current space/window back to the agent to continue.
-    fn agent_resume(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn agent_resume(&mut self, cx: &mut Context<Self>) {
         let guard_input = should_guard_agent_input_decision(
             true,
             crate::settings::current().agents_quiet,
@@ -2228,7 +2231,11 @@ impl BrowserWindow {
     }
 
     /// Syncs the native `TakeOverOverlay` for the currently visible space.
-    pub(crate) fn sync_current_takeover_overlay(&mut self, window: &Window, cx: &Context<Self>) {
+    pub(crate) fn sync_current_takeover_overlay(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let space_id = if self.links.agent.is_some() {
             None
         } else {
@@ -2244,8 +2251,9 @@ impl BrowserWindow {
         &mut self,
         space_id: Option<u64>,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        self.sync_agent_island(window, cx);
         let current_idx = self.current;
         for (i, space) in self.spaces.iter().enumerate() {
             if i != current_idx {
@@ -2383,7 +2391,14 @@ impl BrowserWindow {
 
     /// The person tried to use the page while the agent has it.
     fn agent_says_take_over(&mut self, cx: &mut Context<Self>) {
-        self.show_toast("按 Esc 或点击下方「接管 Agent」以操作页面", cx);
+        self.nudge_agent_island(cx);
+        self.show_toast(
+            crate::i18n::t(
+                "界面已锁定 · 点击「接管」或按 ESC",
+                "Locked · Click Take Over or press ESC",
+            ),
+            cx,
+        );
     }
 
     /// Over an agent's page while the agent has the window: takes every
@@ -2529,335 +2544,10 @@ impl BrowserWindow {
         }
     }
 
-    fn format_dock_activity_summary(entry: &crate::agent::audit::ActivityEntry) -> String {
-        let detail = entry
-            .target
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!entry.ok).then_some(entry.error_code.as_deref()).flatten());
-        match detail {
-            Some(detail) => format!("{} · {} · {}ms", entry.tool, detail, entry.ms),
-            None => format!("{} · {}ms", entry.tool, entry.ms),
-        }
-    }
-
-    /// Single bottom-centered rounded control dock showing low-cognitive-load
-    /// status and Take over (`Esc`) while working, or `交给 Agent` handback on
-    /// user intervention / manual takeover. Placed inline below the page so
-    /// native CEF views never occlude it.
-    pub(super) fn render_agent_dock(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let agent = self.active_space_agent()?;
-        let current_control_close = self.spaces.get(self.current).and_then(|space| {
-            let control = space.control.as_ref()?;
-            if control.created_for_task {
-                Some((space.id, Keep::None, "结束并销毁 Agent 空间"))
-            } else if control.mark.state == AgentState::TakenOver && !control.mark.needs_user {
-                Some((space.id, Keep::All, "断开 Agent"))
-            } else {
-                None
-            }
-        });
-        let current_space_id = self.spaces.get(self.current).map(|space| space.id);
-        let current_space_name = self
-            .spaces
-            .get(self.current)
-            .map(|space| space.name.trim().to_string())
-            .filter(|name| !name.is_empty());
-        let latest_activity_summary: Option<SharedString> = current_space_id.and_then(|sid| {
-            let space_label = crate::browser::space_names(cx)
-                .into_iter()
-                .find(|(id, _)| *id == sid)
-                .map(|(_, label)| label)
-                .unwrap_or_else(|| format!("space:{sid}"));
-            let entry = crate::agent::audit::latest_for_space(&space_label).or_else(|| {
-                current_space_name
-                    .as_deref()
-                    .and_then(crate::agent::audit::latest_for_space)
-            })?;
-            Some(Self::format_dock_activity_summary(&entry).into())
-        });
-        let current_space_is_controlled = self
-            .spaces
-            .get(self.current)
-            .is_some_and(Space::is_agent_controlled);
-        let bound_space_name = self
-            .spaces
-            .get(self.current)
-            .and_then(|space| space.control.as_ref())
-            .and_then(|control| control.bound_space.as_ref())
-            .map(|bound| bound.name.as_str());
-        let (dot_color, base_label) = Self::agent_status(agent);
-        let label: SharedString = match bound_space_name {
-            Some(space_name) => format!("{base_label} · {space_name}").into(),
-            None => base_label,
-        };
-        let working = agent.state == AgentState::Working;
-        let needs_user = agent.state == AgentState::TakenOver && agent.needs_user;
-
-        let dot: AnyElement = if working {
-            div()
-                .flex_none()
-                .size(px(8.))
-                .rounded_full()
-                .bg(rgba(dot_color))
-                .with_animation(
-                    "agent-dock-dot",
-                    Animation::new(Duration::from_millis(1800))
-                        .repeat()
-                        .with_easing(gpui::ease_in_out),
-                    |dot, delta| {
-                        let pulse = 1. - (2. * delta - 1.).abs();
-                        dot.opacity(0.45 + 0.55 * pulse)
-                    },
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex_none()
-                .size(px(8.))
-                .rounded_full()
-                .bg(rgba(dot_color))
-                .into_any_element()
-        };
-
-        let primary_button: AnyElement = match agent.state {
-            AgentState::Working => dock_pill_button(
-                "agent-stop",
-                "接管 Agent",
-                12.,
-                false,
-                colors().text,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.agent_stop(cx);
-                }),
-            )
-            .active(|button| button.bg(rgba(colors().glass_active)))
-            .into_any_element(),
-            AgentState::TakenOver => dock_pill_button(
-                "agent-resume",
-                "交给 Agent",
-                12.,
-                true,
-                colors().on_accent,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.agent_resume(cx);
-                }),
-            )
-            .into_any_element(),
-            AgentState::Finished => dock_pill_button(
-                "agent-keep",
-                "在我的窗口打开",
-                12.,
-                false,
-                colors().text,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.agent_page_to_person(cx);
-                }),
-            )
-            .into_any_element(),
-        };
-
-        let pill_border = if working {
-            with_alpha(AGENT_AURORA_A, 0x88)
-        } else if needs_user {
-            with_alpha(AGENT_WAIT, 0x88)
-        } else {
-            colors().stroke
-        };
-
-        let pill = div()
-            .id("agent-control-dock")
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(14.))
-            .py(px(7.))
-            .rounded(px(18.))
-            .bg(rgba(colors().menu))
-            .border_1()
-            .border_color(rgba(pill_border))
-            .shadow(vec![BoxShadow {
-                color: rgba(colors().floating_shadow).into(),
-                offset: point(px(0.), px(4.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(dot)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgba(colors().text))
-                            .child(label),
-                    )
-                    .when_some(latest_activity_summary, |row, summary| {
-                        row.child(
-                            div()
-                                .max_w(px(200.))
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgba(colors().text_faint))
-                                .child(summary),
-                        )
-                    }),
-            )
-            .child(div().w(px(1.)).h(px(14.)).bg(rgba(colors().stroke)))
-            .child(primary_button)
-            .child(dock_pill_button(
-                "agent-dock-activity",
-                "Activity",
-                10.,
-                false,
-                colors().text_dim,
-                cx.listener(|this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.open_hub_tab(super::hub::HubTab::Agents, window, cx);
-                }),
-            ))
-            .when_some(current_space_id, |dock, space_id| {
-                let pip_open = self.is_agent_pip_open_for(space_id);
-                dock.child(
-                    dock_pill_button(
-                        "agent-dock-pip",
-                        "PiP",
-                        10.,
-                        pip_open,
-                        if pip_open {
-                            colors().on_accent
-                        } else {
-                            colors().text_dim
-                        },
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.toggle_agent_pip_for_space(space_id, window, cx);
-                        }),
-                    )
-                    .aria_label("Toggle Agent PiP Monitor"),
-                )
-            })
-            .when(working, |dock| {
-                dock.child(
-                    div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(6.))
-                        .bg(rgba(rail_bg()))
-                        .border_1()
-                        .border_color(rgba(colors().stroke))
-                        .text_xs()
-                        .text_color(rgba(colors().text_faint))
-                        .child("Esc"),
-                )
-            })
-            .when(
-                !current_space_is_controlled
-                    && agent.borrowed
-                    && agent.state == AgentState::TakenOver
-                    && !needs_user,
-                |dock| {
-                    dock.child(dock_icon_button(
-                        "agent-disconnect",
-                        "断开 Agent",
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.agent_detach_borrowed(cx);
-                        }),
-                    ))
-                },
-            )
-            .when_some(
-                current_control_close,
-                |dock, (space_id, keep, aria_label)| {
-                    dock.child(dock_icon_button(
-                        "agent-space-close",
-                        aria_label,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.finish_agent_space(space_id, keep.clone(), true, window, cx);
-                        }),
-                    ))
-                },
-            );
-
-        let handoff_sub = needs_user.then(|| {
-            let prompt = if agent.doing.trim().is_empty() {
-                SharedString::from("完成操作后点击交给 Agent 继续执行")
-            } else {
-                agent.doing.clone()
-            };
-            div()
-                .id("agent-handoff-sub")
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(12.))
-                .py(px(5.))
-                .rounded(px(12.))
-                .bg(rgba(rail_bg()))
-                .border_1()
-                .border_color(rgba(colors().stroke))
-                .text_xs()
-                .child(
-                    div()
-                        .max_w(px(360.))
-                        .truncate()
-                        .text_color(rgba(colors().text_dim))
-                        .child(prompt),
-                )
-                .child(
-                    div()
-                        .id("agent-resume-sub")
-                        .role(Role::Button)
-                        .aria_label("交给 Agent 继续")
-                        .flex_none()
-                        .px(px(10.))
-                        .py(px(3.))
-                        .rounded_full()
-                        .bg(rgba(colors().accent))
-                        .text_color(rgba(colors().on_accent))
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .hover(|btn| btn.opacity(0.9))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.agent_resume(cx);
-                            }),
-                        )
-                        .child("交给 Agent →"),
-                )
-        });
-
-        Some(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .py(px(8.))
-                .px(px(12.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(6.))
-                .child(pill)
-                .children(handoff_sub)
-                .into_any_element(),
-        )
-    }
-
     /// Opens what a finished agent left showing in the person's own window,
     /// in front, as a tab of theirs: loaded again there, signed in as they
     /// are and not as the agent was.
-    fn agent_page_to_person(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn agent_page_to_person(&mut self, cx: &mut Context<Self>) {
         let Some(url) = self.active_tab().map(|tab| tab.url(cx)) else {
             return;
         };
@@ -3389,66 +3079,6 @@ fn make_agent_space(
         control,
         delivered_unread: false,
     }
-}
-
-fn dock_pill_button(
-    id: &'static str,
-    label: &'static str,
-    px_pad: f32,
-    accent: bool,
-    text_color: u32,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .flex_none()
-        .flex()
-        .items_center()
-        .h(px(26.))
-        .px(px(px_pad))
-        .rounded_full()
-        .bg(rgba(if accent { colors().accent } else { rail_bg() }))
-        .when(!accent, |b| {
-            b.border_1().border_color(rgba(colors().stroke))
-        })
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgba(text_color))
-        .cursor_pointer()
-        .hover(move |button| {
-            if accent {
-                button.opacity(0.9)
-            } else {
-                button
-                    .bg(rgba(colors().glass_hover))
-                    .text_color(rgba(colors().text))
-            }
-        })
-        .child(label)
-        .on_mouse_down(MouseButton::Left, on_click)
-}
-
-fn dock_icon_button(
-    id: &'static str,
-    aria_label: &'static str,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(aria_label)
-        .flex_none()
-        .size(px(24.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(|btn| btn.bg(rgba(colors().glass_hover)))
-        .on_mouse_down(MouseButton::Left, on_click)
-        .child(icon("x", rgba(colors().text_faint)))
 }
 
 fn parse_space_theme(theme: &str) -> Result<SpaceTheme, String> {

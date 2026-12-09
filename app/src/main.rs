@@ -290,10 +290,6 @@ struct FirstWindows {
     notice: Option<restore::Notice>,
 }
 
-/// A folder of the old name's that could not be moved this launch, for the
-/// first window to say so.
-static NOT_MOVED: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
 /// Plans them. Not before this copy is known to be the one that stays: it
 /// counts the launch against the last run (`restore::plan`) and takes the
 /// note of a panic to report (`crash::last_run_notice`), both only once.
@@ -328,7 +324,7 @@ fn plan_first_windows() -> FirstWindows {
         ahead: Vec::new(),
         little,
         asleep: plan.asleep,
-        notice: restore::Notice::new(crash, &plan, restored, NOT_MOVED.get().cloned()),
+        notice: restore::Notice::new(crash, &plan, restored),
     }
 }
 
@@ -637,19 +633,6 @@ fn quit_unless_downloading(cx: &mut App) {
 fn main() {
     crash::install();
 
-    // Before the log opens: opening it makes the new name's logs folder, and
-    // a folder is only moved to where nothing is yet. What the move has to
-    // say is logged once the log is open (`logging::early`). While the old
-    // app is running nothing has moved, and nothing of the new name's is
-    // made, the logs folder included, or it would be in the way next time.
-    match brand::move_folders_from_old_name() {
-        brand::Moved::Done => {}
-        brand::Moved::OldIsRunning => brand::ask_to_quit_the_old_app(),
-        brand::Moved::Failed(left) => {
-            NOT_MOVED.set(left).ok();
-        }
-    }
-
     logging::init();
     dev::warn_if_ignored();
     gpui_cef::perf::set_stall_warnings_enabled(crate::dev::hooks_allowed());
@@ -677,12 +660,6 @@ fn main() {
     // Only a signed release has a stable identity for the Keychain to
     // trust. See docs/release.md before changing who gets this.
     let use_keychain = option_env!("ORBIT_SIGNED_RELEASE").is_some();
-    if use_keychain {
-        // Before the engine looks for its key and, finding none, makes one.
-        if let Some(profile) = brand::profile_dir() {
-            keychain::bring_key_over(&profile);
-        }
-    }
 
     // 1. At the top of main: load CEF into the process. The real initialization
     //    happens inside run().

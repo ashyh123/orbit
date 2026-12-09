@@ -139,7 +139,7 @@ wrap_task! {
 /// Handle to an in-flight batch of pipelined CDP commands.
 ///
 /// Dropping this handle cancels interest in any unanswered commands via
-/// `Router::forget` and releases any held `InputGuard`.
+/// `Router::forget` and releases any held input guard.
 pub struct PendingPipeline<'a> {
     _input: Option<InputGuard<'a>>,
     router: Arc<Router>,

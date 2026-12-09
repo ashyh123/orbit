@@ -2,8 +2,7 @@
 //!
 //! Renders a transparent, borderless child `NSWindow` (`NSWindowAbove`) over
 //! the active page bounds with pure CoreAnimation sublayers:
-//! - pulsing border glow (`CAShapeLayer` + `CABasicAnimation`)
-//! - top-center floating intent pill (`CALayer` + `CATextLayer`)
+//! - subtle pulsing aurora border (`CAShapeLayer` + `CABasicAnimation`)
 //! - smooth ghost cursor (`CAShapeLayer` animated on `position`)
 //! - expanding click ripple (`CAShapeLayer`)
 //!
@@ -12,12 +11,17 @@
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    };
 
     use gpui::{Bounds, Pixels, Window};
     use objc2::{
         msg_send,
-        runtime::{AnyClass, AnyObject, Bool},
+        runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
+        sel,
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -115,21 +119,76 @@ mod macos {
         path
     }
 
+    const IVAR_CLICKS_PTR: &std::ffi::CStr = c"orbit_clicks_ptr";
+    const IVAR_SHIELDED: &std::ffi::CStr = c"orbit_shielded";
+
+    extern "C-unwind" fn shield_accepts_first_mouse(
+        _this: &AnyObject,
+        _sel: Sel,
+        _event: *mut AnyObject,
+    ) -> Bool {
+        Bool::YES
+    }
+
+    extern "C-unwind" fn shield_mouse_down(this: &AnyObject, _sel: Sel, _event: *mut AnyObject) {
+        unsafe {
+            if let Some(shielded_ivar) = this.class().instance_variable(IVAR_SHIELDED) {
+                if *shielded_ivar.load::<u8>(this) == 0 {
+                    return;
+                }
+            } else {
+                return;
+            }
+            if let Some(ptr_ivar) = this.class().instance_variable(IVAR_CLICKS_PTR) {
+                let raw = *ptr_ivar.load::<usize>(this);
+                if raw != 0 {
+                    let counter = &*(raw as *const AtomicU64);
+                    counter.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    fn shield_view_class() -> Option<&'static AnyClass> {
+        static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+        *CLASS.get_or_init(|| {
+            let mut builder =
+                ClassBuilder::new(c"OrbitOverlayShieldView", AnyClass::get(c"NSView")?)?;
+            builder.add_ivar::<usize>(IVAR_CLICKS_PTR);
+            builder.add_ivar::<u8>(IVAR_SHIELDED);
+            unsafe {
+                builder.add_method(
+                    sel!(mouseDown:),
+                    shield_mouse_down as extern "C-unwind" fn(_, _, _),
+                );
+                builder.add_method(
+                    sel!(rightMouseDown:),
+                    shield_mouse_down as extern "C-unwind" fn(_, _, _),
+                );
+                builder.add_method(
+                    sel!(acceptsFirstMouse:),
+                    shield_accepts_first_mouse as extern "C-unwind" fn(_, _, _) -> _,
+                );
+            }
+            Some(builder.register())
+        })
+    }
+
     /// Native transparent child `NSWindow` HUD drawn over an agent-controlled
     /// page using CoreAnimation layers.
     pub struct TakeOverOverlay {
         parent_window: *mut AnyObject,
         child_window: *mut AnyObject,
+        shield_view: *mut AnyObject,
         root_layer: *mut AnyObject,
         border_layer: *mut AnyObject,
-        pill_layer: *mut AnyObject,
-        intent_text_layer: *mut AnyObject,
         cursor_layer: *mut AnyObject,
         ripple_layer: *mut AnyObject,
         bounds_size: Cell<(f64, f64)>,
         visible: Cell<bool>,
         shielded: Cell<bool>,
-        last_intent: RefCell<(String, u32, bool)>,
+        shield_clicks: Arc<AtomicU64>,
+        last_intent: Cell<(u32, bool)>,
         detached: bool,
     }
 
@@ -153,8 +212,8 @@ mod macos {
                 let ns_color_cls = AnyClass::get(c"NSColor")?;
                 let ca_layer_cls = AnyClass::get(c"CALayer")?;
                 let ca_shape_cls = AnyClass::get(c"CAShapeLayer")?;
-                let ca_text_cls = AnyClass::get(c"CATextLayer")?;
                 let ca_anim_cls = AnyClass::get(c"CABasicAnimation")?;
+                let shield_cls = shield_view_class()?;
 
                 let _: *mut AnyObject = msg_send![parent_window, retain];
 
@@ -178,37 +237,47 @@ mod macos {
                 let _: () = msg_send![child_window, setReleasedWhenClosed: Bool::NO];
                 let _: () = msg_send![child_window, setIgnoresMouseEvents: Bool::YES];
 
-                let content_view: *mut AnyObject = msg_send![child_window, contentView];
-                if content_view.is_null() {
+                let shield_alloc: *mut AnyObject = msg_send![shield_cls, alloc];
+                let shield_view: *mut AnyObject =
+                    msg_send![shield_alloc, initWithFrame: NSRect::ZERO];
+                if shield_view.is_null() {
                     let _: () = msg_send![child_window, release];
                     let _: () = msg_send![parent_window, release];
                     return None;
                 }
-                let _: () = msg_send![content_view, setWantsLayer: Bool::YES];
-                let mut root_layer: *mut AnyObject = msg_send![content_view, layer];
+                let shield_clicks = Arc::new(AtomicU64::new(0));
+                if let Some(ptr_ivar) = (*shield_view).class().instance_variable(IVAR_CLICKS_PTR) {
+                    *ptr_ivar.load_mut::<usize>(&mut *shield_view) =
+                        Arc::as_ptr(&shield_clicks) as usize;
+                }
+                if let Some(shielded_ivar) = (*shield_view).class().instance_variable(IVAR_SHIELDED)
+                {
+                    *shielded_ivar.load_mut::<u8>(&mut *shield_view) = 0;
+                }
+                let _: () = msg_send![child_window, setContentView: shield_view];
+
+                let _: () = msg_send![shield_view, setWantsLayer: Bool::YES];
+                let mut root_layer: *mut AnyObject = msg_send![shield_view, layer];
                 if root_layer.is_null() {
                     let created: *mut AnyObject = msg_send![ca_layer_cls, layer];
-                    let _: () = msg_send![content_view, setLayer: created];
+                    let _: () = msg_send![shield_view, setLayer: created];
                     root_layer = created;
                 }
                 let _: *mut AnyObject = msg_send![root_layer, retain];
 
-                let scale: f64 = msg_send![parent_window, backingScaleFactor];
-                let scale = if scale > 0.0 { scale } else { 2.0 };
-
-                // 1. Border glow layer
+                // 1. Border glow layer (refined 1.5px aurora line)
                 let border_layer: *mut AnyObject = msg_send![ca_shape_cls, layer];
                 let _: *mut AnyObject = msg_send![border_layer, retain];
                 let accent = create_cg_color(0x3B82F6, 0.85);
                 let _: () = msg_send![border_layer, setFillColor: std::ptr::null_mut::<CGColor>()];
                 let _: () = msg_send![border_layer, setStrokeColor: accent];
-                let _: () = msg_send![border_layer, setLineWidth: 2.5f64];
+                let _: () = msg_send![border_layer, setLineWidth: 1.5f64];
                 let pulse_key = ns_string_owned("opacity");
                 let pulse: *mut AnyObject =
                     msg_send![ca_anim_cls, animationWithKeyPath: pulse_key.0];
                 if !pulse.is_null() {
-                    let from_val = ns_number_f64(0.45);
-                    let to_val = ns_number_f64(0.95);
+                    let from_val = ns_number_f64(0.38);
+                    let to_val = ns_number_f64(0.82);
                     let _: () = msg_send![pulse, setFromValue: from_val];
                     let _: () = msg_send![pulse, setToValue: to_val];
                     let _: () = msg_send![pulse, setDuration: 1.6f64];
@@ -219,35 +288,9 @@ mod macos {
                 }
                 let _: () = msg_send![root_layer, addSublayer: border_layer];
 
-                // 2. Floating intent pill (top-center)
-                let pill_layer: *mut AnyObject = msg_send![ca_layer_cls, layer];
-                let _: *mut AnyObject = msg_send![pill_layer, retain];
-                let pill_bg = CGColorCreateSRGB(0.08, 0.09, 0.12, 0.86);
-                let _: () = msg_send![pill_layer, setBackgroundColor: pill_bg];
-                let _: () = msg_send![pill_layer, setCornerRadius: 12.0f64];
-                let _: () = msg_send![pill_layer, setBorderWidth: 1.0f64];
-                let _: () = msg_send![pill_layer, setBorderColor: accent];
-                let _: () = msg_send![pill_layer, setHidden: Bool::YES];
-                CGColorRelease(pill_bg);
-
-                let intent_text_layer: *mut AnyObject = msg_send![ca_text_cls, layer];
-                let _: *mut AnyObject = msg_send![intent_text_layer, retain];
                 let white = CGColorCreateSRGB(1.0, 1.0, 1.0, 0.96);
-                let _: () = msg_send![intent_text_layer, setForegroundColor: white];
-                let _: () = msg_send![intent_text_layer, setFontSize: 12.0f64];
-                let _: () = msg_send![intent_text_layer, setContentsScale: scale];
-                let align_center = ns_string_owned("center");
-                let trunc_end = ns_string_owned("end");
-                if !align_center.0.is_null() {
-                    let _: () = msg_send![intent_text_layer, setAlignmentMode: align_center.0];
-                }
-                if !trunc_end.0.is_null() {
-                    let _: () = msg_send![intent_text_layer, setTruncationMode: trunc_end.0];
-                }
-                let _: () = msg_send![pill_layer, addSublayer: intent_text_layer];
-                let _: () = msg_send![root_layer, addSublayer: pill_layer];
 
-                // 3. Ghost cursor layer
+                // 2. Ghost cursor layer
                 let cursor_layer: *mut AnyObject = msg_send![ca_shape_cls, layer];
                 let _: *mut AnyObject = msg_send![cursor_layer, retain];
                 let cursor_path = create_cursor_path();
@@ -260,7 +303,7 @@ mod macos {
                 let _: () = msg_send![cursor_layer, setHidden: Bool::YES];
                 CGPathRelease(cursor_path);
 
-                // 4. Click ripple layer
+                // 3. Click ripple layer
                 let ripple_layer: *mut AnyObject = msg_send![ca_shape_cls, layer];
                 let _: *mut AnyObject = msg_send![ripple_layer, retain];
                 let ripple_path = create_ripple_path();
@@ -285,16 +328,16 @@ mod macos {
                 Some(Self {
                     parent_window,
                     child_window,
+                    shield_view,
                     root_layer,
                     border_layer,
-                    pill_layer,
-                    intent_text_layer,
                     cursor_layer,
                     ripple_layer,
                     bounds_size: Cell::new((0.0, 0.0)),
                     visible: Cell::new(false),
                     shielded: Cell::new(false),
-                    last_intent: RefCell::new((String::new(), 0x3B82F6, false)),
+                    shield_clicks,
+                    last_intent: Cell::new((0x3B82F6, false)),
                     detached: false,
                 })
             }
@@ -333,29 +376,9 @@ mod macos {
                             create_border_path(screen_rect.size.width, screen_rect.size.height);
                         let _: () = msg_send![self.border_layer, setPath: path];
                         CGPathRelease(path);
-                        self.layout_pill(screen_rect.size.width, screen_rect.size.height);
                     });
                 }
             }
-        }
-
-        unsafe fn layout_pill(&self, width: f64, height: f64) {
-            let is_hidden: Bool = msg_send![self.pill_layer, isHidden];
-            if is_hidden.as_bool() || width < 120.0 || height < 60.0 {
-                return;
-            }
-            let text_len = self.last_intent.borrow().0.chars().count();
-            let pill_w = ((text_len as f64 * 7.2) + 28.0).clamp(110.0, (width - 32.0).max(110.0));
-            let pill_h = 26.0;
-            let pill_x = ((width - pill_w) * 0.5).max(8.0);
-            let pill_y = (height - pill_h - 10.0).max(8.0);
-            let pill_frame = NSRect::new(NSPoint::new(pill_x, pill_y), NSSize::new(pill_w, pill_h));
-            let _: () = msg_send![self.pill_layer, setFrame: pill_frame];
-            let text_frame = NSRect::new(
-                NSPoint::new(10.0, 4.0),
-                NSSize::new((pill_w - 20.0).max(20.0), 17.0),
-            );
-            let _: () = msg_send![self.intent_text_layer, setFrame: text_frame];
         }
 
         /// Shows or hides the overlay child window.
@@ -392,55 +415,43 @@ mod macos {
             }
             self.shielded.set(shielded);
             unsafe {
+                if let Some(shielded_ivar) =
+                    (*self.shield_view).class().instance_variable(IVAR_SHIELDED)
+                {
+                    *shielded_ivar.load_mut::<u8>(&mut *self.shield_view) =
+                        if shielded { 1 } else { 0 };
+                }
                 let _: () =
                     msg_send![self.child_window, setIgnoresMouseEvents: Bool::new(!shielded)];
             }
         }
 
-        /// Updates the floating intent pill text, accent color, and paused state.
-        pub fn set_intent(&self, text: &str, accent_rgb: u32, paused: bool) {
+        /// Returns and resets the number of user clicks intercepted while the input
+        /// shield was active.
+        pub fn take_shield_clicks(&self) -> u64 {
+            self.shield_clicks.swap(0, Ordering::AcqRel)
+        }
+
+        /// Updates the overlay accent color and paused state.
+        pub fn set_intent(&self, _text: &str, accent_rgb: u32, paused: bool) {
             if self.detached {
                 return;
             }
-            let trimmed = text.trim();
-            let display = if paused && trimmed.is_empty() {
-                "Paused — Waiting for you".to_string()
-            } else if paused {
-                format!("Paused — {trimmed}")
-            } else {
-                trimmed.to_string()
-            };
-            {
-                let mut prev = self.last_intent.borrow_mut();
-                if prev.0 == display && prev.1 == accent_rgb && prev.2 == paused {
-                    return;
-                }
-                *prev = (display.clone(), accent_rgb, paused);
+            if self.last_intent.get() == (accent_rgb, paused) {
+                return;
             }
+            self.last_intent.set((accent_rgb, paused));
             unsafe {
                 with_disabled_actions(|| {
                     let effective_rgb = if paused { 0xF59E0B } else { accent_rgb };
                     let accent = create_cg_color(effective_rgb, 0.9);
                     let _: () = msg_send![self.border_layer, setStrokeColor: accent];
-                    let _: () = msg_send![self.pill_layer, setBorderColor: accent];
                     let _: () = msg_send![self.cursor_layer, setFillColor: accent];
                     let _: () = msg_send![self.ripple_layer, setStrokeColor: accent];
                     CGColorRelease(accent);
 
                     if paused {
                         let _: () = msg_send![self.cursor_layer, setHidden: Bool::YES];
-                    }
-
-                    if display.is_empty() {
-                        let _: () = msg_send![self.pill_layer, setHidden: Bool::YES];
-                    } else {
-                        let ns_text = ns_string_owned(&display);
-                        if !ns_text.0.is_null() {
-                            let _: () = msg_send![self.intent_text_layer, setString: ns_text.0];
-                        }
-                        let _: () = msg_send![self.pill_layer, setHidden: Bool::NO];
-                        let (w, h) = self.bounds_size.get();
-                        self.layout_pill(w, h);
                     }
                 });
             }
@@ -522,7 +533,21 @@ mod macos {
             }
             self.detached = true;
             self.visible.set(false);
+            self.shielded.set(false);
             unsafe {
+                // Clear raw counter pointer and shield flag BEFORE releasing or dropping
+                // `shield_clicks` so an AppKit event can never dereference a dangling pointer.
+                if let Some(ptr_ivar) = (*self.shield_view)
+                    .class()
+                    .instance_variable(IVAR_CLICKS_PTR)
+                {
+                    *ptr_ivar.load_mut::<usize>(&mut *self.shield_view) = 0;
+                }
+                if let Some(shielded_ivar) =
+                    (*self.shield_view).class().instance_variable(IVAR_SHIELDED)
+                {
+                    *shielded_ivar.load_mut::<u8>(&mut *self.shield_view) = 0;
+                }
                 let _: () = msg_send![self.parent_window, removeChildWindow: self.child_window];
                 let _: () =
                     msg_send![self.child_window, orderOut: std::ptr::null_mut::<AnyObject>()];
@@ -531,10 +556,9 @@ mod macos {
                 let _: () = msg_send![self.cursor_layer, removeAllAnimations];
                 let _: () = msg_send![self.ripple_layer, release];
                 let _: () = msg_send![self.cursor_layer, release];
-                let _: () = msg_send![self.intent_text_layer, release];
-                let _: () = msg_send![self.pill_layer, release];
                 let _: () = msg_send![self.border_layer, release];
                 let _: () = msg_send![self.root_layer, release];
+                let _: () = msg_send![self.shield_view, release];
                 let _: () = msg_send![self.child_window, release];
                 let _: () = msg_send![self.parent_window, release];
             }
@@ -587,6 +611,62 @@ mod macos {
             assert!((g - 128.0 / 255.0).abs() < 1e-6);
             assert!((b - 0.0).abs() < 1e-6);
         }
+
+        #[test]
+        fn shield_clicks_atomic_take_and_reset() {
+            let counter = Arc::new(AtomicU64::new(0));
+            assert_eq!(counter.swap(0, Ordering::AcqRel), 0);
+
+            counter.fetch_add(1, Ordering::Release);
+            counter.fetch_add(1, Ordering::Release);
+            assert_eq!(counter.swap(0, Ordering::AcqRel), 2);
+            assert_eq!(counter.swap(0, Ordering::AcqRel), 0);
+
+            counter.fetch_add(3, Ordering::Release);
+            assert_eq!(counter.swap(0, Ordering::AcqRel), 3);
+            assert_eq!(counter.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn shield_view_class_records_clicks_only_when_shielded() {
+            let cls = shield_view_class().expect("OrbitOverlayShieldView class registers");
+            let counter = Arc::new(AtomicU64::new(0));
+            unsafe {
+                let alloc: *mut AnyObject = msg_send![cls, alloc];
+                let view: *mut AnyObject = msg_send![alloc, initWithFrame: NSRect::ZERO];
+                assert!(!view.is_null());
+
+                if let Some(ptr_ivar) = (*view).class().instance_variable(IVAR_CLICKS_PTR) {
+                    *ptr_ivar.load_mut::<usize>(&mut *view) = Arc::as_ptr(&counter) as usize;
+                }
+                if let Some(shielded_ivar) = (*view).class().instance_variable(IVAR_SHIELDED) {
+                    *shielded_ivar.load_mut::<u8>(&mut *view) = 0;
+                }
+
+                // Unshielded: clicks must be ignored.
+                let _: () = msg_send![view, mouseDown: std::ptr::null_mut::<AnyObject>()];
+                let _: () = msg_send![view, rightMouseDown: std::ptr::null_mut::<AnyObject>()];
+                assert_eq!(counter.swap(0, Ordering::AcqRel), 0);
+
+                // Shielded: left and right mouseDown increment the counter.
+                if let Some(shielded_ivar) = (*view).class().instance_variable(IVAR_SHIELDED) {
+                    *shielded_ivar.load_mut::<u8>(&mut *view) = 1;
+                }
+                let _: () = msg_send![view, mouseDown: std::ptr::null_mut::<AnyObject>()];
+                let _: () = msg_send![view, rightMouseDown: std::ptr::null_mut::<AnyObject>()];
+                assert_eq!(counter.swap(0, Ordering::AcqRel), 2);
+                assert_eq!(counter.swap(0, Ordering::AcqRel), 0);
+
+                // Cleared pointer (simulating detach): clicks must not touch counter.
+                if let Some(ptr_ivar) = (*view).class().instance_variable(IVAR_CLICKS_PTR) {
+                    *ptr_ivar.load_mut::<usize>(&mut *view) = 0;
+                }
+                let _: () = msg_send![view, mouseDown: std::ptr::null_mut::<AnyObject>()];
+                assert_eq!(counter.load(Ordering::Acquire), 0);
+
+                let _: () = msg_send![view, release];
+            }
+        }
     }
 }
 
@@ -612,6 +692,11 @@ mod stub {
         pub fn set_visible(&self, _visible: bool) {}
 
         pub fn set_input_shield(&self, _shielded: bool) {}
+
+        /// No shield, so never any clicks on it.
+        pub fn take_shield_clicks(&self) -> u64 {
+            0
+        }
 
         pub fn set_intent(&self, _text: &str, _accent_rgb: u32, _paused: bool) {}
 
