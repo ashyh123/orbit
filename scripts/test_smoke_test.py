@@ -233,6 +233,60 @@ class HarnessCommonTests(unittest.TestCase):
                     timeout=10,
                 )
 
+    def test_isolated_home_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / "h"
+            with unittest.mock.patch.object(_harness_common.sys, "platform", "darwin"):
+                self.assertEqual(_harness_common.isolated_home_env(home), {"HOME": str(home)})
+
+            with unittest.mock.patch.object(_harness_common.sys, "platform", "linux"):
+                self.assertEqual(
+                    _harness_common.isolated_home_env(home),
+                    {
+                        "HOME": str(home),
+                        "XDG_DATA_HOME": str(home / ".local" / "share"),
+                        "XDG_STATE_HOME": str(home / ".local" / "state"),
+                    },
+                )
+
+            with unittest.mock.patch.object(_harness_common.sys, "platform", "win32"):
+                env = _harness_common.isolated_home_env(home)
+                self.assertEqual(
+                    env,
+                    {
+                        "HOME": str(home),
+                        "USERPROFILE": str(home),
+                        "LOCALAPPDATA": str(home / "AppData" / "Local"),
+                        "APPDATA": str(home / "AppData" / "Roaming"),
+                    },
+                )
+                self.assertTrue((home / "AppData" / "Local").is_dir())
+                self.assertTrue((home / "AppData" / "Roaming").is_dir())
+
+    def test_pipe_name_for_path(self) -> None:
+        # Known FNV-1a 64-bit hash of b"C:\\temp\\cli.sock":
+        # verified against crates/orbit-agent/src/socket.rs::pipe_name_for_path
+        pipe = _harness_common.pipe_name_for_path(r"C:\temp\cli.sock")
+        self.assertTrue(pipe.startswith(r"\\.\pipe\sedna-cli-"), pipe)
+        self.assertRegex(pipe, r"^\\\\\.\\pipe\\sedna-cli-[0-9a-f]{16}$")
+
+        # Empty string falls back to "pipe" and FNV-1a offset basis 0xcbf29ce484222325
+        self.assertEqual(
+            _harness_common.pipe_name_for_path(""),
+            r"\\.\pipe\sedna-pipe-cbf29ce484222325",
+        )
+
+        # Dotfile keeps leading dot (sanitized to '-') and stem truncation at 32 chars
+        dot_pipe = _harness_common.pipe_name_for_path("/tmp/.hidden")
+        self.assertTrue(dot_pipe.startswith(r"\\.\pipe\sedna--hidden-"), dot_pipe)
+
+        long_name = "a" * 40 + ".sock"
+        long_pipe = _harness_common.pipe_name_for_path(f"/tmp/{long_name}")
+        self.assertTrue(long_pipe.startswith(rf"\\.\pipe\sedna-{'a' * 32}-"), long_pipe)
+
+        special_pipe = _harness_common.pipe_name_for_path(r"C:\dir\my cli@1.sock")
+        self.assertTrue(special_pipe.startswith(r"\\.\pipe\sedna-my-cli-1-"), special_pipe)
+
 
 if __name__ == "__main__":
     unittest.main()

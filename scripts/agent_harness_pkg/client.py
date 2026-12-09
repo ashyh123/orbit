@@ -22,6 +22,7 @@ from _harness_common import (  # noqa: E402
     PROXY_ENV_VARS,
     clean_proxy_env,
     end_process_group,
+    isolated_home_env,
     new_session_kwargs,
     poll_until,
 )
@@ -375,7 +376,7 @@ class OrbitAppRunner:
         base_env = clean_proxy_env()
         self.env = dict(
             base_env,
-            HOME=str(self.home),
+            **isolated_home_env(self.home),
             ORBIT_DEV_BACKGROUND="1",
             ORBIT_DEV_AGENT_SOCKET=str(self.sock_path),
             ORBIT_DEV_CLI_SOCKET=str(self.cli_sock_path),
@@ -432,7 +433,7 @@ class OrbitAppRunner:
     def cli_env(self) -> dict[str, str]:
         return dict(
             clean_proxy_env(),
-            HOME=str(self.home),
+            **isolated_home_env(self.home),
             ORBIT_DEV_AGENT_SOCKET=str(self.sock_path),
             ORBIT_DEV_CLI_SOCKET=str(self.cli_sock_path),
         )

@@ -8,6 +8,8 @@ termination, bounded polling, and macOS screen-lock detection per
 from __future__ import annotations
 
 import os
+import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -108,6 +110,46 @@ def poll_until(
             return last_val
         time.sleep(interval)
     raise error_cls(f"Timed out waiting for {label} (last={last_val!r})")
+
+
+def isolated_home_env(home: pathlib.Path) -> dict[str, str]:
+    """Return environment variables isolating user profile/config dirs under `home`."""
+    env: dict[str, str] = {"HOME": str(home)}
+    if sys.platform == "win32":
+        local_app_data = home / "AppData" / "Local"
+        roaming_app_data = home / "AppData" / "Roaming"
+        local_app_data.mkdir(parents=True, exist_ok=True)
+        roaming_app_data.mkdir(parents=True, exist_ok=True)
+        env["USERPROFILE"] = str(home)
+        env["LOCALAPPDATA"] = str(local_app_data)
+        env["APPDATA"] = str(roaming_app_data)
+    elif sys.platform.startswith("linux"):
+        env["XDG_DATA_HOME"] = str(home / ".local" / "share")
+        env["XDG_STATE_HOME"] = str(home / ".local" / "state")
+    return env
+
+
+def pipe_name_for_path(path: pathlib.Path | str) -> str:
+    """Compute the deterministic Windows Named Pipe name for a socket `path`.
+
+    Mirrors `crates/orbit-agent/src/socket.rs::pipe_name_for_path` and
+    `crates/orbit-agent/src/protocol.rs::fnv1a64`.
+    """
+    raw = str(path)
+    file_name = next((part for part in reversed(re.split(r"[/\\]", raw)) if part), "pipe")
+    if "." in file_name:
+        prefix, _ = file_name.rsplit(".", 1)
+        stem = prefix or file_name
+    else:
+        stem = file_name
+    sanitized = "".join(
+        c if (c.isascii() and (c.isalnum() or c in "-_")) else "-" for c in stem[:32]
+    ) or "pipe"
+    h = 0xCBF29CE484222325
+    for byte in raw.encode("utf-8"):
+        h ^= byte
+        h = (h * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return rf"\\.\pipe\sedna-{sanitized}-{h:016x}"
 
 
 def screen_is_locked() -> bool:

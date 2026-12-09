@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import ctypes
 import datetime
 import json
 import os
@@ -33,7 +34,7 @@ _SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent.parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from _harness_common import screen_is_locked  # noqa: E402
+from _harness_common import pipe_name_for_path, screen_is_locked  # noqa: E402
 from agent_fixtures import FixtureServer  # noqa: E402
 
 from .client import (
@@ -107,17 +108,42 @@ class CliError(Exception):
 
 
 class CliClient:
-    """Newline-delimited JSON client for Orbit's `cli.sock` (`AF_UNIX`)."""
+    """Newline-delimited JSON client for Orbit's `cli.sock` (`AF_UNIX` or Windows Named Pipe)."""
 
     def __init__(self, sock_path: pathlib.Path | str, timeout: float = 10.0) -> None:
         self._sock_path = str(sock_path)
         self._timeout = timeout
         self._sock: socket.socket | None = None
         self._rfile: Any = None
+        self._pipe: Any = None
         self._next_id = 1
         self._lock = threading.Lock()
 
     def connect(self) -> "CliClient":
+        if sys.platform == "win32":
+            pipe_name = pipe_name_for_path(self._sock_path)
+            deadline = time.monotonic() + self._timeout
+            error_file_not_found = 2
+            error_pipe_busy = 231
+            kernel32 = ctypes.windll.kernel32
+            while True:
+                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                if kernel32.WaitNamedPipeW(pipe_name, remaining_ms):
+                    try:
+                        self._pipe = open(pipe_name, "r+b", buffering=0)
+                        return self
+                    except OSError as exc:
+                        winerr = getattr(exc, "winerror", None)
+                        if winerr in (error_file_not_found, error_pipe_busy) and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                            continue
+                        raise
+                err = kernel32.GetLastError()
+                if err in (error_file_not_found, error_pipe_busy) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    continue
+                raise ctypes.WinError(err)
+
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(self._timeout)
         try:
@@ -130,7 +156,7 @@ class CliClient:
         return self
 
     def close(self) -> None:
-        for attr in ("_rfile", "_sock"):
+        for attr in ("_pipe", "_rfile", "_sock"):
             handle = getattr(self, attr)
             if handle is not None:
                 try:
@@ -152,21 +178,30 @@ class CliClient:
         timeout: float | None = None,
     ) -> Any:
         with self._lock:
-            if self._sock is None or self._rfile is None:
+            if self._pipe is None and (self._sock is None or self._rfile is None):
                 raise HarnessError("CliClient not connected")
             req_id = self._next_id
             self._next_id += 1
             payload = {"id": req_id, "method": method, "params": params if params is not None else {}}
             wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-            prev_timeout = self._sock.gettimeout()
-            if timeout is not None:
-                self._sock.settimeout(timeout)
-            try:
-                self._sock.sendall(wire)
-                raw = self._rfile.readline()
-            finally:
+            if self._pipe is not None:
+                view = memoryview(wire)
+                written = 0
+                while written < len(wire):
+                    written += self._pipe.write(view[written:])
+                self._pipe.flush()
+                raw = self._pipe.readline()
+            else:
+                assert self._sock is not None and self._rfile is not None
+                prev_timeout = self._sock.gettimeout()
                 if timeout is not None:
-                    self._sock.settimeout(prev_timeout)
+                    self._sock.settimeout(timeout)
+                try:
+                    self._sock.sendall(wire)
+                    raw = self._rfile.readline()
+                finally:
+                    if timeout is not None:
+                        self._sock.settimeout(prev_timeout)
 
         if not raw:
             raise HarnessError(f"cli.sock closed before answering {method}")

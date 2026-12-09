@@ -71,6 +71,7 @@ from _harness_common import (  # noqa: E402
     PROXY_ENV_VARS as _PROXY_ENV_VARS,
     clean_proxy_env,
     end_process_group,
+    isolated_home_env,
     new_session_kwargs,
     screen_is_locked,
 )
@@ -2168,7 +2169,7 @@ class App:
         base_env = clean_proxy_env()
         self.environment = dict(
             base_env,
-            HOME=str(home),
+            **isolated_home_env(home),
             ORBIT_DEV_BACKGROUND="1",
             # What `command` sends is only taken with this.
             ORBIT_DEV_COMMANDS="1",
