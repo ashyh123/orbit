@@ -472,7 +472,6 @@ mod imp {
     #[derive(Debug)]
     pub struct Stream {
         handle: OwnedHandle,
-        overlapped: bool,
     }
 
     impl Stream {
@@ -497,7 +496,6 @@ mod imp {
             }
             Ok(Self {
                 handle: OwnedHandle(dup),
-                overlapped: self.overlapped,
             })
         }
 
@@ -521,55 +519,32 @@ mod imp {
             }
             let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
             let mut read = 0u32;
-            if self.overlapped {
-                // SAFETY: manual-reset event for one overlapped ReadFile call.
-                let ev =
-                    OwnedHandle(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
-                if ev.0.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: zeroed OVERLAPPED with valid event handle.
-                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-                ov.hEvent = ev.0;
-                // SAFETY: `buf` is valid for `len` bytes and `ov` lives through `GetOverlappedResult`.
-                let ok =
-                    unsafe { ReadFile(self.handle.0, buf.as_mut_ptr(), len, &mut read, &mut ov) };
-                if ok != 0 {
+            // SAFETY: manual-reset event for one overlapped ReadFile call.
+            let ev = OwnedHandle(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+            if ev.0.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: zeroed OVERLAPPED with valid event handle.
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = ev.0;
+            // SAFETY: `buf` is valid for `len` bytes and `ov` lives through `GetOverlappedResult`.
+            let ok = unsafe { ReadFile(self.handle.0, buf.as_mut_ptr(), len, &mut read, &mut ov) };
+            if ok != 0 {
+                return Ok(read as usize);
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                // SAFETY: waits for `ov` to complete while `buf` and `ov` are still alive.
+                let done = unsafe { GetOverlappedResult(self.handle.0, &ov, &mut read, 1) };
+                if done != 0 {
                     return Ok(read as usize);
                 }
                 let err = unsafe { GetLastError() };
-                if err == ERROR_IO_PENDING {
-                    // SAFETY: waits for `ov` to complete while `buf` and `ov` are still alive.
-                    let done = unsafe { GetOverlappedResult(self.handle.0, &ov, &mut read, 1) };
-                    if done != 0 {
-                        return Ok(read as usize);
-                    }
-                    let err = unsafe { GetLastError() };
-                    if is_pipe_eof(err) {
-                        return Ok(0);
-                    }
-                    return Err(io::Error::from_raw_os_error(err as i32));
-                }
                 if is_pipe_eof(err) {
                     return Ok(0);
                 }
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
-
-            // SAFETY: synchronous ReadFile into `buf`.
-            let ok = unsafe {
-                ReadFile(
-                    self.handle.0,
-                    buf.as_mut_ptr(),
-                    len,
-                    &mut read,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok != 0 {
-                return Ok(read as usize);
-            }
-            let err = unsafe { GetLastError() };
             if is_pipe_eof(err) {
                 return Ok(0);
             }
@@ -582,45 +557,26 @@ mod imp {
             }
             let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
             let mut written = 0u32;
-            if self.overlapped {
-                // SAFETY: manual-reset event for one overlapped WriteFile call.
-                let ev =
-                    OwnedHandle(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
-                if ev.0.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: zeroed OVERLAPPED with valid event handle.
-                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-                ov.hEvent = ev.0;
-                // SAFETY: `buf` is valid for `len` bytes and `ov` lives through `GetOverlappedResult`.
-                let ok =
-                    unsafe { WriteFile(self.handle.0, buf.as_ptr(), len, &mut written, &mut ov) };
-                if ok != 0 {
-                    return Ok(written as usize);
-                }
-                let err = unsafe { GetLastError() };
-                if err == ERROR_IO_PENDING {
-                    // SAFETY: waits for `ov` to complete while `buf` and `ov` are still alive.
-                    let done = unsafe { GetOverlappedResult(self.handle.0, &ov, &mut written, 1) };
-                    if done != 0 {
-                        return Ok(written as usize);
-                    }
-                }
+            // SAFETY: manual-reset event for one overlapped WriteFile call.
+            let ev = OwnedHandle(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+            if ev.0.is_null() {
                 return Err(io::Error::last_os_error());
             }
-
-            // SAFETY: synchronous WriteFile from `buf`.
-            let ok = unsafe {
-                WriteFile(
-                    self.handle.0,
-                    buf.as_ptr(),
-                    len,
-                    &mut written,
-                    std::ptr::null_mut(),
-                )
-            };
+            // SAFETY: zeroed OVERLAPPED with valid event handle.
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = ev.0;
+            // SAFETY: `buf` is valid for `len` bytes and `ov` lives through `GetOverlappedResult`.
+            let ok = unsafe { WriteFile(self.handle.0, buf.as_ptr(), len, &mut written, &mut ov) };
             if ok != 0 {
                 return Ok(written as usize);
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                // SAFETY: waits for `ov` to complete while `buf` and `ov` are still alive.
+                let done = unsafe { GetOverlappedResult(self.handle.0, &ov, &mut written, 1) };
+                if done != 0 {
+                    return Ok(written as usize);
+                }
             }
             Err(io::Error::last_os_error())
         }
@@ -808,10 +764,7 @@ mod imp {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = Some(next);
 
-            Ok(Some(Stream {
-                handle,
-                overlapped: true,
-            }))
+            Ok(Some(Stream { handle }))
         }
     }
 
@@ -848,7 +801,8 @@ mod imp {
     pub fn connect(path: &Path) -> io::Result<Stream> {
         let pipe_name = to_wide(&pipe_name_for_path(path));
         for _ in 0..10 {
-            // SAFETY: `pipe_name` is NUL-terminated UTF-16.
+            // SAFETY: `pipe_name` is NUL-terminated UTF-16. Open with `FILE_FLAG_OVERLAPPED`
+            // so concurrent reader/writer threads on cloned handles do not serialize and deadlock.
             let handle = unsafe {
                 CreateFileW(
                     pipe_name.as_ptr(),
@@ -856,14 +810,13 @@ mod imp {
                     0,
                     std::ptr::null(),
                     OPEN_EXISTING,
-                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     std::ptr::null_mut(),
                 )
             };
             if handle != INVALID_HANDLE_VALUE {
                 return Ok(Stream {
                     handle: OwnedHandle(handle),
-                    overlapped: false,
                 });
             }
             let err = unsafe { GetLastError() };
