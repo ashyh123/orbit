@@ -389,7 +389,10 @@ mod imp {
         net::Shutdown,
         os::windows::ffi::OsStrExt,
         path::Path,
-        sync::{Arc, Mutex},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
         time::Duration,
     };
 
@@ -472,9 +475,24 @@ mod imp {
     #[derive(Debug)]
     pub struct Stream {
         handle: OwnedHandle,
+        closed: Arc<AtomicBool>,
+        shutdown_event: Arc<OwnedHandle>,
     }
 
     impl Stream {
+        fn from_handle(handle: OwnedHandle) -> io::Result<Self> {
+            // SAFETY: manual-reset Win32 event initially unsignalled.
+            let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if ev.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                handle,
+                closed: Arc::new(AtomicBool::new(false)),
+                shutdown_event: Arc::new(OwnedHandle(ev)),
+            })
+        }
+
         /// Creates a new independently owned handle to the underlying Named Pipe.
         pub fn try_clone(&self) -> io::Result<Self> {
             let mut dup: HANDLE = std::ptr::null_mut();
@@ -496,13 +514,18 @@ mod imp {
             }
             Ok(Self {
                 handle: OwnedHandle(dup),
+                closed: Arc::clone(&self.closed),
+                shutdown_event: Arc::clone(&self.shutdown_event),
             })
         }
 
-        /// Cancels pending I/O on this handle.
+        /// Marks the stream closed and wakes/cancels any pending or future I/O.
         pub fn shutdown(&self, _how: Shutdown) -> io::Result<()> {
-            // SAFETY: cancels any pending synchronous or overlapped I/O on `self.handle.0`.
+            self.closed.store(true, Ordering::SeqCst);
+            // SAFETY: `self.shutdown_event.0` is a valid manual-reset Win32 event and
+            // `CancelIoEx` cancels any pending I/O on `self.handle.0`.
             unsafe {
+                SetEvent(self.shutdown_event.0);
                 CancelIoEx(self.handle.0, std::ptr::null());
             }
             Ok(())
@@ -514,7 +537,7 @@ mod imp {
         }
 
         fn read_impl(&self, buf: &mut [u8]) -> io::Result<usize> {
-            if buf.is_empty() {
+            if buf.is_empty() || self.closed.load(Ordering::SeqCst) {
                 return Ok(0);
             }
             let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
@@ -534,16 +557,29 @@ mod imp {
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_IO_PENDING {
-                // SAFETY: waits for `ov` to complete while `buf` and `ov` are still alive.
-                let done = unsafe { GetOverlappedResult(self.handle.0, &ov, &mut read, 1) };
-                if done != 0 {
-                    return Ok(read as usize);
-                }
-                let err = unsafe { GetLastError() };
-                if is_pipe_eof(err) {
+                let handles = [self.shutdown_event.0, ev.0];
+                // SAFETY: both handles are valid Win32 event handles.
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    // SAFETY: cancel pending ReadFile and wait for completion before `buf`/`ov` drop.
+                    unsafe {
+                        CancelIoEx(self.handle.0, &ov);
+                        let _ = GetOverlappedResult(self.handle.0, &ov, &mut read, 1);
+                    }
                     return Ok(0);
+                } else if wait == WAIT_OBJECT_0 + 1 {
+                    // SAFETY: `ov` completed; query transferred byte count without waiting.
+                    let done = unsafe { GetOverlappedResult(self.handle.0, &ov, &mut read, 0) };
+                    if done != 0 {
+                        return Ok(read as usize);
+                    }
+                    let err = unsafe { GetLastError() };
+                    if is_pipe_eof(err) {
+                        return Ok(0);
+                    }
+                    return Err(io::Error::from_raw_os_error(err as i32));
                 }
-                return Err(io::Error::from_raw_os_error(err as i32));
+                return Err(io::Error::last_os_error());
             }
             if is_pipe_eof(err) {
                 return Ok(0);
@@ -764,7 +800,7 @@ mod imp {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = Some(next);
 
-            Ok(Some(Stream { handle }))
+            Ok(Some(Stream::from_handle(handle)?))
         }
     }
 
@@ -815,9 +851,7 @@ mod imp {
                 )
             };
             if handle != INVALID_HANDLE_VALUE {
-                return Ok(Stream {
-                    handle: OwnedHandle(handle),
-                });
+                return Stream::from_handle(OwnedHandle(handle));
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_PIPE_BUSY {
