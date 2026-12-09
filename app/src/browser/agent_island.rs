@@ -77,16 +77,38 @@ impl AgentIslandMode {
     }
 }
 
+pub(super) fn island_suppressed_by_flags(
+    opening: bool,
+    onboarding: bool,
+    spaces_overview: bool,
+    overview_opening: bool,
+    space_switch_active: bool,
+    sideways_swipe_active: bool,
+    swipe_release_active: bool,
+) -> bool {
+    opening
+        || onboarding
+        || spaces_overview
+        || overview_opening
+        || space_switch_active
+        || sideways_swipe_active
+        || swipe_release_active
+}
+
 pub(super) fn should_show_agent_island(browser: &BrowserWindow) -> bool {
-    browser.any_pending_approval().is_some() || browser.active_space_agent().is_some()
+    island_mode_for_browser(browser).is_some()
 }
 
 fn island_mode_for_browser(browser: &BrowserWindow) -> Option<AgentIslandMode> {
-    if browser.any_pending_approval().is_some() {
-        return Some(AgentIslandMode::Confirming);
+    if browser.is_agent_island_suppressed() {
+        return None;
     }
     let agent = browser.active_space_agent()?;
-    Some(AgentIslandMode::from_state(agent.state, agent.needs_user))
+    if agent.pending_approval.is_some() {
+        Some(AgentIslandMode::Confirming)
+    } else {
+        Some(AgentIslandMode::from_state(agent.state, agent.needs_user))
+    }
 }
 
 pub(super) struct AgentIslandWindow {
@@ -94,6 +116,7 @@ pub(super) struct AgentIslandWindow {
     browser_window: WindowHandle<BrowserWindow>,
     parent_ref: ParentWindowRef,
     last_mode: Option<AgentIslandMode>,
+    last_synced_state: Option<(bool, Option<AgentIslandMode>, f64, f64, f64, f64)>,
     nudge_until: Option<Instant>,
     nudge_seq: u64,
     _observe: Subscription,
@@ -124,6 +147,7 @@ impl AgentIslandWindow {
             browser_window,
             parent_ref,
             last_mode: None,
+            last_synced_state: None,
             nudge_until: None,
             nudge_seq: 0,
             _observe: observe,
@@ -199,8 +223,9 @@ impl AgentIslandWindow {
         let browser = self.browser.upgrade()?;
         let guard = browser.read(cx);
         guard
-            .any_pending_approval()
-            .map(|pending| pending.summary.clone())
+            .active_space_agent()
+            .and_then(|a| a.pending_approval.as_ref())
+            .map(|p| p.summary.clone())
     }
 }
 
@@ -501,6 +526,18 @@ fn wave_bar(id: &'static str, max_height: f32, color: u32, phase_offset: f32) ->
 }
 
 impl BrowserWindow {
+    pub(super) fn is_agent_island_suppressed(&self) -> bool {
+        island_suppressed_by_flags(
+            self.opening,
+            self.onboarding,
+            self.spaces_overview,
+            self.overview_opening,
+            self.space_switch.is_some(),
+            matches!(self.swipe, Some(super::Swipe::Sideways(_))),
+            self.swipe_release.is_some(),
+        )
+    }
+
     /// Synchronizes the top-center Liquid Glass Dynamic Island child window
     /// with the active Space's agent control state and `self.page_area()`.
     pub(super) fn sync_agent_island(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -511,16 +548,38 @@ impl BrowserWindow {
             return;
         };
 
-        let mode = if should_show_agent_island(self) {
-            island_mode_for_browser(self)
-        } else {
-            None
-        };
+        let mode = island_mode_for_browser(self);
+        let visible = mode.is_some();
+        let area = self.page_area();
+        let synced_state = (
+            visible,
+            mode,
+            f64::from(f32::from(area.origin.x)),
+            f64::from(f32::from(area.origin.y)),
+            f64::from(f32::from(area.size.width)),
+            f64::from(f32::from(area.size.height)),
+        );
 
-        let Some(mode) = mode else {
-            if let Some(island) = self.agent_island {
-                let area = self.page_area();
-                let _ = island.update(cx, |_, island_window, cx| {
+        if let Some(island) = self.agent_island {
+            let _ = island.update(cx, |island_state, island_window, cx| {
+                if island_state.last_synced_state == Some(synced_state) {
+                    return;
+                }
+                island_state.last_synced_state = Some(synced_state);
+                if let Some(mode) = mode {
+                    configure_liquid_glass_island(island_window, ISLAND_CORNER_RADIUS, is_dark());
+                    sync_floating_island(
+                        island_window,
+                        &parent_ref,
+                        area,
+                        mode.width(),
+                        ISLAND_HEIGHT,
+                        ISLAND_TOP_OFFSET,
+                        true,
+                        cx,
+                    );
+                    cx.notify();
+                } else {
                     sync_floating_island(
                         island_window,
                         &parent_ref,
@@ -531,29 +590,14 @@ impl BrowserWindow {
                         false,
                         cx,
                     );
-                });
-            }
-            return;
-        };
-
-        if let Some(island) = self.agent_island {
-            let area = self.page_area();
-            let _ = island.update(cx, |_, island_window, cx| {
-                configure_liquid_glass_island(island_window, ISLAND_CORNER_RADIUS, is_dark());
-                sync_floating_island(
-                    island_window,
-                    &parent_ref,
-                    area,
-                    mode.width(),
-                    ISLAND_HEIGHT,
-                    ISLAND_TOP_OFFSET,
-                    true,
-                    cx,
-                );
-                cx.notify();
+                }
             });
             return;
         }
+
+        let Some(mode) = mode else {
+            return;
+        };
 
         if self.agent_island_opening {
             return;
@@ -695,5 +739,36 @@ mod tests {
             assert_eq!(AgentIslandMode::TakenOver.title(), "Taken Over");
             assert_eq!(AgentIslandMode::TakenOver.button_label(), "Resume Agent");
         });
+    }
+
+    #[test]
+    fn island_suppressed_by_flags_hides_during_transitions_and_allows_when_clear() {
+        assert!(!island_suppressed_by_flags(
+            false, false, false, false, false, false, false
+        ));
+        assert!(island_suppressed_by_flags(
+            true, false, false, false, false, false, false
+        ));
+        assert!(island_suppressed_by_flags(
+            false, true, false, false, false, false, false
+        ));
+        assert!(island_suppressed_by_flags(
+            false, false, true, false, false, false, false
+        ));
+        assert!(island_suppressed_by_flags(
+            false, false, false, true, false, false, false
+        ));
+        assert!(island_suppressed_by_flags(
+            false, false, false, false, true, false, false
+        ));
+        assert!(island_suppressed_by_flags(
+            false, false, false, false, false, true, false
+        ));
+        assert!(island_suppressed_by_flags(
+            false, false, false, false, false, false, true
+        ));
+        assert!(island_suppressed_by_flags(
+            true, true, true, true, true, true, true
+        ));
     }
 }

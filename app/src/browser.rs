@@ -424,7 +424,7 @@ struct SpaceSwitch {
 
 /// A two-finger swipe over the sidebar, from touch down to lift off.
 #[derive(Clone, Copy)]
-enum Swipe {
+pub(super) enum Swipe {
     /// Not far enough yet to tell which way it goes.
     Undecided { x: f32, y: f32 },
     /// Sideways: the tabs follow the fingers by this much.
@@ -5925,6 +5925,7 @@ impl BrowserWindow {
         if !releasing {
             self.swipe_release = None;
         }
+        self.sync_agent_island(window, cx);
 
         // The sidebar slides out from under the window's left edge: a clipping
         // frame grows to full width while the sidebar inside moves with it.

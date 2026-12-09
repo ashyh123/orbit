@@ -365,7 +365,7 @@ impl SpaceControl {
     }
 
     pub(super) fn needs_attention(&self) -> bool {
-        self.mark.needs_user
+        self.mark.needs_user || self.mark.pending_approval.is_some()
     }
 
     /// The agent as the idle-tab watcher sees it. `calling`: a call of its
@@ -625,25 +625,6 @@ impl BrowserWindow {
             })
     }
 
-    /// Returns any pending approval across all agent-controlled spaces or the
-    /// window-level fallback agent mark.
-    pub(super) fn any_pending_approval(&self) -> Option<&PendingApproval> {
-        self.spaces
-            .iter()
-            .find_map(|space| {
-                space
-                    .control
-                    .as_ref()
-                    .and_then(|control| control.mark.pending_approval.as_ref())
-            })
-            .or_else(|| {
-                self.links
-                    .agent
-                    .as_ref()
-                    .and_then(|mark| mark.pending_approval.as_ref())
-            })
-    }
-
     fn approval_target_mark_mut(&mut self, space_id: Option<u64>) -> Option<&mut AgentMark> {
         if let Some(idx) = space_id.and_then(|sid| self.space_index_of(sid)) {
             if self.spaces[idx].control.is_some() {
@@ -692,16 +673,24 @@ impl BrowserWindow {
         cx.notify();
     }
 
-    /// Resolves any active pending approval across all spaces (or the fallback
-    /// window-level agent mark).
+    /// Resolves the active Space's pending approval first, falling back to any
+    /// other controlled Space or the window-level agent mark if none is active.
     pub(crate) fn agent_resolve_approval(&mut self, allow: bool, cx: &mut Context<Self>) {
         let mut resolved = false;
-        for space in &mut self.spaces {
-            if let Some(control) = space.control.as_mut() {
-                if let Some(mut pending) = control.mark.pending_approval.take() {
-                    pending.resolve(allow);
-                    resolved = true;
-                    break;
+        if let Some(mark) = self.active_space_agent_mut() {
+            if let Some(mut pending) = mark.pending_approval.take() {
+                pending.resolve(allow);
+                resolved = true;
+            }
+        }
+        if !resolved {
+            for space in &mut self.spaces {
+                if let Some(control) = space.control.as_mut() {
+                    if let Some(mut pending) = control.mark.pending_approval.take() {
+                        pending.resolve(allow);
+                        resolved = true;
+                        break;
+                    }
                 }
             }
         }
@@ -2531,7 +2520,9 @@ impl BrowserWindow {
         let held = event.keystroke.modifiers;
         if !held.modified()
             && event.keystroke.key == "escape"
-            && self.any_pending_approval().is_some()
+            && self
+                .active_space_agent()
+                .is_some_and(|agent| agent.pending_approval.is_some())
         {
             self.agent_resolve_approval(false, cx);
             cx.stop_propagation();
@@ -3616,5 +3607,33 @@ mod tests {
         let idle = super::super::idle::IdleTabs::default();
         assert!(idle.spare_agent_tab.is_none());
         assert!(idle.spare_warm_task.is_none());
+    }
+
+    #[test]
+    fn space_control_needs_attention_includes_pending_approval() {
+        let (tx, _rx) = futures::channel::oneshot::channel::<bool>();
+        let mut control = SpaceControl {
+            connection: 1,
+            last_call: Instant::now(),
+            created_for_task: true,
+            mark: sample_mark(false, AgentState::Working, false),
+            active_tab: None,
+            bound_space: None,
+            stashed_tabs: HashMap::new(),
+            profile_mode: AgentProfileMode::Persistent,
+            ephemeral_store: None,
+            temp_profile_dir: None,
+            default_profile: None,
+            allowed_domains: None,
+        };
+        assert!(!control.needs_attention());
+
+        control.mark.pending_approval =
+            Some(PendingApproval::new("Click Submit", "Confirm action", tx));
+        assert!(control.needs_attention());
+
+        control.mark.pending_approval = None;
+        control.mark.needs_user = true;
+        assert!(control.needs_attention());
     }
 }

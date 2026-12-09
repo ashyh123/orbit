@@ -53,6 +53,9 @@ fn compute_overview_layout(viewport_width: f32, space_count: usize) -> OverviewL
 impl BrowserWindow {
     pub(super) fn toggle_spaces_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_spaces_overview_with_capture(window, cx);
+        if self.overview_opening {
+            self.sync_agent_island(window, cx);
+        }
     }
 
     pub(crate) fn is_normal_window(&self) -> bool {
@@ -162,14 +165,16 @@ impl BrowserWindow {
             webview.read(cx).set_hidden(true);
         }
         self.hide_all_split_webviews(cx);
+        self.sync_agent_island(window, cx);
         window.focus(&self.root_focus, cx);
         cx.notify();
     }
 
-    pub(super) fn close_spaces_overview(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_spaces_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overview_opening = false;
         if !self.spaces_overview {
             self.clear_space_previews_if_not_overview(cx);
+            self.sync_agent_island(window, cx);
             return;
         }
         self.spaces_overview = false;
@@ -181,6 +186,7 @@ impl BrowserWindow {
                 }
             }
         }
+        self.sync_agent_island(window, cx);
         cx.notify();
     }
 
