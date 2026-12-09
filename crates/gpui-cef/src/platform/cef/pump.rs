@@ -486,13 +486,11 @@ mod driver {
         let class_name: Vec<u16> = "OrbitCefPumpWindow\0".encode_utf16().collect();
         unsafe {
             let hinstance = GetModuleHandleW(std::ptr::null());
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(wnd_proc),
-                hInstance: hinstance,
-                lpszClassName: class_name.as_ptr(),
-                ..Default::default()
-            };
+            let mut wc: WNDCLASSEXW = std::mem::zeroed();
+            wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+            wc.lpfnWndProc = Some(wnd_proc);
+            wc.hInstance = hinstance;
+            wc.lpszClassName = class_name.as_ptr();
             RegisterClassExW(&wc);
             let hwnd = CreateWindowExW(
                 0,

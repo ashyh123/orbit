@@ -14,19 +14,16 @@ use std::process::ExitCode;
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
-#[cfg(unix)]
 use std::time::Duration;
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 use std::{io::Read, sync::Arc};
 
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 use orbit_agent::script::{session_host, ScriptRequest, SessionManager, MAX_TIMEOUT_MS};
-#[cfg(unix)]
 use orbit_agent::{
     audit, client::Client, doctor, install, mcp, protocol, record, setup, skill, skills_store,
     tools,
 };
-#[cfg(unix)]
 use serde_json::{json, Value};
 
 const DEFAULT_CLI_TIMEOUT_MS: u64 = 60_000;
@@ -475,7 +472,6 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(unix)]
 fn socket() -> Result<std::path::PathBuf, ExitCode> {
     protocol::socket_path().ok_or_else(|| {
         eprintln!("orbit: HOME isn't set, so Orbit's folder can't be found");
@@ -483,7 +479,6 @@ fn socket() -> Result<std::path::PathBuf, ExitCode> {
     })
 }
 
-#[cfg(unix)]
 fn cli_socket() -> Result<std::path::PathBuf, ExitCode> {
     protocol::cli_socket_path().ok_or_else(|| {
         eprintln!("orbit: HOME isn't set, so Orbit's folder can't be found");
@@ -491,7 +486,6 @@ fn cli_socket() -> Result<std::path::PathBuf, ExitCode> {
     })
 }
 
-#[cfg(unix)]
 fn connect_cli() -> Result<Client, ExitCode> {
     let path = cli_socket()?;
     Client::connect(&path, "orbit import", env!("CARGO_PKG_VERSION")).map_err(|error| {
@@ -503,7 +497,6 @@ fn connect_cli() -> Result<Client, ExitCode> {
     })
 }
 
-#[cfg(unix)]
 fn run_import_cli(args: &[&str]) -> ExitCode {
     let command = match parse_import_args(args) {
         Ok(cmd) => cmd,
@@ -593,7 +586,6 @@ fn run_import_cli(args: &[&str]) -> ExitCode {
     }
 }
 
-#[cfg(unix)]
 fn print_import_list(answer: &Value) {
     let sources = answer["sources"].as_array().map_or(&[][..], Vec::as_slice);
     if sources.is_empty() {
@@ -639,7 +631,6 @@ fn print_import_list(answer: &Value) {
     }
 }
 
-#[cfg(unix)]
 fn print_import_result(answer: &Value) {
     let cookies = answer["cookies"].as_u64().unwrap_or(0);
     let cookies_skipped = answer["cookiesSkipped"].as_u64().unwrap_or(0);
@@ -674,7 +665,6 @@ fn print_import_result(answer: &Value) {
     }
 }
 
-#[cfg(unix)]
 fn serve(mode: mcp::McpMode) -> ExitCode {
     let socket = match socket() {
         Ok(socket) => socket,
@@ -684,7 +674,7 @@ fn serve(mode: mcp::McpMode) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 fn exec_script_request(
     subcmd: &str,
     code: String,
@@ -737,7 +727,7 @@ fn exec_script_request(
     }
 }
 
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 fn run_script_cli(args: RunArgs) -> ExitCode {
     if let Err(msg) = args.validate() {
         eprintln!("orbit run: {msg}");
@@ -765,13 +755,13 @@ fn run_script_cli(args: RunArgs) -> ExitCode {
     exec_script_request("orbit run", code, session, reset, timeout_ms, json)
 }
 
-#[cfg(not(all(unix, feature = "script")))]
+#[cfg(not(feature = "script"))]
 fn run_script_cli(_args: RunArgs) -> ExitCode {
     eprintln!("orbit run: script support is not enabled in this build");
     ExitCode::FAILURE
 }
 
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 fn run_session_cli(args: SessionArgs) -> ExitCode {
     match args.sub {
         None => {
@@ -826,13 +816,13 @@ fn run_session_cli(args: SessionArgs) -> ExitCode {
     }
 }
 
-#[cfg(not(all(unix, feature = "script")))]
+#[cfg(not(feature = "script"))]
 fn run_session_cli(_args: SessionArgs) -> ExitCode {
     eprintln!("orbit session: script support is not enabled in this build");
     ExitCode::FAILURE
 }
 
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 fn run_session_host(id: &str) -> ExitCode {
     let socket = match socket() {
         Ok(socket) => socket,
@@ -847,7 +837,7 @@ fn run_session_host(id: &str) -> ExitCode {
     }
 }
 
-#[cfg(not(all(unix, feature = "script")))]
+#[cfg(not(feature = "script"))]
 fn run_session_host(_id: &str) -> ExitCode {
     eprintln!("orbit __session-host: script support is not enabled in this build");
     ExitCode::FAILURE
@@ -890,6 +880,7 @@ fn resolve_clients<T: Copy + PartialEq>(
 
 fn require_home(subcmd: &str) -> Result<std::path::PathBuf, ExitCode> {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from)
         .ok_or_else(|| {
             eprintln!("orbit {subcmd}: HOME is not set");
@@ -904,7 +895,6 @@ fn print_json_pretty(value: &Value) {
     );
 }
 
-#[cfg(unix)]
 #[derive(Args, Debug, Clone)]
 struct InstallCliArgs {
     #[arg(long)]
@@ -917,7 +907,6 @@ struct InstallCliArgs {
     json_out: bool,
 }
 
-#[cfg(unix)]
 fn run_install_cli(opts: InstallCliArgs) -> ExitCode {
     let result = if opts.uninstall {
         install::uninstall_cli(opts.dest.as_deref())
@@ -949,7 +938,6 @@ fn run_install_cli(opts: InstallCliArgs) -> ExitCode {
     }
 }
 
-#[cfg(unix)]
 #[derive(Args, Debug, Clone)]
 struct SetupMcpArgs {
     #[arg(long = "client", value_delimiter = ',')]
@@ -970,7 +958,6 @@ struct SetupMcpArgs {
     json_out: bool,
 }
 
-#[cfg(unix)]
 fn print_setup_mcp_outcomes(items: &[setup::SetupOutcome], json_out: bool) {
     if json_out {
         let arr: Vec<Value> = items.iter().map(setup::SetupOutcome::to_json).collect();
@@ -990,7 +977,6 @@ fn print_setup_mcp_outcomes(items: &[setup::SetupOutcome], json_out: bool) {
     }
 }
 
-#[cfg(unix)]
 fn run_setup_mcp(opts: SetupMcpArgs) -> ExitCode {
     let Ok(clients) = resolve_clients(
         "setup-mcp",
@@ -1236,7 +1222,7 @@ fn run_skill_list_cli(json_out: bool) -> ExitCode {
     }
 }
 
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 fn run_skill_run_cli(opts: SkillRunCliArgs) -> ExitCode {
     let args_json: Value = match serde_json::from_str(&opts.args_raw) {
         Ok(v) => v,
@@ -1264,7 +1250,7 @@ fn run_skill_run_cli(opts: SkillRunCliArgs) -> ExitCode {
     )
 }
 
-#[cfg(not(all(unix, feature = "script")))]
+#[cfg(not(feature = "script"))]
 fn run_skill_run_cli(_opts: SkillRunCliArgs) -> ExitCode {
     eprintln!("orbit skill run: script support is not enabled in this build");
     ExitCode::FAILURE
@@ -1371,7 +1357,6 @@ fn extract_eval_value(res: &Value) -> Value {
     res.clone()
 }
 
-#[cfg(unix)]
 fn run_record_cli(opts: RecordArgs) -> ExitCode {
     if let Err(err) = skills_store::validate_skill_name(&opts.name) {
         eprintln!("orbit record: {err}");
@@ -1604,7 +1589,6 @@ fn run_install_skill_cli(opts: InstallSkillCliArgs) -> ExitCode {
     }
 }
 
-#[cfg(unix)]
 fn run_health_cli(json_out: bool, is_doctor: bool) -> ExitCode {
     let report = doctor::collect_report();
     if json_out {
@@ -1690,7 +1674,6 @@ fn run_audit_cli(args: AuditArgs) -> ExitCode {
     }
 }
 
-#[cfg(unix)]
 fn call(tool: &str, json: &str) -> ExitCode {
     let Some(found) = tools::find(tool) else {
         eprintln!("orbit: there is no tool called {tool:?}; `orbit tools` lists them");
@@ -1728,7 +1711,7 @@ fn call(tool: &str, json: &str) -> ExitCode {
     }
 }
 
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 fn call_script_local(
     socket: &std::path::Path,
     arguments: &Value,
@@ -1748,7 +1731,7 @@ fn call_script_local(
     Ok(out.to_tool_value())
 }
 
-#[cfg(all(unix, not(feature = "script")))]
+#[cfg(not(feature = "script"))]
 fn call_script_local(
     _socket: &std::path::Path,
     _arguments: &Value,
@@ -1759,7 +1742,6 @@ fn call_script_local(
     ))
 }
 
-#[cfg(unix)]
 fn list() -> ExitCode {
     for tool in tools::TOOLS {
         println!("{:<13} {}", tool.name, tool.description);

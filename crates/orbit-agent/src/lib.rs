@@ -13,24 +13,22 @@
 
 #[cfg(feature = "cli")]
 pub mod audit;
-#[cfg(all(unix, feature = "cli"))]
+#[cfg(feature = "cli")]
 pub mod client;
-#[cfg(all(unix, feature = "cli"))]
+#[cfg(feature = "cli")]
 pub mod doctor;
-#[cfg(unix)]
 pub mod install;
-#[cfg(all(unix, feature = "cli"))]
+#[cfg(feature = "cli")]
 pub mod mcp;
 pub mod protocol;
 pub mod record;
 pub mod scope;
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 pub mod script;
-#[cfg(all(unix, feature = "cli"))]
+#[cfg(feature = "cli")]
 pub mod setup;
 #[cfg(feature = "cli")]
 pub mod skill;
 pub mod skills_store;
-#[cfg(unix)]
 pub mod socket;
 pub mod tools;

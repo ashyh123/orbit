@@ -180,6 +180,7 @@ fn append(path: &Path) -> io::Result<File> {
 /// put on 3 and 4 after the log opens (`gpui_cef`'s `devtools_pipe::open`),
 /// over whatever is there, and the log is the first file a launch from the
 /// Finder opens: left on 3 it would be writing into that pipe.
+#[cfg(unix)]
 const LOWEST_FD: std::os::fd::RawFd = 10;
 
 /// The same open file, on a descriptor nothing else lays claim to.
@@ -349,6 +350,7 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_log_stays_clear_of_the_descriptors_chromium_takes() {
         use std::os::fd::AsRawFd;

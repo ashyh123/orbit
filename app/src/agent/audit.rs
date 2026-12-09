@@ -419,6 +419,7 @@ fn append_jsonl_line(path: PathBuf, line: &str) {
         return;
     }
 
+    #[cfg(unix)]
     let existed = path.exists();
     let mut options = OpenOptions::new();
     options.create(true).append(true);
@@ -623,6 +624,7 @@ pub fn write_entry_to_path(path: &Path, entry: &Value, max_bytes: u64) -> std::i
 
     rotate_if_needed(path, max_bytes)?;
 
+    #[cfg(unix)]
     let existed = path.exists();
     let mut options = OpenOptions::new();
     options.create(true).append(true);
