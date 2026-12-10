@@ -21,9 +21,9 @@
 | [BUG-013](#bug-013) | 已修复 | [P1 并发/逻辑] Agent `FastRouter` 绕过暂停/线程池饿死/路由错乱、持久任务泄漏与 `Page::attach_with_ffi` 线程泄漏 | `app/src/agent/{fast_router,tools,page,server,mod,snapshot,pinned_context}.rs`, `app/src/browser/agent.rs`, `app/src/page_scripts/agent_renderer.js` | 2026-12-10 |
 | [BUG-014](#bug-014) | 已修复 | [P1 逻辑/并发] `sedna` CLI/MCP 取消与断连竞态、QuickJS 转换器语法错误、`sedna record` 失效与 `wait.conditions` 契约漂移 | `crates/orbit-agent/src/{mcp,client,tools,protocol,bin/orbit}.rs`, `crates/orbit-agent/src/script/{transform,sdk.js,runtime,session_host}.rs` | 2026-12-10 |
 | [BUG-015](#bug-015) | 已修复 | [P1 逻辑/UI] 扩展 Hub 死窗口锁死安装、弹窗误关与跨 Profile 侧边栏残留、`shim.js` 破坏 `lastError` 及更新检查无超时 | `app/src/browser/extensions.rs`, `app/src/browser/extensions/{windows,menus,updates}.rs`, `app/src/extensions/{shim,host}.js` | 2026-12-10 |
-| [BUG-016](#bug-016) | 待修复 | [P1 UI/UX] GPUI 主界面交互与视觉缺陷（Emoji 框失焦、浅色 `Graphite` 光标不可见、Hub 状态点偏色、`TextInput` 无横向滚动、`TRACKED_PARENTS` 丢悬停与 `SiteInfo` 错位） | `app/src/browser/{space_dialog,hub,site_info,rename}.rs`, `app/src/{style,command_bar,text_input,ui}.rs`, `crates/gpui-cef/src/platform/cef/native.rs` | 2026-12-10 |
-| [BUG-017](#bug-017) | 待修复 | [P2 UI/UX] 内置网页与悬浮层缺陷（`welcome` 缺样式与切语言覆写、`SettingsWindow` 越界/不刷新、`AgentPip` 遮挡与串帧、`hint_mode` 盲区与偏移） | `app/src/extensions/{welcome.html,welcome.css,welcome.js,settings.js}`, `app/src/browser/{settings_window,agent_pip}.rs`, `app/src/page_scripts/hint_mode.js` | 2026-12-10 |
-| [BUG-018](#bug-018) | 待修复 | [P1 工程/跨平台] CI/打包/跨平台与测试基建缺陷（Nightly 缺 `--skip-preflight`、开源声明漏 `sedna` 依赖、Windows 管道缺 Owner 校验与 `SetTimer` 饿死） | `.github/workflows/nightly.yml`, `xtask/src/{notices,bundle}.rs`, `crates/orbit-agent/src/socket.rs`, `crates/gpui-cef/src/platform/cef/pump.rs`, `scripts/` | 2026-12-10 |
+| [BUG-016](#bug-016) | 已修复 | [P1 UI/UX] GPUI 主界面交互与视觉缺陷（Emoji 框失焦、浅色 `Graphite` 光标不可见、Hub 状态点偏色、`TextInput` 无横向滚动、`TRACKED_PARENTS` 丢悬停与 `SiteInfo` 错位） | `app/src/browser/{space_dialog,hub,site_info,rename}.rs`, `app/src/{style,command_bar,text_input,ui}.rs`, `crates/gpui-cef/src/platform/cef/native.rs` | 2026-12-10 |
+| [BUG-017](#bug-017) | 已修复 | [P2 UI/UX] 内置网页与悬浮层缺陷（`welcome` 缺样式与切语言覆写、`SettingsWindow` 越界/不刷新、`AgentPip` 遮挡与串帧、`hint_mode` 盲区与偏移） | `app/src/extensions/{welcome.html,welcome.css,welcome.js,settings.js}`, `app/src/browser/{settings_window,agent_pip}.rs`, `app/src/page_scripts/hint_mode.js` | 2026-12-10 |
+| [BUG-018](#bug-018) | 已修复 | [P1 工程/跨平台] CI/打包/跨平台与测试基建缺陷（Nightly 缺 `--skip-preflight`、开源声明漏 `sedna` 依赖、Windows 管道缺 Owner 校验与 `SetTimer` 饿死） | `.github/workflows/nightly.yml`, `xtask/src/{notices,bundle}.rs`, `crates/orbit-agent/src/socket.rs`, `crates/gpui-cef/src/platform/cef/pump.rs`, `scripts/` | 2026-12-10 |
 
 ---
 
@@ -244,64 +244,30 @@
 <a id="bug-016"></a>
 ## BUG-016：GPUI 主界面交互与视觉缺陷（Emoji 框失焦、浅色 `Graphite` 光标不可见、Hub 状态点偏色、`TextInput` 无横向滚动、`TRACKED_PARENTS` 丢悬停与 `SiteInfo` 错位）
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `app/src/browser/{space_dialog,hub,site_info,rename}.rs`、`app/src/{style,command_bar,text_input,ui}.rs`、`crates/gpui-cef/src/platform/cef/native.rs`
-
-### 现象与复现线索
-- 在 Space 编辑弹窗中点击 Emoji 搜索框无法聚焦、无法用鼠标定位光标或拖选文本。
-- 浅色模式下默认 `Graphite` 主题的 `CommandBar` 与 `SpaceDialog` 输入框光标、选区及选中建议行对比度仅 ~1.08:1，几乎隐形。
-- `BrowserHub` 顶栏 Space 颜色状态点严重偏色或近乎透明；长 URL 输入超出 `TextInput` 宽度后光标脱框不可见；关闭旧窗口再开新窗口后网页区丢失鼠标悬停与光标变化；`#site-info` 弹框错锚在旧左侧 `(10, 86)` 且无滚动条。
-
-### 根因与代码原理
-1. **`space_dialog.rs:1852-1981` & `text_input.rs:352-370`**：外层 `panel` 无条件拦截 `on_mouse_down` 拉回焦点，Emoji 输入框外层未 `stop_propagation()`。
-2. **`style.rs:283-289` & `command_bar.rs:342, 815`**：`SpaceTheme::glow()` 忽略 `is_dark()` 恒返回 90% 亮度的 `#e3e5e7`。
-3. **`hub.rs:534` & `ui.rs:27-33`**：`current_space_accent`（24-bit RGB）被直接传入期望 32-bit RGBA 的 `status_dot`。
-4. **`text_input.rs:655-906`**：未维护 `scroll_offset_x`；`character_index_for_point` `point.x - line_point.x` 恒等于容器原点；`rename.rs` 用 `LineEdit` 导致标签重命名不支持 CJK IME。
-5. **`native.rs:240-243, 445-479` & `site_info.rs:22, 378-448`**：`TRACKED_PARENTS` 缓存裸指针发生 ABA 误判跳过 `addTrackingArea:`；`SiteInfo` 坐标硬编码旧侧边栏位置且无 `max_h` 滚动。
-
-### 修复方案
-1. Emoji 搜索框外层增加 `stop_propagation()` 聚焦处理；`SpaceTheme::glow()` 感知 `is_dark()` 或浅色模式改用 `accent()`；`hub.rs:534` 左移补 `| 0xff`。
-2. `TextInput` 增加 `scroll_offset_x`、修正 `character_index_for_point`、清理 `marked_range`/`completion`；移除 `TRACKED_PARENTS` 改查 `[parent trackingAreas]`；修正 `SiteInfo` 锚点与滚动，并将标签重命名迁至 `TextInput`。
+- **状态**：`已修复`（`627e749`）；修复日期 2026-12-10；涉及 `app/src/browser/{space_dialog,hub,site_info,rename}.rs`、`app/src/{style,command_bar,text_input,ui}.rs`、`crates/gpui-cef/src/platform/cef/native.rs`
+- **根因**：`space_dialog.rs` 外层拦截鼠标事件未在 Emoji 输入框阻断冒泡；`SpaceTheme::glow()` 忽略 `is_dark()` 致浅色 `Graphite` 对比度低；`hub.rs` 将 24-bit RGB 传入期望 32-bit RGBA 的 `status_dot`；`TextInput` 缺 `scroll_offset_x`、`character_index_for_point` 坐标基准错误、程序性改文未清 `marked_range`/`completion`，`rename.rs` 未在 IME 组合态跳过 Enter/Esc；`TRACKED_PARENTS` 裸指针缓存发生 ABA 误判；`SiteInfo` 硬编码旧左侧 `(10, 86)` 且无滚动。
+- **修复**：Emoji 搜索框补全 `on_mouse_down` `stop_propagation()` 与聚焦；`SpaceTheme::glow()` 改为 `glow_for_mode(is_dark())`；`ui::rgb_to_rgba` 转换 Hub 状态点颜色；`TextInput` 新增 `scroll_offset_x`、修正点击命中与状态清理并在 `rename.rs` 尊重 IME 组合态；`native.rs` 移除 `TRACKED_PARENTS` 改查 `[parent trackingAreas]`；`site_info.rs` 按地址栏动态锚定并钳制窗口边界与 `overflow_y_scroll()`。
+- **验证**：`just fmt-check && just clippy && just test`（含对比度/`TextInput` 横向滚动/`SiteInfo` 锚点/`trackingAreas` 单测）+ `just smoke`（23 ok）+ `just verify --leak`（12 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
 <a id="bug-017"></a>
 ## BUG-017：内置网页与悬浮层缺陷（`welcome` 缺样式与切语言覆写、`SettingsWindow` 越界/不刷新、`AgentPip` 遮挡与串帧、`hint_mode` 盲区与偏移）
 
-- **状态**：`待修复`（优先级：`P2`）；发现日期 2026-12-10；涉及 `app/src/extensions/{welcome.html,welcome.css,welcome.js,settings.js}`、`app/src/browser/{settings_window,agent_pip}.rs`、`app/src/page_scripts/hint_mode.js`
-
-### 现象与复现线索
-- 欢迎页 Safari 导入步骤按钮无边框样式，切换语言后已扫描完的引导文案被重置回“正在查找此 Mac 上的其他浏览器…”，且完成导入后 `importing` 未复位导致按钮永久禁用。
-- 设置窗口在屏幕边缘打开时可能越界到菜单栏下或屏幕外；增删 Space 后设置页 Agents 标签页空间列表不刷新；`AgentPipWindow` 被底部 Dock 遮挡、状态标签未汉化且快速切换 Space 时偶发旧画面串帧。
-- `hint_mode` 无法标注同源 iframe 内控件，且在 `<html>` 含 CSS `transform` 时徽标整体偏移。
-
-### 根因与代码原理
-1. `welcome.css` 缺失 `.guide`/`.drop`；`welcome.js:408-459` `onLang` 重跑 `applyI18n` 覆盖 `#import-lead` 且 `state.done` 未重置 `importing = false`。
-2. `settings_window.rs:68-71` 未钳制进 `display.visible_bounds()`；`settings.js:386-425` 广播未刷 `#agent-spaces` 且校验失败前清空输入框。
-3. `agent_pip.rs:136-240, 550-705` 使用 `display.bounds()` 而非 `visible_bounds()`、硬编码英文状态比较、异步解码缺 `(space_id, capture_gen)` 校验。
-4. `hint_mode.js:57-256` 未遍历 `iframe.contentDocument`、未在 `scroll`/`resize`/`blur` 关闭或补偿 `<html>` 变换。
-
-### 修复方案
-- 补齐 `welcome.css` 样式与状态复位、钳制 `SettingsWindow` 与 `AgentPip` 到 `visible_bounds()`、本地化 PiP 状态并加代次校验、增强 `hint_mode.js` 同源 iframe 支持与几何/输入防护。
+- **状态**：`已修复`（`627e749`）；修复日期 2026-12-10；涉及 `app/src/extensions/{welcome.html,welcome.css,welcome.js,settings.js}`、`app/src/browser/{settings_window,agent_pip}.rs`、`app/src/page_scripts/hint_mode.js`
+- **根因**：`welcome.css` 缺失 `.guide`/`.drop` 样式，`welcome.js` 切换语言重跑 `applyI18n` 覆写扫描状态且完成后未复位 `importing`；`settings_window.rs` 未钳制 `visible_bounds()`、`settings.js` 未随 Space 广播刷新 `#agent-spaces` 且校验前清空输入；`agent_pip.rs` 用 `display.bounds()`、硬编码英文状态并缺异步解码代次校验；`hint_mode.js` 未遍历同源 iframe、缺 `scroll`/`resize`/`blur` 清理与 `<html>` 变换补偿。
+- **修复**：补齐 `welcome.css` `.guide`/`.drop` 样式并修复 `welcome.js` 语言切换状态与 `importing` 复位；`settings_window.rs` 钳制 `visible_bounds()`，`settings.js` 刷新 `#agent-spaces` 并先校验再清空输入；`agent_pip.rs` 改用 `visible_bounds()`、结构化本地化状态枚举与 `(space_id, capture_gen)` 防串帧守卫；`hint_mode.js` 支持同源 iframe 遍历、事件清理与 `<html>` 变换补偿。
+- **验证**：`node --check` + `just fmt-check && just clippy && just test`（含 `clamp_bounds_to_visible`/`is_capture_current` 单测）+ `just smoke`（23 ok）+ `just verify --leak`（12 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
 <a id="bug-018"></a>
 ## BUG-018：CI/打包/跨平台与测试基建缺陷（Nightly 缺 `--skip-preflight`、开源声明漏 `sedna` 依赖、Windows 管道缺 Owner 校验与 `SetTimer` 饿死）
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `.github/workflows/nightly.yml`、`xtask/src/{notices,bundle,preflight}.rs`、`crates/orbit-agent/src/socket.rs`、`crates/gpui-cef/src/platform/cef/pump.rs`、`scripts/{backup-profile.sh,symbolize-crash.sh,smoke_test.py,agent_harness_pkg/verify.py}`
-
-### 现象与复现线索
-- Nightly Release 工作流在 CI 上必然在编译前因缺少本地 GUI `preflight` 标记直接失败；发布包 `THIRD_PARTY_NOTICES.txt` 遗漏 `sedna` CLI 专属依赖（含 QuickJS-NG）。
-- Windows 端命名管道使用可预测全局名称且客户端不校验服务端所有者 SID（存在本地跨用户抢注/MitM/DoS 风险），且 `WM_APP_SCHEDULE` `SetTimer` 可被高频调度推迟饿死。
-- 增量打包原地覆盖 Mach-O 易在 Apple Silicon 触发 vnode 签名缓存失效；`backup-profile.sh` 因未删 `cli.sock` 在 `ditto` 报错；`symbolize-crash.sh` 仍查找旧目录 `Orbit Browser Releases`；`verify.py` 存在 20ms 硬超时、掩盖异常的 `finally` 及全局扫描 `__session-host` 误报。
-
-### 根因与代码原理
-1. `.github/workflows/nightly.yml:59-60` 调用 `xtask release` 未传 `--skip-preflight`。
-2. `xtask/src/notices.rs:62-111` 仅遍历 `orbit-browser` 依赖图，未并入独立的 `orbit-agent` 二进制依赖。
-3. `crates/orbit-agent/src/socket.rs:27-54, 841-892`（Windows 分支）无用户 SID 隔离与 `GetSecurityInfo` 校验；`pump.rs:558-566`（Windows）每次重设 `SetTimer` 推后截止时间。
-4. `xtask/src/bundle.rs:215-342` 未先 `remove_file`/原子替换可执行文件；脚本与 `justfile` 残留旧产品名或平台硬编码。
-
-### 修复方案
-1. `nightly.yml` 补 `--skip-preflight`；`notices::shipped` 合并 `orbit-browser` 与 `orbit-agent` 依赖并加单测。
-2. Windows 管道名纳入用户 SID/随机密钥并校验服务端 `OWNER_SECURITY_INFORMATION`；Windows `pump.rs` 仅在 `wanted < next_fire` 时重设 `SetTimer`。
-3. `bundle.rs` 覆盖前先 `remove_file`；修复 `backup-profile.sh`、`symbolize-crash.sh`、`justfile`、`preflight.rs`、与 `verify.py`/`smoke_test.py` 稳定性问题。
+- **状态**：`已修复`（`627e749`）；修复日期 2026-12-10；涉及 `.github/workflows/nightly.yml`、`xtask/src/{notices,bundle,preflight}.rs`、`crates/orbit-agent/src/socket.rs`、`crates/gpui-cef/src/platform/cef/pump.rs`、`scripts/{backup-profile.sh,symbolize-crash.sh,smoke_test.py,test_verify_and_scripts.py,agent_harness_pkg/verify.py}`、`justfile`
+- **根因**：`nightly.yml` 缺 `--skip-preflight`；`notices::shipped` 仅遍历 `orbit-browser` 遗漏 `orbit-agent` 依赖；`bundle.rs` 原地覆盖 Mach-O 易致 Apple Silicon vnode 缓存失效；Windows 命名管道缺用户 SID 隔离与服务端 `OWNER_SECURITY_INFORMATION` 校验，Windows `pump.rs` `SetTimer` 可被高频调度推迟饿死；`backup-profile.sh`/`symbolize-crash.sh`/`justfile` 残留旧路径与平台假定，`verify.py` 存在 20ms 硬超时、掩盖异常的 `finally` 与全局扫描 `__session-host` 误报。
+- **修复**：`nightly.yml` 补 `--skip-preflight`；`notices::shipped` 合并 `orbit-browser` 与 `orbit-agent` 依赖；`bundle.rs` 原子替换 Mach-O 刷新 inode；`socket.rs` Windows 分支按用户 SID 隔离命名管道并校验服务端 Owner SID；`pump.rs` 引入 `TimerDeadline` 仅在 `wanted < next_fire` 时重设 `SetTimer`；修复 `backup-profile.sh`（删 `*.sock`）、`symbolize-crash.sh`、`justfile`、`smoke_test.py` 与 `verify.py`（500ms 确定性轮询、非掩盖 `finally`、隔离态进程扫描）。
+- **验证**：`just fmt-check && just clippy && just test`（含 `xtask`/`socket`/`pump` 单测与 80 项 Python 契约测试）+ `just bundle && just smoke`（23 ok）+ `just verify --leak`（12 ok，RSS `1262.8 MB -> 1263.2 MB`，delta `+0.5 MB`，`orphan_session_hosts=0`）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
