@@ -2399,6 +2399,164 @@ try {{
         raise CheckFailed(f"MCP resources/read returned unexpected payload: {res_read_msg!r}")
 
 
+# ---------------------------------------------------------------------------
+# 13-14. tab-sleep-policy / space-sleep-policy (opt-in --sleep, isolated only)
+# ---------------------------------------------------------------------------
+
+# `app/src/browser/idle.rs`: the idle look runs every 30s, and a page is put
+# to sleep on the look after it is asked. Waiting out three looks shows that
+# loaded tabs past the old six-tab cap are no longer unloaded.
+SLEEP_CAP_IDLE_WINDOW_S = 95.0
+# `space_sleep_minutes` is at least 5, and the agent must also be quiet for
+# `AGENT_QUIET` (5 min); allow two more looks on top.
+SPACE_COLD_TIMEOUT_S = 8 * 60.0
+
+
+def _has_work_expression() -> str:
+    """The exact `HAS_WORK_IN_IT` question Sedna asks a page before sleeping it."""
+    src = (ROOT / "app" / "src" / "browser" / "idle.rs").read_text(encoding="utf-8")
+    m = re.search(r'const HAS_WORK_IN_IT: &str = r#"(.*?)"#;', src, re.S)
+    if m is None:
+        raise HarnessError("HAS_WORK_IN_IT not found in app/src/browser/idle.rs")
+    return m.group(1)
+
+
+@contextlib.contextmanager
+def _sleep_app(ctx: VerifyContext, label: str, settings: dict[str, Any]) -> Iterator[tuple[OrbitAppRunner, CliClient]]:
+    """A Sedna of its own, so sleep settings and memory pressure touch no other check."""
+    if ctx.live or ctx.app is None:
+        raise SkipCheck("requires isolated mode")
+    out = ctx.app.out_dir / label
+    seeds = {"settings.json": json.dumps({"onboarded": True, "agents": True, **settings})}
+    with OrbitAppRunner(
+        ctx.app.bundle,
+        out,
+        extra_env={"ORBIT_DEV_VERIFY": "1"},
+        keep_scratch=ctx.app.keep_scratch,
+        seed_files=seeds,
+    ) as app:
+        with CliClient(app.cli_sock_path) as cli:
+            cli.hello()
+            yield app, cli
+
+
+def _normal_spaces(cli_sock: pathlib.Path) -> list[dict[str, Any]]:
+    # A fresh connection per look, so a long wait never rides one socket.
+    with CliClient(cli_sock) as fresh:
+        fresh.hello()
+        state = fresh.call("dev_verify_state", {})
+    return [s for w in state["normal_windows"] for s in w["spaces"]]
+
+
+def _active_loaded(cli_sock: pathlib.Path) -> int:
+    with CliClient(cli_sock) as fresh:
+        fresh.hello()
+        window = fresh.call("dev_verify_state", {})["normal_windows"][0]
+    active = next(s for s in window["spaces"] if s["id"] == window["active_space_id"])
+    return int(active["loaded_tab_count"])
+
+
+def check_tab_sleep_policy(ctx: VerifyContext) -> None:
+    with _sleep_app(ctx, "tab-sleep", {}) as (app, cli):
+        base = _active_loaded(app.cli_sock_path)
+        for i in range(9):
+            cli.call("dev_verify_open_in_normal", {"url": ctx.srv.url(f"/basic?sleep={i}")})
+        want = base + 9
+        _poll_until(lambda: _active_loaded(app.cli_sock_path), lambda n: n >= want, timeout=30.0, interval=0.5, label=f"{want} loaded tabs")
+
+        # Legitimate idle window: sleeping is driven by Sedna's own 30s look.
+        time.sleep(SLEEP_CAP_IDLE_WINDOW_S)
+        loaded = _active_loaded(app.cli_sock_path)
+        if loaded != want:
+            raise CheckFailed(f"tabs unloaded with memory plentiful: {loaded}/{want} still loaded")
+
+        cli.call("dev_verify_memory_pressure", {"level": "warning"})
+        loaded = _poll_until(
+            lambda: _active_loaded(app.cli_sock_path), lambda n: n <= 3, timeout=70.0, interval=1.0, label="Warning cap of 3 loaded tabs"
+        )
+        if loaded != 3:
+            raise CheckFailed(f"Warning left {loaded} tabs loaded, expected 3")
+
+        has_work = _has_work_expression()
+        with app.mcp_client() as mcp:
+            mcp.initialize(client_name="orbit-verify-sleep")
+            tab = parse_tab_id(require_ok(mcp.call_tool("open", {"url": ctx.srv.url("/editable")})[0], "open /editable"))
+
+            def asks(setup: str) -> bool:
+                expr = f"(() => {{ {setup}; return {has_work}; }})()"
+                txt = require_ok(mcp.call_tool("eval", {"tab": tab, "expression": expr})[0], "eval has-work").strip()
+                if txt not in ("true", "false"):
+                    raise CheckFailed(f"has-work answered {txt!r}")
+                return txt == "true"
+
+            cases = [
+                ("nothing typed or focused", "document.activeElement.blur()", False),
+                ("caret in contenteditable", "document.getElementById('rich').focus()", True),
+                (
+                    "caret in shadow-DOM contenteditable",
+                    "document.activeElement.blur();"
+                    "document.getElementById('shadow-host').shadowRoot.getElementById('shadow-rich').focus()",
+                    True,
+                ),
+                ("designMode on", "document.activeElement.blur(); document.designMode = 'on'", True),
+                (
+                    "typed textarea",
+                    "document.designMode = 'off'; document.getElementById('draft-area').value = 'typed'",
+                    True,
+                ),
+            ]
+            for label, setup, expected in cases:
+                if asks(setup) != expected:
+                    raise CheckFailed(f"has-work for {label}: expected {expected}")
+            _release_quietly(mcp, "tab-sleep-policy done")
+
+
+def check_space_sleep_policy(ctx: VerifyContext) -> None:
+    with _sleep_app(ctx, "space-sleep", {"space_sleep_minutes": 5}) as (app, cli):
+        # The person's Space: an agent's work delivered with keep "all".
+        with app.mcp_client() as mcp:
+            mcp.initialize(client_name="orbit-verify-mine")
+            require_ok(mcp.call_tool("open", {"url": ctx.srv.url("/basic?mine=1"), "name": "Mine"})[0], "open mine 1")
+            require_ok(
+                mcp.call_tool("open", {"url": ctx.srv.url("/page2?mine=2"), "new_tab": True})[0], "open mine 2"
+            )
+            require_ok(mcp.call_tool("release", {"keep": "all", "present": "silent", "summary": "done"})[0], "deliver")
+        # An agent's Space: its agent stays connected and goes quiet (a
+        # disconnected agent's Space is disposed at once).
+        with app.mcp_client() as agent:
+            agent.initialize(client_name="orbit-verify-quiet-agent")
+            require_ok(agent.call_tool("open", {"url": ctx.srv.url("/basic?agent=1"), "name": "Agent"})[0], "open agent 1")
+            require_ok(
+                agent.call_tool("open", {"url": ctx.srv.url("/page2?agent=2"), "new_tab": True})[0], "open agent 2"
+            )
+
+            def pick() -> tuple[dict[str, Any], dict[str, Any] | None]:
+                spaces = _normal_spaces(app.cli_sock_path)
+                mine = next(s for s in spaces if s["name"] == "Mine")
+                return mine, next((s for s in spaces if s["name"] == "Agent"), None)
+
+            mine, agent_space = pick()
+            if mine["is_agent"]:
+                raise CheckFailed("delivered Space is still agent-controlled")
+            if agent_space is None or not agent_space["is_agent"]:
+                raise CheckFailed(f"agent Space missing or not agent-controlled: {agent_space!r}")
+            mine_before = int(mine["loaded_tab_count"])
+            if mine_before == 0:
+                raise CheckFailed("delivered Space has no loaded tabs to keep")
+
+            mine, agent_space = _poll_until(
+                pick,
+                lambda v: v[1] is not None and v[1]["loaded_tab_count"] == 0,
+                timeout=SPACE_COLD_TIMEOUT_S,
+                interval=10.0,
+                label="cold agent Space to sleep",
+            )
+            if int(mine["loaded_tab_count"]) != mine_before:
+                raise CheckFailed(
+                    f"the person's Space slept as a whole: {mine['loaded_tab_count']}/{mine_before} loaded"
+                )
+
+
 VerifyCheckFn = Callable[[VerifyContext], None]
 
 CHECKS: list[tuple[str, VerifyCheckFn]] = [
@@ -2417,6 +2575,12 @@ CHECKS: list[tuple[str, VerifyCheckFn]] = [
 
 LEAK_CHECKS: list[tuple[str, VerifyCheckFn]] = [
     ("cycle-leak-probe", check_cycle_leak_probe),
+]
+
+# Minutes-long: they wait out Sedna's own idle timers.
+SLEEP_CHECKS: list[tuple[str, VerifyCheckFn]] = [
+    ("tab-sleep-policy", check_tab_sleep_policy),
+    ("space-sleep-policy", check_space_sleep_policy),
 ]
 
 
@@ -2518,12 +2682,20 @@ def _run_with_mcp(
 
 
 def run_verify(args: argparse.Namespace) -> int:
-    include_leak = bool(getattr(args, "leak", False)) or "cycle-leak-probe" in (getattr(args, "only", None) or [])
-    checks = list(CHECKS) + (list(LEAK_CHECKS) if include_leak else [])
+    only_names = set(getattr(args, "only", None) or [])
+    include_leak = bool(getattr(args, "leak", False)) or "cycle-leak-probe" in only_names
+    include_sleep = bool(getattr(args, "sleep", False)) or bool(only_names & {n for n, _ in SLEEP_CHECKS})
+    checks = (
+        list(CHECKS)
+        + (list(LEAK_CHECKS) if include_leak else [])
+        + (list(SLEEP_CHECKS) if include_sleep else [])
+    )
 
     if getattr(args, "list", False):
-        for name, _ in CHECKS + LEAK_CHECKS:
-            suffix = " (leak)" if name in {n for n, _ in LEAK_CHECKS} else ""
+        leak_names = {n for n, _ in LEAK_CHECKS}
+        sleep_names = {n for n, _ in SLEEP_CHECKS}
+        for name, _ in CHECKS + LEAK_CHECKS + SLEEP_CHECKS:
+            suffix = " (leak)" if name in leak_names else (" (sleep)" if name in sleep_names else "")
             print(f"{name}{suffix}")
         return 0
 

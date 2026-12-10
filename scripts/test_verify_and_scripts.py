@@ -197,6 +197,7 @@ class VerifyHarnessTests(unittest.TestCase):
     def test_all_12_checks_registered_and_budget_realistic(self) -> None:
         self.assertEqual(len(verify.CHECKS), 11)
         self.assertEqual(len(verify.LEAK_CHECKS), 1)
+        self.assertEqual(len(verify.SLEEP_CHECKS), 2)
         self.assertGreater(verify.IMMEDIATE_WAIT_BUDGET_MS, 20.0)
         self.assertLess(verify.IMMEDIATE_WAIT_BUDGET_MS, 3000.0)
 

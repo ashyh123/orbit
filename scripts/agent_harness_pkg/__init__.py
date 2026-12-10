@@ -27,6 +27,7 @@ from .stats import (
 from .verify import (
     CHECKS,
     LEAK_CHECKS,
+    SLEEP_CHECKS,
     PERF_METRIC_KEYS,
     CliClient,
     CliError,
@@ -47,6 +48,7 @@ __all__ = [
     "DEFAULT_BUNDLE",
     "HarnessError",
     "LEAK_CHECKS",
+    "SLEEP_CHECKS",
     "McpClient",
     "OrbitAppRunner",
     "PERF_METRIC_KEYS",

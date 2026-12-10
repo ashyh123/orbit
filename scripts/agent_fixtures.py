@@ -120,6 +120,22 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/editable":
+            body = _html_page(
+                "Orbit Editable",
+                """
+                <textarea id="draft-area"></textarea>
+                <div id="rich" contenteditable="true">draft</div>
+                <div id="shadow-host"></div>
+                <script>
+                  const root = document.getElementById("shadow-host").attachShadow({ mode: "open" });
+                  root.innerHTML = '<div id="shadow-rich" contenteditable="true">shadow draft</div>';
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
         if path == "/page2":
             body = _html_page(
                 "Orbit Page 2",

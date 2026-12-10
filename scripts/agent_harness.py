@@ -11,6 +11,7 @@ Usage:
     python3 scripts/agent_harness.py
     python3 scripts/agent_harness.py --live
     python3 scripts/agent_harness.py --leak
+    python3 scripts/agent_harness.py --sleep
     python3 scripts/agent_harness.py --list
     python3 scripts/agent_harness.py --compare baseline.json
 """
@@ -29,6 +30,7 @@ from agent_harness_pkg import (  # noqa: E402
     CHECKS,
     DEFAULT_BUNDLE,
     LEAK_CHECKS,
+    SLEEP_CHECKS,
     CheckFailed,
     CliClient,
     CliError,
@@ -80,6 +82,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Run mode flags
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--leak", action="store_true")
+    parser.add_argument("--sleep", action="store_true", help="also run the minutes-long tab/Space sleep checks")
     parser.add_argument("--max-rss-growth-mb", type=float, default=150.0)
     # Baseline comparison flags
     parser.add_argument("--compare", type=str, default=None)
@@ -99,6 +102,7 @@ __all__ = [
     "DEFAULT_BUNDLE",
     "HarnessError",
     "LEAK_CHECKS",
+    "SLEEP_CHECKS",
     "McpClient",
     "OrbitAppRunner",
     "analyze_jpeg_header",
