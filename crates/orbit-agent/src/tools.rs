@@ -458,7 +458,7 @@ define_tools! {
             "root": str_prop!("A ref from a prior `snapshot` to scope to when scope is \"subtree\"."),
             "diff": bool_prop!(false, "Return only added/removed lines compared to the previous snapshot of this tab."),
             "compact": bool_prop!(false, "Compact output: truncates long names (120 chars) and enables list folding unless `fold_lists` is explicitly false."),
-            "fold_lists": bool_prop!(desc: "Fold consecutive repeating homogeneous list/card items (keeping first 3 and last 1). Defaults to true when `compact` is true, false otherwise."),
+            "fold_lists": bool_prop!(desc: "Fold consecutive runs of list/card items that repeat role and name, numbers aside, such as Reply or \"12 comments\" (keeping first 3 and last 1); items with differing names are never folded. Defaults to true when `compact` is true, false otherwise."),
             "max_bytes": int_prop!(1024, 65536, desc: "Maximum byte budget for the snapshot body (1024-65536, default 65536)."),
         }), &[]),
         read_only: true,

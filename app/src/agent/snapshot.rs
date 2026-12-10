@@ -162,7 +162,7 @@ pub struct Options {
     pub max_bytes: usize,
     /// Tighter name truncation (`MAX_NAME_COMPACT = 120`).
     pub compact: bool,
-    /// Fold consecutive homogeneous repeating role-pattern runs.
+    /// Fold consecutive runs that repeat role and name (numbers aside).
     pub fold_lists: bool,
 }
 
@@ -366,6 +366,32 @@ fn renderer_node_fold_protected(node: &RendererNode) -> bool {
         || node.value.as_deref().is_some_and(|v| !v.is_empty())
 }
 
+/// A name with every run of digits collapsed, so "3 comments" and
+/// "41 comments" read the same but two headlines do not.
+fn name_template(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut in_digits = false;
+    for c in name.chars() {
+        if c.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+            }
+            in_digits = true;
+        } else {
+            out.push(c);
+            in_digits = false;
+        }
+    }
+    out
+}
+
+/// Two items repeat each other when nothing but numbers tells them apart.
+/// Folding hides the middle of a run, so a run whose names differ (a feed of
+/// headlines, a nav bar) would hide what the agent came to act on.
+fn items_repeat(a: &PendingItem, b: &PendingItem) -> bool {
+    a.role == b.role && a.depth == b.depth && name_template(&a.name) == name_template(&b.name)
+}
+
 fn detect_fold_run(items: &[PendingItem], start: usize) -> Option<(usize, usize)> {
     let remaining = items.len() - start;
     for stride in 1..=4 {
@@ -375,7 +401,7 @@ fn detect_fold_run(items: &[PendingItem], start: usize) -> Option<(usize, usize)
         let mut count = 1;
         while start + (count + 1) * stride <= items.len() {
             let matches = (0..stride)
-                .all(|k| items[start + k].role == items[start + count * stride + k].role);
+                .all(|k| items_repeat(&items[start + k], &items[start + count * stride + k]));
             if !matches {
                 break;
             }
@@ -2215,8 +2241,70 @@ mod tests {
     }
 
     #[test]
+    fn fold_lists_keeps_a_feed_whose_names_differ_and_folds_its_templated_links() {
+        // Hacker News shape: every item is a link, so a role-only match would
+        // fold the whole page, headlines and nav included.
+        let mut nodes = Vec::new();
+        for name in ["Hacker News", "new", "past", "comments", "ask", "show"] {
+            nodes.push(name.to_string());
+        }
+        for i in 0..30 {
+            nodes.push(format!(
+                "Story headline {}",
+                ["alpha", "beta", "gamma"][i % 3].repeat(i + 1)
+            ));
+            nodes.push(format!("{} comments", i * 7));
+        }
+        let nodes: Vec<RendererNode> = nodes
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| RendererNode {
+                id: (i + 1) as u32,
+                role: "link".to_string(),
+                name,
+                interactive: true,
+                ..Default::default()
+            })
+            .collect();
+        let (feed, _) = build_from_renderer_with_options(
+            &renderer_frame(nodes),
+            Options {
+                compact: true,
+                fold_lists: true,
+                ..Options::default()
+            },
+            None,
+            1,
+        );
+        assert_eq!(feed.folded, 0, "{}", feed.text);
+        assert_eq!(feed.refs.len(), 66);
+
+        let replies: Vec<RendererNode> = (0..20)
+            .map(|i| RendererNode {
+                id: (i + 1) as u32,
+                role: "link".to_string(),
+                name: format!("reply to comment {i}"),
+                interactive: true,
+                ..Default::default()
+            })
+            .collect();
+        let (folded, _) = build_from_renderer_with_options(
+            &renderer_frame(replies),
+            Options {
+                compact: true,
+                fold_lists: true,
+                ..Options::default()
+            },
+            None,
+            1,
+        );
+        assert_eq!(folded.folded, 16);
+        assert!(folded.text.contains("[… +16 similar items folded (link);"));
+    }
+
+    #[test]
     fn fold_lists_never_folds_protected_middle_items_and_truncates_compact_names() {
-        let mut nodes: Vec<RendererNode> = (0..8)
+        let nodes: Vec<RendererNode> = (0..8)
             .map(|i| RendererNode {
                 id: (i + 1) as u32,
                 role: "button".to_string(),
@@ -2226,7 +2314,6 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        nodes[0].name = format!("First {}", "y".repeat(150));
         let frames = renderer_frame(nodes);
 
         let (snap, _) = build_from_renderer_with_options(
