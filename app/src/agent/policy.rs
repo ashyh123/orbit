@@ -662,6 +662,7 @@ pub fn evaluate_tool_call(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     fn settings_with_mode(mode: AgentSecurityMode) -> Settings {
@@ -671,6 +672,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn temp_test_dir(name: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!("orbit_policy_test_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -707,6 +709,9 @@ mod tests {
         assert!(allow_private_windows(&u));
     }
 
+    // Unix paths: `$HOME`, `/` and a symlink. The path rules have no Windows
+    // form yet.
+    #[cfg(unix)]
     #[test]
     fn read_path_blocks_ssh_symlink_and_traversal() {
         let dir = temp_test_dir("read_symlink");
@@ -761,6 +766,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_path_allows_downloads_and_temp_and_blocks_dotfiles_and_git() {
         let dir = temp_test_dir("write");
