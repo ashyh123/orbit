@@ -79,7 +79,7 @@ impl Global for Engine {}
 fn open_window(start: WindowStart, cx: &mut App) -> Option<WindowHandle<BrowserWindow>> {
     let options = window_options(&start, cx);
     let opened = cx.open_window(options, |window, cx| {
-        window.on_window_should_close(cx, ask_before_closing_the_last);
+        window.on_window_should_close(cx, ask_before_closing);
         cx.new(|cx| BrowserWindow::new(start, window, cx))
     });
     match opened {
@@ -115,10 +115,43 @@ fn ask_before_closing_the_last(window: &mut gpui::Window, cx: &mut App) -> bool 
     false
 }
 
-/// Closes `window` the way its close button does: the last one asks first
-/// while something is downloading.
+/// Whether `window` can close now. A browser window first asks its pages,
+/// so `beforeunload` gets its say as when one tab closes, and closes once
+/// they agree; then the last window asks about downloads as before.
+fn ask_before_closing(window: &mut gpui::Window, cx: &mut App) -> bool {
+    let Some(Some(browser)) = window.root::<BrowserWindow>() else {
+        return ask_before_closing_the_last(window, cx);
+    };
+    let check = browser.update(cx, |this, cx| {
+        // Asked already: the first close goes through once they answer.
+        (!this.is_asking_pages_to_leave()).then(|| this.ask_pages_to_leave(window, cx))
+    });
+    let answer = match check {
+        None => return false,
+        Some(None) => return ask_before_closing_the_last(window, cx),
+        Some(Some(answer)) => answer,
+    };
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        // A check that went away with its window has nothing left to close.
+        if answer.await == Ok(true) {
+            handle
+                .update(cx, |_, window, cx| {
+                    if ask_before_closing_the_last(window, cx) {
+                        window.remove_window();
+                    }
+                })
+                .ok();
+        }
+    })
+    .detach();
+    false
+}
+
+/// Closes `window` the way its close button does: a browser window's pages
+/// are asked first, and the last window asks while something is downloading.
 fn close_window(window: &mut gpui::Window, cx: &mut App) {
-    if ask_before_closing_the_last(window, cx) {
+    if ask_before_closing(window, cx) {
         window.remove_window();
     }
 }
@@ -252,7 +285,7 @@ fn open_waiting(
     cx: &mut App,
 ) -> Option<WindowHandle<BrowserWindow>> {
     let opened = ahead.update(cx, |this, window, cx| {
-        window.on_window_should_close(cx, ask_before_closing_the_last);
+        window.on_window_should_close(cx, ask_before_closing);
         this.open(start, window, cx);
         // The cover goes once the browser has drawn itself under it: taken
         // away now, the window would be bare for the frame in between.
@@ -615,19 +648,73 @@ fn quit_now(cx: &mut App) {
     cx.quit();
 }
 
-/// Quits, after asking if downloads are still going. With no window left
-/// to ask in, it quits.
+/// Quits, after asking if downloads are still going and then asking the
+/// pages, as [`quit_once_pages_agree`] does. With no window left to ask in,
+/// it quits.
 fn quit_unless_downloading(cx: &mut App) {
     let Some(answer) = ask_to_quit(cx) else {
-        quit_now(cx);
+        quit_once_pages_agree(cx);
         return;
     };
     cx.spawn(async move |cx| {
         if answer.await == Ok(1) {
-            cx.update(quit_now);
+            cx.update(quit_once_pages_agree);
         }
     })
     .detach();
+}
+
+/// Quits once every browser window's pages agree to go, so `beforeunload`
+/// can keep what is typed in a page from being lost. If the user stays on
+/// one, nothing quits, and the other windows stop asking.
+fn quit_once_pages_agree(cx: &mut App) {
+    let checks: Vec<_> = browser_windows(cx)
+        .into_iter()
+        .filter_map(|handle| {
+            handle
+                .update(cx, |this, window, cx| this.ask_pages_to_leave(window, cx))
+                .ok()
+                .flatten()
+        })
+        .collect();
+    if checks.is_empty() {
+        quit_now(cx);
+        return;
+    }
+    cx.spawn(async move |cx| {
+        if all_agree(checks).await {
+            cx.update(quit_now);
+        } else {
+            cx.update(|cx| {
+                for handle in browser_windows(cx) {
+                    handle
+                        .update(cx, |this, _, cx| this.stop_asking_pages_to_leave(cx))
+                        .ok();
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+fn browser_windows(cx: &App) -> Vec<WindowHandle<BrowserWindow>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|handle| handle.downcast::<BrowserWindow>())
+        .collect()
+}
+
+/// Whether every check says yes, at the first no. A check whose window went
+/// away has no page left to keep.
+async fn all_agree(mut checks: Vec<futures::channel::oneshot::Receiver<bool>>) -> bool {
+    while !checks.is_empty() {
+        let (answer, _, rest) = futures::future::select_all(checks).await;
+        if answer == Ok(false) {
+            return false;
+        }
+        checks = rest;
+    }
+    true
 }
 
 fn main() {
