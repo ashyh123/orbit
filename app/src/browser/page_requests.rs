@@ -26,7 +26,7 @@ use super::{
 use crate::{style::*, text_input::TextInput, url::display_host};
 
 /// How long a page gets to agree to close before it is closed anyway.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How much of what a page says is shown. It could say anything, at any length.
 const MAX_MESSAGE: usize = 300;
 
@@ -37,6 +37,8 @@ pub(super) struct PageRequests {
     closing: HashMap<u64, Closing>,
     /// The strip showing, while it has a field or the keyboard to look after.
     shown: Option<ShownRequest>,
+    /// The pages being asked whether the window may go (`super::leaving`).
+    pub(super) leaving: super::leaving::Leaving,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,7 +86,7 @@ enum Fields {
     },
 }
 
-fn is_leave_prompt(request: &PageRequest) -> bool {
+pub(super) fn is_leave_prompt(request: &PageRequest) -> bool {
     matches!(
         request,
         PageRequest::Dialog {
@@ -220,15 +222,23 @@ impl BrowserWindow {
         cx.observe_in(webview, window, move |this, webview, window, cx| {
             // Closing the tab was the user's own doing, so this one prompt may
             // come forward, or the tab would seem to refuse to close.
-            let closing = this.page_ui.requests.closing.get(&tab_id) == Some(&Closing::Asked);
+            // So may one asked as the window quits or closes, and the window
+            // with it, as the user is waiting on its answer.
+            let leaving = this.is_asked_to_leave(tab_id);
+            let closing =
+                leaving || this.page_ui.requests.closing.get(&tab_id) == Some(&Closing::Asked);
             // Never over a first run's welcome page: the tab stays, asking,
             // for once the browser is open.
             if closing
                 && !this.is_onboarding()
-                && this.active != Some(tab_id)
                 && webview.read(cx).page_requests().iter().any(is_leave_prompt)
             {
-                this.activate(tab_id, window, cx);
+                if this.active != Some(tab_id) {
+                    this.activate(tab_id, window, cx);
+                }
+                if leaving && !window.is_window_active() {
+                    window.activate_window();
+                }
             }
         })
         .detach();
@@ -307,6 +317,7 @@ impl BrowserWindow {
         page.answer_page_request(request, answer);
         if stayed {
             self.page_ui.requests.closing.remove(&tab);
+            self.page_stayed(tab, cx);
         }
         cx.notify();
     }

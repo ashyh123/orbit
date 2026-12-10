@@ -149,9 +149,11 @@ pub struct WebviewOptions {
     /// because the page is a native view above gpui's layer.
     pub windowed: bool,
     /// In windowed mode, keystrokes the application handles itself (in gpui
-    /// binding syntax, like `cmd-t`). Keys go to the page's own view there, so
-    /// these are taken from it before the page sees them and dispatched to
-    /// gpui. Anything else (`cmd-c`, `cmd-v`, ...) stays with the page.
+    /// binding syntax, like `cmd-t`), dispatched to gpui from the page's own
+    /// view. As in Chrome, only tab, window and app keys (`cmd-t`, `cmd-w`,
+    /// ...) are taken before the page sees them; the page gets the rest first,
+    /// and gpui only those it leaves unhandled. Anything else (`cmd-c`,
+    /// `cmd-v`, ...) stays with the page.
     pub reserved_shortcuts: Vec<String>,
     /// Builds the page's right-click menu. `None` keeps Chromium's. macOS
     /// (CEF) only.

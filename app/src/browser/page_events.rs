@@ -153,6 +153,7 @@ impl BrowserWindow {
         match event {
             WebviewEvent::Message(message) => {
                 self.on_idle_answer(tab_id, message, cx);
+                self.on_leave_answer(tab_id, message, cx);
                 self.on_orbit_page_message(tab_id, message, window, cx);
                 self.on_page_message(tab_id, message, window, cx)
             }
@@ -179,6 +180,8 @@ impl BrowserWindow {
                 let page = self.page_of(tab_id);
                 self.on_context_command(tab_id, page, *command, target, window, cx)
             }
+            // Agreeing to let its window go closes nothing by itself.
+            WebviewEvent::CloseRequested if self.page_agreed_to_leave(tab_id, cx) => {}
             WebviewEvent::CloseRequested => {
                 self.page_may_close(tab_id);
                 self.on_page_close_requested(tab_id, window, cx)

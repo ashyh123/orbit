@@ -4,9 +4,12 @@
 // any of this fails, the original getDisplayMedia is still there.
 //
 // The tracks are kept an eye on either way, for the Stop Sharing control in the
-// sidebar, which asks here first when told to stop. Whether anything is still
-// being captured is the engine's to say, never this script's: the page can
-// reach around it.
+// sidebar. Told to stop, the script stops these tracks and only these: a call's
+// camera and microphone go on, as in Chrome. It says `sharing` when it hands
+// the page a stream, and `stopped` once none of its tracks is live, whether
+// the app or the page stopped them, and the app takes the control down on
+// that. The engine only says when all video has ended, which a camera keeps
+// from happening.
 (() => {
   try {
     // How long the app gets to say it heard. Past this it is not listening,
@@ -39,6 +42,13 @@
       window.UserActivation?.prototype ?? {},
       'isActive',
     )?.get;
+    // Whether a track is still live, from the engine rather than from events
+    // the page can dispatch itself.
+    const readyState = Object.getOwnPropertyDescriptor(
+      window.MediaStreamTrack?.prototype ?? {},
+      'readyState',
+    )?.get;
+    const ended = track => !readyState || apply(readyState, track, []) === 'ended';
 
     // Replies waited on, by request id.
     const asked = create(null);
@@ -53,7 +63,12 @@
       'gpui-cef:message:orbit-share:',
       'gpui.bridge.dc',
       reply => {
-        if (reply.stop && live.size > 0) stopAll();
+        // Answered even with nothing to stop: the app then knows the script
+        // heard, and has no tracks of its to wait for.
+        if (reply.stop) {
+          stopAll();
+          send({ kind: 'stopped' });
+        }
         const id = reply.id;
         if (typeof id === 'string') asked[id]?.(reply);
       },
@@ -116,6 +131,12 @@
       };
     };
 
+    // Lets go of a track that has ended, and says so once the last one has.
+    const forget = track => {
+      if (!ended(track) || !live.delete(track)) return;
+      if (live.size === 0) send({ kind: 'stopped' });
+    };
+
     const watchTrack = track => {
       const stop = track.stop;
       const clone = track.clone;
@@ -123,18 +144,20 @@
       live.add(track);
       track.stop = function () {
         apply(stop, track, []);
-        live.delete(track);
+        forget(track);
       };
       track.clone = function () {
         const copy = apply(clone, track, []);
         watchTrack(copy);
         return copy;
       };
-      track.addEventListener('ended', () => live.delete(track));
+      track.addEventListener('ended', () => forget(track));
     };
 
     const watchStream = stream => {
-      stream.getTracks().forEach(watchTrack);
+      const tracks = stream.getTracks();
+      tracks.forEach(watchTrack);
+      if (tracks.length > 0) send({ kind: 'sharing' });
       const clone = stream.clone;
       stream.clone = function () {
         return watchStream(apply(clone, stream, []));
@@ -146,6 +169,7 @@
       for (const track of [...live]) {
         const stop = stops.get(track);
         if (stop) apply(stop, track, []);
+        live.delete(track);
         // Stopping from outside looks like the source going away, which pages
         // listen for. A plain stop() would leave their call UI showing it live.
         track.dispatchEvent(new Event('ended'));

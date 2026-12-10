@@ -371,6 +371,170 @@ fn shortcut_key(code: i32) -> Option<(&'static str, Option<&'static str>)> {
     })
 }
 
+/// The browser shortcuts no page gets to see, as in Chrome and Safari: the
+/// ones that open, close and pick tabs, windows and Spaces, or leave the app.
+/// Every other browser shortcut goes to the page first, and runs only if the
+/// page leaves the key alone (see [`ShortcutRoute::PageFirst`]).
+const HARD_RESERVED: &[&str] = &[
+    "secondary-t",
+    "secondary-shift-t",
+    "secondary-n",
+    "secondary-shift-n",
+    "secondary-w",
+    "secondary-shift-w",
+    "secondary-q",
+    "secondary-l",
+    "secondary-,",
+    "secondary-1",
+    "secondary-2",
+    "secondary-3",
+    "secondary-4",
+    "secondary-5",
+    "secondary-6",
+    "secondary-7",
+    "secondary-8",
+    "secondary-9",
+    "ctrl-tab",
+    "ctrl-shift-tab",
+    // Tab cycling, both spellings gpui bindings use.
+    "secondary-{",
+    "secondary-}",
+    "secondary-shift-[",
+    "secondary-shift-]",
+    #[cfg(target_os = "macos")]
+    "cmd-alt-left",
+    #[cfg(target_os = "macos")]
+    "cmd-alt-right",
+    #[cfg(target_os = "macos")]
+    "cmd-alt-up",
+    #[cfg(target_os = "macos")]
+    "cmd-alt-down",
+    #[cfg(target_os = "macos")]
+    "cmd-h",
+    #[cfg(target_os = "macos")]
+    "cmd-alt-h",
+    #[cfg(target_os = "macos")]
+    "cmd-m",
+    #[cfg(target_os = "macos")]
+    "ctrl-cmd-f",
+    #[cfg(target_os = "macos")]
+    "ctrl-1",
+    #[cfg(target_os = "macos")]
+    "ctrl-2",
+    #[cfg(target_os = "macos")]
+    "ctrl-3",
+    #[cfg(target_os = "macos")]
+    "ctrl-4",
+    #[cfg(target_os = "macos")]
+    "ctrl-5",
+    #[cfg(target_os = "macos")]
+    "ctrl-6",
+    #[cfg(target_os = "macos")]
+    "ctrl-7",
+    #[cfg(target_os = "macos")]
+    "ctrl-8",
+    #[cfg(target_os = "macos")]
+    "ctrl-9",
+    #[cfg(not(target_os = "macos"))]
+    "ctrl-pageup",
+    #[cfg(not(target_os = "macos"))]
+    "ctrl-pagedown",
+    #[cfg(not(target_os = "macos"))]
+    "ctrl-alt-left",
+    #[cfg(not(target_os = "macos"))]
+    "ctrl-alt-right",
+    #[cfg(not(target_os = "macos"))]
+    "f11",
+    #[cfg(not(target_os = "macos"))]
+    "alt-1",
+    #[cfg(not(target_os = "macos"))]
+    "alt-2",
+    #[cfg(not(target_os = "macos"))]
+    "alt-3",
+    #[cfg(not(target_os = "macos"))]
+    "alt-4",
+    #[cfg(not(target_os = "macos"))]
+    "alt-5",
+    #[cfg(not(target_os = "macos"))]
+    "alt-6",
+    #[cfg(not(target_os = "macos"))]
+    "alt-7",
+    #[cfg(not(target_os = "macos"))]
+    "alt-8",
+    #[cfg(not(target_os = "macos"))]
+    "alt-9",
+];
+
+fn same_keys(a: &gpui::Keystroke, b: &gpui::Keystroke) -> bool {
+    a.modifiers == b.modifiers && a.key == b.key
+}
+
+/// Whether a keystroke is one of [`HARD_RESERVED`].
+pub(crate) fn is_hard_reserved(keystroke: &gpui::Keystroke) -> bool {
+    static PARSED: std::sync::OnceLock<Vec<gpui::Keystroke>> = std::sync::OnceLock::new();
+    PARSED
+        .get_or_init(|| {
+            HARD_RESERVED
+                .iter()
+                .filter_map(|keys| gpui::Keystroke::parse(keys).ok())
+                .collect()
+        })
+        .iter()
+        .any(|reserved| same_keys(reserved, keystroke))
+}
+
+/// Who gets a key pressed while a page has the keyboard. Ordered: when a
+/// key could be read more than one way, the greatest route wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ShortcutRoute {
+    /// No browser shortcut: the page's alone.
+    Page,
+    /// A browser shortcut the page sees first. The browser runs it only if
+    /// the page leaves it unhandled (no `preventDefault`, no editing command).
+    PageFirst,
+    /// Taken before the page sees it.
+    Browser,
+}
+
+/// The route of a keystroke, given whether the browser binds it at all
+/// (`bound`) and whether it is held back from pages until the user next types
+/// in one (`held_until_typing`, see `Runtime::reserve_until_typing`).
+pub(crate) fn route_shortcut(
+    keystroke: &gpui::Keystroke,
+    bound: bool,
+    held_until_typing: bool,
+) -> ShortcutRoute {
+    if held_until_typing || (bound && is_hard_reserved(keystroke)) {
+        ShortcutRoute::Browser
+    } else if bound {
+        ShortcutRoute::PageFirst
+    } else {
+        ShortcutRoute::Page
+    }
+}
+
+/// The ways gpui bindings may spell a keystroke: as it is, and, for Shift
+/// with a key that has a shifted symbol, as that symbol (`cmd-shift-[` and
+/// `cmd-{`), as [`shortcut_candidates`] does for a CEF key event.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn spellings(keystroke: &gpui::Keystroke) -> Vec<gpui::Keystroke> {
+    const SHIFTED: [(&str, &str); 4] = [("=", "+"), ("-", "_"), ("[", "{"), ("]", "}")];
+    let mut spellings = vec![keystroke.clone()];
+    if keystroke.modifiers.shift {
+        if let Some((_, shifted)) = SHIFTED.iter().find(|(key, _)| *key == keystroke.key) {
+            spellings.push(gpui::Keystroke {
+                modifiers: Modifiers {
+                    shift: false,
+                    ..keystroke.modifiers
+                },
+                key: (*shifted).into(),
+                key_char: None,
+            });
+        }
+    }
+    spellings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +794,104 @@ mod tests {
         assert_eq!(windows_key_code("unknownkey"), 0);
         // Multi-byte input must not panic on a byte-wise slice.
         assert_eq!(windows_key_code("あ"), 0);
+    }
+
+    fn parsed(keys: &str) -> Keystroke {
+        Keystroke::parse(keys).unwrap_or_else(|error| panic!("{keys}: {error}"))
+    }
+
+    #[test]
+    fn every_hard_reserved_shortcut_is_one_gpui_can_read() {
+        for keys in HARD_RESERVED {
+            assert!(Keystroke::parse(keys).is_ok(), "{keys}");
+        }
+    }
+
+    #[test]
+    fn tab_window_and_app_shortcuts_are_hard_reserved() {
+        for keys in [
+            "secondary-t",
+            "secondary-shift-t",
+            "secondary-w",
+            "secondary-n",
+            "secondary-shift-n",
+            "secondary-q",
+            "secondary-l",
+            "secondary-1",
+            "secondary-9",
+            "ctrl-tab",
+            "secondary-{",
+            "secondary-}",
+        ] {
+            assert!(is_hard_reserved(&parsed(keys)), "{keys}");
+        }
+    }
+
+    #[test]
+    fn shortcuts_editors_use_are_not_hard_reserved() {
+        // Google Docs underline and indent, VS Code's delete line, and the
+        // page's own find, find next, print, save, bookmark and view keys.
+        for keys in [
+            "secondary-u",
+            "secondary-[",
+            "secondary-]",
+            "secondary-shift-k",
+            "secondary-s",
+            "secondary-d",
+            "secondary-f",
+            "secondary-g",
+            "secondary-p",
+            "secondary-r",
+            "secondary-y",
+            "secondary-b",
+            "secondary-z",
+            "secondary-c",
+            "secondary-v",
+        ] {
+            assert!(!is_hard_reserved(&parsed(keys)), "{keys}");
+        }
+    }
+
+    #[test]
+    fn a_bound_shortcut_goes_to_the_page_first_unless_hard_reserved() {
+        let route = |keys: &str| route_shortcut(&parsed(keys), true, false);
+        assert_eq!(route("secondary-t"), ShortcutRoute::Browser);
+        assert_eq!(route("secondary-w"), ShortcutRoute::Browser);
+        assert_eq!(route("secondary-u"), ShortcutRoute::PageFirst);
+        assert_eq!(route("secondary-["), ShortcutRoute::PageFirst);
+        assert_eq!(route("secondary-shift-k"), ShortcutRoute::PageFirst);
+        assert_eq!(route("secondary-s"), ShortcutRoute::PageFirst);
+        assert_eq!(route("secondary-d"), ShortcutRoute::PageFirst);
+        assert_eq!(route("secondary-f"), ShortcutRoute::PageFirst);
+    }
+
+    #[test]
+    fn an_unbound_key_is_the_pages_even_if_hard_reserved() {
+        // The browser takes only keys it has something to do with.
+        assert_eq!(
+            route_shortcut(&parsed("secondary-shift-w"), false, false),
+            ShortcutRoute::Page
+        );
+        assert_eq!(
+            route_shortcut(&parsed("secondary-b"), false, false),
+            ShortcutRoute::Page
+        );
+    }
+
+    #[test]
+    fn a_key_held_until_typing_is_the_browsers() {
+        // Cmd-Z right after closing a tab reopens it, as before.
+        assert_eq!(
+            route_shortcut(&parsed("secondary-z"), false, true),
+            ShortcutRoute::Browser
+        );
+    }
+
+    #[test]
+    fn a_shifted_symbol_is_spelled_both_ways() {
+        let spelled = spellings(&parsed("cmd-shift-["));
+        assert_eq!(spelled.len(), 2);
+        assert!(same_keys(&spelled[1], &parsed("cmd-{")));
+        assert_eq!(spellings(&parsed("cmd-u")).len(), 1);
     }
 }

@@ -825,9 +825,13 @@ wrap_load_handler! {
     }
 }
 
-/// Windowed mode: keys go to CEF's own view, so browser shortcuts (Cmd-T and
-/// friends) have to be picked out here, before the page sees them, and handed
-/// to gpui. Everything else, Cmd-C and Cmd-V included, stays with the page.
+/// Windowed mode: keys go to CEF's own view, so browser shortcuts have to be
+/// picked out here and handed to gpui. As in Chrome, only a few (Cmd-T,
+/// Cmd-W and friends, see `input::HARD_RESERVED`) are taken before the page
+/// sees them. The rest go to the page first, flagged as shortcuts, and come
+/// back to `on_key_event` only if the page left them unhandled: Cmd-U
+/// underlines in a document and shows the source elsewhere. Keys the browser
+/// has nothing to do with stay with the page, Cmd-C and Cmd-V included.
 #[derive(Clone)]
 pub(crate) struct KeyboardState {
     pub(crate) shared: Rc<Shared>,
@@ -844,7 +848,7 @@ wrap_keyboard_handler! {
             browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
             _os_event: CefOsEvent<'_>,
-            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+            is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let Some(event) = event else { return 0 };
             // GPUI_CEF_INPUT_TRACE: each key event as Chromium has it, before
@@ -871,16 +875,24 @@ wrap_keyboard_handler! {
                     return 1;
                 }
             }
-            match super::input::shortcut_candidates(event.modifiers, event.windows_key_code)
-                .into_iter()
-                .find(|keystroke| self.state.shared.is_reserved_shortcut(keystroke))
-            {
-                Some(keystroke) => {
+            let candidates =
+                super::input::shortcut_candidates(event.modifiers, event.windows_key_code);
+            match self.state.shared.shortcut_route(&candidates) {
+                (super::input::ShortcutRoute::Browser, Some(keystroke)) => {
+                    super::input_trace(format_args!("browser takes {keystroke:?} first"));
                     self.state.shared.push_shortcut(keystroke);
-                    super::pump::schedule(0.);
                     1
                 }
-                None => {
+                (super::input::ShortcutRoute::PageFirst, _) => {
+                    // The page gets it, and Chromium sends it on to
+                    // `on_key_event` if the page leaves it alone. Not typing:
+                    // the keys held back until typing stay held.
+                    if let Some(is_keyboard_shortcut) = is_keyboard_shortcut {
+                        *is_keyboard_shortcut = 1;
+                    }
+                    0
+                }
+                _ => {
                     // The page gets it. In a field, that is the user typing,
                     // which is what some keys were only held back until.
                     if event.focus_on_editable_field != 0
@@ -889,6 +901,38 @@ wrap_keyboard_handler! {
                         super::shared::typed_into_a_page();
                     }
                     0
+                }
+            }
+        }
+
+        fn on_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: CefOsEvent<'_>,
+        ) -> ::std::os::raw::c_int {
+            // A key the page did not handle. If it is a browser shortcut,
+            // the browser runs it now; otherwise CEF does what it would.
+            let Some(event) = event else { return 0 };
+            if event.type_ != KeyEventType::RAWKEYDOWN && event.type_ != KeyEventType::KEYDOWN {
+                return 0;
+            }
+            // Off screen, gpui's keymap has had every key before the page
+            // (see `Webview::send_key_down`), and only the windowed pump
+            // hands shortcuts back to gpui.
+            if !self.state.shared.is_windowed() {
+                return 0;
+            }
+            let candidates =
+                super::input::shortcut_candidates(event.modifiers, event.windows_key_code);
+            match self.state.shared.shortcut_route(&candidates) {
+                (super::input::ShortcutRoute::Page, _) | (_, None) => 0,
+                (_, Some(keystroke)) => {
+                    super::input_trace(format_args!(
+                        "page left {keystroke:?} alone: the browser runs it"
+                    ));
+                    self.state.shared.push_shortcut(keystroke);
+                    1
                 }
             }
         }

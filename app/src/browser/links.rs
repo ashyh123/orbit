@@ -784,8 +784,12 @@ impl BrowserWindow {
                 }
                 if let Some(sid) = opener_controlled_space {
                     if let Some(idx) = self.spaces.iter().position(|s| s.id == sid) {
+                        // A page the agent is on opened it: the agent goes
+                        // with it. One the person is on leaves its target be.
                         if let Some(control) = self.spaces[idx].control.as_mut() {
-                            control.active_tab = Some(id);
+                            if control.active_tab == Some(tab_id) {
+                                control.active_tab = Some(id);
+                            }
                         }
                         self.spaces[idx].last_active = Some(id);
                         if !self.should_follow_agent_tab(idx, window) {
@@ -900,8 +904,12 @@ impl BrowserWindow {
                 if let Some(sid) = opener_controlled_space {
                     if let Some(idx) = self.spaces.iter().position(|s| s.id == sid) {
                         if !background {
+                            // As in `open_from`: only a popup from the
+                            // agent's own target moves it.
                             if let Some(control) = self.spaces[idx].control.as_mut() {
-                                control.active_tab = Some(id);
+                                if control.active_tab == Some(tab_id) {
+                                    control.active_tab = Some(id);
+                                }
                             }
                             self.spaces[idx].last_active = Some(id);
                         }

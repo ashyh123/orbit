@@ -6,8 +6,22 @@
 //! `getUserMedia`. While it does, the sidebar shows a Stop Sharing control.
 //!
 //! That control goes when the engine says the page's video capture has
-//! ended, never on the page's word. The engine's word is about all video, so a
-//! call's camera keeps the control up, and using it then reloads the page.
+//! ended, or when the script says the tracks it handed out have all stopped.
+//! The engine's word is about all video, so in a call with the camera on it
+//! never comes: the script's word is what ends the share then. Stop asks the
+//! script to stop its tracks, the screen's and nothing else, so the call and
+//! its camera go on, as in Chrome; the page hears `ended` and updates its own
+//! UI. The same goes when the page stops presenting by itself.
+//!
+//! The script's word is trusted for shares it handed out (it says `sharing`),
+//! with the channel token, so the page cannot forge it; a page that copies a
+//! track behind the script's back can still keep capturing after the control
+//! has gone, which needs the engine to report screen capture apart from the
+//! camera to close. Shares the script never saw, like one started in a frame,
+//! where it does not run, wait for the engine. If Stop gets no answer, the
+//! page is reloaded, which always ends capture: straight away if the page is
+//! not using the microphone, otherwise only once the user presses the
+//! control a second time, now labelled Reload, since that ends the call.
 //!
 //! CEF does not tell the app which source a page asks for, only that it asks
 //! for one. So choosing a source sets aside one strip-free screen request for
@@ -55,8 +69,8 @@ const TICKET_LIFETIME: Duration = Duration::from_secs(10);
 /// How long an armed ticket waits for the engine to report the script's
 /// request. It is asked for straight after, so this is plenty.
 const ARMED_LIFETIME: Duration = Duration::from_secs(1);
-/// How long a page gets to stop by itself before it is reloaded, which always
-/// works: Stop Sharing must not depend on the page's cooperation.
+/// How long the script gets to say it stopped before the page is reloaded,
+/// or the user is offered that: Stop Sharing must not depend on the page.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const SHARE_RED: u32 = 0xff6b6b;
 const PICKER_WIDTH: f32 = 620.;
@@ -83,6 +97,10 @@ enum Message {
     Failed {
         id: String,
     },
+    /// The script handed the page a captured stream.
+    Sharing,
+    /// None of the tracks the script handed out is live any more.
+    Stopped,
 }
 
 /// Reads a message from a page, and the token it quotes. `None` for anything
@@ -103,6 +121,8 @@ fn parse(text: &str) -> Option<(Message, Option<String>)> {
         "pick" => Message::Pick { id: id()? },
         "capturing" => Message::Capturing { id: id()? },
         "failed" => Message::Failed { id: id()? },
+        "sharing" => Message::Sharing,
+        "stopped" => Message::Stopped,
         _ => return None,
     };
     Some((message, envelope.token))
@@ -123,6 +143,20 @@ pub(super) struct Share {
     number: u64,
     /// The engine has reported video from the page since it started.
     live: bool,
+    /// The script handed out this share's tracks, so its word that they
+    /// stopped ends it.
+    scripted: bool,
+    /// Stop went unanswered during a call: the next Stop reloads the page.
+    confirm_reload: bool,
+}
+
+/// What to do when the script did not answer Stop in time.
+#[derive(Debug, PartialEq, Eq)]
+enum Fallback {
+    /// Nothing else is captured that a reload would cut off.
+    Reload,
+    /// The page is using the microphone, most likely a call: ask first.
+    Confirm,
 }
 
 /// A source picked for a site, which lets one screen request of that site's
@@ -199,9 +233,67 @@ impl ShareState {
 
     fn started(&mut self, tab: u64) {
         self.shares += 1;
-        let live = self.active.get(&tab).is_some_and(|share| share.live);
         let number = self.shares;
-        self.active.insert(tab, Share { number, live });
+        let share = self.active.entry(tab).or_insert(Share {
+            number,
+            live: false,
+            scripted: false,
+            confirm_reload: false,
+        });
+        share.number = number;
+        share.confirm_reload = false;
+    }
+
+    /// The script in `tab` handed the page a stream. A share it reports is
+    /// one to show even if the app has not seen it start.
+    fn script_sharing(&mut self, tab: u64) {
+        if !self.active.contains_key(&tab) {
+            self.started(tab);
+        }
+        if let Some(share) = self.active.get_mut(&tab) {
+            share.scripted = true;
+        }
+    }
+
+    /// The script in `tab` says its tracks have all stopped. Says whether
+    /// that ended a share: only one the script handed out.
+    fn script_stopped(&mut self, tab: u64) -> bool {
+        let ended = self.active.get(&tab).is_some_and(|share| share.scripted);
+        if ended {
+            self.ended(tab);
+        }
+        ended
+    }
+
+    /// A new document is up in `tab`: its script holds none of the last one's
+    /// tracks.
+    fn new_document(&mut self, tab: u64) {
+        self.tickets.remove(&tab);
+        if let Some(share) = self.active.get_mut(&tab) {
+            share.scripted = false;
+        }
+    }
+
+    /// Whether the user has been asked to confirm reloading `tab`.
+    fn confirming(&self, tab: u64) -> bool {
+        self.active
+            .get(&tab)
+            .is_some_and(|share| share.confirm_reload)
+    }
+
+    /// Stop on share `number` went unanswered. `call` says whether the page
+    /// is using the microphone. `None` if that share has ended meanwhile.
+    fn stop_unanswered(&mut self, tab: u64, number: u64, call: bool) -> Option<Fallback> {
+        let share = self
+            .active
+            .get_mut(&tab)
+            .filter(|share| share.number == number)?;
+        if call {
+            share.confirm_reload = true;
+            Some(Fallback::Confirm)
+        } else {
+            Some(Fallback::Reload)
+        }
     }
 
     /// The tab has nothing to share any more, or never got as far.
@@ -232,7 +324,7 @@ impl ShareState {
         let stale = self
             .active
             .get(&tab)
-            .is_some_and(|share| share.number == number && !share.live);
+            .is_some_and(|share| share.number == number && !share.live && !share.scripted);
         if stale {
             self.ended(tab);
         }
@@ -429,8 +521,12 @@ impl BrowserWindow {
             // Nothing set aside for the last document is for this one. If it
             // was sharing, the engine will say when that has ended.
             Message::Ready => {
-                self.sharing.state.tickets.remove(&tab_id);
+                self.sharing.state.new_document(tab_id);
                 self.close_picker_of(tab_id, cx);
+            }
+            Message::Sharing => self.sharing.state.script_sharing(tab_id),
+            Message::Stopped => {
+                self.sharing.state.script_stopped(tab_id);
             }
             Message::Pick { id } => {
                 // Only the page in front of the user may interrupt, and only
@@ -569,8 +665,10 @@ impl BrowserWindow {
         reply_to_share(&webview, reply, cx);
     }
 
-    /// Stops a tab's capture: by asking the page, whose script holds the
-    /// tracks, and by reloading it if the share is still up after that.
+    /// Stops a tab's capture by asking the page's script, which holds the
+    /// screen's tracks and stops only those. If that goes unanswered, the
+    /// page is reloaded, at once unless that would cut off a call; then on
+    /// the user's second press.
     fn stop_sharing(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let (Some(webview), Some(share)) = (
             self.tab_webview(tab_id),
@@ -578,20 +676,39 @@ impl BrowserWindow {
         ) else {
             return;
         };
+        if self.sharing.state.confirming(tab_id) {
+            webview.read(cx).reload();
+            self.sharing.state.ended(tab_id);
+            cx.notify();
+            return;
+        }
         reply_to_share(&webview, json!({ "stop": true }), cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(STOP_GRACE).await;
             this.update(cx, |this, cx| {
-                if this.sharing.state.share_of(tab_id) == Some(share) {
-                    webview.read(cx).reload();
-                    this.show_toast(
+                let call = webview.read(cx).media_access().microphone;
+                match this.sharing.state.stop_unanswered(tab_id, share, call) {
+                    Some(Fallback::Reload) => {
+                        webview.read(cx).reload();
+                        this.sharing.state.ended(tab_id);
+                        this.show_toast(
+                            t(
+                                "页面仍在共享，已重新加载。",
+                                "The page kept sharing, so it was reloaded.",
+                            ),
+                            cx,
+                        );
+                    }
+                    Some(Fallback::Confirm) => this.show_toast(
                         t(
-                            "页面仍在共享，已重新加载。",
-                            "The page kept sharing, so it was reloaded.",
+                            "页面没有停止共享。再按一次“重新加载”会重新加载页面，通话将中断。",
+                            "The page kept sharing. Press Reload to reload it, which ends the call.",
                         ),
                         cx,
-                    );
+                    ),
+                    None => {}
                 }
+                cx.notify();
             })
             .ok();
         })
@@ -660,7 +777,11 @@ impl BrowserWindow {
                         cx.stop_propagation();
                         this.stop_sharing(tab_id, cx);
                     }))
-                    .child(t("停止", "Stop")),
+                    .child(if self.sharing.state.confirming(tab_id) {
+                        t("重新加载", "Reload")
+                    } else {
+                        t("停止", "Stop")
+                    }),
             )
     }
 }
@@ -1162,7 +1283,78 @@ mod tests {
     }
 
     #[test]
-    fn only_the_engine_ends_a_share() {
+    fn the_script_s_messages_read_back() {
+        let (message, token) = parse(r#"{"kind":"stopped","token":"t"}"#).unwrap();
+        assert_eq!(message, Message::Stopped);
+        assert_eq!(token.as_deref(), Some("t"));
+        let (message, _) = parse(r#"{"kind":"sharing","token":"t"}"#).unwrap();
+        assert_eq!(message, Message::Sharing);
+    }
+
+    #[test]
+    fn stopping_the_screen_in_a_call_ends_the_share_while_the_camera_runs() {
+        let mut state = ShareState::default();
+        state.started(1);
+        // The camera, and then the screen: the engine sees video throughout.
+        state.video_reported(1, true);
+        state.script_sharing(1);
+        assert!(state.script_stopped(1));
+        assert_eq!(state.share_of(1), None);
+        // The camera going on afterwards is not a share.
+        assert!(!state.video_reported(1, true));
+        assert_eq!(state.share_of(1), None);
+    }
+
+    #[test]
+    fn the_script_cannot_end_a_share_it_did_not_hand_out() {
+        let mut state = ShareState::default();
+        // Allowed in the strip for a frame, where the script does not run.
+        state.started(1);
+        state.video_reported(1, true);
+        assert!(!state.script_stopped(1));
+        assert!(state.share_of(1).is_some());
+        // Nor one from the document before the last navigation.
+        state.script_sharing(1);
+        state.new_document(1);
+        assert!(!state.script_stopped(1));
+        assert!(state.video_reported(1, false));
+    }
+
+    #[test]
+    fn a_share_the_script_reports_shows_even_if_it_started_unseen() {
+        let mut state = ShareState::default();
+        state.script_sharing(1);
+        let number = state.share_of(1).unwrap();
+        // The camera already on hides the screen's start from the engine.
+        assert!(!state.expire(1, number));
+        assert!(state.share_of(1).is_some());
+    }
+
+    #[test]
+    fn an_unanswered_stop_reloads_only_when_no_call_would_be_cut_off() {
+        let mut state = ShareState::default();
+        state.started(1);
+        let number = state.share_of(1).unwrap();
+        assert_eq!(
+            state.stop_unanswered(1, number, false),
+            Some(Fallback::Reload)
+        );
+        assert!(!state.confirming(1));
+        assert_eq!(
+            state.stop_unanswered(1, number, true),
+            Some(Fallback::Confirm)
+        );
+        assert!(state.confirming(1));
+        // A share started since is not the one that went unanswered.
+        state.started(1);
+        assert!(!state.confirming(1));
+        assert_eq!(state.stop_unanswered(1, number, true), None);
+        state.ended(1);
+        assert_eq!(state.stop_unanswered(1, number, false), None);
+    }
+
+    #[test]
+    fn the_engine_ends_a_share_once_it_has_seen_it() {
         let mut state = ShareState::default();
         state.started(1);
         // Reported before the capture has got going.

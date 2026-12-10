@@ -410,6 +410,11 @@ impl CommandBar {
     }
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
+        // Pinyin still in the candidate window is not the query: no
+        // suggestions, local or from the engine, until it is committed.
+        if self.input.read(cx).committed_text().is_none() {
+            return;
+        }
         let query = self.query(cx);
         self.typed = true;
         self.deleting = self.last_query.len() > query.len() && self.last_query.starts_with(&query);

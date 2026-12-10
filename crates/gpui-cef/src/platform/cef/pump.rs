@@ -282,6 +282,20 @@ impl Drop for Registration {
     }
 }
 
+/// The windowed page whose view holds `view`, the view with the keyboard.
+/// For AppKit's key handling, which runs outside the pump and outside gpui.
+#[cfg(target_os = "macos")]
+pub(crate) fn page_holding(view: &objc2::runtime::AnyObject) -> Option<Rc<Shared>> {
+    PUMP.with(|slot| {
+        let slot = slot.try_borrow().ok()?;
+        let views = slot.as_ref()?.state.views.try_borrow().ok()?;
+        views
+            .iter()
+            .find(|registered| registered.shared.page_holds(view))
+            .map(|registered| registered.shared.clone())
+    })
+}
+
 /// Starts the pump, for work CEF has to do before any webview exists.
 pub(crate) fn ensure_running() {
     PUMP.with(|slot| {
