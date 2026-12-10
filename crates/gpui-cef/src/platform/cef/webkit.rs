@@ -69,7 +69,7 @@ unsafe fn text_of(string: *mut AnyObject) -> String {
 ///
 /// # Safety
 /// `event` is a live key `NSEvent`.
-unsafe fn keystroke_of(event: &AnyObject) -> Option<gpui::Keystroke> {
+pub(crate) unsafe fn keystroke_of(event: &AnyObject) -> Option<gpui::Keystroke> {
     const SHIFT: usize = 1 << 17;
     const CONTROL: usize = 1 << 18;
     const OPTION: usize = 1 << 19;

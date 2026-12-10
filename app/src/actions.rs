@@ -218,10 +218,11 @@ shortcuts![
 /// Keys that belong to whatever has the keyboard, the page included.
 const EDITING_SHORTCUTS: &[&str] = &["cmd-z", "cmd-shift-z", "cmd-x", "cmd-c", "cmd-v", "cmd-a"];
 
-/// The shortcuts the browser takes even while a web page has the keyboard.
-/// In windowed mode keys go straight to the page's own view, so these are
-/// handed over (see `WebviewOptions::reserved_shortcuts`); editing keys are
-/// left for the page.
+/// The shortcuts the browser runs while a web page has the keyboard. In
+/// windowed mode keys go straight to the page's own view, so these are handed
+/// over (see `WebviewOptions::reserved_shortcuts`): tab, window and app keys
+/// before the page sees them, the rest only when the page leaves them
+/// unhandled. Editing keys are left for the page.
 pub fn browser_shortcuts() -> Vec<String> {
     ALL_SHORTCUTS
         .iter()
