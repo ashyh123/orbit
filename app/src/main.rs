@@ -557,6 +557,17 @@ fn finish_launch(
         Err(err) => crash::fail_to_start(&format!("the browser runtime would not start: {err}")),
     }
     startup_mark("the engine has started");
+    // Clone profiles an agent Space left behind when Sedna quit or crashed
+    // before deleting them. Only once the engine is up: deleting in the
+    // profile folder while `cef_initialize` runs makes it fail, and a launch
+    // that hands off to a running copy has exited above without sweeping.
+    // Off the main thread: nothing waits on it.
+    if let Err(err) = std::thread::Builder::new()
+        .name("sweep-clone-profiles".into())
+        .spawn(browser::profiles::sweep_orphan_clone_folders)
+    {
+        log::warn!("could not sweep leftover clone profiles: {err}");
+    }
     let first = first.unwrap_or_else(plan_first_windows);
     let mut events = cx.to_async();
     cef.on_event(move |event| browser::on_runtime_event(event, &mut events));
@@ -742,14 +753,6 @@ fn main() {
     #[cfg(unix)]
     if let Some(profile) = brand::profile_dir() {
         brand::ensure_private_profile_dir(&profile);
-    }
-    // Clone profiles an agent Space left behind when Sedna quit or crashed
-    // before deleting them. Off the main thread: nothing waits on it.
-    if let Err(err) = std::thread::Builder::new()
-        .name("sweep-clone-profiles".into())
-        .spawn(browser::profiles::sweep_orphan_clone_folders)
-    {
-        log::warn!("could not sweep leftover clone profiles: {err}");
     }
 
     // Only a signed release has a stable identity for the Keychain to
