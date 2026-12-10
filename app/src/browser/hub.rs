@@ -531,7 +531,10 @@ impl BrowserHub {
             .items_center()
             .gap(px(5.))
             .when(!snap.is_private, |el| {
-                el.child(crate::ui::status_dot(6., snap.current_space_accent))
+                el.child(crate::ui::status_dot(
+                    6.,
+                    crate::ui::rgb_to_rgba(snap.current_space_accent),
+                ))
             })
             .child(
                 div()
@@ -2292,5 +2295,18 @@ mod tests {
             assert_eq!(format_relative_time_ms(10_000, 190_000), "3分钟");
             assert_eq!(format_relative_time_ms(10_000, 7_210_000), "2小时");
         });
+    }
+
+    #[test]
+    fn current_space_accent_converts_to_opaque_rgba_for_status_dot() {
+        let accent_rgb = theme_preset(1).accent();
+        assert_eq!(
+            accent_rgb >> 24,
+            0,
+            "SpaceTheme::accent() returns 24-bit RGB"
+        );
+        let dot_rgba = crate::ui::rgb_to_rgba(accent_rgb);
+        assert_eq!(dot_rgba & 0xff, 0xff);
+        assert_eq!(dot_rgba >> 8, accent_rgb);
     }
 }

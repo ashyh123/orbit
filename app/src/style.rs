@@ -275,17 +275,24 @@ impl SpaceTheme {
         }
     }
 
-    /// The space's own color as a light: vivid and bright whatever the mode,
-    /// for a glow or a shimmer on something that is not the space's tint. A
-    /// space with next to no color gets a plain white with only as much of
-    /// its hue as it has: a grey space's hue is no color anyone picked, and
-    /// brought out it shows as a tint from nowhere (pink, for a hue of 0).
+    /// The space's own color as a readable highlight for carets, selections,
+    /// and highlighted rows in the current appearance mode. A space with next
+    /// to no color stays neutral (near-white in dark mode, dark slate in light
+    /// mode) with only as much of its hue as it has, so a grey space never
+    /// develops an unintended tint.
     pub fn glow(&self) -> u32 {
+        self.glow_for_mode(is_dark())
+    }
+
+    /// Mode-explicit version of [`Self::glow`].
+    pub fn glow_for_mode(&self, dark: bool) -> u32 {
         let color = self.colors[0];
         if color.saturation < 0.2 {
-            return hsl(color.hue, color.saturation.min(0.08), 0.9);
+            let lightness = if dark { 0.9 } else { 0.28 };
+            return hsl(color.hue, color.saturation.min(0.08), lightness);
         }
-        hsl(color.hue, (color.saturation * 1.3).min(0.92), 0.62)
+        let lightness = if dark { 0.62 } else { 0.44 };
+        hsl(color.hue, (color.saturation * 1.3).min(0.92), lightness)
     }
 
     /// A theme color as the pad shows it: bright, whatever the mode.
@@ -614,6 +621,25 @@ pub fn window_drag_handle(event: &MouseDownEvent, window: &mut Window, _: &mut g
 mod tests {
     use super::*;
 
+    fn relative_luminance(rgb: u32) -> f32 {
+        let linear = |channel: u32| {
+            let c = (channel & 0xff) as f32 / 255.;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgb >> 16) + 0.7152 * linear(rgb >> 8) + 0.0722 * linear(rgb)
+    }
+
+    fn contrast_ratio(a_rgb: u32, b_rgb: u32) -> f32 {
+        let l1 = relative_luminance(a_rgb);
+        let l2 = relative_luminance(b_rgb);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
     #[test]
     fn a_grey_space_glows_white_not_in_its_unpicked_hue() {
         let grey = SpaceTheme {
@@ -621,9 +647,51 @@ mod tests {
             intensity: 0.,
             grain: false,
         };
-        let glow = grey.glow();
-        let (r, g, b) = (glow >> 16 & 0xff, glow >> 8 & 0xff, glow & 0xff);
-        assert!(r == g && g == b, "{glow:06x} has a tint");
+        for dark in [true, false] {
+            let glow = grey.glow_for_mode(dark);
+            let (r, g, b) = (glow >> 16 & 0xff, glow >> 8 & 0xff, glow & 0xff);
+            assert!(r == g && g == b, "{glow:06x} has a tint (dark={dark})");
+        }
+        assert!(
+            relative_luminance(grey.glow_for_mode(true))
+                > relative_luminance(grey.glow_for_mode(false))
+        );
+    }
+
+    #[test]
+    fn light_mode_graphite_glow_has_clear_contrast() {
+        let graphite = theme_preset(0);
+        let light_glow = graphite.glow_for_mode(false);
+        let dark_glow = graphite.glow_for_mode(true);
+        let light_glass_rgb = LIGHT.glass >> 8;
+        let dark_glass_rgb = DARK.glass >> 8;
+        let light_surface_rgb = hsl(
+            graphite.colors[0].hue,
+            graphite.colors[0].saturation * (0.4 + 0.6 * graphite.intensity),
+            0.94 - 0.15 * graphite.intensity,
+        );
+
+        let on_glass = contrast_ratio(light_glow, light_glass_rgb);
+        let on_surface = contrast_ratio(light_glow, light_surface_rgb);
+        let on_dark = contrast_ratio(dark_glow, dark_glass_rgb);
+        assert!(
+            on_glass >= 4.5,
+            "light Graphite glow {light_glow:06x} contrast on white glass is only {on_glass:.2}:1"
+        );
+        assert!(
+            on_surface >= 4.5,
+            "light Graphite glow {light_glow:06x} contrast on card surface is only {on_surface:.2}:1"
+        );
+        assert!(
+            on_dark >= 4.5,
+            "dark Graphite glow {dark_glow:06x} contrast on dark glass is only {on_dark:.2}:1"
+        );
+
+        let indigo = theme_preset(1);
+        assert!(
+            relative_luminance(indigo.glow_for_mode(false))
+                < relative_luminance(indigo.glow_for_mode(true))
+        );
     }
 
     #[test]

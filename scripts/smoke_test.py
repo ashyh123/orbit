@@ -823,7 +823,7 @@ class Context:
         pages, which `visible_page` does not count as a page."""
         try:
             page.goto(self.site.url("/links"))
-        except (Failed, OSError):
+        except (Failed, OSError, ValueError):
             pass
 
     def fresh_tab(self, name, path="/target", opener=None):
@@ -1078,11 +1078,14 @@ def check_window_open(ctx):
         except (Failed, OSError):
             pass
         popup_page.close()
-        wait_until(
-            lambda: all(t.get("id") != popup["id"] for t in ctx.targets()),
-            3,
-            0.05,
-        )
+        try:
+            wait_until(
+                lambda: all(t.get("id") != popup["id"] for t in ctx.targets()),
+                3,
+                0.05,
+            )
+        except (Failed, OSError, ValueError):
+            pass
 
 
 @check("download-and-page", "A download link saves a file and appears on Downloads")
@@ -2124,6 +2127,8 @@ def bundle_executable(bundle):
 
 def end_group(process, how):
     """Signals a process started in a session of its own, and its children."""
+    if process is None:
+        return
     if sys.platform == "win32":
         grace = 0.0 if how == FORCE_KILL_SIGNAL else 10.0
         end_process_group(process, grace=grace)
@@ -2186,7 +2191,14 @@ class App:
         )
         self.log = open(out / "app.log", "wb")
         self.launches = 0
-        self.launch(port)
+        try:
+            self.launch(port)
+        except BaseException:
+            try:
+                self.log.close()
+            except OSError:
+                pass
+            raise
 
     def launch(self, port):
         """Starts the app, the first time or again in the same HOME."""
@@ -2271,15 +2283,24 @@ class App:
         return None
 
     def stop(self):
-        end_process_group(self.process, grace=10.0)
-        self.log.close()
+        try:
+            end_process_group(self.process, grace=10.0)
+        finally:
+            try:
+                self.log.close()
+            except OSError:
+                pass
 
     def collect_diagnostics(self):
         """macOS writes crash reports to the real home, which the app never saw."""
+        if sys.platform != "darwin":
+            return
         reports = pathlib.Path.home() / "Library/Logs/DiagnosticReports"
-        for report_file in reports.glob("orbit-browser*"):
-            if report_file.stat().st_mtime >= self.started:
+        for report_file in _find_crash_reports(reports, self.started):
+            try:
                 shutil.copy(report_file, self.out)
+            except OSError:
+                pass
         # Needs Screen Recording rights, so a failure here is not an error.
         try:
             subprocess.run(
@@ -2290,6 +2311,25 @@ class App:
             )
         except (OSError, subprocess.SubprocessError):
             pass
+
+
+def _find_crash_reports(reports_dir, since):
+    """Return Sedna / orbit-browser crash report files modified at or after `since`."""
+    if not reports_dir.is_dir():
+        return []
+    found = []
+    seen = set()
+    for pattern in ("Sedna*", "sedna*", "orbit-browser*"):
+        for report_file in sorted(reports_dir.glob(pattern)):
+            if report_file in seen:
+                continue
+            seen.add(report_file)
+            try:
+                if report_file.is_file() and report_file.stat().st_mtime >= since:
+                    found.append(report_file)
+            except OSError:
+                continue
+    return found
 
 
 def startup_failure(reason, out):

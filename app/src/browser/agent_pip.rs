@@ -17,7 +17,7 @@ use gpui::{
 };
 
 use super::{
-    agent::{AGENT_AURORA_A, AGENT_WAIT},
+    agent::{AgentState, AGENT_AURORA_A, AGENT_WAIT},
     BrowserWindow, Space,
 };
 use crate::style::{colors, floating_glass, icon, rail_bg, window_drag_handle};
@@ -51,7 +51,7 @@ pub(super) fn space_badge_color(
 }
 
 /// Computes clamped bottom-right anchored bounds for the floating Agent PiP
-/// window within `screen`.
+/// window within `screen` (normally `display.visible_bounds()`).
 pub(super) fn pip_window_bounds(
     screen: Bounds<f32>,
     requested_width: f32,
@@ -61,26 +61,87 @@ pub(super) fn pip_window_bounds(
     let max_h = (screen.size.height - 2. * PIP_MARGIN).max(PIP_MIN_HEIGHT);
     let width = requested_width.clamp(PIP_MIN_WIDTH, max_w);
     let height = requested_height.clamp(PIP_MIN_HEIGHT, max_h);
-    let origin_x = (screen.origin.x + screen.size.width - width - PIP_MARGIN)
-        .max(screen.origin.x + PIP_MARGIN);
-    let origin_y = (screen.origin.y + screen.size.height - height - PIP_MARGIN)
-        .max(screen.origin.y + PIP_MARGIN);
+    let max_x = screen.origin.x + (screen.size.width - width).max(0.);
+    let max_y = screen.origin.y + (screen.size.height - height).max(0.);
+    let min_x = (screen.origin.x + PIP_MARGIN).min(max_x);
+    let min_y = (screen.origin.y + PIP_MARGIN).min(max_y);
+    let origin_x = (screen.origin.x + screen.size.width - width - PIP_MARGIN).clamp(min_x, max_x);
+    let origin_y = (screen.origin.y + screen.size.height - height - PIP_MARGIN).clamp(min_y, max_y);
     Bounds {
         origin: point(origin_x, origin_y),
         size: size(width, height),
     }
 }
 
+/// Structured agent status displayed in the floating PiP header and controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipAgentStatus {
+    Working,
+    NeedsInput,
+    Paused,
+    Finished,
+}
+
+impl PipAgentStatus {
+    const fn from_mark(state: AgentState, needs_user: bool) -> Self {
+        match state {
+            AgentState::Working => Self::Working,
+            AgentState::TakenOver if needs_user => Self::NeedsInput,
+            AgentState::TakenOver => Self::Paused,
+            AgentState::Finished => Self::Finished,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Working => crate::i18n::t("工作中", "Working"),
+            Self::NeedsInput => crate::i18n::t("需要介入", "Needs Input"),
+            Self::Paused => crate::i18n::t("已暂停", "Paused"),
+            Self::Finished => crate::i18n::t("已完成", "Finished"),
+        }
+    }
+
+    fn color(self) -> u32 {
+        match self {
+            Self::Working => AGENT_AURORA_A,
+            Self::NeedsInput | Self::Paused => AGENT_WAIT,
+            Self::Finished => colors().text_faint,
+        }
+    }
+
+    const fn is_working(self) -> bool {
+        matches!(self, Self::Working)
+    }
+
+    const fn is_paused(self) -> bool {
+        matches!(self, Self::Paused | Self::NeedsInput)
+    }
+
+    const fn needs_user(self) -> bool {
+        matches!(self, Self::NeedsInput)
+    }
+
+    const fn is_finished(self) -> bool {
+        matches!(self, Self::Finished)
+    }
+}
+
+/// Returns whether an async OSR frame decoded for `(target_space_id, target_gen)`
+/// still matches the PiP window's active `(current_space_id, current_gen)`.
+const fn is_capture_current(
+    current_space_id: u64,
+    current_gen: u64,
+    target_space_id: u64,
+    target_gen: u64,
+) -> bool {
+    current_space_id == target_space_id && current_gen == target_gen
+}
+
 struct PipSnapshot {
     space_index: usize,
     space_name: String,
     agent_name: String,
-    state_label: &'static str,
-    state_color: u32,
-    working: bool,
-    paused: bool,
-    needs_user: bool,
-    finished: bool,
+    status: PipAgentStatus,
     tab_title: String,
     tab_url: String,
     tab_count: usize,
@@ -94,6 +155,7 @@ pub(super) struct AgentPipWindow {
     browser: WeakEntity<BrowserWindow>,
     browser_window: WindowHandle<BrowserWindow>,
     space_id: u64,
+    capture_gen: u64,
     preview_image: Option<Arc<RenderImage>>,
     last_frame_key: Option<(u32, u32)>,
     capturing: bool,
@@ -123,6 +185,7 @@ impl AgentPipWindow {
             browser: browser.downgrade(),
             browser_window,
             space_id,
+            capture_gen: 0,
             preview_image: None,
             last_frame_key: None,
             capturing: false,
@@ -150,6 +213,7 @@ impl AgentPipWindow {
             return;
         }
         self.space_id = space_id;
+        self.capture_gen = self.capture_gen.wrapping_add(1);
         self.set_preview_image(None, cx);
         self.last_frame_key = None;
         self.capturing = false;
@@ -221,6 +285,9 @@ impl AgentPipWindow {
             return;
         }
         self.capturing = true;
+        self.capture_gen = self.capture_gen.wrapping_add(1);
+        let target_space_id = self.space_id;
+        let target_gen = self.capture_gen;
         cx.spawn(async move |this, cx| {
             let decoded = cx
                 .background_executor()
@@ -230,6 +297,9 @@ impl AgentPipWindow {
                 })
                 .await;
             let _ = this.update(cx, |pip, cx| {
+                if !is_capture_current(pip.space_id, pip.capture_gen, target_space_id, target_gen) {
+                    return;
+                }
                 pip.capturing = false;
                 if let Some(img) = decoded {
                     pip.set_preview_image(Some(img), cx);
@@ -247,9 +317,8 @@ impl AgentPipWindow {
         let space_index = browser.spaces.iter().position(|s| s.id == self.space_id)?;
         let space = &browser.spaces[space_index];
         let control = space.control.as_ref()?;
-        let (agent_name, state_label, state_color, paused, needs_user) = control.mark.hub_summary();
-        let working = !paused && !needs_user && state_label == "Working";
-        let finished = state_label == "Finished";
+        let (agent_name, _, _, _, _) = control.mark.hub_summary();
+        let status = PipAgentStatus::from_mark(control.mark.state, control.mark.needs_user);
 
         let active_tab = active_space_tab(space);
         let (tab_title, tab_url, is_windowed) = match active_tab {
@@ -299,12 +368,7 @@ impl AgentPipWindow {
                 space.name.clone()
             },
             agent_name,
-            state_label,
-            state_color,
-            working,
-            paused,
-            needs_user,
-            finished,
+            status,
             tab_title,
             tab_url,
             tab_count: space.tabs.len(),
@@ -354,13 +418,14 @@ impl Render for AgentPipWindow {
 
         let space_id = self.space_id;
         let space_index = snap.space_index;
+        let state_color = snap.status.color();
 
-        let dot: AnyElement = if snap.working || snap.needs_user {
+        let dot: AnyElement = if snap.status.is_working() || snap.status.needs_user() {
             div()
                 .flex_none()
                 .size(px(8.))
                 .rounded_full()
-                .bg(rgba(snap.state_color))
+                .bg(rgba(state_color))
                 .with_animation(
                     "agent-pip-dot",
                     Animation::new(Duration::from_millis(1600))
@@ -377,7 +442,7 @@ impl Render for AgentPipWindow {
                 .flex_none()
                 .size(px(8.))
                 .rounded_full()
-                .bg(rgba(snap.state_color))
+                .bg(rgba(state_color))
                 .into_any_element()
         };
 
@@ -421,7 +486,7 @@ impl Render for AgentPipWindow {
                             .border_color(rgba(colors().stroke))
                             .text_xs()
                             .text_color(rgba(colors().text_dim))
-                            .child(snap.state_label),
+                            .child(snap.status.label()),
                     ),
             )
             .child(
@@ -520,7 +585,7 @@ impl Render for AgentPipWindow {
                 .into_any_element()
         };
 
-        let pause_label = if snap.paused {
+        let pause_label = if snap.status.is_paused() {
             crate::i18n::t("继续", "Resume")
         } else {
             crate::i18n::t("暂停", "Pause")
@@ -548,9 +613,9 @@ impl Render for AgentPipWindow {
                     .items_center()
                     .justify_end()
                     .gap(px(4.))
-                    .when(!snap.finished, |row| {
+                    .when(!snap.status.is_finished(), |row| {
                         row.child(
-                            pip_button("agent-pip-pause", pause_label, snap.paused)
+                            pip_button("agent-pip-pause", pause_label, snap.status.is_paused())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let _ = this.browser_window.update(cx, |browser, _, cx| {
                                         browser.toggle_agent_pause_for_space(space_id, cx);
@@ -702,10 +767,10 @@ impl BrowserWindow {
             return;
         };
         let browser = cx.entity();
-        let display = window.display(cx);
+        let display = window.display(cx).or_else(|| cx.primary_display());
         let screen = display
             .as_ref()
-            .map(|d| d.bounds())
+            .map(|d| d.visible_bounds())
             .unwrap_or_else(|| window.bounds());
         let f32_bounds = pip_window_bounds(
             Bounds {
@@ -801,5 +866,75 @@ mod tests {
         assert_eq!(clamped.size.height, 300. - 2. * PIP_MARGIN);
         assert_eq!(clamped.origin.x, 100. + PIP_MARGIN);
         assert_eq!(clamped.origin.y, 50. + PIP_MARGIN);
+    }
+
+    #[test]
+    fn pip_window_bounds_respects_visible_bounds_insets_for_dock_and_menu_bar() {
+        // 1440x900 display with 38px menu bar at top and 72px Dock at bottom.
+        let visible = Bounds {
+            origin: point(0., 38.),
+            size: size(1440., 790.),
+        };
+        let placed = pip_window_bounds(visible, PIP_DEFAULT_WIDTH, PIP_DEFAULT_HEIGHT);
+        assert!(placed.origin.y >= visible.origin.y);
+        assert_eq!(
+            placed.origin.y + placed.size.height,
+            visible.origin.y + visible.size.height - PIP_MARGIN
+        );
+        assert!(placed.origin.y + placed.size.height < 900. - 72.);
+
+        // Tight visible area with left Dock stays within visible bounds.
+        let tight = Bounds {
+            origin: point(70., 38.),
+            size: size(280., 200.),
+        };
+        let placed_tight = pip_window_bounds(tight, PIP_DEFAULT_WIDTH, PIP_DEFAULT_HEIGHT);
+        assert!(placed_tight.origin.x >= tight.origin.x);
+        assert!(placed_tight.origin.y >= tight.origin.y);
+        assert!(
+            placed_tight.origin.x + placed_tight.size.width <= tight.origin.x + tight.size.width
+        );
+        assert!(
+            placed_tight.origin.y + placed_tight.size.height <= tight.origin.y + tight.size.height
+        );
+    }
+
+    #[test]
+    fn pip_agent_status_localizes_and_classifies_structured_states() {
+        use crate::i18n::{with_language, UiLanguage};
+
+        let working = PipAgentStatus::from_mark(AgentState::Working, false);
+        let needs_input = PipAgentStatus::from_mark(AgentState::TakenOver, true);
+        let paused = PipAgentStatus::from_mark(AgentState::TakenOver, false);
+        let finished = PipAgentStatus::from_mark(AgentState::Finished, false);
+
+        assert!(working.is_working() && !working.is_paused() && !working.is_finished());
+        assert!(needs_input.needs_user() && needs_input.is_paused() && !needs_input.is_working());
+        assert!(paused.is_paused() && !paused.needs_user() && !paused.is_finished());
+        assert!(finished.is_finished() && !finished.is_working() && !finished.is_paused());
+
+        with_language(UiLanguage::ZhCn, || {
+            assert_eq!(working.label(), "工作中");
+            assert_eq!(needs_input.label(), "需要介入");
+            assert_eq!(paused.label(), "已暂停");
+            assert_eq!(finished.label(), "已完成");
+        });
+        with_language(UiLanguage::En, || {
+            assert_eq!(working.label(), "Working");
+            assert_eq!(needs_input.label(), "Needs Input");
+            assert_eq!(paused.label(), "Paused");
+            assert_eq!(finished.label(), "Finished");
+        });
+    }
+
+    #[test]
+    fn capture_generation_guard_rejects_stale_space_or_generation() {
+        assert!(is_capture_current(10, 3, 10, 3));
+        // Different space_id after switching spaces.
+        assert!(!is_capture_current(11, 3, 10, 3));
+        // Returned to the same space_id, but an older capture_gen finished late.
+        assert!(!is_capture_current(10, 5, 10, 3));
+        // Both space_id and capture_gen differ.
+        assert!(!is_capture_current(12, 4, 10, 3));
     }
 }

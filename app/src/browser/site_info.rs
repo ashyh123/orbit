@@ -5,8 +5,8 @@
 //! because gpui cannot draw over a windowed page.
 
 use gpui::{
-    div, point, prelude::*, px, rgba, App, Context, Div, ElementId, EventEmitter, FocusHandle,
-    FontWeight, MouseButton, Pixels, Point, Role, SharedString, Stateful, Subscription, Window,
+    div, prelude::*, px, rgba, App, Bounds, Context, Div, ElementId, EventEmitter, FocusHandle,
+    FontWeight, MouseButton, Pixels, Role, SharedString, Stateful, Subscription, Window,
 };
 use gpui_cef::{PageSecurity, SiteCertificate};
 
@@ -17,10 +17,62 @@ use crate::{
     url::display_host,
 };
 
-/// How wide the popover is, and how far down it hangs from the address.
+/// How wide the popover is, its margin from the window edge, and its gap
+/// below the address bar / titlebar.
 const WIDTH: f32 = 320.;
-const ANCHOR_TOP: f32 = TITLEBAR_HEIGHT + 42.;
+const WINDOW_MARGIN: f32 = 8.;
+const ANCHOR_GAP: f32 = 6.;
+const MIN_PANEL_HEIGHT: f32 = 160.;
 const SECONDS_PER_DAY: i64 = 86_400;
+
+/// Computed position and size constraints for the `#site-info` popover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SiteInfoLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    max_height: f32,
+}
+
+/// Anchors `#site-info` beneath the trailing end of the address pill (where
+/// its button lives), clamping position and maximum height to the live window
+/// viewport so certificates and site permissions stay visible and scrollable.
+fn compute_site_info_layout(
+    address: Option<Bounds<Pixels>>,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> SiteInfoLayout {
+    let margin = WINDOW_MARGIN;
+    let width = WIDTH.min((viewport_width - margin * 2.).max(160.));
+    let (raw_x, raw_y) = match address {
+        Some(bounds) if f32::from(bounds.size.width) > 0. && f32::from(bounds.size.height) > 0. => {
+            let right = f32::from(bounds.origin.x) + f32::from(bounds.size.width);
+            let bottom = f32::from(bounds.origin.y) + f32::from(bounds.size.height);
+            (
+                right - width,
+                (bottom + ANCHOR_GAP).max(TITLEBAR_HEIGHT + ANCHOR_GAP),
+            )
+        }
+        _ => (
+            viewport_width - width - margin,
+            TITLEBAR_HEIGHT + ANCHOR_GAP,
+        ),
+    };
+    let max_x = (viewport_width - width - margin).max(margin);
+    let x = raw_x.clamp(margin, max_x);
+
+    let min_h = MIN_PANEL_HEIGHT.min((viewport_height - margin * 2.).max(80.));
+    let max_y = (viewport_height - margin - min_h).max(margin);
+    let y = raw_y.clamp(margin, max_y);
+    let max_height = (viewport_height - y - margin).max(min_h);
+
+    SiteInfoLayout {
+        x,
+        y,
+        width,
+        max_height,
+    }
+}
 
 /// Events emitted by the site info popover.
 pub(super) enum SiteInfoEvent {
@@ -39,7 +91,7 @@ pub(super) struct SiteInfo {
     connection: Connection,
     certificate: Option<SiteCertificate>,
     permissions: Vec<SitePermission>,
-    anchor: Point<Pixels>,
+    address_bounds: Option<Bounds<Pixels>>,
     focus: FocusHandle,
     done: bool,
     _activation: Option<Subscription>,
@@ -221,12 +273,14 @@ fn adblock_status_text(
 }
 
 impl SiteInfo {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         url: &str,
         security: Option<PageSecurity>,
         adblock_space_enabled: bool,
         adblock_site_paused: bool,
         adblock_page_blocked: u64,
+        address_bounds: Option<Bounds<Pixels>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let origin = site_settings::origin_of(url);
@@ -240,7 +294,7 @@ impl SiteInfo {
             adblock_page_blocked,
             connection: connection(url, security.as_ref()),
             certificate: security.and_then(|security| security.certificate),
-            anchor: point(px(10.), px(ANCHOR_TOP)),
+            address_bounds,
             focus: cx.focus_handle(),
             done: false,
             _activation: None,
@@ -338,6 +392,7 @@ impl SiteInfo {
         let kind = permission.kind.clone();
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .gap_2()
             .h(px(28.))
@@ -388,7 +443,7 @@ fn revoke_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div>
 }
 
 impl Render for SiteInfo {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let permissions: Vec<_> = self
             .permissions
             .clone()
@@ -396,20 +451,28 @@ impl Render for SiteInfo {
             .enumerate()
             .map(|(index, permission)| self.render_permission(index, permission, cx))
             .collect();
-        let divider = || div().h(px(1.)).my_2().bg(rgba(colors().stroke));
-        let panel =
-            floating_glass()
-                .absolute()
-                .left(self.anchor.x)
-                .top(self.anchor.y)
-                .w(px(WIDTH))
+        let divider = || {
+            div()
+                .flex_shrink_0()
+                .h(px(1.))
+                .my_2()
+                .bg(rgba(colors().stroke))
+        };
+        let viewport = window.viewport_size();
+        let layout = compute_site_info_layout(
+            self.address_bounds,
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+        );
+        let content =
+            div()
+                .id("site-info-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .p_3()
-                .rounded(px(12.))
                 .flex()
                 .flex_col()
-                .text_color(rgba(colors().text))
-                // Clicks inside the panel must not count as clicks outside it.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .truncate()
@@ -456,6 +519,7 @@ impl Render for SiteInfo {
                     panel.child(divider()).child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -488,7 +552,7 @@ impl Render for SiteInfo {
                         .children(permissions)
                         .when(several, |panel| {
                             panel.child(
-                                div().flex().justify_end().mt_1().child(
+                                div().flex().flex_shrink_0().justify_end().mt_1().child(
                                     revoke_button(
                                         "revoke-all",
                                         crate::i18n::t("全部撤销", "Revoke All"),
@@ -498,6 +562,21 @@ impl Render for SiteInfo {
                             )
                         })
                 });
+
+        let panel = floating_glass()
+            .absolute()
+            .left(px(layout.x))
+            .top(px(layout.y))
+            .w(px(layout.width))
+            .max_h(px(layout.max_height))
+            .overflow_hidden()
+            .rounded(px(12.))
+            .flex()
+            .flex_col()
+            .text_color(rgba(colors().text))
+            // Clicks inside the panel must not count as clicks outside it.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(content);
 
         // The window is see-through. A click on it anywhere but the panel
         // closes the panel.
@@ -610,6 +689,9 @@ impl BrowserWindow {
             .active_webview()
             .map(|page| page.read(cx).adblock_page_blocked_count())
             .unwrap_or(0);
+        let bounds = self.address_bar_bounds.get();
+        let address_bounds =
+            (bounds.size.width > px(0.) && bounds.size.height > px(0.)).then_some(bounds);
         let info = cx.new(|cx| {
             SiteInfo::new(
                 &url,
@@ -617,6 +699,7 @@ impl BrowserWindow {
                 adblock_space_enabled,
                 adblock_site_paused,
                 adblock_page_blocked,
+                address_bounds,
                 cx,
             )
         });
@@ -773,5 +856,41 @@ mod tests {
                 "Adblock On · 5 blocked"
             );
         });
+    }
+
+    #[test]
+    fn site_info_layout_anchors_to_address_bar_and_clamps_to_viewport() {
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(gpui::point(px(x), px(y)), gpui::size(px(w), px(h)))
+        };
+
+        // Normal desktop window: right-aligned under the trailing end of the address pill.
+        let normal = compute_site_info_layout(Some(rect(300., 6., 680., 32.)), 1280., 800.);
+        assert_eq!(normal.width, WIDTH);
+        assert_eq!(normal.x, 300. + 680. - WIDTH);
+        assert_eq!(normal.y, TITLEBAR_HEIGHT + ANCHOR_GAP);
+        assert_eq!(normal.max_height, 800. - normal.y - WINDOW_MARGIN);
+
+        // Narrow window where address bar's trailing edge is left of WIDTH: clamps to left margin.
+        let left_clamped = compute_site_info_layout(Some(rect(80., 6., 180., 32.)), 480., 360.);
+        assert_eq!(left_clamped.x, WINDOW_MARGIN);
+        assert!(left_clamped.x + left_clamped.width <= 480. - WINDOW_MARGIN);
+        assert!(left_clamped.y + left_clamped.max_height <= 360. - WINDOW_MARGIN);
+
+        // Address bar extending past the right edge: clamps within right margin.
+        let right_clamped = compute_site_info_layout(Some(rect(700., 6., 400., 32.)), 1000., 700.);
+        assert_eq!(right_clamped.x, 1000. - WIDTH - WINDOW_MARGIN);
+
+        // Fallback when chrome/address bar bounds are absent: top-right inside viewport.
+        let fallback = compute_site_info_layout(None, 1200., 720.);
+        assert_eq!(fallback.x, 1200. - WIDTH - WINDOW_MARGIN);
+        assert_eq!(fallback.y, TITLEBAR_HEIGHT + ANCHOR_GAP);
+
+        // Very narrow and short viewport shrinks width and caps max_height cleanly.
+        let tiny = compute_site_info_layout(None, 300., 180.);
+        assert_eq!(tiny.width, 300. - WINDOW_MARGIN * 2.);
+        assert_eq!(tiny.x, WINDOW_MARGIN);
+        assert!(tiny.y >= WINDOW_MARGIN);
+        assert!(tiny.y + tiny.max_height <= 180. - WINDOW_MARGIN);
     }
 }

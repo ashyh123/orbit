@@ -6,7 +6,7 @@
 //! from site to site. A pin's is kept with the pin, a Today tab's with the
 //! session.
 
-use gpui::{div, prelude::*, AnyElement, Context, KeyDownEvent, SharedString, Window};
+use gpui::{div, prelude::*, AnyElement, Context, KeyDownEvent, Keystroke, SharedString, Window};
 
 use super::{browser_field, BrowserWindow, FieldKey, Tab};
 use crate::i18n::t;
@@ -19,6 +19,20 @@ const MAX_NAME: usize = 120;
 fn name_from(typed: &str, page_title: &str) -> Option<String> {
     let name: String = typed.trim().chars().take(MAX_NAME).collect();
     (!name.is_empty() && name != page_title).then_some(name)
+}
+
+/// Decides whether `keystroke` should finish tab renaming: `Some(true)` to
+/// save, `Some(false)` to cancel, or `None` to leave it to the input (including
+/// while an IME is composing).
+fn tab_edit_key_outcome(keystroke: &Keystroke, composing: bool) -> Option<bool> {
+    if composing {
+        return None;
+    }
+    match FieldKey::of(keystroke) {
+        Some(FieldKey::Submit { .. }) => Some(true),
+        Some(FieldKey::Cancel) => Some(false),
+        None => None,
+    }
 }
 
 impl BrowserWindow {
@@ -124,10 +138,13 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match FieldKey::of(&event.keystroke) {
-            Some(FieldKey::Submit { .. }) => self.finish_tab_rename(true, window, cx),
-            Some(FieldKey::Cancel) => self.finish_tab_rename(false, window, cx),
-            None => {}
+        let composing = self
+            .tab_edit
+            .as_ref()
+            .is_some_and(|(_, edit)| edit.read(cx).is_composing());
+        if let Some(keep) = tab_edit_key_outcome(&event.keystroke, composing) {
+            cx.stop_propagation();
+            self.finish_tab_rename(keep, window, cx);
         }
     }
 }
@@ -153,5 +170,18 @@ mod tests {
     fn a_name_has_a_limit() {
         let name = name_from(&"é".repeat(MAX_NAME + 40), "").unwrap();
         assert_eq!(name.chars().count(), MAX_NAME);
+    }
+
+    #[test]
+    fn enter_and_escape_are_ignored_while_ime_is_composing() {
+        let enter = Keystroke::parse("enter").unwrap();
+        let escape = Keystroke::parse("escape").unwrap();
+        let letter = Keystroke::parse("a").unwrap();
+
+        assert_eq!(tab_edit_key_outcome(&enter, true), None);
+        assert_eq!(tab_edit_key_outcome(&escape, true), None);
+        assert_eq!(tab_edit_key_outcome(&enter, false), Some(true));
+        assert_eq!(tab_edit_key_outcome(&escape, false), Some(false));
+        assert_eq!(tab_edit_key_outcome(&letter, false), None);
     }
 }

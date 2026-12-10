@@ -13,6 +13,9 @@
   }
 
   const ALPHABET = 'asdfghjklqweruiopzxcvnm';
+  const MAX_IFRAME_DEPTH = 4;
+  const MAX_IFRAMES = 32;
+  const PROBE_SIZE = 100;
   const SELECTOR = [
     'a[href]',
     'button',
@@ -54,46 +57,127 @@
     return labels;
   }
 
-  function isVisible(el) {
+  function isVisible(el, ownerWin, offsetX, offsetY, clip) {
     const rect = el.getBoundingClientRect();
+    const top = rect.top + offsetY;
+    const left = rect.left + offsetX;
+    const bottom = rect.bottom + offsetY;
+    const right = rect.right + offsetX;
     if (
       rect.width <= 0 ||
       rect.height <= 0 ||
-      rect.bottom <= 0 ||
-      rect.right <= 0 ||
-      rect.top >= window.innerHeight ||
-      rect.left >= window.innerWidth
+      bottom <= clip.top ||
+      right <= clip.left ||
+      top >= clip.bottom ||
+      left >= clip.right
     ) {
       return null;
     }
-    const style = window.getComputedStyle(el);
+    const view = ownerWin || window;
+    const style = view.getComputedStyle(el);
     if (style.visibility === 'hidden' || style.display === 'none') {
       return null;
     }
-    return rect;
+    return { top, left, bottom, right, width: rect.width, height: rect.height };
   }
 
-  function collectTargets(root, seen, out) {
+  function collectTargets(root, seen, seenDocs, out, offsetX, offsetY, clip, depth, state) {
     if (!root || typeof root.querySelectorAll !== 'function') return;
+    const ownerDoc = root.nodeType === 9 ? root : root.ownerDocument || document;
+    const ownerWin = ownerDoc.defaultView || window;
     const matches = root.querySelectorAll(SELECTOR);
     for (const el of matches) {
       if (el.id === HOST_ID || seen.has(el)) continue;
       seen.add(el);
-      const rect = isVisible(el);
+      const rect = isVisible(el, ownerWin, offsetX, offsetY, clip);
       if (rect) {
         out.push({ el, rect });
       }
     }
     const all = root.querySelectorAll('*');
     for (const el of all) {
-      if (el.id !== HOST_ID && el.shadowRoot) {
-        collectTargets(el.shadowRoot, seen, out);
+      if (el.id === HOST_ID) continue;
+      if (el.shadowRoot) {
+        collectTargets(
+          el.shadowRoot,
+          seen,
+          seenDocs,
+          out,
+          offsetX,
+          offsetY,
+          clip,
+          depth,
+          state,
+        );
+      }
+      const tag = (el.tagName || '').toUpperCase();
+      if (
+        (tag === 'IFRAME' || tag === 'FRAME') &&
+        depth < MAX_IFRAME_DEPTH &&
+        state.frames < MAX_IFRAMES
+      ) {
+        try {
+          const frameStyle = ownerWin.getComputedStyle(el);
+          if (frameStyle.visibility === 'hidden' || frameStyle.display === 'none') {
+            continue;
+          }
+          const frameRect = el.getBoundingClientRect();
+          if (frameRect.width <= 0 || frameRect.height <= 0) {
+            continue;
+          }
+          const childDoc = el.contentDocument;
+          if (!childDoc || seenDocs.has(childDoc)) {
+            continue;
+          }
+          const borderLeft = parseFloat(frameStyle.borderLeftWidth) || 0;
+          const borderTop = parseFloat(frameStyle.borderTopWidth) || 0;
+          const borderRight = parseFloat(frameStyle.borderRightWidth) || 0;
+          const borderBottom = parseFloat(frameStyle.borderBottomWidth) || 0;
+          const padLeft = parseFloat(frameStyle.paddingLeft) || 0;
+          const padTop = parseFloat(frameStyle.paddingTop) || 0;
+          const padRight = parseFloat(frameStyle.paddingRight) || 0;
+          const padBottom = parseFloat(frameStyle.paddingBottom) || 0;
+          const childOffsetX = offsetX + frameRect.left + borderLeft + padLeft;
+          const childOffsetY = offsetY + frameRect.top + borderTop + padTop;
+          const childClip = {
+            left: Math.max(clip.left, childOffsetX),
+            top: Math.max(clip.top, childOffsetY),
+            right: Math.min(clip.right, offsetX + frameRect.right - borderRight - padRight),
+            bottom: Math.min(clip.bottom, offsetY + frameRect.bottom - borderBottom - padBottom),
+          };
+          if (childClip.right <= childClip.left || childClip.bottom <= childClip.top) {
+            continue;
+          }
+          seenDocs.add(childDoc);
+          state.frames += 1;
+          if (childDoc.defaultView) {
+            state.childWindows.add(childDoc.defaultView);
+          }
+          collectTargets(
+            childDoc,
+            seen,
+            seenDocs,
+            out,
+            childOffsetX,
+            childOffsetY,
+            childClip,
+            depth + 1,
+            state,
+          );
+        } catch (_) {
+          // Cross-origin or sandboxed iframe: skip safely.
+        }
       }
     }
   }
 
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const rootClip = { left: 0, top: 0, right: vw, bottom: vh };
   const targets = [];
-  collectTargets(document, new Set(), targets);
+  const traversalState = { frames: 0, childWindows: new Set() };
+  const seenDocs = new Set([document]);
+  collectTargets(document, new Set(), seenDocs, targets, 0, 0, rootClip, 0, traversalState);
   if (targets.length === 0) {
     return;
   }
@@ -104,13 +188,13 @@
   const host = document.createElement('div');
   host.id = HOST_ID;
   host.style.cssText =
-    'position: fixed; inset: 0; pointer-events: none; z-index: 2147483647; margin: 0; padding: 0; border: 0;';
+    'position: fixed; top: 0; left: 0; width: 0; height: 0; overflow: visible; pointer-events: none; z-index: 2147483647; margin: 0; padding: 0; border: 0;';
 
   const shadow = host.attachShadow({ mode: 'open' });
   const style = document.createElement('style');
   style.textContent = `
     .orbit-hint {
-      position: fixed;
+      position: absolute;
       padding: 1px 5px;
       border-radius: 4px;
       background: #ffd60a;
@@ -132,10 +216,24 @@
     }
   `;
   shadow.appendChild(style);
+  (document.documentElement || document.body).appendChild(host);
 
+  // Measure the actual viewport position & scale of `host` so CSS `transform`,
+  // `perspective`, `filter`, or root offsets on `<html>` do not shift badges.
+  function measureOverlayTransform() {
+    const probe = document.createElement('div');
+    probe.style.cssText = `position: absolute; top: 0; left: 0; width: ${PROBE_SIZE}px; height: ${PROBE_SIZE}px; pointer-events: none; visibility: hidden; margin: 0; padding: 0; border: 0;`;
+    shadow.appendChild(probe);
+    const rect = probe.getBoundingClientRect();
+    probe.remove();
+    const scaleX = rect.width > 0.01 ? rect.width / PROBE_SIZE : 1;
+    const scaleY = rect.height > 0.01 ? rect.height / PROBE_SIZE : 1;
+    return { offsetX: rect.left, offsetY: rect.top, scaleX, scaleY };
+  }
+
+  const overlay = measureOverlayTransform();
   const hints = [];
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+  const frag = document.createDocumentFragment();
 
   for (let i = 0; i < count; i += 1) {
     const { el, rect } = targets[i];
@@ -151,15 +249,15 @@
 
     const top = Math.max(2, Math.min(vh - 20, rect.top));
     const left = Math.max(2, Math.min(vw - 32, rect.left));
-    badge.style.top = `${top}px`;
-    badge.style.left = `${left}px`;
-    shadow.appendChild(badge);
+    badge.style.top = `${(top - overlay.offsetY) / overlay.scaleY}px`;
+    badge.style.left = `${(left - overlay.offsetX) / overlay.scaleX}px`;
+    frag.appendChild(badge);
     hints.push({ el, code, badge, matched, rest });
   }
-
-  (document.documentElement || document.body).appendChild(host);
+  shadow.appendChild(frag);
 
   let typed = '';
+  let dismissed = false;
 
   function updateFilter() {
     for (const hint of hints) {
@@ -174,15 +272,21 @@
   }
 
   function activateElement(el, shiftKey) {
-    const anchor = el.tagName === 'A' ? el : el.closest('a[href]');
+    const targetWin = el.ownerDocument?.defaultView || window;
+    const tag = (el.tagName || '').toUpperCase();
+    const anchor = tag === 'A' ? el : el.closest('a[href]');
     if (shiftKey && anchor && anchor.href) {
-      window.open(anchor.href, '_blank', 'noopener');
+      targetWin.open(anchor.href, '_blank', 'noopener');
       return;
+    }
+    if (targetWin !== window && typeof targetWin.focus === 'function') {
+      try {
+        targetWin.focus();
+      } catch (_) {}
     }
     if (typeof el.focus === 'function') {
       el.focus({ preventScroll: true });
     }
-    const tag = el.tagName;
     const isTextInput =
       tag === 'TEXTAREA' ||
       el.isContentEditable ||
@@ -195,18 +299,42 @@
     }
   }
 
+  const attachedChildWindows = [];
+
   function dismiss() {
+    if (dismissed) return;
+    dismissed = true;
     window.removeEventListener('keydown', onKeyDown, true);
-    window.removeEventListener('mousedown', onPointerDismiss, true);
-    window.removeEventListener('pointerdown', onPointerDismiss, true);
+    window.removeEventListener('mousedown', onDismissEvent, true);
+    window.removeEventListener('pointerdown', onDismissEvent, true);
+    window.removeEventListener('scroll', onDismissEvent, true);
+    window.removeEventListener('resize', onDismissEvent);
+    window.removeEventListener('blur', onDismissEvent);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    for (const childWin of attachedChildWindows) {
+      try {
+        childWin.removeEventListener('keydown', onKeyDown, true);
+        childWin.removeEventListener('mousedown', onDismissEvent, true);
+        childWin.removeEventListener('pointerdown', onDismissEvent, true);
+        childWin.removeEventListener('scroll', onDismissEvent, true);
+        childWin.removeEventListener('resize', onDismissEvent);
+      } catch (_) {}
+    }
+    attachedChildWindows.length = 0;
     if (host.parentNode) {
       host.parentNode.removeChild(host);
     }
     delete window[DISMISS_KEY];
   }
 
-  function onPointerDismiss() {
+  function onDismissEvent() {
     dismiss();
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) {
+      dismiss();
+    }
   }
 
   function onKeyDown(e) {
@@ -252,6 +380,20 @@
 
   window[DISMISS_KEY] = dismiss;
   window.addEventListener('keydown', onKeyDown, true);
-  window.addEventListener('mousedown', onPointerDismiss, true);
-  window.addEventListener('pointerdown', onPointerDismiss, true);
+  window.addEventListener('mousedown', onDismissEvent, true);
+  window.addEventListener('pointerdown', onDismissEvent, true);
+  window.addEventListener('scroll', onDismissEvent, true);
+  window.addEventListener('resize', onDismissEvent);
+  window.addEventListener('blur', onDismissEvent);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  for (const childWin of traversalState.childWindows) {
+    try {
+      childWin.addEventListener('keydown', onKeyDown, true);
+      childWin.addEventListener('mousedown', onDismissEvent, true);
+      childWin.addEventListener('pointerdown', onDismissEvent, true);
+      childWin.addEventListener('scroll', onDismissEvent, true);
+      childWin.addEventListener('resize', onDismissEvent);
+      attachedChildWindows.push(childWin);
+    } catch (_) {}
+  }
 })();

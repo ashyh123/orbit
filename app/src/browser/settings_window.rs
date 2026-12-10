@@ -64,14 +64,22 @@ pub(super) fn show(url: String, around: Option<(Bounds<Pixels>, Option<DisplayId
             return;
         }
     }
+    let display_id = around.and_then(|(_, display)| display);
+    let display = display_id
+        .and_then(|id| cx.find_display(id))
+        .or_else(|| cx.primary_display());
     let window_size = size(px(SIZE.0), px(SIZE.1 + TITLE_HEIGHT));
-    let bounds = match around {
+    let raw_bounds = match around {
         Some((around, _)) => Bounds::centered_at(around.center(), window_size),
-        None => Bounds::centered(None, window_size, cx),
+        None => Bounds::centered(display_id, window_size, cx),
+    };
+    let bounds = match display.as_ref() {
+        Some(display) => clamp_bounds_to_visible(raw_bounds, display.visible_bounds()),
+        None => raw_bounds,
     };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        display_id: around.and_then(|(_, display)| display),
+        display_id: display_id.or_else(|| display.as_ref().map(|d| d.id())),
         titlebar: Some(TitlebarOptions {
             title: Some(crate::i18n::t("设置", "Settings").into()),
             appears_transparent: true,
@@ -156,6 +164,52 @@ impl SettingsWindow {
     }
 }
 
+/// Clamps candidate settings window bounds into `visible` (the target
+/// display's `visible_bounds()`) so it never opens behind the menu bar, under
+/// the Dock, or partially off-screen.
+fn clamp_bounds_to_visible(bounds: Bounds<Pixels>, visible: Bounds<Pixels>) -> Bounds<Pixels> {
+    let vis_x = f32::from(visible.origin.x);
+    let vis_y = f32::from(visible.origin.y);
+    let vis_w = f32::from(visible.size.width);
+    let vis_h = f32::from(visible.size.height);
+    if !vis_w.is_finite() || !vis_h.is_finite() || vis_w <= 0. || vis_h <= 0. {
+        return bounds;
+    }
+
+    let req_w = f32::from(bounds.size.width);
+    let req_h = f32::from(bounds.size.height);
+    let width = if req_w.is_finite() {
+        req_w.clamp(0., vis_w)
+    } else {
+        vis_w
+    };
+    let height = if req_h.is_finite() {
+        req_h.clamp(0., vis_h)
+    } else {
+        vis_h
+    };
+
+    let max_x = vis_x + (vis_w - width).max(0.);
+    let max_y = vis_y + (vis_h - height).max(0.);
+    let raw_x = f32::from(bounds.origin.x);
+    let raw_y = f32::from(bounds.origin.y);
+    let x = if raw_x.is_finite() {
+        raw_x.clamp(vis_x, max_x)
+    } else {
+        vis_x
+    };
+    let y = if raw_y.is_finite() {
+        raw_y.clamp(vis_y, max_y)
+    } else {
+        vis_y
+    };
+
+    Bounds {
+        origin: point(px(x), px(y)),
+        size: size(px(width), px(height)),
+    }
+}
+
 /// Opens an address as a tab of the browser window in front, or in a new
 /// window if there is none.
 fn open_in_browser(url: String, cx: &mut App) {
@@ -197,5 +251,59 @@ impl Render for SettingsWindow {
         crate::actions::on_edit_actions!(el, cx, |this: &mut Self, cmd, _, cx| this.edit(cmd, cx))
             .child(title)
             .child(div().flex_1().min_h_0().child(self.page.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds_rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(w), px(h)),
+        }
+    }
+
+    #[test]
+    fn clamp_bounds_keeps_window_below_menu_bar_and_inside_visible_area() {
+        // Primary display with 38px menu bar at top and 72px Dock at bottom.
+        let visible = bounds_rect(0., 38., 1440., 790.);
+
+        // Centered around a browser window near the top-left corner extends
+        // behind the menu bar and off the left edge.
+        let raw = bounds_rect(-120., 8., 760., 698.);
+        let clamped = clamp_bounds_to_visible(raw, visible);
+        assert_eq!(clamped.origin.x, px(0.));
+        assert_eq!(clamped.origin.y, px(38.));
+        assert_eq!(clamped.size.width, px(760.));
+        assert_eq!(clamped.size.height, px(698.));
+
+        // Centered near the bottom-right corner extends under the Dock and off
+        // the right edge.
+        let raw_br = bounds_rect(1000., 500., 760., 698.);
+        let clamped_br = clamp_bounds_to_visible(raw_br, visible);
+        assert_eq!(clamped_br.origin.x, px(1440. - 760.));
+        assert_eq!(clamped_br.origin.y, px(38. + 790. - 698.));
+        assert_eq!(clamped_br.size.width, px(760.));
+        assert_eq!(clamped_br.size.height, px(698.));
+    }
+
+    #[test]
+    fn clamp_bounds_handles_left_dock_and_small_display() {
+        let visible = bounds_rect(70., 38., 640., 520.);
+        let raw = bounds_rect(20., 10., 760., 698.);
+        let clamped = clamp_bounds_to_visible(raw, visible);
+        assert_eq!(clamped.origin.x, px(70.));
+        assert_eq!(clamped.origin.y, px(38.));
+        assert_eq!(clamped.size.width, px(640.));
+        assert_eq!(clamped.size.height, px(520.));
+    }
+
+    #[test]
+    fn clamp_bounds_preserves_already_visible_window() {
+        let visible = bounds_rect(0., 38., 1440., 820.);
+        let raw = bounds_rect(340., 100., 760., 698.);
+        assert_eq!(clamp_bounds_to_visible(raw, visible), raw);
     }
 }

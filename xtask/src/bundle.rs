@@ -217,8 +217,7 @@ pub fn assemble(
         let binaries = profile.binaries(target);
         let main_from = binaries.join(EXECUTABLE);
         let main_to = app.join("Contents/MacOS").join(EXECUTABLE);
-        fs::copy(&main_from, &main_to)
-            .with_context(|| format!("could not copy {} into the bundle", main_from.display()))?;
+        replace_binary(&main_from, &main_to)?;
         update_helper_executables(&app, &binaries.join(HELPER))?;
         finish_layout(
             &app,
@@ -266,14 +265,40 @@ pub fn assemble(
     Ok(renamed)
 }
 
-/// Puts `orbit` beside the main executable. It is signed with the rest, as
+/// Replaces a Mach-O executable at `to` with a fresh inode by copying `from`
+/// to a sibling staging file and atomically renaming it into place.
+///
+/// Overwriting a Mach-O binary in place reuses its vnode, which can leave Apple
+/// Silicon's kernel code-signature cache stale and cause `SIGKILL` on
+/// incremental bundles.
+fn replace_binary(from: &Path, to: &Path) -> anyhow::Result<()> {
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = to
+        .parent()
+        .with_context(|| format!("{} has no parent directory", to.display()))?;
+    let name = to.file_name().and_then(|n| n.to_str()).unwrap_or("binary");
+    let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    if let Err(error) = fs::copy(from, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error)
+            .with_context(|| format!("could not copy {} to {}", from.display(), to.display()));
+    }
+    if let Err(error) = fs::rename(&tmp, to) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).with_context(|| {
+            format!("could not replace {} with {}", to.display(), from.display())
+        });
+    }
+    Ok(())
+}
+
+/// Puts `sedna` beside the main executable. It is signed with the rest, as
 /// plain code under the hardened runtime (see `sign.rs`).
 fn add_agent_cli(app: &Path, binaries: &Path) -> anyhow::Result<()> {
     let from = binaries.join(AGENT_CLI);
     let to = app.join("Contents/MacOS").join(AGENT_CLI);
-    fs::copy(&from, &to)
-        .with_context(|| format!("could not copy {} into the bundle", from.display()))?;
-    Ok(())
+    replace_binary(&from, &to)
 }
 
 fn dev_bundle_stamp(cef_dir: Option<&Path>, resources: Option<&Path>) -> String {
@@ -315,26 +340,17 @@ fn update_helper_executables(app: &Path, helper_bin: &Path) -> anyhow::Result<()
         }
         if let Some(exe) = helper_executable_name(&path) {
             let dest = macos.join(&exe);
-            fs::copy(helper_bin, &dest).with_context(|| {
-                format!(
-                    "could not copy {} to {}",
-                    helper_bin.display(),
-                    dest.display()
-                )
-            })?;
+            replace_binary(helper_bin, &dest)?;
         } else {
+            let mut targets = Vec::new();
             for file_entry in fs::read_dir(&macos)? {
                 let file_entry = file_entry?;
-                let dest = file_entry.path();
                 if file_entry.file_type()?.is_file() {
-                    fs::copy(helper_bin, &dest).with_context(|| {
-                        format!(
-                            "could not copy {} to {}",
-                            helper_bin.display(),
-                            dest.display()
-                        )
-                    })?;
+                    targets.push(file_entry.path());
                 }
+            }
+            for dest in targets {
+                replace_binary(helper_bin, &dest)?;
             }
         }
     }
@@ -627,5 +643,35 @@ mod tests {
         }
         assert_eq!(fs::read(&other).unwrap(), b"keep");
         assert_eq!(fs::read(&cef_sentinel).unwrap(), b"cef-data");
+    }
+
+    #[test]
+    fn replace_binary_replaces_inode_cleanly_on_overwrite() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = crate::test_dir("replace_binary_inode");
+        let src = dir.join("src-bin");
+        let dest = dir.join("dest-bin");
+
+        fs::write(&src, b"v1").unwrap();
+        replace_binary(&src, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"v1");
+        let first_ino = fs::metadata(&dest).unwrap().ino();
+
+        fs::write(&src, b"v2-updated").unwrap();
+        replace_binary(&src, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"v2-updated");
+        let second_ino = fs::metadata(&dest).unwrap().ino();
+        assert_ne!(
+            first_ino, second_ino,
+            "overwriting a binary must allocate a fresh inode so vnode signature caches stay valid"
+        );
+
+        let leftover_temps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_temps.is_empty(), "{leftover_temps:?}");
     }
 }

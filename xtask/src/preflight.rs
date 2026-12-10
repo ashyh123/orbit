@@ -48,12 +48,14 @@ fn mark_path(target: &Path, commit: &str) -> PathBuf {
 
 /// Whether `commit` has passed, or why it is refused.
 fn check_mark(target: &Path, commit: &str) -> anyhow::Result<()> {
-    if mark_path(target, commit).is_file() {
+    let path = mark_path(target, commit);
+    if fs::read_to_string(&path).is_ok_and(|contents| contents.trim() == commit) {
         return Ok(());
     }
     bail!(
-        "{commit} has not passed the preflight checks; run `just preflight` on a clean \
-         tree first, or pass {SKIP_FLAG} to go on without them"
+        "{commit} has not passed the preflight checks; run `just preflight` \
+         (or `cargo run -p xtask -- preflight`) on a clean tree first, or pass \
+         {SKIP_FLAG} to go on without them"
     )
 }
 
@@ -73,21 +75,27 @@ fn tag_name(version: &str) -> String {
     format!("v{version}")
 }
 
+/// Annotated tag message for `version`.
+fn tag_message(version: &str) -> String {
+    format!("{} {version}", crate::APP_NAME)
+}
+
 /// Runs everything, and marks the commit if all of it passed. The tree has to
 /// be clean, or the mark would vouch for a commit that was not what ran.
 pub fn run(root: &Path, target: &Path) -> anyhow::Result<()> {
     releases::check_clean(&git(root, &["status", "--porcelain"])?)?;
     let commit = head(root)?;
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let step = |what: &str| println!("\n==> {what}");
 
     step("cargo fmt --check");
     cmd::run(
-        Command::new("cargo")
+        Command::new(&cargo)
             .current_dir(root)
             .args(["fmt", "--check"]),
     )?;
     step("cargo clippy");
-    cmd::run(Command::new("cargo").current_dir(root).args([
+    cmd::run(Command::new(&cargo).current_dir(root).args([
         "clippy",
         "--workspace",
         "--all-targets",
@@ -97,14 +105,14 @@ pub fn run(root: &Path, target: &Path) -> anyhow::Result<()> {
     ]))?;
     step("cargo test");
     cmd::run(
-        Command::new("cargo")
+        Command::new(&cargo)
             .current_dir(root)
             .args(["test", "--workspace"]),
     )?;
     step("cargo doc");
     // As CI checks it: a broken doc link fails the macOS job.
     cmd::run(
-        Command::new("cargo")
+        Command::new(&cargo)
             .current_dir(root)
             .env("RUSTDOCFLAGS", "-D warnings")
             .args(["doc", "--workspace", "--no-deps"]),
@@ -168,7 +176,7 @@ pub fn tag(root: &Path, target: &Path, version: &str, skip: bool) -> anyhow::Res
     releases::check_clean(&git(root, &["status", "--porcelain"])?)?;
     require(root, target, skip)?;
     let name = tag_name(version);
-    let message = format!("Sedna {version}");
+    let message = tag_message(version);
     cmd::run(
         Command::new("git")
             .current_dir(root)
@@ -201,11 +209,18 @@ mod tests {
         fs::write(&mark, COMMIT).unwrap();
         assert!(check_mark(&target, COMMIT).is_ok());
         assert!(check_mark(&target, "0000000").is_err());
+
+        // An empty or mismatched mark file must not pass.
+        fs::write(&mark, "").unwrap();
+        assert!(check_mark(&target, COMMIT).is_err());
+        fs::write(&mark, "deadbeef\n").unwrap();
+        assert!(check_mark(&target, COMMIT).is_err());
     }
 
     #[test]
     fn the_tag_is_the_version_with_a_v() {
         assert_eq!(tag_name("0.3.5"), "v0.3.5");
+        assert_eq!(tag_message("0.3.5"), format!("{} 0.3.5", crate::APP_NAME));
     }
 
     #[test]

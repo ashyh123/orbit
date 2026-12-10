@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Puts function names on a macOS crash report of Orbit Browser.
+# Puts function names on a macOS crash report of Sedna (orbit-browser).
 #
 # Usage: symbolize-crash.sh                          lists the browser's reports
 #        symbolize-crash.sh <report.ips> [binary]    prints the browser's frames
 #
 # Without a binary it looks the crashed image's UUID up in the dSYMs that
 # `xtask publish` keeps for every release, in ORBIT_RELEASES_DIR (by default
+# ~/Library/Application Support/Sedna Releases, falling back to legacy
 # ~/Library/Application Support/Orbit Browser Releases), so a report from any
 # published release can be read on any Mac that has that folder. A report from
 # a build that was never published falls back to target/debug/orbit-browser,
@@ -14,13 +15,26 @@
 # cef_binary_*_release_symbols download from cef-builds.
 set -euo pipefail
 
-REPORTS="$HOME/Library/Logs/DiagnosticReports"
+REPORTS="${ORBIT_REPORTS_DIR:-$HOME/Library/Logs/DiagnosticReports}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RELEASES="${ORBIT_RELEASES_DIR:-$HOME/Library/Application Support/Orbit Browser Releases}"
+SUPPORT="$HOME/Library/Application Support"
+if [[ -n "${ORBIT_RELEASES_DIR:-}" ]]; then
+  RELEASES_DIRS=("$ORBIT_RELEASES_DIR")
+  RELEASES="$ORBIT_RELEASES_DIR"
+else
+  RELEASES_DIRS=("$SUPPORT/Sedna Releases" "$SUPPORT/Orbit Browser Releases")
+  if [[ -d "$SUPPORT/Sedna Releases" || ! -d "$SUPPORT/Orbit Browser Releases" ]]; then
+    RELEASES="$SUPPORT/Sedna Releases"
+  else
+    RELEASES="$SUPPORT/Orbit Browser Releases"
+  fi
+fi
 
 report="${1:-}"
 if [[ -z "$report" ]]; then
-  find "$REPORTS" -maxdepth 2 -iname '*orbit*.ips' -print | sort
+  if [[ -d "$REPORTS" ]]; then
+    find "$REPORTS" -maxdepth 2 \( -iname '*sedna*.ips' -o -iname '*orbit*.ips' \) -print | sort
+  fi
   exit 0
 fi
 if [[ ! -f "$report" ]]; then
@@ -44,7 +58,7 @@ for thread in body["threads"]:
     if thread.get("triggered"):
         for frame in thread["frames"]:
             image = images[frame["imageIndex"]]
-            if image.get("name", "").startswith("orbit-browser"):
+            if image.get("name", "").startswith(("orbit-browser", "Sedna", "sedna")):
                 uuid = uuid or image.get("uuid", "")
                 offsets.append(str(frame["imageOffset"]))
 print(uuid or "none")
@@ -56,15 +70,18 @@ offsets="$(tail -n +2 <<<"$frames")"
 
 # uuids.txt lines are "UUID ARCH PATH", the path relative to the version folder.
 find_kept_dsym() {
-  local list line
-  [[ -d "$RELEASES" && "$uuid" =~ ^[0-9A-Fa-f-]+$ ]] || return 1
-  for list in "$RELEASES"/*/uuids.txt; do
-    [[ -f "$list" ]] || continue
-    line="$(grep -i -m 1 "^$uuid " "$list" || true)"
-    if [[ -n "$line" ]]; then
-      echo "$(dirname "$list")/$(cut -d' ' -f3- <<<"$line")"
-      return 0
-    fi
+  local dir list line
+  [[ "$uuid" =~ ^[0-9A-Fa-f-]+$ ]] || return 1
+  for dir in "${RELEASES_DIRS[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for list in "$dir"/*/uuids.txt; do
+      [[ -f "$list" ]] || continue
+      line="$(grep -i -m 1 "^$uuid " "$list" || true)"
+      if [[ -n "$line" ]]; then
+        echo "$(dirname "$list")/$(cut -d' ' -f3- <<<"$line")"
+        return 0
+      fi
+    done
   done
   return 1
 }
@@ -75,7 +92,7 @@ if [[ -z "$binary" ]]; then
     echo "Symbols from $binary" >&2
   else
     default="orbit-browser"
-    if grep -q '"procName" *: *"orbit-browser Helper' "$report" 2>/dev/null; then
+    if grep -qE '"procName" *: *"(orbit-browser|Sedna) Helper' "$report" 2>/dev/null; then
       default="orbit-browser_helper"
     fi
     binary="$ROOT/target/debug/$default"

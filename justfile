@@ -1,4 +1,4 @@
-# Build tasks for gpui-cef.
+# Build tasks for Sedna (orbit-browser / gpui-cef).
 #
 # Two environment variables have to be set on every build:
 #   CEF_PATH — where the CEF binaries live. cef-dll-sys downloads them (~500MB)
@@ -17,11 +17,14 @@ sdk := if os() == "macos" { `xcrun --show-sdk-path 2>/dev/null || echo ""` } els
 
 # The codec build from docs/codecs.md is used when it is there, so a rebuild
 # does not quietly go back to a CEF without H.264.
-default_cef := `test -d "$HOME/.local/share/cef-codecs" && echo "$HOME/.local/share/cef-codecs" || echo "$HOME/.local/share/cef"`
+cef_codecs_dir := home_directory() / ".local/share/cef-codecs"
+default_cef := if path_exists(cef_codecs_dir) == "true" { cef_codecs_dir } else { home_directory() / ".local/share/cef" }
+python := if os() == "windows" { "python" } else { "python3" }
 export CEF_PATH := env_var_or_default("CEF_PATH", default_cef)
 export CXXFLAGS := if sdk != "" { "-nostdinc++ -isystem " + sdk + "/usr/include/c++/v1" } else { env_var_or_default("CXXFLAGS", "") }
 
 # Check that the prerequisites are in place
+[unix]
 doctor:
     @if [ "$(uname -s)" = "Darwin" ]; then \
         echo "xcode-select: $(xcode-select -p)"; \
@@ -38,6 +41,11 @@ doctor:
         command -v cmake >/dev/null && echo "cmake:       ok" || echo "cmake:       missing"; \
     fi
 
+[windows]
+doctor:
+    @where ninja >nul 2>&1 && echo ninja:       ok || echo ninja:       missing
+    @where cmake >nul 2>&1 && echo cmake:       ok || echo cmake:       missing
+
 check:
     cargo check --workspace
 
@@ -51,35 +59,44 @@ bundle:
     cargo run -p xtask
 
 # Bundle and launch
+[macos]
 run: bundle
     open target/bundle/orbit-browser.app
+
+[linux]
+run: bundle
+    ./target/bundle/orbit-browser/orbit-browser
+
+[windows]
+run: bundle
+    target\bundle\orbit-browser\orbit-browser.exe
 
 # Local macOS gate: run the app for real and drive it over CDP. Needs a bundle.
 # (Not run in GitHub Actions CI, which runs check, unit tests, doc, and bundle build only.)
 smoke *ARGS:
-    python3 scripts/smoke_test.py "$@"
+    {{python}} scripts/smoke_test.py "$@"
 
 # Local macOS gate: lightweight Agent E2E & Space verification suite.
 # (Not run in GitHub Actions CI.)
 test-agent *ARGS:
-    python3 scripts/agent_harness.py "$@"
+    {{python}} scripts/agent_harness.py "$@"
 
 # Local macOS gate: lightweight Space-style verification suite (isolated or --live).
 # (Not run in GitHub Actions CI.)
 verify *ARGS:
-    python3 scripts/agent_harness.py "$@"
+    {{python}} scripts/agent_harness.py "$@"
 
 # Local macOS perf gate: real-window Space-switching benchmark under heavy tabs.
 perf-space *ARGS:
-    python3 scripts/perf_space.py "$@"
+    {{python}} scripts/perf_space.py "$@"
 
 # Local macOS perf bench: agent latency, token cost and concurrency over `sedna mcp` (needs a bundle).
 bench-agent *ARGS:
-    python3 scripts/agent_bench.py "$@"
+    {{python}} scripts/agent_bench.py "$@"
 
 test:
     cargo test --workspace
-    python3 -m unittest discover -s scripts -p 'test_*.py'
+    {{python}} -m unittest discover -s scripts -p 'test_*.py'
 
 # Local macOS gate before any release or tag: on a clean tree, runs fmt,
 # clippy, tests, bundle, smoke and a few agent checks, then marks HEAD as

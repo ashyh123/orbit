@@ -171,6 +171,9 @@ privacy.textContent = privacy.dataset.url.replace(/^https?:\/\//, '');
 
 // Importing from another browser on this Mac.
 let scanned = false;
+let sourcesLoaded = false;
+let lastImportState = null;
+let lastSafariState = null;
 // Whether this build saves passwords, and so has somewhere to import them to.
 let passwordsCome = false;
 let sources = [];
@@ -215,23 +218,31 @@ const isIcon = (icon) => typeof icon === 'string' && icon.startsWith('data:image
 let importing = false;
 
 const pick = (key) => {
-  picked = key;
   const browser = browsers().find((one) => one.key === key);
+  if (!browser) return;
+  picked = key;
   drawTiles();
   // Safari cannot be read where it is: its import is a step of its own.
   $('import-run').textContent = browser.guided ? orbit.t('继续', 'Continue') : orbit.t(`从 ${browser.name} 导入`, `Import from ${browser.name}`);
   $('import-run').disabled = importing;
 };
 
+const renderImportLead = () => {
+  if (!sourcesLoaded) return;
+  $('import-lead').textContent = sources.length === 0
+    ? orbit.t('未在此 Mac 上找到其他浏览器，暂无可迁移数据。', 'No other browser was found on this Mac, so there is nothing to bring over.')
+    : orbit.t('选择你正在使用的浏览器，书签、历史记录和扩展将一并迁移，原有浏览器数据不会受到任何影响。', 'Pick the browser you use, and your bookmarks, history and extensions come with you. Nothing changes in the old one.');
+};
+
 const showSources = (found) => {
+  sourcesLoaded = true;
   sources = found;
+  renderImportLead();
   if (found.length === 0) {
-    $('import-lead').textContent = orbit.t('未在此 Mac 上找到其他浏览器，暂无可迁移数据。', 'No other browser was found on this Mac, so there is nothing to bring over.');
     for (const id of ['sources', 'import-run', 'import-skip']) $(id).hidden = true;
     $('import-continue').hidden = false;
     return;
   }
-  $('import-lead').textContent = orbit.t('选择你正在使用的浏览器，书签、历史记录和扩展将一并迁移，原有浏览器数据不会受到任何影响。', 'Pick the browser you use, and your bookmarks, history and extensions come with you. Nothing changes in the old one.');
   drawTiles();
   for (const id of ['sources', 'import-run']) $(id).hidden = false;
 };
@@ -324,6 +335,9 @@ function drawTiles() {
     }));
   }
   $('sources').replaceChildren(...tiles);
+  if (importing) {
+    for (const control of $('sources').querySelectorAll('button')) control.disabled = true;
+  }
 }
 // The list goes away at a press anywhere else.
 addEventListener('click', (event) => {
@@ -354,6 +368,7 @@ $('import-run').onclick = () => {
 for (const id of ['safari-zone', 'safari-choose']) $(id).onclick = () => orbit.send('import-safari');
 
 const showSafari = (state) => {
+  lastSafariState = state;
   const say = (text) => {
     $('safari-status').hidden = !text;
     $('safari-status').textContent = text ?? '';
@@ -391,37 +406,13 @@ const status = (text) => {
 const PATIENCE = 20000;
 let slow = null;
 
-const showImport = (state) => {
-  if (state.sources) return showSources(state.sources);
+const renderImportStatus = (state) => {
   if (state.running) {
     status(state.step ?? orbit.t('正在导入…', 'Bringing it over…'));
-    closeOthers();
-    for (const control of document.querySelectorAll('#sources button')) control.disabled = true;
-    $('import-run').disabled = true;
-    $('import-skip').hidden = true;
     return;
   }
-  clearTimeout(slow);
-  slow = null;
-  // Gone on past the step while it ran: said at the end instead, where it
-  // will be seen.
-  const late = at?.dataset.step !== 'import' && importing;
-  if (late && (state.error || state.done?.warnings?.length)) {
-    const why = state.error ?? state.done.warnings[0];
-    $('import-late').textContent = orbit.t(`部分内容未能导入：${why}`, `The import didn't all come over: ${why}`);
-    $('import-late').hidden = false;
-  }
   if (state.error) {
-    // Another page's import, as from a second Settings tab, is not this
-    // page's to undo.
-    const mine = importing;
-    importing = false;
     status(orbit.t(`导入失败：${state.error}`, `That didn't work: ${state.error}`));
-    // Any browser again, not only the one that failed.
-    drawTiles();
-    $('import-run').disabled = false;
-    if (mine) $('import-continue').hidden = true;
-    $('import-skip').hidden = false;
     return;
   }
   if (state.done) {
@@ -432,11 +423,55 @@ const showImport = (state) => {
     if (done.history) parts.push(plural(done.history, '条历史记录', 'page of history', 'pages of history'));
     if (done.extensions) parts.push(plural(done.extensions, '个扩展', 'extension', 'extensions'));
     status(parts.length ? orbit.t(`已导入 ${parts.join('、')}。`, `Brought over ${parts.join(', ')}.`) : orbit.t('没有需要导入的新内容。', 'There was nothing new to bring over.'));
+  }
+};
+
+const showImport = (state) => {
+  if (state.sources) return showSources(state.sources);
+  lastImportState = state;
+  if (state.running) {
+    importing = true;
+    renderImportStatus(state);
+    closeOthers();
+    for (const control of document.querySelectorAll('#sources button')) control.disabled = true;
+    $('import-run').disabled = true;
+    $('import-skip').hidden = true;
+    return;
+  }
+  clearTimeout(slow);
+  slow = null;
+  // Gone on past the step while it ran: said at the end instead, where it
+  // will be seen.
+  const wasImporting = importing;
+  importing = false;
+  const late = at?.dataset.step !== 'import' && wasImporting;
+  if (late && (state.error || state.done?.warnings?.length)) {
+    const why = state.error ?? state.done.warnings[0];
+    $('import-late').textContent = orbit.t(`部分内容未能导入：${why}`, `The import didn't all come over: ${why}`);
+    $('import-late').hidden = false;
+  }
+  if (state.error) {
+    // Another page's import, as from a second Settings tab, is not this
+    // page's to undo.
+    renderImportStatus(state);
+    // Any browser again, not only the one that failed.
+    drawTiles();
+    $('import-run').hidden = false;
+    $('import-run').disabled = !picked;
+    if (wasImporting) $('import-continue').hidden = true;
+    $('import-skip').hidden = false;
+    return;
+  }
+  if (state.done) {
+    const done = state.done;
+    renderImportStatus(state);
     const warnings = done.warnings ?? [];
     $('import-warnings').hidden = warnings.length === 0;
     $('import-warnings').replaceChildren(...warnings.map((warning) => orbit.node('li', '', warning)));
     // What did not come, said once there is something that did.
     $('import-passwords').hidden = !passwordsCome;
+    drawTiles();
+    $('import-run').disabled = !picked;
     $('import-run').hidden = true;
     $('import-skip').hidden = true;
     $('import-continue').hidden = false;
@@ -455,7 +490,15 @@ const renderDefault = () => {
 orbit.onLang(() => {
   orbit.applyI18n(I18N);
   renderDefault();
-  if (picked) pick(picked);
+  if (sourcesLoaded) {
+    renderImportLead();
+    if (sources.length > 0) {
+      if (picked) pick(picked);
+      else drawTiles();
+    }
+  }
+  if (lastImportState) renderImportStatus(lastImportState);
+  if (lastSafariState) showSafari(lastSafariState);
 });
 
 orbit.listen((message) => {

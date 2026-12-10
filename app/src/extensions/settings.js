@@ -158,7 +158,63 @@ const I18N = {
   agentsEnableNote: ['允许你在本机运行的 AI 工具（如 Claude Code）在 {{short_name}} 的空间中浏览网页。开启后可在“智能体”标签页中进行配置。', 'AI tools you run on this Mac, such as Claude Code, can browse in spaces inside {{short_name}}. Set them up under Agents once this is on.'],
 };
 
+const MAX_NAME = 64;
+const MAX_TEMPLATE = 2048;
+const MAX_SITE = 512;
+const MAX_LANGUAGES = 8;
+
 const set = (key, value) => orbit.send('set', { key, value });
+let pendingClear = [];
+
+const showError = (text) => {
+  const messageEl = element('error');
+  messageEl.hidden = !text;
+  messageEl.textContent = text ?? '';
+};
+
+const isSearchTemplate = (raw) => {
+  const template = raw.trim();
+  if (!template || template.length > MAX_TEMPLATE || /\s/.test(template)) return false;
+  const rest = template.startsWith('https://')
+    ? template.slice(8)
+    : template.startsWith('http://')
+      ? template.slice(7)
+      : null;
+  if (!rest || rest.startsWith('%s')) return false;
+  const host = rest.split(/[/?#]/)[0];
+  return Boolean(host) && template.includes('%s');
+};
+
+const isLanguageTag = (tag) => /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/.test(tag);
+
+const isValidRouteSite = (raw) => {
+  const typed = raw.trim();
+  if (!typed || typed.length > MAX_SITE || /\s/.test(typed)) return false;
+  const schemeIdx = typed.indexOf('://');
+  let address = typed;
+  if (schemeIdx !== -1) {
+    const scheme = typed.slice(0, schemeIdx);
+    if (!/^[a-z0-9+.-]+$/i.test(scheme) || !/^https?$/i.test(scheme)) return false;
+  } else {
+    address = `https://${typed}`;
+  }
+  const afterScheme = address.slice(address.indexOf('://') + 3);
+  const endIdx = afterScheme.search(/[/?#\\]/);
+  const authority = endIdx === -1 ? afterScheme : afterScheme.slice(0, endIdx);
+  const after = endIdx === -1 ? '' : afterScheme.slice(endIdx);
+  if (!authority || authority.includes('@')) return false;
+  const colonIdx = authority.indexOf(':');
+  const rawHost = colonIdx === -1 ? authority : authority.slice(0, colonIdx);
+  const port = colonIdx === -1 ? '' : authority.slice(colonIdx + 1);
+  if (colonIdx !== -1 && !/^\d*$/.test(port)) return false;
+  const host = rawHost.toLowerCase().replace(/^www\./, '');
+  if (!host || !/^[a-z0-9.-]+$/.test(host) || host.startsWith('.') || host.endsWith('.')) {
+    return false;
+  }
+  const path = after.split(/[?#]/)[0];
+  if (path.includes('\\') || path.toLowerCase().includes('%2e')) return false;
+  return !path.split('/').some((part) => part === '.' || part === '..');
+};
 
 const option = (value, label) => {
   const choice = orbit.node('option', '', label);
@@ -171,14 +227,16 @@ const fill = (field, value) => {
   if (document.activeElement !== field) field.value = value;
 };
 
-const showEngines = (settings, engines) => {
+const showEngines = (settings, engines, preserveInputs = false) => {
   const custom = settings.custom_engine_template;
   const names = engines.map(({ id, name }) => option(id, name));
   if (custom) names.push(option('custom', settings.custom_engine_name || orbit.t('自定义', 'Custom')));
   element('engine').replaceChildren(...names);
   element('engine').value = settings.search_engine;
-  fill(element('custom-name'), settings.custom_engine_name);
-  fill(element('custom-template'), custom);
+  if (!preserveInputs) {
+    fill(element('custom-name'), settings.custom_engine_name);
+    fill(element('custom-template'), custom);
+  }
 };
 
 const showKeywords = ({ keywords }) => {
@@ -302,6 +360,16 @@ const showAgentSetup = () => {
   element('agent-how').textContent = setup.how();
   element('agent-command').textContent = agentTool ? setup.text(agentTool) : '';
 };
+const renderAgentSpaces = (spaces) => {
+  element('agent-spaces').replaceChildren(...spaces.map(({ name }) => {
+    const row = orbit.node('div', 'row');
+    row.append(
+      orbit.node('div', '', name || orbit.t('未命名空间', 'Untitled')),
+      orbit.node('span', 'note', orbit.t('已允许', 'Allowed')),
+    );
+    return row;
+  }));
+};
 // The Agents tab is there only while Agents is enabled.
 const showAgents = ({ agents: on }, spaces, tool, cli) => {
   agentTool = tool;
@@ -324,25 +392,20 @@ const showAgents = ({ agents: on }, spaces, tool, cli) => {
     cliAction.textContent = orbit.t('安装命令行工具', 'Install CLI');
     cliAction.onclick = () => orbit.send('agent-cli-install');
   }
-  element('agent-spaces').replaceChildren(...spaces.map(({ name }) => {
-    const row = orbit.node('div', 'row');
-    row.append(
-      orbit.node('div', '', name || orbit.t('未命名空间', 'Untitled')),
-      orbit.node('span', 'note', orbit.t('已允许', 'Allowed')),
-    );
-    return row;
-  }));
+  renderAgentSpaces(spaces);
 };
 
 const renderSettings = (message) => {
   const { settings, choices, defaultBrowser, openAtLogin, savesPasswords, usageCounts, error, sites, spaces, agentSpaces, agentTool: tool, agentCli } = message;
-  const messageEl = element('error');
-  messageEl.hidden = !error;
-  messageEl.textContent = error ?? '';
+  showError(error);
+  if (!error && pendingClear.length) {
+    for (const id of pendingClear) element(id).value = '';
+  }
+  pendingClear = [];
   if (!settings) return;
   current = settings;
   showUiLanguages(settings, choices);
-  showEngines(settings, choices.engines);
+  showEngines(settings, choices.engines, Boolean(error));
   showKeywords(settings);
   showAdblockAllowlist(settings);
   showRoutes(settings, spaces ?? []);
@@ -354,7 +417,7 @@ const renderSettings = (message) => {
   for (const toggle of document.querySelectorAll('[data-setting]')) {
     toggle.checked = settings[toggle.dataset.setting];
   }
-  fill(element('languages'), settings.languages.join(', '));
+  if (!error) fill(element('languages'), settings.languages.join(', '));
   element('downloads-dir').textContent = settings.downloads_dir ?? '~/Downloads';
   element('default-note').textContent = defaultBrowser
     ? orbit.t('{{short_name}} 已设为默认浏览器。', '{{short_name}} is your default browser.')
@@ -384,9 +447,14 @@ orbit.listen((message) => {
   }
   // Word of the spaces alone: one was added, renamed or removed.
   if (!message.settings && message.spaces) {
-    if (lastPayload) lastPayload.spaces = message.spaces;
+    const nextAgentSpaces = message.agentSpaces ?? message.spaces;
+    if (lastPayload) {
+      lastPayload.spaces = message.spaces;
+      lastPayload.agentSpaces = nextAgentSpaces;
+    }
     if (current) showRoutes(current, message.spaces);
     updateImportSpaces(message.spaces);
+    renderAgentSpaces(nextAgentSpaces);
     return;
   }
   lastPayload = message;
@@ -405,27 +473,69 @@ element('ui-language').onchange = () => {
   orbit.setLang(value);
 };
 element('engine').onchange = () => set('search_engine', element('engine').value);
-element('custom-save').onclick = () => set('custom_engine', {
-  name: element('custom-name').value,
-  template: element('custom-template').value,
-});
+element('custom-save').onclick = () => {
+  const name = element('custom-name').value.trim();
+  const template = element('custom-template').value.trim();
+  if (!name || name.length > MAX_NAME || !isSearchTemplate(template)) {
+    showError(orbit.t(
+      '请填写名称，并输入包含 %s 的 http(s):// 搜索网址。',
+      'Enter a name and an http(s):// search address with %s in it.',
+    ));
+    return;
+  }
+  showError('');
+  set('custom_engine', { name, template });
+};
 element('keyword-add').onclick = () => {
-  const added = {
-    keyword: element('keyword-word').value,
-    name: element('keyword-name').value,
-    template: element('keyword-template').value,
-  };
-  set('keywords', [...current.keywords, added]);
-  for (const id of ['keyword-word', 'keyword-name', 'keyword-template']) element(id).value = '';
+  if (!current) return;
+  const keyword = element('keyword-word').value.trim();
+  const name = element('keyword-name').value.trim();
+  const template = element('keyword-template').value.trim();
+  if (
+    !keyword ||
+    keyword.length > MAX_NAME ||
+    /\s/.test(keyword) ||
+    !name ||
+    name.length > MAX_NAME ||
+    !isSearchTemplate(template)
+  ) {
+    showError(orbit.t(
+      '关键词须为单个词，名称不能为空，且搜索网址须以 http(s):// 开头并包含 %s。',
+      'A keyword is one word, needs a name, and its address needs http(s):// with %s in it.',
+    ));
+    return;
+  }
+  showError('');
+  pendingClear = ['keyword-word', 'keyword-name', 'keyword-template'];
+  set('keywords', [...current.keywords, { keyword, name, template }]);
 };
 element('route-add').onclick = () => {
-  const added = { site: element('route-site').value, space: Number(element('route-space').value) };
-  set('link_routes', [...current.link_routes, added]);
-  element('route-site').value = '';
+  if (!current) return;
+  const site = element('route-site').value.trim();
+  const spaceRaw = element('route-space').value;
+  const space = Number(spaceRaw);
+  if (!isValidRouteSite(site) || !spaceRaw || !Number.isFinite(space)) {
+    showError(orbit.t(
+      '网站格式应为类似 github.com 或 github.com/acme 的地址。',
+      'A site is an address like github.com or github.com/acme.',
+    ));
+    return;
+  }
+  showError('');
+  pendingClear = ['route-site'];
+  set('link_routes', [...current.link_routes, { site, space }]);
 };
 element('languages').onchange = () => {
-  const tags = element('languages').value.split(',').map((tag) => tag.trim());
-  set('languages', tags.filter(Boolean));
+  const tags = element('languages').value.split(',').map((tag) => tag.trim()).filter(Boolean);
+  if (tags.length > MAX_LANGUAGES || !tags.every(isLanguageTag)) {
+    showError(orbit.t(
+      '网页语言应为逗号分隔的语言代码，例如 zh-CN, en-US。',
+      'Languages are tags like en-US, separated by commas.',
+    ));
+    return;
+  }
+  showError('');
+  set('languages', tags);
 };
 element('open-at-login').onchange = () => {
   orbit.send('open-at-login', { on: element('open-at-login').checked });

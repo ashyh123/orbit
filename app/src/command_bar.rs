@@ -816,15 +816,10 @@ impl CommandBar {
             .h(px(row_height(compact)))
             .when(compact, |row| row.px_2().rounded(px(8.)))
             .when(!compact, |row| row.px(px(14.)).rounded(px(9.)))
-            // The row chosen is lit in the space's color. On light glass that
-            // wash is near white for a gray space, so it takes the solid
-            // pressed-glass fill instead, which every theme can see.
+            // The row chosen is lit in the space's mode-aware glow so both dark
+            // and light Graphite/colored cards keep a clear highlight.
             .when(selected, |row| {
-                row.bg(rgba(if crate::style::is_dark() {
-                    self.theme.glow() << 8 | 0x24
-                } else {
-                    colors().glass_active
-                }))
+                row.bg(rgba(selected_row_bg(&self.theme, crate::style::is_dark())))
             })
             .cursor_pointer()
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
@@ -926,6 +921,10 @@ fn tallest_list(window: f32, field_top: f32, compact: bool) -> f32 {
     let room = window - field_top - field - BELOW;
     let rows = ((room - 9.) / row_height(compact)).floor().max(MIN_ROWS);
     1. + 8. + row_height(compact) * rows
+}
+
+fn selected_row_bg(theme: &SpaceTheme, dark: bool) -> u32 {
+    theme.glow_for_mode(dark) << 8 | 0x24
 }
 
 fn row_height(compact: bool) -> f32 {
@@ -1458,5 +1457,18 @@ mod tests {
         let direct = match_skills("deploy", "github.com", &skills);
         assert_eq!(direct.len(), 2);
         assert_eq!(direct[0].name, "deploy-prod");
+    }
+
+    #[test]
+    fn selected_row_bg_uses_mode_aware_glow_alpha() {
+        let graphite = theme_preset(0);
+        let light = selected_row_bg(&graphite, false);
+        let dark = selected_row_bg(&graphite, true);
+        assert_eq!(light & 0xff, 0x24);
+        assert_eq!(dark & 0xff, 0x24);
+        assert_ne!(light >> 8, dark >> 8);
+        // Light mode highlight uses a dark tone rather than near-white.
+        assert!(((light >> 24) & 0xff) < 0x80);
+        assert!(((dark >> 24) & 0xff) > 0xc0);
     }
 }

@@ -469,9 +469,62 @@ mod driver {
     }
 }
 
+/// Tracks the armed timer deadline for the Windows `SetTimer`-backed pump so
+/// repeated `WM_APP_SCHEDULE` messages can only pull the next tick earlier and
+/// never starve `WM_TIMER` by pushing its deadline forward.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct TimerDeadline {
+    next_fire: Option<f64>,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl TimerDeadline {
+    const fn new() -> Self {
+        Self { next_fire: None }
+    }
+
+    fn delay_secs_to_ms(secs: f64) -> u32 {
+        (secs * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32
+    }
+
+    /// Records that the timer is armed to fire after `delay_secs` from `now`,
+    /// returning the Win32 `SetTimer` interval in milliseconds.
+    fn arm(&mut self, now: f64, delay_secs: f64) -> u32 {
+        let delay_ms = Self::delay_secs_to_ms(delay_secs);
+        self.next_fire = Some(now + f64::from(delay_ms) / 1000.0);
+        delay_ms
+    }
+
+    /// Resets the deadline when `WM_TIMER` fires or a zero-delay tick runs.
+    fn clear(&mut self) {
+        self.next_fire = None;
+    }
+
+    fn is_armed(&self) -> bool {
+        self.next_fire.is_some()
+    }
+
+    /// Decides whether a non-zero `WM_APP_SCHEDULE(delay_ms)` should call
+    /// `SetTimer`. Only returns `Some(clamped_ms)` when no earlier deadline is
+    /// already armed (`wanted < next_fire`), updating `next_fire` accordingly.
+    fn schedule_nonzero(&mut self, now: f64, delay_ms: u32) -> Option<u32> {
+        let clamped_ms = delay_ms.max(1);
+        let wanted = now + f64::from(clamped_ms) / 1000.0;
+        match self.next_fire {
+            Some(current) if wanted >= current => None,
+            _ => {
+                self.next_fire = Some(wanted);
+                Some(clamped_ms)
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod driver {
     use std::{
+        cell::Cell,
         ffi::c_void,
         rc::Rc,
         sync::atomic::{AtomicBool, AtomicPtr, Ordering},
@@ -486,7 +539,10 @@ mod driver {
         },
     };
 
-    use super::{last_work, now_secs, run_tick, PumpState, IDLE_AFTER, IDLE_INTERVAL, INTERVAL};
+    use super::{
+        last_work, now_secs, run_tick, PumpState, TimerDeadline, IDLE_AFTER, IDLE_INTERVAL,
+        INTERVAL,
+    };
 
     const TIMER_ID: usize = 1;
     const WM_APP_SCHEDULE: u32 = WM_APP + 1;
@@ -494,12 +550,23 @@ mod driver {
     static PUMP_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     static SCHEDULE_ZERO_PENDING: AtomicBool = AtomicBool::new(false);
 
+    thread_local! {
+        static DEADLINE: Cell<TimerDeadline> = const { Cell::new(TimerDeadline::new()) };
+    }
+
     pub(super) struct Handle {
         _hwnd: HWND,
     }
 
-    fn interval_ms(secs: f64) -> u32 {
-        (secs * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32
+    unsafe fn arm_timer(hwnd: HWND, delay_secs: f64) {
+        let now = now_secs();
+        let ms = DEADLINE.with(|slot| {
+            let mut deadline = slot.get();
+            let ms = deadline.arm(now, delay_secs);
+            slot.set(deadline);
+            ms
+        });
+        SetTimer(hwnd, TIMER_ID, ms, None);
     }
 
     pub(super) fn start(_state: &Rc<PumpState>) -> Handle {
@@ -528,7 +595,7 @@ mod driver {
             );
             if !hwnd.is_null() {
                 PUMP_HWND.store(hwnd, Ordering::Release);
-                SetTimer(hwnd, TIMER_ID, interval_ms(INTERVAL), None);
+                arm_timer(hwnd, INTERVAL);
             }
             Handle { _hwnd: hwnd }
         }
@@ -559,7 +626,7 @@ mod driver {
             return;
         }
         unsafe {
-            SetTimer(hwnd, TIMER_ID, interval_ms(IDLE_INTERVAL), None);
+            arm_timer(hwnd, IDLE_INTERVAL);
         }
     }
 
@@ -571,16 +638,41 @@ mod driver {
     ) -> LRESULT {
         match msg {
             WM_TIMER if wparam == TIMER_ID => {
+                DEADLINE.with(|slot| {
+                    let mut deadline = slot.get();
+                    deadline.clear();
+                    slot.set(deadline);
+                });
                 run_tick();
+                if !DEADLINE.with(|slot| slot.get().is_armed()) {
+                    arm_timer(hwnd, INTERVAL);
+                }
                 0
             }
             WM_APP_SCHEDULE => {
                 if wparam == 0 {
                     SCHEDULE_ZERO_PENDING.store(false, Ordering::Release);
+                    DEADLINE.with(|slot| {
+                        let mut deadline = slot.get();
+                        deadline.clear();
+                        slot.set(deadline);
+                    });
                     run_tick();
-                    SetTimer(hwnd, TIMER_ID, interval_ms(INTERVAL), None);
+                    if !DEADLINE.with(|slot| slot.get().is_armed()) {
+                        arm_timer(hwnd, INTERVAL);
+                    }
                 } else {
-                    SetTimer(hwnd, TIMER_ID, (wparam as u32).max(1), None);
+                    let now = now_secs();
+                    let delay_ms = u32::try_from(wparam).unwrap_or(u32::MAX);
+                    let set_ms = DEADLINE.with(|slot| {
+                        let mut deadline = slot.get();
+                        let res = deadline.schedule_nonzero(now, delay_ms);
+                        slot.set(deadline);
+                        res
+                    });
+                    if let Some(ms) = set_ms {
+                        SetTimer(hwnd, TIMER_ID, ms, None);
+                    }
                 }
                 0
             }
@@ -1160,5 +1252,50 @@ mod tests {
 
         // Clean up thread-local listener.
         RUNTIME_LISTENER.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    #[test]
+    fn timer_deadline_pulls_earlier_and_never_starves_on_later_schedules() {
+        let assert_deadline = |actual: Option<f64>, expected: f64| {
+            let actual = actual.expect("expected armed deadline");
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "expected deadline ~{expected}, got {actual}"
+            );
+        };
+
+        let mut deadline = TimerDeadline::new();
+        assert!(!deadline.is_armed());
+
+        // Initial arm at 60Hz (~17ms).
+        let ms = deadline.arm(1.000, INTERVAL);
+        assert_eq!(ms, 17);
+        assert!(deadline.is_armed());
+        assert_deadline(deadline.next_fire, 1.017);
+
+        // Repeated 16ms schedules every 5ms must NOT push the 1.017 deadline out.
+        assert_eq!(deadline.schedule_nonzero(1.005, 16), None);
+        assert_eq!(deadline.schedule_nonzero(1.010, 16), None);
+        assert_eq!(deadline.schedule_nonzero(1.015, 16), None);
+        assert_deadline(deadline.next_fire, 1.017);
+
+        // Even an overdue timer must not be postponed by a later schedule.
+        assert_eq!(deadline.schedule_nonzero(1.050, 16), None);
+        assert_deadline(deadline.next_fire, 1.017);
+
+        // Clearing on WM_TIMER / zero-delay tick allows arming a fresh deadline.
+        deadline.clear();
+        assert!(!deadline.is_armed());
+        assert_eq!(deadline.arm(2.000, IDLE_INTERVAL), 33);
+        assert_deadline(deadline.next_fire, 2.033);
+
+        // A shorter delay pulls the fire deadline earlier.
+        assert_eq!(deadline.schedule_nonzero(2.005, 8), Some(8));
+        assert_deadline(deadline.next_fire, 2.013);
+
+        // An equal or later delay after pulling earlier is ignored.
+        assert_eq!(deadline.schedule_nonzero(2.005, 8), None);
+        assert_eq!(deadline.schedule_nonzero(2.008, 8), None);
+        assert_deadline(deadline.next_fire, 2.013);
     }
 }

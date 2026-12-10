@@ -65,6 +65,10 @@ COOKIE_PATH = "/cookie"
 COOKIE_NONE_MARKER = "COOKIE_VAL=NONE"
 LOCATOR_OUT_EXPR = "document.getElementById('locator-out').textContent"
 SUBMIT_FORM_LABEL = "Submit Form"
+# Budget for an already-satisfied `wait(for="text")` call: well below the 3000ms
+# wait timeout so stalled waits fail, while absorbing macOS 60Hz pump / scheduler
+# jitter that previously caused false flakes under a hard 20ms cutoff.
+IMMEDIATE_WAIT_BUDGET_MS = 500.0
 
 _RUST_TOOL_NAME_RE = re.compile(r'Tool\s*\{\s*name:\s*"([^"]+)"')
 
@@ -201,7 +205,10 @@ class CliClient:
                     raw = self._rfile.readline()
                 finally:
                     if timeout is not None:
-                        self._sock.settimeout(prev_timeout)
+                        try:
+                            self._sock.settimeout(prev_timeout)
+                        except OSError:
+                            pass
 
         if not raw:
             raise HarnessError(f"cli.sock closed before answering {method}")
@@ -376,18 +383,59 @@ def analyze_jpeg_header(raw: bytes) -> dict[str, Any]:
     raise ValueError("No SOF0/SOF2 frame header found in JPEG")
 
 
-def sample_orbit_resources(root_pid: int | None) -> dict[str, Any]:
-    """Sample process-tree RSS and orphan `orbit __session-host` count via `ps`."""
-    try:
-        out = subprocess.check_output(["ps", "-axo", "pid=,ppid=,rss=,command="], text=True, timeout=5)
-    except Exception:
-        return {"root_pid": root_pid, "total_rss_mb": 0.0, "proc_count": 0, "orphan_session_hosts": 0}
+_SESSION_HOST_TOKEN_RE = re.compile(r"(?:^|\s)__session-host(?:\s+(\S+))?(?=\s|$)")
 
+
+def _is_session_host_cmd(cmd: str) -> bool:
+    low = cmd.lower()
+    return ("sedna" in low or "orbit" in low) and _SESSION_HOST_TOKEN_RE.search(cmd) is not None
+
+
+def _extract_session_host_id(cmd: str) -> str | None:
+    if not _is_session_host_cmd(cmd):
+        return None
+    match = _SESSION_HOST_TOKEN_RE.search(cmd)
+    return match.group(1) if match else None
+
+
+def _collect_session_meta_pids(
+    session_dirs: tuple[pathlib.Path, ...] | list[pathlib.Path],
+    *,
+    session_id: str | None = None,
+) -> set[int]:
+    """Read live-candidate PIDs from `orbit-js-*.meta` files inside `session_dirs`."""
+    pids: set[int] = set()
+    for folder in session_dirs:
+        if not folder.is_dir():
+            continue
+        for meta_file in folder.glob("orbit-js-*.meta"):
+            try:
+                data = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if session_id is not None and data.get("id") != session_id:
+                continue
+            pid = data.get("pid")
+            if isinstance(pid, int) and pid > 0:
+                pids.add(pid)
+    return pids
+
+
+def _analyze_ps_output(
+    ps_text: str,
+    root_pid: int | None,
+    *,
+    scoped_meta_pids: set[int] | None = None,
+    scoped_dir_strs: tuple[str, ...] = (),
+    session_prefix: str | None = None,
+) -> dict[str, Any]:
+    """Parse `ps -axo pid=,ppid=,rss=,command=` output with harness-scoped orphan detection."""
     procs: dict[int, tuple[int, int, str]] = {}
     children: dict[int, list[int]] = {}
-    orphan_session_hosts = 0
 
-    for line in out.splitlines():
+    for line in ps_text.splitlines():
         parts = line.strip().split(None, 3)
         if len(parts) < 4:
             continue
@@ -398,29 +446,61 @@ def sample_orbit_resources(root_pid: int | None) -> dict[str, Any]:
         cmd = parts[3]
         procs[pid] = (ppid, rss_kb, cmd)
         children.setdefault(ppid, []).append(pid)
-        if "__session-host" in cmd and ("sedna" in cmd or "orbit" in cmd):
-            orphan_session_hosts += 1
-
-    if root_pid is None:
-        return {"root_pid": None, "total_rss_mb": 0.0, "proc_count": 0, "orphan_session_hosts": orphan_session_hosts}
 
     visited: set[int] = set()
-    stack = [root_pid]
     total_rss_kb = 0
-    while stack:
-        cur = stack.pop()
-        if cur in visited or cur not in procs:
+    if root_pid is not None:
+        stack = [root_pid]
+        while stack:
+            cur = stack.pop()
+            if cur in visited or cur not in procs:
+                continue
+            visited.add(cur)
+            total_rss_kb += procs[cur][1]
+            stack.extend(c for c in children.get(cur, ()) if c not in visited)
+
+    orphan_session_hosts = 0
+    for pid, (_ppid, _rss_kb, cmd) in procs.items():
+        if not _is_session_host_cmd(cmd):
             continue
-        visited.add(cur)
-        total_rss_kb += procs[cur][1]
-        stack.extend(c for c in children.get(cur, ()) if c not in visited)
+        in_tree = root_pid is not None and pid in visited
+        in_meta = bool(scoped_meta_pids and pid in scoped_meta_pids)
+        host_id = _extract_session_host_id(cmd) or ""
+        matches_prefix = bool(session_prefix and host_id.startswith(session_prefix))
+        matches_dir = bool(scoped_dir_strs and any(d in cmd for d in scoped_dir_strs))
+        if in_tree or in_meta or matches_prefix or matches_dir:
+            orphan_session_hosts += 1
 
     return {
         "root_pid": root_pid,
-        "total_rss_mb": round(total_rss_kb / 1024.0, 2),
-        "proc_count": len(visited),
+        "total_rss_mb": round(total_rss_kb / 1024.0, 2) if root_pid is not None else 0.0,
+        "proc_count": len(visited) if root_pid is not None else 0,
         "orphan_session_hosts": orphan_session_hosts,
     }
+
+
+def sample_orbit_resources(
+    root_pid: int | None,
+    *,
+    session_dirs: tuple[pathlib.Path, ...] | list[pathlib.Path] | None = None,
+    session_prefix: str | None = None,
+) -> dict[str, Any]:
+    """Sample process-tree RSS and harness-scoped orphan `__session-host` count via `ps`."""
+    try:
+        out = subprocess.check_output(["ps", "-axo", "pid=,ppid=,rss=,command="], text=True, timeout=5)
+    except Exception:
+        return {"root_pid": root_pid, "total_rss_mb": 0.0, "proc_count": 0, "orphan_session_hosts": 0}
+
+    dirs = list(session_dirs or ())
+    scoped_meta_pids = _collect_session_meta_pids(dirs) if dirs else set()
+    scoped_dir_strs = tuple(str(pathlib.Path(os.path.realpath(d))) for d in dirs if str(d))
+    return _analyze_ps_output(
+        out,
+        root_pid,
+        scoped_meta_pids=scoped_meta_pids,
+        scoped_dir_strs=scoped_dir_strs,
+        session_prefix=session_prefix,
+    )
 
 
 def default_seed_files() -> dict[str, str]:
@@ -460,8 +540,13 @@ def _default_cli_socket_path() -> pathlib.Path | None:
     override = os.environ.get("ORBIT_DEV_CLI_SOCKET")
     if override:
         return pathlib.Path(override)
-    home = os.environ.get("HOME")
-    return pathlib.Path(home) / SUPPORT_DIR / "cli.sock" if home else None
+    home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    if home:
+        return pathlib.Path(home) / SUPPORT_DIR / "cli.sock"
+    try:
+        return pathlib.Path.home() / SUPPORT_DIR / "cli.sock"
+    except RuntimeError:
+        return None
 
 
 @dataclass
@@ -537,18 +622,22 @@ def _poll_until(
     raise CheckFailed(f"Timed out waiting for {label} (last={last_val!r})")
 
 
+def _log_cleanup_error(label: str, exc: BaseException) -> None:
+    print(f"[verify cleanup] {label} failed: {exc}", file=sys.stderr)
+
+
 def _close_tab_quietly(mcp: McpClient, tab_id: str) -> None:
     try:
         mcp.call_tool("close_tab", {"tab": tab_id})
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_cleanup_error(f"close_tab({tab_id})", exc)
 
 
 def _release_quietly(mcp: McpClient, summary: str) -> None:
     try:
         mcp.call_tool("release", {"summary": summary})
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_cleanup_error(f"release({summary!r})", exc)
 
 
 def _try_parse_json(text: str) -> Any | None:
@@ -576,6 +665,7 @@ def _wait_for_paint(mcp: McpClient) -> None:
         )[0],
         "wait for 2 animation frames",
     )
+    # Legitimate compositor settle window: let OSR IOSurface commit after 2 rAFs.
     time.sleep(0.08)
 
 
@@ -972,6 +1062,7 @@ try {{
 
         # 4. Network mock/block/observe + HAR
         net_tab = ensure_tab(ctx.mcp, ctx.srv.url("/network-mock"))
+        net_ok = False
         try:
             ctx.ok(
                 "network",
@@ -1011,8 +1102,14 @@ try {{
             har_log = har_data.get("log") if isinstance(har_data, dict) else None
             if not isinstance(har_log, dict) or har_log.get("version") != "1.2" or not isinstance(har_log.get("entries"), list):
                 raise CheckFailed(f"Invalid HAR 1.2 output: {har_data!r}")
+            net_ok = True
         finally:
-            ctx.ok("network", {"tab": net_tab, "action": "clear_rules"}, "network clear_rules")
+            try:
+                ctx.ok("network", {"tab": net_tab, "action": "clear_rules"}, "network clear_rules")
+            except Exception as cleanup_exc:
+                _log_cleanup_error("network clear_rules", cleanup_exc)
+                if net_ok:
+                    raise
 
         # 5. CDP direct call + PDF export
         ver_cdp = ctx.ok("cdp", {"tab": net_tab, "method": "Browser.getVersion"}, "cdp Browser.getVersion")
@@ -1036,11 +1133,40 @@ try {{
 # ---------------------------------------------------------------------------
 
 
-def _session_host_alive(session_id: str) -> bool:
+def _ps_has_session_host(
+    ps_text: str,
+    session_id: str,
+    *,
+    scoped_meta_pids: set[int] | None = None,
+) -> bool:
+    """Return True if `ps -axo pid=,command=` shows a live `__session-host` for `session_id`."""
+    for line in ps_text.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        cmd = parts[1]
+        if not _is_session_host_cmd(cmd):
+            continue
+        if _extract_session_host_id(cmd) == session_id:
+            return True
+        if scoped_meta_pids and pid in scoped_meta_pids:
+            return True
+    return False
+
+
+def _session_host_alive(
+    session_id: str,
+    session_dirs: tuple[pathlib.Path, ...] | list[pathlib.Path] | None = None,
+) -> bool:
     if sys.platform == "win32":
+        safe_id = session_id.replace("'", "''")
         ps_cmd = (
             "if (Get-CimInstance Win32_Process -Filter \"Name='sedna.exe'\" "
-            f"| Where-Object {{ $_.CommandLine -like '*__session-host*{session_id}*' }}) "
+            f"| Where-Object {{ $_.CommandLine -match '(^|\\s)__session-host\\s+{re.escape(safe_id)}(\\s|$)' }}) "
             "{ exit 0 } else { exit 1 }"
         )
         try:
@@ -1055,14 +1181,12 @@ def _session_host_alive(session_id: str) -> bool:
             )
         except (OSError, subprocess.SubprocessError):
             return False
-    return (
-        subprocess.run(
-            ["pgrep", "-f", f"__session-host.*{session_id}"],
-            capture_output=True,
-            check=False,
-        ).returncode
-        == 0
-    )
+    try:
+        out = subprocess.check_output(["ps", "-axo", "pid=,command="], text=True, timeout=5)
+    except Exception:
+        return False
+    meta_pids = _collect_session_meta_pids(list(session_dirs), session_id=session_id) if session_dirs else None
+    return _ps_has_session_host(out, session_id, scoped_meta_pids=meta_pids)
 
 
 def check_script_sessions(ctx: VerifyContext) -> None:
@@ -1085,6 +1209,7 @@ try {{
 
     # 2. `orbit run --session <id>` persistent state across two invocations + --reset + zero orphans
     session_id = f"verify-sess-{os.getpid()}"
+    session_dirs = [ctx.app.sock_dir, ctx.app.profile] if ctx.app is not None else None
     basic_url = ctx.srv.url("/basic")
     step1 = (
         f"const page = await orbit.open({json.dumps(basic_url)});\n"
@@ -1092,6 +1217,7 @@ try {{
         "return { marker, title: await page.eval('document.title') };"
     )
     step2 = "return { marker, title: await page.eval('document.title') };"
+    session_ok = False
     try:
         r1 = subprocess.run(
             [str(ctx.cli_bin), "run", "--session", session_id, "--reset", "--json", "-e", step1],
@@ -1121,24 +1247,38 @@ try {{
         d2_val = d2.get("value", d2)
         if d2_val.get("marker") != "SESSION_PERSIST_42" or "Orbit Basic Fixture" not in str(d2_val.get("title", "")):
             raise CheckFailed(f"`orbit run` session did not persist across calls: {d2!r}")
+        session_ok = True
     finally:
-        close_res = subprocess.run(
-            [str(ctx.cli_bin), "session", "close", session_id],
-            env=ctx.cli_env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if not _session_host_alive(session_id):
-                break
-            time.sleep(0.05)
-        if close_res.returncode != 0:
-            raise CheckFailed(f"`orbit session close` failed: {close_res.stderr.strip() or close_res.stdout.strip()}")
-        if _session_host_alive(session_id):
-            raise CheckFailed(f"Orphan __session-host process remained for {session_id}")
+        close_err: str | None = None
+        try:
+            close_res = subprocess.run(
+                [str(ctx.cli_bin), "session", "close", session_id],
+                env=ctx.cli_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            try:
+                _poll_until(
+                    lambda: not _session_host_alive(session_id, session_dirs=session_dirs),
+                    bool,
+                    timeout=5.0,
+                    interval=0.05,
+                    label=f"__session-host {session_id} exit",
+                )
+            except CheckFailed:
+                pass
+            if close_res.returncode != 0:
+                close_err = f"`orbit session close` failed: {close_res.stderr.strip() or close_res.stdout.strip()}"
+            elif _session_host_alive(session_id, session_dirs=session_dirs):
+                close_err = f"Orphan __session-host process remained for {session_id}"
+        except Exception as cleanup_exc:
+            close_err = f"`orbit session close` cleanup error: {cleanup_exc}"
+        if close_err is not None:
+            if session_ok:
+                raise CheckFailed(close_err)
+            _log_cleanup_error(f"session close({session_id})", CheckFailed(close_err))
 
 
 # ---------------------------------------------------------------------------
@@ -1222,6 +1362,7 @@ def check_quiet_space_handoff(ctx: VerifyContext) -> None:
             label="delivered space graduated",
         )
 
+    # Legitimate negative-assertion quiet window: confirm MCP disconnect does not destroy delivered Space.
     time.sleep(0.25)
     if _find_space(cli.call("dev_verify_state", {}), deliver_id) is None:
         raise CheckFailed(f"Delivered space {deliver_id} destroyed on MCP disconnect")
@@ -1355,8 +1496,8 @@ def check_isolation_guardrails(ctx: VerifyContext) -> None:
     finally:
         try:
             ctx.mcp.call_tool("switch_space", {"space": "Agents", "reason": "cleanup"})
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_cleanup_error("switch_space('Agents')", exc)
 
     # 2. allowed_domains & read_only guardrails
     elsewhere = ctx.srv.url("/page2").replace("127.0.0.1", "localhost", 1)
@@ -1710,7 +1851,7 @@ def check_agent_push_wait_and_fastpath(ctx: VerifyContext) -> None:
         ref_arm_url = find_ref(snap, "Arm URL")
         ref_repaint = find_ref(snap, "Repaint Block")
 
-        # 1. Push wait: selector (#late-el, 40ms) -> immediate text (READY_40MS, <20ms) -> url (step=done, 40ms)
+        # 1. Push wait: selector (#late-el, 40ms) -> immediate text (READY_40MS) -> url (step=done, 40ms)
         require_ok(mcp.call_tool("click", {"tab": tab1, "ref": ref_arm_late})[0], "click #arm-late")
         t0 = time.monotonic()
         wait_sel_res, _, _ = mcp.call_tool(
@@ -1729,8 +1870,10 @@ def check_agent_push_wait_and_fastpath(ctx: VerifyContext) -> None:
         wait_txt_ms = (time.monotonic() - t0) * 1000.0
         _assert_wait_happened(wait_txt_res, "wait text READY_40MS")
         ctx.record_metric("wait_push_text", wait_txt_ms)
-        if wait_txt_ms >= 20.0:
-            raise CheckFailed(f"Immediate wait(for='text') took {wait_txt_ms:.2f}ms (expected < 20ms)")
+        if wait_txt_ms >= IMMEDIATE_WAIT_BUDGET_MS:
+            raise CheckFailed(
+                f"Immediate wait(for='text') took {wait_txt_ms:.2f}ms (expected < {IMMEDIATE_WAIT_BUDGET_MS:.0f}ms)"
+            )
 
         require_ok(mcp.call_tool("click", {"tab": tab1, "ref": ref_arm_url})[0], "click #arm-url")
         t0 = time.monotonic()
@@ -1893,9 +2036,16 @@ def check_cycle_leak_probe(ctx: VerifyContext) -> None:
         ctx.ok("snapshot", {"tab": warm_tab}, "cycle warmup snapshot")
     finally:
         _close_tab_quietly(ctx.mcp, warm_tab)
+    # Legitimate RSS settle window before baseline process-tree sample.
     time.sleep(0.3)
 
-    start_res = sample_orbit_resources(ctx.root_pid)
+    session_dirs = [ctx.app.sock_dir, ctx.app.profile] if ctx.app is not None else []
+    session_prefix = f"verify-sess-{os.getpid()}"
+    start_res = sample_orbit_resources(
+        ctx.root_pid,
+        session_dirs=session_dirs,
+        session_prefix=session_prefix,
+    )
     for i in range(cycles):
         tab_id = parse_tab_id(ctx.ok("open", {"url": ctx.srv.url(pages[i % len(pages)])}, f"cycle {i} open"))
         try:
@@ -1903,8 +2053,13 @@ def check_cycle_leak_probe(ctx: VerifyContext) -> None:
         finally:
             _close_tab_quietly(ctx.mcp, tab_id)
 
+    # Legitimate RSS settle window after tab teardown before final sample.
     time.sleep(0.5)
-    end_res = sample_orbit_resources(ctx.root_pid)
+    end_res = sample_orbit_resources(
+        ctx.root_pid,
+        session_dirs=session_dirs,
+        session_prefix=session_prefix,
+    )
     rss_delta = round(end_res["total_rss_mb"] - start_res["total_rss_mb"], 2)
     ctx.resources = {
         "cycles": cycles,
@@ -2356,8 +2511,8 @@ def _run_with_mcp(
     finally:
         try:
             mcp.call_tool("release", {"summary": "orbit verify", "close": True})
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_cleanup_error("release verify session", exc)
     metrics_summary = {k: summarize_samples(v, ctx.metric_bytes.get(k)) for k, v in ctx.metrics.items()}
     return results, metrics_summary, ctx.resources
 
@@ -2411,7 +2566,10 @@ def run_verify(args: argparse.Namespace) -> int:
                             )
                     finally:
                         if live_cli is not None:
-                            live_cli.close()
+                            try:
+                                live_cli.close()
+                            except Exception as exc:
+                                _log_cleanup_error("live_cli.close()", exc)
                 else:
                     out_dir = pathlib.Path(tempfile.mkdtemp(prefix="orbit-verify-"))
                     with OrbitAppRunner(

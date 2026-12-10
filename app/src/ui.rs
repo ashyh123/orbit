@@ -23,6 +23,11 @@ pub fn stop_click_prop<E: InteractiveElement>(el: E) -> E {
     el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
+/// Converts a 24-bit RGB color (`0xRRGGBB`) to an opaque 32-bit RGBA value (`0xRRGGBBFF`).
+pub const fn rgb_to_rgba(rgb: u32) -> u32 {
+    ((rgb & 0x00ff_ffff) << 8) | 0xff
+}
+
 /// A circular status indicator dot of `size_px` filled with `color` (RGBA).
 pub fn status_dot(size_px: f32, color: u32) -> Div {
     div()
@@ -301,4 +306,17 @@ pub fn dismiss_on_deactivate<V: 'static>(
             dismiss(this, cx);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgb_to_rgba_preserves_channels_with_opaque_alpha() {
+        assert_eq!(rgb_to_rgba(0x7b9cff), 0x7b9c_ffff);
+        assert_eq!(rgb_to_rgba(0x000000), 0x0000_00ff);
+        assert_eq!(rgb_to_rgba(0xffffff), 0xffff_ffff);
+        assert_eq!(rgb_to_rgba(0xaa12_3456), 0x1234_56ff);
+    }
 }

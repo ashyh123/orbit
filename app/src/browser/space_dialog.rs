@@ -362,7 +362,11 @@ impl SpaceDialog {
         let renamed = cx.subscribe(&name, |this, _, _: &text_input::Changed, cx| {
             this.changed(true, cx)
         });
-        let emoji = cx.new(|cx| TextInput::new(crate::i18n::t("搜索表情符号", "Search emoji"), cx));
+        let emoji = cx.new(|cx| {
+            let mut input = TextInput::new(crate::i18n::t("搜索表情符号", "Search emoji"), cx);
+            input.set_tint(glow);
+            input
+        });
         let typed_emoji = cx.subscribe(&emoji, |this, field, _: &text_input::Changed, cx| {
             this.emoji_rows = Rc::new(emoji_rows(field.read(cx).text()));
             cx.notify();
@@ -704,6 +708,7 @@ impl SpaceDialog {
         self.theme_before = Some((before, Instant::now()));
         let glow = self.theme.glow();
         self.name.update(cx, |name, _| name.set_tint(glow));
+        self.emoji.update(cx, |emoji, _| emoji.set_tint(glow));
         self.changed(true, cx);
     }
 
@@ -736,6 +741,7 @@ impl SpaceDialog {
         self.theme_before = None;
         let glow = self.theme.glow();
         self.name.update(cx, |name, _| name.set_tint(glow));
+        self.emoji.update(cx, |emoji, _| emoji.set_tint(glow));
         self.changed(false, cx);
     }
 
@@ -1842,6 +1848,7 @@ impl Render for SpaceDialog {
                     .h(px(EMOJI_LIST))
                     .into_any_element()
                 };
+                let searching_emoji = self.emoji.focus_handle(cx).is_focused(window);
                 return side("space-emoji-side", true)
                     .child(back_header(
                         "space-emoji-back",
@@ -1850,6 +1857,7 @@ impl Render for SpaceDialog {
                     ))
                     .child(
                         div()
+                            .id("space-emoji-search")
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -1858,8 +1866,26 @@ impl Render for SpaceDialog {
                             .rounded(px(9.))
                             .bg(rgba(palette.glass))
                             .border_1()
-                            .border_color(rgba(palette.stroke))
+                            .border_color(if searching_emoji {
+                                rgb(theme.accent())
+                            } else {
+                                rgba(palette.stroke)
+                            })
                             .text_sm()
+                            .cursor(gpui::CursorStyle::IBeam)
+                            // A press anywhere in the search box focuses the emoji input and
+                            // stops propagation so the outer dialog panel does not steal focus
+                            // or disrupt cursor placement and mouse drag selection.
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let emoji = this.emoji.focus_handle(cx);
+                                    if !emoji.is_focused(window) {
+                                        window.focus(&emoji, cx);
+                                    }
+                                }),
+                            )
                             .child(icon("search", rgba(colors().text_faint)))
                             .child(div().flex_1().min_w_0().child(self.emoji.clone())),
                     )

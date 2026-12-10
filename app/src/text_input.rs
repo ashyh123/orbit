@@ -45,6 +45,8 @@ actions!(
 const CONTEXT: &str = "TextInput";
 /// What a masked field shows for each character.
 const MASK: char = '•';
+/// Width of the text caret in pixels.
+const CARET_WIDTH: f32 = 2.;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -105,6 +107,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Horizontal scroll offset in pixels so long text keeps the caret in view.
+    scroll_offset_x: Pixels,
     is_selecting: bool,
     /// A password: shown as dots, and it cannot be copied back out.
     masked: bool,
@@ -152,6 +156,47 @@ fn unmasked_offset(text: &str, masked: usize) -> usize {
         .map_or(text.len(), |(offset, _)| offset)
 }
 
+/// Adjusts the horizontal scroll offset so the caret at `cursor_x` stays
+/// visible within a field of `viewport_width`, clamped to `[0, max_offset]`.
+fn next_scroll_offset_x(
+    current_offset: Pixels,
+    cursor_x: Pixels,
+    content_width: Pixels,
+    viewport_width: Pixels,
+) -> Pixels {
+    let viewport = f32::from(viewport_width);
+    if viewport <= 0. {
+        return px(0.);
+    }
+    let content = f32::from(content_width);
+    let cursor = f32::from(cursor_x);
+    let max_offset = (content + CARET_WIDTH - viewport).max(0.);
+    let mut offset = f32::from(current_offset).clamp(0., max_offset);
+    if cursor < offset {
+        offset = cursor;
+    } else if cursor + CARET_WIDTH > offset + viewport {
+        offset = cursor + CARET_WIDTH - viewport;
+    }
+    px(offset.clamp(0., max_offset))
+}
+
+/// Maps a window-space X coordinate to the X coordinate inside the shaped
+/// line, accounting for `bounds_left` and `scroll_offset_x`.
+fn line_x_for_window_x(window_x: Pixels, bounds_left: Pixels, scroll_offset_x: Pixels) -> Pixels {
+    (window_x - bounds_left + scroll_offset_x).max(px(0.))
+}
+
+/// Maps a window-space point inside `bounds` to its X coordinate inside the
+/// shaped line, returning `None` if `point` is outside `bounds`.
+fn line_x_for_point(
+    bounds: Bounds<Pixels>,
+    point: Point<Pixels>,
+    scroll_offset_x: Pixels,
+) -> Option<Pixels> {
+    let local = bounds.localize(&point)?;
+    Some(local.x + scroll_offset_x)
+}
+
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
@@ -163,6 +208,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_offset_x: px(0.),
             is_selecting: false,
             completion: None,
             tint: None,
@@ -227,6 +273,11 @@ impl TextInput {
         committed(&self.content, self.marked_range.as_ref())
     }
 
+    /// Whether an input method currently has uncommitted marked text.
+    pub fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     /// Replaces the text. With `select_all`, the next keystroke replaces it,
     /// the way an address bar behaves when focused.
     pub fn set_text(
@@ -237,7 +288,9 @@ impl TextInput {
     ) {
         self.content = text.into();
         self.marked_range = None;
+        self.completion = None;
         self.selection_reversed = false;
+        self.scroll_offset_x = px(0.);
         self.selected_range = if select_all {
             0..self.content.len()
         } else {
@@ -458,7 +511,8 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        self.text_offset(line.closest_index_for_x(position.x - bounds.left()))
+        let x = line_x_for_window_x(position.x, bounds.left(), self.scroll_offset_x);
+        self.text_offset(line.closest_index_for_x(x))
             .min(self.content.len())
     }
 
@@ -621,6 +675,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
+        self.completion = None;
         cx.emit(Changed);
         cx.notify();
     }
@@ -644,6 +699,8 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.marked_range =
             (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+        self.completion = None;
+        self.selection_reversed = false;
         self.selected_range = new_selected_range_utf16
             .as_ref()
             // Counted within the new text, not the whole field.
@@ -665,11 +722,13 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(self.shown_offset(range.start)),
+                bounds.left() + last_layout.x_for_index(self.shown_offset(range.start))
+                    - self.scroll_offset_x,
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(self.shown_offset(range.end)),
+                bounds.left() + last_layout.x_for_index(self.shown_offset(range.end))
+                    - self.scroll_offset_x,
                 bounds.bottom(),
             ),
         ))
@@ -681,9 +740,13 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let line_point = self.last_bounds?.localize(&point)?;
+        let bounds = self.last_bounds?;
+        let x = line_x_for_point(bounds, point, self.scroll_offset_x)?;
+        if self.content.is_empty() {
+            return Some(0);
+        }
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let utf8_index = last_layout.index_for_x(x)?;
         Some(self.offset_to_utf16(self.text_offset(utf8_index)))
     }
 }
@@ -696,6 +759,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_offset_x: Pixels,
 }
 
 impl IntoElement for TextElement {
@@ -825,35 +889,45 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_x = line.x_for_index(cursor);
+        let scroll_offset_x = if content.is_empty() {
+            px(0.)
+        } else {
+            next_scroll_offset_x(
+                input.scroll_offset_x,
+                cursor_x,
+                line.width(),
+                bounds.size.width,
+            )
+        };
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_x, bounds.top()),
-                        size(px(2.), bounds.bottom() - bounds.top()),
+                        point(bounds.left() + cursor_x - scroll_offset_x, bounds.top()),
+                        size(px(CARET_WIDTH), bounds.bottom() - bounds.top()),
                     ),
                     caret_color,
                 )),
             )
         } else {
+            let right = bounds.right().max(bounds.left());
+            let start_x = (bounds.left() + line.x_for_index(selected_range.start)
+                - scroll_offset_x)
+                .clamp(bounds.left(), right);
+            let end_x = (bounds.left() + line.x_for_index(selected_range.end) - scroll_offset_x)
+                .clamp(bounds.left(), right);
             (
-                Some(
+                (end_x > start_x).then(|| {
                     fill(
                         Bounds::from_corners(
-                            point(
-                                bounds.left() + line.x_for_index(selected_range.start),
-                                bounds.top(),
-                            ),
-                            point(
-                                bounds.left() + line.x_for_index(selected_range.end),
-                                bounds.bottom(),
-                            ),
+                            point(start_x, bounds.top()),
+                            point(end_x, bounds.bottom()),
                         ),
                         wash,
                     )
-                    .corner_radii(px(4.)),
-                ),
+                    .corner_radii(px(4.))
+                }),
                 None,
             )
         };
@@ -861,6 +935,7 @@ impl Element for TextElement {
             line: Some(line),
             cursor,
             selection,
+            scroll_offset_x,
         }
     }
 
@@ -886,8 +961,9 @@ impl Element for TextElement {
         let Some(line) = prepaint.line.take() else {
             return;
         };
+        let scroll_offset_x = prepaint.scroll_offset_x;
         if let Err(error) = line.paint(
-            bounds.origin,
+            point(bounds.origin.x - scroll_offset_x, bounds.origin.y),
             window.line_height(),
             gpui::TextAlign::Left,
             None,
@@ -904,6 +980,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_offset_x = scroll_offset_x;
         });
     }
 }
@@ -1057,5 +1134,59 @@ mod tests {
     fn an_offset_past_the_end_stops_at_the_end() {
         assert_eq!(unmasked_offset("ab", 100), 2);
         assert_eq!(unmasked_offset("", 0), 0);
+    }
+
+    #[test]
+    fn horizontal_scroll_keeps_caret_visible_for_long_text() {
+        // Text shorter than the viewport never scrolls.
+        assert_eq!(
+            next_scroll_offset_x(px(40.), px(60.), px(80.), px(200.)),
+            px(0.)
+        );
+        // Typing at the end of a long URL scrolls right to keep the caret visible.
+        let scrolled = next_scroll_offset_x(px(0.), px(500.), px(500.), px(200.));
+        assert_eq!(scrolled, px(302.));
+        // Moving left while still inside the visible window does not jump.
+        assert_eq!(
+            next_scroll_offset_x(scrolled, px(360.), px(500.), px(200.)),
+            px(302.)
+        );
+        // Moving past the left visible edge scrolls left to reveal the caret.
+        assert_eq!(
+            next_scroll_offset_x(scrolled, px(260.), px(500.), px(200.)),
+            px(260.)
+        );
+        // Jumping to Home scrolls back to 0.
+        assert_eq!(
+            next_scroll_offset_x(scrolled, px(0.), px(500.), px(200.)),
+            px(0.)
+        );
+        // Zero viewport is safe and stays at 0.
+        assert_eq!(
+            next_scroll_offset_x(px(20.), px(100.), px(500.), px(0.)),
+            px(0.)
+        );
+    }
+
+    #[test]
+    fn hit_test_x_uses_relative_bounds_origin_plus_scroll_offset() {
+        let bounds = Bounds::new(point(px(120.), px(40.)), size(px(200.), px(24.)));
+        // Point inside bounds maps to (point.x - bounds.left()) + scroll_offset_x.
+        assert_eq!(
+            line_x_for_point(bounds, point(px(150.), px(50.)), px(0.)),
+            Some(px(30.))
+        );
+        assert_eq!(
+            line_x_for_point(bounds, point(px(150.), px(50.)), px(85.)),
+            Some(px(115.))
+        );
+        // Point outside bounds returns None.
+        assert_eq!(
+            line_x_for_point(bounds, point(px(100.), px(50.)), px(85.)),
+            None
+        );
+        // Window-space hit-test clamps negative coordinates to 0.
+        assert_eq!(line_x_for_window_x(px(150.), px(120.), px(85.)), px(115.));
+        assert_eq!(line_x_for_window_x(px(100.), px(120.), px(10.)), px(0.));
     }
 }

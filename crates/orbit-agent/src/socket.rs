@@ -20,11 +20,24 @@
 
 use std::path::Path;
 
-/// Computes the deterministic Windows Named Pipe name for a socket `path`.
+/// Computes the deterministic Windows Named Pipe name for a socket `path`,
+/// scoped by the current Windows user SID when available.
 ///
-/// Format: `\\.\pipe\sedna-<sanitized_stem>-<fnv1a64_hex>`.
+/// Format without user scope: `\\.\pipe\sedna-<sanitized_stem>-<path_hash>`.
+/// Format with user scope: `\\.\pipe\sedna-<sanitized_stem>-<sid_hash>-<scoped_hash>`.
 #[allow(dead_code)]
 pub(crate) fn pipe_name_for_path(path: &Path) -> String {
+    #[cfg(windows)]
+    let scope = imp::current_user_sid_string().ok();
+    #[cfg(not(windows))]
+    let scope: Option<String> = None;
+    pipe_name_for_path_and_scope(path, scope.as_deref())
+}
+
+/// Computes the deterministic Windows Named Pipe name for a socket `path` and
+/// optional user scope (typically the current user's string SID on Windows).
+#[allow(dead_code)]
+pub(crate) fn pipe_name_for_path_and_scope(path: &Path, user_scope: Option<&str>) -> String {
     let raw = path.to_string_lossy();
     let file_name = raw
         .rsplit(['/', '\\'])
@@ -49,8 +62,45 @@ pub(crate) fn pipe_name_for_path(path: &Path) -> String {
     if sanitized.is_empty() {
         sanitized.push_str("pipe");
     }
-    let hash = crate::protocol::fnv1a64(raw.as_bytes());
-    format!(r"\\.\pipe\sedna-{sanitized}-{hash:016x}")
+    match user_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(scope) => {
+            let scope_hash = crate::protocol::fnv1a64(scope.as_bytes());
+            let mut combined = Vec::with_capacity(scope.len() + 1 + raw.len());
+            combined.extend_from_slice(scope.as_bytes());
+            combined.push(0);
+            combined.extend_from_slice(raw.as_bytes());
+            let scoped_hash = crate::protocol::fnv1a64(&combined);
+            format!(r"\\.\pipe\sedna-{sanitized}-{scope_hash:016x}-{scoped_hash:016x}")
+        }
+        None => {
+            let hash = crate::protocol::fnv1a64(raw.as_bytes());
+            format!(r"\\.\pipe\sedna-{sanitized}-{hash:016x}")
+        }
+    }
+}
+
+/// Builds a protected, owner-only SDDL DACL string for a Windows Named Pipe
+/// restricted exclusively to `user_sid`.
+#[allow(dead_code)]
+pub(crate) fn owner_only_pipe_sddl(user_sid: &str) -> std::io::Result<String> {
+    let sid = user_sid.trim();
+    let rest = sid.strip_prefix("S-1-").ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Windows user SID: {sid:?}"),
+        )
+    })?;
+    let valid_parts = !rest.is_empty()
+        && rest
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if !valid_parts {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Windows user SID: {sid:?}"),
+        ));
+    }
+    Ok(format!("D:P(A;;GA;;;{sid})"))
 }
 
 #[cfg(unix)]
@@ -399,19 +449,23 @@ mod imp {
     use windows_sys::Win32::{
         Foundation::{
             CloseHandle, DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS,
-            ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
-            ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-            GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+            ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
+            ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+            ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, GENERIC_READ,
+            GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
         },
         Security::{
             Authorization::{
-                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
             },
-            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            EqualSid, GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
         },
         Storage::FileSystem::{
             CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-            OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+            OPEN_EXISTING, PIPE_ACCESS_DUPLEX, READ_CONTROL, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT,
         },
         System::{
             Pipes::{
@@ -420,13 +474,14 @@ mod imp {
                 PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
             },
             Threading::{
-                CreateEventW, GetCurrentProcess, SetEvent, WaitForMultipleObjects, INFINITE,
+                CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent,
+                WaitForMultipleObjects, INFINITE,
             },
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         },
     };
 
-    use super::pipe_name_for_path;
+    use super::{owner_only_pipe_sddl, pipe_name_for_path_and_scope};
 
     const PIPE_BUFFER_SIZE: u32 = 65_536;
 
@@ -463,6 +518,152 @@ mod imp {
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    struct LocalWideGuard(*mut u16);
+
+    impl Drop for LocalWideGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `ConvertSidToStringSidW`.
+                unsafe {
+                    LocalFree(self.0 as HLOCAL);
+                }
+            }
+        }
+    }
+
+    /// Current process user SID, owning the aligned `TOKEN_USER` buffer returned
+    /// by `GetTokenInformation` along with its string representation.
+    struct CurrentUserSid {
+        buf: Vec<usize>,
+        sid_string: String,
+    }
+
+    impl CurrentUserSid {
+        fn query() -> io::Result<Self> {
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: opens the current process access token for querying `TokenUser`.
+            let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+            if ok == 0 || token.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let token = OwnedHandle(token);
+
+            let mut needed = 0u32;
+            // SAFETY: queries the required byte length for `TokenUser`.
+            let ok = unsafe {
+                GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut needed)
+            };
+            if ok != 0 {
+                return Err(io::Error::other(
+                    "GetTokenInformation unexpectedly succeeded with zero buffer",
+                ));
+            }
+            let err = unsafe { GetLastError() };
+            if err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+
+            let word_size = std::mem::size_of::<usize>();
+            let words = (needed as usize).div_ceil(word_size);
+            let mut buf = vec![0usize; words];
+            let buf_bytes = u32::try_from(words * word_size)
+                .map_err(|_| io::Error::other("TOKEN_USER buffer size overflow"))?;
+            // SAFETY: `buf` is `usize`-aligned and at least `needed` bytes long.
+            let ok = unsafe {
+                GetTokenInformation(
+                    token.0,
+                    TokenUser,
+                    buf.as_mut_ptr().cast(),
+                    buf_bytes,
+                    &mut needed,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+                return Err(io::Error::other("TOKEN_USER buffer smaller than struct"));
+            }
+            // SAFETY: `buf` was initialized by `GetTokenInformation(TokenUser)`.
+            let psid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+            if psid.is_null() {
+                return Err(io::Error::other("process token user SID is null"));
+            }
+
+            let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+            // SAFETY: `psid` is a valid SID backed by `buf`.
+            let ok = unsafe { ConvertSidToStringSidW(psid, &mut wide_ptr) };
+            if ok == 0 || wide_ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let _wide_guard = LocalWideGuard(wide_ptr);
+            let mut len = 0usize;
+            // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+            while unsafe { *wide_ptr.add(len) } != 0 {
+                len += 1;
+            }
+            // SAFETY: `wide_ptr` is valid for `len` UTF-16 code units.
+            let slice = unsafe { std::slice::from_raw_parts(wide_ptr, len) };
+            let sid_string = String::from_utf16(slice).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 SID string")
+            })?;
+
+            Ok(Self { buf, sid_string })
+        }
+
+        fn psid(&self) -> PSID {
+            // SAFETY: `self.buf` is `usize`-aligned and initialized with `TOKEN_USER`.
+            unsafe { (*(self.buf.as_ptr() as *const TOKEN_USER)).User.Sid }
+        }
+
+        fn as_str(&self) -> &str {
+            &self.sid_string
+        }
+    }
+
+    pub(super) fn current_user_sid_string() -> io::Result<String> {
+        CurrentUserSid::query().map(|sid| sid.sid_string)
+    }
+
+    /// Verifies that the server pipe behind `handle` is owned by `expected_sid`,
+    /// preventing cross-user squatting or MitM on the Named Pipe namespace.
+    fn verify_pipe_owner(handle: HANDLE, expected_sid: &CurrentUserSid) -> io::Result<()> {
+        let mut owner_sid: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: queries `OWNER_SECURITY_INFORMATION` on an open pipe handle;
+        // `sd` backs `owner_sid` and is released when `_sd_guard` drops.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _sd_guard = SecurityDescriptorGuard(sd);
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        if owner_sid.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe has no owner SID",
+            ));
+        }
+        // SAFETY: both `owner_sid` (backed by `_sd_guard`) and `expected_sid.psid()` are valid SIDs.
+        if unsafe { EqualSid(owner_sid, expected_sid.psid()) } == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe belongs to another user",
+            ));
+        }
+        Ok(())
     }
 
     fn is_pipe_eof(err: u32) -> bool {
@@ -654,10 +855,13 @@ mod imp {
         }
     }
 
-    fn create_pipe_instance(pipe_name: &[u16], first: bool) -> io::Result<OwnedHandle> {
-        let sddl = to_wide("D:(A;;GA;;;OW)");
+    fn create_pipe_instance(
+        pipe_name: &[u16],
+        sddl: &[u16],
+        first: bool,
+    ) -> io::Result<OwnedHandle> {
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: converts constant SDDL string into a self-relative security descriptor.
+        // SAFETY: converts NUL-terminated SDDL string into a self-relative security descriptor.
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
@@ -712,6 +916,7 @@ mod imp {
     #[derive(Debug)]
     pub struct Listener {
         pipe_name: Vec<u16>,
+        sddl: Vec<u16>,
         pending: Mutex<Option<OwnedHandle>>,
     }
 
@@ -722,10 +927,13 @@ mod imp {
                 io::Error::new(io::ErrorKind::InvalidInput, "the socket needs a folder")
             })?;
             check_private_folder(folder)?;
-            let pipe_name = to_wide(&pipe_name_for_path(path));
-            let handle = create_pipe_instance(&pipe_name, true)?;
+            let user_sid = CurrentUserSid::query()?;
+            let sddl = to_wide(&owner_only_pipe_sddl(user_sid.as_str())?);
+            let pipe_name = to_wide(&pipe_name_for_path_and_scope(path, Some(user_sid.as_str())));
+            let handle = create_pipe_instance(&pipe_name, &sddl, true)?;
             Ok(Self {
                 pipe_name,
+                sddl,
                 pending: Mutex::new(Some(handle)),
             })
         }
@@ -746,7 +954,7 @@ mod imp {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match guard.take() {
                     Some(h) => h,
-                    None => create_pipe_instance(&self.pipe_name, false)?,
+                    None => create_pipe_instance(&self.pipe_name, &self.sddl, false)?,
                 }
             };
 
@@ -797,7 +1005,7 @@ mod imp {
                 }
             }
 
-            let next = create_pipe_instance(&self.pipe_name, false)?;
+            let next = create_pipe_instance(&self.pipe_name, &self.sddl, false)?;
             let mut guard = self
                 .pending
                 .lock()
@@ -837,16 +1045,19 @@ mod imp {
         }
     }
 
-    /// Connects to the Named Pipe mapped from `path`.
+    /// Connects to the Named Pipe mapped from `path` and verifies that the
+    /// server pipe is owned by the current user SID before returning the stream.
     pub fn connect(path: &Path) -> io::Result<Stream> {
-        let pipe_name = to_wide(&pipe_name_for_path(path));
+        let user_sid = CurrentUserSid::query()?;
+        let pipe_name = to_wide(&pipe_name_for_path_and_scope(path, Some(user_sid.as_str())));
         for _ in 0..10 {
             // SAFETY: `pipe_name` is NUL-terminated UTF-16. Open with `FILE_FLAG_OVERLAPPED`
-            // so concurrent reader/writer threads on cloned handles do not serialize and deadlock.
+            // so concurrent reader/writer threads on cloned handles do not serialize and deadlock,
+            // and request `READ_CONTROL` so `GetSecurityInfo(OWNER_SECURITY_INFORMATION)` succeeds.
             let handle = unsafe {
                 CreateFileW(
                     pipe_name.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
                     0,
                     std::ptr::null(),
                     OPEN_EXISTING,
@@ -855,7 +1066,9 @@ mod imp {
                 )
             };
             if handle != INVALID_HANDLE_VALUE {
-                return Stream::from_handle(OwnedHandle(handle));
+                let owned = OwnedHandle(handle);
+                verify_pipe_owner(owned.0, &user_sid)?;
+                return Stream::from_handle(owned);
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_PIPE_BUSY {
@@ -948,6 +1161,54 @@ pub(crate) mod tests {
         let weird = Path::new("/tmp/my socket (v1).sock");
         let nw = pipe_name_for_path(weird);
         assert!(nw.starts_with(r"\\.\pipe\sedna-my-socket--v1--"), "{nw}");
+    }
+
+    #[test]
+    fn pipe_name_isolates_by_user_sid_and_profile_path() {
+        let shared = Path::new(r"C:\Temp\Sedna\agent.sock");
+        let other_profile = Path::new(r"C:\Temp\Sedna-Dev\agent.sock");
+        let alice = "S-1-5-21-1000-2000-3000-1001";
+        let bob = "S-1-5-21-1000-2000-3000-1002";
+
+        let alice_shared = pipe_name_for_path_and_scope(shared, Some(alice));
+        let bob_shared = pipe_name_for_path_and_scope(shared, Some(bob));
+        let alice_dev = pipe_name_for_path_and_scope(other_profile, Some(alice));
+        let unscoped = pipe_name_for_path_and_scope(shared, None);
+
+        assert!(
+            alice_shared.starts_with(r"\\.\pipe\sedna-agent-"),
+            "{alice_shared}"
+        );
+        assert!(alice_shared.len() <= 256, "{alice_shared}");
+        assert_eq!(
+            alice_shared,
+            pipe_name_for_path_and_scope(shared, Some(alice))
+        );
+        assert_ne!(alice_shared, bob_shared);
+        assert_ne!(alice_shared, alice_dev);
+        assert_ne!(alice_shared, unscoped);
+        assert_eq!(unscoped, pipe_name_for_path_and_scope(shared, Some("   ")));
+    }
+
+    #[test]
+    fn owner_only_pipe_sddl_validates_sid_and_builds_protected_dacl() {
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        assert_eq!(
+            owner_only_pipe_sddl(sid).unwrap(),
+            format!("D:P(A;;GA;;;{sid})")
+        );
+        for bad in [
+            "",
+            "WD",
+            "S-1-",
+            "S-1-5-",
+            "S-1-5-abc",
+            "S-1-5-21-1000)(A;;GA;;;WD",
+            "S-2-5-21-1000",
+        ] {
+            let err = owner_only_pipe_sddl(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "sid={bad:?}");
+        }
     }
 
     #[test]

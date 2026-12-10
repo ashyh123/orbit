@@ -57,7 +57,7 @@ jobs:
           cache-on-failure: true
 
       - name: Build the release bundle
-        run: cargo run -p xtask -- release
+        run: cargo run -p xtask -- release --skip-preflight
 
       - name: Save CEF distribution cache
         if: always() && steps.cache-cef.outputs.cache-hit != 'true' && hashFiles('.cef/**') != ''

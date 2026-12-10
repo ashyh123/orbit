@@ -3,11 +3,11 @@
 //! the build, and CEF's own `CREDITS.html`, for Chromium and everything in
 //! it.
 //!
-//! The crates are the ones `orbit-browser` is built from for this Mac:
-//! cargo's normal dependencies, followed from the app's package for this
-//! platform, without our own workspace crates. Each comes with its license
-//! files as its package has them, and a text many crates share is written
-//! once, under the list of them.
+//! The crates are the ones `orbit-browser` and `orbit-agent` (`sedna`) are
+//! built from for this Mac: cargo's normal dependencies, followed from both
+//! shipped packages for this platform, without our own workspace crates. Each
+//! comes with its license files as its package has them, and a text many crates
+//! share is written once, under the list of them.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -19,7 +19,11 @@ use std::{
 use anyhow::{bail, Context};
 use serde_json::Value;
 
-use crate::{cef_kind, cmd, APP_NAME, EXECUTABLE, VERSION};
+use crate::{cef_kind, cmd, AGENT_CLI, APP_NAME, EXECUTABLE, VERSION};
+
+/// Workspace packages whose binaries ship inside the bundle (`orbit-browser`
+/// and the `sedna` CLI from `orbit-agent`).
+const SHIPPED_PACKAGES: &[&str] = &[EXECUTABLE, "orbit-agent"];
 
 /// The names the browser opens them by, in `app/src/browser/pages.rs`.
 pub const NOTICES: &str = "THIRD_PARTY_NOTICES.txt";
@@ -56,10 +60,11 @@ struct Package {
     license_file: Option<PathBuf>,
 }
 
-/// The packages the one named `root` is built from: normal dependencies only,
-/// followed through our own crates but without them. Build-only and dev
-/// dependencies never get into the binary. Sorted by name and version.
-fn shipped(metadata: &Value, root: &str) -> anyhow::Result<Vec<Package>> {
+/// The packages the workspace packages in `roots` are built from: normal
+/// dependencies only, merged and deduplicated across every root, followed
+/// through our own crates but without them. Build-only and dev dependencies
+/// never get into the shipped binaries. Sorted by name and version.
+fn shipped(metadata: &Value, roots: &[&str]) -> anyhow::Result<Vec<Package>> {
     let ours: HashSet<&str> = metadata["workspace_members"]
         .as_array()
         .context("no workspace_members")?
@@ -78,13 +83,19 @@ fn shipped(metadata: &Value, root: &str) -> anyhow::Result<Vec<Package>> {
         .iter()
         .filter_map(|node| Some((node["id"].as_str()?, node)))
         .collect();
-    let start = ours
-        .iter()
-        .find(|id| packages.get(*id).and_then(|p| p["name"].as_str()) == Some(root))
-        .with_context(|| format!("no workspace package named {root}"))?;
 
-    let mut seen = HashSet::from([*start]);
-    let mut queue = VecDeque::from([*start]);
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    for root in roots {
+        let start = ours
+            .iter()
+            .find(|id| packages.get(*id).and_then(|p| p["name"].as_str()) == Some(*root))
+            .with_context(|| format!("no workspace package named {root}"))?;
+        if seen.insert(*start) {
+            queue.push_back(*start);
+        }
+    }
+
     let mut found = Vec::new();
     while let Some(id) = queue.pop_front() {
         if !ours.contains(id) {
@@ -228,7 +239,7 @@ fn render(sections: &[Section], crates: &[Crate]) -> String {
 
     out.push_str(&format!(
         "\n{RULE}\nRust crates\n{RULE}\n\n\
-         {} crates go into {EXECUTABLE}, listed here with their licenses. The\n\
+         {} crates go into {EXECUTABLE} and {AGENT_CLI}, listed here with their licenses. The\n\
          license texts follow, each once, with the crates it is for.\n\n",
         crates.len()
     ));
@@ -393,7 +404,7 @@ pub fn write(
         return Ok(());
     }
 
-    let crates = shipped(&metadata(&root)?, EXECUTABLE)?
+    let crates = shipped(&metadata(&root)?, SHIPPED_PACKAGES)?
         .iter()
         .map(read_crate)
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -512,11 +523,14 @@ mod tests {
         };
         let dep = |pkg: &str, kind: Value| json!({ "pkg": pkg, "dep_kinds": [{ "kind": kind, "target": null }] });
         json!({
-            "workspace_members": ["app", "engine"],
+            "workspace_members": ["app", "engine", "agent"],
             "packages": [
                 pkg("app", "orbit-browser"), pkg("engine", "gpui-cef"),
+                pkg("agent", "orbit-agent"),
                 pkg("serde", "serde"), pkg("cc", "cc"), pkg("tempfile", "tempfile"),
                 pkg("libc", "libc"), pkg("unused", "unused"),
+                pkg("rquickjs", "rquickjs"), pkg("clap", "clap"),
+                pkg("agent-dev", "agent-dev"),
             ],
             "resolve": { "nodes": [
                 { "id": "app", "deps": [
@@ -524,15 +538,20 @@ mod tests {
                     dep("cc", json!("build")), dep("tempfile", json!("dev")),
                 ] },
                 { "id": "engine", "deps": [dep("libc", Value::Null), dep("serde", Value::Null)] },
+                { "id": "agent", "deps": [
+                    dep("serde", Value::Null), dep("rquickjs", Value::Null),
+                    dep("clap", Value::Null), dep("agent-dev", json!("dev")),
+                ] },
                 { "id": "cc", "deps": [dep("unused", Value::Null)] },
                 { "id": "serde", "deps": [] }, { "id": "libc", "deps": [] },
+                { "id": "rquickjs", "deps": [] }, { "id": "clap", "deps": [] },
             ] },
         })
     }
 
     #[test]
     fn only_normal_dependencies_of_the_app_ship_and_not_our_own_crates() {
-        let names: Vec<String> = shipped(&metadata_fixture(), "orbit-browser")
+        let names: Vec<String> = shipped(&metadata_fixture(), &["orbit-browser"])
             .unwrap()
             .into_iter()
             .map(|package| package.name)
@@ -541,8 +560,21 @@ mod tests {
     }
 
     #[test]
+    fn shipped_merges_and_deduplicates_browser_and_agent_dependencies() {
+        let names: Vec<String> = shipped(&metadata_fixture(), SHIPPED_PACKAGES)
+            .unwrap()
+            .into_iter()
+            .map(|package| package.name)
+            .collect();
+        assert_eq!(names, ["clap", "libc", "rquickjs", "serde"]);
+
+        let agent_manifest = include_str!("../../crates/orbit-agent/Cargo.toml");
+        assert!(agent_manifest.contains("name = \"orbit-agent\""));
+    }
+
+    #[test]
     fn a_package_is_read_from_its_own_folder() {
-        let packages = shipped(&metadata_fixture(), "orbit-browser").unwrap();
+        let packages = shipped(&metadata_fixture(), &["orbit-browser"]).unwrap();
         assert_eq!(packages[0].dir, Path::new("/r/libc"));
         assert_eq!(packages[0].license, "MIT");
     }

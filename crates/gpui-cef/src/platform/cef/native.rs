@@ -13,7 +13,7 @@
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::{cell::RefCell, ffi::c_void};
+    use std::ffi::c_void;
 
     use gpui::{Bounds, Pixels, Size, Window};
     use objc2::{
@@ -279,9 +279,64 @@ mod macos {
         CGPathRelease,
     };
 
-    thread_local! {
-        /// gpui views already given a tracking area (see `track_mouse_for_gpui`).
-        static TRACKED_PARENTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Returns whether `parent` already has an `NSTrackingArea` owned by
+    /// `parent` covering `TRACK_MOUSE_MOVES`.
+    ///
+    /// # Safety
+    /// `parent` must be a live `NSView` on the main thread.
+    unsafe fn has_mouse_move_tracking_area(parent: &AnyObject) -> bool {
+        let areas: *mut AnyObject = msg_send![parent, trackingAreas];
+        let Some(areas) = areas.as_ref() else {
+            return false;
+        };
+        let count: usize = msg_send![areas, count];
+        let parent_ptr: *const AnyObject = parent;
+        for index in 0..count {
+            let area: *mut AnyObject = msg_send![areas, objectAtIndex: index];
+            let Some(area) = area.as_ref() else {
+                continue;
+            };
+            let owner: *mut AnyObject = msg_send![area, owner];
+            let options: usize = msg_send![area, options];
+            if owner.cast_const() == parent_ptr
+                && (options as u64 & TRACK_MOUSE_MOVES) == TRACK_MOUSE_MOVES
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Ensures `parent` has an `NSTrackingArea` covering `TRACK_MOUSE_MOVES`
+    /// owned by `parent`, inspecting `[parent trackingAreas]` directly so
+    /// recycled window/view addresses never skip installation. Returns `true`
+    /// if a new tracking area was added.
+    ///
+    /// # Safety
+    /// `parent` must be a live `NSView` on the main thread.
+    unsafe fn ensure_mouse_move_tracking_area(parent: &AnyObject) -> bool {
+        if has_mouse_move_tracking_area(parent) {
+            return false;
+        }
+        let Some(class) = AnyClass::get(c"NSTrackingArea") else {
+            return false;
+        };
+        let area: *mut AnyObject = msg_send![class, alloc];
+        let area: *mut AnyObject = msg_send![
+            area,
+            initWithRect: NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.)),
+            options: TRACK_MOUSE_MOVES,
+            owner: parent,
+            userInfo: std::ptr::null_mut::<AnyObject>(),
+        ];
+        if let Some(area) = area.as_ref() {
+            let _: () = msg_send![parent, addTrackingArea: area];
+            // The view retains it now; drop the reference from alloc.
+            let _: () = msg_send![area, release];
+            true
+        } else {
+            false
+        }
     }
 
     /// CEF's view of a windowed browser that has no [`NativeView`] around it:
@@ -485,38 +540,10 @@ mod macos {
         /// tracking area on gpui's view delivers them to gpui wherever the mouse
         /// is in the window.
         fn track_mouse_for_gpui(&self) {
-            // SAFETY: as above; NSTrackingArea is retained by the view it is
-            // added to.
+            // SAFETY: as above; `self.host()` is a live `NSView` on the main
+            // thread, and `NSTrackingArea` is retained by the view it is added to.
             unsafe {
-                let parent = self.host();
-                let key = parent as *const AnyObject as usize;
-                let already = TRACKED_PARENTS.with(|tracked| {
-                    let mut tracked = tracked.borrow_mut();
-                    let already = tracked.contains(&key);
-                    if !already {
-                        tracked.push(key);
-                    }
-                    already
-                });
-                if already {
-                    return;
-                }
-                let Some(class) = objc2::runtime::AnyClass::get(c"NSTrackingArea") else {
-                    return;
-                };
-                let area: *mut AnyObject = msg_send![class, alloc];
-                let area: *mut AnyObject = msg_send![
-                    area,
-                    initWithRect: NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.)),
-                    options: TRACK_MOUSE_MOVES,
-                    owner: parent,
-                    userInfo: std::ptr::null_mut::<AnyObject>(),
-                ];
-                if let Some(area) = area.as_ref() {
-                    let _: () = msg_send![parent, addTrackingArea: area];
-                    // The view retains it now; drop the reference from alloc.
-                    let _: () = msg_send![area, release];
-                }
+                ensure_mouse_move_tracking_area(self.host());
             }
         }
 
@@ -998,6 +1025,31 @@ mod macos {
 
                 release_view(child);
                 release_view(root);
+            }
+        }
+
+        #[test]
+        fn ensure_mouse_move_tracking_area_inspects_view_without_pointer_cache() {
+            unsafe {
+                let ns_view = AnyClass::get(c"NSView").expect("NSView class");
+                let first = new_view(ns_view);
+                assert!(!has_mouse_move_tracking_area(&*first));
+                assert!(ensure_mouse_move_tracking_area(&*first));
+                assert!(has_mouse_move_tracking_area(&*first));
+                // Repeated calls on the same view are idempotent.
+                assert!(!ensure_mouse_move_tracking_area(&*first));
+                let areas: *mut AnyObject = msg_send![&*first, trackingAreas];
+                let count: usize = msg_send![&*areas, count];
+                assert_eq!(count, 1);
+                release_view(first);
+
+                // A newly created view (even if it reuses the old address) gets
+                // its own tracking area because state is read from the view itself.
+                let second = new_view(ns_view);
+                assert!(!has_mouse_move_tracking_area(&*second));
+                assert!(ensure_mouse_move_tracking_area(&*second));
+                assert!(has_mouse_move_tracking_area(&*second));
+                release_view(second);
             }
         }
     }
