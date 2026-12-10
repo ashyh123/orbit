@@ -971,6 +971,14 @@ impl Shared {
 
     /// Windowed: whether the page's own view has the keyboard, so that
     /// Chromium takes keys straight from AppKit.
+    /// Whether `view` is this windowed page's view or one inside it.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn page_holds(&self, view: &objc2::runtime::AnyObject) -> bool {
+        self.native_view
+            .get()
+            .is_some_and(|native| native.holds(view))
+    }
+
     pub(crate) fn page_has_keyboard(&self) -> bool {
         self.native_view
             .get()
@@ -1060,6 +1068,30 @@ impl Shared {
         self.reserved_shortcuts.borrow().iter().any(matches)
             || EVERY_PAGE_SHORTCUTS.with(|shortcuts| shortcuts.borrow().iter().any(matches))
             || UNTIL_TYPING_SHORTCUTS.with(|shortcuts| shortcuts.borrow().iter().any(matches))
+    }
+
+    /// Who gets a key, read as any of `candidates` (see
+    /// `input::shortcut_candidates`), and as which keystroke the browser
+    /// would run it: the reading with the greatest route wins.
+    pub(crate) fn shortcut_route(
+        &self,
+        candidates: &[gpui::Keystroke],
+    ) -> (super::input::ShortcutRoute, Option<gpui::Keystroke>) {
+        let mut best = (super::input::ShortcutRoute::Page, None);
+        for keystroke in candidates {
+            let matches = |reserved: &gpui::Keystroke| {
+                reserved.modifiers == keystroke.modifiers && reserved.key == keystroke.key
+            };
+            let bound = self.reserved_shortcuts.borrow().iter().any(matches)
+                || EVERY_PAGE_SHORTCUTS.with(|shortcuts| shortcuts.borrow().iter().any(matches));
+            let held =
+                UNTIL_TYPING_SHORTCUTS.with(|shortcuts| shortcuts.borrow().iter().any(matches));
+            let route = super::input::route_shortcut(keystroke, bound, held);
+            if route > best.0 {
+                best = (route, Some(keystroke.clone()));
+            }
+        }
+        best
     }
 
     pub(crate) fn push_shortcut(&self, keystroke: gpui::Keystroke) {

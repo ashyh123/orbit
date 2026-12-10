@@ -120,11 +120,53 @@ mod macos {
             if plain && in_a_page() == Some(true) {
                 return Bool::NO;
             }
+            if !plain {
+                if let Some(taken) = offer_to_page(this, event) {
+                    return taken;
+                }
+            }
             match ORIGINAL_KEY_EQUIVALENT.get() {
                 Some(original) => original(this, sel, event),
                 None => Bool::NO,
             }
         }
+    }
+
+    /// A browser shortcut the page sees first (`ShortcutRoute::PageFirst`),
+    /// pressed while a Chromium page has the keyboard, goes to the page's view
+    /// before gpui's keymap can run it, as in Chrome. Chromium's view passes a
+    /// Command key to the page and answers yes; one the page leaves unhandled
+    /// comes back through the keyboard handler's `on_key_event`, which hands it
+    /// to gpui. `None` leaves the key to gpui as before: hard-reserved and
+    /// editing keys, keys the browser does not bind, and any Chromium's view
+    /// declines: Control shortcuts without Command stay gpui's first.
+    ///
+    /// # Safety
+    /// On the main thread, from `performKeyEquivalent:` of gpui's view `this`,
+    /// with the live key event AppKit passed it.
+    unsafe fn offer_to_page(this: *mut AnyObject, event: *mut AnyObject) -> Option<Bool> {
+        let event = event.as_ref()?;
+        let window: *mut AnyObject = msg_send![this.as_ref()?, window];
+        let responder: *mut AnyObject = msg_send![window.as_ref()?, firstResponder];
+        if responder == this {
+            return None;
+        }
+        let responder = responder.as_ref()?;
+        let is_view: Bool = msg_send![responder, isKindOfClass: AnyClass::get(c"NSView")?];
+        if !is_view.as_bool() {
+            return None;
+        }
+        let page = super::super::pump::page_holding(responder)?;
+        // Chromium's view takes key equivalents only with Command held.
+        let keystroke = super::super::webkit::keystroke_of(event)
+            .filter(|keystroke| keystroke.modifiers.platform)?;
+        let spellings = super::super::input::spellings(&keystroke);
+        let (route, _) = page.shortcut_route(&spellings);
+        if route != super::super::input::ShortcutRoute::PageFirst {
+            return None;
+        }
+        let taken: Bool = msg_send![responder, performKeyEquivalent: event];
+        taken.as_bool().then_some(Bool::YES)
     }
 
     /// Keeps gpui's view (`host`, and every other of its class) from taking
@@ -799,6 +841,13 @@ mod macos {
                 let inside: Bool = msg_send![responder, isDescendantOf: self.page];
                 inside.as_bool()
             }
+        }
+
+        /// Whether `view` is the page's view or one inside it.
+        pub(crate) fn holds(&self, view: &AnyObject) -> bool {
+            // SAFETY: as above; `view` is a live `NSView`.
+            let inside: Bool = unsafe { msg_send![view, isDescendantOf: self.page] };
+            inside.as_bool()
         }
 
         /// Gives the keyboard to the page (`true`) or back to gpui's view.
