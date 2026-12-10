@@ -111,6 +111,10 @@ pub(super) struct SpareAgentTab {
 pub(super) struct IdleTabs {
     /// Tabs asked at the last look, and not answered yet.
     asked: HashSet<u64>,
+    /// Of those, the ones asked because memory is short (`Warning`), not
+    /// because of time: an answer of nothing to lose puts them to sleep
+    /// however recently they were used.
+    pressure_asked: HashSet<u64>,
     /// Tabs that answered `"true"` (active work/media), mapped to the Unix
     /// timestamp until which idle freezing and probing backs off.
     busy_until: HashMap<u64, u64>,
@@ -306,11 +310,13 @@ enum IdleAnswerAction {
 
 /// Decides what to do when a tab answers `"false"` (nothing to lose) to an
 /// idle probe, re-checking current eligibility so a tab asked only for archive
-/// that became pinned/held is not accidentally slept.
+/// that became pinned/held is not accidentally slept. `sleep_ids` may sleep
+/// whatever their timer says: the tabs of a cold Space, and a tab asked
+/// because memory is short.
 fn decide_idle_answer(
     id: u64,
     user_tabs: &[TabUse],
-    cold_sleep_ids: &[u64],
+    sleep_ids: &[u64],
     archive_limit: Option<Duration>,
     sleep_limit: Option<Duration>,
     now: u64,
@@ -320,7 +326,7 @@ fn decide_idle_answer(
     }
     let eligible_to_sleep = sleep_limit
         .is_some_and(|limit| to_sleep(user_tabs, limit, now).contains(&id))
-        || cold_sleep_ids.contains(&id);
+        || sleep_ids.contains(&id);
     if eligible_to_sleep {
         IdleAnswerAction::Sleep
     } else {
@@ -537,6 +543,13 @@ impl BrowserWindow {
             }
         }
         let unanswered = std::mem::take(&mut self.idle.asked);
+        // No answer by the next look counts as nothing to lose, for a tab
+        // asked under memory pressure as for any other.
+        for id in std::mem::take(&mut self.idle.pressure_asked) {
+            if unanswered.contains(&id) {
+                self.sleep_tab(id, cx);
+            }
+        }
         if let Some(limit) = self.archive_limit() {
             let uses = self.tab_uses(cx);
             let mut archived = Vec::new();
@@ -668,6 +681,7 @@ impl BrowserWindow {
         if !self.idle.asked.remove(&id) {
             return;
         }
+        let under_pressure = self.idle.pressure_asked.remove(&id);
         let now = unix_now();
         if answer == "true" {
             self.idle.mark_busy(id, now);
@@ -676,12 +690,15 @@ impl BrowserWindow {
         let settings = crate::settings::current();
         let minutes = |minutes: u64| Duration::from_secs(minutes.saturating_mul(60));
         let uses = self.tab_uses(cx);
-        let cold_sleep_ids =
+        let mut sleep_ids =
             self.cold_space_tabs(settings.space_sleep_minutes.map(minutes), now, cx);
+        if under_pressure {
+            sleep_ids.push(id);
+        }
         match decide_idle_answer(
             id,
             &uses,
-            &cold_sleep_ids,
+            &sleep_ids,
             self.archive_limit(),
             settings.tab_sleep_minutes.map(minutes),
             now,
@@ -812,6 +829,9 @@ impl BrowserWindow {
                 for id in over_the_cap_with_limit(&uses, WARN_PRESSURE_CAP) {
                     if !self.idle.asked.contains(&id) {
                         self.ask_if_idle(id, cx);
+                    }
+                    if self.idle.asked.contains(&id) {
+                        self.idle.pressure_asked.insert(id);
                     }
                 }
                 let idle_agent_tabs = self.idle_agent_space_tabs(cx);
@@ -1459,7 +1479,7 @@ mod tests {
             IdleAnswerAction::Keep
         );
 
-        // Cold agent Space tab: Sleep only if still in cold_sleep_ids.
+        // Cold agent Space tab: Sleep only if still in sleep_ids.
         assert_eq!(
             decide_idle_answer(6, &[], &[6], None, None, NOW),
             IdleAnswerAction::Sleep
@@ -1467,6 +1487,26 @@ mod tests {
         assert_eq!(
             decide_idle_answer(6, &[], &[], None, None, NOW),
             IdleAnswerAction::Keep
+        );
+    }
+
+    #[test]
+    fn a_tab_asked_under_memory_pressure_sleeps_however_recently_used() {
+        // Used a minute ago, so neither the 2h timer nor the archive wants
+        // it; asked because memory is short, an answer of nothing to lose
+        // still puts it to sleep.
+        let fresh = TabUse {
+            last_used: NOW - 60,
+            ..tab(7, 0)
+        };
+        let timer = Some(2 * HOUR);
+        assert_eq!(
+            decide_idle_answer(7, &[fresh], &[], Some(12 * HOUR), timer, NOW),
+            IdleAnswerAction::Keep
+        );
+        assert_eq!(
+            decide_idle_answer(7, &[fresh], &[7], Some(12 * HOUR), timer, NOW),
+            IdleAnswerAction::Sleep
         );
     }
 }
