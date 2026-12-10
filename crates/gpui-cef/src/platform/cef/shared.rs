@@ -1072,6 +1072,9 @@ impl Shared {
         }
     }
 
+    /// Only the WebKit page (macOS) asks this; CEF pages route keys through
+    /// `shortcut_candidates`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn is_reserved_shortcut(&self, keystroke: &gpui::Keystroke) -> bool {
         let matches = |reserved: &gpui::Keystroke| {
             reserved.modifiers == keystroke.modifiers && reserved.key == keystroke.key
