@@ -293,7 +293,7 @@ pub(super) fn file_url(path: &Path) -> String {
 
 /// What a page opening `url` in a new tab comes to.
 #[derive(Debug, PartialEq, Eq)]
-enum Target {
+pub(super) enum Target {
     Tab,
     OtherApp,
     /// Fine for Chromium, but not for a page to reach by asking Orbit: a page
@@ -303,7 +303,7 @@ enum Target {
 }
 
 /// `from` is the page asking.
-fn page_target(url: &str, from: &str) -> Target {
+pub(super) fn page_target(url: &str, from: &str) -> Target {
     if !gpui_cef::is_browser_url(url) {
         return Target::OtherApp;
     }
@@ -699,24 +699,27 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         let profile = self.tab_profile(tab_id);
-        self.open_from(tab_id, profile, url, disposition, window, cx);
+        self.open_from(tab_id, profile, None, url, disposition, window, cx);
     }
 
     /// As `open_from_page`, for a page in `profile`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_from(
         &mut self,
         tab_id: u64,
         profile: Option<String>,
+        from: Option<&str>,
         url: &str,
         disposition: Disposition,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let from = self
-            .all_tabs()
-            .find(|tab| tab.id == tab_id)
-            .map(|tab| tab.url(cx))
-            .unwrap_or_default();
+        let from = from.map(str::to_string).unwrap_or_else(|| {
+            self.all_tabs()
+                .find(|tab| tab.id == tab_id)
+                .map(|tab| tab.url(cx))
+                .unwrap_or_default()
+        });
         match page_target(url, &from) {
             Target::Tab => {}
             Target::OtherApp => {
@@ -767,7 +770,7 @@ impl BrowserWindow {
                 if disposition == Disposition::ForegroundTab {
                     self.enter_space(target_idx, Some(id), window, cx);
                 } else {
-                    self.load_tab(id, true, window, cx);
+                    self.load_hidden_when_ready(id, window, cx);
                     cx.notify();
                 }
                 self.show_toast(toast, cx);
@@ -810,7 +813,7 @@ impl BrowserWindow {
                 if opener_controlled_space.is_some() {
                     self.load_osr_tab_when_ready(id, window, cx);
                 } else {
-                    self.load_tab(id, true, window, cx);
+                    self.load_hidden_when_ready(id, window, cx);
                 }
                 cx.notify();
             }
@@ -895,28 +898,35 @@ impl BrowserWindow {
                 }
                 Self::watch_webview(id, &webview, window, cx);
                 let background = disposition == Disposition::BackgroundTab;
-                if background && opener_controlled_space.is_none() {
+                let controlled_idx = opener_controlled_space
+                    .and_then(|sid| self.spaces.iter().position(|s| s.id == sid));
+                let should_follow_agent_tab =
+                    controlled_idx.is_none_or(|idx| self.should_follow_agent_tab(idx, window));
+                let hide = if webview.read(cx).is_windowed() {
+                    background || !should_follow_agent_tab
+                } else {
+                    background && opener_controlled_space.is_none()
+                };
+                if hide {
                     webview.read(cx).set_hidden(true);
                 }
                 if let Some(tab) = self.tab_mut(id) {
                     tab.webview = Some(webview);
                 }
-                if let Some(sid) = opener_controlled_space {
-                    if let Some(idx) = self.spaces.iter().position(|s| s.id == sid) {
-                        if !background {
-                            // As in `open_from`: only a popup from the
-                            // agent's own target moves it.
-                            if let Some(control) = self.spaces[idx].control.as_mut() {
-                                if control.active_tab == Some(tab_id) {
-                                    control.active_tab = Some(id);
-                                }
+                if let Some(idx) = controlled_idx {
+                    if !background {
+                        // As in `open_from`: only a popup from the
+                        // agent's own target moves it.
+                        if let Some(control) = self.spaces[idx].control.as_mut() {
+                            if control.active_tab == Some(tab_id) {
+                                control.active_tab = Some(id);
                             }
-                            self.spaces[idx].last_active = Some(id);
                         }
-                        if !self.should_follow_agent_tab(idx, window) {
-                            cx.notify();
-                            return;
-                        }
+                        self.spaces[idx].last_active = Some(id);
+                    }
+                    if !should_follow_agent_tab {
+                        cx.notify();
+                        return;
                     }
                 }
                 if background {

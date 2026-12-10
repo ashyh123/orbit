@@ -269,6 +269,11 @@ struct OpenPopup {
     extension: String,
     window: WindowHandle<PopupWindow>,
     page: Entity<Webview>,
+    owner_window_id: Option<i64>,
+}
+
+fn popup_matches_window(current: Option<WindowId>, window_id: WindowId) -> bool {
+    current == Some(window_id)
 }
 
 /// Tabs and windows as extensions see them.
@@ -491,6 +496,8 @@ pub(crate) struct Hub {
     update_note: Option<String>,
     /// Folders of what is pinned beside the address.
     pinned: Vec<String>,
+    /// Per-window observer subscriptions, dropped when a closed window is pruned.
+    window_observers: HashMap<i64, Subscription>,
     _observers: Vec<Subscription>,
 }
 
@@ -558,14 +565,18 @@ pub(super) fn import_from_store(
     Some(hub.update(cx, |hub, cx| hub.import_from_store(ids, cx)))
 }
 
-/// The hub of a profile, if it has started.
-fn hub_for(profile: Option<&str>, cx: &App) -> Option<Entity<Hub>> {
-    let key = profile_key(profile);
+/// The hub of a profile key, if it has started.
+fn hub_for_key(key: &str, cx: &App) -> Option<Entity<Hub>> {
     let hubs = cx.try_global::<Hubs>()?;
     hubs.0
         .iter()
-        .find(|(known, _)| *known == key)
+        .find(|(known, _)| known == key)
         .map(|(_, hub)| hub.clone())
+}
+
+/// The hub of a profile, if it has started.
+fn hub_for(profile: Option<&str>, cx: &App) -> Option<Entity<Hub>> {
+    hub_for_key(&profile_key(profile), cx)
 }
 
 /// Closes any extension's popup: it was about the tab that was in front.
@@ -700,6 +711,20 @@ impl Hub {
         }
         // One number for the window, whichever hub an extension asks.
         let id = next_window_id();
+        cx.observe_window_activation(window, |this, window, _cx| {
+            if window.is_window_active() && !this.is_private() && !this.is_agent() {
+                menus::set_active_menu_profile(&profile_key(this.extensions_profile()));
+            }
+        })
+        .detach();
+        cx.on_release(move |_, cx| {
+            cx.defer(move |cx| {
+                for hub in all_hubs(cx) {
+                    hub.update(cx, |hub, cx| hub.prune_windows(cx));
+                }
+            });
+        })
+        .detach();
         for hub in all_hubs(cx) {
             cx.observe(&hub, |this, _, cx| {
                 this.sync_store_buttons(cx);
@@ -709,7 +734,7 @@ impl Hub {
             hub.update(cx, |hub, cx| {
                 hub.windows.push((id, handle));
                 let observer = cx.observe(&browser, |hub, _, cx| hub.schedule_sync(cx));
-                hub._observers.push(observer);
+                hub.window_observers.insert(id, observer);
             });
         }
         // The space it opens on may be on a profile of its own.
@@ -727,7 +752,13 @@ impl Hub {
         let Some(main) = hub(cx) else { return };
         let (windows, pinned) = {
             let main = main.read(cx);
-            (main.windows.clone(), main.pinned.clone())
+            let live_windows: Vec<_> = main
+                .windows
+                .iter()
+                .copied()
+                .filter(|(_, handle)| handle.read(cx).is_ok())
+                .collect();
+            (live_windows, main.pinned.clone())
         };
         let key = profile_key(Some(profile));
         let hub = cx.new(|_| Hub {
@@ -742,7 +773,7 @@ impl Hub {
             hubs.push((key, hub.clone()));
             cx.set_global(Hubs(hubs));
         }
-        for (_, handle) in &windows {
+        for &(window_id, handle) in &windows {
             let hub = hub.clone();
             handle
                 .update(cx, |_, _, cx| {
@@ -754,7 +785,7 @@ impl Hub {
                     .detach();
                     hub.update(cx, |hub, cx| {
                         let observer = cx.observe(&browser, |hub, _, cx| hub.schedule_sync(cx));
-                        hub._observers.push(observer);
+                        hub.window_observers.insert(window_id, observer);
                     });
                 })
                 .ok();
@@ -1027,7 +1058,25 @@ impl Hub {
         .detach();
     }
 
+    /// Drops handles, observers, and cached bounds for closed browser windows.
+    fn prune_windows(&mut self, cx: &App) {
+        let mut closed = Vec::new();
+        self.windows.retain(|(id, handle)| {
+            if handle.read(cx).is_ok() {
+                true
+            } else {
+                closed.push(*id);
+                false
+            }
+        });
+        for id in closed {
+            self.window_observers.remove(&id);
+            self.window_bounds.remove(&id);
+        }
+    }
+
     fn add(&mut self, id: String, info: Info, cx: &mut Context<Self>) {
+        self.prune_windows(cx);
         let Some((_, handle)) = self.windows.first().copied() else {
             return;
         };
@@ -1350,7 +1399,7 @@ impl Hub {
         for (_, call, _) in held {
             self.reply(extension, &call.id, Err(windows::NOT_YET.into()), cx);
         }
-        update_menus(|menus| menus.remove_all(extension));
+        update_menus(&self.key, |menus| menus.remove_all(extension));
         self.active_tabs.remove(extension);
         self.badges.remove_extension(extension);
         self.icons.remove(extension);
@@ -1618,6 +1667,22 @@ impl Hub {
         call: &Call,
         cx: &mut Context<Self>,
     ) -> Result<Outcome, String> {
+        if self
+            .held
+            .iter()
+            .any(|(owner, held, _)| owner == extension && held.id == call.id)
+        {
+            self.hold(extension, &call.id, cx);
+            return Ok(Outcome::Pending);
+        }
+        if self
+            .later
+            .iter()
+            .any(|later| later.extension == extension && later.call == call.id)
+            || self.has_in_flight_auth(extension, &call.id)
+        {
+            return Ok(Outcome::Pending);
+        }
         let args = call.args.as_slice();
         let first = args.first().unwrap_or(&Value::Null);
         let second = args.get(1).unwrap_or(&Value::Null);
@@ -1803,19 +1868,19 @@ impl Hub {
                     .extension(extension)
                     .map(|extension| extension.info.name.clone())
                     .unwrap_or_default();
-                update_menus(|menus| menus.create(extension, &name, first))?;
+                update_menus(&self.key, |menus| menus.create(extension, &name, first))?;
                 done(Value::Null)
             }
             "contextMenus.update" => {
-                update_menus(|menus| menus.update(extension, first, second))?;
+                update_menus(&self.key, |menus| menus.update(extension, first, second))?;
                 done(Value::Null)
             }
             "contextMenus.remove" => {
-                update_menus(|menus| menus.remove(extension, first));
+                update_menus(&self.key, |menus| menus.remove(extension, first));
                 done(Value::Null)
             }
             "contextMenus.removeAll" => {
-                update_menus(|menus| menus.remove_all(extension));
+                update_menus(&self.key, |menus| menus.remove_all(extension));
                 done(Value::Null)
             }
             "identity.launchWebAuthFlow" => self.start_web_auth(extension, &call.id, first, cx),
@@ -1840,11 +1905,18 @@ impl Hub {
 
     fn focused_window(&self, cx: &App) -> Option<(i64, WindowHandle<BrowserWindow>)> {
         let active = cx.active_window();
+        let live = |(_, handle): &&(i64, WindowHandle<BrowserWindow>)| handle.read(cx).is_ok();
         self.windows
             .iter()
+            .filter(live)
             .find(|(_, handle)| Some(handle.window_id()) == active.map(|w| w.window_id()))
-            .or(self.windows.iter().find(|(id, _)| *id == self.seen.focused))
-            .or(self.windows.first())
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .filter(live)
+                    .find(|(id, _)| *id == self.seen.focused)
+            })
+            .or_else(|| self.windows.iter().find(live))
             .copied()
     }
 
@@ -2249,7 +2321,7 @@ impl Hub {
 
     /// Tells extensions what changed since last time.
     fn send_events(&mut self, cx: &mut Context<Self>) {
-        self.windows.retain(|(_, handle)| handle.read(cx).is_ok());
+        self.prune_windows(cx);
         let open: HashSet<i64> = self.windows.iter().map(|(id, _)| *id).collect();
         let closed_window_panels: Vec<_> = self
             .panels
@@ -2453,16 +2525,32 @@ impl Hub {
             made = Some(page.clone());
             cx.new(|cx| PopupWindow::new(owner, page, hub, anchor, window, cx))
         });
+        let owner_window_id = self.focused_window(cx).map(|(id, _)| id);
         match (opened, made) {
             (Ok(window), Some(page)) => {
                 self.popup = Some(OpenPopup {
                     extension: extension.to_string(),
                     window,
                     page,
+                    owner_window_id,
                 })
             }
             (Err(error), _) => log::error!("could not open an extension's popup: {error}"),
             (Ok(_), None) => {}
+        }
+    }
+
+    fn close_popup_if(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
+        if popup_matches_window(self.popup.as_ref().map(|p| p.window.window_id()), window_id) {
+            self.close_popup(cx);
+        }
+    }
+
+    fn on_popup_released(&mut self, window_id: WindowId) {
+        if popup_matches_window(self.popup.as_ref().map(|p| p.window.window_id()), window_id) {
+            if let Some(popup) = self.popup.take() {
+                self.popup_closed = Some((popup.extension, Instant::now()));
+            }
         }
     }
 
@@ -3097,7 +3185,9 @@ impl PopupWindow {
         // to the console. Sizes only count while it is the extension's own.
         let own = format!("chrome-extension://{extension}/");
         let own_size = own.clone();
+        let window_id = window.window_handle().window_id();
         let activation_hub = hub.clone();
+        let release_hub = hub.clone();
         // Hidden until it knows its size, so it never shows blank at the
         // wrong size and then jumps. A page that never says shows anyway.
         crate::window_chrome::set_shown(window, false);
@@ -3115,8 +3205,13 @@ impl PopupWindow {
         let subscriptions = vec![
             cx.observe_window_activation(window, move |_, window, cx| {
                 if !window.is_window_active() {
-                    activation_hub.update(cx, |hub, cx| hub.close_popup(cx));
+                    activation_hub.update(cx, |hub, cx| hub.close_popup_if(window_id, cx));
                 }
+            }),
+            cx.on_release(move |_, cx| {
+                cx.defer(move |cx| {
+                    release_hub.update(cx, |hub, _| hub.on_popup_released(window_id));
+                });
             }),
             cx.observe(&page, move |_, page, cx| {
                 let page = page.read(cx);
@@ -4468,5 +4563,15 @@ mod tests {
         let bounds = compute_popup_bounds(anchor, size(px(300. * zoom), px(200. * zoom)));
         assert_eq!(bounds.size, size(px(450.), px(300.)));
         assert_eq!(bounds.origin.x, px(1270. - 450.));
+    }
+
+    #[test]
+    fn popup_matches_window_checks_window_id() {
+        let first = WindowId::from(1);
+        let second = WindowId::from(2);
+        assert!(!popup_matches_window(None, first));
+        assert!(popup_matches_window(Some(first), first));
+        assert!(!popup_matches_window(Some(second), first));
+        assert!(popup_matches_window(Some(second), second));
     }
 }

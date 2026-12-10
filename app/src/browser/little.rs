@@ -22,7 +22,7 @@ use gpui_cef::{Disposition, EditCommand, EphemeralStore, PopupId, Webview, Webvi
 
 use super::{
     external::{self, Ask, Considered},
-    links::{adopted, frontmost_window, Carried, WindowStart},
+    links::{adopted, frontmost_window, page_target, Carried, Target, WindowStart},
     page_events, session, BrowserWindow, Tab,
 };
 use crate::{
@@ -563,11 +563,37 @@ impl LittleWindow {
             }
             WebviewEvent::CloseRequested => crate::close_window(window, cx),
             WebviewEvent::OpenUrl { url, disposition } => {
-                let (url, disposition) = (url.clone(), *disposition);
-                let profile = self.profile.clone();
-                self.with_browser(cx, move |browser, window, cx| {
-                    browser.open_from(NO_TAB, profile, &url, disposition, window, cx)
-                });
+                let from = webview.read(cx).url();
+                match page_target(url, &from) {
+                    Target::Tab => {
+                        let (url, disposition) = (url.clone(), *disposition);
+                        let profile = self.profile.clone();
+                        self.with_browser(cx, move |browser, window, cx| {
+                            browser.open_from(
+                                NO_TAB,
+                                profile,
+                                Some(&from),
+                                &url,
+                                disposition,
+                                window,
+                                cx,
+                            )
+                        });
+                    }
+                    Target::OtherApp => {
+                        match external::consider(url, &from, &from, true, true, cx) {
+                            Considered::Ask(ask) => {
+                                self.ask = Some(ask);
+                                cx.notify();
+                            }
+                            Considered::Done | Considered::NoApp(_) => {}
+                        }
+                    }
+                    Target::Refused => {
+                        log::warn!("a page tried to open an address it may not in a new tab");
+                        log::debug!("the address refused was {url}");
+                    }
+                }
             }
             WebviewEvent::PopupOpened {
                 popup,
@@ -790,6 +816,9 @@ impl Render for LittleWindow {
             .children(nav)
             .child(address)
             .child(to_tab);
+        if self.ask.as_ref().is_some_and(|ask| !ask.is_for(&url)) {
+            self.ask = None;
+        }
         let keep = self.private.is_none();
         let entity = cx.entity().downgrade();
         let ask = self.ask.as_ref().map(|ask| {

@@ -489,15 +489,21 @@ fn adds_nothing(plan: &Plan) -> bool {
 /// What Orbit would hold after applying `plan`.
 fn after(existing: &Existing, plan: &Plan) -> Existing {
     let mut state = existing.clone();
+    let mut next_space_id = state.spaces.iter().map(|s| s.id).max().unwrap_or(0);
     let mut next_id = 1000;
     for space in &plan.spaces {
-        let index = space.target.unwrap_or_else(|| {
-            state.spaces.push(ExistingSpace {
-                name: space.name.clone(),
-                ..Default::default()
+        let index = space
+            .target
+            .and_then(|id| state.spaces.iter().position(|existing| existing.id == id))
+            .unwrap_or_else(|| {
+                next_space_id += 1;
+                state.spaces.push(ExistingSpace {
+                    id: next_space_id,
+                    name: space.name.clone(),
+                    ..Default::default()
+                });
+                state.spaces.len() - 1
             });
-            state.spaces.len() - 1
-        });
         let target = &mut state.spaces[index];
         target.profile = space.profile.clone();
         let mut ids = Vec::new();
@@ -582,20 +588,21 @@ fn only_what_is_new_in_arc_comes_the_second_time() {
     let second = owners_plan(&state);
     assert_eq!(second.spaces[0].pins.len(), 1);
     assert_eq!(second.spaces[0].pins[0].url, "https://0.example/2");
-    assert_eq!(second.spaces[0].target, Some(0));
+    assert_eq!(second.spaces[0].target, Some(state.spaces[0].id));
 }
 
 #[test]
 fn a_new_orbit_space_with_the_same_name_is_filled_not_doubled() {
     let existing = Existing {
         spaces: vec![ExistingSpace {
+            id: 42,
             name: "personal".into(),
             ..Default::default()
         }],
         ..Default::default()
     };
     let plan = owners_plan(&existing);
-    assert_eq!(plan.spaces[0].target, Some(0));
+    assert_eq!(plan.spaces[0].target, Some(42));
     assert_eq!(plan.spaces[1].target, None);
     assert_eq!(plan.new_spaces(), 4);
     assert_eq!(plan.pins(), 48);
@@ -781,8 +788,9 @@ fn bookmarks_nested_endlessly_still_come_and_are_warned_about() {
         .any(|warning| warning.contains("too deep")));
 }
 
-fn space(name: &str) -> ExistingSpace {
+fn space(id: u64, name: &str) -> ExistingSpace {
     ExistingSpace {
+        id,
         name: name.into(),
         ..Default::default()
     }
@@ -799,14 +807,14 @@ fn bookmark_plan(existing: &Existing) -> Plan {
 #[test]
 fn bookmarks_go_in_one_collapsed_folder_in_the_space_showing() {
     let existing = Existing {
-        spaces: vec![space("Home"), space("Work")],
+        spaces: vec![space(10, "Home"), space(20, "Work")],
         current: 1,
         ..Default::default()
     };
     let plan = bookmark_plan(&existing);
     assert_eq!(plan.spaces.len(), 1);
     let space = &plan.spaces[0];
-    assert_eq!(space.target, Some(1));
+    assert_eq!(space.target, Some(20));
     assert_eq!(space.folders[0].name, "Google Chrome bookmarks");
     assert_eq!(space.folders[0].parent, None);
     assert!(space.folders.iter().all(|folder| folder.collapsed));
@@ -1869,6 +1877,7 @@ fn choice_parses_cookies_placement_and_custom_dirs() {
 fn plan_sources_new_space_per_profile_is_idempotent_and_maps_profiles() {
     let existing = Existing {
         spaces: vec![ExistingSpace {
+            id: 1,
             name: "Main".into(),
             profile: None,
             pins: Vec::new(),
@@ -1907,6 +1916,7 @@ fn plan_sources_new_space_per_profile_is_idempotent_and_maps_profiles() {
         spaces: vec![
             existing.spaces[0].clone(),
             ExistingSpace {
+                id: 2,
                 name: "Google Chrome".into(),
                 profile: Some("Google Chrome".into()),
                 pins: vec!["https://example.com".into()],
@@ -1933,4 +1943,97 @@ fn plan_sources_new_space_per_profile_is_idempotent_and_maps_profiles() {
         second.source_profiles.get("chrome:Default"),
         Some(&Some("Google Chrome".to_string()))
     );
+}
+
+#[test]
+fn firefox_history_preserves_existing_title_on_empty_or_null_reimport() {
+    let support = Support::new("firefox-history-title");
+    let dir = support.0.join("profile");
+    let db_path = dir.join("places.sqlite");
+    places(&db_path, &firefox_sample());
+    let store = support.0.join("Orbit/Imported History.sqlite");
+    assert_eq!(firefox_history(&dir, &store).visits, 2);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch("UPDATE moz_places SET title = NULL WHERE id = 1;")
+        .unwrap();
+    drop(conn);
+
+    assert!(firefox_history(&dir, &store).failed.is_empty());
+    let found = history::search_in(&store, "main", "news.example", 5).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].title, "News site");
+}
+
+#[test]
+fn space_plan_targets_stable_space_id_across_reorder_and_deletion() {
+    let existing = Existing {
+        spaces: vec![space(100, "Home"), space(200, "Work")],
+        current: 1,
+        favorites: Vec::new(),
+    };
+    let plan = bookmark_plan(&existing);
+    assert_eq!(plan.spaces.len(), 1);
+    assert_eq!(plan.spaces[0].target, Some(200));
+
+    // Reordering spaces before applying still routes pins to space id 200 ("Work").
+    let reordered = Existing {
+        spaces: vec![space(200, "Work"), space(100, "Home")],
+        current: 1,
+        favorites: Vec::new(),
+    };
+    let applied = after(&reordered, &plan);
+    assert_eq!(applied.spaces.len(), 2);
+    assert_eq!(applied.spaces[0].id, 200);
+    assert_eq!(applied.spaces[0].pins.len(), 4);
+    assert!(applied.spaces[1].pins.is_empty());
+
+    // Deleting the target space before applying falls back to creating a new space.
+    let deleted = Existing {
+        spaces: vec![space(100, "Home")],
+        current: 0,
+        favorites: Vec::new(),
+    };
+    let recreated = after(&deleted, &plan);
+    assert_eq!(recreated.spaces.len(), 2);
+    assert_eq!(recreated.spaces[1].name, "Work");
+    assert_eq!(recreated.spaces[1].pins.len(), 4);
+}
+
+#[test]
+fn arc_cookies_and_history_without_bookmarks_still_populate_arc_profiles() {
+    let support = Support::new("arc-cookies-only");
+    support.write("Arc/StorableSidebar.json", SAMPLE);
+    support.write(
+        "Arc/User Data/Local State",
+        r#"{"profile":{"info_cache":{"Default":{"name":"Me"},"Profile 1":{"name":"Client"}}}}"#,
+    );
+    support.write("Arc/User Data/Profile 1/History", "");
+    support.write("Arc/User Data/Profile 1/Network/Cookies", "");
+
+    let sources = scan_in(&support.0);
+    let choice = Choice::from_request(&json!({
+        "sources": ["arc:Profile 1"],
+        "bookmarks": false,
+        "cookies": true,
+        "history": true,
+        "extensions": false,
+    }));
+    let read = read_chosen(&sources, &choice);
+    assert_eq!(read.cookies.len(), 1);
+    assert_eq!(read.history.len(), 1);
+    assert_eq!(
+        read.arc_names.get("Profile 1").map(String::as_str),
+        Some("Client")
+    );
+    let sidebar = read.arc.as_ref().expect("Arc sidebar metadata populated");
+    let mut plan = Plan::default();
+    plan::plan_arc(sidebar, &read.arc_names, &Existing::default(), &mut plan);
+    assert_eq!(
+        plan.arc_profiles
+            .get(&ArcProfile::Custom("Profile 1".into())),
+        Some(&Some("Client".to_string()))
+    );
+    // Unchecked bookmarks/favorites must not be imported.
+    assert_eq!(plan.pins(), 0);
 }

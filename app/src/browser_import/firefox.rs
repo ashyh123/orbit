@@ -401,7 +401,7 @@ pub(super) fn copy_history(transaction: &Connection, profile: &str) -> rusqlite:
          WHERE hidden = 0 AND last_visit_date IS NOT NULL
             AND (url LIKE 'https://%' OR url LIKE 'http://%')
          ON CONFLICT (profile, url) DO UPDATE SET
-            title = excluded.title,
+            title = CASE WHEN excluded.title != '' THEN excluded.title ELSE pages.title END,
             visit_count = max(visit_count, excluded.visit_count),
             typed_count = max(typed_count, excluded.typed_count),
             last_visit = max(last_visit, excluded.last_visit)",

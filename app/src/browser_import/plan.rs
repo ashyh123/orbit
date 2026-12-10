@@ -56,6 +56,7 @@ pub struct ExistingFolder {
 /// A space as Orbit has it now.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExistingSpace {
+    pub id: u64,
     pub name: String,
     pub profile: Option<String>,
     pub pins: Vec<String>,
@@ -97,9 +98,9 @@ pub struct PinPlan {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpacePlan {
-    /// The space to add to, by its place in [`Existing::spaces`]. `None` makes
+    /// The space to add to, by its stable [`ExistingSpace::id`]. `None` makes
     /// a new one.
-    pub target: Option<usize>,
+    pub target: Option<u64>,
     pub name: String,
     pub icon: String,
     /// For a new space, the profile it gets. A space that is there already
@@ -271,7 +272,7 @@ pub fn plan_bookmarks(bookmarks: &[(String, Vec<Item>)], existing: &Existing, pl
     plan.already_here += planner.already_here;
     if !planner.pins.is_empty() {
         plan.spaces.push(SpacePlan {
-            target: Some(existing.current),
+            target: Some(space.id),
             name: space.name.clone(),
             icon: String::new(),
             profile: space.profile.clone(),
@@ -310,7 +311,7 @@ pub fn plan_sources(
             }
         }
         ImportPlacement::NewSpacePerProfile => {
-            let mut claimed: Vec<usize> = plan
+            let mut claimed: Vec<u64> = plan
                 .spaces
                 .iter()
                 .filter_map(|space| space.target)
@@ -323,14 +324,11 @@ pub fn plan_sources(
                 .collect();
 
             for (source_id, label) in source_spaces {
-                let target = (0..existing.spaces.len()).find(|index| {
-                    !claimed.contains(index)
-                        && existing.spaces[*index].name.eq_ignore_ascii_case(label)
+                let have = existing.spaces.iter().find(|space| {
+                    !claimed.contains(&space.id) && space.name.eq_ignore_ascii_case(label)
                 });
-                if let Some(index) = target {
-                    claimed.push(index);
-                }
-                let have = target.map(|index| &existing.spaces[index]);
+                let target = have.map(|space| space.id);
+                claimed.extend(target);
                 let profile = match have {
                     Some(space) => space.profile.clone(),
                     None => {
@@ -401,20 +399,18 @@ pub fn plan_arc(
     let map = arc::orbit_profiles(sidebar, names);
     let profile_of = |profile: &ArcProfile| map.get(profile).cloned().flatten();
     plan.warnings.extend(sidebar.warnings.iter().cloned());
-    let mut claimed: Vec<usize> = plan
+    let mut claimed: Vec<u64> = plan
         .spaces
         .iter()
         .filter_map(|space| space.target)
         .collect();
     for space in &sidebar.spaces {
-        let target = (0..existing.spaces.len()).find(|index| {
-            !claimed.contains(index)
-                && existing.spaces[*index]
-                    .name
-                    .eq_ignore_ascii_case(&space.title)
+        let have = existing.spaces.iter().find(|existing_space| {
+            !claimed.contains(&existing_space.id)
+                && existing_space.name.eq_ignore_ascii_case(&space.title)
         });
+        let target = have.map(|existing_space| existing_space.id);
         claimed.extend(target);
-        let have = target.map(|index| &existing.spaces[index]);
         let wanted = profile_of(&space.profile);
         if let Some(have) = have {
             if !profiles::same(have.profile.as_deref(), wanted.as_deref()) {

@@ -1287,14 +1287,20 @@ pub struct Staged {
 /// [`install`]. `key` as in [`add_bridge`].
 pub fn stage(source: &Path, key: Option<&str>) -> Result<Staged, String> {
     let root = root().ok_or("no home folder")?;
-    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    stage_in(&root, source, key)
+}
+
+fn stage_in(root: &Path, source: &Path, key: Option<&str>) -> Result<Staged, String> {
+    fs::create_dir_all(root).map_err(|error| error.to_string())?;
     let manifest = read_manifest(source)?;
     let key = key.or(manifest.get("key").and_then(Value::as_str));
     if claims_core_id(key) {
         return Err("it claims to be part of the browser itself".into());
     }
     let name = install_name(key, source);
-    let staging = root.join(format!("staging-{name}"));
+    static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
+    let nonce = STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging = root.join(format!("staging-{name}-{}-{nonce}", std::process::id()));
     fs::remove_dir_all(&staging).ok();
     let prepared = copy_tree(source, &staging)
         // Web Store hashes of the original files; Chromium reserves the name.
@@ -1385,11 +1391,21 @@ pub fn store_version(info: &Info) -> Option<(String, String)> {
     (is_extension_id(&id) && updates::is_version(&info.version)).then(|| (id, info.version.clone()))
 }
 
+fn store_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(20))
+        .timeout_write(std::time::Duration::from_secs(10))
+        .build()
+}
+
 /// Which of these `(id, version)` pairs have something newer on the Store.
 pub fn check_updates(extensions: &[(String, String)]) -> Result<Vec<String>, String> {
+    let agent = store_agent();
     let mut newer = Vec::new();
     for batch in extensions.chunks(updates::BATCH) {
-        let response = ureq::get(&updates::check_url(batch))
+        let response = agent
+            .get(&updates::check_url(batch))
             .call()
             .map_err(|error| format!("the check failed ({error})"))?;
         let mut answer = String::new();
@@ -1483,7 +1499,8 @@ pub fn stage_from_store(id: &str) -> Result<Staged, String> {
         return Err("that is not an extension id".into());
     }
     let url = format!("{STORE_DOWNLOAD}{id}%26uc");
-    let response = ureq::get(&url)
+    let response = store_agent()
+        .get(&url)
         .call()
         .map_err(|error| format!("the download failed ({error})"))?;
     let mut crx = Vec::new();
@@ -2588,6 +2605,26 @@ mod tests {
         // One with no background has nothing to stamp.
         fs::write(dir.join("manifest.json"), r#"{"name":"x"}"#).unwrap();
         restamp_worker(&dir).unwrap();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stage_uses_unique_staging_paths_for_concurrent_calls() {
+        let dir = scratch("stage-nonce");
+        let root = dir.join("root");
+        let source = dir.join("source");
+        extension_folder(&source, "1.0");
+
+        let first = stage_in(&root, &source, None).unwrap();
+        let second = stage_in(&root, &source, None).unwrap();
+
+        assert_ne!(first.info.dir, second.info.dir);
+        assert_eq!(first.target, second.target);
+        assert!(first.info.dir.is_dir());
+        assert!(second.info.dir.is_dir());
+        assert!(is_staging(&first.info.dir));
+        assert!(is_staging(&second.info.dir));
+
         fs::remove_dir_all(&dir).ok();
     }
 }

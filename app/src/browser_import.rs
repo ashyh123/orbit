@@ -775,6 +775,12 @@ pub fn read_chosen(sources: &[Source], choice: &Choice) -> Read {
         });
         if !source.browser.is_arc {
             read.source_spaces.push((source.id.clone(), label.clone()));
+        } else if choice.bookmarks || choice.cookies || choice.history {
+            if let Some(profile) = arc_profile.clone() {
+                if !arc_profiles.contains(&profile) {
+                    arc_profiles.push(profile);
+                }
+            }
         }
         if choice.cookies && source.cookies {
             read.cookies.push(CookiesFrom {
@@ -787,11 +793,7 @@ pub fn read_chosen(sources: &[Source], choice: &Choice) -> Read {
                 firefox: source.browser.is_firefox,
             });
         }
-        if choice.bookmarks && source.browser.is_arc {
-            if let Some(profile) = arc_profile.clone() {
-                arc_profiles.push(profile);
-            }
-        } else if choice.bookmarks {
+        if choice.bookmarks && !source.browser.is_arc {
             let res = if source.browser.is_firefox {
                 firefox::read_profile(&source.dir).map(|r| r.map(|(found, _)| found))
             } else {
@@ -843,15 +845,50 @@ pub fn read_chosen(sources: &[Source], choice: &Choice) -> Read {
             .iter()
             .find(|source| source.browser.is_arc)
             .and_then(|source| source.dir.parent().map(Path::to_path_buf));
-        match arc.map(|user_data| (arc::read_sidebar(&user_data), user_data)) {
-            Some((Ok(sidebar), user_data)) => {
-                read.arc = Some(sidebar.only(&arc_profiles));
-                read.arc_names = read_small(&user_data.join("Local State"))
-                    .map(|text| profile_names(&text))
-                    .unwrap_or_default();
+        if let Some(user_data) = arc {
+            read.arc_names = read_small(&user_data.join("Local State"))
+                .map(|text| profile_names(&text))
+                .unwrap_or_default();
+            let fallback_space = |profile: &arc::ArcProfile| arc::ArcSpace {
+                id: format!("arc-profile:{}", profile.dir()),
+                title: read
+                    .arc_names
+                    .get(profile.dir())
+                    .cloned()
+                    .unwrap_or_else(|| profile.dir().to_string()),
+                icon: "world".into(),
+                profile: profile.clone(),
+                items: Vec::new(),
+            };
+            match arc::read_sidebar(&user_data) {
+                Ok(sidebar) => {
+                    let mut sidebar = sidebar.only(&arc_profiles);
+                    if !choice.bookmarks {
+                        for space in &mut sidebar.spaces {
+                            space.items.clear();
+                        }
+                        sidebar.favorites.clear();
+                        sidebar.warnings.clear();
+                        for profile in &arc_profiles {
+                            if !sidebar.spaces.iter().any(|s| s.profile == *profile) {
+                                sidebar.spaces.push(fallback_space(profile));
+                            }
+                        }
+                    }
+                    read.arc = Some(sidebar);
+                }
+                Err(error) => {
+                    if choice.bookmarks {
+                        read.warnings.push(format!("{error}."));
+                    } else {
+                        read.arc = Some(arc::Sidebar {
+                            spaces: arc_profiles.iter().map(fallback_space).collect(),
+                            favorites: Vec::new(),
+                            warnings: Vec::new(),
+                        });
+                    }
+                }
             }
-            Some((Err(error), _)) => read.warnings.push(format!("{error}.")),
-            None => {}
         }
     }
     read

@@ -85,10 +85,12 @@
   channel.onmessage = ({ data }) => {
     if (data.kind === 'hello') {
       for (const name of events.keys()) channel.postMessage({ kind: 'listen', name });
-      // `host.html` just loaded or reloaded with a fresh `seen` set; retry
-      // every in-flight call immediately so previously-`ack`ed calls that lost
-      // their reply during reload do not hang until timeout.
+      // `host.html` just loaded or reloaded with a fresh `seen` map; retry
+      // non-held, non-patient (or not-yet-acked) in-flight calls immediately so
+      // previously-`ack`ed calls that lost their reply during reload do not hang
+      // until timeout, without duplicating already-held or patient user flows.
       for (const entry of pending.values()) {
+        if (entry.held || (entry.patient && entry.acked)) continue;
         clearInterval(entry.resend);
         entry.resend = setInterval(() => channel.postMessage(entry.message), 200);
         channel.postMessage(entry.message);
@@ -98,11 +100,14 @@
     const call = pending.get(data.id);
     if (!call) return;
     if (data.kind === 'ack') {
+      call.acked = true;
       clearInterval(call.resend);
     } else if (data.kind === 'hold') {
       // Kept for after a first run, which can take the user a while, though
       // not for ever: awake meanwhile, as a patient call is. Held, it has
       // arrived, so no more sending it either.
+      call.held = true;
+      call.acked = true;
       clearInterval(call.resend);
       clearTimeout(call.timeout);
       call.timeout = setTimeout(call.expire, HELD);
@@ -122,7 +127,7 @@
     new Promise((resolve, reject) => {
       const id = `${prefix}:${++nextCall}`;
       const message = { kind: 'call', id, method, args };
-      const entry = { resolve, reject, message };
+      const entry = { resolve, reject, message, patient, held: false, acked: false };
       entry.resend = setInterval(() => channel.postMessage(message), 200);
       entry.expire = () => {
         pending.delete(id);
@@ -151,11 +156,18 @@
     });
 
   const failWith = (callback) => (error) => {
+    const prev = Object.getOwnPropertyDescriptor(chrome.runtime, 'lastError');
     define(chrome.runtime, 'lastError', { message: error.message });
     try {
       callback();
     } finally {
-      delete chrome.runtime.lastError;
+      if (prev === undefined) {
+        delete chrome.runtime.lastError;
+      } else {
+        try {
+          Object.defineProperty(chrome.runtime, 'lastError', prev);
+        } catch {}
+      }
     }
   };
 
@@ -216,9 +228,16 @@
   const onMessage = chrome.runtime.onMessage;
   onMessage.addListener((message, sender) => {
     if (!isEvent(message, sender)) return;
-    for (const listener of events.get(message.name)?.listeners ?? []) listener(...message.args);
+    for (const listener of [...(events.get(message.name)?.listeners ?? [])]) {
+      try {
+        listener(...message.args);
+      } catch (error) {
+        console.error(error);
+      }
+    }
   });
   const filtered = new WeakMap();
+  const userMessageListeners = new Set();
   const filter = (listener) => {
     if (!filtered.has(listener)) {
       filtered.set(listener, (message, sender, respond) =>
@@ -228,10 +247,20 @@
     return filtered.get(listener);
   };
   define(chrome.runtime, 'onMessage', {
-    addListener: (listener) => onMessage.addListener(filter(listener)),
-    removeListener: (listener) => onMessage.removeListener(filter(listener)),
-    hasListener: (listener) => onMessage.hasListener(filter(listener)),
-    hasListeners: () => onMessage.hasListeners(),
+    addListener: (listener) => {
+      if (typeof listener !== 'function') return onMessage.addListener(listener);
+      const wrapped = filter(listener);
+      onMessage.addListener(wrapped);
+      if (onMessage.hasListener(wrapped)) userMessageListeners.add(listener);
+    },
+    removeListener: (listener) => {
+      if (typeof listener !== 'function') return onMessage.removeListener(listener);
+      userMessageListeners.delete(listener);
+      onMessage.removeListener(filter(listener));
+    },
+    hasListener: (listener) =>
+      typeof listener === 'function' && onMessage.hasListener(filter(listener)),
+    hasListeners: () => userMessageListeners.size > 0,
   });
 
   const manifest = chrome.runtime.getManifest();
@@ -270,14 +299,16 @@
         (info.muted === undefined || tab.mutedInfo.muted === info.muted) &&
         (info.status === undefined || tab.status === info.status) &&
         (info.index === undefined || tab.index === info.index) &&
-        (!info.currentWindow || tab.windowId === focused) &&
-        (!info.lastFocusedWindow || tab.windowId === focused) &&
+        (info.currentWindow === undefined || (tab.windowId === focused) === info.currentWindow) &&
+        (info.lastFocusedWindow === undefined ||
+          (tab.windowId === focused) === info.lastFocusedWindow) &&
         (info.windowId === undefined ||
           tab.windowId === (isCurrent(info.windowId) ? focused : info.windowId)) &&
         (info.windowType === undefined ||
           windows.find((window) => window.id === tab.windowId)?.type === info.windowType) &&
-        (info.title === undefined || titled(info.title).test(tab.title)) &&
-        (!urls || urls.some((pattern) => matches(pattern, tab.url)))
+        (info.title === undefined ||
+          (typeof tab.title === 'string' && titled(info.title).test(tab.title))) &&
+        (!urls || (typeof tab.url === 'string' && urls.some((pattern) => matches(pattern, tab.url))))
       );
     });
 
@@ -517,7 +548,8 @@
         throw new Error('Only permissions specified in the manifest may be requested');
       }
       if (nativeRequest) {
-        await nativeRequest(perms).catch(() => true);
+        const granted = await nativeRequest(perms).catch(() => true);
+        if (granted === false) return false;
       }
       for (const perm of wantedPerms) grantedPerms.add(perm);
       for (const origin of wantedOrigins) grantedOrigins.add(origin);
@@ -557,28 +589,54 @@
     const clicks = new Map();
     let nextItem = 0;
     let hearing = false;
+    const ensureHearing = () => {
+      if (!hearing) {
+        hearing = true;
+        contextMenus.onClicked.addListener((info, tab) =>
+          clicks.get(info.menuItemId)?.(info, tab),
+        );
+      }
+    };
     // Returns its id right away, as Chromium's does, before the browser knows.
     define(contextMenus, 'create', (properties, done) => {
-      const { onclick, ...item } = properties;
+      const { onclick, ...item } = properties ?? {};
       item.id ??= `${prefix}:${++nextItem}`;
-      if (onclick) {
+      if (typeof onclick === 'function') {
         clicks.set(item.id, onclick);
-        if (!hearing) {
-          hearing = true;
-          contextMenus.onClicked.addListener((info, tab) =>
-            clicks.get(info.menuItemId)?.(info, tab),
-          );
-        }
+        ensureHearing();
+      } else {
+        clicks.delete(item.id);
       }
       const result = call('contextMenus.create', [item]);
-      result.then(() => done?.(), done ? failWith(done) : () => {});
+      result.then(
+        () => done?.(),
+        (error) => {
+          if (clicks.get(item.id) === onclick) clicks.delete(item.id);
+          if (done) failWith(done)(error);
+        },
+      );
       return item.id;
     });
-    api(contextMenus, 'update', (id, properties = {}) => {
-      const { onclick, ...changes } = properties;
-      return call('contextMenus.update', [id, changes]);
+    api(contextMenus, 'update', async (id, properties = {}) => {
+      const { onclick, ...changes } = properties ?? {};
+      await call('contextMenus.update', [id, changes]);
+      if (Object.prototype.hasOwnProperty.call(properties ?? {}, 'onclick')) {
+        if (typeof onclick === 'function') {
+          clicks.set(id, onclick);
+          ensureHearing();
+        } else {
+          clicks.delete(id);
+        }
+      }
     });
-    pass(contextMenus, 'contextMenus', [['remove'], ['removeAll']]);
+    api(contextMenus, 'remove', async (id) => {
+      await call('contextMenus.remove', [id]);
+      clicks.delete(id);
+    });
+    api(contextMenus, 'removeAll', async () => {
+      await call('contextMenus.removeAll', []);
+      clicks.clear();
+    });
     event(contextMenus, 'onClicked', 'contextMenus.onClicked');
   }
 

@@ -1796,7 +1796,7 @@ impl BrowserWindow {
             self.close_space_editor(window, cx);
             // Later: the hubs reach back into this window.
             cx.defer(extensions::close_popups);
-            if !self.links.splits.together(self.active, id) {
+            if !self.tabs_together(self.active, id) {
                 self.float_videos_showing(cx);
                 if let Some(previous) = self.active_webview() {
                     let keep_osr_visible = self.spaces[self.current].is_agent_controlled()
@@ -1921,7 +1921,11 @@ impl BrowserWindow {
         tab.resume_url = None;
         tab.crashed = None;
         // Its other half would load it right back.
-        self.links.splits.leave(id);
+        if self.links.splits.has_tab(id) {
+            self.remove_from_split(id, Some(window), cx);
+        } else {
+            self.links.splits.leave(id);
+        }
         self.leave_tab(id, window, cx);
     }
 
@@ -1929,6 +1933,9 @@ impl BrowserWindow {
     /// brings it back, as a Today tab.
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         crate::agent::pinned_context::unpin(id, cx);
+        if self.links.splits.has_tab(id) {
+            self.remove_from_split(id, Some(window), cx);
+        }
         let (tab, space, favorite, index) = if let Some((space, index)) = self.find_favorite(id) {
             (
                 self.spaces[space].favorites.remove(index),
@@ -2239,7 +2246,7 @@ impl BrowserWindow {
         };
         let was_pinned = self.tabs()[from].pinned;
         // Pinned tabs other than the one moving.
-        let other_pinned = self.pinned_count() - was_pinned as usize;
+        let other_pinned = self.pinned_count().saturating_sub(was_pinned as usize);
         // Where the tab ends up, as an index into the list once it is moved.
         let (to, pinned) = match slot {
             DropSlot::Favorite(_) | DropSlot::FavoritesEnd | DropSlot::Folder(_) => return,
@@ -2866,7 +2873,9 @@ impl BrowserWindow {
         if space == target || target >= self.spaces.len() {
             return;
         }
-        self.remove_from_split(id, cx);
+        if self.links.splits.has_tab(id) {
+            self.remove_from_split(id, Some(window), cx);
+        }
         let Some((space, index)) = self.find_tab(id) else {
             return;
         };
@@ -6390,8 +6399,9 @@ impl BrowserWindow {
         ]);
         let el = el
             .on_action(cx.listener(|this, _: &ActivateLastTab, w, cx| {
-                let last = this.tabs().len().saturating_sub(1);
-                this.activate_index(last, w, cx)
+                if let Some(id) = this.sidebar_order().last().copied() {
+                    this.activate(id, w, cx);
+                }
             }))
             // Spaces
             .on_action(cx.listener(|this, _: &NewSpace, w, cx| this.new_space(w, cx)))
@@ -6916,5 +6926,54 @@ mod tests {
         urls.remove("https://example.com/10");
         assert!(!urls.contains("https://example.com/10"));
         assert_eq!(urls.len(), RECENT_CLEARED_URLS_CAP - 1);
+    }
+
+    #[test]
+    fn cmd9_last_sidebar_tab_handles_collapsed_folders_and_splits() {
+        let mut space = Space::new(1, "Work", "", crate::style::theme_preset(0));
+        space.folders.push(folders::Folder {
+            id: 100,
+            parent: None,
+            name: "Collapsed".into(),
+            collapsed: true,
+        });
+        let mut pinned_in_folder_1 = Tab::unloaded(1, "https://p1.test".into(), "P1".into(), true);
+        pinned_in_folder_1.folder = Some(100);
+        let mut pinned_in_folder_2 = Tab::unloaded(2, "https://p2.test".into(), "P2".into(), true);
+        pinned_in_folder_2.folder = Some(100);
+        space.tabs = vec![
+            pinned_in_folder_1,
+            pinned_in_folder_2,
+            Tab::unloaded(3, "https://p3.test".into(), "P3".into(), true),
+            Tab::unloaded(4, "https://t1.test".into(), "T1".into(), false),
+            Tab::unloaded(5, "https://t2.test".into(), "T2".into(), false),
+            Tab::unloaded(6, "https://t3.test".into(), "T3".into(), false),
+        ];
+
+        // Pair (4, 5) shares one sidebar row (5 is guest), and tabs 1..=2 are
+        // inside a collapsed folder: tabs.len() == 6 while sidebar_order is shorter.
+        let mut splits = split::Splits::default();
+        splits.join(4, 5);
+        let compute_order = |space: &Space, splits: &split::Splits, active: Option<u64>| {
+            let mut order = space
+                .tree()
+                .flatten(|id| active == Some(id), space.pins_collapsed);
+            order.extend(space.tabs[space.pinned_count()..].iter().map(|tab| tab.id));
+            order.retain(|id| !splits.is_guest(*id));
+            order
+        };
+
+        let order = compute_order(&space, &splits, Some(4));
+        assert_eq!(order, vec![3, 4, 6]);
+        // Indexing by `tabs.len() - 1` (5) would be out of bounds on `order`;
+        // `order.last().copied()` lands directly on the last visible tab (6).
+        assert_eq!(order.get(space.tabs.len().saturating_sub(1)), None);
+        assert_eq!(order.last().copied(), Some(6));
+
+        // Even with all pinned tabs collapsed too, Cmd+9 still targets the last visible tab.
+        space.pins_collapsed = true;
+        let order_folded = compute_order(&space, &splits, Some(4));
+        assert_eq!(order_folded, vec![4, 6]);
+        assert_eq!(order_folded.last().copied(), Some(6));
     }
 }

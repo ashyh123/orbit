@@ -289,7 +289,10 @@ fn resolve_visible_panel_key<'a>(
         if key.window_id != window_id {
             continue;
         }
-        if active_tab.is_some() && key.tab_id == active_tab {
+        if active_tab.is_some()
+            && key.tab_id == active_tab
+            && is_enabled_for_tab(extension, active_tab)
+        {
             return Some(key);
         }
         if key.tab_id.is_none() {
@@ -472,6 +475,22 @@ impl Hub {
                     .is_some_and(|known| known["id"] == tab)
             })
             .map(|window| window.id)
+    }
+
+    pub(super) fn owns_page_window(&self, window_id: gpui::WindowId) -> bool {
+        self.page_windows
+            .iter()
+            .any(|window| window.auth.is_none() && window.handle.window_id() == window_id)
+    }
+
+    pub(super) fn has_in_flight_auth(&self, extension: &str, call_id: &str) -> bool {
+        self.page_windows.iter().any(|window| {
+            window.extension == extension
+                && window
+                    .auth
+                    .as_ref()
+                    .is_some_and(|flow| flow.call == call_id)
+        })
     }
 
     /// A sign-in window is the browser's: no extension's calls can touch one,
@@ -933,11 +952,14 @@ impl Hub {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let tab = options["tabId"].as_i64();
-        if let Some(path) = options["path"].as_str() {
+        let path_changed = if let Some(path) = options["path"].as_str() {
             let page = access::own_page(extension, path)
                 .ok_or_else(|| format!("Cannot use {path} as a side panel"))?;
             self.panel_paths.insert(extension, tab, page);
-        }
+            true
+        } else {
+            false
+        };
         if let Some(enabled) = options["enabled"].as_bool() {
             self.panel_enabled.insert(extension, tab, enabled);
             if !enabled {
@@ -948,6 +970,29 @@ impl Hub {
                             None => panel_key.tab_id.is_none(),
                         }
                 });
+            }
+        }
+        if path_changed {
+            for (panel_key, panel) in &self.panels {
+                if panel.extension != extension {
+                    continue;
+                }
+                let applies = match tab {
+                    Some(id) => panel_key.tab_id == Some(id),
+                    None => true,
+                };
+                if !applies {
+                    continue;
+                }
+                if let Some(resolved) = self.panel_path(extension, panel_key.tab_id) {
+                    if let Some(page) = access::own_page(extension, &resolved) {
+                        let url = format!("chrome-extension://{extension}/{page}");
+                        let view = panel.page.read(cx);
+                        if view.url() != url {
+                            view.load_url(&url);
+                        }
+                    }
+                }
             }
         }
         cx.notify();
@@ -1159,8 +1204,13 @@ impl Hub {
     pub(super) fn page_contexts(&self, extension: &str, cx: &App) -> Vec<Value> {
         let context = |kind: &str, page: &Entity<Webview>, tab_id: i64, window_id: i64| {
             let url = page.read(cx).url();
+            let context_id = format!(
+                "orbit-{}-{}",
+                kind.to_ascii_lowercase(),
+                page.entity_id().as_u64()
+            );
             json!({
-                "contextId": "",
+                "contextId": context_id,
                 "contextType": kind,
                 "documentOrigin": access::origin(&url),
                 "documentUrl": url,
@@ -1174,7 +1224,13 @@ impl Hub {
             .popup
             .as_ref()
             .filter(|popup| popup.extension == extension)
-            .map(|popup| context("POPUP", &popup.page, -1, -1));
+            .map(|popup| {
+                let window_id = popup
+                    .owner_window_id
+                    .or_else(|| self.focused_window(cx).map(|(id, _)| id))
+                    .unwrap_or(-1);
+                context("POPUP", &popup.page, -1, window_id)
+            });
         let panels = self
             .panels
             .iter()
@@ -1293,9 +1349,30 @@ impl BrowserWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let hub_entity = self.space_hub(cx)?;
-        let hub = hub_entity.read(cx);
+        if window.is_window_active() && !self.is_private() && !self.is_agent() {
+            super::menus::set_active_menu_profile(&super::profile_key(self.extensions_profile()));
+        }
         let handle = window.window_handle().downcast::<BrowserWindow>()?;
+        let current_hub = self.space_hub(cx);
+        for other_entity in super::all_hubs(cx) {
+            if current_hub.as_ref() == Some(&other_entity) {
+                continue;
+            }
+            let other = other_entity.read(cx);
+            let Some(&(other_window_id, _)) =
+                other.windows.iter().find(|(_, known)| *known == handle)
+            else {
+                continue;
+            };
+            for (key, panel) in &other.panels {
+                if key.window_id == other_window_id && !panel.hidden.get() {
+                    panel.hidden.set(true);
+                    panel.page.read(cx).set_hidden(true);
+                }
+            }
+        }
+        let hub_entity = current_hub?;
+        let hub = hub_entity.read(cx);
         let (window_id, _) = hub.windows.iter().find(|(_, known)| *known == handle)?;
         let window_id = *window_id;
         let active_tab = self.tab_for_badges(hub, cx);
@@ -1696,6 +1773,12 @@ mod tests {
             resolve_visible_panel_key(1, Some(11), both, |ext, tab| {
                 !(ext == "ext-win" && tab == Some(11))
             }),
+            None
+        );
+
+        // Respects global/tab disabled override on tab-scoped panel as well.
+        assert_eq!(
+            resolve_visible_panel_key(1, Some(10), panels, |ext, _| ext != "ext-a"),
             None
         );
 

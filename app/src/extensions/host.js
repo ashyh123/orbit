@@ -9,21 +9,53 @@ if (window !== window.top) throw new Error('Not the host page');
 
 const channel = new BroadcastChannel('orbit-bridge');
 // Under the name it had while the browser was Bark, until it is written again.
-const stored = localStorage.getItem('orbit.listening') ?? localStorage.getItem('bark.listening');
-const listening = new Set(stored ? JSON.parse(stored) : []);
+const loadListening = () => {
+  try {
+    const stored =
+      localStorage.getItem('orbit.listening') ?? localStorage.getItem('bark.listening');
+    if (!stored) return [];
+    const parsed = JSON.parse(stored);
+    return Array.isArray(parsed) ? parsed.filter((name) => typeof name === 'string') : [];
+  } catch {
+    return [];
+  }
+};
+const listening = new Set(loadListening());
 const toBrowser = (message) => console.debug(`gpui-cef:message:${JSON.stringify(message)}`);
-const seen = new Set();
+const SEEN_TTL_MS = 35 * 60 * 1000;
+const SEEN_MAX = 1024;
+const seen = new Map();
+const pruneSeen = (now) => {
+  for (const [id, at] of seen) {
+    if (now - at > SEEN_TTL_MS) {
+      seen.delete(id);
+    } else {
+      break;
+    }
+  }
+  while (seen.size >= SEEN_MAX) {
+    const oldest = seen.keys().next().value;
+    seen.delete(oldest);
+  }
+};
 
 channel.onmessage = ({ data }) => {
+  if (!data || typeof data !== 'object') return;
   if (data.kind === 'call') {
     channel.postMessage({ kind: 'ack', id: data.id });
     // A repeat of a call that crossed with its ack.
-    if (seen.has(data.id)) return;
-    seen.add(data.id);
+    const now = Date.now();
+    const prev = seen.get(data.id);
+    if (prev !== undefined && now - prev <= SEEN_TTL_MS) return;
+    if (prev !== undefined) seen.delete(data.id);
+    pruneSeen(now);
+    seen.set(data.id, now);
     toBrowser({ id: data.id, method: data.method, args: data.args });
   } else if (data.kind === 'listen' && !listening.has(data.name)) {
     listening.add(data.name);
-    localStorage.setItem('orbit.listening', JSON.stringify([...listening]));
+    try {
+      localStorage.setItem('orbit.listening', JSON.stringify([...listening]));
+    } catch {}
   }
 };
 

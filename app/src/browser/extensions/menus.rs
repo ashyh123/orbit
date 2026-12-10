@@ -1,6 +1,6 @@
 //! Extension items in the page's right-click menu, and keyboard shortcuts.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
 
 use gpui::{App, Context, Keystroke};
 use gpui_cef::{ContextTarget, MenuEntry, MAX_MENU_COMMAND};
@@ -21,30 +21,58 @@ const FIRST_COMMAND: u32 = 1000;
 
 thread_local! {
     /// Here rather than in the hub because a menu is built from a plain
-    /// function, on the main thread, while CEF waits.
-    static MENUS: RefCell<Menus> = RefCell::default();
-    /// What the numbers of the last menu shown stand for.
-    static SHOWN: RefCell<Vec<Choice>> = const { RefCell::new(Vec::new()) };
+    /// function, on the main thread, while CEF waits. Partitioned by profile
+    /// key so profiles do not see or wipe each other's items.
+    static MENUS: RefCell<HashMap<String, Menus>> = RefCell::new(HashMap::new());
+    /// Profile key of the window/space currently active for context menus.
+    static ACTIVE_PROFILE: RefCell<String> = const { RefCell::new(String::new()) };
+    /// What the numbers of the last menu shown stand for, and which profile
+    /// owned that menu.
+    static SHOWN: RefCell<(String, Vec<Choice>)> =
+        const { RefCell::new((String::new(), Vec::new())) };
 }
 
-pub(super) fn update_menus<T>(change: impl FnOnce(&mut Menus) -> T) -> T {
-    MENUS.with(|menus| change(&mut menus.borrow_mut()))
+pub(super) fn update_menus<T>(profile: &str, change: impl FnOnce(&mut Menus) -> T) -> T {
+    MENUS.with(|menus| change(menus.borrow_mut().entry(profile.to_string()).or_default()))
+}
+
+pub(super) fn set_active_menu_profile(profile: &str) {
+    ACTIVE_PROFILE.with(|active| {
+        let mut slot = active.borrow_mut();
+        if slot.as_str() != profile {
+            *slot = profile.to_string();
+        }
+    });
+}
+
+fn context_menu_items_for(profile: &str, target: &ContextTarget) -> Vec<MenuEntry> {
+    let (entries, choices) = MENUS.with(|menus| {
+        let menus = menus.borrow();
+        match menus.get(profile) {
+            Some(profile_menus) => profile_menus.build(target, FIRST_COMMAND, MAX_MENU_COMMAND),
+            None => (Vec::new(), Vec::new()),
+        }
+    });
+    SHOWN.with(|shown| *shown.borrow_mut() = (profile.to_string(), choices));
+    entries
 }
 
 /// The rows extensions add to a right-click menu.
 pub(in crate::browser) fn context_menu_items(target: &ContextTarget) -> Vec<MenuEntry> {
-    let (entries, choices) = MENUS.with(|menus| {
-        menus
-            .borrow()
-            .build(target, FIRST_COMMAND, MAX_MENU_COMMAND)
-    });
-    SHOWN.with(|shown| *shown.borrow_mut() = choices);
-    entries
+    let profile = ACTIVE_PROFILE.with(|active| active.borrow().clone());
+    context_menu_items_for(&profile, target)
 }
 
-fn shown(command: u32) -> Option<Choice> {
+fn shown(command: u32) -> Option<(String, Choice)> {
     let index = command.checked_sub(FIRST_COMMAND)? as usize;
-    SHOWN.with(|shown| shown.borrow().get(index).cloned())
+    SHOWN.with(|shown| {
+        let shown = shown.borrow();
+        shown
+            .1
+            .get(index)
+            .cloned()
+            .map(|choice| (shown.0.clone(), choice))
+    })
 }
 
 /// Which manifest shortcuts take effect. The browser's own always win, then
@@ -83,9 +111,24 @@ impl Hub {
     /// keys for itself, so they are also reserved from pages, which hand
     /// them to this: see `refresh_shortcuts`.
     pub(super) fn listen_for_shortcuts(&mut self, cx: &mut Context<Self>) {
-        let hub = cx.weak_entity();
-        let interceptor = cx.intercept_keystrokes(move |event, _, cx| {
-            let Some(hub) = hub.upgrade() else { return };
+        let interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            let hub = if let Some(browser) = window.root::<BrowserWindow>().flatten() {
+                let browser = browser.read(cx);
+                if browser.is_private() || browser.is_agent() {
+                    return;
+                }
+                browser.space_hub(cx)
+            } else {
+                let window_id = window.window_handle().window_id();
+                super::all_hubs(cx).into_iter().find(|hub| {
+                    let hub = hub.read(cx);
+                    hub.popup
+                        .as_ref()
+                        .is_some_and(|p| p.window.window_id() == window_id)
+                        || hub.owns_page_window(window_id)
+                })
+            };
+            let Some(hub) = hub else { return };
             let found = hub
                 .read(cx)
                 .shortcuts
@@ -110,11 +153,24 @@ impl Hub {
             .iter()
             .map(|extension| (extension.id.as_str(), extension.info.commands.as_slice()));
         self.shortcuts = free_shortcuts(extensions, crate::actions::is_browser_shortcut);
-        let keys: Vec<String> = self
+        let self_id = cx.entity_id();
+        let mut keys: Vec<String> = self
             .shortcuts
             .iter()
             .filter_map(|(_, _, command)| command.keystroke.clone())
             .collect();
+        for other in super::all_hubs(cx) {
+            if other.entity_id() == self_id {
+                continue;
+            }
+            for (_, _, command) in &other.read(cx).shortcuts {
+                if let Some(key) = &command.keystroke {
+                    if !keys.contains(key) {
+                        keys.push(key.clone());
+                    }
+                }
+            }
+        }
         if let Some(engine) = cx.try_global::<crate::Engine>() {
             engine.0.reserve_shortcuts(&keys);
         }
@@ -138,7 +194,7 @@ impl Hub {
     }
 
     fn on_menu_chosen(&mut self, choice: Choice, target: &ContextTarget, cx: &mut App) {
-        let Some(info) = update_menus(|menus| menus.choose(&choice, target)) else {
+        let Some(info) = update_menus(&self.key, |menus| menus.choose(&choice, target)) else {
             return;
         };
         self.grant_active_tab(&choice.extension, cx);
@@ -156,10 +212,10 @@ impl BrowserWindow {
         target: &ContextTarget,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(choice) = shown(command) else {
+        let Some((profile, choice)) = shown(command) else {
             return false;
         };
-        if let Some(hub) = self.space_hub(cx) {
+        if let Some(hub) = super::hub_for_key(&profile, cx).or_else(|| self.space_hub(cx)) {
             let target = target.clone();
             // After this update: the hub reaches back into this window.
             cx.defer(move |cx| {
@@ -218,9 +274,76 @@ mod tests {
     #[test]
     fn a_number_from_a_menu_finds_its_item_or_nothing() {
         SHOWN.with(|shown| {
-            *shown.borrow_mut() = Vec::new();
+            *shown.borrow_mut() = (String::new(), Vec::new());
         });
         assert_eq!(shown(FIRST_COMMAND), None);
         assert_eq!(shown(5), None);
+    }
+
+    #[test]
+    fn menus_are_partitioned_by_profile() {
+        let profile_a = "test-menu-profile-a";
+        let profile_b = "test-menu-profile-b";
+        let target = ContextTarget {
+            page_url: "https://example.com/".into(),
+            ..Default::default()
+        };
+
+        update_menus(profile_a, |menus| {
+            menus
+                .create(
+                    "ext-shared",
+                    "Shared",
+                    &json!({ "id": "a1", "title": "Profile A Item", "contexts": ["page"] }),
+                )
+                .unwrap();
+        });
+        update_menus(profile_b, |menus| {
+            menus
+                .create(
+                    "ext-shared",
+                    "Shared",
+                    &json!({ "id": "b1", "title": "Profile B Item", "contexts": ["page"] }),
+                )
+                .unwrap();
+        });
+
+        let a_items = context_menu_items_for(profile_a, &target);
+        assert_eq!(
+            a_items,
+            vec![MenuEntry::Item {
+                command: FIRST_COMMAND,
+                label: "Profile A Item".into(),
+                enabled: true,
+            }]
+        );
+        let b_items = context_menu_items_for(profile_b, &target);
+        assert_eq!(
+            b_items,
+            vec![MenuEntry::Item {
+                command: FIRST_COMMAND,
+                label: "Profile B Item".into(),
+                enabled: true,
+            }]
+        );
+
+        set_active_menu_profile(profile_a);
+        let active_items = context_menu_items(&target);
+        assert_eq!(active_items, a_items);
+        let (shown_profile, shown_choice) = shown(FIRST_COMMAND).unwrap();
+        assert_eq!(shown_profile, profile_a);
+        assert_eq!(shown_choice.extension, "ext-shared");
+
+        // Removing the extension in Profile A must not wipe Profile B's items.
+        update_menus(profile_a, |menus| menus.remove_all("ext-shared"));
+        assert!(context_menu_items_for(profile_a, &target).is_empty());
+        assert_eq!(context_menu_items_for(profile_b, &target), b_items);
+
+        // Clean up thread-local state.
+        update_menus(profile_b, |menus| menus.remove_all("ext-shared"));
+        set_active_menu_profile("");
+        SHOWN.with(|shown| {
+            *shown.borrow_mut() = (String::new(), Vec::new());
+        });
     }
 }

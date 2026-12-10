@@ -20,7 +20,7 @@ use std::{
 };
 
 use gpui_cef::{CookieSpec, SameSite};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use super::history::DatabaseCopy;
@@ -198,10 +198,26 @@ fn map_samesite(raw: i64) -> SameSite {
     }
 }
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let found = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|name| name.eq_ignore_ascii_case(column));
+    found
+}
+
 fn read_cookie_db<R>(
     db_path: Option<PathBuf>,
     label: &str,
-    sql: &str,
+    table: &str,
+    partition_col: &str,
+    base_sql: &str,
     map_row: fn(&rusqlite::Row<'_>) -> rusqlite::Result<R>,
     mut to_spec: impl FnMut(&Connection, R, i64) -> Option<CookieSpec>,
 ) -> Result<CookieReadOutcome, String> {
@@ -210,13 +226,28 @@ fn read_cookie_db<R>(
     };
     let copy = DatabaseCopy::of(&db_path, &std::env::temp_dir())
         .map_err(|e| format!("could not copy {label} cookies database: {e}"))?;
-    let conn = Connection::open_with_flags(copy.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+    // Open the isolated temp copy read-write so SQLite can create `-shm` and
+    // replay an uncheckpointed `-wal` log; the source browser's DB is untouched.
+    let conn = Connection::open(copy.path())
         .map_err(|e| format!("could not open {label} cookies database: {e}"))?;
+    let mut outcome = CookieReadOutcome::default();
+    let sql = if table_has_column(&conn, table, partition_col) {
+        let partitioned: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE coalesce({partition_col}, '') != ''"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        outcome.skipped += usize::try_from(partitioned.max(0)).unwrap_or(0);
+        format!("{base_sql} WHERE coalesce({partition_col}, '') = ''")
+    } else {
+        base_sql.to_string()
+    };
     let mut stmt = conn
-        .prepare(sql)
+        .prepare(&sql)
         .map_err(|e| format!("could not read {label} cookies table: {e}"))?;
     let now = now_unix_secs();
-    let mut outcome = CookieReadOutcome::default();
     let rows = stmt
         .query_map([], map_row)
         .map_err(|e| format!("could not query {label} cookies: {e}"))?;
@@ -238,6 +269,8 @@ pub fn read_chromium_cookies(
     read_cookie_db(
         chromium_db_path(profile_dir),
         "Chromium",
+        "cookies",
+        "top_frame_site_key",
         "SELECT host_key, name, value, encrypted_value, path, expires_utc,
                 is_secure, is_httponly, samesite
          FROM cookies",
@@ -299,6 +332,8 @@ pub fn read_firefox_cookies(profile_dir: &Path) -> Result<CookieReadOutcome, Str
     read_cookie_db(
         firefox_db_path(profile_dir),
         "Firefox",
+        "moz_cookies",
+        "originAttributes",
         "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite
          FROM moz_cookies",
         |row| {
@@ -762,6 +797,200 @@ mod tests {
         assert_eq!(outcome.cookies[0].path, "/");
         assert_eq!(outcome.cookies[0].value, "plain_val");
         assert_eq!(outcome.cookies[0].same_site, SameSite::Unspecified);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reads_firefox_wal_mode_cookies_with_uncheckpointed_frames() {
+        let dir = temp_dir("firefox-wal");
+        let db = dir.join("cookies.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        let future = now_unix_secs() + 7200;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE moz_cookies (
+                originAttributes TEXT NOT NULL DEFAULT '',
+                host TEXT,
+                name TEXT,
+                value TEXT,
+                path TEXT,
+                expiry INTEGER,
+                isSecure INTEGER,
+                isHttpOnly INTEGER,
+                sameSite INTEGER
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO moz_cookies VALUES ('', '.wal.example', 'sid', 'from_wal', '/', ?1, 1, 1, 1)",
+            rusqlite::params![future],
+        )
+        .unwrap();
+        // Hold the database locked while WAL frames remain uncheckpointed, as a running browser does.
+        conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        let wal = dir.join("cookies.sqlite-wal");
+        assert!(wal.is_file());
+        assert!(fs::metadata(&wal).unwrap().len() > 0);
+        let before = (fs::read(&db).unwrap(), fs::read(&wal).unwrap());
+
+        let outcome = read_firefox_cookies(&dir).unwrap();
+        assert_eq!(outcome.skipped, 0);
+        assert_eq!(outcome.cookies.len(), 1);
+        assert_eq!(outcome.cookies[0].url, "https://wal.example/");
+        assert_eq!(outcome.cookies[0].value, "from_wal");
+
+        let after = (fs::read(&db).unwrap(), fs::read(&wal).unwrap());
+        assert_eq!(before, after);
+
+        conn.execute_batch("ROLLBACK;").unwrap();
+        drop(conn);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_chromium_wal_mode_cookies_with_uncheckpointed_frames() {
+        let dir = temp_dir("chromium-wal");
+        let network = dir.join("Network");
+        fs::create_dir_all(&network).unwrap();
+        let db = network.join("Cookies");
+        let conn = Connection::open(&db).unwrap();
+        let key = derive_chromium_key(b"wal-chrome-secret").unwrap();
+        let future_utc = (now_unix_secs() + 3600 + CHROMIUM_EPOCH_SECS) * 1_000_000;
+        let enc = encrypt_v10(&key, ".wal.example", "wal_tok", 24);
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);
+             INSERT INTO meta VALUES ('version', '24');
+             CREATE TABLE cookies (
+                top_frame_site_key TEXT NOT NULL DEFAULT '',
+                host_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value TEXT NOT NULL,
+                encrypted_value BLOB NOT NULL,
+                path TEXT NOT NULL,
+                expires_utc INTEGER NOT NULL,
+                is_secure INTEGER NOT NULL,
+                is_httponly INTEGER NOT NULL,
+                samesite INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cookies VALUES ('', '.wal.example', 'session', '', ?1, '/', ?2, 1, 1, 1)",
+            rusqlite::params![enc, future_utc],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        let wal = network.join("Cookies-wal");
+        assert!(wal.is_file());
+        assert!(fs::metadata(&wal).unwrap().len() > 0);
+
+        let outcome = read_chromium_cookies(&dir, &key).unwrap();
+        assert_eq!(outcome.skipped, 0);
+        assert_eq!(outcome.cookies.len(), 1);
+        assert_eq!(outcome.cookies[0].value, "wal_tok");
+
+        conn.execute_batch("ROLLBACK;").unwrap();
+        drop(conn);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn firefox_filters_container_and_partitioned_origin_attributes() {
+        let dir = temp_dir("firefox-origin-attrs");
+        let db = dir.join("cookies.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        let future = now_unix_secs() + 7200;
+        conn.execute_batch(
+            "CREATE TABLE moz_cookies (
+                originAttributes TEXT NOT NULL DEFAULT '',
+                host TEXT,
+                name TEXT,
+                value TEXT,
+                path TEXT,
+                expiry INTEGER,
+                isSecure INTEGER,
+                isHttpOnly INTEGER,
+                sameSite INTEGER
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO moz_cookies VALUES ('', '.example.com', 'sid', 'default_val', '/', ?1, 1, 1, 1)",
+            rusqlite::params![future],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO moz_cookies VALUES ('^userContextId=1', '.example.com', 'sid', 'container_val', '/', ?1, 1, 1, 1)",
+            rusqlite::params![future],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO moz_cookies VALUES ('^partitionKey=(https,top.example)', '.example.com', 'sid', 'partitioned_val', '/', ?1, 1, 1, 1)",
+            rusqlite::params![future],
+        )
+        .unwrap();
+        drop(conn);
+
+        let outcome = read_firefox_cookies(&dir).unwrap();
+        assert_eq!(outcome.skipped, 2);
+        assert_eq!(outcome.cookies.len(), 1);
+        assert_eq!(outcome.cookies[0].value, "default_val");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn chromium_filters_chips_partitioned_cookies() {
+        let dir = temp_dir("chromium-chips");
+        let network = dir.join("Network");
+        fs::create_dir_all(&network).unwrap();
+        let db = network.join("Cookies");
+        let conn = Connection::open(&db).unwrap();
+        let key = derive_chromium_key(b"chips-secret").unwrap();
+        let future_utc = (now_unix_secs() + 3600 + CHROMIUM_EPOCH_SECS) * 1_000_000;
+        let enc_first_party = encrypt_v10(&key, ".example.com", "first_party", 24);
+        let enc_chips = encrypt_v10(&key, ".example.com", "chips_embedded", 24);
+        conn.execute_batch(
+            "CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);
+             INSERT INTO meta VALUES ('version', '24');
+             CREATE TABLE cookies (
+                top_frame_site_key TEXT NOT NULL DEFAULT '',
+                host_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value TEXT NOT NULL,
+                encrypted_value BLOB NOT NULL,
+                path TEXT NOT NULL,
+                expires_utc INTEGER NOT NULL,
+                is_secure INTEGER NOT NULL,
+                is_httponly INTEGER NOT NULL,
+                samesite INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cookies VALUES ('', '.example.com', 'sid', '', ?1, '/', ?2, 1, 1, 1)",
+            rusqlite::params![enc_first_party, future_utc],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cookies VALUES ('https://embedder.example', '.example.com', 'sid', '', ?1, '/', ?2, 1, 1, 0)",
+            rusqlite::params![enc_chips, future_utc],
+        )
+        .unwrap();
+        drop(conn);
+
+        let outcome = read_chromium_cookies(&dir, &key).unwrap();
+        assert_eq!(outcome.skipped, 1);
+        assert_eq!(outcome.cookies.len(), 1);
+        assert_eq!(outcome.cookies[0].value, "first_party");
 
         fs::remove_dir_all(&dir).ok();
     }

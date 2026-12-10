@@ -58,6 +58,12 @@ const AGENTS_FOLDER: &str = "agents-profile";
 /// Internal prefix for temporary cloned profiles created by `AgentProfileMode::CloneSpace`.
 pub(super) const AGENT_CLONE_PREFIX: &str = "\u{0}agent-clone-";
 
+/// Whether `name` is an internal profile (such as `AGENTS` or `CloneSpace`)
+/// that must never appear in user profile lists.
+pub(super) fn is_internal(name: &str) -> bool {
+    name.starts_with('\u{0}')
+}
+
 /// Whether `name` is an internal temporary profile created for `CloneSpace`.
 pub(super) fn is_agent_clone(name: &str) -> bool {
     name.starts_with(AGENT_CLONE_PREFIX)
@@ -499,7 +505,7 @@ impl BrowserWindow {
         let favorites = favorites.filter_map(|tab| tab.profile.clone());
         let mut known: Vec<String> = Vec::new();
         for name in spaces.chain(favorites) {
-            if name.starts_with('\u{0}') {
+            if is_internal(&name) {
                 continue;
             }
             if !known.iter().any(|other| same(Some(other), Some(&name))) {
@@ -527,8 +533,13 @@ impl BrowserWindow {
         for tab in &mut tabs {
             self.change_tab_profile(tab, profile.clone(), cx);
         }
+        let mut favorites = std::mem::take(&mut self.spaces[self.current].favorites);
+        for tab in &mut favorites {
+            self.change_tab_profile(tab, profile.clone(), cx);
+        }
         let space = &mut self.spaces[self.current];
         space.tabs = tabs;
+        space.favorites = favorites;
         space.profile = profile;
         self.save_spaces(cx);
         self.check_extensions_reach(window, cx);
@@ -783,5 +794,18 @@ mod tests {
             &AgentProfileMode::Persistent,
             Some(&clone_name)
         ));
+    }
+
+    #[test]
+    fn internal_profiles_include_agents_and_clone_only() {
+        let clone_name = new_clone_profile_name(7);
+        assert!(is_internal(AGENTS));
+        assert!(is_internal(&clone_name));
+        assert!(!is_agent_clone(AGENTS));
+        assert!(is_agent_clone(&clone_name));
+        assert!(!is_internal("Work"));
+        assert!(!is_internal("agents"));
+        assert!(!same(Some(&clone_name), None));
+        assert_eq!(for_page("https://example.com/", None), None);
     }
 }

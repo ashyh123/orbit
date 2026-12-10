@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use gpui::Context;
+use gpui::{AsyncApp, Context, WeakEntity};
 
 use super::{Hub, Offer};
 use crate::extensions::{self, Info, Staged};
@@ -38,6 +38,33 @@ fn check_note(updating: usize, failed: usize) -> String {
                 )
             },
         ),
+    }
+}
+
+/// Resets [`Hub::checking_updates`] if the async check task is cancelled or
+/// exits abnormally before [`Hub::finish_check`] runs.
+struct UpdateCheckGuard {
+    hub: WeakEntity<Hub>,
+    cx: AsyncApp,
+    disarmed: bool,
+}
+
+impl UpdateCheckGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for UpdateCheckGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.hub.update(&mut self.cx, |this, cx| {
+                if this.checking_updates {
+                    this.checking_updates = false;
+                    this.send_manage_state(cx);
+                }
+            });
+        }
     }
 }
 
@@ -94,6 +121,11 @@ impl Hub {
         self.update_note = None;
         self.send_manage_state(cx);
         cx.spawn(async move |this, cx| {
+            let mut guard = UpdateCheckGuard {
+                hub: this.clone(),
+                cx: cx.clone(),
+                disarmed: false,
+            };
             let fetched = cx
                 .background_executor()
                 .spawn(async move {
@@ -112,6 +144,7 @@ impl Hub {
                     Ok::<_, String>((staged, failed))
                 })
                 .await;
+            guard.disarm();
             this.update(cx, |this, cx| this.finish_check(fetched, by_hand, cx))
                 .ok();
         })
@@ -158,9 +191,10 @@ impl Hub {
             return;
         };
         let gained = extensions::new_abilities(&installed, &update.info);
+        let any_enabled = extensions::members(&installed.dir).values().any(|&on| on);
         if gained.is_empty() {
             self.apply_update(update, cx);
-        } else if self.offer.is_none() && installed.enabled {
+        } else if self.offer.is_none() && any_enabled {
             self.offer = Some(Offer::Update {
                 item: update,
                 gained,
@@ -168,6 +202,31 @@ impl Hub {
             cx.notify();
         } else {
             extensions::discard(&update);
+        }
+    }
+
+    /// Refreshes cached extension metadata in this hub after an update installed
+    /// on disk by the main hub.
+    fn refresh_updated_info(&mut self, id: Option<&str>, info: &Info, cx: &mut Context<Self>) {
+        let local_info = self.as_here(info.clone());
+        let mut changed = false;
+        if let Some(ext) = self.extensions.iter_mut().find(|e| e.info.dir == info.dir) {
+            ext.info = local_info.clone();
+            changed = true;
+        }
+        if let Some(disabled) = self.disabled.iter_mut().find(|d| d.info.dir == info.dir) {
+            disabled.info = local_info;
+            if disabled.id.is_none() {
+                disabled.id = id.map(str::to_string);
+            }
+            changed = true;
+        }
+        if changed {
+            self.extensions
+                .sort_by_key(|extension| extension.info.name.to_lowercase());
+            self.refresh_shortcuts(cx);
+            self.send_manage_state(cx);
+            cx.notify();
         }
     }
 
@@ -180,7 +239,8 @@ impl Hub {
                 .background_executor()
                 .spawn(async move {
                     let info = extensions::install_update(&update)?;
-                    let id = if info.enabled {
+                    let any_enabled = extensions::members(&info.dir).values().any(|&on| on);
+                    let id = if any_enabled {
                         Some(gpui_cef::extensions::load(&info.dir)?)
                     } else {
                         None
@@ -190,16 +250,49 @@ impl Hub {
                 .await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok((Some(id), info)) => {
-                        this.forget_pages_of(&id, cx);
-                        this.add(id, info, cx);
-                    }
-                    // Not on in the main profile. Spaces that have it run
-                    // the new version from their next launch.
-                    Ok((None, info)) => {
-                        let had = this.disabled.iter().position(|d| d.info.dir == info.dir);
-                        if let Some(had) = had {
-                            this.disabled[had].info = info;
+                    Ok((id, info)) => {
+                        let on_in_main = extensions::state_in(&info.dir, &this.key) == Some(true);
+                        match &id {
+                            Some(id) if on_in_main => {
+                                this.forget_pages_of(id, cx);
+                                this.add(id.clone(), this.as_here(info.clone()), cx);
+                            }
+                            Some(id) => {
+                                this.set_enabled_in_chromium(id, false, cx);
+                                let local_info = this.as_here(info.clone());
+                                if let Some(had) =
+                                    this.disabled.iter_mut().find(|d| d.info.dir == info.dir)
+                                {
+                                    had.info = local_info;
+                                    if had.id.is_none() {
+                                        had.id = Some(id.clone());
+                                    }
+                                }
+                            }
+                            // Off everywhere. Spaces that have it run the new
+                            // version from when it is next turned on.
+                            None => {
+                                let local_info = this.as_here(info.clone());
+                                if let Some(had) =
+                                    this.disabled.iter_mut().find(|d| d.info.dir == info.dir)
+                                {
+                                    had.info = local_info;
+                                }
+                            }
+                        }
+                        let self_id = cx.entity_id();
+                        let others: Vec<_> = super::all_hubs(cx)
+                            .into_iter()
+                            .filter(|hub| hub.entity_id() != self_id)
+                            .collect();
+                        if !others.is_empty() {
+                            cx.defer(move |cx| {
+                                for hub in others {
+                                    hub.update(cx, |hub, cx| {
+                                        hub.refresh_updated_info(id.as_deref(), &info, cx);
+                                    });
+                                }
+                            });
                         }
                     }
                     Err(error) => log::error!("could not apply an update: {error}"),

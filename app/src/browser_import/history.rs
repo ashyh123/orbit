@@ -56,8 +56,10 @@ fn store_path() -> Option<PathBuf> {
 
 fn open_store(path: &Path) -> rusqlite::Result<Connection> {
     let store = Connection::open(path)?;
+    store.busy_timeout(Duration::from_secs(5))?;
     store.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pages (
+        "PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS pages (
             id INTEGER PRIMARY KEY,
             profile TEXT NOT NULL,
             url TEXT NOT NULL,
@@ -98,13 +100,20 @@ impl DatabaseCopy {
         let dir = folder.join(format!(".import-history-{}-{number}", std::process::id()));
         fs::create_dir_all(&dir)?;
         let copy = Self { dir, name };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&copy.dir, fs::Permissions::from_mode(0o700))?;
+        }
         fs::copy(database, copy.path())?;
         for extra in ["-journal", "-wal"] {
             let mut extra_name = copy.name.clone();
             extra_name.push(extra);
             let file = database.with_file_name(&extra_name);
-            if file.is_file() {
-                fs::copy(file, copy.dir.join(extra_name))?;
+            if let Err(err) = fs::copy(&file, copy.dir.join(&extra_name)) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err);
+                }
             }
         }
         Ok(copy)
@@ -127,11 +136,11 @@ impl Drop for DatabaseCopy {
 fn copy_chromium(transaction: &Connection, profile: &str) -> rusqlite::Result<usize> {
     transaction.execute(
         "INSERT INTO pages (profile, url, title, visit_count, typed_count, last_visit)
-         SELECT ?1, url, title, visit_count, typed_count, last_visit_time / 1000 - ?2
+         SELECT ?1, url, coalesce(title, ''), visit_count, typed_count, last_visit_time / 1000 - ?2
          FROM other.urls
          WHERE hidden = 0 AND (url LIKE 'https://%' OR url LIKE 'http://%')
          ON CONFLICT (profile, url) DO UPDATE SET
-            title = excluded.title,
+            title = CASE WHEN excluded.title != '' THEN excluded.title ELSE pages.title END,
             visit_count = max(visit_count, excluded.visit_count),
             typed_count = max(typed_count, excluded.typed_count),
             last_visit = max(last_visit, excluded.last_visit)",
@@ -308,6 +317,7 @@ pub(super) fn search_in(
     limit: usize,
 ) -> rusqlite::Result<Vec<Page>> {
     let store = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    store.busy_timeout(Duration::from_secs(5))?;
     let needle = like_escape(query);
     // Addresses that start with what was typed first, then the most typed
     // and most visited. With nothing typed, the most recent.
@@ -727,5 +737,85 @@ mod tests {
         let urls: Vec<_> = found.iter().map(|page| page.url.as_str()).collect();
         assert_eq!(urls, ["https://new.example/", "https://old.example/"]);
         assert_eq!(found[1].visits, 90);
+    }
+
+    #[test]
+    fn null_chromium_title_imports_and_preserves_existing_title() {
+        let scratch = Scratch::new("null-title");
+        let source = scratch.browser_profile(
+            "Default",
+            &format!(
+                "INSERT INTO urls VALUES
+                    (1, 'https://null.example/', NULL, 1, 0, {JAN_2021}, 0),
+                    (2, 'https://titled.example/', 'Good Title', 2, 1, {JAN_2021}, 0);
+                 INSERT INTO visits VALUES
+                    (1, 1, {JAN_2021}, 0, 805306368),
+                    (2, 2, {JAN_2021}, 0, 805306368);"
+            ),
+        );
+        let outcome = import_into(std::slice::from_ref(&source), &scratch.store());
+        assert_eq!(outcome.visits, 2);
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+
+        let null_page = search_in(&scratch.store(), "main", "null.example", 5).unwrap();
+        assert_eq!(null_page.len(), 1);
+        assert_eq!(null_page[0].title, "");
+
+        // Re-importing with NULL or empty title must keep the non-empty existing title.
+        let history = Connection::open(source.dir.join("History")).unwrap();
+        history
+            .execute_batch("UPDATE urls SET title = NULL WHERE id = 2;")
+            .unwrap();
+        drop(history);
+        let second = import_into(std::slice::from_ref(&source), &scratch.store());
+        assert!(second.failed.is_empty(), "{:?}", second.failed);
+        let titled = search_in(&scratch.store(), "main", "titled.example", 5).unwrap();
+        assert_eq!(titled[0].title, "Good Title");
+
+        let history = Connection::open(source.dir.join("History")).unwrap();
+        history
+            .execute_batch("UPDATE urls SET title = '' WHERE id = 2;")
+            .unwrap();
+        drop(history);
+        let third = import_into(&[source], &scratch.store());
+        assert!(third.failed.is_empty(), "{:?}", third.failed);
+        let titled = search_in(&scratch.store(), "main", "titled.example", 5).unwrap();
+        assert_eq!(titled[0].title, "Good Title");
+    }
+
+    #[test]
+    fn open_store_enables_wal_mode_and_allows_concurrent_search() {
+        let scratch = Scratch::new("wal-store");
+        let path = scratch.store();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let store = open_store(&path).unwrap();
+        let mode: String = store
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        store
+            .execute(
+                "INSERT INTO pages VALUES (1, 'main', 'https://wal.example/', 'WAL', 1, 0, 100)",
+                [],
+            )
+            .unwrap();
+        let found = search_in(&path, "main", "wal", 5).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "WAL");
+    }
+
+    #[test]
+    fn database_copy_sets_private_dir_permissions_and_handles_missing_sidecars() {
+        let scratch = Scratch::new("copy-perms");
+        let db = scratch.0.join("sample.sqlite");
+        fs::write(&db, b"sqlite-placeholder").unwrap();
+        let copy = DatabaseCopy::of(&db, &scratch.0).unwrap();
+        assert!(copy.path().is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&copy.dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
     }
 }

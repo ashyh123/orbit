@@ -316,6 +316,19 @@ fn profile_mode_in_place(
         && (*wanted != AgentProfileMode::Persistent || default_profile == Some(profiles::AGENTS))
 }
 
+fn is_clone_profile(profile: Option<&str>) -> bool {
+    profile.is_some_and(profiles::is_agent_clone)
+}
+
+/// Whether a space or any of its surviving tabs/favorites still points at a
+/// temporary `CloneSpace` profile that must be migrated off before cleanup.
+fn has_agent_clone_profile<'a>(
+    space_profile: Option<&'a str>,
+    tab_profiles: impl IntoIterator<Item = Option<&'a str>>,
+) -> bool {
+    is_clone_profile(space_profile) || tab_profiles.into_iter().any(is_clone_profile)
+}
+
 impl SpaceControl {
     pub(super) fn is_delegated_to_user(&self) -> bool {
         self.mark.state == AgentState::TakenOver
@@ -1110,12 +1123,32 @@ impl BrowserWindow {
             };
         }
 
-        if self.spaces[idx]
-            .profile
-            .as_deref()
-            .is_some_and(profiles::is_agent_clone)
-        {
-            self.spaces[idx].profile = None;
+        if has_agent_clone_profile(
+            self.spaces[idx].profile.as_deref(),
+            self.spaces[idx]
+                .tabs
+                .iter()
+                .chain(&self.spaces[idx].favorites)
+                .map(|tab| tab.profile.as_deref()),
+        ) {
+            if is_clone_profile(self.spaces[idx].profile.as_deref()) {
+                self.spaces[idx].profile = None;
+            }
+            let mut tabs = std::mem::take(&mut self.spaces[idx].tabs);
+            for tab in &mut tabs {
+                if is_clone_profile(tab.profile.as_deref()) {
+                    self.change_tab_profile(tab, None, cx);
+                }
+            }
+            let mut favorites = std::mem::take(&mut self.spaces[idx].favorites);
+            for tab in &mut favorites {
+                if is_clone_profile(tab.profile.as_deref()) {
+                    self.change_tab_profile(tab, None, cx);
+                }
+            }
+            let space = &mut self.spaces[idx];
+            space.tabs = tabs;
+            space.favorites = favorites;
         }
         if created_for_task {
             if let Some(custom_name) = deliver
@@ -3577,5 +3610,17 @@ mod tests {
         let idle = super::super::idle::IdleTabs::default();
         assert!(idle.spare_agent_tab.is_none());
         assert!(idle.spare_warm_task.is_none());
+    }
+
+    #[test]
+    fn has_agent_clone_profile_detects_space_or_tab_clone_profiles() {
+        let clone = profiles::new_clone_profile_name(12);
+        assert!(has_agent_clone_profile(Some(&clone), [None, Some("Work")]));
+        assert!(has_agent_clone_profile(None, [Some("Work"), Some(&clone)]));
+        assert!(!has_agent_clone_profile(
+            Some(profiles::AGENTS),
+            [None, Some("Work"), Some(profiles::AGENTS)]
+        ));
+        assert!(!has_agent_clone_profile(None, [None, Some("Work")]));
     }
 }

@@ -500,16 +500,15 @@ impl BrowserWindow {
                 .chain(&space.tabs)
                 .any(|tab| tab.id == id)
         };
-        let layout_kind = self.links.splits.layout_kind();
+        let layout_kind = self.links.splits.layout_kind_for(space.id);
         let multi = layout_kind.slots() >= 3;
+        let space_extra = self.links.splits.extra_panes_for(space.id);
         let pairs = self.links.splits.pairs().iter();
         pairs
             .filter(|pair| here(pair.left) && here(pair.right))
             .filter_map(|pair| {
                 let extra: Vec<TabRef> = if multi {
-                    self.links
-                        .splits
-                        .extra_panes()
+                    space_extra
                         .iter()
                         .copied()
                         .filter(|id| here(*id) && *id != pair.left && *id != pair.right)
@@ -518,7 +517,7 @@ impl BrowserWindow {
                 } else {
                     Vec::new()
                 };
-                let layout = multi.then(|| layout_kind.as_str().to_string());
+                let layout = (multi && !extra.is_empty()).then(|| layout_kind.as_str().to_string());
                 Some(SavedSplit {
                     left: self.tab_ref(pair.left)?,
                     right: self.tab_ref(pair.right)?,
@@ -590,6 +589,7 @@ impl BrowserWindow {
                 self.spaces[space].tabs.push(restored);
                 self.recent.push(id);
             }
+            let space_id = self.spaces[space].id;
             for split in &list.splits {
                 let left = self.find_restored(&split.left, space, first_today);
                 let right = self.find_restored(&split.right, space, first_today);
@@ -608,7 +608,9 @@ impl BrowserWindow {
                                 .filter_map(|tab| self.find_restored(tab, space, first_today))
                                 .filter(|id| *id != left && *id != right)
                                 .collect();
-                            self.links.splits.restore_layout(kind, extra);
+                            if !extra.is_empty() {
+                                self.links.splits.restore_layout_for(space_id, kind, extra);
+                            }
                         }
                     }
                 }

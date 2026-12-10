@@ -64,6 +64,14 @@ struct WindowFullscreen {
     reached: bool,
 }
 
+/// What to do with the native window when a page leaves fullscreen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaveAction {
+    None,
+    ToggleNow,
+    ToggleAfter(Duration),
+}
+
 impl WindowFullscreen {
     fn new(already: bool) -> Self {
         Self {
@@ -96,6 +104,24 @@ impl WindowFullscreen {
     fn owed_back(&self, fullscreen: bool) -> bool {
         !self.already && fullscreen
     }
+
+    /// What to do with the native window when the page leaves fullscreen after
+    /// `elapsed`: while inside macOS's enter-fullscreen transition window,
+    /// always wait for the transition to settle regardless of `fullscreen`,
+    /// because `window.is_fullscreen()` can still report `false` mid-animation.
+    fn leave_action(&self, fullscreen: bool, elapsed: Duration) -> LeaveAction {
+        if self.already {
+            return LeaveAction::None;
+        }
+        if let Some(wait) = WINDOW_TRANSITION.checked_sub(elapsed) {
+            return LeaveAction::ToggleAfter(wait);
+        }
+        if self.owed_back(fullscreen) {
+            LeaveAction::ToggleNow
+        } else {
+            LeaveAction::None
+        }
+    }
 }
 
 impl BrowserWindow {
@@ -117,7 +143,10 @@ impl BrowserWindow {
             }
             return;
         }
-        if holder.is_some() {
+        if let Some(current_holder) = holder {
+            if current_holder != tab_id {
+                self.exit_page_fullscreen(tab_id, cx);
+            }
             return;
         }
         // Only the page showing can have the window.
@@ -206,21 +235,23 @@ impl BrowserWindow {
         let Some(state) = self.links.fullscreen.take() else {
             return;
         };
-        if state.window.owed_back(window.is_fullscreen()) {
-            match WINDOW_TRANSITION.checked_sub(state.since.elapsed()) {
-                None => window.toggle_fullscreen(),
-                Some(wait) => cx
-                    .spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(wait).await;
-                        this.update_in(cx, |this, window, _| {
-                            if !this.is_page_fullscreen() && window.is_fullscreen() {
-                                window.toggle_fullscreen();
-                            }
-                        })
-                        .ok();
+        match state
+            .window
+            .leave_action(window.is_fullscreen(), state.since.elapsed())
+        {
+            LeaveAction::None => {}
+            LeaveAction::ToggleNow => window.toggle_fullscreen(),
+            LeaveAction::ToggleAfter(wait) => cx
+                .spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update_in(cx, |this, window, _| {
+                        if !this.is_page_fullscreen() && window.is_fullscreen() {
+                            window.toggle_fullscreen();
+                        }
                     })
-                    .detach(),
-            }
+                    .ok();
+                })
+                .detach(),
         }
         cx.notify();
     }
@@ -244,6 +275,15 @@ impl BrowserWindow {
         }
         // Not from inside rendering: CEF may run the message loop.
         cx.defer_in(window, move |this, window, cx| {
+            let still_stale = this
+                .links
+                .fullscreen
+                .as_ref()
+                .is_some_and(|state| state.tab == tab)
+                && this.active != Some(tab);
+            if !still_stale {
+                return;
+            }
             this.exit_page_fullscreen(tab, cx);
             this.leave_page_fullscreen(window, cx);
         });
@@ -326,5 +366,35 @@ mod tests {
         let mut at_deadline = WindowFullscreen::new(false);
         assert!(!at_deadline.left_or_timed_out(true, ENTER_TIMEOUT));
         assert!(!at_deadline.left_or_timed_out(true, ENTER_TIMEOUT + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn leaving_during_enter_transition_schedules_timer_even_before_native_fullscreen() {
+        let entered = WindowFullscreen::new(false);
+        let early = Duration::from_millis(200);
+        let expected_wait = WINDOW_TRANSITION - early;
+        assert_eq!(
+            entered.leave_action(false, early),
+            LeaveAction::ToggleAfter(expected_wait)
+        );
+        assert_eq!(
+            entered.leave_action(true, early),
+            LeaveAction::ToggleAfter(expected_wait)
+        );
+        assert_eq!(
+            entered.leave_action(true, WINDOW_TRANSITION + Duration::from_millis(1)),
+            LeaveAction::ToggleNow
+        );
+        assert_eq!(
+            entered.leave_action(false, WINDOW_TRANSITION + Duration::from_millis(1)),
+            LeaveAction::None
+        );
+
+        let already = WindowFullscreen::new(true);
+        assert_eq!(already.leave_action(false, early), LeaveAction::None);
+        assert_eq!(
+            already.leave_action(true, WINDOW_TRANSITION + Duration::from_millis(1)),
+            LeaveAction::None
+        );
     }
 }

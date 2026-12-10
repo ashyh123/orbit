@@ -43,12 +43,35 @@ struct Added {
     folders: Vec<(u64, u64)>,
 }
 
-/// Whether an import from another browser is under way: see `run_import`.
+/// Whether an import from another browser is under way: see `run_import` and `run_safari_import`.
 static IMPORTING: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard for [`IMPORTING`] so the lock is always released when the import
+/// task completes, is cancelled/dropped, or unwinds.
+struct ImportGuard {
+    flag: &'static AtomicBool,
+}
+
+impl ImportGuard {
+    fn acquire() -> Option<Self> {
+        Self::acquire_flag(&IMPORTING)
+    }
+
+    fn acquire_flag(flag: &'static AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then_some(Self { flag })
+    }
+}
+
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
 
 impl Space {
     fn existing(&self) -> ExistingSpace {
         ExistingSpace {
+            id: self.id,
             name: self.name.clone(),
             profile: self.profile.clone(),
             pins: self
@@ -191,10 +214,13 @@ impl BrowserWindow {
     /// Adds a plan to the spaces, in memory, and notes what it added.
     fn apply_import(&mut self, plan: &Plan) -> Added {
         let mut added = Added::default();
-        let shown = self.current;
+        let shown_id = self.spaces.get(self.current).map(|space| space.id);
         let presets = theme_presets();
         for space in &plan.spaces {
-            let index = match space.target {
+            let existing_index = space
+                .target
+                .and_then(|id| self.spaces.iter().position(|s| s.id == id));
+            let index = match existing_index {
                 Some(index) => index,
                 None => {
                     let theme = presets
@@ -214,13 +240,15 @@ impl BrowserWindow {
             self.current = index;
             let space_id = self.spaces[index].id;
             let mut ids = Vec::new();
-            let folder_id = |ids: &[u64], folder: FolderRef| match folder {
-                FolderRef::Existing(id) => id,
-                FolderRef::New(at) => ids[at],
+            let folder_id = |folders: &[Folder], ids: &[u64], folder: FolderRef| match folder {
+                FolderRef::Existing(id) => folders.iter().any(|f| f.id == id).then_some(id),
+                FolderRef::New(at) => ids.get(at).copied(),
             };
             for folder in &space.folders {
                 let id = self.next_folder_id();
-                let parent = folder.parent.map(|parent| folder_id(&ids, parent));
+                let parent = folder
+                    .parent
+                    .and_then(|parent| folder_id(&self.spaces[index].folders, &ids, parent));
                 ids.push(id);
                 self.spaces[index].folders.push(Folder {
                     id,
@@ -233,13 +261,18 @@ impl BrowserWindow {
             for pin in &space.pins {
                 let id = self.add_tab(pin.url.clone(), pin.title.clone(), "world", true);
                 added.tabs.push(id);
+                let resolved_folder = pin
+                    .folder
+                    .and_then(|folder| folder_id(&self.spaces[index].folders, &ids, folder));
                 if let Some(tab) = self.tab_mut(id) {
-                    tab.folder = pin.folder.map(|folder| folder_id(&ids, folder));
+                    tab.folder = resolved_folder;
                 }
             }
             self.settle_pins();
         }
-        self.current = shown;
+        self.current = shown_id
+            .and_then(|id| self.spaces.iter().position(|space| space.id == id))
+            .unwrap_or_else(|| self.current.min(self.spaces.len().saturating_sub(1)));
         for favorite in &plan.favorites {
             let id = self.next_tab_id();
             let home = self.favorite_home(favorite.profile.as_deref());
@@ -254,9 +287,12 @@ impl BrowserWindow {
 
     /// Takes an import back out, to the state it found.
     fn undo_import(&mut self, added: Added) {
+        let shown_id = self.spaces.get(self.current).map(|space| space.id);
         self.spaces
             .retain(|space| !added.spaces.contains(&space.id));
-        self.current = self.current.min(self.spaces.len().saturating_sub(1));
+        self.current = shown_id
+            .and_then(|id| self.spaces.iter().position(|space| space.id == id))
+            .unwrap_or_else(|| self.current.min(self.spaces.len().saturating_sub(1)));
         for space in &mut self.spaces {
             space.tabs.retain(|tab| !added.tabs.contains(&tab.id));
             space.favorites.retain(|tab| !added.tabs.contains(&tab.id));
@@ -329,7 +365,7 @@ impl BrowserWindow {
         done.created_space_id = added.spaces.first().copied();
         cx.notify();
         done.bookmarks = plan.pins();
-        done.spaces = plan.new_spaces();
+        done.spaces = added.spaces.len().max(plan.new_spaces());
         done.warnings.append(&mut plan.warnings);
         Ok(())
     }
@@ -358,18 +394,17 @@ impl BrowserWindow {
         if let Some(why) = self.refuses_import() {
             return Task::ready(Err(why.into()));
         }
-        if IMPORTING.swap(true, Ordering::SeqCst) {
+        let Some(guard) = ImportGuard::acquire() else {
             return Task::ready(Err(crate::i18n::t(
                 "已有导入任务正在进行中。",
                 "An import is already under way.",
             )
             .into()));
-        }
+        };
         let task = self.import_chosen(choice, target_page, cx);
         cx.spawn(async move |_, _| {
-            let result = task.await;
-            IMPORTING.store(false, Ordering::SeqCst);
-            result
+            let _guard = guard;
+            task.await
         })
     }
 
@@ -934,8 +969,16 @@ impl BrowserWindow {
         if let Some(why) = self.refuses_import() {
             return Task::ready(Err(why.into()));
         }
+        let Some(guard) = ImportGuard::acquire() else {
+            return Task::ready(Err(crate::i18n::t(
+                "已有导入任务正在进行中。",
+                "An import is already under way.",
+            )
+            .into()));
+        };
         let saves_passwords = gpui_cef::saves_passwords();
         cx.spawn(async move |this, cx| {
+            let _guard = guard;
             let export = cx
                 .background_executor()
                 .spawn(async move { safari::read_export(&zip, saves_passwords) })
@@ -994,5 +1037,34 @@ impl BrowserWindow {
             reply["passwords"] = 0.into();
             Ok(reply)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_guard_prevents_reentry_and_releases_on_drop_and_unwind() {
+        static TEST_IMPORTING: AtomicBool = AtomicBool::new(false);
+
+        let guard = ImportGuard::acquire_flag(&TEST_IMPORTING).expect("first acquire succeeds");
+        assert!(TEST_IMPORTING.load(Ordering::SeqCst));
+        assert!(ImportGuard::acquire_flag(&TEST_IMPORTING).is_none());
+
+        drop(guard);
+        assert!(!TEST_IMPORTING.load(Ordering::SeqCst));
+
+        // Unwinding (or dropping a cancelled async task) must also release the flag.
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = ImportGuard::acquire_flag(&TEST_IMPORTING).expect("re-acquire succeeds");
+            assert!(TEST_IMPORTING.load(Ordering::SeqCst));
+            panic!("simulated import failure");
+        });
+        assert!(panicked.is_err());
+        assert!(!TEST_IMPORTING.load(Ordering::SeqCst));
+
+        let final_guard = ImportGuard::acquire_flag(&TEST_IMPORTING);
+        assert!(final_guard.is_some());
     }
 }

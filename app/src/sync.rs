@@ -45,6 +45,21 @@ fn clipped(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
+/// Rejects internal (`\0`-prefixed) or control-character profile names from an
+/// import, trims surrounding whitespace, and clamps length to `MAX_NAME`.
+fn sanitize_profile(profile: Option<String>) -> Option<String> {
+    let raw = profile?;
+    if raw.starts_with('\0') || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = clipped(trimmed, MAX_NAME);
+    Some(bounded.trim_end().to_string())
+}
+
 /// Only pins that go to the web, and only so many of them.
 fn usable(pins: Vec<SavedPin>) -> Vec<SavedPin> {
     pins.into_iter()
@@ -56,6 +71,7 @@ fn usable(pins: Vec<SavedPin>) -> Vec<SavedPin> {
         .map(|pin| SavedPin {
             title: clipped(&pin.title, MAX_TITLE),
             name: pin.name.map(|name| clipped(&name, MAX_TITLE)),
+            profile: sanitize_profile(pin.profile),
             ..pin
         })
         .collect()
@@ -91,6 +107,7 @@ pub fn parse(text: &str, here: &Settings) -> Result<Imported, String> {
             icon: clipped(&space.icon, MAX_NAME),
             pins: usable(space.pins),
             favorites: usable(space.favorites),
+            profile: sanitize_profile(space.profile),
             ..space
         })
         .collect();
@@ -220,5 +237,77 @@ mod tests {
         let imported = parse(&file, &Settings::default()).unwrap();
         assert_eq!(imported.spaces.len(), MAX_SPACES);
         assert_eq!(imported.spaces[0].name.len(), MAX_NAME);
+    }
+
+    #[test]
+    fn internal_and_control_char_profiles_are_rejected() {
+        let long_profile = "p".repeat(MAX_NAME * 2);
+        let file = json!({
+            "orbit_export": 1,
+            "spaces": [
+                {
+                    "name": "Agents Spoof",
+                    "profile": "\u{0000}agents",
+                    "pinned_tabs": [
+                        { "url": "https://a.example/", "profile": "\u{0000}agents" },
+                        { "url": "https://b.example/", "profile": "\u{0000}agent-clone-1-2-3" },
+                        { "url": "https://c.example/", "profile": "Work\nInjected" },
+                        { "url": "https://d.example/", "profile": "  Client Work  " },
+                    ],
+                    "favorites": [
+                        { "url": "https://e.example/", "profile": "\u{0000}agents" },
+                        { "url": "https://f.example/", "profile": "Bad\u{007f}Del" },
+                        { "url": "https://g.example/", "profile": "   " },
+                        { "url": "https://h.example/", "profile": long_profile },
+                    ],
+                },
+                {
+                    "name": "Clone Spoof",
+                    "profile": "\u{0000}agent-clone-42-1-1",
+                },
+                {
+                    "name": "Control Space",
+                    "profile": "Work\tTab",
+                },
+                {
+                    "name": "Normal Space",
+                    "profile": "  Personal  ",
+                },
+                {
+                    "name": "Long Profile Space",
+                    "profile": "q".repeat(MAX_NAME * 2),
+                },
+            ],
+            "favorites": [
+                { "url": "https://top1.example/", "profile": "\u{0000}agents" },
+                { "url": "https://top2.example/", "profile": "Evil\r\nName" },
+                { "url": "https://top3.example/", "profile": "  Shared  " },
+            ],
+        })
+        .to_string();
+
+        let imported = parse(&file, &Settings::default()).unwrap();
+        assert_eq!(imported.spaces[0].profile, None);
+        assert_eq!(imported.spaces[0].pins[0].profile, None);
+        assert_eq!(imported.spaces[0].pins[1].profile, None);
+        assert_eq!(imported.spaces[0].pins[2].profile, None);
+        assert_eq!(
+            imported.spaces[0].pins[3].profile.as_deref(),
+            Some("Client Work")
+        );
+        assert_eq!(imported.spaces[0].favorites[0].profile, None);
+        assert_eq!(imported.spaces[0].favorites[1].profile, None);
+        assert_eq!(imported.spaces[0].favorites[2].profile, None);
+        assert_eq!(
+            imported.spaces[0].favorites[3].profile,
+            Some("p".repeat(MAX_NAME))
+        );
+        assert_eq!(imported.spaces[1].profile, None);
+        assert_eq!(imported.spaces[2].profile, None);
+        assert_eq!(imported.spaces[3].profile.as_deref(), Some("Personal"));
+        assert_eq!(imported.spaces[4].profile, Some("q".repeat(MAX_NAME)));
+        assert_eq!(imported.favorites[0].profile, None);
+        assert_eq!(imported.favorites[1].profile, None);
+        assert_eq!(imported.favorites[2].profile.as_deref(), Some("Shared"));
     }
 }

@@ -63,9 +63,7 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dragged = self.dragging_tab;
-        self.end_tab_drag(cx);
-        let Some(id) = dragged else {
+        let Some(id) = self.dragging_tab.take() else {
             return;
         };
         // Resting on another tab's row it splits with that tab, and over
@@ -73,11 +71,16 @@ impl BrowserWindow {
         // does it leave for a window of its own: a tab that missed its
         // mark by a little stays where it was.
         if self.drop_tab_on_row(window, cx) || self.drop_tab_on_page(id, window, cx) {
+            self.save_spaces(cx);
+            cx.notify();
             return;
         }
         if leaves_window(at, window.viewport_size()) {
+            self.restore_origin_before_tear_off(id, cx);
             self.tear_off(id, at, window, cx);
         }
+        self.save_spaces(cx);
+        cx.notify();
     }
 
     /// Moves a tab into a little window of its own, its page and all, the
@@ -97,6 +100,12 @@ impl BrowserWindow {
         if !can_tear_off(self.tabs()[index].pinned, count) {
             return;
         }
+        if self.links.splits.has_tab(id) {
+            self.remove_from_split(id, Some(window), cx);
+        }
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
         let tab = self.tabs_mut().remove(index);
         let carried = self.carry_tab(&tab, window, cx);
         self.links.splits.leave(id);
