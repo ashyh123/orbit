@@ -97,9 +97,10 @@ and can be toggled off in Settings).
     Space and non-closing `release` detach;
   - `hand_off` (blocking or `non_blocking: true`) and `wait_for_control` for
     login, 2FA, and CAPTCHA flows.
-  - Space hibernation (`app/src/browser/idle.rs`): a Space no window shows,
-    whose newest tab has gone unused for **Settings › Tabs › Put a Space to
-    sleep after** (`space_sleep_minutes`, 5/10/15/30/60, default 10, `null` =
+  - Space hibernation (`app/src/browser/idle.rs`): an agent's Space (the
+    person's own Spaces never sleep as a whole) that no window shows,
+    whose newest tab has gone unused for **Settings › Tabs › Put an agent's
+    Space to sleep after** (`space_sleep_minutes`, 5/10/15/30/60, default 10, `null` =
     off), and whose agent is gone (`Finished`) or connected but without a
     tool call for 5 minutes, has its loaded tabs put to sleep. A Space the
     person has taken over, or with a call under way, stays awake, as does any

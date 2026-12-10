@@ -25,7 +25,9 @@ const TODAY_ARCHIVE_CHOICES: &[u64] = &[12, 24, 24 * 7, 24 * 30];
 const DEFAULT_TODAY_ARCHIVE: u64 = 12;
 /// How long a tab may sit idle before it sleeps, in minutes.
 const TAB_SLEEP_CHOICES: &[u64] = &[15, 30, 60, 120, 360];
-const DEFAULT_TAB_SLEEP: u64 = 30;
+/// Long enough that a tab someone comes back to within a working session is
+/// still loaded; memory pressure unloads sooner when it has to.
+const DEFAULT_TAB_SLEEP: u64 = 120;
 /// How long a Space may go unused, with no agent at work in it, before all
 /// its tabs sleep, in minutes.
 const SPACE_SLEEP_CHOICES: &[u64] = &[5, 10, 15, 30, 60];
@@ -66,7 +68,7 @@ pub struct Settings {
     pub today_archive_hours: Option<u64>,
     /// Minutes until an idle tab sleeps. `None` keeps them awake.
     pub tab_sleep_minutes: Option<u64>,
-    /// Minutes until every tab of a Space nobody is in sleeps (see
+    /// Minutes until every tab of an agent's Space nobody is in sleeps (see
     /// `crate::browser::idle`). `None` leaves it to `tab_sleep_minutes`.
     pub space_sleep_minutes: Option<u64>,
     /// Whether a video being watched floats when its tab is left.

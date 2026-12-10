@@ -18,14 +18,23 @@
 //! Memory pressure asks the same way at `Warning`. Only `Critical` unloads
 //! without asking, as the system is about to start killing processes.
 //!
-//! A whole Space goes cold once nobody is in it: no window shows it, none of
-//! its tabs has been looked at for `space_sleep_minutes`, and no agent is at
-//! work in it (none, one that has disconnected, or one quiet for
-//! `AGENT_QUIET`; a Space the person has taken over is in use). Then every
-//! loaded tab of it is put to sleep the same careful way, without waiting out
-//! each tab's own timer. A page an agent call is acting on, or whose
-//! DevTools session holds what a reload would lose (interception or blocking
-//! rules, a file chooser or dialog waiting), stays awake.
+//! Unloading costs the person every time it was not needed: a reload, and
+//! whatever the page held. Keeping a page loaded costs nothing while memory
+//! is plentiful. So outside memory pressure a page is only unloaded once it
+//! has gone unused for `tab_sleep_minutes`; how many are loaded does not
+//! matter until macOS says memory is short (`on_memory_pressure`). Until then
+//! background tabs are only frozen, which keeps the page as it was.
+//!
+//! An agent's Space goes cold once nobody is in it: no window shows it, none
+//! of its tabs has been looked at for `space_sleep_minutes`, and its agent
+//! has disconnected or gone quiet for `AGENT_QUIET` (a Space the person has
+//! taken over is in use). Then every loaded tab of it is put to sleep the
+//! same careful way, without waiting out each tab's own timer. The person's
+//! own Spaces never go cold as a whole: their background tabs freeze, and
+//! sleep on the per-tab timer like any other. A page an agent call is acting
+//! on, or whose DevTools session holds what a reload would lose
+//! (interception or blocking rules, a file chooser or dialog waiting), stays
+//! awake.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -40,20 +49,15 @@ use crate::{notifications::Permission, page_channel::origin_of, session::unix_no
 
 /// How often a window looks over its tabs.
 const TICK: Duration = Duration::from_secs(30);
-/// How many Today tabs stay loaded however recently the rest were used. Each
-/// loaded page holds its own process and memory, and few people come back to
-/// more than this many tabs at once, so the least recently used beyond it
-/// sleep early, with the same care as any other. Pinned tabs and favorites
-/// are the apps people keep open for their messages, so only the time limit
-/// puts them to sleep, and not even that once their site may notify.
-const MOST_AWAKE: usize = 6;
 /// How long a background tab in the active Space waits before freezing.
 const TAB_FREEZE_DELAY: Duration = Duration::from_secs(120);
 /// How long a background tab in another Space waits before freezing.
 const SPACE_FREEZE_DELAY: Duration = Duration::from_secs(30);
 /// How often a notifying background tab purges JS memory without unloading.
 const NOTIFY_PURGE_INTERVAL: Duration = Duration::from_secs(15 * 60);
-/// Maximum Today tabs kept loaded under `Warning` memory pressure.
+/// How many Today tabs stay loaded under `Warning` memory pressure; the least
+/// recently used beyond it are asked to sleep. Pinned tabs and favorites are the
+/// apps people keep open for their messages, so they are left out.
 const WARN_PRESSURE_CAP: usize = 3;
 /// How long an agent still connected must go without a call before its
 /// Space may go cold: long enough for it to think between steps.
@@ -249,7 +253,8 @@ fn to_freeze(tabs: &[TabUse], tab_limit: Duration, space_limit: Duration, now: u
         .collect()
 }
 
-/// The loaded Today tabs past `cap` most recently used, which may sleep early.
+/// The loaded Today tabs past `cap` most recently used, which sleep early
+/// under memory pressure.
 /// Tabs in use count among the most recent, as they are. Pinned tabs and
 /// favorites neither count nor sleep early, and nor do tabs that show
 /// notifications, which never sleep.
@@ -267,11 +272,6 @@ fn over_the_cap_with_limit(tabs: &[TabUse], cap: usize) -> Vec<u64> {
         .collect()
 }
 
-/// The loaded Today tabs past `MOST_AWAKE` most recently used.
-fn over_the_cap(tabs: &[TabUse]) -> Vec<u64> {
-    over_the_cap_with_limit(tabs, MOST_AWAKE)
-}
-
 impl BrowserWindow {
     /// Starts looking over this window's tabs, for as long as it is open.
     pub(super) fn watch_idle_tabs(cx: &mut Context<Self>) {
@@ -284,8 +284,8 @@ impl BrowserWindow {
         .detach();
     }
 
-    /// The tabs of the person's own Spaces, for the per-tab timer, the cap
-    /// and the archive. Agent Spaces only sleep as a whole, once cold.
+    /// The tabs of the person's own Spaces, for the per-tab timer, the
+    /// pressure cap and the archive. Agent Spaces only sleep as a whole, once cold.
     fn tab_uses(&self, cx: &Context<Self>) -> Vec<TabUse> {
         let window_id = self.browser_window_id(cx);
         self.spaces
@@ -385,9 +385,10 @@ impl BrowserWindow {
         }
     }
 
-    /// The loaded tabs of every cold Space that may sleep now.
+    /// The loaded tabs of every cold agent Space that may sleep now.
     fn cold_space_tabs(&self, limit: Option<Duration>, now: u64, cx: &Context<Self>) -> Vec<u64> {
         (0..self.spaces.len())
+            .filter(|&index| self.spaces[index].is_agent_controlled())
             .filter(|&index| is_cold(&self.space_use(index, cx), limit, now))
             .flat_map(|index| {
                 let space = &self.spaces[index];
@@ -494,7 +495,6 @@ impl BrowserWindow {
         let mut sleepy = Vec::new();
         if let Some(limit) = settings.tab_sleep_minutes.map(minutes) {
             sleepy = to_sleep(&uses, limit, now);
-            sleepy.extend(over_the_cap(&uses));
         }
         sleepy.extend(self.cold_space_tabs(settings.space_sleep_minutes.map(minutes), now, cx));
         let mut seen = HashSet::new();
@@ -705,6 +705,11 @@ mod tests {
 
     const HOUR: Duration = Duration::from_secs(3600);
     const NOW: u64 = 1_800_000_000;
+    const CAP: usize = 6;
+
+    fn over_the_cap(tabs: &[TabUse]) -> Vec<u64> {
+        over_the_cap_with_limit(tabs, CAP)
+    }
 
     /// A loaded Today tab in the background of the active Space, last used `hours` ago.
     fn tab(id: u64, hours: u64) -> TabUse {
@@ -951,7 +956,7 @@ mod tests {
     #[test]
     fn tabs_that_show_notifications_are_left_out_of_the_cap() {
         let mut tabs: Vec<TabUse> = (0..9).map(|id| tab(id, id)).collect();
-        for notifying in &mut tabs[MOST_AWAKE..] {
+        for notifying in &mut tabs[CAP..] {
             notifying.notifies = true;
         }
         assert!(over_the_cap(&tabs).is_empty());
@@ -997,7 +1002,7 @@ mod tests {
     fn past_the_cap_the_least_recently_used_sleep_early() {
         let tabs: Vec<TabUse> = (0..9).map(|id| tab(id, id)).collect();
         assert_eq!(over_the_cap(&tabs), [6, 7, 8]);
-        assert!(over_the_cap(&tabs[..MOST_AWAKE]).is_empty());
+        assert!(over_the_cap(&tabs[..CAP]).is_empty());
     }
 
     #[test]
@@ -1010,7 +1015,7 @@ mod tests {
     #[test]
     fn pinned_tabs_are_left_out_of_the_cap() {
         let mut tabs: Vec<TabUse> = (0..9).map(|id| tab(id, id)).collect();
-        for pinned in &mut tabs[MOST_AWAKE..] {
+        for pinned in &mut tabs[CAP..] {
             pinned.pinned = true;
         }
         assert!(over_the_cap(&tabs).is_empty());

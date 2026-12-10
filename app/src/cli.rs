@@ -142,6 +142,7 @@ fn immediate_reply_with_verify(request: &Request, verify_enabled: bool) -> Optio
         | "dev_verify_toggle_overview"
         | "dev_verify_toggle_hub"
         | "dev_verify_resume_handoff"
+        | "dev_verify_memory_pressure"
             if verify_enabled =>
         {
             None
@@ -179,6 +180,9 @@ fn handle_request(request: Request, replies: Replies, cx: &mut App) {
         }
         "dev_verify_resume_handoff" if dev_verify_enabled() => {
             send_reply(&replies, handle_dev_verify_resume_handoff(&request, cx))
+        }
+        "dev_verify_memory_pressure" if dev_verify_enabled() => {
+            send_reply(&replies, handle_dev_verify_memory_pressure(&request, cx))
         }
         _ => {}
     }
@@ -338,6 +342,37 @@ fn handle_dev_verify_toggle_hub(request: &Request, cx: &mut App) -> Reply {
         Ok(hub_open) => Reply::ok(request.id, json!({ "hub_open": hub_open })),
         Err(reply) => reply,
     }
+}
+
+/// Delivers a memory-pressure level to every browser window as macOS would,
+/// since raising real pressure needs root.
+fn handle_dev_verify_memory_pressure(request: &Request, cx: &mut App) -> Reply {
+    use crate::memory_pressure::Level;
+    let level = match request.params["level"].as_str() {
+        Some("warning") => Level::Warning,
+        Some("critical") => Level::Critical,
+        _ => {
+            return Reply::error(
+                request.id,
+                Error::new(
+                    code::BAD_REQUEST,
+                    "`level` must be \"warning\" or \"critical\".",
+                ),
+            );
+        }
+    };
+    let mut windows = 0usize;
+    for window in cx.windows() {
+        if let Some(handle) = window.downcast::<BrowserWindow>() {
+            if handle
+                .update(cx, |this, _, cx| this.on_memory_pressure(level, cx))
+                .is_ok()
+            {
+                windows += 1;
+            }
+        }
+    }
+    Reply::ok(request.id, json!({ "windows": windows }))
 }
 
 fn handle_dev_verify_resume_handoff(request: &Request, cx: &mut App) -> Reply {
@@ -760,6 +795,7 @@ mod tests {
             "dev_verify_toggle_overview",
             "dev_verify_toggle_hub",
             "dev_verify_resume_handoff",
+            "dev_verify_memory_pressure",
         ];
         for method in methods {
             let req = Request {
