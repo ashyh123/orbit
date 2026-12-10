@@ -119,6 +119,11 @@ fn byte_offset(text: &str, utf16: usize) -> usize {
     utf8_offset
 }
 
+/// `text` if nothing in it is still being composed.
+fn committed<'a>(text: &'a str, marked: Option<&Range<usize>>) -> Option<&'a str> {
+    marked.is_none().then_some(text)
+}
+
 /// Where in `text` an offset into its masked form falls.
 fn unmasked_offset(text: &str, masked: usize) -> usize {
     text.char_indices()
@@ -148,6 +153,13 @@ impl TextInput {
     /// Names the field for screen readers, when its placeholder does not.
     pub fn set_accessible_label(&mut self, label: impl Into<SharedString>) {
         self.accessible_label = Some(label.into());
+    }
+
+    /// Has the field take keys under `focus`, a handle its owner already
+    /// watches, in place of one of its own.
+    pub fn with_focus_handle(mut self, focus: FocusHandle) -> Self {
+        self.focus_handle = focus;
+        self
     }
 
     /// Makes this a password field.
@@ -185,6 +197,13 @@ impl TextInput {
 
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    /// The text, once it is settled: `None` while an input method is still
+    /// composing (pinyin not yet turned into characters), which is no query
+    /// to search or filter by.
+    pub fn committed_text(&self) -> Option<&str> {
+        committed(&self.content, self.marked_range.as_ref())
     }
 
     /// Replaces the text. With `select_all`, the next keystroke replaces it,
@@ -554,8 +573,12 @@ impl EntityInputHandler for TextInput {
             .map(|range| self.range_to_utf16(range))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.marked_range = None;
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // What was being composed is kept as typed: the text is now settled.
+        if self.marked_range.take().is_some() {
+            cx.emit(Changed);
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -1000,6 +1023,13 @@ mod tests {
         for offset in [0, 1, 3, text.len()] {
             assert_eq!(unmasked_offset(text, masked_offset(text, offset)), offset);
         }
+    }
+
+    #[test]
+    fn text_being_composed_is_not_yet_committed() {
+        // Pinyin "ni" typed after "a", still in the candidate window.
+        assert_eq!(committed("ani", Some(&(1..3))), None);
+        assert_eq!(committed("a你", None), Some("a你"));
     }
 
     #[test]

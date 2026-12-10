@@ -6,9 +6,9 @@
 //! from site to site. A pin's is kept with the pin, a Today tab's with the
 //! session.
 
-use gpui::{div, prelude::*, AnyElement, Context, KeyDownEvent, Role, SharedString, Window};
+use gpui::{div, prelude::*, AnyElement, Context, KeyDownEvent, SharedString, Window};
 
-use super::{BrowserWindow, EditOutcome, LineEdit, Tab};
+use super::{browser_field, BrowserWindow, FieldKey, Tab};
 use crate::i18n::t;
 
 /// How long a name can be. A row shows far less.
@@ -28,21 +28,18 @@ impl BrowserWindow {
             .tab_edit
             .as_ref()
             .filter(|(editing, _)| *editing == tab.id)
-            .map(|(_, edit)| edit);
+            .map(|(_, edit)| edit.clone());
         match edit {
             Some(edit) => div()
                 .id("tab-name")
-                .role(Role::TextInput)
-                .aria_label(t("标签页名称", "Tab name"))
-                .aria_value(SharedString::from(edit.text.clone()))
-                .track_focus(&self.tab_edit_focus)
                 .on_key_down(cx.listener(Self::on_tab_edit_key))
                 .on_mouse_down_out(
                     cx.listener(|this, _, window, cx| this.finish_tab_rename(true, window, cx)),
                 )
+                .flex()
                 .flex_1()
                 .min_w_0()
-                .child(Self::render_field_text(edit, t("标签页名称", "Tab name")))
+                .child(edit)
                 .into_any_element(),
             None => div()
                 .flex_1()
@@ -80,7 +77,14 @@ impl BrowserWindow {
         let Some(tab) = self.all_tabs().find(|tab| tab.id == id) else {
             return;
         };
-        self.tab_edit = Some((id, LineEdit::new(tab.label(cx), true)));
+        let name = browser_field(
+            t("标签页名称", "Tab name"),
+            tab.label(cx),
+            true,
+            &self.tab_edit_focus,
+            cx,
+        );
+        self.tab_edit = Some((id, name));
         window.focus(&self.tab_edit_focus, cx);
         cx.notify();
     }
@@ -92,7 +96,7 @@ impl BrowserWindow {
         };
         let title = self.all_tabs().find(|tab| tab.id == id);
         let title = title.map(|tab| tab.title(cx)).unwrap_or_default();
-        let name = name_from(&edit.text, &title);
+        let name = name_from(edit.read(cx).text(), &title);
         let mut pinned = false;
         if let Some(tab) = self.tab_mut(id).filter(|tab| keep && tab.name != name) {
             tab.name = name;
@@ -120,14 +124,10 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, edit)) = self.tab_edit.as_mut() else {
-            return;
-        };
-        match edit.handle_key(&event.keystroke) {
-            EditOutcome::Submit { .. } => self.finish_tab_rename(true, window, cx),
-            EditOutcome::Cancel => self.finish_tab_rename(false, window, cx),
-            EditOutcome::Edited => cx.notify(),
-            EditOutcome::Ignored => {}
+        match FieldKey::of(&event.keystroke) {
+            Some(FieldKey::Submit { .. }) => self.finish_tab_rename(true, window, cx),
+            Some(FieldKey::Cancel) => self.finish_tab_rename(false, window, cx),
+            None => {}
         }
     }
 }

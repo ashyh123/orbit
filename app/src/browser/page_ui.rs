@@ -622,7 +622,9 @@ impl BrowserWindow {
 
     /// The match count in the find bar, once there is something to count.
     pub(super) fn render_find_count(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.find.as_ref().filter(|find| !find.text.is_empty())?;
+        self.find
+            .as_ref()
+            .filter(|find| !find.input.read(cx).text().is_empty())?;
         let result = self.active_webview()?.read(cx).find_result();
         let text = find_count_text(result)?;
         Some(
