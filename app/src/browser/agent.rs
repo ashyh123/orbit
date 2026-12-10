@@ -276,7 +276,8 @@ pub(super) struct SpaceControl {
     /// In-memory CEF request context when `profile_mode == AgentProfileMode::Ephemeral`.
     pub(super) ephemeral_store: Option<gpui_cef::EphemeralStore>,
     /// Temporary profile directory on disk when `profile_mode == AgentProfileMode::CloneSpace(_)`.
-    /// Cleaned up automatically when `SpaceControl` is dropped.
+    /// Retired when `SpaceControl` is dropped: deleted once CEF has let go of
+    /// it (see [`profiles::retire_clone_folder`]).
     pub(super) temp_profile_dir: Option<PathBuf>,
     /// Default profile name restored when switching back from a bound user space.
     pub(super) default_profile: Option<String>,
@@ -288,15 +289,10 @@ pub(super) struct SpaceControl {
 
 impl Drop for SpaceControl {
     fn drop(&mut self) {
+        // Its tabs were moved off the clone profile or closed just before,
+        // and CEF closes their browsers after this returns.
         if let Some(dir) = self.temp_profile_dir.take() {
-            if let Err(err) = std::fs::remove_dir_all(&dir) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!(
-                        "failed to clean up temp agent profile {}: {err}",
-                        dir.display()
-                    );
-                }
-            }
+            profiles::retire_clone_folder(dir);
         }
     }
 }
@@ -379,6 +375,19 @@ fn has_agent_clone_profile<'a>(
     tab_profiles: impl IntoIterator<Item = Option<&'a str>>,
 ) -> bool {
     is_clone_profile(space_profile) || tab_profiles.into_iter().any(is_clone_profile)
+}
+
+/// Whether any tab still uses the clone profile `clone`.
+fn clone_profile_in_use<'a>(
+    clone: Option<&str>,
+    tab_profiles: impl IntoIterator<Item = Option<&'a str>>,
+) -> bool {
+    clone.is_some_and(|clone| {
+        is_clone_profile(Some(clone))
+            && tab_profiles
+                .into_iter()
+                .any(|profile| profiles::same(profile, Some(clone)))
+    })
 }
 
 impl SpaceControl {
@@ -980,9 +989,24 @@ impl BrowserWindow {
             .control
             .as_ref()
             .is_some_and(|c| c.bound_space.is_some());
+        // The old clone profile goes only once no tab of the space is on it;
+        // otherwise it is left for the sweep at the next launch.
+        let old_clone_in_use = self.spaces[idx].control.as_ref().is_some_and(|control| {
+            control.temp_profile_dir.is_some()
+                && clone_profile_in_use(
+                    control.default_profile.as_deref(),
+                    self.spaces[idx]
+                        .tabs
+                        .iter()
+                        .chain(&self.spaces[idx].favorites)
+                        .map(|tab| tab.profile.as_deref()),
+                )
+        });
         if let Some(control) = self.spaces[idx].control.as_mut() {
             if let Some(old_dir) = control.temp_profile_dir.take() {
-                std::fs::remove_dir_all(&old_dir).ok();
+                if !old_clone_in_use {
+                    profiles::retire_clone_folder(old_dir);
+                }
             }
             control.profile_mode = mode;
             control.ephemeral_store = ephemeral_store;
@@ -3702,7 +3726,7 @@ mod tests {
     }
 
     #[test]
-    fn space_control_drop_removes_temp_profile_dir() {
+    fn space_control_drop_leaves_clone_dir_for_cef_to_let_go() {
         let dir =
             std::env::temp_dir().join(format!("orbit-space-control-drop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3726,7 +3750,26 @@ mod tests {
             };
         }
 
-        assert!(!dir.exists());
+        // Retired, not pulled out from under a browser CEF is still closing:
+        // it goes after `CLONE_RETIRE_GRACE`, or at the next launch's sweep.
+        assert!(dir.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clone_profile_in_use_only_counts_tabs_on_that_clone() {
+        let clone = profiles::new_clone_profile_name(5);
+        let other = profiles::new_clone_profile_name(6);
+        assert!(clone_profile_in_use(
+            Some(&clone),
+            [None, Some(clone.as_str())]
+        ));
+        assert!(!clone_profile_in_use(
+            Some(&clone),
+            [None, Some(other.as_str()), Some("Work")]
+        ));
+        assert!(!clone_profile_in_use(Some("Work"), [Some("Work")]));
+        assert!(!clone_profile_in_use(None, [Some(clone.as_str())]));
     }
 
     #[test]

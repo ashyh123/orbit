@@ -77,6 +77,106 @@ pub(super) fn new_clone_profile_name(space_id: u64) -> String {
     format!("{AGENT_CLONE_PREFIX}{space_id}-{pid}-{seq}")
 }
 
+/// How long a retired clone folder is left before it is deleted. CEF closes a
+/// tab's browser, and lets go of its profile's files, after the tab is gone,
+/// so deleting at once can pull the folder out from under a page still
+/// writing to it, and leave half a profile recreated behind.
+const CLONE_RETIRE_GRACE: Duration = Duration::from_secs(10);
+/// The start of a clone profile's folder name: `agent-clone-{space}-{pid}-{seq}`
+/// (see [`new_clone_profile_name`] and [`folder_name`]).
+const CLONE_FOLDER_PREFIX: &str = "agent-clone-";
+
+/// Deletes a `CloneSpace` profile folder once CEF has had time to let go of
+/// it. A folder left behind, by a quit before the grace ran out or a crash, is
+/// swept at the next launch ([`sweep_orphan_clone_folders`]).
+pub(super) fn retire_clone_folder(dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("retire-clone-profile".into())
+        .spawn(move || {
+            std::thread::sleep(CLONE_RETIRE_GRACE);
+            remove_clone_folder(&dir);
+        });
+    if let Err(err) = spawned {
+        log::warn!("could not schedule clone profile cleanup: {err}");
+    }
+}
+
+fn remove_clone_folder(dir: &Path) {
+    if let Err(err) = fs::remove_dir_all(dir) {
+        if err.kind() != io::ErrorKind::NotFound {
+            log::warn!(
+                "failed to clean up temp agent profile {}: {err}",
+                dir.display()
+            );
+        }
+    }
+}
+
+/// The process that made a clone folder, from its name.
+fn clone_folder_owner(folder: &str) -> Option<u32> {
+    folder
+        .strip_prefix(CLONE_FOLDER_PREFIX)?
+        .split('-')
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// Deletes the clone folders under `root` whose process is gone, and returns
+/// how many. One whose owner cannot be read from its name is left alone, as is
+/// one of a running Sedna (this one or another), which may still have it open.
+fn sweep_clone_folders_in(root: &Path, is_alive: impl Fn(u32) -> bool) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(owner) = name.to_str().and_then(clone_folder_owner) else {
+            continue;
+        };
+        if is_alive(owner) || !entry.path().is_dir() {
+            continue;
+        }
+        remove_clone_folder(&entry.path());
+        removed += 1;
+    }
+    removed
+}
+
+/// Sweeps the clone folders a Sedna that has gone left behind.
+pub(crate) fn sweep_orphan_clone_folders() {
+    let Some(root) = crate::prefs::profile_dir() else {
+        return;
+    };
+    let me = std::process::id();
+    let removed = sweep_clone_folders_in(&root, |pid| pid == me || process_alive(pid));
+    if removed > 0 {
+        log::info!("removed {removed} leftover agent clone profile(s)");
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        // SAFETY: signal 0 sends nothing; it only asks whether the process is
+        // there. EPERM means it is, and belongs to someone else.
+        unsafe {
+            libc::kill(pid, 0) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // No check off Unix yet: leave every folder, never delete a live one.
+        let _ = pid;
+        true
+    }
+}
+
 /// A profile's folder name, from its name. It goes in a path, and the name may
 /// come from another browser's files, so anything but letters and digits goes.
 pub(super) fn folder_name(name: &str) -> String {
@@ -693,6 +793,30 @@ mod tests {
         let folder_a = folder_name(&a);
         assert!(folder_a.starts_with("agent-clone-42-"), "{folder_a}");
         assert_eq!(Path::new(&folder_a).components().count(), 1);
+    }
+
+    #[test]
+    fn sweep_removes_only_clone_folders_of_processes_that_are_gone() {
+        let root = std::env::temp_dir().join(format!(
+            "orbit-clone-sweep-{}-{}",
+            std::process::id(),
+            new_clone_profile_name(1).replace('\u{0}', "")
+        ));
+        let gone = root.join(folder_name(&format!("{AGENT_CLONE_PREFIX}3-111-1")));
+        let alive = root.join(folder_name(&format!("{AGENT_CLONE_PREFIX}4-222-1")));
+        let unreadable = root.join("agent-clone-junk");
+        let user = root.join("profile-work");
+        for dir in [&gone, &alive, &unreadable, &user] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        assert_eq!(clone_folder_owner("agent-clone-3-111-1"), Some(111));
+
+        let removed = sweep_clone_folders_in(&root, |pid| pid == 222);
+
+        assert_eq!(removed, 1);
+        assert!(!gone.exists());
+        assert!(alive.exists() && unreadable.exists() && user.exists());
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
