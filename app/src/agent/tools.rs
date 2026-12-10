@@ -190,13 +190,19 @@ fn next_task_id() -> String {
 }
 
 /// Runs `request`, one of the tools that takes a window, and answers it.
-pub fn start(connection: u64, request: Request, cx: &mut App) {
+pub fn start(
+    connection: u64,
+    request: Request,
+    slow_guard: Option<super::fast_router::SlowPendingGuard>,
+    cx: &mut App,
+) {
     let allowed = if request.method == "wait_for_control" {
         refuse_if_stopped_or_closed(connection, true, cx)
     } else {
         may_act(connection, cx).map(|_| ())
     };
     if let Err(stopped) = allowed {
+        drop(slow_guard);
         super::reply(connection, request.id, Err(stopped), cx);
         return;
     }
@@ -241,6 +247,7 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
             })
             .await;
         }
+        drop(slow_guard);
         cx.update(|cx| super::reply(connection, request.id, outcome, cx));
     })
     .detach();
@@ -529,6 +536,8 @@ fn reset_agent_workspace(
     let agents = cx.global_mut::<Agents>();
     if stop {
         agents.fast_router.set_stopped(connection, true);
+    } else {
+        agents.fast_router.set_paused(connection, false);
     }
     agents.fast_router.clear_tabs(connection);
     let agent = agents.agents.get_mut(&connection)?;
@@ -563,6 +572,7 @@ fn set_agent_workspace(
     cx: &mut App,
 ) {
     let agents = cx.global_mut::<Agents>();
+    agents.fast_router.set_paused(connection, false);
     agents.fast_router.clear_tabs(connection);
     if let Some(agent) = agents.agents.get_mut(&connection) {
         agent.window = Some(window);
@@ -899,6 +909,9 @@ fn workspace_or_new(
     });
     let window = crate::open_window(WindowStart::agent(name), cx)
         .ok_or_else(|| Error::new(code::FAILED, "Orbit could not open a window for you."))?;
+    window
+        .update(cx, |this, _, _| this.set_agent_connection(connection))
+        .ok();
     if !crate::settings::current().agents_quiet {
         window
             .update(cx, |_, window, cx| {
@@ -1621,11 +1634,21 @@ fn attach_space_for_connection(
                 cx,
             )
         })?;
-        window
+        let changed = window
             .update(cx, |this, window, cx| {
                 this.agent_enters(space_id, None, window, cx)
             })
             .map_err(|_| no_window())?;
+        cx.update(|cx| {
+            let agents = cx.global_mut::<Agents>();
+            agents.fast_router.clear_tabs(connection);
+            agents.fast_router.set_space_name(connection, None);
+            if changed {
+                if let Some(agent) = agents.agents.get_mut(&connection) {
+                    lock_refs(&agent.refs).clear();
+                }
+            }
+        });
         return Ok(SwitchOutcome::Agents { window, space_id });
     }
 
@@ -1676,7 +1699,11 @@ fn attach_space_for_connection(
                 }
                 cx.update(|cx| {
                     let agents = cx.global_mut::<Agents>();
+                    agents.fast_router.set_paused(connection, false);
                     agents.fast_router.clear_tabs(connection);
+                    agents
+                        .fast_router
+                        .set_space_name(connection, Some(space_name.clone()));
                     if let Some(agent) = agents.agents.get_mut(&connection) {
                         agent.window = Some(window);
                         agent.space_id = Some(space_id);
@@ -1723,11 +1750,23 @@ fn attach_space_for_connection(
             cx,
         )
     })?;
-    window
+    let changed = window
         .update(cx, |this, window, cx| {
             this.agent_enters(space_id, Some(&saved), window, cx)
         })
         .map_err(|_| no_window())?;
+    cx.update(|cx| {
+        let agents = cx.global_mut::<Agents>();
+        agents.fast_router.clear_tabs(connection);
+        agents
+            .fast_router
+            .set_space_name(connection, Some(saved.name.clone()));
+        if changed {
+            if let Some(agent) = agents.agents.get_mut(&connection) {
+                lock_refs(&agent.refs).clear();
+            }
+        }
+    });
     Ok(SwitchOutcome::UserSpace {
         window,
         window_space_id: space_id,
@@ -1912,39 +1951,47 @@ fn attach_or_create_persistent_task(
                 ));
             }
         }
-        let agent_name = cx
-            .global::<Agents>()
-            .agents
-            .get(&connection)
-            .and_then(|a| a.name.clone())
-            .unwrap_or_else(|| "An agent".to_string());
-        let reclaimed = task
+        let still_open = task
             .window
-            .update(cx, |this, _, cx| {
-                this.agent_reclaim_task_space(task.space_id, connection, agent_name, cx)
-            })
-            .unwrap_or(false);
-        if reclaimed {
-            let agents = cx.global_mut::<Agents>();
-            if let Some(t) = agents.tasks.get_mut(task_id) {
-                t.owner_connection = Some(connection);
-                t.state = TaskState::Active;
-                t.hand_off_reason = None;
+            .read(cx)
+            .ok()
+            .is_some_and(|w| w.has_controlled_space(task.space_id));
+        if still_open {
+            detach_current_workspace(connection, cx);
+            let agent_name = cx
+                .global::<Agents>()
+                .agents
+                .get(&connection)
+                .and_then(|a| a.name.clone())
+                .unwrap_or_else(|| "An agent".to_string());
+            let reclaimed = task
+                .window
+                .update(cx, |this, _, cx| {
+                    this.agent_reclaim_task_space(task.space_id, connection, agent_name, cx)
+                })
+                .unwrap_or(false);
+            if reclaimed {
+                let agents = cx.global_mut::<Agents>();
+                if let Some(t) = agents.tasks.get_mut(task_id) {
+                    t.owner_connection = Some(connection);
+                    t.state = TaskState::Active;
+                    t.hand_off_reason = None;
+                }
+                agents.fast_router.clear_tabs(connection);
+                if let Some(agent) = agents.agents.get_mut(&connection) {
+                    agent.window = Some(task.window);
+                    agent.space_id = Some(task.space_id);
+                    agent.claimed_user_space = false;
+                    agent.task_id = Some(task_id.to_string());
+                    lock_refs(&agent.refs).clear();
+                }
+                return Ok((task.window, Some(task.space_id)));
             }
-            let agents = cx.global_mut::<Agents>();
-            agents.fast_router.clear_tabs(connection);
-            if let Some(agent) = agents.agents.get_mut(&connection) {
-                agent.window = Some(task.window);
-                agent.space_id = Some(task.space_id);
-                agent.claimed_user_space = false;
-                agent.task_id = Some(task_id.to_string());
-                lock_refs(&agent.refs).clear();
-            }
-            return Ok((task.window, Some(task.space_id)));
         }
         cx.global_mut::<Agents>().tasks.remove(task_id);
     }
 
+    detach_current_workspace(connection, cx);
     let task_label = label.unwrap_or_else(|| task_id.to_string());
     let (window, space_id) = workspace_or_new(connection, Some(task_label.clone()), profile, cx)?;
     if let Some(sid) = space_id {
@@ -2119,6 +2166,7 @@ async fn open(
                     })
                     .ok();
             }
+            forget_refs(connection, tab, cx);
             return Err(error);
         }
     };
@@ -2366,6 +2414,21 @@ struct PageHandle {
     webview: Entity<Webview>,
 }
 
+/// Determines whether `page_of` should update `FastRouter::active_tab`.
+/// An explicit `tab` argument targeting a non-active tab must never silently
+/// overwrite `active_tab` for subsequent unnamed hot-path calls.
+fn fast_active_tab_update(
+    named: Option<u64>,
+    resolved_tab: u64,
+    space_active_tab: Option<u64>,
+) -> Option<u64> {
+    if named.is_none() || space_active_tab == Some(resolved_tab) {
+        Some(resolved_tab)
+    } else {
+        None
+    }
+}
+
 /// The tab a call is about and its page's DevTools target, once the page
 /// has one: a tab that was just opened, or was asleep, takes a moment.
 async fn page_of(
@@ -2381,8 +2444,10 @@ async fn page_of(
     for _ in 0..TARGET_TRIES {
         acting(connection, cancel, cx)?;
         let mut woke = None;
+        let mut space_active_tab = None;
         let found = window
             .update(cx, |this, window, cx| {
+                space_active_tab = this.agent_tab(space_id, None);
                 let tab = this.agent_tab(space_id, named)?;
                 woke = this.take_slept(tab).then_some(tab);
                 let page = this.agent_page_bg(space_id, tab, window, cx);
@@ -2427,7 +2492,11 @@ async fn page_of(
                             Arc::clone(&handle.bridge),
                         );
                     }
-                    agents.fast_router.set_active_tab(connection, handle.tab);
+                    if let Some(active) =
+                        fast_active_tab_update(named, handle.tab, space_active_tab)
+                    {
+                        agents.fast_router.set_active_tab(connection, active);
+                    }
                     if let Some(sid) = space_id {
                         let label = crate::browser::space_names(cx)
                             .into_iter()
@@ -4000,7 +4069,7 @@ async fn hover(
         params,
         cancel.as_ref(),
         true,
-        false,
+        true,
         cx,
         move |page, el| match el.ref_target.clone() {
             RefTarget::Renderer {
@@ -4466,10 +4535,15 @@ async fn screenshot(
                 page.screenshot_renderer_node(&bridge, &frame_id, node_id, frame_offset, &opts)
                     .map_err(trouble)
             }
-            Some(RefTarget::Cdp { node, .. }) => {
-                page.screenshot_with(Some(node), &opts).map_err(trouble)
-            }
-            None => page.screenshot_with(None, &opts).map_err(trouble),
+            Some(RefTarget::Cdp {
+                node,
+                child_session,
+            }) => page
+                .screenshot_with_session(child_session.as_deref(), Some(node), &opts)
+                .map_err(trouble),
+            None => page
+                .screenshot_with_session(None, None, &opts)
+                .map_err(trouble),
         }
     })
     .await;
@@ -4528,6 +4602,18 @@ async fn eval_js(
     .await
 }
 
+fn eval_trouble(err: Trouble, cancel: &AtomicBool) -> Error {
+    if cancel.load(Ordering::SeqCst) {
+        return cancelled_error();
+    }
+    if let Trouble::Failed(ref msg) = err {
+        if msg.eq_ignore_ascii_case("cancelled.") || msg.eq_ignore_ascii_case("cancelled") {
+            return cancelled_error();
+        }
+    }
+    trouble(err)
+}
+
 pub(super) fn run_eval_blocking(
     target: &str,
     ffi: Option<Arc<DevToolsFfi>>,
@@ -4536,10 +4622,19 @@ pub(super) fn run_eval_blocking(
     params: &Value,
 ) -> Result<Value, Error> {
     let (expression, timeout) = parse_eval_params(params)?;
-    let val = attach_to_act(target, ffi, live)?
-        .eval(&expression, timeout)
-        .map_err(trouble)?;
+    let page = attach_to_act(target, ffi, live)?;
+    let outcome = match live.cancel_flag() {
+        Some(flag) => page
+            .eval_cancellable(&expression, timeout, &flag)
+            .map_err(|err| eval_trouble(err, &flag)),
+        None => {
+            let never = AtomicBool::new(false);
+            page.eval_cancellable(&expression, timeout, &never)
+                .map_err(|err| eval_trouble(err, &never))
+        }
+    };
     bridge.bump_dirty();
+    let val = outcome?;
     let text = match &val {
         Value::Null => "null".to_string(),
         Value::String(s) => s.clone(),
@@ -5375,6 +5470,69 @@ fn parse_wait_for_download_params(
     Ok((Duration::from_millis(timeout_ms), since_key, save_as))
 }
 
+fn default_download_dir_override() -> PathBuf {
+    let dir = crate::dev::var_os("ORBIT_DOWNLOAD_DIR")
+        .map(PathBuf::from)
+        .or_else(|| crate::settings::current().downloads_dir.clone())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")))
+        .unwrap_or_else(std::env::temp_dir);
+    let mut path = dir.into_os_string();
+    let sep = std::path::MAIN_SEPARATOR.to_string();
+    if !path.to_string_lossy().ends_with(&sep) {
+        path.push(&sep);
+    }
+    PathBuf::from(path)
+}
+
+/// RAII guard that clears an armed `save_as` download override if
+/// `wait_for_download` times out, errors, is cancelled, or is dropped before a
+/// new download consumes it.
+struct SaveAsResetGuard {
+    webview: Option<gpui::WeakEntity<Webview>>,
+    cx: AsyncApp,
+}
+
+impl SaveAsResetGuard {
+    fn new(webview: &Entity<Webview>, cx: &AsyncApp) -> Self {
+        Self {
+            webview: Some(webview.downgrade()),
+            cx: cx.clone(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.webview = None;
+    }
+
+    fn reset_now(&mut self, cx: &mut AsyncApp) {
+        if let Some(weak) = self.webview.take() {
+            let fallback = default_download_dir_override();
+            cx.update(|cx| {
+                if let Some(webview) = weak.upgrade() {
+                    webview.read(cx).set_next_download_path(&fallback);
+                }
+            });
+        }
+    }
+}
+
+impl Drop for SaveAsResetGuard {
+    fn drop(&mut self) {
+        if let Some(weak) = self.webview.take() {
+            let fallback = default_download_dir_override();
+            self.cx
+                .spawn(async move |cx| {
+                    cx.update(|cx| {
+                        if let Some(webview) = weak.upgrade() {
+                            webview.read(cx).set_next_download_path(&fallback);
+                        }
+                    });
+                })
+                .detach();
+        }
+    }
+}
+
 async fn wait_for_download(
     connection: u64,
     params: &Value,
@@ -5382,11 +5540,14 @@ async fn wait_for_download(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let (timeout, since_key, save_as) = parse_wait_for_download_params(params)?;
-    if let Some(ref dest) = save_as {
+    let mut save_as_guard = if let Some(ref dest) = save_as {
         let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
         let _live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
         cx.update(|cx| ph.webview.read(cx).set_next_download_path(dest));
-    }
+        Some(SaveAsResetGuard::new(&ph.webview, cx))
+    } else {
+        None
+    };
 
     let (baseline_max, active_keys) = cx.update(|cx| {
         let downloads = crate::downloads::Downloads::global(cx);
@@ -5403,7 +5564,12 @@ async fn wait_for_download(
 
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        acting(connection, cancel.as_ref(), cx)?;
+        if let Err(err) = acting(connection, cancel.as_ref(), cx) {
+            if let Some(guard) = save_as_guard.as_mut() {
+                guard.reset_now(cx);
+            }
+            return Err(err);
+        }
         let found = cx.update(|cx| {
             let downloads = crate::downloads::Downloads::global(cx);
             let list = downloads.read(cx).list();
@@ -5422,22 +5588,31 @@ async fn wait_for_download(
                     DownloadState::Complete => {
                         let name = item.name();
                         let path = item.path.to_string_lossy().into_owned();
-                        return Some(Ok(json!({
-                            "key": item.key,
-                            "name": name,
-                            "url": item.url,
-                            "path": path,
-                            "state": "complete",
-                            "received": item.received,
-                            "total": item.total,
-                            "text": format!("Downloaded {name} to {path} ({} bytes).", item.received),
-                        })));
+                        return Some((
+                            item.key,
+                            Ok(json!({
+                                "key": item.key,
+                                "name": name,
+                                "url": item.url,
+                                "path": path,
+                                "state": "complete",
+                                "received": item.received,
+                                "total": item.total,
+                                "text": format!("Downloaded {name} to {path} ({} bytes).", item.received),
+                            })),
+                        ));
                     }
                     DownloadState::Failed => {
-                        return Some(Err(failed(format!("Download failed: {}.", item.name()))));
+                        return Some((
+                            item.key,
+                            Err(failed(format!("Download failed: {}.", item.name()))),
+                        ));
                     }
                     DownloadState::Cancelled => {
-                        return Some(Err(failed(format!("Download cancelled: {}.", item.name()))));
+                        return Some((
+                            item.key,
+                            Err(failed(format!("Download cancelled: {}.", item.name()))),
+                        ));
                     }
                     DownloadState::InProgress | DownloadState::Paused => {}
                 }
@@ -5445,10 +5620,20 @@ async fn wait_for_download(
             None
         });
 
-        if let Some(outcome) = found {
+        if let Some((matched_key, outcome)) = found {
+            if let Some(guard) = save_as_guard.as_mut() {
+                if !active_keys.contains(&matched_key) {
+                    guard.disarm();
+                } else {
+                    guard.reset_now(cx);
+                }
+            }
             return outcome;
         }
         if std::time::Instant::now() >= deadline {
+            if let Some(guard) = save_as_guard.as_mut() {
+                guard.reset_now(cx);
+            }
             return Err(failed("Timed out waiting for download."));
         }
         cx.background_executor()
@@ -5941,13 +6126,16 @@ async fn cdp_tool(
         }
     };
     let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    let bridge = Arc::clone(&ph.bridge);
     let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
-    let res = off_main(cx, move || {
+    let outcome = off_main(cx, move || {
         attach_to_act(&ph.target, ph.ffi, &live)?
             .cdp_raw(&method, cdp_params, Duration::from_secs(30))
             .map_err(trouble)
     })
-    .await?;
+    .await;
+    bridge.bump_dirty();
+    let res = outcome?;
     let text = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
     Ok(json!({ "text": text, "result": res }))
 }
@@ -6380,6 +6568,7 @@ fn task_create(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
                 ),
             ));
         }
+        detach_current_workspace(connection, cx);
         let (window, space_id) = workspace_or_new(connection, Some(label.clone()), None, cx)?;
         let sid = space_id.ok_or_else(|| {
             Error::new(
@@ -6402,6 +6591,7 @@ fn task_create(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
         if let Some(agent) = agents.agents.get_mut(&connection) {
             agent.task_id = Some(task_id.clone());
         }
+        hold_to_guardrails(connection, cx);
         Ok((sid, task_id))
     })?;
     Ok(json!({
@@ -6499,7 +6689,31 @@ fn task_claim(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
                 format!("Task {task_id:?} is currently owned by another active connection."),
             ));
         }
+        let still_open = task
+            .window
+            .read(cx)
+            .ok()
+            .is_some_and(|w| w.has_controlled_space(task.space_id));
+        if !still_open {
+            cx.global_mut::<Agents>().tasks.remove(&task_id);
+            return Err(Error::new(
+                code::FAILED,
+                format!("Task {task_id:?} is no longer open."),
+            ));
+        }
         inherit_task_guardrails(connection, &task_id, cx)?;
+        let already_same_task = cx
+            .global::<Agents>()
+            .agents
+            .get(&connection)
+            .is_some_and(|a| {
+                a.task_id.as_deref() == Some(task_id.as_str())
+                    && a.window == Some(task.window)
+                    && a.space_id == Some(task.space_id)
+            });
+        if !already_same_task {
+            detach_current_workspace(connection, cx);
+        }
         let agent_name = cx
             .global::<Agents>()
             .agents
@@ -7134,8 +7348,10 @@ async fn execute_tx_chunk(
             .or_else(|| page.document().ok())
             .unwrap_or_default();
         let before_nav_seq = page.nav_seq();
+        let target_frame = (!frame_id_owned.is_empty() && frame_id_owned != "main")
+            .then_some(frame_id_owned.as_str());
         let resp = page
-            .run_renderer_tx(&bridge_bg, &frame_id_owned, &tx_params)
+            .run_renderer_tx_with_frame(&bridge_bg, target_frame, &tx_params)
             .map_err(trouble)?;
         let navigated = resp["navigated"].as_bool() == Some(true);
         let went = if navigated {
@@ -7282,15 +7498,20 @@ async fn execute_tx_chunk(
         }
     }
 
+    let resolved_frame_id = resp
+        .get("frame_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(frame_id);
     let fused_snapshot = if let (Some(extract_val), Some((doc, dialog))) =
         (resp.get("extract"), extract_doc_dialog)
     {
         let extract = snapshot::RendererExtract::from_value(extract_val);
-        if extract.ok {
+        if should_use_fused_batch_snapshot(extract.ok, extract.iframes.len()) {
             let url = extract.url.clone();
             let title = extract.title.clone();
             let frames = vec![snapshot::RendererFrameInput {
-                frame_id: frame_id.to_string(),
+                frame_id: resolved_frame_id.to_string(),
                 is_main: true,
                 url: url.clone(),
                 data: extract,
@@ -7363,6 +7584,13 @@ async fn execute_tx_chunk(
         stopped_early,
         fused_snapshot,
     })
+}
+
+/// Fused main-frame extracts from `batch(then_snapshot: true)` only cover the
+/// main document; pages with child iframes must fall back to a full multi-frame
+/// `snapshot` so iframe content and refs are not dropped.
+fn should_use_fused_batch_snapshot(extract_ok: bool, iframe_count: usize) -> bool {
+    extract_ok && iframe_count == 0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9303,5 +9531,51 @@ mod tests {
                 "expected BAD_REQUEST for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn fast_active_tab_update_guards_explicit_non_active_tab() {
+        // Unnamed calls always update fast_router.active_tab.
+        assert_eq!(fast_active_tab_update(None, 5, Some(5)), Some(5));
+        assert_eq!(fast_active_tab_update(None, 5, None), Some(5));
+
+        // Explicit `tab` matching the space's active tab (e.g. open -> arrive) updates.
+        assert_eq!(fast_active_tab_update(Some(7), 7, Some(7)), Some(7));
+
+        // Explicit `tab` targeting a background/non-active tab must NOT overwrite active_tab.
+        assert_eq!(fast_active_tab_update(Some(9), 9, Some(7)), None);
+        assert_eq!(fast_active_tab_update(Some(9), 9, None), None);
+    }
+
+    #[test]
+    fn eval_trouble_maps_cancellation_to_refused() {
+        let active_cancel = AtomicBool::new(true);
+        let err = eval_trouble(Trouble::Failed("timeout".into()), &active_cancel);
+        assert_eq!(err.code, code::REFUSED);
+        assert_eq!(err.message, "Cancelled.");
+
+        let not_cancelled = AtomicBool::new(false);
+        let msg_cancelled = eval_trouble(Trouble::Failed("Cancelled.".into()), &not_cancelled);
+        assert_eq!(msg_cancelled.code, code::REFUSED);
+
+        let ordinary = eval_trouble(Trouble::Failed("ReferenceError".into()), &not_cancelled);
+        assert_eq!(ordinary.code, code::FAILED);
+    }
+
+    #[test]
+    fn fused_batch_snapshot_falls_back_when_iframes_present() {
+        assert!(should_use_fused_batch_snapshot(true, 0));
+        assert!(!should_use_fused_batch_snapshot(true, 1));
+        assert!(!should_use_fused_batch_snapshot(false, 0));
+    }
+
+    #[test]
+    fn default_download_dir_override_always_ends_with_separator() {
+        let dir = default_download_dir_override();
+        assert!(
+            dir.to_string_lossy().ends_with(std::path::MAIN_SEPARATOR),
+            "fallback download override must be treated as a directory: {}",
+            dir.display()
+        );
     }
 }

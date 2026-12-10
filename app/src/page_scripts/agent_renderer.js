@@ -11,6 +11,8 @@
   const _WeakMap = WeakMap;
   const _Map = Map;
   const _WeakRef = WeakRef;
+  const _FinalizationRegistry =
+    typeof FinalizationRegistry === 'function' ? FinalizationRegistry : null;
   const _Set = Set;
   const _MutationObserver = MutationObserver;
   const _navigation = typeof navigation !== 'undefined' ? navigation : null;
@@ -47,9 +49,11 @@
   const mapGet = Map.prototype.get;
   const mapSet = Map.prototype.set;
   const mapDelete = Map.prototype.delete;
+  const mapClear = Map.prototype.clear;
   const mapForEach = Map.prototype.forEach;
   const getMapSize = findGetter(Map.prototype, 'size');
   const wrDeref = WeakRef.prototype.deref;
+  const frRegister = _FinalizationRegistry ? _FinalizationRegistry.prototype.register : null;
   const setHas = Set.prototype.has;
   const setAdd = Set.prototype.add;
   const moObserve = MutationObserver.prototype.observe;
@@ -280,11 +284,57 @@
   const idToRef = new _Map();
   let nextId = 1;
 
+  const REF_SWEEP_THRESHOLD = 1024;
+  const REF_SWEEP_INTERVAL = 256;
+  let assignsSinceSweep = 0;
+
+  const refFinalizer = _FinalizationRegistry
+    ? new _FinalizationRegistry(function(id) {
+        const ref = call(mapGet, idToRef, id);
+        if (!ref || !call(wrDeref, ref)) {
+          call(mapDelete, idToRef, id);
+        }
+      })
+    : null;
+
+  function sweepDeadRefs() {
+    assignsSinceSweep = 0;
+    const staleIds = [];
+    call(mapForEach, idToRef, function(ref, id) {
+      const el = call(wrDeref, ref);
+      if (!el || !isElConnected(el)) {
+        staleIds[staleIds.length] = id;
+      }
+    });
+    for (let i = 0; i < staleIds.length; i++) {
+      call(mapDelete, idToRef, staleIds[i]);
+    }
+  }
+
+  function maybeSweepRefs() {
+    assignsSinceSweep++;
+    if (assignsSinceSweep < REF_SWEEP_INTERVAL) return;
+    const size = getMapSize ? call(getMapSize, idToRef) : idToRef.size;
+    if (size >= REF_SWEEP_THRESHOLD) {
+      sweepDeadRefs();
+    } else {
+      assignsSinceSweep = 0;
+    }
+  }
+
   function getOrAssignId(el) {
     let id = call(wmGet, nodeToId, el);
     if (id === undefined) {
       id = nextId++;
       call(wmSet, nodeToId, el, id);
+      call(mapSet, idToRef, id, new _WeakRef(el));
+      if (refFinalizer && frRegister) {
+        try {
+          call(frRegister, refFinalizer, el, id);
+        } catch (_) {}
+      }
+      maybeSweepRefs();
+    } else if (!call(mapGet, idToRef, id)) {
       call(mapSet, idToRef, id, new _WeakRef(el));
     }
     return id;
@@ -306,15 +356,20 @@
     return el;
   }
 
-  // --- Lazy debounced dirty notification ---
+  // --- Lazy debounced dirty notification & lifecycle teardown ---
   let dirtyInstalled = false;
   let dirtyPending = false;
+  let dirtyObserver = null;
+  let teardownHookInstalled = false;
+  const DIRTY_LISTENER_OPTS = { passive: true, capture: true };
+  const PAGEHIDE_LISTENER_OPTS = { capture: true };
 
   function scheduleDirty() {
-    if (dirtyPending) return;
+    if (!dirtyInstalled || dirtyPending) return;
     dirtyPending = true;
     const flush = function() {
       dirtyPending = false;
+      if (!dirtyInstalled) return;
       try {
         if (typeof notifyDirty === 'function') notifyDirty();
       } catch (_) {}
@@ -326,11 +381,46 @@
     }
   }
 
+  function teardownDirtyObservers() {
+    if (!dirtyInstalled) return;
+    dirtyInstalled = false;
+    dirtyPending = false;
+    if (dirtyObserver) {
+      safeCall(moDisconnect, dirtyObserver, undefined);
+      dirtyObserver = null;
+    }
+    try {
+      call(etRemoveEventListener, win, 'scroll', scheduleDirty, DIRTY_LISTENER_OPTS);
+    } catch (_) {}
+    try {
+      call(etRemoveEventListener, win, 'resize', scheduleDirty, DIRTY_LISTENER_OPTS);
+    } catch (_) {}
+    try {
+      call(etRemoveEventListener, doc, 'input', scheduleDirty, DIRTY_LISTENER_OPTS);
+    } catch (_) {}
+    try {
+      call(etRemoveEventListener, doc, 'change', scheduleDirty, DIRTY_LISTENER_OPTS);
+    } catch (_) {}
+  }
+
+  function onPageHide() {
+    teardownAll();
+  }
+
+  function ensureTeardownHook() {
+    if (teardownHookInstalled) return;
+    teardownHookInstalled = true;
+    try {
+      call(etAddEventListener, win, 'pagehide', onPageHide, PAGEHIDE_LISTENER_OPTS);
+    } catch (_) {}
+  }
+
   function ensureDirtyObservers() {
     if (dirtyInstalled) return;
     const root = getDocElement ? call(getDocElement, doc) : null;
     if (!root) return;
     dirtyInstalled = true;
+    ensureTeardownHook();
     try {
       const obs = new _MutationObserver(scheduleDirty);
       call(moObserve, obs, root, {
@@ -339,19 +429,19 @@
         attributes: true,
         characterData: true,
       });
-    } catch (_) {}
-    const passiveOpts = { passive: true, capture: true };
-    try {
-      call(etAddEventListener, win, 'scroll', scheduleDirty, passiveOpts);
+      dirtyObserver = obs;
     } catch (_) {}
     try {
-      call(etAddEventListener, win, 'resize', scheduleDirty, passiveOpts);
+      call(etAddEventListener, win, 'scroll', scheduleDirty, DIRTY_LISTENER_OPTS);
     } catch (_) {}
     try {
-      call(etAddEventListener, doc, 'input', scheduleDirty, passiveOpts);
+      call(etAddEventListener, win, 'resize', scheduleDirty, DIRTY_LISTENER_OPTS);
     } catch (_) {}
     try {
-      call(etAddEventListener, doc, 'change', scheduleDirty, passiveOpts);
+      call(etAddEventListener, doc, 'input', scheduleDirty, DIRTY_LISTENER_OPTS);
+    } catch (_) {}
+    try {
+      call(etAddEventListener, doc, 'change', scheduleDirty, DIRTY_LISTENER_OPTS);
     } catch (_) {}
   }
 
@@ -1478,6 +1568,17 @@
     } catch (_) {}
   }
 
+  function teardownClickWatch() {
+    clickWatchArmed = false;
+    clickWatchNavigated = false;
+    if (clickWatchInstalled && _navigation) {
+      try {
+        call(etRemoveEventListener, _navigation, 'navigate', onClickWatchNavigate);
+      } catch (_) {}
+    }
+    clickWatchInstalled = false;
+  }
+
   function armClickWatch() {
     clickWatchArmed = false;
     clickWatchNavigated = false;
@@ -1486,6 +1587,7 @@
       try {
         call(etAddEventListener, _navigation, 'navigate', onClickWatchNavigate);
         clickWatchInstalled = true;
+        ensureTeardownHook();
       } catch (_) {
         return;
       }
@@ -2910,6 +3012,7 @@
   }
 
   function ensureWatchListeners() {
+    ensureTeardownHook();
     if (!watchObserver) {
       const root = (getDocElement ? call(getDocElement, doc) : null) || doc;
       if (root) {
@@ -2971,6 +3074,34 @@
     return { ok: true };
   }
 
+  function teardownAll() {
+    teardownDirtyObservers();
+    teardownClickWatch();
+    if (mapClear) {
+      try {
+        call(mapClear, activeWatches);
+      } catch (_) {}
+    }
+    teardownWatchListeners();
+    if (mapClear) {
+      try {
+        call(mapClear, idToRef);
+      } catch (_) {}
+    }
+    assignsSinceSweep = 0;
+    if (teardownHookInstalled) {
+      teardownHookInstalled = false;
+      try {
+        call(etRemoveEventListener, win, 'pagehide', onPageHide, PAGEHIDE_LISTENER_OPTS);
+      } catch (_) {}
+    }
+  }
+
+  function opTeardown() {
+    teardownAll();
+    return { ok: true };
+  }
+
   // --- Dispatcher ---
   const OP_HANDLERS = Object.assign(Object.create(null), {
     extract: opExtract,
@@ -2987,6 +3118,8 @@
     tx_click: opTxClick,
     watch_arm: opWatchArm,
     watch_cancel: opWatchCancel,
+    teardown: opTeardown,
+    detach: opTeardown,
   });
 
   return function handle(op, paramsJson) {

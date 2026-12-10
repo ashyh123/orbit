@@ -60,11 +60,17 @@ pub(crate) struct FastConn {
     pub(crate) refs: Arc<Mutex<HashMap<u64, TabRefs>>>,
     pub(crate) in_flight_count: Arc<AtomicUsize>,
     pub(crate) in_flight_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    pub(crate) slow_pending: Arc<AtomicUsize>,
     pub(crate) touch_pending: Arc<AtomicBool>,
 }
 
 impl FastConn {
-    fn new(replies: Replies, live: Live, refs: Arc<Mutex<HashMap<u64, TabRefs>>>) -> Self {
+    fn new(
+        replies: Replies,
+        live: Live,
+        refs: Arc<Mutex<HashMap<u64, TabRefs>>>,
+        slow_pending: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             replies,
             live: RwLock::new(live),
@@ -80,6 +86,7 @@ impl FastConn {
             refs,
             in_flight_count: Arc::new(AtomicUsize::new(0)),
             in_flight_cancels: Mutex::new(HashMap::new()),
+            slow_pending,
             touch_pending: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -114,10 +121,42 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// RAII guard that releases an in-flight slow-path request count when the slow
+/// request completes, fails, or is dropped.
+pub(crate) struct SlowPendingGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for SlowPendingGuard {
+    fn drop(&mut self) {
+        saturating_dec(&self.counter);
+    }
+}
+
+/// RAII guard that reserves one of the [`WORKER_COUNT`] fast-router worker
+/// slots, preventing long hot-path calls from starving the shared pool.
+struct BusyWorkerGuard {
+    busy_workers: Arc<AtomicUsize>,
+}
+
+impl Drop for BusyWorkerGuard {
+    fn drop(&mut self) {
+        self.busy_workers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn saturating_dec(counter: &AtomicUsize) {
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        Some(v.saturating_sub(1))
+    });
+}
+
 /// Lazy worker pool and connection table for zero-GPUI-hop tool dispatch.
 pub(crate) struct FastRouter {
     pool: OnceLock<Mutex<mpsc::Sender<FastJob>>>,
+    busy_workers: Arc<AtomicUsize>,
     conns: RwLock<HashMap<u64, Arc<FastConn>>>,
+    slow_pending: Mutex<HashMap<u64, Arc<AtomicUsize>>>,
     touch_tx: Option<UnboundedSender<u64>>,
 }
 
@@ -126,9 +165,54 @@ impl FastRouter {
     pub(crate) fn new(touch_tx: Option<UnboundedSender<u64>>) -> Arc<Self> {
         Arc::new(Self {
             pool: OnceLock::new(),
+            busy_workers: Arc::new(AtomicUsize::new(0)),
             conns: RwLock::new(HashMap::new()),
+            slow_pending: Mutex::new(HashMap::new()),
             touch_tx,
         })
+    }
+
+    fn try_reserve_worker(&self) -> Option<BusyWorkerGuard> {
+        self.busy_workers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |busy| {
+                (busy < WORKER_COUNT).then_some(busy + 1)
+            })
+            .ok()
+            .map(|_| BusyWorkerGuard {
+                busy_workers: Arc::clone(&self.busy_workers),
+            })
+    }
+
+    fn slow_counter(&self, connection: u64) -> Arc<AtomicUsize> {
+        let mut map = lock_mutex(&self.slow_pending);
+        Arc::clone(
+            map.entry(connection)
+                .or_insert_with(|| Arc::new(AtomicUsize::new(0))),
+        )
+    }
+
+    /// Marks one slow-path request as queued/in-flight for `connection` so
+    /// subsequent hot-path requests on the same connection cannot overtake it.
+    pub(crate) fn begin_slow_request(&self, connection: u64) {
+        self.slow_counter(connection).fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Releases one slow-path request for `connection` (used on early drop/error
+    /// paths where no [`SlowPendingGuard`] was taken).
+    pub(crate) fn end_slow_request(&self, connection: u64) {
+        let counter = lock_mutex(&self.slow_pending).get(&connection).cloned();
+        if let Some(counter) = counter {
+            saturating_dec(&counter);
+        }
+    }
+
+    /// Takes an RAII guard that decrements `connection`'s `slow_pending` count
+    /// when dropped.
+    pub(crate) fn take_slow_guard(&self, connection: u64) -> Option<SlowPendingGuard> {
+        lock_mutex(&self.slow_pending)
+            .get(&connection)
+            .cloned()
+            .map(|counter| SlowPendingGuard { counter })
     }
 
     fn sender(&self) -> &Mutex<mpsc::Sender<FastJob>> {
@@ -161,11 +245,13 @@ impl FastRouter {
         live: Live,
         refs: Arc<Mutex<HashMap<u64, TabRefs>>>,
     ) {
-        let conn = Arc::new(FastConn::new(replies, live, refs));
+        let slow_pending = self.slow_counter(connection);
+        let conn = Arc::new(FastConn::new(replies, live, refs, slow_pending));
         write_rwlock(&self.conns).insert(connection, conn);
     }
 
     pub(crate) fn remove_conn(&self, connection: u64) {
+        lock_mutex(&self.slow_pending).remove(&connection);
         if let Some(conn) = write_rwlock(&self.conns).remove(&connection) {
             conn.stopped.store(true, Ordering::Release);
             conn.cancel_all_in_flight();
@@ -173,6 +259,7 @@ impl FastRouter {
     }
 
     pub(crate) fn clear_all(&self) {
+        lock_mutex(&self.slow_pending).clear();
         let drained: Vec<Arc<FastConn>> = {
             let mut conns = write_rwlock(&self.conns);
             conns.drain().map(|(_, c)| c).collect()
@@ -326,6 +413,7 @@ impl FastRouter {
             || conn.paused.load(Ordering::Acquire)
             || conn.stopped.load(Ordering::Acquire)
             || conn.woke_pending.load(Ordering::Acquire)
+            || conn.slow_pending.load(Ordering::Acquire) > 0
         {
             return false;
         }
@@ -375,6 +463,10 @@ impl FastRouter {
             }
         }
 
+        let Some(worker_guard) = self.try_reserve_worker() else {
+            return false;
+        };
+
         self.notify_touch_call(connection, &conn);
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -385,11 +477,15 @@ impl FastRouter {
         let req_id = request.id;
 
         let job: FastJob = Box::new(move || {
+            let _worker_guard = worker_guard;
             let _guard = guard;
             let began = Instant::now();
             let outcome = execute_hot_path(&_guard.conn.refs, &entry, &live, &method, &params);
             write_audit_off_main(connection, &_guard.conn, &method, &params, &outcome, began);
-            let _ = _guard.conn.replies.send(
+            let replies = _guard.conn.replies.clone();
+            drop(_guard);
+            drop(_worker_guard);
+            let _ = replies.send(
                 Reply {
                     id: req_id,
                     outcome,
@@ -701,6 +797,94 @@ mod tests {
         assert!(
             thread_name.starts_with("agent-fast-"),
             "expected agent-fast-* thread, got {thread_name}"
+        );
+    }
+
+    #[test]
+    fn try_dispatch_falls_back_when_all_workers_are_busy() {
+        let (router, rx, _entry) = test_router_with_conn(6);
+        let snap = req(20, "snapshot", json!({}));
+
+        let mut guards = Vec::new();
+        for _ in 0..WORKER_COUNT {
+            guards.push(
+                router
+                    .try_reserve_worker()
+                    .expect("worker slot should be available"),
+            );
+        }
+        assert!(router.try_reserve_worker().is_none());
+        assert!(
+            !router.try_dispatch(6, &snap),
+            "full worker pool must fall back to slow path instead of queuing"
+        );
+
+        // Releasing one slot allows dispatch again.
+        guards.pop();
+        assert!(router.try_dispatch(6, &snap));
+        let line = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let reply = Reply::from_line(&line).unwrap();
+        assert_eq!(reply.id, 20);
+        // Once the fast job completes, its worker slot is returned.
+        drop(guards);
+        assert_eq!(router.busy_workers.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn slow_pending_barrier_blocks_fast_dispatch_until_guard_drops() {
+        let (router, rx, _entry) = test_router_with_conn(7);
+        let snap = req(30, "snapshot", json!({}));
+
+        router.begin_slow_request(7);
+        assert!(
+            !router.try_dispatch(7, &snap),
+            "hot-path call must not overtake queued slow request"
+        );
+
+        let guard = router
+            .take_slow_guard(7)
+            .expect("slow_pending guard should exist");
+        assert!(!router.try_dispatch(7, &snap));
+
+        drop(guard);
+        assert!(
+            router.try_dispatch(7, &snap),
+            "fast dispatch should resume once slow_pending drains to 0"
+        );
+        let line = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let reply = Reply::from_line(&line).unwrap();
+        assert_eq!(reply.id, 30);
+    }
+
+    #[test]
+    fn slow_pending_tracks_requests_queued_before_register_conn() {
+        let router = FastRouter::new(None);
+        router.begin_slow_request(8);
+        let (tx, _rx) = mpsc::channel::<String>();
+        router.register_conn(8, tx, Live::new(), Arc::new(Mutex::new(HashMap::new())));
+        router.set_hello(8, "test-agent".to_string());
+        router.set_active_tab(8, 1);
+        let entry = Arc::new(FastTabEntry {
+            tab_id: 1,
+            target_id: "target-8".to_string(),
+            ffi: None,
+            bridge: None,
+            sleeping: Arc::new(AtomicBool::new(false)),
+        });
+        write_rwlock(&router.conn(8).unwrap().tabs).insert(1, entry);
+
+        // Pre-registered slow request still blocks fast dispatch until drained.
+        assert!(!router.try_dispatch(8, &req(31, "snapshot", json!({}))));
+        router.end_slow_request(8);
+        assert_eq!(
+            router.conn(8).unwrap().slow_pending.load(Ordering::Acquire),
+            0
+        );
+        // Extra end_slow_request never underflows.
+        router.end_slow_request(8);
+        assert_eq!(
+            router.conn(8).unwrap().slow_pending.load(Ordering::Acquire),
+            0
         );
     }
 }

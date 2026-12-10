@@ -6,7 +6,8 @@
 //! immediately upon completion.
 
 use std::{
-    collections::HashMap,
+    collections::{hash_map::DefaultHasher, HashMap},
+    hash::{Hash, Hasher},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc, Mutex, OnceLock,
@@ -66,6 +67,7 @@ struct SessionHandle {
     cancelled: Arc<AtomicBool>,
     last_used_ms: Arc<AtomicU64>,
     active_runs: Arc<AtomicUsize>,
+    idle_expired: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -75,6 +77,7 @@ enum SessionCommand {
         client: Arc<Client>,
         req: ScriptRequest,
         reply: mpsc::Sender<Result<ScriptOutput, Error>>,
+        started: Arc<AtomicBool>,
     },
     Close,
 }
@@ -112,6 +115,7 @@ struct RunState {
     completion_tx: mpsc::Sender<Completion>,
     timers: Vec<(Instant, u64)>,
     logs: Vec<String>,
+    unhandled_rejections: Vec<(u64, JsException)>,
 }
 
 enum RunFailure {
@@ -184,92 +188,20 @@ impl SessionManager {
     /// Executes `req` against `client`, reusing or creating a persistent session
     /// thread when `req.session` is `Some`, or running in an ephemeral thread when `None`.
     pub fn run(&self, client: Arc<Client>, req: ScriptRequest) -> Result<ScriptOutput, Error> {
+        if req.code.contains('\0') {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                "Script code cannot contain NUL bytes.",
+            ));
+        }
         let Some(session_name) = req.session.clone().filter(|s| !s.is_empty()) else {
             return run_ephemeral(client, req);
         };
-
-        let (reply_tx, reply_rx) = mpsc::channel();
-        let cmd = SessionCommand::Run {
-            client,
-            req,
-            reply: reply_tx,
-        };
-
-        let mut to_join: Vec<JoinHandle<()>> = Vec::new();
-        let (active_runs, last_used_ms) = {
-            let mut map = self.lock_sessions();
-
-            // Drain any session threads that already exited (e.g., idle TTL).
-            let exited_keys: Vec<String> = map
-                .iter()
-                .filter(|(_, h)| h.exited.load(Ordering::Acquire))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for key in exited_keys {
-                if let Some(mut dead) = map.remove(&key) {
-                    if let Some(jh) = dead.handle.take() {
-                        to_join.push(jh);
-                    }
-                }
-            }
-
-            let pending_cmd = if let Some(handle) = map.get(&session_name) {
-                match handle.tx.send(cmd) {
-                    Ok(()) => None,
-                    Err(mpsc::SendError(returned_cmd)) => {
-                        if let Some(mut dead) = map.remove(&session_name) {
-                            if let Some(jh) = dead.handle.take() {
-                                to_join.push(jh);
-                            }
-                        }
-                        Some(returned_cmd)
-                    }
-                }
-            } else {
-                Some(cmd)
-            };
-
-            if let Some(cmd) = pending_cmd {
-                while map.len() >= self.max_sessions {
-                    let lru_key = map
-                        .iter()
-                        .filter(|(_, h)| h.active_runs.load(Ordering::Acquire) == 0)
-                        .min_by_key(|(_, h)| h.last_used_ms.load(Ordering::Acquire))
-                        .map(|(k, _)| k.clone());
-                    let Some(evict_key) = lru_key else {
-                        break;
-                    };
-                    if let Some(mut evicted) = map.remove(&evict_key) {
-                        evicted.cancelled.store(true, Ordering::Relaxed);
-                        let _ = evicted.tx.send(SessionCommand::Close);
-                        if let Some(jh) = evicted.handle.take() {
-                            to_join.push(jh);
-                        }
-                    }
-                }
-
-                let handle = spawn_session_thread(&session_name, self.idle_ttl)?;
-                handle.tx.send(cmd).map_err(|_| {
-                    Error::new(code::FAILED, "Failed to dispatch to script session")
-                })?;
-                let active_runs = handle.active_runs.clone();
-                let last_used_ms = handle.last_used_ms.clone();
-                active_runs.fetch_add(1, Ordering::AcqRel);
-                last_used_ms.store(monotonic_ms(), Ordering::Release);
-                map.insert(session_name.clone(), handle);
-                (active_runs, last_used_ms)
-            } else {
-                let handle = map.get(&session_name).expect("session just matched");
-                let active_runs = handle.active_runs.clone();
-                let last_used_ms = handle.last_used_ms.clone();
-                active_runs.fetch_add(1, Ordering::AcqRel);
-                last_used_ms.store(monotonic_ms(), Ordering::Release);
-                (active_runs, last_used_ms)
-            }
-        };
-
-        for jh in to_join {
-            let _ = jh.join();
+        if session_name.contains('\0') {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                "Session name cannot contain NUL bytes.",
+            ));
         }
 
         struct RunActiveGuard {
@@ -282,17 +214,143 @@ impl SessionManager {
                 self.active_runs.fetch_sub(1, Ordering::AcqRel);
             }
         }
-        let _run_guard = RunActiveGuard {
-            active_runs,
-            last_used_ms,
-        };
 
-        reply_rx.recv().map_err(|_| {
-            Error::new(
-                code::FAILED,
-                format!("Script session {session_name:?} closed while running."),
-            )
-        })?
+        let mut attempt = 0u8;
+        loop {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let started = Arc::new(AtomicBool::new(false));
+            let cmd = SessionCommand::Run {
+                client: client.clone(),
+                req: req.clone(),
+                reply: reply_tx,
+                started: started.clone(),
+            };
+
+            let mut to_join: Vec<JoinHandle<()>> = Vec::new();
+            let (active_runs, last_used_ms, sent_exited, sent_idle_expired) = {
+                let mut map = self.lock_sessions();
+
+                // Drain any session threads that already exited or expired on idle TTL.
+                let exited_keys: Vec<String> = map
+                    .iter()
+                    .filter(|(_, h)| {
+                        h.exited.load(Ordering::Acquire) || h.idle_expired.load(Ordering::Acquire)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in exited_keys {
+                    if let Some(mut dead) = map.remove(&key) {
+                        if let Some(jh) = dead.handle.take() {
+                            to_join.push(jh);
+                        }
+                    }
+                }
+
+                let pending_cmd = if let Some(handle) = map.get(&session_name) {
+                    match handle.tx.send(cmd) {
+                        Ok(()) => None,
+                        Err(mpsc::SendError(returned_cmd)) => {
+                            if let Some(mut dead) = map.remove(&session_name) {
+                                if let Some(jh) = dead.handle.take() {
+                                    to_join.push(jh);
+                                }
+                            }
+                            Some(returned_cmd)
+                        }
+                    }
+                } else {
+                    Some(cmd)
+                };
+
+                if let Some(cmd) = pending_cmd {
+                    while map.len() >= self.max_sessions {
+                        let lru_key = map
+                            .iter()
+                            .filter(|(_, h)| h.active_runs.load(Ordering::Acquire) == 0)
+                            .min_by_key(|(_, h)| h.last_used_ms.load(Ordering::Acquire))
+                            .map(|(k, _)| k.clone());
+                        let Some(evict_key) = lru_key else {
+                            break;
+                        };
+                        if let Some(mut evicted) = map.remove(&evict_key) {
+                            evicted.cancelled.store(true, Ordering::Release);
+                            let _ = evicted.tx.send(SessionCommand::Close);
+                            if let Some(jh) = evicted.handle.take() {
+                                to_join.push(jh);
+                            }
+                        }
+                    }
+
+                    let handle = spawn_session_thread(&session_name, self.idle_ttl)?;
+                    handle.tx.send(cmd).map_err(|_| {
+                        Error::new(code::FAILED, "Failed to dispatch to script session")
+                    })?;
+                    let active_runs = handle.active_runs.clone();
+                    let last_used_ms = handle.last_used_ms.clone();
+                    let exited = handle.exited.clone();
+                    let idle_expired = handle.idle_expired.clone();
+                    active_runs.fetch_add(1, Ordering::AcqRel);
+                    last_used_ms.store(monotonic_ms(), Ordering::Release);
+                    map.insert(session_name.clone(), handle);
+                    (active_runs, last_used_ms, exited, idle_expired)
+                } else {
+                    let handle = map.get(&session_name).expect("session just matched");
+                    let active_runs = handle.active_runs.clone();
+                    let last_used_ms = handle.last_used_ms.clone();
+                    let exited = handle.exited.clone();
+                    let idle_expired = handle.idle_expired.clone();
+                    active_runs.fetch_add(1, Ordering::AcqRel);
+                    last_used_ms.store(monotonic_ms(), Ordering::Release);
+                    (active_runs, last_used_ms, exited, idle_expired)
+                }
+            };
+
+            for jh in to_join {
+                let _ = jh.join();
+            }
+
+            let run_guard = RunActiveGuard {
+                active_runs,
+                last_used_ms,
+            };
+
+            match reply_rx.recv() {
+                Ok(result) => return result,
+                Err(_) => {
+                    drop(run_guard);
+                    let ext_cancelled = req
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::SeqCst));
+                    if attempt == 0
+                        && !ext_cancelled
+                        && !started.load(Ordering::Acquire)
+                        && sent_idle_expired.load(Ordering::Acquire)
+                    {
+                        let expired_handle = {
+                            let mut map = self.lock_sessions();
+                            let same = map
+                                .get(&session_name)
+                                .is_some_and(|h| Arc::ptr_eq(&h.exited, &sent_exited));
+                            if same {
+                                map.remove(&session_name).and_then(|mut h| h.handle.take())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(jh) = expired_handle {
+                            let _ = jh.join();
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(Error::new(
+                        code::FAILED,
+                        format!("Script session {session_name:?} closed while running."),
+                    ));
+                }
+            }
+        }
     }
 
     /// Closes all active persistent sessions and joins their threads.
@@ -302,7 +360,7 @@ impl SessionManager {
             map.drain().map(|(_, h)| h).collect()
         };
         for mut h in handles {
-            h.cancelled.store(true, Ordering::Relaxed);
+            h.cancelled.store(true, Ordering::Release);
             let _ = h.tx.send(SessionCommand::Close);
             if let Some(jh) = h.handle.take() {
                 let _ = jh.join();
@@ -332,16 +390,27 @@ fn run_ephemeral(client: Arc<Client>, req: ScriptRequest) -> Result<ScriptOutput
 fn spawn_session_thread(name: &str, idle_ttl: Duration) -> Result<SessionHandle, Error> {
     let (tx, rx) = mpsc::channel::<SessionCommand>();
     let cancelled = Arc::new(AtomicBool::new(false));
+    let idle_expired = Arc::new(AtomicBool::new(false));
     let exited = Arc::new(AtomicBool::new(false));
     let last_used_ms = Arc::new(AtomicU64::new(monotonic_ms()));
     let active_runs = Arc::new(AtomicUsize::new(0));
     let thread_cancelled = cancelled.clone();
+    let thread_idle_expired = idle_expired.clone();
     let thread_exited = exited.clone();
-    let thread_name = format!("orbit-js-{name}");
+    let safe_name: String = name.chars().filter(|&c| c != '\0').take(32).collect();
+    let thread_name = format!("orbit-js-{safe_name}");
 
     let handle = thread::Builder::new()
         .name(thread_name)
-        .spawn(move || session_thread_main(rx, thread_cancelled, thread_exited, idle_ttl))
+        .spawn(move || {
+            session_thread_main(
+                rx,
+                thread_cancelled,
+                thread_idle_expired,
+                thread_exited,
+                idle_ttl,
+            )
+        })
         .map_err(|e| Error::new(code::FAILED, format!("Failed to spawn session thread: {e}")))?;
 
     Ok(SessionHandle {
@@ -349,6 +418,7 @@ fn spawn_session_thread(name: &str, idle_ttl: Duration) -> Result<SessionHandle,
         cancelled,
         last_used_ms,
         active_runs,
+        idle_expired,
         exited,
         handle: Some(handle),
     })
@@ -357,6 +427,7 @@ fn spawn_session_thread(name: &str, idle_ttl: Duration) -> Result<SessionHandle,
 fn session_thread_main(
     rx: mpsc::Receiver<SessionCommand>,
     cancelled: Arc<AtomicBool>,
+    idle_expired: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     idle_ttl: Duration,
 ) {
@@ -372,7 +443,13 @@ fn session_thread_main(
 
     loop {
         match rx.recv_timeout(idle_ttl) {
-            Ok(SessionCommand::Run { client, req, reply }) => {
+            Ok(SessionCommand::Run {
+                client,
+                req,
+                reply,
+                started,
+            }) => {
+                started.store(true, Ordering::Release);
                 if req.reset || engine.is_none() {
                     engine = None;
                     match JsEngine::new(cancelled.clone()) {
@@ -394,9 +471,12 @@ fn session_thread_main(
                 }
                 let _ = reply.send(result);
             }
-            Ok(SessionCommand::Close)
-            | Err(mpsc::RecvTimeoutError::Timeout)
-            | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                idle_expired.store(true, Ordering::Release);
+                drop(engine);
+                break;
+            }
+            Ok(SessionCommand::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 drop(engine);
                 break;
             }
@@ -405,14 +485,39 @@ fn session_thread_main(
 }
 
 struct JsEngine {
-    _rt: Runtime,
     ctx: Context,
+    _rt: Runtime,
     state: Arc<Mutex<RunState>>,
     completion_rx: mpsc::Receiver<Completion>,
     base_instant: Instant,
     deadline_ms: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
     tainted: bool,
+}
+
+impl Drop for JsEngine {
+    fn drop(&mut self) {
+        self.deadline_ms.store(0, Ordering::Release);
+        self.interrupted.store(false, Ordering::Release);
+        self._rt.set_interrupt_handler(None);
+        self._rt.set_host_promise_rejection_tracker(None);
+        clear_pending_promises(&self.ctx);
+        let (client_opt, remaining_calls) = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.timers.clear();
+            st.unhandled_rejections.clear();
+            let client_opt = st.client.take();
+            let remaining_calls: Vec<InFlightCall> =
+                st.in_flight_calls.drain().map(|(_, c)| c).collect();
+            (client_opt, remaining_calls)
+        };
+        if let Some(client) = client_opt {
+            for call in remaining_calls {
+                client.cancel_pending(call.req_id);
+            }
+        }
+    }
 }
 
 impl JsEngine {
@@ -424,17 +529,7 @@ impl JsEngine {
 
         let base_instant = Instant::now();
         let deadline_ms = Arc::new(AtomicU64::new(0));
-        {
-            let dl = deadline_ms.clone();
-            let cancel = cancelled.clone();
-            rt.set_interrupt_handler(Some(Box::new(move || {
-                if cancel.load(Ordering::Relaxed) {
-                    return true;
-                }
-                let limit = dl.load(Ordering::Relaxed);
-                limit != 0 && (base_instant.elapsed().as_millis() as u64) >= limit
-            })));
-        }
+        let interrupted = Arc::new(AtomicBool::new(false));
 
         let ctx = Context::full(&rt)
             .map_err(|e| Error::new(code::FAILED, format!("QuickJS Context::full failed: {e}")))?;
@@ -456,42 +551,75 @@ impl JsEngine {
             completion_tx,
             timers: Vec::new(),
             logs: Vec::new(),
+            unhandled_rejections: Vec::new(),
         }));
+
+        {
+            let state = state.clone();
+            rt.set_host_promise_rejection_tracker(Some(Box::new(
+                move |_ctx, promise, reason, is_handled| {
+                    let key = js_value_identity(&promise);
+                    let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                    if is_handled {
+                        if let Some(pos) =
+                            st.unhandled_rejections.iter().rposition(|(k, _)| *k == key)
+                        {
+                            st.unhandled_rejections.remove(pos);
+                        }
+                    } else {
+                        let exc = format_js_exception(reason);
+                        st.unhandled_rejections.push((key, exc));
+                    }
+                },
+            )));
+        }
 
         register_host_bindings(&ctx, &state)?;
         eval_sdk(&ctx)?;
 
-        Ok(Self {
-            _rt: rt,
+        let engine = Self {
             ctx,
+            _rt: rt,
             state,
             completion_rx,
             base_instant,
             deadline_ms,
             cancelled,
+            interrupted,
             tainted: false,
-        })
+        };
+        engine.set_interrupt_handler(None);
+        Ok(engine)
     }
 
     fn set_interrupt_handler(&self, external_cancel: Option<Arc<AtomicBool>>) {
         let dl = self.deadline_ms.clone();
         let cancel = self.cancelled.clone();
+        let interrupted = self.interrupted.clone();
         let base_instant = self.base_instant;
         self._rt.set_interrupt_handler(Some(Box::new(move || {
-            if cancel.load(Ordering::Relaxed) {
-                return true;
+            let should_stop = cancel.load(Ordering::Acquire)
+                || external_cancel
+                    .as_ref()
+                    .is_some_and(|ext| ext.load(Ordering::SeqCst))
+                || {
+                    let limit = dl.load(Ordering::Acquire);
+                    limit != 0 && (base_instant.elapsed().as_millis() as u64) >= limit
+                };
+            if should_stop {
+                interrupted.store(true, Ordering::Release);
             }
-            if let Some(ext) = external_cancel.as_ref() {
-                if ext.load(Ordering::SeqCst) {
-                    return true;
-                }
-            }
-            let limit = dl.load(Ordering::Relaxed);
-            limit != 0 && (base_instant.elapsed().as_millis() as u64) >= limit
+            should_stop
         })));
     }
 
     fn execute(&mut self, client: Arc<Client>, req: &ScriptRequest) -> Result<ScriptOutput, Error> {
+        if req.code.contains('\0') {
+            return Err(Error::new(
+                code::BAD_REQUEST,
+                "Script code cannot contain NUL bytes.",
+            ));
+        }
         if req
             .cancel
             .as_ref()
@@ -525,12 +653,14 @@ impl JsEngine {
             st.cancel = req.cancel.clone();
             st.timers.clear();
             st.logs.clear();
+            st.unhandled_rejections.clear();
             (st.run_gen, st.script_file.clone())
         };
 
         let now_ms = self.base_instant.elapsed().as_millis() as u64;
+        self.interrupted.store(false, Ordering::Release);
         self.deadline_ms
-            .store(now_ms.saturating_add(timeout_ms).max(1), Ordering::Relaxed);
+            .store(now_ms.saturating_add(timeout_ms).max(1), Ordering::Release);
         self.set_interrupt_handler(req.cancel.clone());
 
         let body = transform::transform_script(&req.code);
@@ -539,14 +669,16 @@ impl JsEngine {
         let run_result = self.run_loop(&wrapped, &script_file, current_gen, req.cancel.as_deref());
 
         // Always disarm the interrupt deadline, cancel any remaining in-flight
-        // calls, and detach the client/timers.
-        self.deadline_ms.store(0, Ordering::Relaxed);
+        // calls, clear orphaned JS pending promises, and detach client/timers.
+        self.deadline_ms.store(0, Ordering::Release);
+        self.interrupted.store(false, Ordering::Release);
         self.set_interrupt_handler(None);
         let (client_opt, remaining_calls, logs, calls, effective_timeout_ms) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let client_opt = st.client.take();
             st.cancel = None;
             st.timers.clear();
+            st.unhandled_rejections.clear();
             let remaining_calls: Vec<InFlightCall> =
                 st.in_flight_calls.drain().map(|(_, c)| c).collect();
             let effective_timeout_ms =
@@ -564,6 +696,7 @@ impl JsEngine {
                 client.cancel_pending(call.req_id);
             }
         }
+        clear_pending_promises(&self.ctx);
 
         let duration_ms = start.elapsed().as_millis() as u64;
         match run_result {
@@ -657,7 +790,40 @@ impl JsEngine {
 
             // 2. Check whether the async IIFE has settled.
             if let Some(settled) = check_run_done(&self.ctx)? {
-                return settled;
+                let unhandled: Vec<JsException> = {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.unhandled_rejections
+                        .drain(..)
+                        .map(|(_, exc)| exc)
+                        .collect()
+                };
+                return match settled {
+                    Ok(val) => {
+                        let mut iter = unhandled.into_iter();
+                        if let Some(first) = iter.next() {
+                            let rest: Vec<JsException> = iter.collect();
+                            if !rest.is_empty() {
+                                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                for extra in rest {
+                                    st.logs.push(format!(
+                                        "[error] Unhandled promise rejection: {}",
+                                        extra.message
+                                    ));
+                                }
+                            }
+                            Err(RunFailure::JsError {
+                                err: Error::new(
+                                    code::FAILED,
+                                    format!("Unhandled promise rejection: {}", first.message),
+                                ),
+                                trace: first.stack,
+                            })
+                        } else {
+                            Ok(val)
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
             }
 
             // 3. Check cancellation and deadline.
@@ -666,7 +832,7 @@ impl JsEngine {
             }
             let now = Instant::now();
             let deadline = self.current_deadline();
-            if now >= deadline || self.cancelled.load(Ordering::Relaxed) {
+            if now >= deadline || self.cancelled.load(Ordering::Acquire) {
                 return Err(RunFailure::Timeout {
                     trace: String::new(),
                 });
@@ -676,7 +842,7 @@ impl JsEngine {
             let expired = take_expired_timers(&self.state, now);
             if !expired.is_empty() {
                 for id in expired {
-                    call_orbit_resolve(&self.ctx, id, "null")?;
+                    self.call_orbit_resolve(id, "null", ext_cancel)?;
                 }
                 continue;
             }
@@ -699,7 +865,7 @@ impl JsEngine {
                         "Orbit didn't answer {} within {} s.",
                         call.method, call.timeout_secs
                     );
-                    call_orbit_reject(&self.ctx, id, code::FAILED, &msg)?;
+                    self.call_orbit_reject(id, code::FAILED, &msg, ext_cancel)?;
                 }
                 continue;
             }
@@ -755,10 +921,10 @@ impl JsEngine {
                         Ok(val) => {
                             let json_str =
                                 serde_json::to_string(&val).unwrap_or_else(|_| "null".into());
-                            call_orbit_resolve(&self.ctx, id, &json_str)?;
+                            self.call_orbit_resolve(id, &json_str, ext_cancel)?;
                         }
                         Err(err) => {
-                            call_orbit_reject(&self.ctx, id, &err.code, &err.message)?;
+                            self.call_orbit_reject(id, &err.code, &err.message, ext_cancel)?;
                         }
                     }
                 }
@@ -784,9 +950,9 @@ impl JsEngine {
     ) -> RunFailure {
         if ext_cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             RunFailure::Cancelled
-        } else if Instant::now() >= deadline
-            || self.cancelled.load(Ordering::Relaxed)
-            || exc.message.contains("interrupted")
+        } else if self.interrupted.load(Ordering::Acquire)
+            || Instant::now() >= deadline
+            || self.cancelled.load(Ordering::Acquire)
         {
             RunFailure::Timeout { trace: exc.stack }
         } else {
@@ -795,6 +961,51 @@ impl JsEngine {
                 trace: exc.stack,
             }
         }
+    }
+
+    fn call_orbit_resolve(
+        &self,
+        id: u64,
+        json_str: &str,
+        ext_cancel: Option<&AtomicBool>,
+    ) -> Result<(), RunFailure> {
+        self.ctx.with(|ctx| {
+            let func: Function = ctx
+                .globals()
+                .get("__orbit_resolve")
+                .map_err(|e| RunFailure::failed(format!("Missing __orbit_resolve: {e}")))?;
+            match func.call::<_, ()>((id, json_str)) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(self.classify(
+                    extract_caught_error(&ctx),
+                    self.current_deadline(),
+                    ext_cancel,
+                )),
+            }
+        })
+    }
+
+    fn call_orbit_reject(
+        &self,
+        id: u64,
+        err_code: &str,
+        message: &str,
+        ext_cancel: Option<&AtomicBool>,
+    ) -> Result<(), RunFailure> {
+        self.ctx.with(|ctx| {
+            let func: Function = ctx
+                .globals()
+                .get("__orbit_reject")
+                .map_err(|e| RunFailure::failed(format!("Missing __orbit_reject: {e}")))?;
+            match func.call::<_, ()>((id, err_code, message)) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(self.classify(
+                    extract_caught_error(&ctx),
+                    self.current_deadline(),
+                    ext_cancel,
+                )),
+            }
+        })
     }
 
     fn record_outcome(&self, id: u64, outcome: CallOutcome) {
@@ -1313,35 +1524,18 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-fn call_orbit_resolve(ctx: &Context, id: u64, json_str: &str) -> Result<(), RunFailure> {
+fn clear_pending_promises(ctx: &Context) {
     ctx.with(|ctx| {
-        let func: Function = ctx
-            .globals()
-            .get("__orbit_resolve")
-            .map_err(|e| RunFailure::failed(format!("Missing __orbit_resolve: {e}")))?;
-        match func.call::<_, ()>((id, json_str)) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(RunFailure::failed(extract_caught_error(&ctx).message)),
+        if let Ok(func) = ctx.globals().get::<_, Function>("__orbit_clear_pending") {
+            let _ = func.call::<_, ()>(());
         }
-    })
+    });
 }
 
-fn call_orbit_reject(
-    ctx: &Context,
-    id: u64,
-    err_code: &str,
-    message: &str,
-) -> Result<(), RunFailure> {
-    ctx.with(|ctx| {
-        let func: Function = ctx
-            .globals()
-            .get("__orbit_reject")
-            .map_err(|e| RunFailure::failed(format!("Missing __orbit_reject: {e}")))?;
-        match func.call::<_, ()>((id, err_code, message)) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(RunFailure::failed(extract_caught_error(&ctx).message)),
-        }
-    })
+fn js_value_identity(val: &JsValue<'_>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    val.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn take_expired_timers(state: &Arc<Mutex<RunState>>, now: Instant) -> Vec<u64> {
@@ -1484,8 +1678,8 @@ mod tests {
                         req.id,
                         json!({
                             "tabs": [
-                                { "tab": "t7", "url": "https://other.example/", "title": "Other" },
-                                { "tab": "t42", "url": "https://example.com/landed", "title": "Landed" },
+                                { "tab": "t7", "url": "https://other.example/", "title": "Other", "showing": false },
+                                { "tab": "t42", "url": "https://example.com/landed", "title": "Landed", "showing": true },
                             ],
                         }),
                     ),
@@ -3157,6 +3351,247 @@ mod tests {
         );
         assert_eq!(out.value["badBtoa"], json!(true));
         assert_eq!(out.value["badUrl"], json!(true));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn error_message_containing_interrupted_is_not_misclassified_as_timeout() {
+        let (_folder, client, server) = connect_mock("not-timeout-interrupted");
+        let mgr = SessionManager::new();
+
+        mgr.run(
+            client.clone(),
+            ScriptRequest {
+                code: "const kept = 99;".into(),
+                session: Some("keep-sess".into()),
+                reset: false,
+                timeout_ms: 5_000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+
+        let err = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "throw new Error('download interrupted by peer');".into(),
+                    session: Some("keep-sess".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, code::FAILED);
+        assert!(
+            err.message.contains("download interrupted by peer"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.message.contains("timed out"),
+            "user error containing 'interrupted' must not be misclassified as timeout: {err}"
+        );
+
+        // Session must NOT be tainted after a normal JS error.
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "kept".into(),
+                    session: Some("keep-sess".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.value, json!(99));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn nul_bytes_in_script_or_session_name_are_rejected_without_panicking() {
+        let (_folder, client, server) = connect_mock("nul-guard");
+        let mgr = SessionManager::new();
+
+        let bad_code = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "1 + 2\0".into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(bad_code.code, code::BAD_REQUEST);
+
+        let bad_sess = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "1 + 2".into(),
+                    session: Some("bad\0session".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(bad_sess.code, code::BAD_REQUEST);
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unhandled_promise_rejection_is_surfaced_while_handled_rejection_succeeds() {
+        let (_folder, client, server) = connect_mock("rejection-tracker");
+        let mgr = SessionManager::new();
+
+        let err = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "Promise.reject(new Error('bg boom')); return 'ok';".into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, code::FAILED);
+        assert!(
+            err.message.contains("Unhandled promise rejection") && err.message.contains("bg boom"),
+            "expected unhandled rejection error, got: {err}"
+        );
+
+        let ok = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "const p = Promise.reject(new Error('caught')); p.catch(() => {}); return 'ok';".into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(ok.value, json!("ok"));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn transformed_line_comment_hoisting_asi_and_ternary_destructuring_execute_in_quickjs() {
+        let (_folder, client, server) = connect_mock("transform-exec");
+        let mgr = SessionManager::new();
+
+        let comment_out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "1 + 2 // trailing note\n;".into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(comment_out.value, json!(3));
+
+        let hoist_out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "const r = add(2, 3);\nfunction add(a, b) { return a + b; }\n[r].map(x => x * 2)".into(),
+                    session: Some("hoist-sess".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(hoist_out.value, json!([10]));
+
+        let persist_fn = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "const { a = true ? 10 : 20 } = {}; add(a, 5)".into(),
+                    session: Some("hoist-sess".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(persist_fn.value, json!(15));
+
+        let persist_var = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: "a".into(),
+                    session: Some("hoist-sess".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(persist_var.value, json!(10));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sdk_watch_maps_timeout_ms_and_tabs_expose_showing() {
+        let (_folder, client, server) = connect_mock("watch-showing");
+        let mgr = SessionManager::new();
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: r#"
+                        const tabs = await orbit.tabs();
+                        const shown = tabs.find((t) => t.showing);
+                        const w = await shown.watch(
+                            [{ kind: "selector", value: ".done", state: "visible" }],
+                            { timeoutMs: 3210 }
+                        );
+                        return { id: shown.id, showing: shown.showing, watchParams: w.params };
+                    "#
+                    .into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.value["id"], json!("t42"));
+        assert_eq!(out.value["showing"], json!(true));
+        assert_eq!(out.value["watchParams"]["timeout_ms"], json!(3210));
+        assert!(out.value["watchParams"].get("timeoutMs").is_none());
 
         mgr.close_all();
         drop(client);

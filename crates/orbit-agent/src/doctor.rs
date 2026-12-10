@@ -156,10 +156,10 @@ impl DoctorReport {
         })
     }
 
-    /// Formats a human-readable diagnostic report for `orbit doctor`.
+    /// Formats a human-readable diagnostic report for `sedna doctor`.
     pub fn format_doctor(&self) -> String {
         let mut lines = Vec::new();
-        lines.push(format!("Orbit Doctor (orbit {})", self.cli_version));
+        lines.push(format!("Sedna Doctor (sedna {})", self.cli_version));
         lines.push(String::new());
         for check in &self.checks {
             let tag = match check.state {
@@ -234,7 +234,7 @@ impl DoctorReport {
                 }
             )
         } else {
-            "not installed (run `orbit install-cli`)".to_string()
+            "not installed (run `sedna install-cli`)".to_string()
         };
         lines.push(format!("CLI symlink:   {cli_state}"));
 
@@ -362,8 +362,8 @@ fn evaluate_cli_check(cli_install: &CliInstallStatus) -> CheckItem {
             .link_path
             .as_ref()
             .and_then(|p| p.parent())
-            .map(|d| format!("Add {} to PATH or run `orbit install-cli`.", d.display()))
-            .unwrap_or_else(|| "Run `orbit install-cli`.".to_string());
+            .map(|d| format!("Add {} to PATH or run `sedna install-cli`.", d.display()))
+            .unwrap_or_else(|| "Run `sedna install-cli`.".to_string());
         CheckItem {
             id: "cli_path",
             label: "CLI binary & PATH",
@@ -376,9 +376,9 @@ fn evaluate_cli_check(cli_install: &CliInstallStatus) -> CheckItem {
             id: "cli_path",
             label: "CLI binary & PATH",
             state: CheckState::Warn,
-            detail: "orbit symlink is not installed in PATH".to_string(),
+            detail: "sedna symlink is not installed in PATH".to_string(),
             hint: Some(
-                "Run `orbit install-cli` (or click Install CLI in Settings › Agents).".to_string(),
+                "Run `sedna install-cli` (or click Install CLI in Settings › Agents).".to_string(),
             ),
         }
     }
@@ -474,7 +474,7 @@ fn evaluate_agent_socket_check(
                 label: "Agent socket (Named Pipe)",
                 state: CheckState::Warn,
                 detail: format!("not listening ({pipe})"),
-                hint: Some("Turn on Settings › Experimental › Let agents use Orbit.".to_string()),
+                hint: Some("Turn on Settings › Experimental › Let agents use Sedna.".to_string()),
             }
         };
     }
@@ -511,7 +511,7 @@ fn evaluate_agent_socket_check(
                         path.display()
                     ),
                     hint: Some(
-                        "Toggle Settings › Experimental › Let agents use Orbit off and on."
+                        "Toggle Settings › Experimental › Let agents use Sedna off and on."
                             .to_string(),
                     ),
                 }
@@ -522,7 +522,7 @@ fn evaluate_agent_socket_check(
                     state: CheckState::Warn,
                     detail: format!("not listening at {}", path.display()),
                     hint: Some(
-                        "Turn on Settings › Experimental › Let agents use Orbit.".to_string(),
+                        "Turn on Settings › Experimental › Let agents use Sedna.".to_string(),
                     ),
                 }
             }
@@ -543,7 +543,7 @@ fn evaluate_mcp_clients_check(clients: &[ClientStatus]) -> CheckItem {
             state: CheckState::Fail,
             detail: format!("malformed config in {}", malformed.join(", ")),
             hint: Some(
-                "Fix the malformed JSON file(s) before running `orbit setup-mcp`.".to_string(),
+                "Fix the malformed JSON file(s) before running `sedna setup-mcp`.".to_string(),
             ),
         };
     }
@@ -578,7 +578,7 @@ fn evaluate_mcp_clients_check(clients: &[ClientStatus]) -> CheckItem {
                 unconfigured_detected.join(", ")
             ),
             hint: Some(
-                "Run `orbit setup-mcp` to configure remaining detected clients.".to_string(),
+                "Run `sedna setup-mcp` to configure remaining detected clients.".to_string(),
             ),
         }
     } else if !unconfigured_detected.is_empty() {
@@ -587,10 +587,10 @@ fn evaluate_mcp_clients_check(clients: &[ClientStatus]) -> CheckItem {
             label: "MCP client configs",
             state: CheckState::Warn,
             detail: format!(
-                "detected {} without Orbit configured",
+                "detected {} without Sedna configured",
                 unconfigured_detected.join(", ")
             ),
-            hint: Some("Run `orbit setup-mcp`.".to_string()),
+            hint: Some("Run `sedna setup-mcp`.".to_string()),
         }
     } else {
         CheckItem {
@@ -598,7 +598,7 @@ fn evaluate_mcp_clients_check(clients: &[ClientStatus]) -> CheckItem {
             label: "MCP client configs",
             state: CheckState::Warn,
             detail: "no MCP clients detected".to_string(),
-            hint: Some("Run `orbit setup-mcp --client <name>` to configure one.".to_string()),
+            hint: Some("Run `sedna setup-mcp --client <name>` to configure one.".to_string()),
         }
     }
 }
@@ -607,7 +607,7 @@ fn query_cli_status() -> Result<OrbitLiveStatus, String> {
     let Some(path) = protocol::cli_socket_path() else {
         return Err("HOME is not set".to_string());
     };
-    let client = Client::connect(&path, "orbit doctor", env!("CARGO_PKG_VERSION"))
+    let client = Client::connect(&path, "sedna doctor", env!("CARGO_PKG_VERSION"))
         .map_err(|err| err.message)?;
     let val = client
         .call("status", json!({}), Some(Duration::from_secs(3)))

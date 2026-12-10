@@ -24,9 +24,7 @@ use serde_json::{json, Value};
 
 use crate::{
     client::Client,
-    protocol::{
-        code, fnv1a64, short_folder, Error, LOCK_SUFFIX, MAX_LINE, MAX_SOCKET_PATH, SOCKET_OVERRIDE,
-    },
+    protocol::{code, fnv1a64, short_folder, Error, MAX_LINE, MAX_SOCKET_PATH, SOCKET_OVERRIDE},
     socket::{self, check_private_folder, connect, Listener, Stream},
 };
 
@@ -79,12 +77,6 @@ fn meta_path_for(sock_path: &Path) -> PathBuf {
     sock_path.with_extension("meta")
 }
 
-fn lock_path_for(sock_path: &Path) -> PathBuf {
-    let mut os = sock_path.as_os_str().to_os_string();
-    os.push(LOCK_SUFFIX);
-    PathBuf::from(os)
-}
-
 /// Runs `req` in the persistent session `session_id`, spawning the background
 /// `orbit __session-host <session_id>` daemon if it is not already running.
 pub fn run_in_session(
@@ -92,6 +84,12 @@ pub fn run_in_session(
     session_id: &str,
     req: ScriptRequest,
 ) -> Result<ScriptOutput, Error> {
+    if session_id.contains('\0') {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "Session id cannot contain NUL bytes.",
+        ));
+    }
     let sock_path = session_socket_path(orbit_socket, session_id);
     let stream = match connect(&sock_path) {
         Ok(stream) => stream,
@@ -175,7 +173,7 @@ fn spawn_session_host(orbit_socket: &Path, session_id: &str) -> Result<(), Error
     let exe = std::env::current_exe().map_err(|err| {
         Error::new(
             code::FAILED,
-            format!("Couldn't locate orbit binary to spawn session host: {err}"),
+            format!("Couldn't locate sedna binary to spawn session host: {err}"),
         )
     })?;
     let mut cmd = Command::new(exe);
@@ -274,19 +272,16 @@ fn exchange_ndjson(mut stream: Stream, request: &Value) -> Result<Value, Error> 
     })
 }
 
-/// RAII cleanup guard ensuring `.meta`, `.lock`, and `.sock` are removed when
-/// `serve_session` exits (normal return, error, or panic).
+/// RAII cleanup guard ensuring `.meta` is removed before `Listener` releases
+/// its `flock` and removes `.sock` when `serve_session` exits (normal return,
+/// error, or panic).
 struct CleanupGuard {
-    sock_path: PathBuf,
     meta_path: PathBuf,
-    lock_path: PathBuf,
 }
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
         fs::remove_file(&self.meta_path).ok();
-        fs::remove_file(&self.sock_path).ok();
-        fs::remove_file(&self.lock_path).ok();
     }
 }
 
@@ -324,9 +319,14 @@ pub fn serve_session(
     session_id: &str,
     idle_timeout: Duration,
 ) -> Result<(), Error> {
+    if session_id.contains('\0') {
+        return Err(Error::new(
+            code::BAD_REQUEST,
+            "Session id cannot contain NUL bytes.",
+        ));
+    }
     let sock_path = session_socket_path(orbit_socket, session_id);
     let meta_path = meta_path_for(&sock_path);
-    let lock_path = lock_path_for(&sock_path);
 
     let listener = Listener::bind(&sock_path).map_err(|err| {
         Error::new(
@@ -338,17 +338,13 @@ pub fn serve_session(
         )
     })?;
 
-    // Declared AFTER `listener`? No: we want `listener` dropped first (so it
-    // removes the socket while holding its flock) and then `cleanup` removes
-    // `.meta` and `.lock`. Rust drops locals in reverse declaration order, so
-    // `cleanup` MUST be declared before `listener` — wrap both in a tuple or
-    // bind `cleanup` before rebinding `listener`.
+    // Declared AFTER `listener` so Rust drops `_cleanup` FIRST (removing
+    // `.meta` while `listener` still holds the `flock`) and drops `listener`
+    // SECOND (removing `.sock` under its `(dev, ino)` guard and releasing the
+    // `flock`).
     let _cleanup = CleanupGuard {
-        sock_path: sock_path.clone(),
         meta_path: meta_path.clone(),
-        lock_path,
     };
-    let listener = listener;
 
     write_meta_file(&meta_path, session_id, &sock_path, orbit_socket)?;
 
@@ -371,8 +367,9 @@ pub fn serve_session(
             .checked_div(4)
             .unwrap_or(Duration::from_millis(50))
             .clamp(Duration::from_millis(10), Duration::from_millis(250));
+        let safe_wd_name: String = session_id.chars().filter(|&c| c != '\0').take(32).collect();
         std::thread::Builder::new()
-            .name(format!("orbit-session-wd-{session_id}"))
+            .name(format!("orbit-session-wd-{safe_wd_name}"))
             .spawn(move || loop {
                 if shutdown.load(Ordering::Relaxed) {
                     stop_handle.stop();
@@ -428,7 +425,6 @@ pub fn serve_session(
     if let Some(handle) = watchdog {
         handle.join().ok();
     }
-    drop(listener);
     Ok(())
 }
 
@@ -457,15 +453,17 @@ fn write_meta_file(
             ),
         )
     })?;
-    file.write_all(meta.to_string().as_bytes()).map_err(|err| {
-        Error::new(
-            code::FAILED,
-            format!(
-                "Couldn't write session metadata {}: {err}",
-                meta_path.display()
-            ),
-        )
-    })?;
+    file.write_all(meta.to_string().as_bytes())
+        .and_then(|_| file.flush())
+        .map_err(|err| {
+            Error::new(
+                code::FAILED,
+                format!(
+                    "Couldn't write session metadata {}: {err}",
+                    meta_path.display()
+                ),
+            )
+        })?;
     Ok(())
 }
 
@@ -612,11 +610,10 @@ fn write_reply(writer: &mut Stream, value: &Value) -> io::Result<()> {
     writer.flush()
 }
 
-/// Closes a running session daemon, or cleans up stale `.sock`/`.meta`/`.lock` files if dead.
+/// Closes a running session daemon, or cleans up stale `.sock`/`.meta` files if dead.
 pub fn close_session(orbit_socket: &Path, session_id: &str) -> Result<(), Error> {
     let sock_path = session_socket_path(orbit_socket, session_id);
     let meta_path = meta_path_for(&sock_path);
-    let lock_path = lock_path_for(&sock_path);
 
     match connect(&sock_path) {
         Ok(stream) => {
@@ -629,12 +626,23 @@ pub fn close_session(orbit_socket: &Path, session_id: &str) -> Result<(), Error>
             }
             Ok(())
         }
-        Err(_) => {
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
             fs::remove_file(&sock_path).ok();
             fs::remove_file(&meta_path).ok();
-            fs::remove_file(&lock_path).ok();
             Ok(())
         }
+        Err(err) => Err(Error::new(
+            code::FAILED,
+            format!(
+                "Couldn't connect to session '{session_id}' at {}: {err}",
+                sock_path.display()
+            ),
+        )),
     }
 }
 

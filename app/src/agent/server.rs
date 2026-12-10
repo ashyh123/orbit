@@ -139,34 +139,52 @@ fn start_connection(
 ) -> io::Result<()> {
     let reader = stream.try_clone()?;
     let writer = stream.try_clone()?;
-    lock(open).insert(connection, stream);
     let (replies, outgoing) = mpsc::channel::<String>();
     std::thread::Builder::new()
         .name("agent-replies".into())
         .spawn(move || write_replies(writer, &outgoing))?;
-    inbound
+    lock(open).insert(connection, stream);
+    if inbound
         .unbounded_send(Inbound::Opened {
             connection,
             replies: replies.clone(),
         })
-        .ok();
-    let open = open.clone();
-    let inbound = inbound.clone();
-    std::thread::Builder::new()
+        .is_err()
+    {
+        if let Some(stream) = lock(open).remove(&connection) {
+            stream.shutdown(std::net::Shutdown::Both).ok();
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "agent inbound channel closed",
+        ));
+    }
+    let open_for_reader = open.clone();
+    let inbound_for_reader = inbound.clone();
+    if let Err(err) = std::thread::Builder::new()
         .name("agent-requests".into())
         .spawn(move || {
             read_requests(
                 connection,
                 reader,
                 &replies,
-                &inbound,
+                &inbound_for_reader,
                 fast_router.as_deref(),
             );
-            if let Some(stream) = lock(&open).remove(&connection) {
+            if let Some(stream) = lock(&open_for_reader).remove(&connection) {
                 stream.shutdown(std::net::Shutdown::Both).ok();
             }
-            inbound.unbounded_send(Inbound::Closed { connection }).ok();
-        })?;
+            inbound_for_reader
+                .unbounded_send(Inbound::Closed { connection })
+                .ok();
+        })
+    {
+        if let Some(stream) = lock(open).remove(&connection) {
+            stream.shutdown(std::net::Shutdown::Both).ok();
+        }
+        inbound.unbounded_send(Inbound::Closed { connection }).ok();
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -204,12 +222,16 @@ fn read_requests(
                     {
                         continue;
                     }
+                    router.begin_slow_request(connection);
                 }
                 let sent = inbound.unbounded_send(Inbound::Request {
                     connection,
                     request,
                 });
                 if sent.is_err() {
+                    if let Some(router) = fast_router {
+                        router.end_slow_request(connection);
+                    }
                     return;
                 }
             }
@@ -382,5 +404,27 @@ mod tests {
             .expect("stop should not wait for a connection that can't come");
         // And the lock is let go of, so agents can be turned on again.
         serve(&path, unbounded().0).unwrap().stop();
+    }
+
+    #[test]
+    fn start_connection_cleans_up_open_map_when_inbound_is_closed() {
+        let folder = Folder::new("closed-inbound");
+        let path = folder.0.join("agent.sock");
+        let (inbound, received) = unbounded();
+        drop(received);
+        let serving = serve(&path, inbound).unwrap();
+
+        let client = socket::connect(&path).unwrap();
+        let mut line = String::new();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let read = BufReader::new(&client).read_line(&mut line).unwrap();
+        assert_eq!(read, 0, "failed start_connection should shut down stream");
+        assert!(
+            lock(&serving.open).is_empty(),
+            "failed start_connection must not leak entry in open map"
+        );
+        serving.stop();
     }
 }

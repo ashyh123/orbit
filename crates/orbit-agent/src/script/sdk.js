@@ -57,6 +57,21 @@
     entry.reject(err);
   };
 
+  globalThis.__orbit_clear_pending = function () {
+    _pending.clear();
+  };
+
+  function _normalizeTimeoutOpts(opts) {
+    if (typeof opts === "number") return { timeout_ms: opts };
+    if (!opts || typeof opts !== "object") return {};
+    const out = { ...opts };
+    if (out.timeoutMs !== undefined) {
+      if (out.timeout_ms === undefined) out.timeout_ms = out.timeoutMs;
+      delete out.timeoutMs;
+    }
+    return out;
+  }
+
   function _call(method, args) {
     // The script's own frames, so a failure can name the line that called.
     const site = String(new Error().stack || "");
@@ -366,6 +381,14 @@
     if (!res || typeof res !== "object") return res;
     if (typeof res.url === "string") page.url = res.url;
     if (typeof res.title === "string") page.title = res.title;
+    if (typeof res.loading === "boolean") page.loading = res.loading;
+    if (typeof res.showing === "boolean") {
+      page.showing = res.showing;
+      page.active = res.showing;
+    } else if (typeof res.active === "boolean") {
+      page.active = res.active;
+      page.showing = res.active;
+    }
     // navigate replies: "Now at t21: Title\nhttps://..."
     const m = typeof res.text === "string" ? res.text.match(/^Now at \S+: (.*)\n/) : null;
     if (m && m[1] !== "(no title)") page.title = m[1];
@@ -404,7 +427,10 @@
         if (meta.title !== undefined) this.title = meta.title;
         if (meta.url !== undefined) this.url = meta.url;
         if (meta.loading !== undefined) this.loading = meta.loading;
+        if (meta.showing !== undefined) this.showing = meta.showing;
+        else if (meta.active !== undefined) this.showing = meta.active;
         if (meta.active !== undefined) this.active = meta.active;
+        else if (meta.showing !== undefined) this.active = meta.showing;
         if (meta.receipt !== undefined) this.receipt = meta.receipt;
       }
     }
@@ -614,7 +640,7 @@
     }
 
     waitForDownload(opts = {}) {
-      return _call("wait_for_download", { tab: this.id, ...opts });
+      return _call("wait_for_download", { tab: this.id, ..._normalizeTimeoutOpts(opts) });
     }
 
     scroll(opts = {}) {
@@ -630,7 +656,7 @@
     }
 
     wait(opts = {}) {
-      return _call("wait", { tab: this.id, ...opts });
+      return _call("wait", { tab: this.id, ..._normalizeTimeoutOpts(opts) });
     }
 
     waitForText(value, timeoutMs) { return _waitKind(this, "text", value, timeoutMs); }
@@ -640,14 +666,14 @@
       else if (opts && typeof opts === "object") {
         if (opts.state !== undefined) params.state = String(opts.state);
         if (opts.timeout_ms !== undefined) params.timeout_ms = opts.timeout_ms;
+        else if (opts.timeoutMs !== undefined) params.timeout_ms = opts.timeoutMs;
       }
       return this.wait(params);
     }
     waitForFunction(fn, arg, opts) {
       const params = { for: "function", value: typeof fn === "function" ? fn.toString() : String(fn) };
       if (arg !== undefined) params.arg = arg;
-      if (typeof opts === "number") params.timeout_ms = opts;
-      else if (opts && typeof opts === "object") Object.assign(params, opts);
+      Object.assign(params, _normalizeTimeoutOpts(opts));
       return this.wait(params);
     }
     waitForUrl(value, timeoutMs) { return _waitThenRefresh(this, "url", value, timeoutMs); }
@@ -656,7 +682,7 @@
 
     watch(conditions, opts = {}) {
       const list = Array.isArray(conditions) ? conditions : [conditions];
-      const extra = typeof opts === "number" ? { timeout_ms: opts } : (opts ?? {});
+      const extra = _normalizeTimeoutOpts(opts);
       return _call("wait", { tab: this.id, for: "watch", conditions: list, ...extra });
     }
 

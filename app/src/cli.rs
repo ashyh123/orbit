@@ -503,7 +503,7 @@ fn resolve_cli_choice(params: &Value, scanned: &[Source]) -> Result<Choice, Erro
                 return Err(Error::new(
                     code::BAD_REQUEST,
                     format!(
-                        "No importable profiles found for browser {browser_key:?}. Run `orbit import list` to see available browsers."
+                        "No importable profiles found for browser {browser_key:?}. Run `sedna import list` to see available browsers."
                     ),
                 ));
             }
@@ -531,7 +531,7 @@ fn resolve_cli_choice(params: &Value, scanned: &[Source]) -> Result<Choice, Erro
                             return Err(Error::new(
                                 code::BAD_REQUEST,
                                 format!(
-                                    "Profile {wanted:?} not found for browser {browser_key:?}."
+                                    "Profile {wanted:?} not found for browser {browser_key:?}. Run `sedna import list` to see available profiles."
                                 ),
                             ));
                         }
@@ -544,7 +544,7 @@ fn resolve_cli_choice(params: &Value, scanned: &[Source]) -> Result<Choice, Erro
     if source_ids.is_empty() {
         return Err(Error::new(
             code::BAD_REQUEST,
-            "No browser profiles selected to import.",
+            "No browser profiles selected to import. Run `sedna import list` to see available browsers.",
         ));
     }
 
@@ -562,11 +562,17 @@ fn resolve_cli_choice(params: &Value, scanned: &[Source]) -> Result<Choice, Erro
 fn handle_import_run(request: Request, replies: Replies, cx: &mut App) {
     let params = request.params.clone();
     cx.spawn(async move |cx| {
-        let scanned = cx
+        // Both `browser_import::scan` and `resolve_cli_choice` (which scans
+        // custom `--data-path` directories) perform blocking filesystem I/O,
+        // so run them together on the background executor off the GPUI thread.
+        let choice = cx
             .background_executor()
-            .spawn(async { browser_import::scan() })
+            .spawn(async move {
+                let scanned = browser_import::scan();
+                resolve_cli_choice(&params, &scanned)
+            })
             .await;
-        let choice = match resolve_cli_choice(&params, &scanned) {
+        let choice = match choice {
             Ok(choice) => choice,
             Err(error) => {
                 send_reply(&replies, Reply::error(request.id, error));
@@ -707,6 +713,16 @@ mod tests {
             resolve_cli_choice(&json!({ "blocks": [{ "browser": "safari" }] }), &scanned)
                 .unwrap_err();
         assert_eq!(guided_err.code, code::BAD_REQUEST);
+        assert!(
+            guided_err.message.contains("sedna import list"),
+            "{}",
+            guided_err.message
+        );
+        assert!(
+            !guided_err.message.contains("orbit import list"),
+            "{}",
+            guided_err.message
+        );
     }
 
     #[test]

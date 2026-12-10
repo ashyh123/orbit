@@ -864,10 +864,26 @@ fn rewrite_statement(src: &str, slice: &[Token], auto_return: bool, out: &mut St
     let core_out_start = out.len();
 
     if auto_return {
+        let has_semi = core_tokens
+            .last()
+            .is_some_and(|t| t.kind == TokenKind::Punct && t.text(src) == ";");
+        let expr_tokens = if has_semi {
+            &core_tokens[..core_tokens.len() - 1]
+        } else {
+            core_tokens
+        };
+        let ends_with_line_comment = expr_tokens
+            .iter()
+            .rev()
+            .find(|t| t.kind != TokenKind::Whitespace)
+            .is_some_and(|t| t.kind == TokenKind::Comment && t.text(src).starts_with("//"));
         let core_str = src[core_start..core_end].trim_end();
         let stripped = core_str.strip_suffix(';').unwrap_or(core_str).trim_end();
         out.push_str("return (");
         out.push_str(stripped);
+        if ends_with_line_comment {
+            out.push('\n');
+        }
         out.push_str(");");
     } else if matches!(first_text, "const" | "let" | "var") {
         rewrite_var_decl(src, core_tokens, out);
@@ -913,10 +929,12 @@ fn rewrite_fn_decl(src: &str, core_tokens: &[Token], is_async: bool, out: &mut S
     if let Some(idx) = name_idx {
         if core_tokens[idx].kind == TokenKind::Ident {
             let name = core_tokens[idx].text(src);
-            out.push_str("globalThis.");
+            out.push_str(full);
+            out.push_str(" globalThis.");
             out.push_str(name);
             out.push_str(" = ");
-            out.push_str(full);
+            out.push_str(name);
+            out.push(';');
             return;
         }
     }
@@ -1077,10 +1095,10 @@ fn extract_object_prop_binding(
     if item.is_empty() || try_extract_rest(src, &item, out) {
         return;
     }
-    if let Some(colon_idx) = item
-        .iter()
-        .position(|t| t.depth == base_depth && t.kind == TokenKind::Punct && t.text(src) == ":")
-    {
+    let first_colon_or_eq = item.iter().position(|t| {
+        t.depth == base_depth && t.kind == TokenKind::Punct && matches!(t.text(src), ":" | "=")
+    });
+    if let Some(colon_idx) = first_colon_or_eq.filter(|&idx| item[idx].text(src) == ":") {
         extract_sig_pattern(src, &item[colon_idx + 1..], out);
         return;
     }
@@ -1187,15 +1205,70 @@ mod tests {
     fn hoists_function_and_async_function() {
         assert_eq!(
             transform_script("function add(a, b) { return a + b; }"),
-            "globalThis.add = function add(a, b) { return a + b; }"
+            "function add(a, b) { return a + b; } globalThis.add = add;"
         );
         assert_eq!(
-            transform_script("async function fetchTitle(p) { return await p.eval(() => document.title); }"),
-            "globalThis.fetchTitle = async function fetchTitle(p) { return await p.eval(() => document.title); }"
+            transform_script(
+                "async function fetchTitle(p) { return await p.eval(() => document.title); }"
+            ),
+            "async function fetchTitle(p) { return await p.eval(() => document.title); } globalThis.fetchTitle = fetchTitle;"
         );
         assert_eq!(
             transform_script("function add(a, b) { return a + b; }\nadd(2, 3)"),
-            "globalThis.add = function add(a, b) { return a + b; }\nreturn (add(2, 3));"
+            "function add(a, b) { return a + b; } globalThis.add = add;\nreturn (add(2, 3));"
+        );
+    }
+
+    #[test]
+    fn auto_return_inserts_newline_before_closing_paren_after_line_comment() {
+        let src = "1 + 2 // note\n;";
+        let out = transform_script(src);
+        assert_eq!(out, "return (1 + 2 // note\n);");
+        assert_eq!(out.matches('\n').count(), src.matches('\n').count());
+
+        let multi = "foo() // first\n  // second\n;";
+        let multi_out = transform_script(multi);
+        assert_eq!(multi_out, "return (foo() // first\n  // second\n);");
+        assert_eq!(multi_out.matches('\n').count(), multi.matches('\n').count());
+
+        // `//` inside a string literal must not be mistaken for a line comment.
+        assert_eq!(
+            transform_script("\"https://example.com\";"),
+            "return (\"https://example.com\");"
+        );
+    }
+
+    #[test]
+    fn fn_decl_preserves_hoisting_and_avoids_asi_hazard() {
+        assert_eq!(
+            transform_script("function f(x) { return x; }\n[1, 2].map(f)"),
+            "function f(x) { return x; } globalThis.f = f;\nreturn ([1, 2].map(f));"
+        );
+        assert_eq!(
+            transform_script("const r = add(2, 3);\nfunction add(a, b) { return a + b; }\nr"),
+            "globalThis.r = add(2, 3);\nfunction add(a, b) { return a + b; } globalThis.add = add;\nreturn (r);"
+        );
+        assert_eq!(
+            transform_script("function* gen() { yield 1; }"),
+            "function* gen() { yield 1; } globalThis.gen = gen;"
+        );
+    }
+
+    #[test]
+    fn object_destructuring_default_with_ternary_binds_lhs() {
+        assert_eq!(
+            transform_script("const { a = cond ? b : c } = obj;"),
+            "const { a = cond ? b : c } = obj; globalThis.a = a;"
+        );
+        assert_eq!(
+            transform_script("const { key: a = cond ? b : c, d = x ? y : z } = obj;"),
+            "const { key: a = cond ? b : c, d = x ? y : z } = obj; globalThis.a = a; globalThis.d = d;"
+        );
+        assert_eq!(
+            transform_script(
+                "const { [k ? \"x\" : \"y\"]: v = a ? b : c, nested: { p = q ? r : s } = {} } = obj;"
+            ),
+            "const { [k ? \"x\" : \"y\"]: v = a ? b : c, nested: { p = q ? r : s } = {} } = obj; globalThis.v = v; globalThis.p = p;"
         );
     }
 

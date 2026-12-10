@@ -318,7 +318,7 @@ fn js_str(s: &str) -> String {
 fn ensure_page_preamble(lines: &mut Vec<String>, has_page: &mut bool) {
     if !*has_page {
         lines.push("const _tabs = await orbit.tabs();".to_string());
-        lines.push("let page = _tabs.find((t) => t.active) || _tabs[0];".to_string());
+        lines.push("let page = _tabs.find((t) => t.showing || t.active) || _tabs[0];".to_string());
         lines
             .push("if (!page) throw new Error(\"No active tab available for skill\");".to_string());
         *has_page = true;
@@ -405,7 +405,10 @@ pub fn compile_recorded_steps_to_skill(
 
     if !has_page {
         lines.push("const _tabs = await orbit.tabs();".to_string());
-        lines.push("const page = _tabs.find((t) => t.active) || _tabs[0] || null;".to_string());
+        lines.push(
+            "const page = _tabs.find((t) => t.showing || t.active) || _tabs[0] || null;"
+                .to_string(),
+        );
     }
     lines.push("return { ok: true, url: page ? (page.url ?? null) : null };".to_string());
 

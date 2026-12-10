@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Condvar, Mutex, OnceLock, Weak,
+        mpsc, Arc, Condvar, Mutex, OnceLock, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -865,11 +865,49 @@ impl TabSession {
 
 /// Process-wide pool of persistent per-target DevTools sessions.
 static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<TabSession>>>> = OnceLock::new();
+/// Per-target single-flight locks serializing initial `attach_with_ffi` calls so
+/// concurrent callers cannot spawn duplicate `devtools-events-*` threads.
+static ATTACH_LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_UPLOAD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum number of CDP child iframes traversed per snapshot.
+const MAX_CDP_IFRAMES: usize = 32;
+/// Maximum nesting depth when traversing `Page.getFrameTree` child frames.
+const MAX_CDP_IFRAME_DEPTH: usize = 16;
+
 fn sessions_pool() -> &'static Mutex<HashMap<String, Arc<TabSession>>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn attach_locks_pool() -> &'static Mutex<HashMap<String, Weak<Mutex<()>>>> {
+    ATTACH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn attach_lock_for(target: &str) -> Arc<Mutex<()>> {
+    let mut locks = attach_locks_pool()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(lock) = locks.get(target).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(target.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
+fn try_get_live_session(target: &str, has_live_ffi: bool) -> Option<Arc<TabSession>> {
+    let pool = sessions_pool()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existing = pool.get(target)?;
+    let should_upgrade = has_live_ffi && existing.is_pipe();
+    if !existing.is_dead() && !should_upgrade {
+        Some(Arc::clone(existing))
+    } else {
+        None
+    }
 }
 
 fn evict_if_same(target: &str, session_id: u64) {
@@ -1086,19 +1124,25 @@ impl Page {
     /// to FFI.
     pub fn attach_with_ffi(target: &str, ffi: Option<Arc<DevToolsFfi>>) -> Result<Self, String> {
         let live_ffi = ffi.filter(|f| f.is_alive());
-        {
-            let pool = sessions_pool()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = pool.get(target) {
-                let should_upgrade = live_ffi.is_some() && existing.is_pipe();
-                if !existing.is_dead() && !should_upgrade {
-                    return Ok(Self {
-                        target: target.to_string(),
-                        session: Arc::clone(existing),
-                    });
-                }
-            }
+        if let Some(existing) = try_get_live_session(target, live_ffi.is_some()) {
+            return Ok(Self {
+                target: target.to_string(),
+                session: existing,
+            });
+        }
+
+        // Serialize initialization per target so concurrent callers share one
+        // session and never spawn duplicate `devtools-events-*` pump threads.
+        let target_lock = attach_lock_for(target);
+        let _attach_guard = target_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some(existing) = try_get_live_session(target, live_ffi.is_some()) {
+            return Ok(Self {
+                target: target.to_string(),
+                session: existing,
+            });
         }
 
         let (transport, rx) = if let Some(ffi) = live_ffi {
@@ -1509,9 +1553,10 @@ impl Page {
             .ask(
                 "(() => {
                     let secretCount = 0;
-                    const check = (root) => {
-                        if (!root || !root.querySelectorAll) return;
-                        const inputs = root.querySelectorAll('input[type=\"password\"], input[autocomplete]');
+                    let iframeCount = 0;
+                    const check = (root, depth) => {
+                        if (!root || !root.querySelectorAll || depth > 8) return;
+                        const inputs = root.querySelectorAll('input[type=\"password\"], input[autocomplete], textarea[autocomplete]');
                         for (const el of inputs) {
                             if ((el.type || '').toLowerCase() === 'password') {
                                 secretCount++;
@@ -1527,19 +1572,18 @@ impl Page {
                                 secretCount++;
                             }
                         }
-                    };
-                    let iframeCount = 0;
-                    try {
-                        check(document);
-                        const frames = document.querySelectorAll('iframe');
-                        iframeCount = frames.length;
+                        const frames = root.querySelectorAll('iframe');
+                        iframeCount += frames.length;
                         for (const f of frames) {
                             try {
-                                if (f.contentDocument) check(f.contentDocument);
+                                if (f.contentDocument) check(f.contentDocument, depth + 1);
                             } catch (_) {
                                 secretCount++;
                             }
                         }
+                    };
+                    try {
+                        check(document, 0);
                     } catch (_) {
                         secretCount = 1;
                     }
@@ -1590,7 +1634,7 @@ impl Page {
         let secret = if secret_count == 0 {
             HashSet::new()
         } else {
-            self.secret_fields_targeted().map_err(|error| {
+            self.secret_fields_targeted_on(None).map_err(|error| {
                 format!("The page's fields could not be checked for secrets: {error}")
             })?
         };
@@ -1631,56 +1675,110 @@ impl Page {
                 main_snap
             } else {
                 frames.sort_by(|a, b| a.0.cmp(&b.0));
-                let empty_secret = HashSet::new();
                 let mut frame_snaps = Vec::new();
                 let mut covered_urls = HashSet::new();
+                let mut used_bytes = main_snap.text.len();
+                let mut used_refs = main_snap.refs.len();
+                let mut included_frames = 0usize;
 
-                let mut append_frame_ax =
-                    |session: Option<&str>, params: Value, label: String, store_cid: String| {
-                        let Ok(child_tree) =
-                            self.call_on(session, "Accessibility.getFullAXTree", params)
-                        else {
-                            return;
-                        };
-                        let child_nodes =
-                            child_tree["nodes"].as_array().cloned().unwrap_or_default();
-                        if child_nodes.is_empty() {
-                            return;
-                        }
-                        let (child_snap, updated_next_ref) = snapshot::build_with_refs(
-                            &child_nodes,
-                            &empty_secret,
-                            options,
-                            None,
-                            prev_node_to_ref,
-                            next_ref,
-                        );
-                        next_ref = updated_next_ref;
-                        frame_snaps.push((label, store_cid, child_snap));
+                let mut can_add_frames = true;
+                let mut append_frame_ax = |session: Option<&str>,
+                                           params: Value,
+                                           label: String,
+                                           store_cid: String|
+                 -> bool {
+                    if included_frames >= MAX_CDP_IFRAMES {
+                        return false;
+                    }
+                    let header_len = "\n- iframe \"\"\n".len() + label.len();
+                    let remaining_bytes = options.max_bytes.saturating_sub(used_bytes);
+                    let remaining_refs = options.max_refs.saturating_sub(used_refs);
+                    if remaining_bytes <= header_len || (options.interactive && remaining_refs == 0)
+                    {
+                        return true;
+                    }
+                    let Ok(child_tree) =
+                        self.call_on(session, "Accessibility.getFullAXTree", params)
+                    else {
+                        return true;
                     };
+                    let child_nodes = child_tree["nodes"].as_array().cloned().unwrap_or_default();
+                    if child_nodes.is_empty() {
+                        return true;
+                    }
+                    // Check secret fields inside OOPIF child sessions (fail-closed)
+                    // and reuse root-session secrets for same-process subframes.
+                    let child_secret = match session {
+                        Some(cid) => match self.secret_fields_targeted_on(Some(cid)) {
+                            Ok(found) => Some(found),
+                            Err(_) => return true,
+                        },
+                        None => None,
+                    };
+                    let frame_secret = child_secret.as_ref().unwrap_or(&secret);
+                    let child_options = Options {
+                        max_bytes: remaining_bytes - header_len,
+                        max_refs: remaining_refs,
+                        ..options
+                    };
+                    let (child_snap, updated_next_ref) = snapshot::build_with_refs(
+                        &child_nodes,
+                        frame_secret,
+                        child_options,
+                        None,
+                        prev_node_to_ref,
+                        next_ref,
+                    );
+                    if child_snap.refs.is_empty() && child_snap.text.trim().starts_with('(') {
+                        return true;
+                    }
+                    let indented_bytes: usize = child_snap
+                        .text
+                        .lines()
+                        .filter(|l| !l.is_empty())
+                        .map(|l| 2 + l.len() + 1)
+                        .sum();
+                    if used_bytes + header_len + indented_bytes > options.max_bytes {
+                        return true;
+                    }
+                    used_bytes += header_len + indented_bytes;
+                    used_refs += child_snap.refs.len();
+                    included_frames += 1;
+                    next_ref = updated_next_ref;
+                    frame_snaps.push((label, store_cid, child_snap));
+                    included_frames < MAX_CDP_IFRAMES
+                };
 
                 // 1. Cross-site OOPIF child sessions from Target.setAutoAttach.
                 for (cid, frame) in frames {
+                    if !can_add_frames {
+                        break;
+                    }
                     let label = if !frame.url.is_empty() {
                         covered_urls.insert(frame.url.clone());
                         frame.url
                     } else {
                         frame.title
                     };
-                    append_frame_ax(Some(&cid), json!({}), label, cid.clone());
+                    can_add_frames = append_frame_ax(Some(&cid), json!({}), label, cid.clone());
                 }
 
                 // 2. Same-process child iframes (including different-port localhost/127.0.0.1)
                 // via Page.getFrameTree + Accessibility.getFullAXTree({ frameId }).
-                if iframe_count > 0 {
+                if iframe_count > 0 && can_add_frames {
                     if let Ok(ft) = self.call("Page.getFrameTree", json!({})) {
-                        let mut stack: Vec<&Value> = ft["frameTree"]["childFrames"]
+                        let mut stack: Vec<(&Value, usize)> = ft["frameTree"]["childFrames"]
                             .as_array()
-                            .map(|a| a.iter().collect())
+                            .map(|a| a.iter().map(|v| (v, 1)).collect())
                             .unwrap_or_default();
-                        while let Some(entry) = stack.pop() {
-                            if let Some(sub) = entry["childFrames"].as_array() {
-                                stack.extend(sub.iter());
+                        while let Some((entry, depth)) = stack.pop() {
+                            if !can_add_frames {
+                                break;
+                            }
+                            if depth < MAX_CDP_IFRAME_DEPTH {
+                                if let Some(sub) = entry["childFrames"].as_array() {
+                                    stack.extend(sub.iter().map(|v| (v, depth + 1)));
+                                }
                             }
                             let Some(fid) = entry["frame"]["id"].as_str() else {
                                 continue;
@@ -1693,7 +1791,7 @@ impl Page {
                                 continue;
                             }
                             covered_urls.insert(furl.to_string());
-                            append_frame_ax(
+                            can_add_frames = append_frame_ax(
                                 None,
                                 json!({ "frameId": fid }),
                                 furl.to_string(),
@@ -1740,14 +1838,20 @@ impl Page {
     }
 
     /// Targeted lookup of secret fields (passwords, cards, one-time codes)
-    /// without serializing the entire DOM via `DOM.getFlattenedDocument`.
-    fn secret_fields_targeted(&self) -> Result<HashSet<i64>, String> {
-        self.call("DOM.enable", json!({}))?;
-        let _ = self.call("DOM.getDocument", json!({ "depth": 0 }));
-        let search = self.call(
+    /// across the target document and same-process subframes (or an OOPIF
+    /// `child_session` when `Some`) without serializing the entire DOM via
+    /// `DOM.getFlattenedDocument`.
+    fn secret_fields_targeted_on(
+        &self,
+        child_session: Option<&str>,
+    ) -> Result<HashSet<i64>, String> {
+        self.call_on(child_session, "DOM.enable", json!({}))?;
+        let _ = self.call_on(child_session, "DOM.getDocument", json!({ "depth": 0 }));
+        let search = self.call_on(
+            child_session,
             "DOM.performSearch",
             json!({
-                "query": "input[type=\"password\"], input[autocomplete]",
+                "query": "input[type=\"password\"], input[autocomplete], textarea[autocomplete]",
                 "includeUserAgentShadowDOM": true,
             }),
         )?;
@@ -1757,7 +1861,8 @@ impl Page {
         let count = search["resultCount"].as_u64().unwrap_or(0);
         let mut hidden = HashSet::new();
         let fetch_res = if count > 0 {
-            self.call(
+            self.call_on(
+                child_session,
                 "DOM.getSearchResults",
                 json!({
                     "searchId": search_id,
@@ -1774,7 +1879,9 @@ impl Page {
                     if id == 0 {
                         continue;
                     }
-                    if let Ok(described) = self.call("DOM.describeNode", json!({ "nodeId": id })) {
+                    if let Ok(described) =
+                        self.call_on(child_session, "DOM.describeNode", json!({ "nodeId": id }))
+                    {
                         let node = &described["node"];
                         if is_secret_field(node) {
                             if let Some(backend_id) = node["backendNodeId"].as_i64() {
@@ -1785,7 +1892,11 @@ impl Page {
                 }
             }
         }
-        let _ = self.call("DOM.discardSearchResults", json!({ "searchId": search_id }));
+        let _ = self.call_on(
+            child_session,
+            "DOM.discardSearchResults",
+            json!({ "searchId": search_id }),
+        );
         Ok(hidden)
     }
 
@@ -1816,12 +1927,6 @@ impl Page {
         let x = (at(0) + at(2) + at(4) + at(6)) / 4.;
         let y = (at(1) + at(3) + at(5) + at(7)) / 4.;
         Ok((x, y))
-    }
-
-    /// The middle of an element, in the page's view, after bringing it into
-    /// view.
-    fn middle_of(&self, node: i64) -> Result<(f64, f64), Trouble> {
-        self.middle_of_in(None, node)
     }
 
     /// The middle of an element in `child_session` (or the main frame when
@@ -2893,22 +2998,33 @@ impl Page {
         Ok((at, went, readback))
     }
 
-    /// Executes an atomic multi-step renderer transaction (`op: "tx"`).
-    pub fn run_renderer_tx(
+    /// Executes an atomic multi-step renderer transaction (`op: "tx"`), targeting
+    /// `frame_id` when `Some` (non-empty, non-`"main"`) or the main frame when
+    /// `None`. Preserves the responding `payload.frame_id` on the returned JSON
+    /// object so fused snapshots retain the exact frame id.
+    pub fn run_renderer_tx_with_frame(
         &self,
         bridge: &gpui_cef::RendererBridge,
-        frame_id: &str,
+        frame_id: Option<&str>,
         tx_params: &Value,
     ) -> Result<Value, Trouble> {
-        let target_frame = if frame_id == "main" { "" } else { frame_id };
-        renderer_call(
+        let target_frame = match frame_id {
+            None | Some("") | Some("main") => "",
+            Some(fid) => fid,
+        };
+        let (payload, mut resp) = renderer_call(
             bridge,
             target_frame,
             "tx",
             tx_params,
             Duration::from_secs(3),
-        )
-        .map(|(_, r)| r)
+        )?;
+        if !payload.frame_id.is_empty() {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("frame_id".to_string(), json!(payload.frame_id));
+            }
+        }
+        Ok(resp)
     }
 
     /// Renderer-backed fast `<select>` option selection.
@@ -3513,6 +3629,15 @@ impl Page {
 
     fn capture_screenshot_params(
         &self,
+        params: Value,
+        opts: &ScreenshotOptions,
+    ) -> Result<ScreenshotOutput, Trouble> {
+        self.capture_screenshot_params_on(None, params, opts)
+    }
+
+    fn capture_screenshot_params_on(
+        &self,
+        session: Option<&str>,
         mut params: Value,
         opts: &ScreenshotOptions,
     ) -> Result<ScreenshotOutput, Trouble> {
@@ -3525,7 +3650,7 @@ impl Page {
             params["quality"] = json!(opts.quality.clamp(1, 100));
         }
 
-        let shot = self.call("Page.captureScreenshot", params)?;
+        let shot = self.call_on(session, "Page.captureScreenshot", params)?;
         let b64 = shot["data"]
             .as_str()
             .ok_or_else(|| Trouble::Failed("Chromium gave no picture".into()))?;
@@ -3579,26 +3704,28 @@ impl Page {
         self.capture_screenshot_params(json!({ "clip": clip }), opts)
     }
 
-    /// Captures a screenshot with configurable format, quality, CSS 1× scaling,
-    /// full-page mode, and optional direct-to-file saving.
-    pub fn screenshot_with(
+    /// Captures a screenshot scoped to an optional child CDP `session` (for
+    /// OOPIF iframe refs) or the main frame when `session` is `None`.
+    pub fn screenshot_with_session(
         &self,
+        session: Option<&str>,
         node: Option<i64>,
         opts: &ScreenshotOptions,
     ) -> Result<ScreenshotOutput, Trouble> {
+        let session = session.filter(|s| !s.is_empty());
         let mut params = json!({});
 
         if let Some(node) = node {
-            self.middle_of(node)?;
+            self.middle_of_in(session, node)?;
             let model = self
-                .call("DOM.getBoxModel", json!({ "backendNodeId": node }))
+                .call_on(session, "DOM.getBoxModel", json!({ "backendNodeId": node }))
                 .map_err(gone_or_failed)?;
             let border = model["model"]["border"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
             let at = |index: usize| border.get(index).and_then(Value::as_f64).unwrap_or(0.);
-            let metrics = self.call("Page.getLayoutMetrics", json!({}))?;
+            let metrics = self.call_on(session, "Page.getLayoutMetrics", json!({}))?;
             let view = &metrics["cssVisualViewport"];
             let page_x = view["pageX"].as_f64().unwrap_or(0.);
             let page_y = view["pageY"].as_f64().unwrap_or(0.);
@@ -3614,7 +3741,7 @@ impl Page {
         } else if opts.full_page {
             params["captureBeyondViewport"] = json!(true);
         } else if opts.scale_css {
-            let metrics = self.call("Page.getLayoutMetrics", json!({}))?;
+            let metrics = self.call_on(session, "Page.getLayoutMetrics", json!({}))?;
             let view = &metrics["cssVisualViewport"];
             let x = view["pageX"].as_f64().unwrap_or(0.);
             let y = view["pageY"].as_f64().unwrap_or(0.);
@@ -3631,18 +3758,133 @@ impl Page {
             }
         }
 
-        self.capture_screenshot_params(params, opts)
+        self.capture_screenshot_params_on(session, params, opts)
     }
 
     /// Evaluates a JavaScript expression in the page, awaiting any returned
     /// Promise and returning its JSON value. Script still running past
     /// `timeout` is stopped so the tab stays usable.
     pub fn eval(&self, expression: &str, timeout: Duration) -> Result<Value, Trouble> {
-        match self.call_timeout(
+        let res = self.call_timeout(
             "Runtime.evaluate",
             user_eval_params(expression, timeout),
             timeout + USER_EVAL_GRACE,
-        ) {
+        );
+        self.finish_eval_answer(res, timeout)
+    }
+
+    /// Evaluates a JavaScript expression like [`Page::eval`], checking `cancel`
+    /// while waiting and aborting promptly with `Trouble::Failed("Cancelled.")`
+    /// (stopping runaway JS if needed) when cancellation is signalled.
+    pub fn eval_cancellable(
+        &self,
+        expression: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Value, Trouble> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Trouble::Failed("Cancelled.".into()));
+        }
+        let params = user_eval_params(expression, timeout);
+        let total_timeout = timeout + USER_EVAL_GRACE;
+        let deadline = Instant::now() + total_timeout;
+
+        let outcome = match &self.session.transport {
+            Transport::Ffi(ffi) => {
+                let wake_state = Arc::clone(&self.session.state);
+                let wake: gpui_cef::devtools::WakeCallback = Arc::new(move || {
+                    let _guard = wake_state
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    wake_state.1.notify_all();
+                });
+                let mut pending =
+                    match ffi.start_pipeline(None, &[("Runtime.evaluate", params)], Some(wake)) {
+                        Ok(pending) => pending,
+                        Err(err) => {
+                            if is_session_dead_error(&err) {
+                                self.session.mark_dead();
+                                evict_if_same(&self.target, self.session.id);
+                            }
+                            return Err(err.into());
+                        }
+                    };
+                let (lock, cvar) = &*self.session.state;
+                let mut st = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if let Some(res) = pending.try_poll() {
+                        drop(st);
+                        break EvalWaitOutcome::Completed(
+                            res.map(|mut vals| vals.pop().unwrap_or(Value::Null)),
+                        );
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        drop(st);
+                        drop(pending);
+                        break EvalWaitOutcome::Cancelled;
+                    }
+                    if st.dead {
+                        drop(st);
+                        drop(pending);
+                        break EvalWaitOutcome::Completed(Err("The tab closed.".into()));
+                    }
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        drop(st);
+                        drop(pending);
+                        break EvalWaitOutcome::TimedOut;
+                    };
+                    if rem.is_zero() {
+                        drop(st);
+                        drop(pending);
+                        break EvalWaitOutcome::TimedOut;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(st, rem.min(Duration::from_millis(50)))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st = guard;
+                }
+            }
+            Transport::Pipe(_) => {
+                let session = Arc::clone(&self.session);
+                let (tx, rx) = mpsc::channel();
+                let _ = thread::spawn(move || {
+                    let res = session.call_on(None, "Runtime.evaluate", params, total_timeout);
+                    let _ = tx.send(res);
+                });
+                poll_cancellable_rx(&rx, cancel, deadline)
+            }
+        };
+
+        match outcome {
+            EvalWaitOutcome::Completed(res) => {
+                if let Err(ref err) = res {
+                    if is_session_dead_error(err) {
+                        self.session.mark_dead();
+                        evict_if_same(&self.target, self.session.id);
+                    }
+                }
+                self.finish_eval_answer(res, timeout)
+            }
+            EvalWaitOutcome::Cancelled => {
+                let _ = self.stop_runaway_script();
+                Err(Trouble::Failed("Cancelled.".into()))
+            }
+            EvalWaitOutcome::TimedOut => {
+                let stopped = self.stop_runaway_script();
+                Err(Trouble::Failed(eval_overrun_message(timeout, stopped)))
+            }
+        }
+    }
+
+    fn finish_eval_answer(
+        &self,
+        res: Result<Value, String>,
+        timeout: Duration,
+    ) -> Result<Value, Trouble> {
+        match res {
             Ok(answer) => extract_eval_result(answer),
             Err(err) if is_terminated_error(&err) => {
                 Err(Trouble::Failed(eval_overrun_message(timeout, true)))
@@ -4667,6 +4909,37 @@ const USER_EVAL_GRACE: Duration = Duration::from_millis(500);
 /// How long `stop_runaway_script` waits to see whether the page is idle.
 const USER_EVAL_PROBE: Duration = Duration::from_millis(300);
 
+enum EvalWaitOutcome {
+    Completed(Result<Value, String>),
+    Cancelled,
+    TimedOut,
+}
+
+fn poll_cancellable_rx(
+    rx: &mpsc::Receiver<Result<Value, String>>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> EvalWaitOutcome {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return EvalWaitOutcome::Cancelled;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return EvalWaitOutcome::TimedOut;
+        };
+        if rem.is_zero() {
+            return EvalWaitOutcome::TimedOut;
+        }
+        match rx.recv_timeout(rem.min(Duration::from_millis(50))) {
+            Ok(res) => return EvalWaitOutcome::Completed(res),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return EvalWaitOutcome::Completed(Err("The tab closed.".into()));
+            }
+        }
+    }
+}
+
 /// `Runtime.evaluate` params for user-supplied JS. `timeout` makes V8
 /// terminate synchronous execution that runs past it.
 fn user_eval_params(expression: &str, timeout: Duration) -> Value {
@@ -4840,10 +5113,13 @@ fn gone_or_failed(message: String) -> Trouble {
 /// lists it, is a field whose value is a secret: a password, a card's details,
 /// or a one-time code.
 fn is_secret_field(node: &Value) -> bool {
-    if !node["nodeName"]
+    let is_input = node["nodeName"]
         .as_str()
-        .is_some_and(|name| name.eq_ignore_ascii_case("input"))
-    {
+        .is_some_and(|name| name.eq_ignore_ascii_case("input"));
+    let is_textarea = node["nodeName"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("textarea"));
+    if !is_input && !is_textarea {
         return false;
     }
     // Attributes come as a flat list: name, value, name, value.
@@ -4860,7 +5136,7 @@ fn is_secret_field(node: &Value) -> bool {
             .and_then(|pair| pair.get(1))
             .map(|value| value.to_ascii_lowercase())
     };
-    if attribute("type").as_deref() == Some("password") {
+    if is_input && attribute("type").as_deref() == Some("password") {
         return true;
     }
     attribute("autocomplete").is_some_and(|fill| {
@@ -6683,5 +6959,80 @@ mod tests {
         assert_eq!(hit.detail["status"], 200);
         assert_eq!(state.0.lock().unwrap().network_watchers, 0);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn attach_lock_serializes_same_target_and_prunes_dead_entries() {
+        let target_a = "unit-test-attach-lock-target-a";
+        let target_b = "unit-test-attach-lock-target-b";
+        let lock_a1 = attach_lock_for(target_a);
+        let lock_a2 = attach_lock_for(target_a);
+        let lock_b = attach_lock_for(target_b);
+
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+
+        drop(lock_a1);
+        drop(lock_a2);
+        drop(lock_b);
+
+        // Next lookup triggers `retain`, pruning released targets.
+        let _fresh = attach_lock_for("unit-test-attach-lock-target-c");
+        let locks = attach_locks_pool().lock().unwrap();
+        assert!(!locks.contains_key(target_a));
+        assert!(!locks.contains_key(target_b));
+    }
+
+    #[test]
+    fn poll_cancellable_rx_aborts_promptly_on_cancel_and_completes_when_ready() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let (_tx1, rx1) = mpsc::channel();
+        assert!(matches!(
+            poll_cancellable_rx(&rx1, &cancel, Instant::now() + Duration::from_secs(5)),
+            EvalWaitOutcome::Cancelled
+        ));
+
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let (tx2, rx2) = mpsc::channel();
+        let cancel2_bg = Arc::clone(&cancel2);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            cancel2_bg.store(true, Ordering::Release);
+            let _keep_tx_alive = tx2;
+            thread::sleep(Duration::from_millis(200));
+        });
+        let started = Instant::now();
+        let outcome = poll_cancellable_rx(&rx2, &cancel2, Instant::now() + Duration::from_secs(5));
+        assert!(matches!(outcome, EvalWaitOutcome::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancel wait took too long: {:?}",
+            started.elapsed()
+        );
+        t.join().unwrap();
+
+        let cancel3 = AtomicBool::new(false);
+        let (tx3, rx3) = mpsc::channel();
+        tx3.send(Ok(json!({ "result": { "value": 42 } }))).unwrap();
+        match poll_cancellable_rx(&rx3, &cancel3, Instant::now() + Duration::from_secs(5)) {
+            EvalWaitOutcome::Completed(Ok(val)) => assert_eq!(val["result"]["value"], 42),
+            _ => panic!("expected completed result"),
+        }
+    }
+
+    #[test]
+    fn secret_field_check_covers_textarea_autocomplete() {
+        let secret_textarea = json!({
+            "nodeName": "TEXTAREA",
+            "backendNodeId": 99,
+            "attributes": ["autocomplete", "one-time-code"]
+        });
+        assert!(is_secret_field(&secret_textarea));
+        let plain_textarea = json!({
+            "nodeName": "TEXTAREA",
+            "backendNodeId": 100,
+            "attributes": ["autocomplete", "street-address"]
+        });
+        assert!(!is_secret_field(&plain_textarea));
     }
 }

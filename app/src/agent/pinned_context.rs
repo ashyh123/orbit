@@ -201,6 +201,26 @@ enum TabResolution {
     Pending(EvalJob),
 }
 
+struct EvalResult {
+    epoch: u64,
+    url: String,
+    markdown: String,
+    cacheable: bool,
+}
+
+fn update_cache_slot(
+    cached_epoch: &mut u64,
+    cached_url: &mut String,
+    cached_markdown: &mut Option<String>,
+    res: &EvalResult,
+) {
+    if res.cacheable {
+        *cached_epoch = res.epoch;
+        *cached_url = res.url.clone();
+        *cached_markdown = Some(res.markdown.clone());
+    }
+}
+
 fn format_combined_markdown(target: ResourceTarget, items: &[(u64, String)]) -> String {
     match target {
         ResourceTarget::Tab(_) => items.first().map(|(_, md)| md.clone()).unwrap_or_default(),
@@ -364,28 +384,44 @@ pub fn read_resource(uri: &str, cx: &mut App) -> Task<Result<Value, Error>> {
         let evaluated = cx
             .background_executor()
             .spawn(async move {
-                let mut results: HashMap<u64, (u64, String, String)> = HashMap::new();
+                let mut results: HashMap<u64, EvalResult> = HashMap::new();
                 for job in jobs {
-                    let md = match Page::attach_with_ffi(&job.target_id, job.ffi) {
+                    let (markdown, cacheable) = match Page::attach_with_ffi(&job.target_id, job.ffi)
+                    {
                         Ok(page) => match page.eval(&expr, EVAL_TIMEOUT) {
-                            Ok(payload) => {
-                                extract_payload_to_markdown(&payload, &job.title, &job.url, false)
-                            }
-                            Err(err) => fallback_to_markdown(
+                            Ok(payload) => (
+                                extract_payload_to_markdown(&payload, &job.title, &job.url, false),
+                                true,
+                            ),
+                            Err(err) => (
+                                fallback_to_markdown(
+                                    &job.title,
+                                    &job.url,
+                                    None,
+                                    &format!("(Extraction failed: {})", trouble_text(err)),
+                                ),
+                                false,
+                            ),
+                        },
+                        Err(err) => (
+                            fallback_to_markdown(
                                 &job.title,
                                 &job.url,
                                 None,
-                                &format!("(Extraction failed: {})", trouble_text(err)),
+                                &format!("(Failed to attach DevTools: {err})"),
                             ),
-                        },
-                        Err(err) => fallback_to_markdown(
-                            &job.title,
-                            &job.url,
-                            None,
-                            &format!("(Failed to attach DevTools: {err})"),
+                            false,
                         ),
                     };
-                    results.insert(job.tab_id, (job.epoch, job.url, md));
+                    results.insert(
+                        job.tab_id,
+                        EvalResult {
+                            epoch: job.epoch,
+                            url: job.url,
+                            markdown,
+                            cacheable,
+                        },
+                    );
                 }
                 results
             })
@@ -395,10 +431,13 @@ pub fn read_resource(uri: &str, cx: &mut App) -> Task<Result<Value, Error>> {
             if cx.has_global::<PinnedContextRegistry>() {
                 let reg = cx.global_mut::<PinnedContextRegistry>();
                 for entry in &mut reg.entries {
-                    if let Some((epoch, url, md)) = evaluated.get(&entry.tab_id) {
-                        entry.cached_epoch = *epoch;
-                        entry.cached_url = url.clone();
-                        entry.cached_markdown = Some(md.clone());
+                    if let Some(res) = evaluated.get(&entry.tab_id) {
+                        update_cache_slot(
+                            &mut entry.cached_epoch,
+                            &mut entry.cached_url,
+                            &mut entry.cached_markdown,
+                            res,
+                        );
                     }
                 }
             }
@@ -406,7 +445,7 @@ pub fn read_resource(uri: &str, cx: &mut App) -> Task<Result<Value, Error>> {
                 .into_iter()
                 .map(|(tab_id, ready)| {
                     let md = ready
-                        .or_else(|| evaluated.get(&tab_id).map(|(_, _, md)| md.clone()))
+                        .or_else(|| evaluated.get(&tab_id).map(|res| res.markdown.clone()))
                         .unwrap_or_default();
                     (tab_id, md)
                 })
@@ -441,5 +480,60 @@ mod tests {
         assert_eq!(parse_uri("sedna://context/pinned/"), None);
         assert_eq!(parse_uri("sedna://context/pinned/abc"), None);
         assert_eq!(parse_uri("sedna://other"), None);
+    }
+
+    #[test]
+    fn failed_extraction_is_not_cached_and_recovers_on_retry() {
+        let mut cached_epoch = 0;
+        let mut cached_url = String::new();
+        let mut cached_markdown = None;
+
+        // Transient failure must not populate the cache.
+        update_cache_slot(
+            &mut cached_epoch,
+            &mut cached_url,
+            &mut cached_markdown,
+            &EvalResult {
+                epoch: 7,
+                url: "https://example.com".to_string(),
+                markdown: "(Extraction failed: timed out)".to_string(),
+                cacheable: false,
+            },
+        );
+        assert_eq!(cached_epoch, 0);
+        assert!(cached_url.is_empty());
+        assert!(cached_markdown.is_none());
+
+        // Subsequent success populates the cache.
+        update_cache_slot(
+            &mut cached_epoch,
+            &mut cached_url,
+            &mut cached_markdown,
+            &EvalResult {
+                epoch: 7,
+                url: "https://example.com".to_string(),
+                markdown: "# Hello\n".to_string(),
+                cacheable: true,
+            },
+        );
+        assert_eq!(cached_epoch, 7);
+        assert_eq!(cached_url, "https://example.com");
+        assert_eq!(cached_markdown.as_deref(), Some("# Hello\n"));
+
+        // A later failure at a newer epoch must not overwrite the prior cache entry
+        // or claim the newer epoch is cached.
+        update_cache_slot(
+            &mut cached_epoch,
+            &mut cached_url,
+            &mut cached_markdown,
+            &EvalResult {
+                epoch: 8,
+                url: "https://example.com".to_string(),
+                markdown: "(Failed to attach DevTools: busy)".to_string(),
+                cacheable: false,
+            },
+        );
+        assert_eq!(cached_epoch, 7);
+        assert_eq!(cached_markdown.as_deref(), Some("# Hello\n"));
     }
 }

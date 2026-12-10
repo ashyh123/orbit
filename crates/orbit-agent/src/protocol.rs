@@ -58,13 +58,26 @@ pub const MAX_SOCKET_PATH: usize = 103;
 #[cfg(not(target_os = "macos"))]
 pub const MAX_SOCKET_PATH: usize = 107;
 
+/// The default agent socket for [`default_profile_dir`], ignoring
+/// [`SOCKET_OVERRIDE`].
+pub fn default_socket_path() -> Option<PathBuf> {
+    Some(socket_for_profile(&default_profile_dir()?))
+}
+
+fn socket_path_from(
+    override_path: Option<std::ffi::OsString>,
+    profile_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path.filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    Some(socket_for_profile(&profile_dir?))
+}
+
 /// Where the socket is for the person running this: the override if set, or
 /// the one for the default profile folder.
 pub fn socket_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(SOCKET_OVERRIDE).filter(|path| !path.is_empty()) {
-        return Some(PathBuf::from(path));
-    }
-    Some(socket_for_profile(&default_profile_dir()?))
+    socket_path_from(std::env::var_os(SOCKET_OVERRIDE), default_profile_dir())
 }
 
 /// The audit log path inside `dir`.
@@ -320,20 +333,29 @@ impl Request {
     pub fn from_line(line: &str) -> Result<Self, (Option<u64>, Error)> {
         let value: Value = serde_json::from_str(line)
             .map_err(|_| (None, Error::new(code::BAD_REQUEST, "That isn't JSON.")))?;
-        let id = value.get("id").and_then(Value::as_u64);
+        let Some(object) = value.as_object() else {
+            return Err((
+                None,
+                Error::new(code::BAD_REQUEST, "A request must be a JSON object."),
+            ));
+        };
+        let id = object.get("id").and_then(Value::as_u64);
         let Some(id) = id else {
             return Err((
                 None,
                 Error::new(code::BAD_REQUEST, "A request needs a whole-number id."),
             ));
         };
-        let method = value.get("method").and_then(Value::as_str).ok_or_else(|| {
-            (
-                Some(id),
-                Error::new(code::BAD_REQUEST, "A request needs a method."),
-            )
-        })?;
-        let params = match value.get("params") {
+        let method = object
+            .get("method")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                (
+                    Some(id),
+                    Error::new(code::BAD_REQUEST, "A request needs a method."),
+                )
+            })?;
+        let params = match object.get("params") {
             None | Some(Value::Null) => Value::Object(Map::new()),
             Some(params @ Value::Object(_)) => params.clone(),
             Some(_) => {
@@ -560,5 +582,37 @@ mod tests {
             Some(user_profile.join("AppData").join("Local").join("Sedna"))
         );
         assert_eq!(profile_dir_windows(None, None), None);
+    }
+
+    #[test]
+    fn non_object_and_idless_requests_serialize_error_with_null_id() {
+        for raw in ["[]", "42", "null", r#"{"method":"tabs"}"#] {
+            let (id, error) = Request::from_line(raw).unwrap_err();
+            assert_eq!(id, None, "input={raw}");
+            assert_eq!(error.code, code::BAD_REQUEST, "input={raw}");
+            let line = Reply::line_without_id(&error);
+            let parsed: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed["id"], Value::Null);
+            assert_eq!(parsed["error"]["code"], code::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn socket_path_from_honors_non_empty_override_and_falls_back_to_profile() {
+        let profile = PathBuf::from("/tmp/sedna-profile");
+        let expected = socket_for_profile(&profile);
+        assert_eq!(
+            socket_path_from(
+                Some(std::ffi::OsString::from("/tmp/dev-override.sock")),
+                Some(profile.clone()),
+            ),
+            Some(PathBuf::from("/tmp/dev-override.sock"))
+        );
+        assert_eq!(
+            socket_path_from(Some(std::ffi::OsString::from("")), Some(profile.clone())),
+            Some(expected.clone())
+        );
+        assert_eq!(socket_path_from(None, Some(profile)), Some(expected));
+        assert_eq!(socket_path_from(None, None), None);
     }
 }

@@ -25,7 +25,7 @@ declare const orbit: {
   call(tool: string, args?: Opts): Promise<any>;
 };
 declare class Page { // methods return Promise
-  id: string; title?: string; url?: string; // as of the last goto/back/forward/reload, snapshot, read or waitForLoad/Url/NetworkIdle
+  id: string; title?: string; url?: string; loading?: boolean; showing?: boolean; // updated by nav/snapshot/read/wait
   goto(url: string); back(); forward(); reload(); close();
   snapshot(opts?: { diff?: boolean; compact?: boolean; fold_lists?: boolean; max_bytes?: number } & Opts): Promise<string>; diff(opts?: Opts): Promise<string>;
   read(): Promise<string>;
@@ -44,10 +44,10 @@ declare class Page { // methods return Promise
   setFiles(ref: Ref, files: string | string[], opts?: Opts);
   scroll(opts?: { ref?: Ref } & Opts); paste(text: string, html?: string);
   wait(opts: Opts); waitForText(text: string, timeoutMs?: number); waitForUrl(value: string, timeoutMs?: number);
-  waitForSelector(css: string, opts?: number | { state?: string; timeout_ms?: number });
+  waitForSelector(css: string, opts?: number | { state?: string; timeout_ms?: number; timeoutMs?: number });
   waitForFunction(fn: Function | string, arg?: any, opts?: number | Opts);
   waitForNetworkIdle(timeoutMs?: number); waitForLoad(timeoutMs?: number); waitForDownload(opts?: Opts);
-  watch(conditions: Opts[], opts?: number | Opts): Promise<any>;
+  watch(conditions: { kind: "selector" | "text" | "url" | "attribute" | "network"; value: string; state?: string; attribute?: string; expected?: string }[], opts?: number | { timeout_ms?: number; timeoutMs?: number }): Promise<any>;
   eval(fnOrExpr: Function | string, arg?: any, timeoutMs?: number): Promise<any>;
   fetch(url: string, opts?: Opts); fetchAll(requests: Opts[], opts?: Opts): Promise<any>;
   screenshot(opts?: Opts); pdf(pathOrOpts?: string | Opts);

@@ -53,11 +53,24 @@ struct Server<W> {
     output: Mutex<W>,
     agent: Mutex<Agent>,
     orbit: Mutex<Orbit>,
+    connect_lock: Mutex<()>,
     in_flight: Mutex<HashMap<String, Arc<AtomicBool>>>,
     subscribed_resources: Mutex<HashSet<String>>,
     mode: McpMode,
     #[cfg(feature = "script")]
     sessions: SessionManager,
+}
+
+struct InFlightGuard<'a, W> {
+    server: &'a Server<W>,
+    key: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<W> Drop for InFlightGuard<'_, W> {
+    fn drop(&mut self) {
+        self.server.unregister_in_flight(&self.key, &self.cancel);
+    }
 }
 
 /// The connection to Orbit, if there is one.
@@ -90,6 +103,7 @@ pub fn serve_mode<R: BufRead, W: Write + Send + 'static>(
             version: String::new(),
         }),
         orbit: Mutex::default(),
+        connect_lock: Mutex::default(),
         in_flight: Mutex::default(),
         subscribed_resources: Mutex::default(),
         mode,
@@ -121,6 +135,28 @@ pub fn serve_mode<R: BufRead, W: Write + Send + 'static>(
     }
 }
 
+impl<W> Server<W> {
+    fn register_in_flight(&self, id: &Value) -> Arc<AtomicBool> {
+        let key = id.to_string();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, cancel.clone());
+        cancel
+    }
+
+    fn unregister_in_flight(&self, key: &str, cancel: &Arc<AtomicBool>) {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if in_flight
+            .get(key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, cancel))
+        {
+            in_flight.remove(key);
+        }
+    }
+}
+
 impl<W: Write + Send + 'static> Server<W> {
     /// Handles one message. A tool call runs on a thread of its own, which is
     /// returned.
@@ -129,27 +165,78 @@ impl<W: Write + Send + 'static> Server<W> {
             self.fail(Value::Null, PARSE_ERROR, "That isn't JSON.");
             return None;
         };
-        let Some(method) = message.get("method").and_then(Value::as_str) else {
-            // A response to a request of ours; this server sends none.
-            if !message.is_object() {
-                self.fail(Value::Null, INVALID_REQUEST, "A message must be an object.");
-            }
+        if !message.is_object() {
+            self.fail(Value::Null, INVALID_REQUEST, "A message must be an object.");
             return None;
+        }
+        if message.get("jsonrpc").is_some_and(|v| v != "2.0") {
+            self.fail(
+                error_reply_id(&message),
+                INVALID_REQUEST,
+                "Unsupported JSON-RPC version.",
+            );
+            return None;
+        }
+        let method = match message.get("method") {
+            None => {
+                // A response to a request of ours; this server sends none.
+                if message.get("result").is_some() || message.get("error").is_some() {
+                    return None;
+                }
+                self.fail(
+                    error_reply_id(&message),
+                    INVALID_REQUEST,
+                    "A request must include a string method.",
+                );
+                return None;
+            }
+            Some(value) => {
+                let Some(method) = value.as_str().filter(|method| !method.is_empty()) else {
+                    self.fail(
+                        error_reply_id(&message),
+                        INVALID_REQUEST,
+                        "A request method must be a non-empty string.",
+                    );
+                    return None;
+                };
+                method
+            }
         };
         // Notifications carry no `id` and expect no response. Handle
-        // `notifications/cancelled` by signalling the matching in-flight tool call.
-        let Some(id) = message.get("id").cloned() else {
+        // `notifications/cancelled` by signalling the matching in-flight call.
+        let Some(id) = message.get("id") else {
             if method == "notifications/cancelled" {
                 if let Some(request_id) = message.get("params").and_then(|p| p.get("requestId")) {
                     let key = request_id.to_string();
-                    if let Some(flag) = self.in_flight.lock().unwrap().get(&key) {
+                    if let Some(flag) = self
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                    {
                         flag.store(true, Ordering::SeqCst);
                     }
                 }
             }
             return None;
         };
-        let params = message.get("params").cloned().unwrap_or(json!({}));
+        if !(id.is_string() || id.is_number()) {
+            self.fail(
+                Value::Null,
+                INVALID_REQUEST,
+                "A request id must be a string or number.",
+            );
+            return None;
+        }
+        let id = id.clone();
+        let params = match message.get("params") {
+            None | Some(Value::Null) => json!({}),
+            Some(params @ Value::Object(_)) => params.clone(),
+            Some(_) => {
+                self.fail(id, INVALID_PARAMS, "Params must be an object.");
+                return None;
+            }
+        };
         match method {
             "initialize" => self.answer(id, self.initialize(&params)),
             "ping" => self.answer(id, json!({})),
@@ -165,25 +252,46 @@ impl<W: Write + Send + 'static> Server<W> {
                 self.answer(id, json!({ "tools": listed }));
             }
             "tools/call" => {
+                // Register synchronously before spawning so an immediate
+                // `notifications/cancelled` on the next stdin line never races
+                // past registration.
+                let cancel = self.register_in_flight(&id);
+                let cancel_on_err = cancel.clone();
+                let key_on_err = id.to_string();
                 let server = self.clone();
-                return std::thread::Builder::new()
+                match std::thread::Builder::new()
                     .name("orbit-tool-call".into())
-                    .spawn(move || server.call_tool(id, &params))
-                    .ok();
+                    .spawn(move || server.call_tool_with_cancel(id, &params, cancel))
+                {
+                    Ok(handle) => return Some(handle),
+                    Err(_) => self.unregister_in_flight(&key_on_err, &cancel_on_err),
+                }
             }
             "resources/list" => {
+                let cancel = self.register_in_flight(&id);
+                let cancel_on_err = cancel.clone();
+                let key_on_err = id.to_string();
                 let server = self.clone();
-                return std::thread::Builder::new()
+                match std::thread::Builder::new()
                     .name("orbit-resources-list".into())
-                    .spawn(move || server.list_resources(id))
-                    .ok();
+                    .spawn(move || server.list_resources(id, cancel))
+                {
+                    Ok(handle) => return Some(handle),
+                    Err(_) => self.unregister_in_flight(&key_on_err, &cancel_on_err),
+                }
             }
             "resources/read" => {
+                let cancel = self.register_in_flight(&id);
+                let cancel_on_err = cancel.clone();
+                let key_on_err = id.to_string();
                 let server = self.clone();
-                return std::thread::Builder::new()
+                match std::thread::Builder::new()
                     .name("orbit-resources-read".into())
-                    .spawn(move || server.read_resource(id, &params))
-                    .ok();
+                    .spawn(move || server.read_resource(id, &params, cancel))
+                {
+                    Ok(handle) => return Some(handle),
+                    Err(_) => self.unregister_in_flight(&key_on_err, &cancel_on_err),
+                }
             }
             "resources/subscribe" => self.subscribe_resource(id, &params, true),
             "resources/unsubscribe" => self.subscribe_resource(id, &params, false),
@@ -214,7 +322,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 "protocolVersion": version,
                 "capabilities": {
                     "tools": {},
-                    "resources": { "subscribe": true, "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false },
                 },
                 "serverInfo": {
                     "name": "sedna",
@@ -233,7 +341,7 @@ impl<W: Write + Send + 'static> Server<W> {
             "protocolVersion": version,
             "capabilities": {
                 "tools": { "listChanged": false },
-                "resources": { "subscribe": true, "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false },
             },
             "serverInfo": {
                 "name": "sedna",
@@ -244,11 +352,28 @@ impl<W: Write + Send + 'static> Server<W> {
         })
     }
 
-    fn list_resources(&self, id: Value) {
+    fn list_resources(&self, id: Value, cancel: Arc<AtomicBool>) {
+        let guard = InFlightGuard {
+            server: self,
+            key: id.to_string(),
+            cancel: cancel.clone(),
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let fallback = || json!({ "resources": [static_pinned_resource_descriptor()] });
         let outcome = self.orbit().and_then(|orbit| {
-            orbit.call("resources_list", json!({}), Some(Duration::from_secs(5)))
+            orbit.call_cancellable(
+                "resources_list",
+                json!({}),
+                Some(Duration::from_secs(5)),
+                &cancel,
+            )
         });
+        drop(guard);
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         match outcome {
             Ok(value) if value.get("resources").is_some_and(Value::is_array) => {
                 self.answer(id, json!({ "resources": value["resources"] }));
@@ -257,7 +382,15 @@ impl<W: Write + Send + 'static> Server<W> {
         }
     }
 
-    fn read_resource(&self, id: Value, params: &Value) {
+    fn read_resource(&self, id: Value, params: &Value, cancel: Arc<AtomicBool>) {
+        let guard = InFlightGuard {
+            server: self,
+            key: id.to_string(),
+            cancel: cancel.clone(),
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let Some(uri) = params
             .get("uri")
             .and_then(Value::as_str)
@@ -268,12 +401,17 @@ impl<W: Write + Send + 'static> Server<W> {
             return;
         };
         let outcome = self.orbit().and_then(|orbit| {
-            orbit.call(
+            orbit.call_cancellable(
                 "resources_read",
                 json!({ "uri": uri }),
                 Some(Duration::from_secs(10)),
+                &cancel,
             )
         });
+        drop(guard);
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         match outcome {
             Ok(value) => self.answer(id, value),
             Err(error) => self.fail(id, INVALID_PARAMS, &describe(&error)),
@@ -300,7 +438,21 @@ impl<W: Write + Send + 'static> Server<W> {
         self.answer(id, json!({}));
     }
 
+    #[cfg(test)]
     fn call_tool(&self, id: Value, params: &Value) {
+        let cancel = self.register_in_flight(&id);
+        self.call_tool_with_cancel(id, params, cancel);
+    }
+
+    fn call_tool_with_cancel(&self, id: Value, params: &Value, cancel: Arc<AtomicBool>) {
+        let guard = InFlightGuard {
+            server: self,
+            key: id.to_string(),
+            cancel: cancel.clone(),
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -321,12 +473,6 @@ impl<W: Write + Send + 'static> Server<W> {
                 return;
             }
         };
-        let key = id.to_string();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.in_flight
-            .lock()
-            .unwrap()
-            .insert(key.clone(), cancel.clone());
         let outcome = if tool.name == "script" {
             self.call_script(&arguments, cancel.clone())
         } else {
@@ -334,7 +480,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 orbit.call_cancellable(tool.name, arguments, tool.timeout(), &cancel)
             })
         };
-        self.in_flight.lock().unwrap().remove(&key);
+        drop(guard);
         if cancel.load(Ordering::SeqCst) {
             return;
         }
@@ -367,15 +513,35 @@ impl<W: Write + Send + 'static> Server<W> {
 
     /// The connection to Orbit, made or made again if it went away.
     fn orbit(&self) -> Result<Arc<Client>, Error> {
-        let mut orbit = self.orbit.lock().unwrap();
+        {
+            let orbit = self.orbit.lock().unwrap_or_else(|e| e.into_inner());
+            if orbit.leaving {
+                return Err(Error::new(code::FAILED, "The agent's session has ended."));
+            }
+            if let Some(client) = orbit.client.as_ref().filter(|client| client.is_open()) {
+                return Ok(client.clone());
+            }
+        }
+        // Serialize concurrent connect attempts without holding `self.orbit`
+        // across `Client::connect`, so `hang_up` never blocks on a slow
+        // connection or auto-launch.
+        let _connecting = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let orbit = self.orbit.lock().unwrap_or_else(|e| e.into_inner());
+            if orbit.leaving {
+                return Err(Error::new(code::FAILED, "The agent's session has ended."));
+            }
+            if let Some(client) = orbit.client.as_ref().filter(|client| client.is_open()) {
+                return Ok(client.clone());
+            }
+        }
+        let agent = self.agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let client = Arc::new(Client::connect(&self.socket, &agent.name, &agent.version)?);
+        let mut orbit = self.orbit.lock().unwrap_or_else(|e| e.into_inner());
         if orbit.leaving {
+            client.close();
             return Err(Error::new(code::FAILED, "The agent's session has ended."));
         }
-        if let Some(client) = orbit.client.as_ref().filter(|client| client.is_open()) {
-            return Ok(client.clone());
-        }
-        let agent = self.agent.lock().unwrap().clone();
-        let client = Arc::new(Client::connect(&self.socket, &agent.name, &agent.version)?);
         orbit.client = Some(client.clone());
         Ok(client)
     }
@@ -414,6 +580,13 @@ impl<W: Write + Send + 'static> Server<W> {
         // Nothing to be done if the agent has stopped reading.
         output.write_all(line.as_bytes()).ok();
         output.flush().ok();
+    }
+}
+
+fn error_reply_id(message: &Value) -> Value {
+    match message.get("id") {
+        Some(id) if id.is_string() || id.is_number() => id.clone(),
+        _ => Value::Null,
     }
 }
 
@@ -487,11 +660,18 @@ mod tests {
     }
 
     impl Output {
-        /// Every message written, by id.
-        fn by_id(&self) -> std::collections::HashMap<String, Value> {
+        /// Every message written, in order.
+        fn messages(&self) -> Vec<Value> {
             let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
             text.lines()
                 .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect()
+        }
+
+        /// Every message written, by id.
+        fn by_id(&self) -> std::collections::HashMap<String, Value> {
+            self.messages()
+                .into_iter()
                 .map(|message| (message["id"].to_string(), message))
                 .collect()
         }
@@ -690,6 +870,7 @@ mod tests {
                 version: String::new(),
             }),
             orbit: Mutex::default(),
+            connect_lock: Mutex::default(),
             in_flight: Mutex::default(),
             subscribed_resources: Mutex::default(),
             mode: McpMode::Full,
@@ -732,6 +913,7 @@ mod tests {
                 version: "1.0".into(),
             }),
             orbit: Mutex::default(),
+            connect_lock: Mutex::default(),
             in_flight: Mutex::default(),
             subscribed_resources: Mutex::default(),
             mode: McpMode::Full,
@@ -858,6 +1040,7 @@ mod tests {
                 version: "1.0".into(),
             }),
             orbit: Mutex::default(),
+            connect_lock: Mutex::default(),
             in_flight: Mutex::default(),
             subscribed_resources: Mutex::default(),
             mode: McpMode::Full,
@@ -922,6 +1105,7 @@ mod tests {
                 version: "1.0".into(),
             }),
             orbit: Mutex::default(),
+            connect_lock: Mutex::default(),
             in_flight: Mutex::default(),
             subscribed_resources: Mutex::default(),
             mode: McpMode::Full,
@@ -1199,7 +1383,7 @@ mod tests {
             let answers = output.by_id();
             assert_eq!(
                 answers["1"]["result"]["capabilities"]["resources"],
-                json!({ "subscribe": true, "listChanged": false })
+                json!({ "subscribe": false, "listChanged": false })
             );
         }
     }
@@ -1305,5 +1489,186 @@ mod tests {
         assert_eq!(answers["5"]["result"], json!({}));
         assert_eq!(answers["6"]["result"], json!({}));
         assert_eq!(answers["7"]["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn malformed_requests_return_invalid_request_with_null_id() {
+        let output = Output::default();
+        let input = [
+            "[1, 2]",
+            "{}",
+            r#"{"jsonrpc":"2.0","method":123}"#,
+            r#"{"jsonrpc":"2.0","id":7}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            r#"{"jsonrpc":"1.0","method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":99,"result":{}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        serve(
+            PathBuf::from("/nowhere/agent.sock"),
+            Cursor::new(input),
+            output.clone(),
+        );
+
+        let messages = output.messages();
+        // The 7th message is a valid JSON-RPC response and must be ignored.
+        assert_eq!(messages.len(), 6, "messages: {messages:?}");
+        assert_eq!(messages[0]["id"], Value::Null);
+        assert_eq!(messages[0]["error"]["code"], INVALID_REQUEST);
+        assert_eq!(messages[1]["id"], Value::Null);
+        assert_eq!(messages[1]["error"]["code"], INVALID_REQUEST);
+        assert_eq!(messages[2]["id"], Value::Null);
+        assert_eq!(messages[2]["error"]["code"], INVALID_REQUEST);
+        assert_eq!(messages[3]["id"], json!(7));
+        assert_eq!(messages[3]["error"]["code"], INVALID_REQUEST);
+        assert_eq!(messages[4]["id"], Value::Null);
+        assert_eq!(messages[4]["error"]["code"], INVALID_REQUEST);
+        assert_eq!(messages[5]["id"], Value::Null);
+        assert_eq!(messages[5]["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[test]
+    fn tools_call_registers_in_flight_synchronously_for_immediate_cancel() {
+        let folder = Folder::new("mc-imm");
+        let path = folder.0.join("agent.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let (stop, stopped) = crate::socket::stop_pair().unwrap();
+
+        let orbit = std::thread::spawn(move || {
+            let Ok(Some(stream)) = listener.accept_until(&stopped) else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let req = Request::from_line(&line).unwrap();
+                if req.method == "hello" {
+                    let reply = Reply::ok(req.id, json!({ "protocol": 1 }));
+                    let _ = writer.write_all((reply.to_line() + "\n").as_bytes());
+                }
+            }
+        });
+
+        let output = Output::default();
+        let server = Arc::new(Server {
+            socket: path,
+            output: Mutex::new(output.clone()),
+            agent: Mutex::new(Agent {
+                name: "sync-cancel-tester".into(),
+                version: "1.0".into(),
+            }),
+            orbit: Mutex::default(),
+            connect_lock: Mutex::default(),
+            in_flight: Mutex::default(),
+            subscribed_resources: Mutex::default(),
+            mode: McpMode::Full,
+            #[cfg(feature = "script")]
+            sessions: SessionManager::new(),
+        });
+
+        let handle = server
+            .receive(
+                &request(
+                    77,
+                    "tools/call",
+                    json!({ "name": "wait", "arguments": { "for": "load" } }),
+                )
+                .to_string(),
+            )
+            .expect("tools/call spawns worker thread");
+
+        // Cancel immediately without sleeping or waiting for the worker thread
+        // to start: `receive` already registered request 77 in `in_flight`.
+        server.receive(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 77 }
+            })
+            .to_string(),
+        );
+
+        handle.join().unwrap();
+        assert!(
+            output.messages().is_empty(),
+            "unexpected reply for immediately cancelled call: {:?}",
+            output.messages()
+        );
+        assert!(!server.in_flight.lock().unwrap().contains_key("77"));
+
+        server.hang_up();
+        stop.stop();
+        orbit.join().unwrap();
+    }
+
+    #[test]
+    fn hang_up_does_not_block_on_slow_orbit_connect() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let folder = Folder::new("mc-hu");
+        let path = folder.0.join("agent.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let (hello_seen_tx, hello_seen_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let orbit = std::thread::spawn(move || {
+            let Ok(stream) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                let req = Request::from_line(line.trim_end()).unwrap();
+                let _ = hello_seen_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let reply = Reply::ok(req.id, json!({ "protocol": 1 }));
+                let _ = writer.write_all((reply.to_line() + "\n").as_bytes());
+            }
+        });
+
+        let server = Arc::new(Server {
+            socket: path,
+            output: Mutex::new(Output::default()),
+            agent: Mutex::new(Agent {
+                name: "hangup-tester".into(),
+                version: "1.0".into(),
+            }),
+            orbit: Mutex::default(),
+            connect_lock: Mutex::default(),
+            in_flight: Mutex::default(),
+            subscribed_resources: Mutex::default(),
+            mode: McpMode::Full,
+            #[cfg(feature = "script")]
+            sessions: SessionManager::new(),
+        });
+
+        let connector = {
+            let server = server.clone();
+            std::thread::spawn(move || server.orbit())
+        };
+
+        hello_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hello reached fake orbit");
+
+        // `Client::connect` is currently blocked waiting for `hello`; `hang_up`
+        // must not block on `self.orbit`.
+        let start = Instant::now();
+        server.hang_up();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "hang_up blocked on Client::connect: {:?}",
+            start.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        let err = connector.join().unwrap().err().unwrap();
+        assert_eq!(err.code, code::FAILED);
+        assert!(server.orbit.lock().unwrap().client.is_none());
+
+        orbit.join().unwrap();
     }
 }

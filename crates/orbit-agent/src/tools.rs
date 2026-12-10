@@ -588,8 +588,20 @@ define_tools! {
             "arg": { "description": "Optional JSON argument passed to the predicate when `for` is \"function\"." },
             "conditions": {
                 "type": "array",
-                "description": "Conditions to race when `for` is \"watch\" ({ for, value?, state?, arg? }).",
-                "items": { "type": "object" }
+                "minItems": 1,
+                "description": "Conditions to race when `for` is \"watch\" ({ kind, value, state?, attribute?, expected? }).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": enum_prop!(["selector", "text", "url", "attribute", "network"]),
+                        "value": str_prop!("Selector, text, URL substring, or network URL pattern to watch for."),
+                        "state": enum_prop!(["attached", "visible", "hidden", "detached"], "Optional element state when `kind` is \"selector\"."),
+                        "attribute": str_prop!("Attribute name (required when `kind` is \"attribute\")."),
+                        "expected": str_prop!("Optional expected attribute value when `kind` is \"attribute\"."),
+                    },
+                    "required": ["kind", "value"],
+                    "additionalProperties": false,
+                }
             },
             "timeout_ms": int_prop!(0, 60000, 10000),
         }), &["for"]),
@@ -1781,6 +1793,27 @@ mod tests {
         );
         assert!(wait_schema["properties"].get("arg").is_some());
         assert_eq!(wait_schema["properties"]["conditions"]["type"], "array");
+        assert_eq!(wait_schema["properties"]["conditions"]["minItems"], 1);
+        assert_eq!(
+            wait_schema["properties"]["conditions"]["items"]["required"],
+            json!(["kind", "value"])
+        );
+        assert_eq!(
+            wait_schema["properties"]["conditions"]["items"]["properties"]["kind"]["enum"],
+            json!(["selector", "text", "url", "attribute", "network"])
+        );
+        assert_eq!(
+            wait_schema["properties"]["conditions"]["items"]["properties"]["state"]["enum"],
+            json!(["attached", "visible", "hidden", "detached"])
+        );
+        assert_eq!(
+            wait_schema["properties"]["conditions"]["items"]["properties"]["attribute"]["type"],
+            "string"
+        );
+        assert_eq!(
+            wait_schema["properties"]["conditions"]["items"]["properties"]["expected"]["type"],
+            "string"
+        );
 
         let fetch_schema = (find("fetch").unwrap().input)();
         assert_eq!(fetch_schema["properties"]["requests"]["type"], "array");

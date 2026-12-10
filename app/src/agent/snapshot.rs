@@ -115,6 +115,12 @@ const FOLD_KEEP_HEAD: usize = 3;
 /// Number of trailing occurrences kept when folding a repeating run.
 const FOLD_KEEP_TAIL: usize = 1;
 
+/// Maximum number of child iframes included in a single snapshot.
+const MAX_IFRAMES: usize = 32;
+
+/// Maximum recursive traversal depth when walking an accessibility tree.
+const MAX_AX_WALK_DEPTH: usize = 256;
+
 /// Which part of the page a snapshot covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Scope {
@@ -528,6 +534,7 @@ fn emit_items(
     while i < items.len() {
         if options.fold_lists {
             if let Some((stride, count)) = detect_fold_run(items, i) {
+                let fold_indent = "  ".repeat(items[i].depth);
                 let pattern = (0..stride)
                     .map(|k| items[i + k].role.as_str())
                     .collect::<Vec<_>>()
@@ -556,7 +563,7 @@ fn emit_items(
                     if slice.iter().any(|item| item.fold_protected) {
                         if pending_fold > 0 {
                             let summary = format!(
-                                "[… +{pending_fold} similar items folded ({pattern}); use selector, root, or fold_lists=false to expand]\n"
+                                "{fold_indent}[… +{pending_fold} similar items folded ({pattern}); use selector, root, or fold_lists=false to expand]\n"
                             );
                             if text.len() + summary.len() <= options.max_bytes {
                                 text.push_str(&summary);
@@ -582,7 +589,7 @@ fn emit_items(
                 }
                 if pending_fold > 0 {
                     let summary = format!(
-                        "[… +{pending_fold} similar items folded ({pattern}); use selector, root, or fold_lists=false to expand]\n"
+                        "{fold_indent}[… +{pending_fold} similar items folded ({pattern}); use selector, root, or fold_lists=false to expand]\n"
                     );
                     if text.len() + summary.len() <= options.max_bytes {
                         text.push_str(&summary);
@@ -673,6 +680,7 @@ pub fn build_from_renderer_with_options(
         .map(|map| {
             frames
                 .iter()
+                .filter(|f| f.data.ok)
                 .flat_map(|f| {
                     f.data
                         .nodes
@@ -690,6 +698,7 @@ pub fn build_from_renderer_with_options(
 
     let render_frame = |frame: &RendererFrameInput,
                         frame_offset: (f64, f64),
+                        depth: usize,
                         frame_options: Options,
                         next_id: &mut usize|
      -> (String, Vec<Ref>, usize, usize) {
@@ -747,7 +756,7 @@ pub fn build_from_renderer_with_options(
             };
             items.push(PendingItem {
                 role: node.role.clone(),
-                depth: 0,
+                depth,
                 name,
                 attributes,
                 value_suffix,
@@ -759,48 +768,69 @@ pub fn build_from_renderer_with_options(
     };
 
     let (mut text, mut refs, mut left_out, mut folded) = if let Some(main) = frames.get(main_idx) {
-        let webmcp_prefix = if main.data.webmcp.is_empty() {
-            String::new()
+        if !main.data.ok {
+            (String::new(), Vec::new(), 0, 0)
         } else {
-            format!("[webmcp: {}]\n", main.data.webmcp.join(", "))
-        };
-        let main_options = if webmcp_prefix.is_empty() {
-            options
-        } else {
-            Options {
-                max_bytes: options.max_bytes.saturating_sub(webmcp_prefix.len()),
-                ..options
+            let webmcp_prefix = if main.data.webmcp.is_empty() {
+                String::new()
+            } else {
+                format!("[webmcp: {}]\n", main.data.webmcp.join(", "))
+            };
+            let main_options = if webmcp_prefix.is_empty() {
+                options
+            } else {
+                Options {
+                    max_bytes: options.max_bytes.saturating_sub(webmcp_prefix.len()),
+                    ..options
+                }
+            };
+            let (mut main_text, main_refs, main_left_out, main_folded) =
+                render_frame(main, (0.0, 0.0), 0, main_options, &mut next_id);
+            if !webmcp_prefix.is_empty()
+                && webmcp_prefix.len() + main_text.len() <= options.max_bytes
+            {
+                main_text.insert_str(0, &webmcp_prefix);
             }
-        };
-        let (mut main_text, main_refs, main_left_out, main_folded) =
-            render_frame(main, (0.0, 0.0), main_options, &mut next_id);
-        if !webmcp_prefix.is_empty() && webmcp_prefix.len() + main_text.len() <= options.max_bytes {
-            main_text.insert_str(0, &webmcp_prefix);
+            append_snapshot_footer(
+                &mut main_text,
+                options.max_bytes,
+                main_left_out,
+                (main.data.above_count > 0).then_some((main.data.above_count, main.data.scroll_y)),
+                (main.data.below_count > 0).then_some((
+                    main.data.below_count,
+                    main.data.scroll_y,
+                    main.data.viewport_h,
+                    main.data.page_h,
+                )),
+            );
+            (main_text, main_refs, main_left_out, main_folded)
         }
-        append_snapshot_footer(
-            &mut main_text,
-            options.max_bytes,
-            main_left_out,
-            (main.data.above_count > 0).then_some((main.data.above_count, main.data.scroll_y)),
-            (main.data.below_count > 0).then_some((
-                main.data.below_count,
-                main.data.scroll_y,
-                main.data.viewport_h,
-                main.data.page_h,
-            )),
-        );
-        (main_text, main_refs, main_left_out, main_folded)
     } else {
         (String::new(), Vec::new(), 0, 0)
     };
 
     let main_iframes: &[RendererIframe] = frames
         .get(main_idx)
+        .filter(|m| m.data.ok)
         .map(|m| m.data.iframes.as_slice())
         .unwrap_or(&[]);
 
+    let mut child_frames_included = 0usize;
     for (idx, child) in frames.iter().enumerate() {
-        if idx == main_idx {
+        if idx == main_idx || !child.data.ok {
+            continue;
+        }
+        let candidate_count = child
+            .data
+            .nodes
+            .iter()
+            .filter(|n| !options.interactive || n.interactive)
+            .count();
+        if candidate_count == 0 {
+            continue;
+        }
+        if child_frames_included >= MAX_IFRAMES {
+            left_out += candidate_count;
             continue;
         }
         let child_url = if !child.url.is_empty() {
@@ -808,41 +838,40 @@ pub fn build_from_renderer_with_options(
         } else {
             child.data.url.as_str()
         };
-        let offset = match_iframe_offset(main_iframes, child_url);
-        let child_options = Options {
-            max_bytes: options.max_bytes.saturating_sub(text.len()),
-            max_refs: options.max_refs.saturating_sub(refs.len()),
-            ..options
-        };
-        let (child_text, child_refs, child_left_out, child_folded) =
-            render_frame(child, offset, child_options, &mut next_id);
-        if child_text.is_empty() && child_refs.is_empty() {
-            left_out += child_left_out;
-            folded += child_folded;
-            continue;
-        }
         let label = if !child_url.is_empty() {
             child_url
         } else {
             child.data.title.as_str()
         };
         let header = format!("\n- iframe \"{label}\"\n");
-        if text.len() + header.len() <= options.max_bytes {
-            text.push_str(&header);
-            for line in child_text.lines() {
-                if !line.is_empty() {
-                    let indented_len = 2 + line.len() + 1;
-                    if text.len() + indented_len <= options.max_bytes {
-                        text.push_str("  ");
-                        text.push_str(line);
-                        text.push('\n');
-                    }
-                }
-            }
+        let remaining_bytes = options.max_bytes.saturating_sub(text.len());
+        let remaining_refs = options.max_refs.saturating_sub(refs.len());
+        if remaining_bytes <= header.len() || (options.interactive && remaining_refs == 0) {
+            left_out += candidate_count;
+            continue;
         }
+        let offset = match_iframe_offset(main_iframes, child_url);
+        let child_options = Options {
+            max_bytes: remaining_bytes - header.len(),
+            max_refs: remaining_refs,
+            ..options
+        };
+        // Render child items at depth=1 so the 2-space indent is already
+        // accounted for in `child_options.max_bytes` before refs are allocated,
+        // preventing phantom refs for truncated or dropped iframe lines.
+        let (child_text, child_refs, child_left_out, child_folded) =
+            render_frame(child, offset, 1, child_options, &mut next_id);
+        if child_text.is_empty() {
+            left_out += child_left_out;
+            folded += child_folded;
+            continue;
+        }
+        text.push_str(&header);
+        text.push_str(&child_text);
         refs.extend(child_refs);
         left_out += child_left_out;
         folded += child_folded;
+        child_frames_included += 1;
     }
 
     if text.is_empty() {
@@ -923,7 +952,7 @@ pub fn build_with_refs(
         .or_else(|| nodes.first())
         .and_then(|node| node.get("nodeId")?.as_str());
     if let Some(root) = root {
-        builder.walk(root, 0, false, None);
+        builder.walk(root, 0, 0, false, None);
     }
     let mut next_id = next_ref_start.max(max_reused + 1);
     let (mut text, refs, left_out, folded) = emit_items(
@@ -1088,8 +1117,13 @@ pub fn merge_frame_snapshots(
     mut main: Snapshot,
     frames: Vec<(String, String, Snapshot)>,
 ) -> Snapshot {
+    let mut merged_frames = 0usize;
     for (frame_label, child_session_id, mut frame_snapshot) in frames {
         if is_empty_or_placeholder(&frame_snapshot) {
+            continue;
+        }
+        if merged_frames >= MAX_IFRAMES {
+            main.left_out += frame_snapshot.refs.len().max(1) + frame_snapshot.left_out;
             continue;
         }
         main.text
@@ -1111,6 +1145,7 @@ pub fn merge_frame_snapshots(
         main.refs.extend(frame_snapshot.refs);
         main.left_out += frame_snapshot.left_out;
         main.folded += frame_snapshot.folded;
+        merged_frames += 1;
     }
     main
 }
@@ -1172,10 +1207,11 @@ impl<'a> Builder<'a> {
         &mut self,
         id: &'a str,
         depth: usize,
+        walk_depth: usize,
         parent_visible: bool,
         parent_emitted_name: Option<&str>,
     ) {
-        if !self.seen.insert(id) {
+        if walk_depth >= MAX_AX_WALK_DEPTH || !self.seen.insert(id) {
             return;
         }
         let Some(node) = self.by_id.get(id) else {
@@ -1218,7 +1254,13 @@ impl<'a> Builder<'a> {
         // value as text of its own, so nothing inside it is shown.
         if role != "StaticText" && !self.is_hidden(raw) {
             for child in &node.children {
-                self.walk(child, child_depth, node_visible, next_parent_name);
+                self.walk(
+                    child,
+                    child_depth,
+                    walk_depth + 1,
+                    node_visible,
+                    next_parent_name,
+                );
             }
         }
     }
@@ -2486,5 +2528,152 @@ mod tests {
         let (snap_without, _) = build_from_renderer(&frames_without, true, None, 1);
         assert!(!snap_without.text.contains("webmcp"));
         assert_eq!(snap_without.text, "- button \"Submit\" [ref=e1]\n");
+    }
+
+    #[test]
+    fn renderer_iframe_budget_never_emits_phantom_refs_or_failed_frames() {
+        let main = RendererFrameInput {
+            frame_id: "main".to_string(),
+            is_main: true,
+            url: "https://example.com".to_string(),
+            data: RendererExtract {
+                ok: true,
+                nodes: vec![RendererNode {
+                    id: 1,
+                    role: "button".to_string(),
+                    name: "Top".to_string(),
+                    interactive: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        let failed_child = RendererFrameInput {
+            frame_id: "failed".to_string(),
+            is_main: false,
+            url: "https://failed.example.com".to_string(),
+            data: RendererExtract {
+                ok: false,
+                error: Some("frame detached".to_string()),
+                nodes: vec![RendererNode {
+                    id: 2,
+                    role: "button".to_string(),
+                    name: "Unreachable".to_string(),
+                    interactive: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        let crowded_child = RendererFrameInput {
+            frame_id: "child-1".to_string(),
+            is_main: false,
+            url: "https://child.example.com".to_string(),
+            data: RendererExtract {
+                ok: true,
+                nodes: (1..=10)
+                    .map(|i| RendererNode {
+                        id: i,
+                        role: "button".to_string(),
+                        name: format!("Child Action {i}"),
+                        interactive: true,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        };
+
+        // Tight byte budget: fits main + iframe header + at most 1 child line.
+        let budget = 95;
+        let (snap, _) = build_from_renderer_with_options(
+            &[main.clone(), failed_child.clone(), crowded_child.clone()],
+            Options {
+                max_bytes: budget,
+                ..Options::default()
+            },
+            None,
+            1,
+        );
+        assert!(
+            snap.text.len() <= budget,
+            "snapshot text exceeded max_bytes ({} > {budget}):\n{}",
+            snap.text.len(),
+            snap.text
+        );
+        assert!(!snap.text.contains("failed.example.com"));
+        assert!(!snap.text.contains("Unreachable"));
+        // Every single emitted ref must actually appear in `snap.text` (zero phantom refs).
+        for r in &snap.refs {
+            let marker = format!("ref={}", r.id);
+            assert!(
+                snap.text.contains(&marker),
+                "phantom ref {} not present in snapshot text:\n{}",
+                r.id,
+                snap.text
+            );
+        }
+        assert!(snap.left_out > 0);
+
+        // Budget too small even for the iframe header must emit zero child refs and no dangling header.
+        let tiny_budget = 40;
+        let (tiny, next_tiny) = build_from_renderer_with_options(
+            &[main, failed_child, crowded_child],
+            Options {
+                max_bytes: tiny_budget,
+                ..Options::default()
+            },
+            None,
+            1,
+        );
+        assert!(tiny.text.len() <= tiny_budget);
+        assert!(!tiny.text.contains("- iframe"));
+        assert_eq!(tiny.refs.len(), 1);
+        assert_eq!(next_tiny, 2);
+        assert_eq!(tiny.left_out, 10);
+    }
+
+    #[test]
+    fn renderer_iframe_count_budget_caps_excess_frames() {
+        let mut frames = vec![RendererFrameInput {
+            frame_id: "main".to_string(),
+            is_main: true,
+            url: "https://example.com".to_string(),
+            data: RendererExtract {
+                ok: true,
+                nodes: vec![RendererNode {
+                    id: 1,
+                    role: "button".to_string(),
+                    name: "Main".to_string(),
+                    interactive: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        }];
+        for i in 0..(MAX_IFRAMES + 5) {
+            frames.push(RendererFrameInput {
+                frame_id: format!("child-{i}"),
+                is_main: false,
+                url: format!("https://frame-{i}.test"),
+                data: RendererExtract {
+                    ok: true,
+                    nodes: vec![RendererNode {
+                        id: 1,
+                        role: "button".to_string(),
+                        name: format!("FrameBtn {i}"),
+                        interactive: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            });
+        }
+        let (snap, _) = build_from_renderer_with_options(&frames, Options::default(), None, 1);
+        assert_eq!(snap.refs.len(), 1 + MAX_IFRAMES);
+        assert_eq!(snap.left_out, 5);
+        for r in &snap.refs {
+            assert!(snap.text.contains(&format!("ref={}", r.id)));
+        }
     }
 }

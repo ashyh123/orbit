@@ -106,6 +106,8 @@ pub(super) struct AgentMark {
     /// connection. Shared with its tabs' navigation filters, which let the
     /// person go anywhere while they have taken over.
     driving: Rc<Cell<bool>>,
+    /// Active agent socket connection driving this window/space (`0` when detached).
+    connection: u64,
 }
 
 impl AgentMark {
@@ -126,6 +128,7 @@ impl AgentMark {
             borrowed,
             overlay: None,
             driving: Rc::new(Cell::new(true)),
+            connection: 0,
         }
     }
 
@@ -744,7 +747,8 @@ impl BrowserWindow {
             AgentProfileMode::Ephemeral => gpui_cef::EphemeralStore::new(),
             AgentProfileMode::Persistent | AgentProfileMode::CloneSpace(_) => None,
         };
-        let mark = AgentMark::new(agent_name, false, next_arrow_color());
+        let mut mark = AgentMark::new(agent_name, false, next_arrow_color());
+        mark.connection = connection;
         self.spaces.push(make_agent_space(
             id,
             display_name,
@@ -875,6 +879,7 @@ impl BrowserWindow {
         };
         if let Some(control) = self.spaces[idx].control.as_mut() {
             control.connection = 0;
+            control.mark.connection = 0;
             control.mark.cursor = None;
             control.mark.driving.set(false);
             cx.notify();
@@ -908,11 +913,14 @@ impl BrowserWindow {
             return false;
         };
         control.connection = new_connection;
+        control.mark.connection = new_connection;
         control.mark.name = agent_name.into();
         if control.mark.state != AgentState::TakenOver {
             control.mark.set_state(AgentState::Working);
         }
+        let paused = control.mark.state == AgentState::TakenOver;
         cx.notify();
+        crate::agent::set_agent_paused(new_connection, paused, cx);
         true
     }
 
@@ -964,11 +972,13 @@ impl BrowserWindow {
             .map(|c| c.mark.color)
             .unwrap_or_else(next_arrow_color);
         let default_profile = self.spaces[idx].profile.clone();
+        let mut mark = AgentMark::new(agent_name, true, color);
+        mark.connection = connection;
         self.spaces[idx].control = Some(SpaceControl {
             connection,
             last_call: Instant::now(),
             created_for_task: false,
-            mark: AgentMark::new(agent_name, true, color),
+            mark,
             active_tab,
             bound_space: None,
             stashed_tabs: HashMap::new(),
@@ -1116,7 +1126,7 @@ impl BrowserWindow {
             }
             self.remove_space_preview(space_id, cx);
             if notify_agent_closed {
-                cx.defer(move |cx| crate::agent::on_agent_space_closed(connection, cx));
+                cx.defer(move |cx| crate::agent::on_agent_space_closed(connection, space_id, cx));
             }
             if !self.has_active_agent_space() {
                 self.evict_spare_agent_tab(cx);
@@ -1210,7 +1220,7 @@ impl BrowserWindow {
         }
         self.save_spaces(cx);
         if notify_agent_closed {
-            cx.defer(move |cx| crate::agent::on_agent_space_closed(connection, cx));
+            cx.defer(move |cx| crate::agent::on_agent_space_closed(connection, space_id, cx));
         }
         if !self.has_active_agent_space() {
             self.evict_spare_agent_tab(cx);
@@ -1278,6 +1288,14 @@ impl BrowserWindow {
             None,
         )];
         self.current = 0;
+    }
+
+    /// Associates a standalone agent window's mark with `connection` so
+    /// pause/resume toggles sync `FastRouter` immediately.
+    pub(crate) fn set_agent_connection(&mut self, connection: u64) {
+        if let Some(agent) = self.links.agent.as_mut() {
+            agent.connection = connection;
+        }
     }
 
     /// Opens `url` for the agent, in a new tab or in the one showing, and
@@ -1878,17 +1896,18 @@ impl BrowserWindow {
     /// Moves the agent into one of the person's spaces, or back to the Agents
     /// space. For an ephemeral Agent Space, swaps its active profile and
     /// stashed tab list so each logical space stays cookie- and tab-isolated
-    /// while remaining a single Agent Space in the host window.
+    /// while remaining a single Agent Space in the host window. Returns `true`
+    /// when the logical space binding or tab set changed.
     pub(crate) fn agent_enters(
         &mut self,
         space_id: Option<u64>,
         space: Option<&crate::prefs::SavedSpace>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if let Some(sid) = space_id {
             let Some(idx) = self.space_index_of(sid) else {
-                return;
+                return false;
             };
             let target_key = space.map(|saved| saved.id);
             let old_key = self.spaces[idx]
@@ -1915,9 +1934,7 @@ impl BrowserWindow {
                 }
                 if upgraded {
                     let old_tabs = std::mem::take(&mut self.spaces[idx].tabs);
-                    for tab in old_tabs {
-                        release_agent_hold(&tab, false, cx);
-                    }
+                    self.discard_agent_tabs(old_tabs, cx);
                     self.spaces[idx].last_active = None;
                     if self.current == idx {
                         self.active = None;
@@ -1926,12 +1943,18 @@ impl BrowserWindow {
                 }
                 self.agent_cursor_goes(Some(sid));
                 cx.notify();
-                return;
+                return upgraded;
             }
             let prev_tabs = std::mem::take(&mut self.spaces[idx].tabs);
+            for tab in &prev_tabs {
+                if let Some(webview) = &tab.webview {
+                    webview.read(cx).set_hidden(true);
+                }
+            }
             let (next_tabs, next_active, agents_profile, dropped_tabs) = {
                 let Some(control) = self.spaces[idx].control.as_mut() else {
-                    return;
+                    self.spaces[idx].tabs = prev_tabs;
+                    return false;
                 };
                 let prev_active = control.active_tab.take();
                 control
@@ -1963,9 +1986,7 @@ impl BrowserWindow {
                 };
                 (next_tabs, next_active, agents_profile, dropped_tabs)
             };
-            for tab in dropped_tabs {
-                release_agent_hold(&tab, false, cx);
-            }
+            self.discard_agent_tabs(dropped_tabs, cx);
             self.spaces[idx].tabs = next_tabs;
             self.spaces[idx].profile = match space {
                 Some(saved) => saved.profile.clone(),
@@ -1984,7 +2005,7 @@ impl BrowserWindow {
                 self.sync_current_takeover_overlay(window, cx);
             }
             cx.notify();
-            return;
+            return true;
         }
         let index = match space {
             None => 0,
@@ -2004,10 +2025,12 @@ impl BrowserWindow {
             },
         };
         self.agent_cursor_goes(None);
-        if index != self.current {
+        let changed = index != self.current;
+        if changed {
             self.enter_space(index, None, window, cx);
         }
         cx.notify();
+        changed
     }
 
     // What the person sees of the agent
@@ -2104,6 +2127,7 @@ impl BrowserWindow {
     /// Take over, or Esc: the current space/window is the person's until they
     /// hand it back, and the agent's calls are told so.
     pub(super) fn agent_stop(&mut self, cx: &mut Context<Self>) {
+        let mut paused_conn = None;
         if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::Working {
                 agent.set_state(AgentState::TakenOver);
@@ -2114,8 +2138,12 @@ impl BrowserWindow {
                     overlay.set_intent("", agent.color >> 8, true);
                     overlay.set_input_shield(false);
                 }
+                paused_conn = Some(agent.connection);
                 cx.notify();
             }
+        }
+        if let Some(conn) = paused_conn {
+            crate::agent::set_agent_paused(conn, true, cx);
         }
     }
 
@@ -2185,13 +2213,18 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut paused_conn = None;
         if let Some(agent) = self.agent_mark_for_mut(space_id) {
             if agent.state != AgentState::Finished {
                 agent.set_state(AgentState::TakenOver);
                 agent.needs_user = true;
                 agent.cursor = None;
                 agent.doing = reason.trim().to_string().into();
+                paused_conn = Some(agent.connection);
             }
+        }
+        if let Some(conn) = paused_conn {
+            crate::agent::set_agent_paused(conn, true, cx);
         }
         if !crate::settings::current().agents_quiet {
             if let Some(sid) = space_id {
@@ -2210,6 +2243,7 @@ impl BrowserWindow {
     /// The person hands the current space/window back to the agent to continue.
     pub(super) fn agent_resume(&mut self, cx: &mut Context<Self>) {
         let guard_input = self.agent_shield_if_working();
+        let mut resumed_conn = None;
         if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::TakenOver {
                 agent.set_state(AgentState::Working);
@@ -2219,8 +2253,12 @@ impl BrowserWindow {
                     overlay.set_intent("", agent.color >> 8, false);
                     overlay.set_input_shield(guard_input);
                 }
+                resumed_conn = Some(agent.connection);
                 cx.notify();
             }
+        }
+        if let Some(conn) = resumed_conn {
+            crate::agent::set_agent_paused(conn, false, cx);
         }
     }
 
@@ -2233,6 +2271,7 @@ impl BrowserWindow {
             .control
             .as_ref()
             .is_some_and(|c| c.mark.state == AgentState::Working);
+        let mut synced_pause = None;
         if is_working {
             if let Some(control) = self.spaces[idx].control.as_mut() {
                 control.mark.set_state(AgentState::TakenOver);
@@ -2243,6 +2282,7 @@ impl BrowserWindow {
                     overlay.set_intent("", control.mark.color >> 8, true);
                     overlay.set_input_shield(false);
                 }
+                synced_pause = Some((control.connection, true));
                 cx.notify();
             }
         } else {
@@ -2256,9 +2296,13 @@ impl BrowserWindow {
                         overlay.set_intent("", control.mark.color >> 8, false);
                         overlay.set_input_shield(guard_input);
                     }
+                    synced_pause = Some((control.connection, false));
                     cx.notify();
                 }
             }
+        }
+        if let Some((conn, paused)) = synced_pause {
+            crate::agent::set_agent_paused(conn, paused, cx);
         }
     }
 
@@ -2309,6 +2353,7 @@ impl BrowserWindow {
         if let Some(idx) = idx {
             let sid = self.spaces[idx].id;
             let guard_input = self.agent_shield_if_working();
+            let mut resumed_conn = None;
             if let Some(control) = self.spaces[idx].control.as_mut() {
                 control.mark.set_state(AgentState::Working);
                 control.mark.needs_user = false;
@@ -2317,6 +2362,10 @@ impl BrowserWindow {
                     overlay.set_intent("", control.mark.color >> 8, false);
                     overlay.set_input_shield(guard_input);
                 }
+                resumed_conn = Some(control.connection);
+            }
+            if let Some(conn) = resumed_conn {
+                crate::agent::set_agent_paused(conn, false, cx);
             }
             cx.notify();
             return Some(sid);
@@ -3254,6 +3303,7 @@ mod tests {
             borrowed,
             overlay: None,
             driving: Rc::new(Cell::new(state == AgentState::Working)),
+            connection: 0,
         }
     }
 

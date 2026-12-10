@@ -19,7 +19,9 @@ use std::time::Duration;
 use std::{io::Read, sync::Arc};
 
 #[cfg(feature = "script")]
-use orbit_agent::script::{session_host, ScriptRequest, SessionManager, MAX_TIMEOUT_MS};
+use orbit_agent::script::{
+    session_host, ScriptOutput, ScriptRequest, SessionManager, MAX_TIMEOUT_MS,
+};
 use orbit_agent::{
     audit, client::Client, doctor, install, mcp, protocol, record, setup, skill, skills_store,
     tools,
@@ -30,11 +32,11 @@ const DEFAULT_CLI_TIMEOUT_MS: u64 = 60_000;
 const MAX_CLI_TIMEOUT_MS: u64 = 600_000;
 
 const IMPORT_USAGE: &str = "\
-orbit import - Import data from other browsers into the running Orbit Browser
+sedna import - Import data from other browsers into the running Sedna
 
 Usage:
-  orbit import list [--data-path <dir>] [--json]
-  orbit import --browser <browser> [--profile <dir-name> ...] [--data-path <dir>]
+  sedna import list [--data-path <dir>] [--json]
+  sedna import --browser <browser> [--profile <dir-name> ...] [--data-path <dir>]
                [--browser <browser> [--profile <dir-name> ...] [--data-path <dir>] ...]
                [--only <cookies,bookmarks,history,extensions>]
                [--target <current|new-space|space:ID>] [--json]";
@@ -90,7 +92,7 @@ fn parse_import_args(args: &[&str]) -> Result<ImportCommand, String> {
                     i += 2;
                 }
                 "--help" | "-h" => return Ok(ImportCommand::Help),
-                other => return Err(format!("unknown option for `orbit import list`: {other}")),
+                other => return Err(format!("unknown option for `sedna import list`: {other}")),
             }
         }
         return Ok(ImportCommand::List {
@@ -201,7 +203,7 @@ fn parse_import_args(args: &[&str]) -> Result<ImportCommand, String> {
     }
 
     if blocks.is_empty() {
-        return Err("at least one --browser <key> is required (or run `orbit import list`)".into());
+        return Err("at least one --browser <key> is required (or run `sedna import list`)".into());
     }
 
     let (cookies, bookmarks, history, extensions) = match only {
@@ -247,8 +249,8 @@ enum RunCommand {
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "orbit run",
-    about = "Run a JavaScript workflow in Orbit's embedded QuickJS-NG runtime"
+    name = "sedna run",
+    about = "Run a JavaScript workflow in Sedna's embedded QuickJS-NG runtime"
 )]
 struct RunArgs {
     /// Inline JavaScript source to execute
@@ -474,21 +476,21 @@ fn main() -> ExitCode {
 
 fn socket() -> Result<std::path::PathBuf, ExitCode> {
     protocol::socket_path().ok_or_else(|| {
-        eprintln!("orbit: HOME isn't set, so Orbit's folder can't be found");
+        eprintln!("sedna: HOME isn't set, so Sedna's folder can't be found");
         ExitCode::FAILURE
     })
 }
 
 fn cli_socket() -> Result<std::path::PathBuf, ExitCode> {
     protocol::cli_socket_path().ok_or_else(|| {
-        eprintln!("orbit: HOME isn't set, so Orbit's folder can't be found");
+        eprintln!("sedna: HOME isn't set, so Sedna's folder can't be found");
         ExitCode::FAILURE
     })
 }
 
 fn connect_cli() -> Result<Client, ExitCode> {
     let path = cli_socket()?;
-    Client::connect(&path, "orbit import", env!("CARGO_PKG_VERSION")).map_err(|error| {
+    Client::connect(&path, "sedna import", env!("CARGO_PKG_VERSION")).map_err(|error| {
         eprintln!(
             "sedna import: could not reach Sedna ({}). Make sure Sedna is running.",
             error.message
@@ -501,7 +503,7 @@ fn run_import_cli(args: &[&str]) -> ExitCode {
     let command = match parse_import_args(args) {
         Ok(cmd) => cmd,
         Err(message) => {
-            eprintln!("orbit import: {message}\n\n{IMPORT_USAGE}");
+            eprintln!("sedna import: {message}\n\n{IMPORT_USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -529,7 +531,7 @@ fn run_import_cli(args: &[&str]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
-                    eprintln!("orbit import: {} ({})", error.message, error.code);
+                    eprintln!("sedna import: {} ({})", error.message, error.code);
                     ExitCode::FAILURE
                 }
             }
@@ -578,7 +580,7 @@ fn run_import_cli(args: &[&str]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
-                    eprintln!("orbit import: {} ({})", error.message, error.code);
+                    eprintln!("sedna import: {} ({})", error.message, error.code);
                     ExitCode::FAILURE
                 }
             }
@@ -675,6 +677,35 @@ fn serve(mode: mcp::McpMode) -> ExitCode {
 }
 
 #[cfg(feature = "script")]
+fn format_run_json(out: &ScriptOutput) -> Value {
+    let mut payload = json!({
+        "value": out.value,
+        "logs": out.logs,
+        "duration_ms": out.duration_ms,
+    });
+    if let Some(ref image) = out.image {
+        payload["image"] = image.clone();
+    }
+    payload
+}
+
+#[cfg(feature = "script")]
+fn value_with_image(out: &ScriptOutput) -> Value {
+    let Some(ref image) = out.image else {
+        return out.value.clone();
+    };
+    match &out.value {
+        Value::Object(map) => {
+            let mut merged = map.clone();
+            merged.insert("image".to_string(), image.clone());
+            Value::Object(merged)
+        }
+        Value::Null => json!({ "image": image }),
+        other => json!({ "value": other, "image": image }),
+    }
+}
+
+#[cfg(feature = "script")]
 fn exec_script_request(
     subcmd: &str,
     code: String,
@@ -702,17 +733,14 @@ fn exec_script_request(
     match outcome {
         Ok(out) => {
             if json_out {
-                print_json_pretty(&json!({
-                    "value": out.value,
-                    "logs": out.logs,
-                    "duration_ms": out.duration_ms,
-                }));
+                print_json_pretty(&format_run_json(&out));
             } else {
                 for line in &out.logs {
                     println!("{line}");
                 }
-                if !(out.value.is_null() && !out.logs.is_empty()) {
-                    match &out.value {
+                if out.image.is_some() || !(out.value.is_null() && !out.logs.is_empty()) {
+                    let display_val = value_with_image(&out);
+                    match &display_val {
                         Value::String(s) => println!("{s}"),
                         other => print_json_pretty(other),
                     }
@@ -730,7 +758,7 @@ fn exec_script_request(
 #[cfg(feature = "script")]
 fn run_script_cli(args: RunArgs) -> ExitCode {
     if let Err(msg) = args.validate() {
-        eprintln!("orbit run: {msg}");
+        eprintln!("sedna run: {msg}");
         return ExitCode::from(2);
     }
     let (source, session, reset, timeout_ms, json) = args.into_parts();
@@ -739,25 +767,25 @@ fn run_script_cli(args: RunArgs) -> ExitCode {
         RunSource::File(path) => match std::fs::read_to_string(&path) {
             Ok(code) => code,
             Err(error) => {
-                eprintln!("orbit run: could not read {path:?}: {error}");
+                eprintln!("sedna run: could not read {path:?}: {error}");
                 return ExitCode::FAILURE;
             }
         },
         RunSource::Stdin => {
             let mut buf = String::new();
             if let Err(error) = std::io::stdin().read_to_string(&mut buf) {
-                eprintln!("orbit run: could not read stdin: {error}");
+                eprintln!("sedna run: could not read stdin: {error}");
                 return ExitCode::FAILURE;
             }
             buf
         }
     };
-    exec_script_request("orbit run", code, session, reset, timeout_ms, json)
+    exec_script_request("sedna run", code, session, reset, timeout_ms, json)
 }
 
 #[cfg(not(feature = "script"))]
 fn run_script_cli(_args: RunArgs) -> ExitCode {
-    eprintln!("orbit run: script support is not enabled in this build");
+    eprintln!("sedna run: script support is not enabled in this build");
     ExitCode::FAILURE
 }
 
@@ -808,7 +836,7 @@ fn run_session_cli(args: SessionArgs) -> ExitCode {
             match session_host::close_session(&socket, &id) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("orbit session close: {} ({})", error.message, error.code);
+                    eprintln!("sedna session close: {} ({})", error.message, error.code);
                     ExitCode::FAILURE
                 }
             }
@@ -818,7 +846,7 @@ fn run_session_cli(args: SessionArgs) -> ExitCode {
 
 #[cfg(not(feature = "script"))]
 fn run_session_cli(_args: SessionArgs) -> ExitCode {
-    eprintln!("orbit session: script support is not enabled in this build");
+    eprintln!("sedna session: script support is not enabled in this build");
     ExitCode::FAILURE
 }
 
@@ -831,7 +859,7 @@ fn run_session_host(id: &str) -> ExitCode {
     match session_host::serve_session(&socket, id, Duration::from_secs(1800)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("orbit __session-host: {} ({})", error.message, error.code);
+            eprintln!("sedna __session-host: {} ({})", error.message, error.code);
             ExitCode::FAILURE
         }
     }
@@ -839,7 +867,7 @@ fn run_session_host(id: &str) -> ExitCode {
 
 #[cfg(not(feature = "script"))]
 fn run_session_host(_id: &str) -> ExitCode {
-    eprintln!("orbit __session-host: script support is not enabled in this build");
+    eprintln!("sedna __session-host: script support is not enabled in this build");
     ExitCode::FAILURE
 }
 
@@ -869,7 +897,7 @@ fn resolve_clients<T: Copy + PartialEq>(
             match parse_one(part) {
                 Ok(c) => push(&mut out, c),
                 Err(err) => {
-                    eprintln!("orbit {subcmd}: {err}");
+                    eprintln!("sedna {subcmd}: {err}");
                     return Err(ExitCode::from(2));
                 }
             }
@@ -883,7 +911,7 @@ fn require_home(subcmd: &str) -> Result<std::path::PathBuf, ExitCode> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from)
         .ok_or_else(|| {
-            eprintln!("orbit {subcmd}: HOME is not set");
+            eprintln!("sedna {subcmd}: HOME is not set");
             ExitCode::FAILURE
         })
 }
@@ -932,7 +960,7 @@ fn run_install_cli(opts: InstallCliArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("orbit install-cli: {err}");
+            eprintln!("sedna install-cli: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1005,7 +1033,7 @@ fn run_setup_mcp(opts: SetupMcpArgs) -> ExitCode {
             None => match setup::default_mcp_command() {
                 Ok(c) => c,
                 Err(err) => {
-                    eprintln!("orbit setup-mcp: {err}");
+                    eprintln!("sedna setup-mcp: {err}");
                     return ExitCode::FAILURE;
                 }
             },
@@ -1019,7 +1047,7 @@ fn run_setup_mcp(opts: SetupMcpArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("orbit setup-mcp: {err}");
+            eprintln!("sedna setup-mcp: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1159,12 +1187,12 @@ fn run_skill_save_cli(opts: SkillSaveCliArgs) -> ExitCode {
         (None, Some(path)) => match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) => {
-                eprintln!("orbit skill save: could not read {path:?}: {err}");
+                eprintln!("sedna skill save: could not read {path:?}: {err}");
                 return ExitCode::FAILURE;
             }
         },
         (None, None) => {
-            eprintln!("orbit skill save: missing -e <code> or <file>");
+            eprintln!("sedna skill save: missing -e <code> or <file>");
             return ExitCode::from(2);
         }
     };
@@ -1185,7 +1213,7 @@ fn run_skill_save_cli(opts: SkillSaveCliArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("orbit skill save: {err}");
+            eprintln!("sedna skill save: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1216,7 +1244,7 @@ fn run_skill_list_cli(json_out: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("orbit skill list: {err}");
+            eprintln!("sedna skill list: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1227,12 +1255,12 @@ fn run_skill_run_cli(opts: SkillRunCliArgs) -> ExitCode {
     let args_json: Value = match serde_json::from_str(&opts.args_raw) {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("orbit skill run: invalid --args JSON: {err}");
+            eprintln!("sedna skill run: invalid --args JSON: {err}");
             return ExitCode::from(2);
         }
     };
     if let Err(err) = skills_store::load_skill(&opts.name) {
-        eprintln!("orbit skill run: {err}");
+        eprintln!("sedna skill run: {err}");
         return ExitCode::FAILURE;
     }
     let code = format!(
@@ -1241,7 +1269,7 @@ fn run_skill_run_cli(opts: SkillRunCliArgs) -> ExitCode {
         serde_json::to_string(&args_json).unwrap_or_else(|_| "{}".to_string()),
     );
     exec_script_request(
-        "orbit skill run",
+        "sedna skill run",
         code,
         opts.session,
         false,
@@ -1252,7 +1280,7 @@ fn run_skill_run_cli(opts: SkillRunCliArgs) -> ExitCode {
 
 #[cfg(not(feature = "script"))]
 fn run_skill_run_cli(_opts: SkillRunCliArgs) -> ExitCode {
-    eprintln!("orbit skill run: script support is not enabled in this build");
+    eprintln!("sedna skill run: script support is not enabled in this build");
     ExitCode::FAILURE
 }
 
@@ -1264,7 +1292,7 @@ fn run_skill_rm_cli(name: &str, json_out: bool) -> ExitCode {
             } else if removed {
                 println!("Removed skill '{name}'");
             } else {
-                eprintln!("orbit skill rm: skill '{name}' not found");
+                eprintln!("sedna skill rm: skill '{name}' not found");
             }
             if removed {
                 ExitCode::SUCCESS
@@ -1273,7 +1301,7 @@ fn run_skill_rm_cli(name: &str, json_out: bool) -> ExitCode {
             }
         }
         Err(err) => {
-            eprintln!("orbit skill rm: {err}");
+            eprintln!("sedna skill rm: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1327,7 +1355,10 @@ fn extract_active_tab_and_url(res: &Value) -> (Option<String>, Option<String>) {
     if let Some(tabs) = res.get("tabs").and_then(Value::as_array) {
         let chosen = tabs
             .iter()
-            .find(|t| t.get("active").and_then(Value::as_bool) == Some(true))
+            .find(|t| {
+                t.get("showing").and_then(Value::as_bool) == Some(true)
+                    || t.get("active").and_then(Value::as_bool) == Some(true)
+            })
             .or_else(|| tabs.first());
         if let Some(t) = chosen {
             let id = t
@@ -1345,6 +1376,16 @@ fn extract_active_tab_and_url(res: &Value) -> (Option<String>, Option<String>) {
     (extract_tab_id_from_value(res), None)
 }
 
+fn extract_tab_url_by_id(res: &Value, tab_id: &str) -> Option<String> {
+    res.get("tabs")?
+        .as_array()?
+        .iter()
+        .find(|t| t.get("tab").or_else(|| t.get("id")).and_then(Value::as_str) == Some(tab_id))
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
 fn extract_eval_value(res: &Value) -> Value {
     if let Some(v) = res.get("value") {
         return v.clone();
@@ -1359,7 +1400,7 @@ fn extract_eval_value(res: &Value) -> Value {
 
 fn run_record_cli(opts: RecordArgs) -> ExitCode {
     if let Err(err) = skills_store::validate_skill_name(&opts.name) {
-        eprintln!("orbit record: {err}");
+        eprintln!("sedna record: {err}");
         return ExitCode::from(2);
     }
 
@@ -1367,50 +1408,96 @@ fn run_record_cli(opts: RecordArgs) -> ExitCode {
         Ok(socket) => socket,
         Err(code) => return code,
     };
-    let client = match Client::connect(&socket, "orbit record", env!("CARGO_PKG_VERSION")) {
+    let client = match Client::connect(&socket, "sedna record", env!("CARGO_PKG_VERSION")) {
         Ok(client) => client,
         Err(err) => {
-            eprintln!("orbit record: could not connect to Orbit: {}", err.message);
+            eprintln!("sedna record: could not connect to Sedna: {}", err.message);
             return ExitCode::FAILURE;
         }
     };
 
     let timeout = Some(std::time::Duration::from_millis(DEFAULT_CLI_TIMEOUT_MS));
     let mut initial_url = opts.url.clone();
+    let mut took_over = false;
 
     let tab_id = if let Some(ref tab) = opts.tab {
+        let take_over_res = match client.call(
+            "take_over",
+            json!({
+                "reason": format!("Record workflow '{}'", opts.name),
+                "tab_id": tab,
+            }),
+            timeout,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!(
+                    "sedna record: failed to attach to tab {tab}: {}",
+                    err.message
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        took_over = true;
+        if initial_url.is_none() {
+            initial_url = extract_tab_url_by_id(&take_over_res, tab);
+        }
         tab.clone()
     } else if let Some(ref url) = opts.url {
         let open_res = match client.call("open", json!({ "url": url }), timeout) {
             Ok(v) => v,
             Err(err) => {
-                eprintln!("orbit record: failed to open {url}: {}", err.message);
+                eprintln!("sedna record: failed to open {url}: {}", err.message);
                 return ExitCode::FAILURE;
             }
         };
         match extract_tab_id_from_value(&open_res) {
             Some(id) => id,
             None => {
-                eprintln!("orbit record: open did not return a tab id");
+                eprintln!("sedna record: open did not return a tab id");
                 return ExitCode::FAILURE;
             }
         }
     } else {
-        let tabs_res = match client.call("tabs", json!({}), timeout) {
+        let take_over_res = match client.call(
+            "take_over",
+            json!({ "reason": format!("Record workflow '{}'", opts.name) }),
+            timeout,
+        ) {
             Ok(v) => v,
             Err(err) => {
-                eprintln!("orbit record: failed to list tabs: {}", err.message);
+                eprintln!(
+                    "sedna record: failed to attach to an open window: {}",
+                    err.message
+                );
                 return ExitCode::FAILURE;
             }
         };
-        let (id_opt, active_url) = extract_active_tab_and_url(&tabs_res);
+        took_over = true;
+        let (mut id_opt, mut active_url) = extract_active_tab_and_url(&take_over_res);
+        if id_opt.is_none() {
+            let tabs_res = match client.call("tabs", json!({}), timeout) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = client.call("release", json!({}), timeout);
+                    eprintln!("sedna record: failed to list tabs: {}", err.message);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (fallback_id, fallback_url) = extract_active_tab_and_url(&tabs_res);
+            id_opt = fallback_id;
+            if active_url.is_none() {
+                active_url = fallback_url;
+            }
+        }
         if initial_url.is_none() {
             initial_url = active_url;
         }
         match id_opt {
             Some(id) => id,
             None => {
-                eprintln!("orbit record: no open tab found (pass --url <url> or --tab <id>)");
+                let _ = client.call("release", json!({}), timeout);
+                eprintln!("sedna record: no open tab found (pass --url <url> or --tab <id>)");
                 return ExitCode::FAILURE;
             }
         }
@@ -1421,8 +1508,11 @@ fn run_record_cli(opts: RecordArgs) -> ExitCode {
         json!({ "tab": tab_id, "expression": record::RECORDER_INJECT_JS }),
         timeout,
     ) {
+        if took_over {
+            let _ = client.call("release", json!({}), timeout);
+        }
         eprintln!(
-            "orbit record: failed to inject recorder into tab {tab_id}: {}",
+            "sedna record: failed to inject recorder into tab {tab_id}: {}",
             err.message
         );
         return ExitCode::FAILURE;
@@ -1430,7 +1520,7 @@ fn run_record_cli(opts: RecordArgs) -> ExitCode {
 
     if !opts.json_out {
         eprintln!(
-            "Recording on tab {tab_id}. Interact in Orbit, then press Enter to stop and save '{}'...",
+            "Recording on tab {tab_id}. Interact in Sedna, then press Enter to stop and save '{}'...",
             opts.name
         );
     }
@@ -1449,13 +1539,24 @@ fn run_record_cli(opts: RecordArgs) -> ExitCode {
     ) {
         Ok(res) => extract_eval_value(&res),
         Err(err) => {
+            if took_over {
+                let _ = client.call("release", json!({}), timeout);
+            }
             eprintln!(
-                "orbit record: failed to collect recorded steps: {}",
+                "sedna record: failed to collect recorded steps: {}",
                 err.message
             );
             return ExitCode::FAILURE;
         }
     };
+
+    if took_over {
+        let _ = client.call(
+            "release",
+            json!({ "summary": format!("Finished recording '{}'", opts.name) }),
+            timeout,
+        );
+    }
 
     let mut steps = Vec::new();
     if let Some(url) = initial_url {
@@ -1470,7 +1571,7 @@ fn run_record_cli(opts: RecordArgs) -> ExitCode {
     let entry = match skills_store::save_skill(&opts.name, &code, &opts.description, &domains) {
         Ok(entry) => entry,
         Err(err) => {
-            eprintln!("orbit record: failed to save skill: {err}");
+            eprintln!("sedna record: failed to save skill: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -1583,7 +1684,7 @@ fn run_install_skill_cli(opts: InstallSkillCliArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("orbit install-skill: {err}");
+            eprintln!("sedna install-skill: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1624,14 +1725,14 @@ fn run_audit_cli(args: AuditArgs) -> ExitCode {
         Some(raw) => match audit::parse_since(raw, audit::now_epoch_ms()) {
             Ok(ms) => Some(ms),
             Err(err) => {
-                eprintln!("orbit audit: {err}");
+                eprintln!("sedna audit: {err}");
                 return ExitCode::from(2);
             }
         },
         None => None,
     };
     if args.tool.as_deref().is_some_and(str::is_empty) {
-        eprintln!("orbit audit: --tool cannot be empty");
+        eprintln!("sedna audit: --tool cannot be empty");
         return ExitCode::from(2);
     }
     if args
@@ -1639,7 +1740,7 @@ fn run_audit_cli(args: AuditArgs) -> ExitCode {
         .as_deref()
         .is_some_and(|p| p.as_os_str().is_empty())
     {
-        eprintln!("orbit audit: --path cannot be empty");
+        eprintln!("sedna audit: --path cannot be empty");
         return ExitCode::from(2);
     }
     let query = audit::AuditQuery {
@@ -1653,7 +1754,7 @@ fn run_audit_cli(args: AuditArgs) -> ExitCode {
     let path = match query.path.clone().or_else(protocol::audit_log_path) {
         Some(path) => path,
         None => {
-            eprintln!("orbit audit: HOME isn't set and --path was not provided");
+            eprintln!("sedna audit: HOME isn't set and --path was not provided");
             return ExitCode::FAILURE;
         }
     };
@@ -1668,7 +1769,7 @@ fn run_audit_cli(args: AuditArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(message) => {
-            eprintln!("orbit audit: {message}");
+            eprintln!("sedna audit: {message}");
             ExitCode::FAILURE
         }
     }
@@ -1676,13 +1777,13 @@ fn run_audit_cli(args: AuditArgs) -> ExitCode {
 
 fn call(tool: &str, json: &str) -> ExitCode {
     let Some(found) = tools::find(tool) else {
-        eprintln!("orbit: there is no tool called {tool:?}; `orbit tools` lists them");
+        eprintln!("sedna: there is no tool called {tool:?}; `sedna tools` lists them");
         return ExitCode::from(2);
     };
     let arguments: serde_json::Value = match serde_json::from_str(json) {
         Ok(arguments @ serde_json::Value::Object(_)) => arguments,
         _ => {
-            eprintln!("orbit: the arguments must be a JSON object, such as '{{\"url\": \"https://example.com\"}}'");
+            eprintln!("sedna: the arguments must be a JSON object, such as '{{\"url\": \"https://example.com\"}}'");
             return ExitCode::from(2);
         }
     };
@@ -1693,7 +1794,7 @@ fn call(tool: &str, json: &str) -> ExitCode {
     let outcome = if found.name == "script" {
         call_script_local(&socket, &arguments)
     } else {
-        Client::connect(&socket, "orbit call", env!("CARGO_PKG_VERSION"))
+        Client::connect(&socket, "sedna call", env!("CARGO_PKG_VERSION"))
             .and_then(|client| client.call(found.name, arguments, found.timeout()))
     };
     match outcome {
@@ -1705,7 +1806,7 @@ fn call(tool: &str, json: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("orbit: {} ({})", error.message, error.code);
+            eprintln!("sedna: {} ({})", error.message, error.code);
             ExitCode::FAILURE
         }
     }
@@ -1722,7 +1823,7 @@ fn call_script_local(
         None => {
             let client = Arc::new(Client::connect(
                 socket,
-                "orbit call",
+                "sedna call",
                 env!("CARGO_PKG_VERSION"),
             )?);
             SessionManager::new().run(client, req)?
@@ -1945,5 +2046,43 @@ mod tests {
         assert_eq!(run.session.as_deref(), Some("s1"));
         assert_eq!(run.timeout_ms, 5000);
         assert!(run.json_out);
+    }
+
+    #[test]
+    fn extract_active_tab_prefers_showing_over_first() {
+        let payload = json!({
+            "tabs": [
+                { "id": "t1", "url": "https://first.example", "showing": false },
+                { "id": "t2", "url": "https://shown.example", "showing": true },
+            ]
+        });
+        assert_eq!(
+            extract_active_tab_and_url(&payload),
+            (Some("t2".into()), Some("https://shown.example".into()))
+        );
+        assert_eq!(
+            extract_tab_url_by_id(&payload, "t1"),
+            Some("https://first.example".into())
+        );
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn format_run_output_preserves_extracted_image() {
+        let out = ScriptOutput {
+            value: json!({}),
+            image: Some(json!({ "data": "iVBOR", "mime": "image/png" })),
+            logs: vec![],
+            duration_ms: 12,
+        };
+        let as_json = format_run_json(&out);
+        assert_eq!(as_json["image"]["data"], json!("iVBOR"));
+        assert_eq!(as_json["image"]["mime"], json!("image/png"));
+
+        let merged = value_with_image(&out);
+        assert_eq!(
+            merged,
+            json!({ "image": { "data": "iVBOR", "mime": "image/png" } })
+        );
     }
 }

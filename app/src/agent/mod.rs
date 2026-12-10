@@ -213,6 +213,14 @@ impl<W> TaskRegistry<W> {
     pub(crate) fn contains(&self, task_id: &str) -> bool {
         self.tasks.contains_key(task_id)
     }
+
+    /// Removes every persistent task referencing `space_id`, returning how many
+    /// were pruned.
+    pub(crate) fn prune_space(&mut self, space_id: u64) -> usize {
+        let before = self.tasks.len();
+        self.tasks.retain(|_, task| task.space_id != space_id);
+        before - self.tasks.len()
+    }
 }
 
 struct Agents {
@@ -430,6 +438,11 @@ fn receive(message: Inbound, cx: &mut App) {
     // were turned off is still queued, and must not act now.
     let serving = cx.global::<Agents>().serving.is_some();
     if !serving && !matches!(message, Inbound::Closed { .. }) {
+        if let Inbound::Request { connection, .. } = message {
+            cx.global::<Agents>()
+                .fast_router
+                .end_slow_request(connection);
+        }
         return;
     }
     match message {
@@ -468,8 +481,12 @@ fn receive(message: Inbound, cx: &mut App) {
             connection,
             request,
         } => {
+            let slow_guard = cx
+                .global::<Agents>()
+                .fast_router
+                .take_slow_guard(connection);
             let id = request.id;
-            if let Some(outcome) = handle(connection, request, cx) {
+            if let Some(outcome) = handle(connection, request, slow_guard, cx) {
                 reply(connection, id, outcome, cx);
             }
         }
@@ -485,7 +502,12 @@ fn reply(connection: u64, id: u64, outcome: Result<Value, Error>, cx: &mut App) 
 
 /// Answers a request, or starts on it: `None` is a tool that answers when
 /// its page has done what was asked.
-fn handle(connection: u64, request: Request, cx: &mut App) -> Option<Result<Value, Error>> {
+fn handle(
+    connection: u64,
+    request: Request,
+    slow_guard: Option<fast_router::SlowPendingGuard>,
+    cx: &mut App,
+) -> Option<Result<Value, Error>> {
     let known = cx.global::<Agents>().agents.contains_key(&connection);
     let said_hello = cx
         .global::<Agents>()
@@ -493,7 +515,7 @@ fn handle(connection: u64, request: Request, cx: &mut App) -> Option<Result<Valu
         .get(&connection)
         .is_some_and(|agent| agent.name.is_some());
     if known && said_hello && tools::does(&request.method) {
-        tools::start(connection, request, cx);
+        tools::start(connection, request, slow_guard, cx);
         return None;
     }
     if known && said_hello && request.method == "resources_read" {
@@ -507,12 +529,15 @@ fn handle(connection: u64, request: Request, cx: &mut App) -> Option<Result<Valu
         let task = pinned_context::read_resource(&uri, cx);
         cx.spawn(async move |cx| {
             let outcome = task.await;
+            drop(slow_guard);
             cx.update(|cx| reply(connection, id, outcome, cx));
         })
         .detach();
         return None;
     }
-    Some(answer(connection, &request, cx))
+    let outcome = answer(connection, &request, cx);
+    drop(slow_guard);
+    Some(outcome)
 }
 
 fn answer(connection: u64, request: &Request, cx: &mut App) -> Result<Value, Error> {
@@ -716,33 +741,45 @@ pub fn space_levels(cx: &App) -> Value {
     Value::from(spaces)
 }
 
+/// Synchronously updates `FastRouter`'s pause state for `connection` so
+/// hot-path requests observe pause/resume immediately without waiting for the
+/// slow GPUI loop.
+pub(crate) fn set_agent_paused(connection: u64, paused: bool, cx: &App) {
+    if connection == 0 {
+        return;
+    }
+    if let Some(agents) = cx.try_global::<Agents>() {
+        agents.fast_router.set_paused(connection, paused);
+    }
+}
+
 /// Called when the user manually closes/deletes an agent-controlled Space from
-/// Orbit's UI, stopping that agent session for good.
-pub(crate) fn on_agent_space_closed(connection: u64, cx: &mut App) {
+/// Orbit's UI, stopping that agent session for good and pruning any persistent
+/// task referencing `space_id` (including detached tasks with `connection == 0`).
+pub(crate) fn on_agent_space_closed(connection: u64, space_id: u64, cx: &mut App) {
     if !cx.has_global::<Agents>() {
         return;
     }
     let agents = cx.global_mut::<Agents>();
-    agents.fast_router.set_stopped(connection, true);
-    agents.fast_router.clear_tabs(connection);
-    let removed_tid = if let Some(agent) = agents.agents.get_mut(&connection) {
-        agent.stopped = true;
-        agent.window = None;
-        agent.space_id = None;
-        agent.claimed_user_space = false;
-        agent
-            .refs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        agent.live.end();
-        agent.task_id.take()
-    } else {
-        None
-    };
-    if let Some(tid) = removed_tid {
-        agents.tasks.remove(&tid);
+    if connection != 0 {
+        agents.fast_router.set_stopped(connection, true);
+        agents.fast_router.clear_tabs(connection);
+        let removed_tid = if let Some(agent) = agents.agents.get_mut(&connection) {
+            agent.stopped = true;
+            agent.window = None;
+            agent.space_id = None;
+            agent.claimed_user_space = false;
+            lock_mutex(&agent.refs).clear();
+            agent.live.end();
+            agent.task_id.take()
+        } else {
+            None
+        };
+        if let Some(tid) = removed_tid {
+            agents.tasks.remove(&tid);
+        }
     }
+    agents.tasks.prune_space(space_id);
 }
 
 /// Dev-only snapshot of every active agent workspace for `cli.sock` `dev_verify_state`.
@@ -842,5 +879,35 @@ mod tests {
     fn teardown_keep_for_disconnect_preserves_claimed_user_space() {
         assert!(matches!(teardown_keep_for_disconnect(true), Keep::All));
         assert!(matches!(teardown_keep_for_disconnect(false), Keep::None));
+    }
+
+    #[test]
+    fn task_registry_prune_space_removes_detached_and_owned_tasks_for_closed_space() {
+        let mut registry: TaskRegistry<()> = TaskRegistry::default();
+        registry.insert(PersistentTask {
+            task_id: "detached-task".into(),
+            label: "Detached".into(),
+            window: (),
+            space_id: 42,
+            state: TaskState::Detached,
+            owner_connection: None,
+            hand_off_reason: None,
+            scope: Scope::default(),
+        });
+        registry.insert(PersistentTask {
+            task_id: "other-task".into(),
+            label: "Other".into(),
+            window: (),
+            space_id: 99,
+            state: TaskState::Active,
+            owner_connection: Some(7),
+            hand_off_reason: None,
+            scope: Scope::default(),
+        });
+
+        assert_eq!(registry.prune_space(42), 1);
+        assert!(!registry.contains("detached-task"));
+        assert!(registry.contains("other-task"));
+        assert_eq!(registry.prune_space(42), 0);
     }
 }
