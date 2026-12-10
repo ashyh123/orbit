@@ -18,7 +18,16 @@
 //! in Settings, which is on by default and turns the socket off, and of the agent window,
 //! which shows whenever an agent is at work.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Who is on the other end of an agent connection, as far as the OS says:
+/// for the audit log, not for deciding who may connect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerIdentity {
+    pub uid: u32,
+    pub pid: Option<u32>,
+    pub exe_path: Option<PathBuf>,
+}
 
 /// Computes the deterministic Windows Named Pipe name for a socket `path`,
 /// scoped by the current Windows user SID when available.
@@ -405,28 +414,106 @@ mod imp {
         }
         #[cfg(target_os = "linux")]
         {
-            let mut credentials = libc::ucred {
-                pid: 0,
-                uid: 0,
-                gid: 0,
-            };
-            let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-            // SAFETY: SO_PEERCRED fills a ucred of the size given, for a
-            // connected Unix socket we own.
-            let failed = unsafe {
+            Ok(peer_ucred(stream)?.uid)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn peer_ucred(stream: &UnixStream) -> io::Result<libc::ucred> {
+        let mut credentials = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: SO_PEERCRED fills a ucred of the size given, for a
+        // connected Unix socket we own.
+        let failed = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut credentials as *mut libc::ucred).cast(),
+                &mut size,
+            )
+        } != 0;
+        if failed {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(credentials)
+    }
+
+    /// The peer's UID, and its PID and executable where the OS tells them.
+    pub fn peer_identity(stream: &Stream) -> io::Result<super::PeerIdentity> {
+        let stream = &stream.0;
+        let uid = peer_uid(stream)?;
+
+        #[cfg(target_os = "macos")]
+        let (pid, exe_path) = {
+            let mut raw_pid: libc::pid_t = 0;
+            let mut size = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+            // SAFETY: LOCAL_PEERPID writes a pid_t for a connected local Unix socket we own.
+            let rc = unsafe {
                 libc::getsockopt(
                     stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_PEERCRED,
-                    (&mut credentials as *mut libc::ucred).cast(),
+                    libc::SOL_LOCAL,
+                    libc::LOCAL_PEERPID,
+                    (&mut raw_pid as *mut libc::pid_t).cast(),
                     &mut size,
                 )
-            } != 0;
-            if failed {
-                return Err(io::Error::last_os_error());
+            };
+            if rc == 0 && raw_pid > 0 {
+                let pid = u32::try_from(raw_pid).ok();
+                let exe_path = pid.and_then(|_| macos_proc_pidpath(raw_pid));
+                (pid, exe_path)
+            } else {
+                (None, None)
             }
-            Ok(credentials.uid)
+        };
+
+        #[cfg(target_os = "linux")]
+        let (pid, exe_path) = match peer_ucred(stream) {
+            Ok(cred) if cred.pid > 0 => {
+                let pid = u32::try_from(cred.pid).ok();
+                let exe_path = pid.and_then(|p| fs::read_link(format!("/proc/{p}/exe")).ok());
+                (pid, exe_path)
+            }
+            _ => (None, None),
+        };
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let (pid, exe_path) = (None, None);
+
+        Ok(super::PeerIdentity { uid, pid, exe_path })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_proc_pidpath(pid: libc::pid_t) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+
+        unsafe extern "C" {
+            fn proc_pidpath(
+                pid: libc::c_int,
+                buffer: *mut libc::c_void,
+                buffersize: u32,
+            ) -> libc::c_int;
         }
+
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: `buf` is a valid 4096-byte writable buffer for `proc_pidpath`.
+        let len = unsafe {
+            proc_pidpath(
+                pid as libc::c_int,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() as u32,
+            )
+        };
+        if len <= 0 {
+            return None;
+        }
+        let len = usize::try_from(len).ok()?;
+        let bytes = buf.get(..len)?;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
     }
 }
 
@@ -1060,6 +1147,12 @@ mod imp {
         }
     }
 
+    /// Who is on the other end. The pipe's owner-only DACL already limits it
+    /// to this user; the audit log takes no PID or executable here yet.
+    pub fn peer_identity(_stream: &Stream) -> io::Result<super::PeerIdentity> {
+        Ok(super::PeerIdentity::default())
+    }
+
     /// Connects to the Named Pipe mapped from `path` and verifies that the
     /// server pipe is owned by the current user SID before returning the stream.
     pub fn connect(path: &Path) -> io::Result<Stream> {
@@ -1122,7 +1215,9 @@ mod imp {
 
 #[cfg(unix)]
 pub use imp::peer_uid;
-pub use imp::{check_private_folder, connect, stop_pair, Listener, Stop, Stopped, Stream};
+pub use imp::{
+    check_private_folder, connect, peer_identity, stop_pair, Listener, Stop, Stopped, Stream,
+};
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1331,5 +1426,20 @@ pub(crate) mod tests {
         use std::os::unix::net::UnixStream;
         let (one, _other) = UnixStream::pair().unwrap();
         assert_eq!(peer_uid(&one).unwrap(), imp::my_uid());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_identity_resolves_uid_pid_and_exe_path() {
+        let folder = Folder::new("peerid");
+        let path = folder.0.join("agent.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let _client = connect(&path).unwrap();
+        let server = listener.accept().unwrap();
+
+        let identity = peer_identity(&server).unwrap();
+        assert_eq!(identity.uid, imp::my_uid());
+        assert_eq!(identity.pid, Some(std::process::id()));
+        assert!(identity.exe_path.is_some());
     }
 }

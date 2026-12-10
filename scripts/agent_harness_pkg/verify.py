@@ -12,6 +12,7 @@ import base64
 import contextlib
 import ctypes
 import datetime
+import http.server
 import json
 import os
 import pathlib
@@ -2557,6 +2558,127 @@ def check_space_sleep_policy(ctx: VerifyContext) -> None:
                 )
 
 
+def check_agent_security_policy(ctx: VerifyContext) -> None:
+    if ctx.live or ctx.app is None:
+        raise SkipCheck("requires isolated dev-verify mode")
+
+    class _SecretFixtureHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = (
+                "<!doctype html><html><head><title>Security Fixture</title></head><body>"
+                "<p>Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig</p>"
+                "<p>sk-testsecret1234567890abcd</p>"
+                "<input type='file' id='f'/>"
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SecretFixtureHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    secret_url = f"http://127.0.0.1:{port}/secret-page"
+
+    seed = {
+        "settings.json": json.dumps(
+            {
+                "onboarded": True,
+                "agents": True,
+                "agent_security_mode": "balanced",
+                "agent_blocked_domains": ["blocked-test.example"],
+            }
+        )
+    }
+
+    try:
+        with OrbitAppRunner(
+            ctx.app.bundle,
+            ctx.app.out_dir / "agent-security-policy",
+            extra_env={"ORBIT_DEV_VERIFY": "1"},
+            keep_scratch=ctx.app.keep_scratch,
+            seed_files=seed,
+        ) as runner:
+            ssh_dir = runner.home / ".ssh"
+            ssh_dir.mkdir(parents=True, exist_ok=True)
+            id_rsa = ssh_dir / "id_rsa"
+            id_rsa.write_text("DUMMY_PRIVATE_KEY", encoding="utf-8")
+            sym_link = runner.scratch / "id_rsa_symlink.txt"
+            sym_link.symlink_to(id_rsa)
+
+            with runner.mcp_client() as mcp:
+                # 3. Blocked domain is refused
+                _require_refused(
+                    mcp.call_tool("open", {"url": "http://blocked-test.example/"})[0],
+                    "open blocked domain",
+                )
+
+                # Open local secret fixture page
+                tab = parse_tab_id(
+                    require_ok(
+                        mcp.call_tool("open", {"url": secret_url})[0],
+                        "open local secret fixture",
+                    )
+                )
+
+                # 1. Upload of symlink pointing to ~/.ssh/id_rsa is refused
+                _require_refused(
+                    mcp.call_tool(
+                        "upload",
+                        {"tab": tab, "selector": "#f", "files": [str(sym_link)]},
+                    )[0],
+                    "upload symlink to ~/.ssh/id_rsa",
+                )
+
+                # 2. Screenshot to ~/.zshrc is refused
+                _require_refused(
+                    mcp.call_tool(
+                        "screenshot",
+                        {"tab": tab, "path": str(runner.home / ".zshrc")},
+                    )[0],
+                    "screenshot to ~/.zshrc",
+                )
+
+                # 4. Read on local fixture page redacts secrets and wraps in nonce boundary
+                read_txt = require_ok(
+                    mcp.call_tool("read", {"tab": tab})[0],
+                    "read secret fixture page",
+                )
+                if "[REDACTED_SECRET]" not in read_txt:
+                    raise CheckFailed(f"Expected [REDACTED_SECRET] in read output: {read_txt!r}")
+                if "eyJhbGciOiJIUzI1NiJ9" in read_txt or "sk-testsecret1234567890abcd" in read_txt:
+                    raise CheckFailed(f"Secret leaked in read output: {read_txt!r}")
+                if "<<<SEDNA_UNTRUSTED_PAGE_DATA_" not in read_txt:
+                    raise CheckFailed(f"Missing untrusted data boundary in read output: {read_txt!r}")
+
+            # 5. agent-audit.jsonl contains entries with integer peer_pid and non-empty peer_exe_path
+            audit_path = runner.sock_path.parent / "agent-audit.jsonl"
+            if not audit_path.exists():
+                raise CheckFailed(f"Expected audit log at {audit_path}")
+            lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if not lines:
+                raise CheckFailed(f"Audit log {audit_path} is empty")
+            entries = [json.loads(ln) for ln in lines]
+            if not any(
+                isinstance(e.get("peer_pid"), int)
+                and isinstance(e.get("peer_exe_path"), str)
+                and bool(e.get("peer_exe_path"))
+                for e in entries
+            ):
+                raise CheckFailed(
+                    f"Expected audit entry with integer peer_pid and non-empty peer_exe_path, got: {entries[:3]!r}"
+                )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 VerifyCheckFn = Callable[[VerifyContext], None]
 
 CHECKS: list[tuple[str, VerifyCheckFn]] = [
@@ -2571,6 +2693,7 @@ CHECKS: list[tuple[str, VerifyCheckFn]] = [
     ("agent-trusted-click-pipeline", check_agent_trusted_click_pipeline),
     ("agent-push-wait-and-fastpath", check_agent_push_wait_and_fastpath),
     ("agent-phase-b-turbo-skills-webmcp", check_agent_phase_b_turbo_skills_webmcp),
+    ("agent-security-policy", check_agent_security_policy),
 ]
 
 LEAK_CHECKS: list[tuple[str, VerifyCheckFn]] = [

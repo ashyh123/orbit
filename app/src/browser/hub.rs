@@ -2254,6 +2254,8 @@ mod tests {
                 ok: true,
                 error_code: None,
                 ms: 12,
+                peer_pid: None,
+                peer_exe_path: None,
             },
             ActivityEntry {
                 seq: 2,
@@ -2266,6 +2268,8 @@ mod tests {
                 ok: false,
                 error_code: Some("TIMEOUT".into()),
                 ms: 1500,
+                peer_pid: None,
+                peer_exe_path: None,
             },
         ];
 

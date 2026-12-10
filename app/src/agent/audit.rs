@@ -65,6 +65,8 @@ pub struct ActivityEntry {
     pub ok: bool,
     pub error_code: Option<String>,
     pub ms: u64,
+    pub(crate) peer_pid: Option<u32>,
+    pub(crate) peer_exe_path: Option<String>,
 }
 
 struct CachedAuditFile {
@@ -84,6 +86,8 @@ pub(crate) struct PreparedAudit {
     error_code: Option<String>,
     ms: u64,
     params: Value,
+    pub(crate) peer_pid: Option<u32>,
+    pub(crate) peer_exe_path: Option<String>,
 }
 
 /// Resolves the active audit log path from the current agent socket path.
@@ -104,12 +108,19 @@ pub(crate) fn prepare(
 ) -> Option<PreparedAudit> {
     let path = log_path()?;
 
-    let (agent, space_id) = cx
+    let (agent, space_id, peer_pid, peer_exe_path) = cx
         .global::<Agents>()
         .agents
         .get(&connection)
-        .map(|agent| (agent.name.clone(), agent.space_id))
-        .unwrap_or((None, None));
+        .map(|agent| {
+            (
+                agent.name.clone(),
+                agent.space_id,
+                agent.peer_pid,
+                agent.peer_exe_path.clone(),
+            )
+        })
+        .unwrap_or((None, None, None, None));
 
     let space = space_id.map(|id| {
         crate::browser::space_names(cx)
@@ -129,6 +140,8 @@ pub(crate) fn prepare(
         error_code: outcome.as_ref().err().map(|err| err.code.to_string()),
         ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         params: params.clone(),
+        peer_pid,
+        peer_exe_path,
     })
 }
 
@@ -296,6 +309,8 @@ fn parse_tail_entries_from_path(
         error_code: Option<String>,
         ms: Option<u64>,
         params: Option<Value>,
+        peer_pid: Option<u32>,
+        peer_exe_path: Option<String>,
     }
 
     selected
@@ -317,6 +332,8 @@ fn parse_tail_entries_from_path(
                 ok: rec.ok.unwrap_or(true),
                 error_code: rec.error_code,
                 ms: rec.ms.unwrap_or(0),
+                peer_pid: rec.peer_pid,
+                peer_exe_path: rec.peer_exe_path,
             })
         })
         .collect()
@@ -334,6 +351,25 @@ pub(crate) fn record_entry(
     error_code: Option<String>,
     ms: u64,
     params: &Value,
+) {
+    record_entry_with_peer(
+        path, connection, agent, tool, space, ok, error_code, ms, params, None, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_entry_with_peer(
+    path: Option<PathBuf>,
+    connection: u64,
+    agent: Option<String>,
+    tool: String,
+    space: Option<String>,
+    ok: bool,
+    error_code: Option<String>,
+    ms: u64,
+    params: &Value,
+    peer_pid: Option<u32>,
+    peer_exe_path: Option<String>,
 ) {
     let (ts, ts_ms) = format_utc_rfc3339(SystemTime::now());
     let redacted = redact_params(&tool, params);
@@ -355,6 +391,8 @@ pub(crate) fn record_entry(
                 ok,
                 error_code: error_code.clone(),
                 ms,
+                peer_pid,
+                peer_exe_path: peer_exe_path.clone(),
             },
         );
     }
@@ -375,6 +413,10 @@ pub(crate) fn record_entry(
         error_code: Option<String>,
         ms: u64,
         params: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        peer_pid: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        peer_exe_path: Option<String>,
     }
 
     let Ok(line) = serde_json::to_string(&AuditRecord {
@@ -388,6 +430,8 @@ pub(crate) fn record_entry(
         error_code,
         ms,
         params: redacted,
+        peer_pid,
+        peer_exe_path,
     }) else {
         return;
     };
@@ -443,7 +487,7 @@ fn append_jsonl_line(path: PathBuf, line: &str) {
 
 /// Redacts, serializes, and appends a prepared audit record using a cached file handle.
 pub(crate) fn write_prepared(rec: PreparedAudit) {
-    record_entry(
+    record_entry_with_peer(
         Some(rec.path),
         rec.connection,
         rec.agent,
@@ -453,6 +497,8 @@ pub(crate) fn write_prepared(rec: PreparedAudit) {
         rec.error_code,
         rec.ms,
         &rec.params,
+        rec.peer_pid,
+        rec.peer_exe_path,
     );
 }
 
@@ -857,6 +903,8 @@ mod tests {
                     ok: true,
                     error_code: None,
                     ms: 2,
+                    peer_pid: None,
+                    peer_exe_path: None,
                 },
             );
         }
@@ -941,5 +989,62 @@ mod tests {
         assert!(parsed.len() <= TAIL_WARM_MAX_LINES);
         assert_eq!(parsed.last().and_then(|e| e.target.as_deref()), Some("e50"));
         assert_eq!(parsed.last().map(|e| e.ms), Some(50));
+    }
+
+    #[test]
+    fn peer_identity_fields_serialize_into_jsonl_cleanly() {
+        let dir = TempDir::new("orbit-audit-peer-test");
+        let log_path = dir.path.join("agent-audit.jsonl");
+
+        record_entry_with_peer(
+            Some(log_path.clone()),
+            42,
+            Some("claude".to_string()),
+            "navigate".to_string(),
+            Some("Work".to_string()),
+            true,
+            None,
+            15,
+            &json!({ "url": "https://example.com" }),
+            Some(12345),
+            Some("/usr/local/bin/orbit".to_string()),
+        );
+        record_entry_with_peer(
+            Some(log_path.clone()),
+            43,
+            Some("anon".to_string()),
+            "tabs".to_string(),
+            None,
+            true,
+            None,
+            3,
+            &json!({}),
+            None,
+            None,
+        );
+        // Flush cached writer before reading from disk.
+        *lock_mutex(&AUDIT_WRITER) = None;
+
+        let contents = fs::read_to_string(&log_path).expect("read audit log");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let first: Value = serde_json::from_str(lines[0]).expect("parse first line");
+        assert_eq!(first["peer_pid"], 12345);
+        assert_eq!(first["peer_exe_path"], "/usr/local/bin/orbit");
+
+        let second: Value = serde_json::from_str(lines[1]).expect("parse second line");
+        assert!(second.get("peer_pid").is_none());
+        assert!(second.get("peer_exe_path").is_none());
+
+        let parsed = parse_tail_entries_from_path(&log_path, 64 * 1024, 10);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].peer_pid, Some(12345));
+        assert_eq!(
+            parsed[0].peer_exe_path.as_deref(),
+            Some("/usr/local/bin/orbit")
+        );
+        assert_eq!(parsed[1].peer_pid, None);
+        assert_eq!(parsed[1].peer_exe_path, None);
     }
 }

@@ -20,7 +20,7 @@ use std::{
 use futures::channel::mpsc::UnboundedSender;
 use orbit_agent::{
     protocol::{Error, Reply, Request, MAX_LINE},
-    socket::{stop_pair, Listener, Stop, Stopped, Stream},
+    socket::{peer_identity, stop_pair, Listener, PeerIdentity, Stop, Stopped, Stream},
 };
 
 use super::fast_router::FastRouter;
@@ -34,6 +34,7 @@ pub enum Inbound {
     Opened {
         connection: u64,
         replies: Replies,
+        peer: PeerIdentity,
     },
     Request {
         connection: u64,
@@ -137,6 +138,7 @@ fn start_connection(
     inbound: &UnboundedSender<Inbound>,
     fast_router: Option<Arc<FastRouter>>,
 ) -> io::Result<()> {
+    let peer = peer_identity(&stream).unwrap_or_default();
     let reader = stream.try_clone()?;
     let writer = stream.try_clone()?;
     let (replies, outgoing) = mpsc::channel::<String>();
@@ -148,6 +150,7 @@ fn start_connection(
         .unbounded_send(Inbound::Opened {
             connection,
             replies: replies.clone(),
+            peer,
         })
         .is_err()
     {
@@ -325,6 +328,7 @@ mod tests {
         let Inbound::Opened {
             connection,
             replies,
+            ..
         } = next(&mut received)
         else {
             panic!("expected Opened");

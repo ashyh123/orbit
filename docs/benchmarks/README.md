@@ -97,8 +97,8 @@ open, energy at rest, and page speed.
 a real bundled app using a local test server and a throwaway `HOME`.
 
 ```sh
-just verify                                                        # 11 default Agent/Space/OSR E2E checks (--only, --skip, --list)
-just verify --leak                                                 # add the 12th, cycle-leak-probe
+just verify                                                        # 12 default Agent/Space/OSR E2E checks (--only, --skip, --list)
+just verify --leak                                                 # add the 13th, cycle-leak-probe
 just verify --live                                                 # non-destructive verification against a running Sedna
 just verify --compare docs/benchmarks/agent/baseline-570a0ca.json  # diff against a baseline (default --regression-pct 20)
 ```

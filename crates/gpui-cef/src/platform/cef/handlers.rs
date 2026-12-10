@@ -164,13 +164,16 @@ wrap_app! {
 /// `SkiaGraphite` stays enabled by default: on Chromium 158 / Apple Silicon,
 /// disabling it breaks Apple VideoToolbox hardware video decode, removing
 /// HEVC support and forcing H.264 onto software FFmpeg decoding.
+///
+/// `SpareRendererForSitePerProcess` stays enabled too: the one idle spare
+/// renderer (~15–25 MB) is what lets a new tab, a woken tab or a cross-site
+/// navigation start without waiting on a renderer process to spawn.
 fn memory_diet_disabled_features(disable_skia_graphite: bool) -> Vec<&'static str> {
     let mut features = vec![
         "Glic",
         "GlicRollout",
         "GlicDetached",
         "GlicTransition",
-        "SpareRendererForSitePerProcess",
         "OptimizationHints",
         "OptimizationGuideModelDownloading",
         "MediaRouter",
@@ -1468,7 +1471,6 @@ mod tests {
             "GlicRollout",
             "GlicDetached",
             "GlicTransition",
-            "SpareRendererForSitePerProcess",
             "OptimizationHints",
             "OptimizationGuideModelDownloading",
             "MediaRouter",
@@ -1481,6 +1483,7 @@ mod tests {
             );
         }
         assert!(!features.contains(&"SkiaGraphite"));
+        assert!(!features.contains(&"SpareRendererForSitePerProcess"));
     }
 
     #[test]
@@ -1488,6 +1491,6 @@ mod tests {
         let features = memory_diet_disabled_features(true);
         assert!(features.contains(&"SkiaGraphite"));
         assert!(features.contains(&"Glic"));
-        assert!(features.contains(&"SpareRendererForSitePerProcess"));
+        assert!(!features.contains(&"SpareRendererForSitePerProcess"));
     }
 }

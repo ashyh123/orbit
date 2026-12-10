@@ -389,6 +389,18 @@ const TAB_MENU_WIDTH: f32 = 188.;
 
 /// How long switching spaces takes: the window's color blends and the new
 /// space's tabs slide in.
+/// How often a repeating pulse re-renders. A pulse's animation frame
+/// re-renders the whole window view, so letting it follow the display at up
+/// to 120 Hz burns the main thread, which is also Chromium's UI thread, for a
+/// slow fade nobody can tell from this rate.
+pub(super) const PULSE_FPS: f32 = 20.;
+/// How often a turning or sliding loading mark re-renders; motion needs more
+/// frames than a fade to look smooth.
+pub(super) const MOTION_FPS: f32 = 30.;
+/// How many times the badge of a Space an agent handed over pulses before it
+/// holds still. It stays unread until the person opens the Space, which may
+/// be hours, and a pulse for all of them would keep the window rendering.
+const DELIVERED_PULSES: f32 = 3.;
 const SPACE_SWITCH: Duration = Duration::from_millis(280);
 /// How far the new space's tabs slide in from.
 const SPACE_SLIDE_DISTANCE: f32 = 56.;
@@ -415,7 +427,7 @@ struct SpaceSwitch {
 
 /// A two-finger swipe over the sidebar, from touch down to lift off.
 #[derive(Clone, Copy)]
-enum Swipe {
+pub(super) enum Swipe {
     /// Not far enough yet to tell which way it goes.
     Undecided { x: f32, y: f32 },
     /// Sideways: the tabs follow the fingers by this much.
@@ -4284,7 +4296,8 @@ impl BrowserWindow {
                             "spaces-overview-agent-dot",
                             Animation::new(Duration::from_millis(1800))
                                 .repeat()
-                                .with_easing(gpui::ease_in_out),
+                                .with_easing(gpui::ease_in_out)
+                                .with_max_fps(PULSE_FPS),
                             |dot, delta| {
                                 let pulse = 1. - (2. * delta - 1.).abs();
                                 dot.opacity(0.45 + 0.55 * pulse)
@@ -4387,7 +4400,9 @@ impl BrowserWindow {
             .text_color(color)
             .with_animation(
                 ElementId::NamedInteger("tab-loading".into(), id),
-                Animation::new(Duration::from_millis(850)).repeat(),
+                Animation::new(Duration::from_millis(850))
+                    .repeat()
+                    .with_max_fps(MOTION_FPS),
                 |arc, turned| {
                     arc.with_transformation(gpui::Transformation::rotate(gpui::percentage(turned)))
                 },
@@ -5460,16 +5475,34 @@ impl BrowserWindow {
                         .size(px(6.))
                         .rounded_full()
                         .bg(rgba(badge_color));
-                    if has_agent || needs_attention || space.delivered_unread {
+                    if has_agent || needs_attention {
                         pill.child(
                             dot.with_animation(
                                 ("sidebar-space-badge", space.id),
                                 Animation::new(Duration::from_millis(1600))
                                     .repeat()
-                                    .with_easing(gpui::ease_in_out),
+                                    .with_easing(gpui::ease_in_out)
+                                    .with_max_fps(PULSE_FPS),
                                 |dot, delta| {
                                     let pulse = 1. - (2. * delta - 1.).abs();
                                     dot.opacity(0.4 + 0.6 * pulse)
+                                },
+                            ),
+                        )
+                    } else if space.delivered_unread {
+                        // Dims and comes back a few times, then stays lit.
+                        pill.child(
+                            dot.with_animation(
+                                ("sidebar-space-badge-delivered", space.id),
+                                Animation::new(Duration::from_millis(
+                                    (1600. * DELIVERED_PULSES) as u64,
+                                ))
+                                .with_max_fps(PULSE_FPS),
+                                |dot, delta| {
+                                    let cycle =
+                                        gpui::ease_in_out((delta * DELIVERED_PULSES).fract());
+                                    let dip = 1. - (2. * cycle - 1.).abs();
+                                    dot.opacity(1. - 0.6 * dip)
                                 },
                             ),
                         )
@@ -5703,7 +5736,8 @@ impl BrowserWindow {
                                 "loading",
                                 Animation::new(Duration::from_millis(1100))
                                     .repeat()
-                                    .with_easing(gpui::ease_in_out),
+                                    .with_easing(gpui::ease_in_out)
+                                    .with_max_fps(MOTION_FPS),
                                 |bar, delta| bar.left(relative(-0.3 + delta * 1.3)),
                             ),
                     ),
@@ -6061,6 +6095,7 @@ impl BrowserWindow {
         if !releasing {
             self.swipe_release = None;
         }
+        self.sync_agent_island(window, cx);
 
         // The sidebar slides out from under the window's left edge: a clipping
         // frame grows to full width while the sidebar inside moves with it.

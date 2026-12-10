@@ -132,7 +132,7 @@ an agent is active in.
    `sedna run -e 'const p = await orbit.open("https://example.com"); return await p.snapshot();'`.
    For multi-step MCP sessions, connect a client to `sedna mcp`.
 5. Run the automated Agent/Space/OSR E2E suite with `just verify`
-   (11 checks by default; `--leak` adds the 12th, `cycle-leak-probe`;
+   (12 checks by default; `--leak` adds the 13th, `cycle-leak-probe`;
    `--sleep` adds `tab-sleep-policy` and `space-sleep-policy`, ~10 min; also
    `--only`, `--skip`, `--list`, `--live` — see
    [docs/benchmarks/README.md](benchmarks/README.md)).

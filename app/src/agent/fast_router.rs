@@ -62,6 +62,7 @@ pub(crate) struct FastConn {
     pub(crate) in_flight_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     pub(crate) slow_pending: Arc<AtomicUsize>,
     pub(crate) touch_pending: Arc<AtomicBool>,
+    pub(crate) nonce: String,
 }
 
 impl FastConn {
@@ -88,6 +89,7 @@ impl FastConn {
             in_flight_cancels: Mutex::new(HashMap::new()),
             slow_pending,
             touch_pending: Arc::new(AtomicBool::new(false)),
+            nonce: crate::agent::sanitizer::generate_nonce(),
         }
     }
 
@@ -463,6 +465,32 @@ impl FastRouter {
             }
         }
 
+        let settings = crate::settings::current();
+        if settings.agent_security_mode != crate::settings::AgentSecurityMode::Unrestricted {
+            let page_url = Page::attach_with_ffi(&entry.target_id, entry.ffi.clone())
+                .ok()
+                .and_then(|p| p.cached_main_url());
+            match crate::agent::policy::evaluate_tool_call(
+                &settings,
+                &request.method,
+                &request.params,
+                page_url.as_deref(),
+            ) {
+                crate::agent::policy::PolicyDecision::Allow => {}
+                crate::agent::policy::PolicyDecision::Deny { message, .. } => {
+                    self.send_immediate_error(
+                        connection,
+                        &conn,
+                        request,
+                        Error::new(orbit_agent::protocol::code::REFUSED, message),
+                    );
+                    return true;
+                }
+                crate::agent::policy::PolicyDecision::Confirm { .. } => {
+                    return false;
+                }
+            }
+        }
         let Some(worker_guard) = self.try_reserve_worker() else {
             return false;
         };
@@ -480,7 +508,13 @@ impl FastRouter {
             let _worker_guard = worker_guard;
             let _guard = guard;
             let began = Instant::now();
-            let outcome = execute_hot_path(&_guard.conn.refs, &entry, &live, &method, &params);
+            let mut outcome = execute_hot_path(&_guard.conn.refs, &entry, &live, &method, &params);
+            let mode = crate::settings::current().agent_security_mode;
+            if mode != crate::settings::AgentSecurityMode::Unrestricted {
+                if let Ok(ref mut val) = outcome {
+                    sanitize_hot_path_result(&method, val, mode, &_guard.conn.nonce);
+                }
+            }
             write_audit_off_main(connection, &_guard.conn, &method, &params, &outcome, began);
             let replies = _guard.conn.replies.clone();
             drop(_guard);
@@ -617,6 +651,33 @@ fn write_audit_off_main(
         u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
         params,
     );
+}
+
+fn sanitize_hot_path_result(
+    method: &str,
+    val: &mut Value,
+    mode: crate::settings::AgentSecurityMode,
+    nonce: &str,
+) {
+    match method {
+        "read" | "snapshot" => {
+            if let Some(text) = val.get("text").and_then(Value::as_str) {
+                val["text"] = Value::String(crate::agent::sanitizer::sanitize_page_output(
+                    text, mode, nonce, true,
+                ));
+            }
+        }
+        "network" => {
+            for field in ["body", "text"] {
+                if let Some(text) = val.get(field).and_then(Value::as_str) {
+                    val[field] = Value::String(crate::agent::sanitizer::sanitize_page_output(
+                        text, mode, nonce, false,
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn read_rwlock<T>(rw: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
