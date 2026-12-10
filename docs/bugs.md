@@ -10,9 +10,9 @@
 | [BUG-002](#bug-002) | 部分修复 | 拓展区（Extension Side Panel）运行一段时间后无法连接本地网页且读不到网页内容 | `crates/gpui-cef/`, `app/src/browser/idle.rs`, `app/src/browser/extensions.rs`, `app/src/extensions/{shim,host}.js` | 2026-12-08 |
 | [BUG-003](#bug-003) | 已修复 | 在拓展内使用 Typeless 语音输入时，光标可见但文字无法输入到输入框 | `app/src/browser/extensions/windows.rs`, `app/src/browser/extensions.rs`, `app/src/browser.rs`, `crates/gpui-cef/src/platform/cef/native.rs` | 2026-12-08 |
 | [BUG-004](#bug-004) | 已修复 | 扩展弹窗（`PopupWindow`）打开后无法自适应当前窗口与屏幕边界（右侧溢出裁切、动态尺寸不重定位） | `app/src/browser/extensions.rs`, `app/src/browser/extensions/popover.rs`, `app/src/browser/extensions/menus.rs`, `app/src/window_chrome.rs` | 2026-12-08 |
-| [BUG-005](#bug-005) | 待修复 | [P1 安全/崩溃] UTF-8 字节切片 Panic 与 URL 权威解析（`\` 分隔符）缺陷 | `crates/gpui-cef/src/platform/cef/adblock.rs`, `crates/orbit-agent/src/script/transform.rs`, `app/src/url.rs`, `app/src/extensions/access.rs` | 2026-12-10 |
-| [BUG-006](#bug-006) | 待修复 | [P1 安全] Web-to-Native `page_channel` `Symbol.for` 劫持与 CRX ZIP 校验绕过 | `app/src/page_channel.rs`, `app/src/browser/share.rs`, `app/src/extensions/crx.rs`, `app/src/extensions.rs` | 2026-12-10 |
-| [BUG-007](#bug-007) | 待修复 | [P2 安全/隐私] `Sedna.log` 泄露完整访问 URL 及 Adblock 选择器 `@import` 注入 | `crates/gpui-cef/src/platform/cef/{page,adblock}.rs`, `app/src/browser/extensions/windows.rs`, `app/src/feedback.rs` | 2026-12-10 |
+| [BUG-005](#bug-005) | 已修复 | [P1 安全/崩溃] UTF-8 字节切片 Panic 与 URL 权威解析（`\` 分隔符）缺陷 | `crates/gpui-cef/src/platform/cef/adblock.rs`, `crates/orbit-agent/src/script/transform.rs`, `app/src/url.rs`, `app/src/extensions/access.rs` | 2026-12-10 |
+| [BUG-006](#bug-006) | 已修复 | [P1 安全] Web-to-Native `page_channel` `Symbol.for` 劫持与 CRX ZIP 校验绕过 | `app/src/page_channel.rs`, `app/src/browser/share.rs`, `app/src/extensions/crx.rs`, `app/src/extensions.rs` | 2026-12-10 |
+| [BUG-007](#bug-007) | 已修复 | [P2 安全/隐私] `Sedna.log` 泄露完整访问 URL 及 Adblock 选择器 `@import` 注入 | `crates/gpui-cef/src/platform/cef/{page,adblock}.rs`, `app/src/browser/extensions/windows.rs`, `app/src/feedback.rs` | 2026-12-10 |
 | [BUG-008](#bug-008) | 待修复 | [P1 并发/内存] CEF 桥接并发安全缺陷（Pump 重入、IO 线程持 `Rc<PageState>`、OSR 缓冲回收撕裂与 `nsapp` 异常未恢复） | `crates/gpui-cef/src/platform/cef/{pump,page,capture,copy,nsapp,devtools_pipe,devtools_ffi,mod}.rs`, `crates/gpui-cef/src/devtools_router.rs` | 2026-12-10 |
 | [BUG-009](#bug-009) | 待修复 | [P1 内存/性能] GPU `sprite_atlas` 纹理泄漏、`AgentIsland` 主线程空转及子窗口孤儿泄漏 | `app/src/browser/{agent_pip,space_preview,agent_island,meeting,share,shared}.rs`, `app/src/browser.rs`, `app/src/window_chrome.rs` | 2026-12-10 |
 | [BUG-010](#bug-010) | 待修复 | [P1 逻辑/内存] `idle.rs` 归档与冻结竞态/30s 抖动、`Level::Warning` 误杀音频及标签关闭清理遗漏 | `app/src/browser/idle.rs`, `app/src/browser.rs`, `app/src/downloads.rs` | 2026-12-10 |
@@ -105,7 +105,7 @@
 - **验证**：`on_webview_edit_actions` 与 `take_keyboard` 单测。
 - **完整排查记录**：`git show c348f3f:docs/bugs.md`
 
-
+---
 
 <a id="bug-004"></a>
 ## BUG-004：扩展弹窗（`PopupWindow`）打开后无法自适应当前窗口与屏幕边界
@@ -121,62 +121,33 @@
 <a id="bug-005"></a>
 ## BUG-005：UTF-8 字节切片 Panic 与 URL 权威解析（`\` 分隔符）缺陷
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/adblock.rs`、`crates/orbit-agent/src/script/transform.rs`、`app/src/url.rs`、`app/src/extensions/access.rs`
-
-### 现象与复现线索
-- 浏览器访问含非 ASCII 主机名的特殊协议 URL（如 `foo://中aaaaaaaa/`）时，CEF IO 线程直接触发 Panic 中止整个浏览器进程。
-- 在 `sedna run` 或 MCP 脚本中传入中文标点、智能引号 `“”`、破折号 `—` 等非 ASCII 非字母数字字符（如 `，`/`；`）时，QuickJS 预处理阶段直接 Panic 崩溃。
-- 网页 URL 为 `https://evil.example\@bank.com/login` 时，地址栏/权限弹框/共享弹框显示 `bank.com`，而 Chromium 实际导航至 `evil.example`（域名欺骗）。
-
-### 根因与代码原理
-1. **`adblock::ends_with_ignore_ascii_case`（`crates/gpui-cef/src/platform/cef/adblock.rs:335-337`）**：直接切片 `s[s.len() - suffix.len()..]` 而未检查 UTF-8 字符边界；在 CEF `extern "C"` IO 回调 `on_before_resource_load`（`page.rs:466`）中触发 Panic 即中止进程。
-2. **`transform.rs` 标识符扫描（`crates/orbit-agent/src/script/transform.rs:414-429`）**：`is_ident_start` 将所有 `>= 0x80` 字节视作标识符起始，若首字符非字母数字，`advance_ident` 返回 `i.max(start + 1)` 仅前进 1 字节并落入多字节 UTF-8 序列中间，下一轮 `&src[start..]` 立即 Panic。
-3. **`url::display_host` / `host_range`（`app/src/url.rs:4-17, 131-140`）**：与 `routes.rs:31-32` 不同，截取 authority 时遗漏 `'\\'` 分隔符，而 Chromium 将 `http(s):` 中的 `\` 视作 `/`。
-
-### 修复方案
-1. `adblock::ends_with_ignore_ascii_case` 改用字节切片比较：`s.len() >= suffix.len() && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())`。
-2. `transform.rs` 仅在 `src[i..].chars().next().is_some_and(|c| c.is_alphanumeric())` 时进入标识符扫描，否则按 `ch.len_utf8()` 作为 `TokenKind::Punct` 消费。
-3. `url::display_host` 与 `host_range` 统一按 `['/', '?', '#', '\\']` 截断 authority，并在 `display_host` 不区分大小写剥离 `www.`。
-4. 补齐三处对应的 UTF-8 边界与 `\` 欺骗 URL 回归单测。
+- **状态**：`已修复`（`acedef9`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/adblock.rs`、`crates/orbit-agent/src/script/transform.rs`、`app/src/url.rs`、`app/src/extensions/access.rs`
+- **根因**：`adblock::ends_with_ignore_ascii_case` 对非 ASCII 主机做字节切片 Panic；`transform.rs` 对非字母数字多字节字符仅前进 1 字节导致下轮 `&src[start..]` 越界；`url::{display_host, host_range}` 与 `access::Address::parse` 漏掉 `\` 权威分隔符、大小写 `scheme` 及 IPv6 `[...]` 端口解析。
+- **修复**：`adblock` 改用 `as_bytes()` 比较；`transform.rs` 按 `char::is_alphanumeric()` / `ch.len_utf8()` 消费标点；`url.rs` 与 `access.rs` 统一 `['/', '?', '#', '\\']`、小写 `scheme` 与 IPv6 `[...]` 解析。
+- **验证**：`just fmt-check && just clippy && just test`（全量单测通过，含新增 UTF-8/反斜杠/IPv6 回归用例）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
 <a id="bug-006"></a>
 ## BUG-006：Web-to-Native `page_channel` `Symbol.for` 劫持与 CRX ZIP 校验绕过
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `app/src/page_channel.rs`、`app/src/browser/share.rs`、`app/src/extensions/crx.rs`、`app/src/extensions.rs`
-
-### 现象与复现线索
-- 恶意网页可在主 JS 世界覆写 `window.Symbol.for` 后发送 `console.debug('gpui-cef:message:orbit-notify:{"kind":"hello"}')`，直接截获原生通道 Token；在无用户手势下弹出屏幕共享选择器，或在用户选定单个窗口后窃取 `capturing` 票据并用 `getUserMedia` 静默换取全屏或任意窗口采集（绕过共享提示条）。
-- 恶意 CRX 包可在真实 ZIP EOCD 注释内嵌入一个 22 字节伪造 EOCD + 1 字节尾部填充，使 `check_zip` 误判 0 个条目通过，而 `/usr/bin/unzip` 回退扫描并解压出符号链接/路径穿越/ZIP 炸弹。
-
-### 根因与代码原理
-1. **`page_channel` 暴露于可篡改的 `Symbol.for`（`app/src/page_channel.rs:87-92, 137-146`；`app/src/browser/page_events.rs:53-71`；`app/src/browser/share.rs:146-570`）**：`symbol_reply_script` 在不可信网页主世界执行 `window[Symbol.for({key})]?.({literal})`，且 `Channels::open` 对同 `(tab, origin)` 重复返回已有 Token、`PageChannels` 在 `notifications`/`share`/`store_page` 间共享同一 Token。
-2. **CRX `check_zip` 校验不严（`app/src/extensions/crx.rs:186-234`；`app/src/extensions.rs:1487-1526`）**：`rposition` 查找最后一个 `PK\x05\x06` 后未校验 `end + 22 + comment_len == zip.len()` 与 `cd_offset + cd_size == end`；`MAX_UNPACKED` 轻信中央目录未解压声明大小且接受 `unzip` 退出码 `1`。
-
-### 修复方案
-1. 将网页桥接迁至渲染进程私有 `CefProcessMessage` / V8 闭包（参照 `app/src/bin/helper.rs` 的 `AGENT_RENDERER_FACTORY`）；过渡期禁止对同文档重复下发 Token、按命名空间拆分通道并在 `SharePicker` 侧强制校验用户激活。
-2. 用纯 Rust ZIP 解压器替代 `/usr/bin/unzip` + 手写 EOCD 扫描，强制 `enclosed_name()`、常规文件/目录白名单与流式解压字节上限 `MAX_UNPACKED`。
-3. 为 `page_channel` Token 隔离与畸形 CRX EOCD/ZIP 炸弹补齐安全单测。
+- **状态**：`已修复`（`acedef9`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/mod.rs`、`app/src/bin/helper.rs`、`app/src/page_scripts/*.js`、`app/src/page_channel.rs`、`app/src/browser/{page_events,share,notifications,extensions/store_page}.rs`、`app/src/extensions/{crx.rs,../extensions.rs}`
+- **根因**：`page_channel` 依赖可被网页篡改的 `window[Symbol.for(...)]` 并在多桥接间共用 Token；CRX `check_zip` 仅扫描尾部 `PK\x05\x06` 而未校验 `comment_len`、`cd_offset + cd_size == end` 及流式解压真实字节。
+- **修复**：将网页桥接迁至私有词法 IIFE + `CefProcessMessage("orbit.page.reply")`（`window` 零暴露，Token 在 `JSON.stringify` 外拼接）并按命名空间隔离 `PageChannels`；移除 `/usr/bin/unzip`，在 `crx.rs` 实现严格 EOCD/模式校验与 `flate2` 纯 Rust 流式解压限额及 CRC-32 校验。
+- **验证**：`just test`（含跨命名空间 Token 隔离、`is_secure`、伪造 EOCD/ZIP 炸弹/符号链接拒绝及 Deflate CRC 单测）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
 <a id="bug-007"></a>
 ## BUG-007：`Sedna.log` 泄露完整访问 URL 及 Adblock 选择器 `@import` 注入
 
-- **状态**：`待修复`（优先级：`P2`）；发现日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/{page,adblock}.rs`、`app/src/browser/extensions/windows.rs`、`app/src/feedback.rs`
-
-### 现象与复现线索
-- 用户通过“帮助 › 发送反馈”附带的 `Sedna.log` 在 `INFO`/`WARN` 级别仍会记录完整的被拦截或扩展尝试打开的 URL（含查询参数/敏感 Token），违背 `logging.rs:5-7` 与 `feedback.rs:74-75` 的无网址承诺。
-- Profile 目录下的自定义 `adblock-rules.txt` 若含 `##@import url("https://attacker.example/x.css"); .ad`，会被注入所有网页的 `<style id="__orbit_adblock_cosmetic">` 顶部，加载外部样式表；且超大规则文件或超长子资源 URL 会在 CEF IO 线程无上限匹配。
-
-### 根因与代码原理
-1. `crates/gpui-cef/src/platform/cef/page.rs:515`（`on_before_browse`）使用 `log::info!("navigation filter: not going to {url}")`；`app/src/browser/extensions/windows.rs:863` 使用 `log::warn!("{extension} tried to open a page: {error}")`（其中 `error` 含完整 `{url}`）；`feedback::log_to_send` 仅脱敏 `$HOME/`。
-2. `crates/gpui-cef/src/platform/cef/adblock.rs:159-187, 208-281, 369-381`：`sanitize_cosmetic_selector` 未拦截 `;`、`@`、`/*`、`*/`、`\`；`global_engine` 与 `should_block_checked` 无文件大小与 URL 长度上限。
-
-### 修复方案
-1. 将上述两处带 `{url}`/`{error}` 的日志降级为 `log::debug!`，并在 `feedback::log_to_send` 增加 `://` URL 与 Windows `USERPROFILE` 脱敏兜底。
-2. 在 `sanitize_cosmetic_selector` 拒绝 `;`、`@`、`/*`、`*/`、`\` 并限制选择器数量/长度；限制 `adblock-rules.txt` 读取大小与传入匹配引擎的 URL 长度（如 16 KiB）。
+- **状态**：`已修复`（`acedef9`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/{page,adblock}.rs`、`app/src/browser/extensions/windows.rs`、`app/src/feedback.rs`
+- **根因**：`page.rs:515` 与 `extensions/windows.rs:863` 在 `INFO`/`WARN` 日志输出完整拦截 URL；`adblock::sanitize_cosmetic_selector` 未拦截 `;`/`@`/`/*`/`\` 且无自定义规则文件/URL 长度上限。
+- **修复**：将含 URL 日志降级为 `log::debug!`，并在 `feedback::log_to_send` 增加 `scheme://` 与 `USERPROFILE` 脱敏；`adblock.rs` 拒绝 `;`/`@`/`/*`/`*/`/`\` 并限制选择器长度/数量、4 MiB 自定义规则读取及 16 KiB URL 检查上限。
+- **验证**：`just test`（含 CSS 注入/规则上限/URL 脱敏单测）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
