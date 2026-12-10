@@ -1790,6 +1790,25 @@ impl Webview {
             .map(|image| capture::OsrFrameHandle::from_render_image(image, scale))
     }
 
+    /// Off-screen frames delivered so far. A frame counted after a change to
+    /// the page was drawn after it; the one held before may not show it.
+    pub fn osr_frames_painted(&self) -> u64 {
+        self.shared.frames_painted()
+    }
+
+    /// Asks CEF to draw the whole view again now, even where nothing changed,
+    /// so the next frame delivered shows the page as it is.
+    pub fn request_fresh_osr_frame(&self) {
+        if self.shared.is_windowed() {
+            return;
+        }
+        if let Some(host) = self.host() {
+            use cef::ImplBrowserHost as _;
+            host.invalidate(cef::PaintElementType::VIEW);
+        }
+        self.pulse_osr_frame();
+    }
+
     /// Marks the off-screen view active, wakes it from hidden state if needed,
     /// and immediately triggers an external begin-frame.
     pub fn pulse_osr_frame(&self) {

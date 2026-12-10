@@ -723,6 +723,17 @@ def check_osr_screenshot(ctx: VerifyContext) -> None:
     if blue_stats["is_blank"] or blue_stats["mean_b"] <= blue_stats["mean_r"] + 40.0:
         raise CheckFailed(f"/visual-blue frame invalid: {blue_stats!r}")
 
+    # 2b. A screenshot taken right after a change shows it: no waiting for paint,
+    # the way an agent takes one after it acts.
+    for i, (color, channel, other) in enumerate((("rgb(255,0,0)", "mean_r", "mean_b"), ("rgb(0,0,255)", "mean_b", "mean_r")) * 2):
+        ctx.ok("eval", {"expression": f"document.documentElement.style.background = document.body.style.background = '{color}'; 0"}, f"paint {color}")
+        res_now, _, _ = ctx.mcp.call_tool("screenshot", {"format": "png"})
+        require_ok(res_now, f"screenshot right after painting {color}")
+        b64_now, _ = result_image_b64(res_now)
+        now_stats = analyze_png_rgb(base64.b64decode(b64_now or ""))
+        if now_stats[channel] <= now_stats[other] + 40.0:
+            raise CheckFailed(f"Screenshot #{i + 1} right after painting {color} shows the page before it: {now_stats!r}")
+
     # 3. Element-cropped screenshot + /cache-mutate snapshot cache coherence
     ensure_tab(ctx.mcp, ctx.srv.url("/cache-mutate"))
     snap0 = ctx.ok("snapshot", label="initial snapshot /cache-mutate")

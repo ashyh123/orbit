@@ -191,6 +191,9 @@ pub(crate) struct Shared {
     /// Whether the first frame has arrived, purely so the log can confirm the
     /// pipeline is alive.
     received_frame: Cell<bool>,
+    /// Main-view frames delivered so far: a capture waits for this to move to
+    /// know it holds a frame drawn after it asked.
+    frames_painted: Cell<u64>,
     /// The browser, kept here so the message pump can reach `BrowserHost`
     /// without borrowing gpui's `App`.
     browser: RefCell<Option<Browser>>,
@@ -799,8 +802,13 @@ impl Shared {
         }
 
         self.view.put(frame);
+        self.frames_painted.set(self.frames_painted.get() + 1);
         self.dirty.set(true);
         self.note_activity();
+    }
+
+    pub(crate) fn frames_painted(&self) -> u64 {
+        self.frames_painted.get()
     }
 
     /// The popup layer CEF paints for `<select>` dropdowns and the like.

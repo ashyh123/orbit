@@ -4289,6 +4289,53 @@ pub(crate) fn validate_write_path(raw: &str) -> Result<PathBuf, Error> {
     Ok(PathBuf::from(trimmed))
 }
 
+/// Frames CEF delivers after a capture asks for one before the picture is
+/// taken. The first can still be the compositor's previous draw: a change
+/// committed by the page lands in the frame after the begin-frame that
+/// picks it up.
+const FRESH_FRAMES: u64 = 2;
+/// How long a capture waits for those frames before it settles for the
+/// newest one held.
+const FRESH_FRAME_WAIT: Duration = Duration::from_millis(300);
+/// How often a capture still waiting with no new frame asks CEF to draw
+/// again, in case a begin-frame was paced away.
+const FRESH_FRAME_REPULSE: Duration = Duration::from_millis(20);
+
+/// The off-screen frame drawn after this call, not the one already held,
+/// which may predate the agent's last change to the page. Falls back to the
+/// held frame if CEF draws nothing in time.
+async fn fresh_osr_frame(
+    webview: &Entity<gpui_cef::Webview>,
+    cx: &mut AsyncApp,
+) -> Option<gpui_cef::OsrFrameHandle> {
+    let asked = cx.update(|cx| {
+        let view = webview.read(cx);
+        let seq = view.osr_frames_painted();
+        view.request_fresh_osr_frame();
+        seq
+    });
+    let started = std::time::Instant::now();
+    let mut last_pulse = started;
+    let mut seen = asked;
+    loop {
+        cx.background_executor()
+            .timer(Duration::from_millis(2))
+            .await;
+        let painted = cx.update(|cx| webview.read(cx).osr_frames_painted());
+        if painted >= asked + FRESH_FRAMES || started.elapsed() >= FRESH_FRAME_WAIT {
+            break;
+        }
+        // A frame came in but not the last one needed: ask for the next now
+        // rather than at the idle pace.
+        if painted > seen || last_pulse.elapsed() >= FRESH_FRAME_REPULSE {
+            seen = painted;
+            cx.update(|cx| webview.read(cx).request_fresh_osr_frame());
+            last_pulse = std::time::Instant::now();
+        }
+    }
+    cx.update(|cx| webview.read(cx).capture_osr_frame())
+}
+
 async fn screenshot(
     connection: u64,
     params: &Value,
@@ -4350,16 +4397,13 @@ async fn screenshot(
         }
     };
 
-    // Fast path: zero-copy OSR IOSurface capture (<5-10ms, zero CDP round-trip).
+    // Fast path: zero-copy OSR IOSurface capture (zero CDP round-trip).
     if ref_target.is_none() && !full_page {
-        let mut handle = cx.update(|cx| webview.read(cx).capture_osr_frame());
-        if handle.is_none() && cx.update(|cx| !webview.read(cx).is_windowed()) {
-            cx.update(|cx| webview.read(cx).pulse_osr_frame());
-            cx.background_executor()
-                .timer(Duration::from_millis(25))
-                .await;
-            handle = cx.update(|cx| webview.read(cx).capture_osr_frame());
-        }
+        let handle = if cx.update(|cx| webview.read(cx).is_windowed()) {
+            None
+        } else {
+            fresh_osr_frame(&webview, cx).await
+        };
         if let Some(handle) = handle {
             let format_jpeg = opts.format != "png";
             let quality = opts.quality;
