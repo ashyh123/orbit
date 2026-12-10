@@ -109,6 +109,7 @@ fn on_system_event(event: SystemEvent, cx: &mut App) {
             };
             cx.activate(true);
             let Owner { window, tab } = delivery.target;
+            let origin = origin_of(&delivery.system_id);
             window
                 .update(cx, |this, window, cx| {
                     window.activate_window();
@@ -116,7 +117,9 @@ fn on_system_event(event: SystemEvent, cx: &mut App) {
                     // first run ends, its page left as a tab.
                     this.leave_onboarding(true, window, cx);
                     this.activate(tab, window, cx);
-                    this.notify_page(tab, &delivery.page_id, "clicked", cx);
+                    if let Some(origin) = origin.as_deref() {
+                        this.notify_page(tab, origin, &delivery.page_id, "clicked", cx);
+                    }
                 })
                 .ok();
         }
@@ -129,9 +132,14 @@ fn tell_page(system_id: &str, event: &str, cx: &mut App) {
     let Some(delivery) = cx.global::<Notifier>().delivered.find(system_id) else {
         return;
     };
+    let Some(origin) = origin_of(&delivery.system_id) else {
+        return;
+    };
     let (Owner { window, tab }, page_id) = (delivery.target, delivery.page_id.clone());
     window
-        .update(cx, |this, _, cx| this.notify_page(tab, &page_id, event, cx))
+        .update(cx, |this, _, cx| {
+            this.notify_page(tab, &origin, &page_id, event, cx)
+        })
         .ok();
 }
 
@@ -149,12 +157,15 @@ fn tell_user(text: &'static str, cx: &mut App) {
 
 /// Answers a script's hello: its token, and what it may do.
 fn say_hello(webview: &Entity<Webview>, origin: Option<&str>, answer: Option<bool>, cx: &mut App) {
-    let permission = Permission::of(origin, answer);
-    let token = origin.map(|origin| open_channel(webview, CHANNEL, origin, cx));
+    let Some(origin) = origin else {
+        return;
+    };
+    let permission = Permission::of(Some(origin), answer);
+    let token = open_channel(webview, CHANNEL, origin, cx);
     let reply = json!({ "token": token, "permission": permission.as_str() });
     webview
         .read(cx)
-        .send_page_reply(RECEIVER, &reply.to_string());
+        .send_page_reply(RECEIVER, origin, &reply.to_string());
 }
 
 /// See [`super::page_events::wants_a_tab`].
@@ -181,12 +192,19 @@ impl BrowserWindow {
             .clone()
     }
 
-    fn notify_page(&self, tab_id: u64, page_id: &str, event: &str, cx: &mut Context<Self>) {
+    fn notify_page(
+        &self,
+        tab_id: u64,
+        origin: &str,
+        page_id: &str,
+        event: &str,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(webview) = self.tab_webview(tab_id) {
             let reply = json!({ "id": page_id, "event": event });
             webview
                 .read(cx)
-                .send_page_reply(RECEIVER, &reply.to_string());
+                .send_page_reply(RECEIVER, origin, &reply.to_string());
         }
     }
 
@@ -239,7 +257,7 @@ impl BrowserWindow {
             }
             Message::Ask if permission != Permission::Default => {
                 let reply = json!({ "permission": permission.as_str() });
-                page.send_page_reply(RECEIVER, &reply.to_string());
+                page.send_page_reply(RECEIVER, &origin, &reply.to_string());
             }
             Message::Ask => {
                 self.asking.strips.entry(tab_id).or_insert_with(|| {
@@ -255,7 +273,7 @@ impl BrowserWindow {
             }
             Message::Show(notice) => {
                 let reply = json!({ "id": notice.id, "event": "failed" });
-                page.send_page_reply(RECEIVER, &reply.to_string());
+                page.send_page_reply(RECEIVER, &origin, &reply.to_string());
             }
             Message::Close { id } => {
                 let owner = window.window_handle().downcast().map(|window| Owner {
@@ -311,9 +329,10 @@ impl BrowserWindow {
         // handles its own replacements, this is for the other tab's.
         if let Some(replaced) = replaced.filter(|replaced| replaced.target != owner) {
             let Owner { window, tab } = replaced.target;
+            let origin = origin.to_string();
             window
                 .update(cx, |this, _, cx| {
-                    this.notify_page(tab, &replaced.page_id, "closed", cx)
+                    this.notify_page(tab, &origin, &replaced.page_id, "closed", cx)
                 })
                 .ok();
         }
@@ -340,7 +359,7 @@ impl BrowserWindow {
             if let Some(webview) = &tab.webview {
                 let page = webview.read(cx);
                 if origin_of(&page.url()).as_deref() == Some(origin) {
-                    page.send_page_reply(RECEIVER, &reply);
+                    page.send_page_reply(RECEIVER, origin, &reply);
                 }
             }
         }

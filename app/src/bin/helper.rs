@@ -64,6 +64,19 @@ mod renderer {
         url.starts_with("http://") || url.starts_with("https://") || url == "about:blank"
     }
 
+    /// The page's origin in the form `page_channel::origin_of` writes it, like
+    /// `https://meet.google.com/`. `None` for anything but a web address.
+    pub(super) fn origin_of(url: &str) -> Option<String> {
+        let (scheme, rest) = url.split_once("://")?;
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+        let authority = rest.split(['/', '?', '#', '\\']).next()?;
+        let host = authority.rsplit('@').next()?.to_ascii_lowercase();
+        (!host.is_empty()).then(|| format!("{scheme}://{host}/"))
+    }
+
     /// Whether `url` belongs to the Chrome Web Store, where `web_store.js`
     /// should be injected.
     pub(super) fn is_web_store_url(url: &str) -> bool {
@@ -72,10 +85,11 @@ mod renderer {
         };
         let rest_no_frag = rest.split('#').next().unwrap_or(rest);
         let authority = rest_no_frag
-            .split(['/', '?'])
+            .split(['/', '?', '\\'])
             .next()
             .unwrap_or(rest_no_frag);
-        let host = authority.split(':').next().unwrap_or(authority);
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_port.split(':').next().unwrap_or(host_port);
         if host.eq_ignore_ascii_case("chromewebstore.google.com") {
             return true;
         }
@@ -354,7 +368,8 @@ mod renderer {
                     );
                     if let Some(store_fn) = store_val.filter(|val| val.is_function() != 0) {
                         if context.enter() != 0 {
-                            let _ = store_fn.execute_function(None, Some(&[bridge]));
+                            let bridge_arg = bridge.or_else(v8_value_create_undefined);
+                            let _ = store_fn.execute_function(None, Some(&[bridge_arg]));
                             context.exit();
                         }
                     }
@@ -416,11 +431,16 @@ mod renderer {
                     let Some(args) = message.argument_list() else {
                         return 1;
                     };
-                    if args.size() < 2 {
+                    if args.size() < 3 {
                         return 1;
                     }
                     let receiver = CefStringUtf16::from(&args.string(0)).to_string();
-                    let payload_json = CefStringUtf16::from(&args.string(1)).to_string();
+                    let expected_origin = CefStringUtf16::from(&args.string(1)).to_string();
+                    let payload_json = CefStringUtf16::from(&args.string(2)).to_string();
+                    let frame_url = CefStringUtf16::from(&frame.url()).to_string();
+                    if origin_of(&frame_url).as_deref() != Some(expected_origin.as_str()) {
+                        return 1;
+                    }
                     let frame_id = CefStringUtf16::from(&frame.identifier()).to_string();
                     let entry =
                         PAGE_BRIDGES.with(|bridges| bridges.borrow().get(&frame_id).cloned());
@@ -514,6 +534,40 @@ mod renderer {
         }
 
         #[test]
+        fn origin_of_normalizes_http_https_and_strips_userinfo() {
+            assert_eq!(
+                origin_of("https://mail.google.com/mail/u/0/#inbox").as_deref(),
+                Some("https://mail.google.com/")
+            );
+            assert_eq!(
+                origin_of("http://localhost:3000/a?b=c").as_deref(),
+                Some("http://localhost:3000/")
+            );
+            assert_eq!(
+                origin_of("HTTPS://Slack.COM").as_deref(),
+                Some("https://slack.com/")
+            );
+            assert_eq!(
+                origin_of("https://mail.google.com@evil.example/inbox").as_deref(),
+                Some("https://evil.example/")
+            );
+            assert_eq!(
+                origin_of("https://evil.example\\@mail.google.com/").as_deref(),
+                Some("https://evil.example/")
+            );
+            for non_web in [
+                "",
+                "about:blank",
+                "file:///etc/passwd",
+                "chrome-extension://abc/page.html",
+                "https://",
+                "https://user@",
+            ] {
+                assert_eq!(origin_of(non_web), None, "expected None for {non_web}");
+            }
+        }
+
+        #[test]
         fn is_web_store_url_matches_only_chrome_web_store_origins() {
             for allowed in [
                 "https://chromewebstore.google.com",
@@ -532,6 +586,10 @@ mod renderer {
                 "http://chromewebstore.google.com/",
                 "https://evil-chromewebstore.google.com/",
                 "https://chromewebstore.google.com.evil.example/",
+                "https://chromewebstore.google.com:x@evil.com/",
+                "https://chromewebstore.google.com@evil.com/",
+                "https://chrome.google.com:x@evil.com/webstore",
+                "https://evil.com\\@chromewebstore.google.com/",
                 "https://chrome.google.com/",
                 "https://chrome.google.com/webstore-fake",
                 "https://example.com/webstore?chromewebstore.google.com",

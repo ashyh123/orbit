@@ -1313,7 +1313,9 @@ impl Webview {
 
     /// Delivers a JSON reply directly to a renderer page-script bridge via a
     /// private CEF process message, without exposing any receiver on `window`.
-    pub fn send_page_reply(&self, receiver: &str, payload_json: &str) {
+    /// The renderer verifies that the main frame still matches `expected_origin`
+    /// before dispatching the reply.
+    pub fn send_page_reply(&self, receiver: &str, expected_origin: &str, payload_json: &str) {
         use cef::{ImplListValue as _, ImplProcessMessage as _};
 
         self.unfreeze();
@@ -1334,7 +1336,8 @@ impl Webview {
             return;
         };
         args.set_string(0, Some(&CefString::from(receiver)));
-        args.set_string(1, Some(&CefString::from(payload_json)));
+        args.set_string(1, Some(&CefString::from(expected_origin)));
+        args.set_string(2, Some(&CefString::from(payload_json)));
         frame.send_process_message(cef::ProcessId::RENDERER, Some(&mut message));
     }
 

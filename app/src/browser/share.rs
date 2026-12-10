@@ -366,7 +366,7 @@ fn say_hello(webview: &Entity<Webview>, origin: &str, cx: &mut App) {
     let reply = json!({ "token": token });
     webview
         .read(cx)
-        .send_page_reply(RECEIVER, &reply.to_string());
+        .send_page_reply(RECEIVER, origin, &reply.to_string());
 }
 
 /// Hands `reply` to the page's script, with the token that tells it the
@@ -379,7 +379,7 @@ fn reply_to_share(webview: &Entity<Webview>, mut reply: Value, cx: &mut App) {
     reply["token"] = Value::String(open_channel(webview, CHANNEL, &origin, cx));
     webview
         .read(cx)
-        .send_page_reply(RECEIVER, &reply.to_string());
+        .send_page_reply(RECEIVER, &origin, &reply.to_string());
 }
 
 /// See [`super::page_events::wants_a_tab`].

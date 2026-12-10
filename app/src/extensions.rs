@@ -851,8 +851,17 @@ pub fn clean_path(path: &str) -> Option<String> {
         return None;
     }
     let parts: Vec<_> = path.split('/').filter(|part| *part != ".").collect();
-    let climbs = parts.iter().any(|part| part.is_empty() || *part == "..");
-    (!climbs && !parts.is_empty()).then(|| parts.join("/"))
+    let unsafe_part = parts
+        .iter()
+        .any(|part| part.is_empty() || *part == ".." || part.contains(':'));
+    if unsafe_part || parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("/");
+    Path::new(&joined)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+        .then_some(joined)
 }
 
 /// A file a manifest names, where a leading slash means the extension's root.
@@ -1965,6 +1974,13 @@ mod tests {
         for path in [
             "", ".", "..", "../a", "a/..", "a/../b", "/a", "a\\b", "a//b", "a\0b",
         ] {
+            assert_eq!(clean_path(path), None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn clean_path_rejects_drive_prefixes_and_ads() {
+        for path in ["D:/evil.txt", "C:evil.txt", "manifest.json:ads"] {
             assert_eq!(clean_path(path), None, "{path:?}");
         }
     }

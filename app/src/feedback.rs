@@ -117,7 +117,7 @@ fn body(system: &str, log: Log) -> String {
 }
 
 fn is_url_terminator(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '<' | '>')
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>')
 }
 
 /// Scrubs `scheme://...` URLs from a log snippet as defense in depth so
@@ -140,8 +140,10 @@ fn redact_urls(text: String) -> String {
                 break;
             }
         }
-        let valid_scheme = scheme_start < sep && bytes[scheme_start].is_ascii_alphabetic();
-        if !valid_scheme {
+        while scheme_start < sep && !bytes[scheme_start].is_ascii_alphabetic() {
+            scheme_start += 1;
+        }
+        if scheme_start == sep {
             let next = sep + 3;
             out.push_str(&text[cursor..next]);
             cursor = next;
@@ -150,9 +152,26 @@ fn redact_urls(text: String) -> String {
         out.push_str(&text[cursor..scheme_start]);
         out.push_str("<redacted-url>");
         let after_sep = sep + 3;
-        let url_end = text[after_sep..]
-            .find(is_url_terminator)
-            .map_or(text.len(), |rel_end| after_sep + rel_end);
+        let mut paren_depth = 0usize;
+        let mut url_end = text.len();
+        for (rel_idx, ch) in text[after_sep..].char_indices() {
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => {
+                    if paren_depth > 0 {
+                        paren_depth -= 1;
+                    } else {
+                        url_end = after_sep + rel_idx;
+                        break;
+                    }
+                }
+                c if is_url_terminator(c) => {
+                    url_end = after_sep + rel_idx;
+                    break;
+                }
+                _ => {}
+            }
+        }
         cursor = url_end;
     }
     out.push_str(&text[cursor..]);
@@ -343,6 +362,26 @@ mod tests {
             "INFO navigation filter: not going to <redacted-url>\n\
              WARN ext tried to open: \"<redacted-url>\" (<redacted-url>) <<redacted-url>>\n\
              INFO non-url :// kept and 123://kept\n"
+        );
+    }
+
+    #[test]
+    fn urls_with_non_alpha_prefixes_and_balanced_parens_are_redacted() {
+        let sent = log_to_send(
+            "",
+            "404-https://bank.example/login?token=secret\n\
+             ...https://bank.example/a?t=1\n\
+             https://en.wikipedia.org/wiki/Foo_(bar)?token=secret\n\
+             (https://example.com/a)\n",
+            None,
+            2000,
+        );
+        assert_eq!(
+            sent,
+            "404-<redacted-url>\n\
+             ...<redacted-url>\n\
+             <redacted-url>\n\
+             (<redacted-url>)\n"
         );
     }
 

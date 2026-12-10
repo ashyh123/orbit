@@ -1,6 +1,5 @@
 const { bridge: __orbitMakeBridge, dispatch: __orbitDispatch } = (() => {
   const debug = console.debug.bind(console);
-  const stringify = JSON.stringify;
   const parse = JSON.parse;
   const slice = Function.prototype.call.bind(String.prototype.slice);
   const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
@@ -9,6 +8,11 @@ const { bridge: __orbitMakeBridge, dispatch: __orbitDispatch } = (() => {
   const setProto = Object.setPrototypeOf;
   const isArray = Array.isArray;
   const ownKeys = Object.keys;
+  const getOwnProp = Object.getOwnPropertyDescriptor;
+  const hasOwn = Object.hasOwn;
+  const isFiniteNum = Number.isFinite;
+  const HEX = '0123456789abcdef';
+  const MAX_DEPTH = 8;
   const receivers = new Map();
 
   const isHexToken = value => {
@@ -19,6 +23,80 @@ const { bridge: __orbitMakeBridge, dispatch: __orbitDispatch } = (() => {
       if (!ok) return false;
     }
     return true;
+  };
+
+  const quote = str => {
+    let out = '"';
+    let start = 0;
+    for (let i = 0; i < str.length; i++) {
+      const c = charCodeAt(str, i);
+      let esc = null;
+      if (c === 34) esc = '\\"';
+      else if (c === 92) esc = '\\\\';
+      else if (c === 8) esc = '\\b';
+      else if (c === 12) esc = '\\f';
+      else if (c === 10) esc = '\\n';
+      else if (c === 13) esc = '\\r';
+      else if (c === 9) esc = '\\t';
+      else if (c < 32) {
+        const hi = c >> 4;
+        const lo = c & 15;
+        esc = '\\u00' + slice(HEX, hi, hi + 1) + slice(HEX, lo, lo + 1);
+      }
+      if (esc !== null) {
+        if (i > start) out += slice(str, start, i);
+        out += esc;
+        start = i + 1;
+      }
+    }
+    if (start < str.length) out += slice(str, start, str.length);
+    return out + '"';
+  };
+
+  const serializeValue = (value, depth) => {
+    if (value === null) return 'null';
+    const type = typeof value;
+    if (type === 'string') return quote(value);
+    if (type === 'boolean') return value ? 'true' : 'false';
+    if (type === 'number') return isFiniteNum(value) ? '' + value : 'null';
+    if (type !== 'object' || depth >= MAX_DEPTH) return undefined;
+    if (isArray(value)) {
+      let out = '[';
+      for (let i = 0; i < value.length; i++) {
+        if (i > 0) out += ',';
+        const desc = getOwnProp(value, '' + i);
+        const encoded =
+          desc && hasOwn(desc, 'value') ? serializeValue(desc.value, depth + 1) : undefined;
+        out += encoded === undefined ? 'null' : encoded;
+      }
+      return out + ']';
+    }
+    return serializeObject(value, depth, null);
+  };
+
+  // Self-contained JSON serializer using only document_start-captured
+  // intrinsics so page-tampered JSON.stringify or *.prototype.toJSON cannot
+  // intercept, alter, or exfiltrate bridge messages or tokens.
+  const serializeObject = (obj, depth, authToken) => {
+    const keys = ownKeys(obj);
+    let out = '{';
+    let first = true;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (authToken !== null && k === 'token') continue;
+      const desc = getOwnProp(obj, k);
+      if (!desc || !hasOwn(desc, 'value')) continue;
+      const encoded = serializeValue(desc.value, depth + 1);
+      if (encoded === undefined) continue;
+      if (!first) out += ',';
+      first = false;
+      out += quote(k) + ':' + encoded;
+    }
+    if (authToken !== null) {
+      if (!first) out += ',';
+      out += '"token":' + quote(authToken);
+    }
+    return out + '}';
   };
 
   const stripProto = value => {
@@ -34,18 +112,11 @@ const { bridge: __orbitMakeBridge, dispatch: __orbitDispatch } = (() => {
     let token = null;
     const post = raw => debug(prefix + raw);
     const send = message => {
-      const base = stringify({ __proto__: null, ...message });
-      if (typeof base !== 'string' || slice(base, 0, 1) !== '{' || slice(base, -1) !== '}') {
-        return;
-      }
-      if (isHexToken(token)) {
-        // Splice the token outside JSON.stringify so a page-tampered
-        // String.prototype.toJSON cannot intercept or exfiltrate it.
-        const sep = base.length > 2 ? ',' : '';
-        post(slice(base, 0, -1) + sep + '"token":"' + token + '"}');
-      } else {
-        post(base);
-      }
+      try {
+        if (!message || typeof message !== 'object' || isArray(message)) return;
+        const authToken = isHexToken(token) ? token : null;
+        post(serializeObject(message, 0, authToken));
+      } catch {}
     };
     mapSet(receivers, sym, reply => {
       const said = reply?.token;
@@ -80,7 +151,7 @@ const { bridge: __orbitMakeBridge, dispatch: __orbitDispatch } = (() => {
     } catch {
       return;
     }
-    if (!reply || typeof reply !== 'object') return;
+    if (!reply || typeof reply !== 'object' || isArray(reply)) return;
     try {
       receiver(reply);
     } catch {}

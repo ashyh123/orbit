@@ -337,7 +337,8 @@ fn copy_limited(
     let mut crc = Crc::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
-        let max_read = (limit - *written).saturating_add(1).min(buf.len() as u64) as usize;
+        let remaining = limit.saturating_sub(*written);
+        let max_read = remaining.saturating_add(1).min(buf.len() as u64) as usize;
         let n = match reader.read(&mut buf[..max_read]) {
             Ok(0) => break,
             Ok(n) => n,
@@ -862,5 +863,28 @@ mod tests {
         let bad_dir = scratch("bad-crc");
         assert!(unpack_zip(&bad_crc, &bad_dir).is_err());
         fs::remove_dir_all(&bad_dir).ok();
+    }
+
+    #[test]
+    fn a_zip_rejects_drive_prefix_entries() {
+        for name in ["D:/evil.txt", "C:evil.txt"] {
+            assert!(check_zip(&zip(&[(name, 1, 0)])).is_err(), "{name}");
+
+            let archive = build_zip(&[RealEntry {
+                name,
+                body: b"evil",
+                method: 0,
+                attributes: (REGULAR_FILE | 0o644) << 16,
+                declared_size: None,
+                crc_override: None,
+            }]);
+            assert!(check_zip(&archive).is_err(), "{name}");
+
+            let dir = scratch("drive-prefix");
+            let error = unpack_zip(&archive, &dir).unwrap_err();
+            assert!(error.contains("unsafe file name"), "{name}: {error}");
+            assert!(!dir.exists(), "{name} should not create output dir");
+            fs::remove_dir_all(&dir).ok();
+        }
     }
 }

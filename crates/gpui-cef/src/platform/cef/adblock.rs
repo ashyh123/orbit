@@ -93,8 +93,19 @@ fn allowlist() -> &'static RwLock<HashSet<String>> {
     ADBLOCK_ALLOWLIST.get_or_init(|| RwLock::new(HashSet::new()))
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn strip_authority_host(after_scheme: &str) -> Option<&str> {
-    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let authority = after_scheme.split(['/', '?', '#', '\\']).next()?;
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = if host_port.starts_with('[') {
         host_port
@@ -197,8 +208,14 @@ fn parse_generic_cosmetic_selectors(
 
 fn read_custom_rules_bounded<R: Read>(reader: R, max_bytes: u64) -> Option<String> {
     let mut buf = Vec::new();
-    reader.take(max_bytes).read_to_end(&mut buf).ok()?;
-    let truncated = buf.len() as u64 == max_bytes;
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    let truncated = buf.len() as u64 > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+    }
     let mut text = match String::from_utf8(buf) {
         Ok(s) => s,
         Err(err) if truncated && err.utf8_error().error_len().is_none() => {
@@ -212,6 +229,8 @@ fn read_custom_rules_bounded<R: Read>(reader: R, max_bytes: u64) -> Option<Strin
     if truncated {
         if let Some(last_nl) = text.rfind('\n') {
             text.truncate(last_nl + 1);
+        } else {
+            text.clear();
         }
     }
     Some(text)
@@ -272,7 +291,8 @@ fn generic_cosmetic_selectors() -> &'static [String] {
 /// Returns cosmetic element-hiding CSS for `url`, or `None` when bypassed,
 /// allowlisted, or no selectors apply.
 pub fn cosmetic_css_for_url(url: &str) -> Option<String> {
-    if url.len() > MAX_CHECKED_URL_BYTES || should_bypass(url) || is_host_allowlisted(url) {
+    let url = truncate_utf8(url, MAX_CHECKED_URL_BYTES);
+    if should_bypass(url) || is_host_allowlisted(url) {
         return None;
     }
     let res = global_engine().url_cosmetic_resources(url);
@@ -409,14 +429,8 @@ pub(crate) fn should_block_checked(
     resource_type: &str,
     method: &str,
 ) -> bool {
-    if url.len() > MAX_CHECKED_URL_BYTES {
-        return false;
-    }
-    let source_url = if source_url.len() > MAX_CHECKED_URL_BYTES {
-        ""
-    } else {
-        source_url
-    };
+    let url = truncate_utf8(url, MAX_CHECKED_URL_BYTES);
+    let source_url = truncate_utf8(source_url, MAX_CHECKED_URL_BYTES);
     let Ok(request) = Request::new(url, source_url, resource_type, method) else {
         return false;
     };
@@ -899,34 +913,56 @@ mod tests {
     }
 
     #[test]
-    fn overlong_urls_are_skipped_by_network_and_cosmetic_checks() {
+    fn overlong_urls_are_truncated_and_still_checked() {
         let _guard = ALLOWLIST_TEST_LOCK.lock().unwrap();
         set_adblock_allowlist(std::iter::empty());
 
         let long_ad_url = format!(
             "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?q={}",
+            "中".repeat(MAX_CHECKED_URL_BYTES)
+        );
+        let long_source_url = format!(
+            "https://example.com/article?pad={}",
             "a".repeat(MAX_CHECKED_URL_BYTES)
         );
         assert!(long_ad_url.len() > MAX_CHECKED_URL_BYTES);
-        assert!(!should_block_checked(
+        assert!(long_source_url.len() > MAX_CHECKED_URL_BYTES);
+        assert!(should_block_checked(
             &long_ad_url,
-            "https://example.com/",
+            &long_source_url,
             "script",
             "GET",
         ));
-        assert!(!should_block_url(
+        assert!(should_block_url(
             &long_ad_url,
-            "https://example.com/",
+            &long_source_url,
             "script",
             "GET",
         ));
 
         let long_page_url = format!(
             "https://news.example.com/{}",
-            "a".repeat(MAX_CHECKED_URL_BYTES)
+            "中".repeat(MAX_CHECKED_URL_BYTES)
         );
         assert!(long_page_url.len() > MAX_CHECKED_URL_BYTES);
-        assert_eq!(cosmetic_css_for_url(&long_page_url), None);
+        let css = cosmetic_css_for_url(&long_page_url)
+            .expect("expected cosmetic CSS for overlong https page");
+        assert!(css.contains(".adsbygoogle"));
+    }
+
+    #[test]
+    fn backslash_before_userinfo_does_not_bypass_or_allowlist() {
+        let _guard = ALLOWLIST_TEST_LOCK.lock().unwrap();
+        let sneaky = "https://tracker.evil.com\\@localhost/";
+        assert!(!should_bypass(sneaky));
+        assert_eq!(
+            normalize_allowlist_host(sneaky),
+            Some("tracker.evil.com".to_string())
+        );
+
+        set_adblock_allowlist(["localhost".to_string()]);
+        assert!(!is_host_allowlisted(sneaky));
+        set_adblock_allowlist(std::iter::empty());
     }
 
     #[test]
@@ -936,5 +972,17 @@ mod tests {
         let cap = "||first.example^\n||".len() as u64 + 1;
         let out = read_custom_rules_bounded(input.as_bytes(), cap).expect("valid prefix");
         assert_eq!(out, "||first.example^\n");
+
+        // Exact `max_bytes` file without a trailing newline is preserved intact.
+        let exact = "||exact.example^";
+        let exact_out = read_custom_rules_bounded(exact.as_bytes(), exact.len() as u64)
+            .expect("exact-cap file should be preserved");
+        assert_eq!(exact_out, exact);
+
+        // Overlong single-line file without a newline is cleared rather than keeping a partial rule.
+        let single_line = "||overlong-single-line.example^";
+        let cleared = read_custom_rules_bounded(single_line.as_bytes(), 10)
+            .expect("overlong single-line file should return empty string");
+        assert_eq!(cleared, "");
     }
 }

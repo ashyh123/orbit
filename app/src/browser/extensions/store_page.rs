@@ -145,7 +145,7 @@ fn say_hello(webview: &Entity<Webview>, origin: &str, cx: &mut App) {
     let reply = json!({ "token": token });
     webview
         .read(cx)
-        .send_page_reply(RECEIVER, &reply.to_string());
+        .send_page_reply(RECEIVER, origin, &reply.to_string());
 }
 
 impl BrowserWindow {
@@ -231,6 +231,12 @@ impl BrowserWindow {
                 self.store_pages.pages.remove(&tab_id);
                 continue;
             };
+            let Some(origin) = origin_of(&webview.read(cx).url())
+                .filter(|origin| STORE_ORIGINS.contains(&origin.as_str()))
+            else {
+                self.store_pages.pages.remove(&tab_id);
+                continue;
+            };
             // The tab's own profile's: a space can have extensions of its own.
             let state = hub_for(profile.as_deref(), cx)
                 .map_or(ButtonState::Available, |hub| hub.read(cx).button_state(&id));
@@ -248,7 +254,7 @@ impl BrowserWindow {
                 });
                 webview
                     .read(cx)
-                    .send_page_reply(RECEIVER, &reply.to_string());
+                    .send_page_reply(RECEIVER, &origin, &reply.to_string());
             }
         }
     }
