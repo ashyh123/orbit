@@ -2,7 +2,8 @@
 
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    io::Read,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock, RwLock,
@@ -76,6 +77,10 @@ impl AdblockControl {
 }
 
 const MAX_COSMETIC_SELECTORS: usize = 512;
+const MAX_COSMETIC_SELECTOR_BYTES: usize = 512;
+const MAX_GENERIC_COSMETIC_SELECTORS: usize = MAX_COSMETIC_SELECTORS * 2;
+const MAX_CUSTOM_RULES_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CHECKED_URL_BYTES: usize = 16 * 1024;
 
 static CUSTOM_RULES_PATH: OnceLock<PathBuf> = OnceLock::new();
 static ADBLOCK_ALLOWLIST: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
@@ -157,13 +162,14 @@ pub fn is_host_allowlisted(url_or_host: &str) -> bool {
 }
 
 fn sanitize_cosmetic_selector(selector: &str) -> Option<String> {
-    if selector.contains(['{', '}', '\0', '\r', '\n'])
-        || selector.to_ascii_lowercase().contains("</style>")
-    {
-        return None;
-    }
     let trimmed = selector.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_COSMETIC_SELECTOR_BYTES
+        || selector.contains(['{', '}', ';', '@', '\\', '\0', '\r', '\n'])
+        || trimmed.contains("/*")
+        || trimmed.contains("*/")
+        || trimmed.to_ascii_lowercase().contains("</style>")
+    {
         return None;
     }
     Some(trimmed.to_string())
@@ -175,6 +181,9 @@ fn parse_generic_cosmetic_selectors(
     out: &mut Vec<String>,
 ) {
     for raw_line in rules.lines() {
+        if out.len() >= MAX_GENERIC_COSMETIC_SELECTORS {
+            break;
+        }
         let line = raw_line.trim();
         if let Some(selector) = line.strip_prefix("##") {
             if let Some(clean) = sanitize_cosmetic_selector(selector) {
@@ -184,6 +193,33 @@ fn parse_generic_cosmetic_selectors(
             }
         }
     }
+}
+
+fn read_custom_rules_bounded<R: Read>(reader: R, max_bytes: u64) -> Option<String> {
+    let mut buf = Vec::new();
+    reader.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let truncated = buf.len() as u64 == max_bytes;
+    let mut text = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let valid_len = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid_len);
+            String::from_utf8(bytes).ok()?
+        }
+        Err(_) => return None,
+    };
+    if truncated {
+        if let Some(last_nl) = text.rfind('\n') {
+            text.truncate(last_nl + 1);
+        }
+    }
+    Some(text)
+}
+
+fn read_custom_rules(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    read_custom_rules_bounded(file, MAX_CUSTOM_RULES_BYTES)
 }
 
 /// Registers an optional local filter-list file (e.g. `<profile>/adblock-rules.txt`)
@@ -210,7 +246,7 @@ fn global_engine() -> &'static Arc<Engine> {
     ENGINE.get_or_init(|| {
         let custom = CUSTOM_RULES_PATH
             .get()
-            .and_then(|path| std::fs::read_to_string(path).ok());
+            .and_then(|path| read_custom_rules(path));
         let _ = GENERIC_COSMETIC_SELECTORS.get_or_init(|| {
             let mut seen = HashSet::new();
             let mut selectors = Vec::new();
@@ -236,7 +272,7 @@ fn generic_cosmetic_selectors() -> &'static [String] {
 /// Returns cosmetic element-hiding CSS for `url`, or `None` when bypassed,
 /// allowlisted, or no selectors apply.
 pub fn cosmetic_css_for_url(url: &str) -> Option<String> {
-    if should_bypass(url) || is_host_allowlisted(url) {
+    if url.len() > MAX_CHECKED_URL_BYTES || should_bypass(url) || is_host_allowlisted(url) {
         return None;
     }
     let res = global_engine().url_cosmetic_resources(url);
@@ -333,7 +369,8 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
 }
 
 fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
-    s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 fn extract_host(url: &str) -> Option<&str> {
@@ -372,6 +409,14 @@ pub(crate) fn should_block_checked(
     resource_type: &str,
     method: &str,
 ) -> bool {
+    if url.len() > MAX_CHECKED_URL_BYTES {
+        return false;
+    }
+    let source_url = if source_url.len() > MAX_CHECKED_URL_BYTES {
+        ""
+    } else {
+        source_url
+    };
     let Ok(request) = Request::new(url, source_url, resource_type, method) else {
         return false;
     };
@@ -809,5 +854,87 @@ mod tests {
         assert!(!js.contains("innerHTML"));
         assert!(COSMETIC_REMOVE_JS.contains("__orbit_adblock_cosmetic"));
         assert!(COSMETIC_REMOVE_JS.contains("remove()"));
+    }
+
+    #[test]
+    fn non_ascii_utf8_host_does_not_panic_in_bypass_or_suffix_check() {
+        assert!(!ends_with_ignore_ascii_case("中aaaaaaaa", ".localhost"));
+        assert!(!should_bypass("foo://中aaaaaaaa/"));
+        assert!(ends_with_ignore_ascii_case("测试.LocalHost", ".localhost"));
+        assert!(should_bypass("https://测试.LOCALHOST/path"));
+        assert!(!should_bypass("https://中.example/path"));
+    }
+
+    #[test]
+    fn sanitize_cosmetic_selector_rejects_css_injection_and_overlong_selectors() {
+        assert_eq!(
+            sanitize_cosmetic_selector(r#"@import url("https://attacker.example/x.css"); .ad"#),
+            None
+        );
+        assert_eq!(sanitize_cosmetic_selector("@media screen"), None);
+        assert_eq!(sanitize_cosmetic_selector(".ad; body"), None);
+        assert_eq!(sanitize_cosmetic_selector(".ad /* comment */"), None);
+        assert_eq!(sanitize_cosmetic_selector(".ad */"), None);
+        assert_eq!(sanitize_cosmetic_selector(r".ad\00003b"), None);
+
+        let at_limit = format!(".{}", "a".repeat(MAX_COSMETIC_SELECTOR_BYTES - 1));
+        assert_eq!(at_limit.len(), MAX_COSMETIC_SELECTOR_BYTES);
+        assert_eq!(sanitize_cosmetic_selector(&at_limit), Some(at_limit));
+
+        let over_limit = format!(".{}", "a".repeat(MAX_COSMETIC_SELECTOR_BYTES));
+        assert_eq!(over_limit.len(), MAX_COSMETIC_SELECTOR_BYTES + 1);
+        assert_eq!(sanitize_cosmetic_selector(&over_limit), None);
+    }
+
+    #[test]
+    fn parse_generic_cosmetic_selectors_enforces_cap() {
+        let mut rules = String::new();
+        for i in 0..(MAX_GENERIC_COSMETIC_SELECTORS + 25) {
+            rules.push_str(&format!("##.ad-slot-{i}\n"));
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        parse_generic_cosmetic_selectors(&rules, &mut seen, &mut out);
+        assert_eq!(out.len(), MAX_GENERIC_COSMETIC_SELECTORS);
+    }
+
+    #[test]
+    fn overlong_urls_are_skipped_by_network_and_cosmetic_checks() {
+        let _guard = ALLOWLIST_TEST_LOCK.lock().unwrap();
+        set_adblock_allowlist(std::iter::empty());
+
+        let long_ad_url = format!(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?q={}",
+            "a".repeat(MAX_CHECKED_URL_BYTES)
+        );
+        assert!(long_ad_url.len() > MAX_CHECKED_URL_BYTES);
+        assert!(!should_block_checked(
+            &long_ad_url,
+            "https://example.com/",
+            "script",
+            "GET",
+        ));
+        assert!(!should_block_url(
+            &long_ad_url,
+            "https://example.com/",
+            "script",
+            "GET",
+        ));
+
+        let long_page_url = format!(
+            "https://news.example.com/{}",
+            "a".repeat(MAX_CHECKED_URL_BYTES)
+        );
+        assert!(long_page_url.len() > MAX_CHECKED_URL_BYTES);
+        assert_eq!(cosmetic_css_for_url(&long_page_url), None);
+    }
+
+    #[test]
+    fn custom_rules_reader_enforces_byte_cap_and_utf8_boundary() {
+        let input = "||first.example^\n||中文.example^\n||third.example^\n";
+        // Truncate right in the middle of the multi-byte UTF-8 character '中'.
+        let cap = "||first.example^\n||".len() as u64 + 1;
+        let out = read_custom_rules_bounded(input.as_bytes(), cap).expect("valid prefix");
+        assert_eq!(out, "||first.example^\n");
     }
 }

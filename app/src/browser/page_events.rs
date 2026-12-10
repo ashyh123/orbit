@@ -48,9 +48,40 @@ fn resolve_pdf_waiter(path: &Path, ok: bool) -> bool {
     }
 }
 
-/// Every page's line to its scripts, app-wide: a page outlives its window.
+/// Every page's line to its scripts, app-wide and isolated per bridge
+/// namespace: a page outlives its window, and a token issued for one feature
+/// cannot authenticate another.
 #[derive(Default)]
-struct PageChannels(Channels);
+struct PageChannels {
+    namespaces: HashMap<&'static str, Channels>,
+}
+
+impl PageChannels {
+    fn is_open_any(&self, key: u64) -> bool {
+        self.namespaces
+            .values()
+            .any(|channels| channels.is_open(key))
+    }
+
+    fn open(&mut self, namespace: &'static str, key: u64, origin: &str) -> String {
+        self.namespaces
+            .entry(namespace)
+            .or_default()
+            .open(key, origin)
+    }
+
+    fn verify(&self, namespace: &'static str, key: u64, token: Option<&str>, origin: &str) -> bool {
+        self.namespaces
+            .get(namespace)
+            .is_some_and(|channels| channels.verify(key, token, origin))
+    }
+
+    fn close_all(&mut self, key: u64) {
+        for channels in self.namespaces.values_mut() {
+            channels.close(key);
+        }
+    }
+}
 
 impl Global for PageChannels {}
 
@@ -58,27 +89,35 @@ fn channel_key(webview: &Entity<Webview>) -> u64 {
     webview.entity_id().as_u64()
 }
 
-/// The token for `webview`'s scripts while it shows `origin`.
-pub(super) fn open_channel(webview: &Entity<Webview>, origin: &str, cx: &mut App) -> String {
+/// The token for `webview`'s `namespace` scripts while it shows `origin`.
+pub(super) fn open_channel(
+    webview: &Entity<Webview>,
+    namespace: &'static str,
+    origin: &str,
+    cx: &mut App,
+) -> String {
     let key = channel_key(webview);
-    if !cx.default_global::<PageChannels>().0.is_open(key) {
+    if !cx.default_global::<PageChannels>().is_open_any(key) {
         cx.observe_release(webview, move |_, cx| {
-            cx.default_global::<PageChannels>().0.close(key);
+            cx.default_global::<PageChannels>().close_all(key);
         })
         .detach();
     }
-    cx.default_global::<PageChannels>().0.open(key, origin)
+    cx.default_global::<PageChannels>()
+        .open(namespace, key, origin)
 }
 
-/// Whether a message quoting `token` comes from `webview`, which shows `origin`.
+/// Whether a message quoting `token` comes from `webview`'s `namespace`
+/// channel, which shows `origin`.
 pub(super) fn channel_trusts(
     webview: &Entity<Webview>,
+    namespace: &'static str,
     token: Option<&str>,
     origin: &str,
     cx: &App,
 ) -> bool {
     cx.try_global::<PageChannels>()
-        .is_some_and(|channels| channels.0.verify(channel_key(webview), token, origin))
+        .is_some_and(|channels| channels.verify(namespace, channel_key(webview), token, origin))
 }
 
 /// A message from a page in no tab. Says whether it is one only a tab can
@@ -229,5 +268,35 @@ mod tests {
         cancel_pdf_waiter(&path);
         assert!(rx.try_recv().is_err());
         assert!(!resolve_pdf_waiter(&path, false));
+    }
+
+    #[test]
+    fn page_channels_reject_cross_namespace_tokens() {
+        let mut channels = PageChannels::default();
+        let origin = "https://meet.google.com/";
+
+        let notify_tok = channels.open("orbit-notify", 1, origin);
+        let share_tok = channels.open("orbit-share", 1, origin);
+        let store_tok = channels.open("orbit-store", 1, origin);
+
+        assert_ne!(notify_tok, share_tok);
+        assert_ne!(notify_tok, store_tok);
+        assert_ne!(share_tok, store_tok);
+
+        assert!(channels.verify("orbit-notify", 1, Some(&notify_tok), origin));
+        assert!(channels.verify("orbit-share", 1, Some(&share_tok), origin));
+        assert!(channels.verify("orbit-store", 1, Some(&store_tok), origin));
+
+        assert!(!channels.verify("orbit-share", 1, Some(&notify_tok), origin));
+        assert!(!channels.verify("orbit-store", 1, Some(&notify_tok), origin));
+        assert!(!channels.verify("orbit-notify", 1, Some(&share_tok), origin));
+        assert!(!channels.verify("orbit-share", 1, Some(&store_tok), origin));
+
+        let other_tab = channels.open("orbit-share", 2, origin);
+        channels.close_all(1);
+        assert!(!channels.verify("orbit-notify", 1, Some(&notify_tok), origin));
+        assert!(!channels.verify("orbit-share", 1, Some(&share_tok), origin));
+        assert!(!channels.verify("orbit-store", 1, Some(&store_tok), origin));
+        assert!(channels.verify("orbit-share", 2, Some(&other_tab), origin));
     }
 }

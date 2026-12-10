@@ -512,7 +512,8 @@ wrap_request_handler! {
             if frame.as_ref().is_none_or(|frame| frame.is_main() != 0)
                 && !self.page.shared.may_navigate(&url)
             {
-                log::info!("navigation filter: not going to {url}");
+                log::info!("navigation filter: blocked navigation");
+                log::debug!("navigation filter: not going to {url}");
                 return 1;
             }
             if frame.as_ref().is_some_and(|frame| frame.is_main() != 0) {

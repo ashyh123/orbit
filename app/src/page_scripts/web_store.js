@@ -1,4 +1,4 @@
-;(() => {
+(__orbitMakeBridge => {
   // The Chrome Web Store installs through `chrome.webstorePrivate`, Chromium's
   // own installer, which puts the extension in the profile behind Orbit's back:
   // without the bridge, with nothing in the sidebar to press. In the main
@@ -31,7 +31,8 @@
   // What the button shows is the app's word, sent back for each extension,
   // black or white by the store's page, lit in the color of the tab's space.
   try {
-    const bridge = window[Symbol.for('gpui.bridge')](
+    if (typeof __orbitMakeBridge !== 'function') return;
+    const bridge = __orbitMakeBridge(
       'gpui-cef:message:orbit-store:',
       'gpui.bridge.ws',
       reply => {
@@ -401,4 +402,4 @@
 
     bridge.hello();
   } catch {}
-})();
+})

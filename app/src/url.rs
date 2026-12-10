@@ -5,7 +5,7 @@ pub fn display_host(url: &str) -> String {
     let rest = url.split_once("://").map(|(_, rest)| rest);
     let host = rest
         .unwrap_or(url)
-        .split(['/', '?', '#'])
+        .split(['/', '?', '#', '\\'])
         .next()
         .unwrap_or_default();
     // `https://bank.com@evil.example/` is at evil.example.
@@ -13,7 +13,15 @@ pub fn display_host(url: &str) -> String {
         Some(_) => host.rsplit('@').next().unwrap_or(host),
         None => host,
     };
-    host.strip_prefix("www.").unwrap_or(host).to_string()
+    let host = if host
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+    {
+        &host[4..]
+    } else {
+        host
+    };
+    host.to_string()
 }
 
 /// Two-label endings under which each name is a site of its own: country
@@ -131,7 +139,7 @@ pub fn site_start(host: &str) -> usize {
 pub fn host_range(url: &str) -> Option<std::ops::Range<usize>> {
     let start = url.find("://")? + 3;
     let end = url[start..]
-        .find(['/', '?', '#'])
+        .find(['/', '?', '#', '\\'])
         .map_or(url.len(), |len| start + len);
     let start = url[start..end]
         .rfind('@')
@@ -865,6 +873,20 @@ mod tests {
             display_host("mailto:me@example.com"),
             "mailto:me@example.com"
         );
+    }
+
+    #[test]
+    fn backslash_ends_the_host_and_www_is_case_insensitive() {
+        let with_at = r"https://evil.example\@bank.com/login";
+        assert_eq!(display_host(with_at), "evil.example");
+        assert_eq!(&with_at[host_range(with_at).unwrap()], "evil.example");
+
+        let with_dot = r"https://evil.example\.bank.com/";
+        assert_eq!(display_host(with_dot), "evil.example");
+        assert_eq!(&with_dot[host_range(with_dot).unwrap()], "evil.example");
+
+        assert_eq!(display_host("https://WWW.example.com/"), "example.com");
+        assert_eq!(display_host("https://Www.example.com/path"), "example.com");
     }
 
     #[test]

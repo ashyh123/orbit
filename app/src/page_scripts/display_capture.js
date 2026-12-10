@@ -59,7 +59,7 @@
     // The page can call this too, so a reply counts only with the token,
     // and the first token heard is the one kept: a page that got in first
     // with one of its own is left with a script the app does not answer.
-    const bridge = window[Symbol.for('gpui.bridge')](
+    const bridge = __orbitMakeBridge(
       'gpui-cef:message:orbit-share:',
       'gpui.bridge.dc',
       reply => {

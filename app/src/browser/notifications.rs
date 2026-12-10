@@ -18,9 +18,11 @@ use crate::{
         system_id, Center, Deliveries, Delivery, Gate, Message, Notice, Passed, Permission,
         SystemNotice, RECEIVER,
     },
-    page_channel::{origin_of, symbol_reply_script},
+    page_channel::origin_of,
     url::display_host,
 };
+
+const CHANNEL: &str = "orbit-notify";
 
 /// The page a notification belongs to. Tab ids are only unique per window.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,11 +150,11 @@ fn tell_user(text: &'static str, cx: &mut App) {
 /// Answers a script's hello: its token, and what it may do.
 fn say_hello(webview: &Entity<Webview>, origin: Option<&str>, answer: Option<bool>, cx: &mut App) {
     let permission = Permission::of(origin, answer);
-    let token = origin.map(|origin| open_channel(webview, origin, cx));
+    let token = origin.map(|origin| open_channel(webview, CHANNEL, origin, cx));
     let reply = json!({ "token": token, "permission": permission.as_str() });
     webview
         .read(cx)
-        .eval(&symbol_reply_script(RECEIVER, &reply));
+        .send_page_reply(RECEIVER, &reply.to_string());
 }
 
 /// See [`super::page_events::wants_a_tab`].
@@ -167,7 +169,8 @@ pub(super) fn wants_a_tab(webview: &Entity<Webview>, text: &str, cx: &mut App) -
         return false;
     }
     message != Message::Ready
-        && origin.is_some_and(|origin| channel_trusts(webview, token.as_deref(), &origin, cx))
+        && origin
+            .is_some_and(|origin| channel_trusts(webview, CHANNEL, token.as_deref(), &origin, cx))
 }
 
 impl BrowserWindow {
@@ -183,7 +186,7 @@ impl BrowserWindow {
             let reply = json!({ "id": page_id, "event": event });
             webview
                 .read(cx)
-                .eval(&symbol_reply_script(RECEIVER, &reply));
+                .send_page_reply(RECEIVER, &reply.to_string());
         }
     }
 
@@ -219,7 +222,7 @@ impl BrowserWindow {
             return;
         }
         let Some(origin) =
-            origin.filter(|origin| channel_trusts(&webview, token.as_deref(), origin, cx))
+            origin.filter(|origin| channel_trusts(&webview, CHANNEL, token.as_deref(), origin, cx))
         else {
             return;
         };
@@ -236,7 +239,7 @@ impl BrowserWindow {
             }
             Message::Ask if permission != Permission::Default => {
                 let reply = json!({ "permission": permission.as_str() });
-                page.eval(&symbol_reply_script(RECEIVER, &reply));
+                page.send_page_reply(RECEIVER, &reply.to_string());
             }
             Message::Ask => {
                 self.asking.strips.entry(tab_id).or_insert_with(|| {
@@ -252,7 +255,7 @@ impl BrowserWindow {
             }
             Message::Show(notice) => {
                 let reply = json!({ "id": notice.id, "event": "failed" });
-                page.eval(&symbol_reply_script(RECEIVER, &reply));
+                page.send_page_reply(RECEIVER, &reply.to_string());
             }
             Message::Close { id } => {
                 let owner = window.window_handle().downcast().map(|window| Owner {
@@ -332,13 +335,12 @@ impl BrowserWindow {
             meeting::remember_notifications(origin, allow);
         }
         let permission = Permission::of(Some(origin), Some(allow));
-        let reply = json!({ "permission": permission.as_str() });
-        let script = symbol_reply_script(RECEIVER, &reply);
+        let reply = json!({ "permission": permission.as_str() }).to_string();
         for tab in self.all_tabs() {
             if let Some(webview) = &tab.webview {
                 let page = webview.read(cx);
                 if origin_of(&page.url()).as_deref() == Some(origin) {
-                    page.eval(&script);
+                    page.send_page_reply(RECEIVER, &reply);
                 }
             }
         }

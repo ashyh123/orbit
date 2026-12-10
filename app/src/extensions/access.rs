@@ -55,7 +55,7 @@ pub fn host_matches(pattern: &str, url: &str) -> bool {
         return false;
     }
     if pattern == "<all_urls>" {
-        return matches!(target.scheme, "http" | "https" | "ftp");
+        return matches!(target.scheme.as_str(), "http" | "https" | "ftp");
     }
     let Some((scheme, rest)) = pattern.split_once("://") else {
         return false;
@@ -64,18 +64,14 @@ pub fn host_matches(pattern: &str, url: &str) -> bool {
         return false;
     };
     let scheme_matches = if scheme == "*" {
-        matches!(target.scheme, "http" | "https")
+        matches!(target.scheme.as_str(), "http" | "https")
     } else {
-        scheme == target.scheme
+        scheme.eq_ignore_ascii_case(&target.scheme)
     };
     if !scheme_matches {
         return false;
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if port != "*" => (host, Some(port)),
-        Some((host, _)) => (host, None),
-        None => (authority, None),
-    };
+    let (host, port) = split_host_port(authority, true);
     if port.is_some_and(|port| Some(port) != target.port) {
         return false;
     }
@@ -114,9 +110,43 @@ fn glob(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
+/// Splits an authority (without userinfo) into `(host, port)`.
+///
+/// Bracketed IPv6 literals keep their colons inside the host; a trailing
+/// `:port` is split only when `port` is ASCII digits (or `*` when
+/// `allow_wildcard_port` is true, meaning any port).
+fn split_host_port(authority: &str, allow_wildcard_port: bool) -> (&str, Option<&str>) {
+    if authority.starts_with('[') {
+        if let Some(close) = authority.find(']') {
+            let host = &authority[..=close];
+            let rest = &authority[close + 1..];
+            if rest.is_empty() {
+                return (host, None);
+            }
+            if let Some(port) = rest.strip_prefix(':') {
+                if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                    return (host, Some(port));
+                }
+                if allow_wildcard_port && port == "*" {
+                    return (host, None);
+                }
+            }
+        }
+        return (authority, None);
+    }
+
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        Some((host, "*")) if allow_wildcard_port => (host, None),
+        _ => (authority, None),
+    }
+}
+
 /// The parts of a URL a match pattern looks at.
 struct Address<'a> {
-    scheme: &'a str,
+    scheme: String,
     host: String,
     port: Option<&'a str>,
     path: &'a str,
@@ -125,15 +155,12 @@ struct Address<'a> {
 impl<'a> Address<'a> {
     fn parse(url: &'a str) -> Option<Self> {
         let (scheme, rest) = url.split_once("://")?;
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
         let (authority, path) = rest.split_at(end);
         let authority = authority.rsplit('@').next().unwrap_or_default();
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if !host.ends_with(':') => (host, Some(port)),
-            _ => (authority, None),
-        };
+        let (host, port) = split_host_port(authority, false);
         Some(Self {
-            scheme,
+            scheme: scheme.to_ascii_lowercase(),
             host: host.to_ascii_lowercase(),
             port,
             path,
@@ -313,6 +340,47 @@ mod tests {
             "https://evil.com/*",
             "https://a.com@evil.com/"
         ));
+    }
+
+    #[test]
+    fn ipv6_hosts_keep_their_brackets_and_optional_port() {
+        let loopback = Address::parse("http://[::1]/").unwrap();
+        assert_eq!(loopback.host, "[::1]");
+        assert_eq!(loopback.port, None);
+
+        let loopback_port = Address::parse("http://[::1]:8080/path").unwrap();
+        assert_eq!(loopback_port.host, "[::1]");
+        assert_eq!(loopback_port.port, Some("8080"));
+
+        let full = Address::parse("http://[2001:db8:0:1]/").unwrap();
+        assert_eq!(full.host, "[2001:db8:0:1]");
+        assert_eq!(full.port, None);
+
+        assert!(host_matches("http://[::1]/*", "http://[::1]/"));
+        assert!(host_matches("http://[::1]:8080/*", "http://[::1]:8080/api"));
+        assert!(!host_matches("http://[::1]:8080/*", "http://[::1]/"));
+        assert!(host_matches("http://[::1]:*/*", "http://[::1]:8080/"));
+        assert!(host_matches(
+            "http://[2001:db8:0:1]/*",
+            "http://[2001:db8:0:1]/"
+        ));
+        assert_eq!(
+            origin("http://[2001:db8:0:1]/").as_deref(),
+            Some("http://[2001:db8:0:1]")
+        );
+    }
+
+    #[test]
+    fn uppercase_file_scheme_and_backslash_authority_are_rejected() {
+        assert!(!host_matches("<all_urls>", "FILE:///etc/passwd"));
+        assert!(!host_matches("file:///*", "FILE:///etc/passwd"));
+        assert!(!host_matches("FILE:///*", "FILE:///etc/passwd"));
+        assert!(!host_matches("*://*/*", "FILE:///etc/passwd"));
+
+        let spoofed = r"https://evil.example\@bank.com/";
+        assert!(!host_matches("https://bank.com/*", spoofed));
+        assert!(host_matches("https://evil.example/*", spoofed));
+        assert_eq!(origin(spoofed).as_deref(), Some("https://evil.example"));
     }
 
     #[test]

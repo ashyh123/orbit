@@ -317,7 +317,7 @@ fn tokenize(src: &str) -> Vec<Token> {
         }
 
         // Identifier or keyword (ASCII or UTF-8 non-ASCII identifier char)
-        if is_ident_start(bytes, i) {
+        if is_ident_start(src, i) {
             let start = i;
             i = advance_ident(src, i);
             tokens.push(Token {
@@ -348,7 +348,7 @@ fn tokenize(src: &str) -> Vec<Token> {
 
         // Multi-character punctuation / operators
         let start = i;
-        let step = punct_len(bytes, i);
+        let step = punct_len(src, i);
         i += step;
         tokens.push(Token {
             kind: TokenKind::Punct,
@@ -411,9 +411,13 @@ fn can_start_regex(src: &str, last_sig: Option<(TokenKind, usize, usize)>) -> bo
     }
 }
 
-fn is_ident_start(bytes: &[u8], i: usize) -> bool {
-    let b = bytes[i];
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
+fn is_ident_start(src: &str, i: usize) -> bool {
+    let b = src.as_bytes()[i];
+    if b < 0x80 {
+        b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+    } else {
+        src[i..].chars().next().is_some_and(char::is_alphanumeric)
+    }
 }
 
 fn advance_ident(src: &str, start: usize) -> usize {
@@ -425,7 +429,11 @@ fn advance_ident(src: &str, start: usize) -> usize {
             break;
         }
     }
-    i.max(start + 1)
+    if i == start {
+        start + src[start..].chars().next().map_or(0, char::len_utf8)
+    } else {
+        i
+    }
 }
 
 fn scan_number(bytes: &[u8], mut i: usize) -> usize {
@@ -467,7 +475,11 @@ fn scan_number(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn punct_len(bytes: &[u8], i: usize) -> usize {
+fn punct_len(src: &str, i: usize) -> usize {
+    let bytes = src.as_bytes();
+    if bytes[i] >= 0x80 {
+        return src[i..].chars().next().map_or(1, char::len_utf8);
+    }
     let rem = &bytes[i..];
     if rem.len() >= 4 && rem.starts_with(b">>>=") {
         return 4;
@@ -1282,5 +1294,35 @@ return (msg.match(re));"#;
             }
         }
         assert!(out.contains("globalThis.a = \n1"), "{out}");
+    }
+
+    #[test]
+    fn non_ascii_punctuation_and_emoji_outside_strings_do_not_panic() {
+        let cases = [
+            "const s = “hello”;",
+            "const a = 1 — 2;",
+            "const x = 1， y = 2；",
+            "const icon = 🚀 + 😀;",
+            "“” — ，； 🔥",
+        ];
+        for src in cases {
+            let tokens = tokenize(src);
+            assert!(!tokens.is_empty(), "{src:?}");
+            for tok in &tokens {
+                // Every token span must sit on valid UTF-8 char boundaries.
+                let _ = tok.text(src);
+            }
+            let out = transform_script(src);
+            assert!(!out.is_empty(), "{src:?}");
+        }
+        // Smart quotes, em-dash, CJK punctuation, and emoji tokenize as Punct.
+        let punct_only = tokenize("“”—，；🚀");
+        assert_eq!(punct_only.len(), 6);
+        assert!(punct_only.iter().all(|t| t.kind == TokenKind::Punct));
+        // Non-ASCII identifier characters still hoist normally.
+        assert_eq!(
+            transform_script("const 变量 = 1;\n变量 + 2"),
+            "globalThis.变量 = 1;\nreturn (变量 + 2);"
+        );
     }
 }

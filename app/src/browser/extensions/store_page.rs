@@ -22,11 +22,12 @@ use crate::{
         BrowserWindow,
     },
     extensions::{self, is_extension_id, store_id},
-    page_channel::{open_envelope, origin_of, symbol_reply_script},
+    page_channel::{open_envelope, origin_of},
 };
 
 /// What the script's messages start with, among a page's.
 pub(in crate::browser) const PREFIX: &str = "orbit-store:";
+const CHANNEL: &str = "orbit-store";
 const RECEIVER: &str = "gpui.bridge.ws";
 /// The store's origins, as [`origin_of`] writes them.
 const STORE_ORIGINS: [&str; 2] = [
@@ -140,9 +141,11 @@ impl Hub {
 
 /// Answers a script's hello with its token.
 fn say_hello(webview: &Entity<Webview>, origin: &str, cx: &mut App) {
-    let token = open_channel(webview, origin, cx);
-    let reply = symbol_reply_script(RECEIVER, &json!({ "token": token }));
-    webview.read(cx).eval(&reply);
+    let token = open_channel(webview, CHANNEL, origin, cx);
+    let reply = json!({ "token": token });
+    webview
+        .read(cx)
+        .send_page_reply(RECEIVER, &reply.to_string());
 }
 
 impl BrowserWindow {
@@ -169,7 +172,7 @@ impl BrowserWindow {
             say_hello(&webview, &origin, cx);
             return;
         }
-        if !channel_trusts(&webview, token.as_deref(), &origin, cx) {
+        if !channel_trusts(&webview, CHANNEL, token.as_deref(), &origin, cx) {
             return;
         }
         // The address is the app's to read: an id it does not name is not
@@ -245,7 +248,7 @@ impl BrowserWindow {
                 });
                 webview
                     .read(cx)
-                    .eval(&symbol_reply_script(RECEIVER, &reply));
+                    .send_page_reply(RECEIVER, &reply.to_string());
             }
         }
     }

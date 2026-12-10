@@ -1,5 +1,12 @@
 //! Reading what the Chrome Web Store sends: CRX3 packages, and the zip inside.
 
+use std::{
+    fs,
+    io::{self, Write as _},
+    path::Path,
+};
+
+use flate2::{read::DeflateDecoder, Crc};
 use ring::signature::{UnparsedPublicKey, RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY};
 use sha2::{Digest as _, Sha256};
 
@@ -170,67 +177,250 @@ pub(super) fn open_crx<'a>(crx: &'a [u8], id: &str) -> Result<(&'a [u8], &'a [u8
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<usize> {
-    let bytes: [u8; 2] = bytes.get(at..at + 2)?.try_into().ok()?;
+    let end = at.checked_add(2)?;
+    let bytes: [u8; 2] = bytes.get(at..end)?.try_into().ok()?;
     Some(usize::from(u16::from_le_bytes(bytes)))
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    let bytes: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+    let end = at.checked_add(4)?;
+    let bytes: [u8; 4] = bytes.get(at..end)?.try_into().ok()?;
     Some(u32::from_le_bytes(bytes))
 }
 
-/// Reads a zip's table of contents and refuses it if unpacking could leave
-/// the folder or fill the disk: names that climb out, symbolic links, and more
-/// than any extension needs. `unzip` has its own defences, but this holds
-/// whichever version of it the Mac has.
-pub(super) fn check_zip(zip: &[u8]) -> Result<(), String> {
-    const END_SIGNATURE: &[u8] = b"PK\x05\x06";
-    const ENTRY_SIGNATURE: u32 = 0x0201_4b50;
-    const END_SIZE: usize = 22;
-    const ENTRY_SIZE: usize = 46;
-    const FILE_KIND: u32 = 0o170000;
-    const SYMBOLIC_LINK: u32 = 0o120000;
-    let bad = || "the package could not be unpacked".to_string();
+const END_SIGNATURE: &[u8] = b"PK\x05\x06";
+const ENTRY_SIGNATURE: u32 = 0x0201_4b50;
+const LOCAL_SIGNATURE: u32 = 0x0403_4b50;
+const END_SIZE: usize = 22;
+const ENTRY_SIZE: usize = 46;
+const LOCAL_SIZE: usize = 30;
+const FILE_KIND: u32 = 0o170000;
+const REGULAR_FILE: u32 = 0o100000;
+const DIRECTORY: u32 = 0o040000;
+const SYMBOLIC_LINK: u32 = 0o120000;
+const METHOD_STORED: usize = 0;
+const METHOD_DEFLATE: usize = 8;
 
-    let search_from = zip.len().saturating_sub(END_SIZE + usize::from(u16::MAX));
-    let end = zip[search_from..]
-        .windows(END_SIGNATURE.len())
-        .rposition(|window| window == END_SIGNATURE)
-        .map(|at| at + search_from)
-        .ok_or_else(bad)?;
-    let count = u16_at(zip, end + 10).ok_or_else(bad)?;
-    let mut at = u32_at(zip, end + 16).ok_or_else(bad)? as usize;
-    // Past what a plain zip can say, which no extension package needs.
-    if count == usize::from(u16::MAX) || at == u32::MAX as usize {
-        return Err("the package is too large".into());
+struct ZipEntry {
+    path: String,
+    is_dir: bool,
+    flags: usize,
+    method: usize,
+    crc32: u32,
+    compressed_size: usize,
+    local_header_offset: usize,
+}
+
+fn parse_central_directory(zip: &[u8], limit: u64) -> Result<(usize, Vec<ZipEntry>), String> {
+    let bad = || "the package could not be unpacked".to_string();
+    if zip.len() < END_SIZE {
+        return Err(bad());
     }
 
+    let search_from = zip.len().saturating_sub(END_SIZE + usize::from(u16::MAX));
+    let search_to = zip.len() - END_SIZE;
+    let end = (search_from..=search_to)
+        .rev()
+        .find(|&pos| {
+            zip.get(pos..pos + END_SIGNATURE.len()) == Some(END_SIGNATURE)
+                && u16_at(zip, pos + 20)
+                    .and_then(|comment_len| pos.checked_add(END_SIZE)?.checked_add(comment_len))
+                    == Some(zip.len())
+        })
+        .ok_or_else(bad)?;
+
+    let disk = u16_at(zip, end + 4).ok_or_else(bad)?;
+    let cd_disk = u16_at(zip, end + 6).ok_or_else(bad)?;
+    let entries_on_disk = u16_at(zip, end + 8).ok_or_else(bad)?;
+    let count = u16_at(zip, end + 10).ok_or_else(bad)?;
+    let cd_size_u32 = u32_at(zip, end + 12).ok_or_else(bad)?;
+    let cd_offset_u32 = u32_at(zip, end + 16).ok_or_else(bad)?;
+    if disk != 0 || cd_disk != 0 || entries_on_disk != count {
+        return Err(bad());
+    }
+    // Past what a plain zip can say, which no extension package needs.
+    if count == usize::from(u16::MAX)
+        || count > MAX_FILES
+        || cd_size_u32 == u32::MAX
+        || cd_offset_u32 == u32::MAX
+    {
+        return Err("the package is too large".into());
+    }
+    let cd_size = usize::try_from(cd_size_u32).map_err(|_| bad())?;
+    let cd_offset = usize::try_from(cd_offset_u32).map_err(|_| bad())?;
+    if cd_offset.checked_add(cd_size) != Some(end) || count.saturating_mul(ENTRY_SIZE) > cd_size {
+        return Err(bad());
+    }
+
+    let mut entries = Vec::with_capacity(count);
     let mut total: u64 = 0;
+    let mut at = cd_offset;
     for _ in 0..count {
+        if at
+            .checked_add(ENTRY_SIZE)
+            .is_none_or(|entry_end| entry_end > end)
+        {
+            return Err(bad());
+        }
         if u32_at(zip, at) != Some(ENTRY_SIGNATURE) {
             return Err(bad());
         }
+        let flags = u16_at(zip, at + 8).ok_or_else(bad)?;
+        let method = u16_at(zip, at + 10).ok_or_else(bad)?;
+        let crc32 = u32_at(zip, at + 16).ok_or_else(bad)?;
+        let compressed_size_u32 = u32_at(zip, at + 20).ok_or_else(bad)?;
         let size = u32_at(zip, at + 24).ok_or_else(bad)?;
         let name_length = u16_at(zip, at + 28).ok_or_else(bad)?;
         let extra_length = u16_at(zip, at + 30).ok_or_else(bad)?;
         let comment_length = u16_at(zip, at + 32).ok_or_else(bad)?;
         let attributes = u32_at(zip, at + 38).ok_or_else(bad)?;
+        let local_header_offset_u32 = u32_at(zip, at + 42).ok_or_else(bad)?;
+
         let name_at = at + ENTRY_SIZE;
-        let name = zip.get(name_at..name_at + name_length).ok_or_else(bad)?;
-        let name = std::str::from_utf8(name).map_err(|_| bad())?;
-        if clean_path(name.trim_end_matches('/')).is_none() {
-            return Err(format!("the package has an unsafe file name ({name})"));
+        let name_end = name_at.checked_add(name_length).ok_or_else(bad)?;
+        let next_at = name_end
+            .checked_add(extra_length)
+            .and_then(|n| n.checked_add(comment_length))
+            .ok_or_else(bad)?;
+        if next_at > end {
+            return Err(bad());
         }
-        if (attributes >> 16) & FILE_KIND == SYMBOLIC_LINK {
+        let name = zip.get(name_at..name_end).ok_or_else(bad)?;
+        let name = std::str::from_utf8(name).map_err(|_| bad())?;
+        let Some(path) = clean_path(name.trim_end_matches('/')) else {
+            return Err(format!("the package has an unsafe file name ({name})"));
+        };
+        let file_kind = (attributes >> 16) & FILE_KIND;
+        if file_kind == SYMBOLIC_LINK {
             return Err("it contains a symbolic link".into());
         }
-        total += u64::from(size);
-        at = name_at + name_length + extra_length + comment_length;
+        if file_kind != 0 && file_kind != REGULAR_FILE && file_kind != DIRECTORY {
+            return Err("it contains an unsupported file type".into());
+        }
+        total = total.saturating_add(u64::from(size));
+        if total > limit {
+            return Err("the package is too large".into());
+        }
+        let compressed_size = usize::try_from(compressed_size_u32).map_err(|_| bad())?;
+        let local_header_offset = usize::try_from(local_header_offset_u32).map_err(|_| bad())?;
+        entries.push(ZipEntry {
+            path,
+            is_dir: name.ends_with('/') || file_kind == DIRECTORY,
+            flags,
+            method,
+            crc32,
+            compressed_size,
+            local_header_offset,
+        });
+        at = next_at;
     }
-    if total > MAX_UNPACKED || count > MAX_FILES {
-        return Err("the package is too large".into());
+    if at != end {
+        return Err(bad());
+    }
+    Ok((cd_offset, entries))
+}
+
+/// Reads a zip's table of contents and refuses it if unpacking could leave
+/// the folder or fill the disk: names that climb out, non-regular entries
+/// (such as symbolic links or FIFOs), malformed headers, and more than any
+/// extension needs.
+pub(super) fn check_zip(zip: &[u8]) -> Result<(), String> {
+    parse_central_directory(zip, MAX_UNPACKED).map(|_| ())
+}
+
+fn copy_limited(
+    mut reader: impl io::Read,
+    dest: &mut fs::File,
+    written: &mut u64,
+    limit: u64,
+) -> Result<u32, String> {
+    let mut crc = Crc::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let max_read = (limit - *written).saturating_add(1).min(buf.len() as u64) as usize;
+        let n = match reader.read(&mut buf[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("the package could not be unpacked".into()),
+        };
+        *written = written.saturating_add(n as u64);
+        if *written > limit {
+            return Err("the package is too large".into());
+        }
+        crc.update(&buf[..n]);
+        dest.write_all(&buf[..n])
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(crc.sum())
+}
+
+fn unpack_zip_with_limit(zip: &[u8], into: &Path, limit: u64) -> Result<(), String> {
+    let bad = || "the package could not be unpacked".to_string();
+    let (cd_offset, entries) = parse_central_directory(zip, limit)?;
+    fs::create_dir_all(into).map_err(|error| error.to_string())?;
+
+    let mut written: u64 = 0;
+    for entry in entries {
+        if entry.flags & 1 != 0 {
+            return Err(bad());
+        }
+        let local = entry.local_header_offset;
+        if local
+            .checked_add(LOCAL_SIZE)
+            .is_none_or(|local_end| local_end > cd_offset)
+        {
+            return Err(bad());
+        }
+        if u32_at(zip, local) != Some(LOCAL_SIGNATURE) {
+            return Err(bad());
+        }
+        let local_name_len = u16_at(zip, local + 26).ok_or_else(bad)?;
+        let local_extra_len = u16_at(zip, local + 28).ok_or_else(bad)?;
+        let data_start = local
+            .checked_add(LOCAL_SIZE)
+            .and_then(|n| n.checked_add(local_name_len))
+            .and_then(|n| n.checked_add(local_extra_len))
+            .ok_or_else(bad)?;
+        let data_end = data_start
+            .checked_add(entry.compressed_size)
+            .ok_or_else(bad)?;
+        if data_end > cd_offset {
+            return Err(bad());
+        }
+
+        let dest_path = into.join(&entry.path);
+        if entry.is_dir {
+            fs::create_dir_all(&dest_path).map_err(|error| error.to_string())?;
+            continue;
+        }
+        if entry.method != METHOD_STORED && entry.method != METHOD_DEFLATE {
+            return Err(bad());
+        }
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let data = zip.get(data_start..data_end).ok_or_else(bad)?;
+        let mut file = fs::File::create(&dest_path).map_err(|error| error.to_string())?;
+        let actual_crc = match entry.method {
+            METHOD_STORED => copy_limited(data, &mut file, &mut written, limit)?,
+            METHOD_DEFLATE => {
+                let mut decoder = DeflateDecoder::new(data);
+                copy_limited(&mut decoder, &mut file, &mut written, limit)?
+            }
+            _ => return Err(bad()),
+        };
+        if actual_crc != entry.crc32 {
+            return Err(bad());
+        }
     }
     Ok(())
+}
+
+/// Validates and unpacks a zip archive in-process, enforcing path safety,
+/// regular-file/directory modes, streaming size limits, and CRC-32 checks.
+pub(super) fn unpack_zip(zip: &[u8], into: &Path) -> Result<(), String> {
+    unpack_zip_with_limit(zip, into, MAX_UNPACKED)
 }
 
 #[cfg(test)]
@@ -477,5 +667,200 @@ mod tests {
         let mut cut = zip(&[("manifest.json", 1, 0)]);
         cut.drain(..10);
         assert!(check_zip(&cut).is_err());
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("orbit-crx-{name}-{}-{n}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        dir
+    }
+
+    struct RealEntry<'a> {
+        name: &'a str,
+        body: &'a [u8],
+        method: u16,
+        attributes: u32,
+        declared_size: Option<u32>,
+        crc_override: Option<u32>,
+    }
+
+    fn build_zip(entries: &[RealEntry<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for entry in entries {
+            let mut crc = Crc::new();
+            crc.update(entry.body);
+            let crc32 = entry.crc_override.unwrap_or_else(|| crc.sum());
+            let compressed = match entry.method {
+                0 => entry.body.to_vec(),
+                8 => {
+                    let mut encoder = flate2::write::DeflateEncoder::new(
+                        Vec::new(),
+                        flate2::Compression::default(),
+                    );
+                    encoder.write_all(entry.body).unwrap();
+                    encoder.finish().unwrap()
+                }
+                other => panic!("unsupported test method {other}"),
+            };
+            let declared_size = entry.declared_size.unwrap_or(entry.body.len() as u32);
+            let local_offset = out.len() as u32;
+
+            out.extend(LOCAL_SIGNATURE.to_le_bytes());
+            out.extend(20u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(entry.method.to_le_bytes());
+            out.extend([0; 4]);
+            out.extend(crc32.to_le_bytes());
+            out.extend((compressed.len() as u32).to_le_bytes());
+            out.extend(declared_size.to_le_bytes());
+            out.extend((entry.name.len() as u16).to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(entry.name.as_bytes());
+            out.extend(&compressed);
+
+            cd.extend(ENTRY_SIGNATURE.to_le_bytes());
+            cd.extend(((3u16 << 8) | 20).to_le_bytes());
+            cd.extend(20u16.to_le_bytes());
+            cd.extend(0u16.to_le_bytes());
+            cd.extend(entry.method.to_le_bytes());
+            cd.extend([0; 4]);
+            cd.extend(crc32.to_le_bytes());
+            cd.extend((compressed.len() as u32).to_le_bytes());
+            cd.extend(declared_size.to_le_bytes());
+            cd.extend((entry.name.len() as u16).to_le_bytes());
+            cd.extend([0; 8]);
+            cd.extend(entry.attributes.to_le_bytes());
+            cd.extend(local_offset.to_le_bytes());
+            cd.extend(entry.name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        out.extend(&cd);
+        out.extend(END_SIGNATURE);
+        out.extend([0; 4]);
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((cd.len() as u32).to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn fake_trailing_eocd_inside_comment_is_rejected() {
+        let mut fake_eocd = END_SIGNATURE.to_vec();
+        fake_eocd.extend([0; 18]);
+
+        // Fake 0-entry EOCD + 1-byte pad inside a real EOCD comment cannot hide
+        // an unsafe entry in the real central directory.
+        let mut padded = zip(&[("../evil", 10, REGULAR_FILE << 16)]);
+        let len = padded.len();
+        padded[len - 2..].copy_from_slice(&((fake_eocd.len() + 1) as u16).to_le_bytes());
+        padded.extend(&fake_eocd);
+        padded.push(b'x');
+        assert!(check_zip(&padded).is_err());
+
+        // Fake 0-entry EOCD flush at the end of a comment fails cd_offset + cd_size == end.
+        let mut flush = zip(&[("manifest.json", 10, REGULAR_FILE << 16)]);
+        let len = flush.len();
+        flush[len - 2..].copy_from_slice(&(fake_eocd.len() as u16).to_le_bytes());
+        flush.extend(&fake_eocd);
+        assert!(check_zip(&flush).is_err());
+
+        // Trailing garbage past the declared comment length is rejected.
+        let mut trailing = zip(&[("manifest.json", 10, REGULAR_FILE << 16)]);
+        trailing.push(0);
+        assert!(check_zip(&trailing).is_err());
+    }
+
+    #[test]
+    fn spoofed_size_zip_bomb_is_rejected_while_streaming() {
+        let payload = vec![b'A'; 4096];
+        let bomb = build_zip(&[RealEntry {
+            name: "bomb.js",
+            body: &payload,
+            method: 8,
+            attributes: (REGULAR_FILE | 0o644) << 16,
+            declared_size: Some(0),
+            crc_override: None,
+        }]);
+        assert!(check_zip(&bomb).is_ok());
+
+        let dir = scratch("bomb");
+        let error = unpack_zip_with_limit(&bomb, &dir, 1024).unwrap_err();
+        fs::remove_dir_all(&dir).ok();
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn a_zip_rejects_symlink_and_fifo_entries() {
+        let symlink = 0o120000u32 << 16;
+        let error = check_zip(&zip(&[("link", 0, symlink)])).unwrap_err();
+        assert!(error.contains("symbolic link"), "{error}");
+
+        let fifo = 0o010000u32 << 16;
+        assert!(check_zip(&zip(&[("pipe", 0, fifo)])).is_err());
+
+        let char_dev = 0o020000u32 << 16;
+        assert!(check_zip(&zip(&[("tty", 0, char_dev)])).is_err());
+
+        let block_dev = 0o060000u32 << 16;
+        assert!(check_zip(&zip(&[("disk", 0, block_dev)])).is_err());
+
+        let socket = 0o140000u32 << 16;
+        assert!(check_zip(&zip(&[("sock", 0, socket)])).is_err());
+    }
+
+    #[test]
+    fn stored_and_deflate_zip_unpacks_nested_dirs_and_verifies_crc() {
+        let manifest = br#"{"manifest_version":3,"name":"Test"}"#;
+        let script = b"console.log('hello');\n".repeat(64);
+        let archive = build_zip(&[
+            RealEntry {
+                name: "js/",
+                body: b"",
+                method: 0,
+                attributes: (DIRECTORY | 0o755) << 16,
+                declared_size: None,
+                crc_override: None,
+            },
+            RealEntry {
+                name: "manifest.json",
+                body: manifest,
+                method: 0,
+                attributes: (REGULAR_FILE | 0o644) << 16,
+                declared_size: None,
+                crc_override: None,
+            },
+            RealEntry {
+                name: "js/deep/content.js",
+                body: &script,
+                method: 8,
+                attributes: (REGULAR_FILE | 0o644) << 16,
+                declared_size: None,
+                crc_override: None,
+            },
+        ]);
+
+        let dir = scratch("valid");
+        unpack_zip(&archive, &dir).unwrap();
+        assert!(dir.join("js").is_dir());
+        assert_eq!(fs::read(dir.join("manifest.json")).unwrap(), manifest);
+        assert_eq!(fs::read(dir.join("js/deep/content.js")).unwrap(), script);
+        fs::remove_dir_all(&dir).ok();
+
+        let bad_crc = build_zip(&[RealEntry {
+            name: "js/deep/content.js",
+            body: &script,
+            method: 8,
+            attributes: (REGULAR_FILE | 0o644) << 16,
+            declared_size: None,
+            crc_override: Some(0xdead_beef),
+        }]);
+        let bad_dir = scratch("bad-crc");
+        assert!(unpack_zip(&bad_crc, &bad_dir).is_err());
+        fs::remove_dir_all(&bad_dir).ok();
     }
 }

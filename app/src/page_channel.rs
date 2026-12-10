@@ -70,54 +70,15 @@ pub fn is_secure(origin: &str) -> bool {
     if origin.starts_with("https://") {
         return true;
     }
-    let host = origin.trim_start_matches("http://").trim_end_matches('/');
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.trim_end_matches('/');
     let name = match host.rsplit_once(':') {
         Some((name, port)) if !name.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
         _ => host,
     };
     matches!(name, "localhost" | "127.0.0.1" | "[::1]") || name.ends_with(".localhost")
-}
-
-/// JavaScript that hands `reply` to the script listening at
-/// `window[Symbol.for(symbol_key)]`. Using a `Symbol` key instead of a string
-/// property hides internal bridges from `Object.getOwnPropertyNames(window)`.
-///
-/// Every object in `reply` is made with no prototype (`"__proto__":null` in an
-/// object literal sets the prototype, and is not a property).
-pub fn symbol_reply_script(symbol_key: &str, reply: &Value) -> String {
-    let mut literal = String::new();
-    write_literal(reply, &mut literal);
-    let key = Value::String(symbol_key.to_string());
-    format!("window[Symbol.for({key})]?.({literal})")
-}
-
-/// `value` as a JavaScript expression whose objects have no prototype.
-fn write_literal(value: &Value, out: &mut String) {
-    match value {
-        Value::Object(fields) => {
-            out.push_str("{\"__proto__\":null");
-            // A field of that name would be a second prototype, which is a
-            // syntax error: no reply has one.
-            for (name, field) in fields.iter().filter(|(name, _)| *name != "__proto__") {
-                out.push(',');
-                out.push_str(&Value::String(name.clone()).to_string());
-                out.push(':');
-                write_literal(field, out);
-            }
-            out.push('}');
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (at, item) in items.iter().enumerate() {
-                if at > 0 {
-                    out.push(',');
-                }
-                write_literal(item, out);
-            }
-            out.push(']');
-        }
-        plain => out.push_str(&plain.to_string()),
-    }
 }
 
 /// Which pages' scripts have said hello, and what they were told. A page is
@@ -225,6 +186,15 @@ mod tests {
     }
 
     #[test]
+    fn non_http_schemes_on_localhost_are_not_secure() {
+        assert!(!is_secure("ftp://a.localhost/"));
+        assert!(!is_secure("ftp://localhost/"));
+        assert!(!is_secure("file://localhost/"));
+        assert!(!is_secure("ws://127.0.0.1/"));
+        assert!(!is_secure("localhost"));
+    }
+
+    #[test]
     fn a_message_that_is_not_an_object_with_a_kind_is_dropped() {
         assert!(open_envelope("not json").is_none());
         assert!(open_envelope("[1,2]").is_none());
@@ -246,24 +216,6 @@ mod tests {
         assert!(!is_page_id("a'b"));
         assert!(!is_page_id("a b"));
         assert!(!is_page_id(&"a".repeat(65)));
-    }
-
-    #[test]
-    fn symbol_reply_script_uses_symbol_for_and_prototypeless_objects() {
-        let reply = serde_json::json!({ "token": "abc", "nested": { "ok": true }, "__proto__": { "x": 1 } });
-        assert_eq!(
-            symbol_reply_script("gpui.bridge.n", &reply),
-            r#"window[Symbol.for("gpui.bridge.n")]?.({"__proto__":null,"token":"abc","nested":{"__proto__":null,"ok":true}})"#
-        );
-    }
-
-    #[test]
-    fn symbol_reply_script_escapes_key_and_payload() {
-        let reply = serde_json::json!({ "id": "');alert(1);//\"" });
-        assert_eq!(
-            symbol_reply_script("gpui.bridge.\"x\"", &reply),
-            r#"window[Symbol.for("gpui.bridge.\"x\"")]?.({"__proto__":null,"id":"');alert(1);//\""})"#
-        );
     }
 
     #[test]

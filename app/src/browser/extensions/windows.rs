@@ -860,7 +860,8 @@ impl Hub {
             _ => return,
         };
         if let Err(error) = self.create_tab(extension, &json!({ "url": url }), cx) {
-            log::warn!("{extension} tried to open a page: {error}");
+            log::warn!("{extension} tried to open a blocked page");
+            log::debug!("{extension} tried to open a page: {error}");
         }
     }
 

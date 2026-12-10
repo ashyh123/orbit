@@ -116,8 +116,66 @@ fn body(system: &str, log: Log) -> String {
     )
 }
 
+fn is_url_terminator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '<' | '>')
+}
+
+/// Scrubs `scheme://...` URLs from a log snippet as defense in depth so
+/// feedback attachments never carry visited addresses or query tokens.
+fn redact_urls(text: String) -> String {
+    if !text.contains("://") {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel_sep) = text[cursor..].find("://") {
+        let sep = cursor + rel_sep;
+        let bytes = text.as_bytes();
+        let mut scheme_start = sep;
+        while scheme_start > cursor {
+            let b = bytes[scheme_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let valid_scheme = scheme_start < sep && bytes[scheme_start].is_ascii_alphabetic();
+        if !valid_scheme {
+            let next = sep + 3;
+            out.push_str(&text[cursor..next]);
+            cursor = next;
+            continue;
+        }
+        out.push_str(&text[cursor..scheme_start]);
+        out.push_str("<redacted-url>");
+        let after_sep = sep + 3;
+        let url_end = text[after_sep..]
+            .find(is_url_terminator)
+            .map_or(text.len(), |rel_end| after_sep + rel_end);
+        cursor = url_end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn scrub_home_path(mut text: String, home: &str) -> String {
+    let trimmed = home.trim_end_matches(['/', '\\']);
+    if trimmed.len() <= 1 {
+        return text;
+    }
+    text = text.replace(&format!("{trimmed}/"), "~/");
+    if trimmed.contains('\\') {
+        text = text.replace(&format!("{trimmed}\\"), "~\\");
+        let forward = trimmed.replace('\\', "/");
+        text = text.replace(&format!("{forward}/"), "~/");
+    }
+    text
+}
+
 /// The end of the log, the earlier file first, with the home folder's path
-/// written as `~` so the mail does not carry the account's name.
+/// written as `~` and URLs redacted so the mail does not carry the account's
+/// name or visited addresses.
 fn log_to_send(previous: &str, current: &str, home: Option<&str>, cap: usize) -> String {
     let mut text = format!("{previous}{current}");
     if text.len() > cap {
@@ -131,10 +189,10 @@ fn log_to_send(previous: &str, current: &str, home: Option<&str>, cap: usize) ->
         }
         text.drain(..start);
     }
-    match home.filter(|home| home.len() > 1) {
-        Some(home) => text.replace(&format!("{}/", home.trim_end_matches('/')), "~/"),
-        None => text,
+    if let Some(home) = home {
+        text = scrub_home_path(text, home);
     }
+    redact_urls(text)
 }
 
 /// Writes the log to send beside the log, and says where.
@@ -149,8 +207,21 @@ fn write_log_to_send() -> Option<PathBuf> {
     if current.is_empty() && previous.is_empty() {
         return None;
     }
-    let home = std::env::var("HOME").ok();
-    let text = log_to_send(&previous, &current, home.as_deref(), SENT_LOG_CAP);
+    let home = std::env::var("HOME").ok().filter(|value| !value.is_empty());
+    let user_profile = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let mut text = log_to_send(
+        &previous,
+        &current,
+        home.as_deref().or(user_profile.as_deref()),
+        SENT_LOG_CAP,
+    );
+    if let (Some(home), Some(profile)) = (home.as_deref(), user_profile.as_deref()) {
+        if profile != home {
+            text = scrub_home_path(text, profile);
+        }
+    }
     let path = brand::logs_dir()?.join(SENT_LOG_NAME);
     match fs::write(&path, text) {
         Ok(()) => Some(path),
@@ -241,6 +312,38 @@ mod tests {
             1000,
         );
         assert_eq!(sent, "moved ~/Library/Logs/Bark Browser\n/Users/emilia/x\n");
+    }
+
+    #[test]
+    fn windows_userprofile_paths_are_scrubbed_in_what_is_sent() {
+        let sent = log_to_send(
+            "",
+            "moved C:\\Users\\emil\\AppData\\Local\\Sedna\nC:\\Users\\emilia\\x\nC:/Users/emil/log.txt\n",
+            Some(r"C:\Users\emil"),
+            1000,
+        );
+        assert_eq!(
+            sent,
+            "moved ~\\AppData\\Local\\Sedna\nC:\\Users\\emilia\\x\n~/log.txt\n"
+        );
+    }
+
+    #[test]
+    fn urls_are_redacted_in_what_is_sent() {
+        let sent = log_to_send(
+            "",
+            "INFO navigation filter: not going to https://bank.example/login?token=secret\n\
+             WARN ext tried to open: \"http://internal.local:8080/a?b=1\" (chrome-extension://abcdef/p.html) <file:///Users/emil/doc.pdf>\n\
+             INFO non-url :// kept and 123://kept\n",
+            Some("/Users/emil"),
+            2000,
+        );
+        assert_eq!(
+            sent,
+            "INFO navigation filter: not going to <redacted-url>\n\
+             WARN ext tried to open: \"<redacted-url>\" (<redacted-url>) <<redacted-url>>\n\
+             INFO non-url :// kept and 123://kept\n"
+        );
     }
 
     #[test]

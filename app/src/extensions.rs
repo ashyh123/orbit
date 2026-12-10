@@ -21,8 +21,7 @@ use std::{
     fs,
     io::Read as _,
     path::{Path, PathBuf},
-    process::Command,
-    sync::OnceLock,
+    sync::{atomic::AtomicU64, OnceLock},
 };
 
 use base64::Engine as _;
@@ -1488,41 +1487,17 @@ pub fn stage_from_store(id: &str) -> Result<Staged, String> {
     check_zip(zip)?;
 
     let root = root().ok_or("no home folder")?;
-    let unpacked = root.join(format!("staging-download-{id}"));
+    static DOWNLOAD_NONCE: AtomicU64 = AtomicU64::new(0);
+    let nonce = DOWNLOAD_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let unpacked = root.join(format!("staging-download-{id}-{nonce}"));
     fs::remove_dir_all(&unpacked).ok();
     fs::create_dir_all(&unpacked).map_err(|error| error.to_string())?;
-    let archive = root.join(format!("staging-{id}.zip"));
-    let staged = fs::write(&archive, zip)
-        .map_err(|error| error.to_string())
-        .and_then(|()| unzip(&archive, &unpacked))
-        .and_then(|()| {
-            let key = base64::engine::general_purpose::STANDARD.encode(key);
-            stage(&unpacked, Some(&key))
-        });
-    fs::remove_file(&archive).ok();
+    let staged = crx::unpack_zip(zip, &unpacked).and_then(|()| {
+        let key = base64::engine::general_purpose::STANDARD.encode(key);
+        stage(&unpacked, Some(&key))
+    });
     fs::remove_dir_all(&unpacked).ok();
     staged
-}
-
-fn unzip(archive: &Path, into: &Path) -> Result<(), String> {
-    let output = Command::new("/usr/bin/unzip")
-        .args(["-q", "-o"])
-        .arg(archive)
-        .arg("-d")
-        .arg(into)
-        .output()
-        .map_err(|error| error.to_string())?;
-    // 1 means it worked, with warnings, which Web Store packages often raise.
-    if output.status.code().is_none_or(|code| code > 1) {
-        return Err("the package could not be unpacked".into());
-    }
-    // Some packages come with files nobody may read.
-    Command::new("/bin/chmod")
-        .args(["-R", "u+rwX"])
-        .arg(into)
-        .status()
-        .map_err(|error| error.to_string())?;
-    Ok(())
 }
 
 /// The folders of the extensions pinned beside the address, in order.

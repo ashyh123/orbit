@@ -21,13 +21,20 @@ mod renderer {
     use cef::{rc::Rc as _, *};
 
     /// Core page scripts run in every web frame before any page script runs.
-    /// Each file is one function expression's worth of script that keeps its
-    /// names to itself.
+    /// Wrapped in a single lexical IIFE so the private bridge factory and reply
+    /// dispatcher are returned directly to V8 without attaching anything to
+    /// `window`.
     const CORE_PAGE_SCRIPT: &str = concat!(
+        "(() => {\n",
         include_str!("../page_scripts/first_paint.js"),
+        "\n",
         include_str!("../page_scripts/notifications.js"),
+        "\n",
         include_str!("../page_scripts/audio.js"),
+        "\n",
         include_str!("../page_scripts/display_capture.js"),
+        "\nreturn { bridge: __orbitMakeBridge, dispatch: __orbitDispatch };\n",
+        "})()",
     );
 
     /// Chrome Web Store install helper, evaluated only on Web Store origins.
@@ -42,9 +49,12 @@ mod renderer {
     const MSG_AGENT_DIRTY: &str = "orbit.agent.dirty";
     const MSG_AGENT_NAV_HINT: &str = "orbit.agent.nav_hint";
     const MSG_AGENT_WATCH_HIT: &str = "orbit.agent.watch_hit";
+    const MSG_PAGE_REPLY: &str = "orbit.page.reply";
 
     thread_local! {
         static FRAMES: RefCell<HashMap<String, (V8Context, V8Value)>> = RefCell::new(HashMap::new());
+        static PAGE_BRIDGES: RefCell<HashMap<String, (V8Context, V8Value)>> =
+            RefCell::new(HashMap::new());
         static EAGER_BROWSERS: RefCell<HashSet<i32>> = RefCell::new(HashSet::new());
     }
 
@@ -307,6 +317,31 @@ mod renderer {
                     Some(&mut exception),
                 );
 
+                let (bridge, dispatch) = match value {
+                    Some(obj) if obj.is_object() != 0 && context.enter() != 0 => {
+                        let bridge = obj
+                            .value_bykey(Some(&"bridge".into()))
+                            .filter(|val| val.is_function() != 0);
+                        let dispatch = obj
+                            .value_bykey(Some(&"dispatch".into()))
+                            .filter(|val| val.is_function() != 0);
+                        context.exit();
+                        (bridge, dispatch)
+                    }
+                    _ => (None, None),
+                };
+
+                if frame.is_main() != 0 {
+                    if let Some(dispatch) = dispatch {
+                        let frame_id = CefStringUtf16::from(&frame.identifier()).to_string();
+                        PAGE_BRIDGES.with(|bridges| {
+                            bridges
+                                .borrow_mut()
+                                .insert(frame_id, (context.clone(), dispatch));
+                        });
+                    }
+                }
+
                 if is_web_store_url(&url) {
                     let mut store_val = None;
                     let mut store_exc = None;
@@ -317,6 +352,12 @@ mod renderer {
                         Some(&mut store_val),
                         Some(&mut store_exc),
                     );
+                    if let Some(store_fn) = store_val.filter(|val| val.is_function() != 0) {
+                        if context.enter() != 0 {
+                            let _ = store_fn.execute_function(None, Some(&[bridge]));
+                            context.exit();
+                        }
+                    }
                 }
 
                 let eager = browser.is_some_and(|b| {
@@ -332,14 +373,28 @@ mod renderer {
                 &self,
                 _browser: Option<&mut Browser>,
                 frame: Option<&mut Frame>,
-                _context: Option<&mut V8Context>,
+                context: Option<&mut V8Context>,
             ) {
+                let mut context = context;
                 let Some(frame) = frame else {
                     return;
                 };
                 let frame_id = CefStringUtf16::from(&frame.identifier()).to_string();
                 FRAMES.with(|frames| {
                     frames.borrow_mut().remove(&frame_id);
+                });
+                PAGE_BRIDGES.with(|bridges| {
+                    let mut bridges = bridges.borrow_mut();
+                    let remove = bridges.get(&frame_id).is_some_and(|(stored, _)| {
+                        stored.is_valid() == 0
+                            || match context.as_mut() {
+                                Some(ctx) => stored.is_same(Some(*ctx)) != 0,
+                                None => true,
+                            }
+                    });
+                    if remove {
+                        bridges.remove(&frame_id);
+                    }
                 });
             }
 
@@ -354,6 +409,32 @@ mod renderer {
                     return 0;
                 };
                 let msg_name = CefStringUtf16::from(&message.name()).to_string();
+                if msg_name == MSG_PAGE_REPLY {
+                    if frame.is_main() == 0 {
+                        return 1;
+                    }
+                    let Some(args) = message.argument_list() else {
+                        return 1;
+                    };
+                    if args.size() < 2 {
+                        return 1;
+                    }
+                    let receiver = CefStringUtf16::from(&args.string(0)).to_string();
+                    let payload_json = CefStringUtf16::from(&args.string(1)).to_string();
+                    let frame_id = CefStringUtf16::from(&frame.identifier()).to_string();
+                    let entry =
+                        PAGE_BRIDGES.with(|bridges| bridges.borrow().get(&frame_id).cloned());
+                    if let Some((ctx, dispatch)) = entry {
+                        if ctx.is_valid() != 0 && ctx.enter() != 0 {
+                            let v8_receiver = v8_value_create_string(Some(&receiver.as_str().into()));
+                            let v8_json = v8_value_create_string(Some(&payload_json.as_str().into()));
+                            let _ =
+                                dispatch.execute_function(None, Some(&[v8_receiver, v8_json]));
+                            ctx.exit();
+                        }
+                    }
+                    return 1;
+                }
                 if msg_name != MSG_AGENT_REQ {
                     return 0;
                 }

@@ -46,7 +46,7 @@
       opened = resolve;
       if (!inTop) resolve();
     });
-    const bridge = window[Symbol.for('gpui.bridge')](
+    const bridge = __orbitMakeBridge(
       'gpui-cef:message:orbit-notify:',
       'gpui.bridge.n',
       reply => {

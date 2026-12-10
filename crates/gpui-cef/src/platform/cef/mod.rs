@@ -1311,6 +1311,33 @@ impl Webview {
         }
     }
 
+    /// Delivers a JSON reply directly to a renderer page-script bridge via a
+    /// private CEF process message, without exposing any receiver on `window`.
+    pub fn send_page_reply(&self, receiver: &str, payload_json: &str) {
+        use cef::{ImplListValue as _, ImplProcessMessage as _};
+
+        self.unfreeze();
+        let Some(frame) = self
+            .browser
+            .as_ref()
+            .and_then(|b| b.main_frame())
+            .filter(|f| f.is_valid() != 0)
+        else {
+            return;
+        };
+        let Some(mut message) =
+            cef::process_message_create(Some(&CefString::from("orbit.page.reply")))
+        else {
+            return;
+        };
+        let Some(args) = message.argument_list() else {
+            return;
+        };
+        args.set_string(0, Some(&CefString::from(receiver)));
+        args.set_string(1, Some(&CefString::from(payload_json)));
+        frame.send_process_message(cef::ProcessId::RENDERER, Some(&mut message));
+    }
+
     /// Runs JavaScript in the page and every frame in it. Cross-origin frames
     /// are out of [`Self::eval`]'s reach, however much of the page they are.
     pub fn eval_in_all_frames(&self, script: &str) {

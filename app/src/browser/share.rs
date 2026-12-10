@@ -55,7 +55,7 @@ use super::{
 };
 use crate::{
     i18n::{t, tf},
-    page_channel::{is_page_id, open_envelope, origin_of, symbol_reply_script},
+    page_channel::{is_page_id, open_envelope, origin_of},
     screen_capture::{self, Source, SourceKind},
     style::*,
     url::display_host,
@@ -63,6 +63,7 @@ use crate::{
 
 /// What the script's messages start with, among a page's.
 pub(super) const PREFIX: &str = "orbit-share:";
+const CHANNEL: &str = "orbit-share";
 const RECEIVER: &str = "gpui.bridge.dc";
 /// How long a chosen source waits for the page to start capturing it.
 const TICKET_LIFETIME: Duration = Duration::from_secs(10);
@@ -361,9 +362,11 @@ pub(super) struct Sharing {
 
 /// Answers a script's hello with its token.
 fn say_hello(webview: &Entity<Webview>, origin: &str, cx: &mut App) {
-    let token = open_channel(webview, origin, cx);
-    let reply = symbol_reply_script(RECEIVER, &json!({ "token": token }));
-    webview.read(cx).eval(&reply);
+    let token = open_channel(webview, CHANNEL, origin, cx);
+    let reply = json!({ "token": token });
+    webview
+        .read(cx)
+        .send_page_reply(RECEIVER, &reply.to_string());
 }
 
 /// Hands `reply` to the page's script, with the token that tells it the
@@ -373,10 +376,10 @@ fn reply_to_share(webview: &Entity<Webview>, mut reply: Value, cx: &mut App) {
     let Some(origin) = origin_of(&webview.read(cx).url()) else {
         return;
     };
-    reply["token"] = Value::String(open_channel(webview, &origin, cx));
+    reply["token"] = Value::String(open_channel(webview, CHANNEL, &origin, cx));
     webview
         .read(cx)
-        .eval(&symbol_reply_script(RECEIVER, &reply));
+        .send_page_reply(RECEIVER, &reply.to_string());
 }
 
 /// See [`super::page_events::wants_a_tab`].
@@ -389,7 +392,7 @@ pub(super) fn wants_a_tab(webview: &Entity<Webview>, text: &str, cx: &mut App) -
         say_hello(webview, &origin, cx);
         return false;
     }
-    message != Message::Ready && channel_trusts(webview, token.as_deref(), &origin, cx)
+    message != Message::Ready && channel_trusts(webview, CHANNEL, token.as_deref(), &origin, cx)
 }
 
 impl BrowserWindow {
@@ -513,7 +516,7 @@ impl BrowserWindow {
             say_hello(&webview, &origin, cx);
             return;
         }
-        if !channel_trusts(&webview, token.as_deref(), &origin, cx) {
+        if !channel_trusts(&webview, CHANNEL, token.as_deref(), &origin, cx) {
             return;
         }
         match message {
