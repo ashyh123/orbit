@@ -505,7 +505,9 @@ impl BrowserWindow {
             super::notice::button(
                 ElementId::NamedInteger(if allow { "allow" } else { "block" }.into(), id),
                 label,
-                allow,
+                // Neither answer is lit: an accent "Allow" nudges people to
+                // grant a site their camera or location without reading.
+                false,
             )
             .on_click(move |_, _, cx| answer(id, allow, cx))
         };

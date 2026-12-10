@@ -8,6 +8,7 @@ use gpui::{
 use gpui_cef::CrashKind;
 
 use super::{little::LittleWindow, profiles::for_page, shared::SharedSpaces, BrowserWindow, Tab};
+use crate::ui::Labelled;
 use crate::{
     session::{
         ClosedTab, Placement, Rect, SavedLittle, SavedSplit, SavedTab, SavedWindow, Session,
@@ -751,7 +752,7 @@ impl BrowserWindow {
                         cx,
                         move |this, _, cx| this.reload_crashed(id, cx),
                     )
-                    .aria_label("Reload Crashed Tab"),
+                    .labelled("Reload Crashed Tab"),
                 )
                 .into_any_element(),
         )

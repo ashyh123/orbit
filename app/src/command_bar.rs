@@ -816,8 +816,16 @@ impl CommandBar {
             .h(px(row_height(compact)))
             .when(compact, |row| row.px_2().rounded(px(8.)))
             .when(!compact, |row| row.px(px(14.)).rounded(px(9.)))
-            // The row chosen is lit in the space's color.
-            .when(selected, |row| row.bg(rgba(self.theme.glow() << 8 | 0x24)))
+            // The row chosen is lit in the space's color. On light glass that
+            // wash is near white for a gray space, so it takes the solid
+            // pressed-glass fill instead, which every theme can see.
+            .when(selected, |row| {
+                row.bg(rgba(if crate::style::is_dark() {
+                    self.theme.glow() << 8 | 0x24
+                } else {
+                    colors().glass_active
+                }))
+            })
             .cursor_pointer()
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 if this.selected != index {

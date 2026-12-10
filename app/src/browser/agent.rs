@@ -109,6 +109,12 @@ pub(super) struct AgentMark {
 }
 
 impl AgentMark {
+    /// What the agent says it is doing, or why it handed off. Its own
+    /// words: shown, never trusted.
+    pub(super) fn doing(&self) -> &SharedString {
+        &self.doing
+    }
+
     fn new(name: String, borrowed: bool, color: u32) -> Self {
         Self {
             name: name.into(),

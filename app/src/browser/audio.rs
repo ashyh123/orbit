@@ -12,6 +12,7 @@ use gpui_cef::{Webview, WebviewEvent};
 use serde_json::Value;
 
 use super::{BrowserWindow, Tab};
+use crate::ui::Labelled;
 use crate::{i18n::t, style::*};
 
 /// What the script's messages start with, among a page's messages.
@@ -239,7 +240,7 @@ impl BrowserWindow {
                 cx,
                 move |this, _, cx| this.toggle_tab_muted(id, cx),
             )
-            .aria_label(if muted {
+            .labelled(if muted {
                 t("取消静音标签页", "Unmute Tab")
             } else {
                 t("静音标签页", "Mute Tab")
@@ -295,7 +296,7 @@ impl BrowserWindow {
                         cx,
                         move |this, _, cx| this.toggle_playback(id, cx),
                     )
-                    .aria_label(if playing {
+                    .labelled(if playing {
                         t("暂停", "Pause")
                     } else {
                         t("播放", "Play")
@@ -309,7 +310,7 @@ impl BrowserWindow {
                         cx,
                         move |this, window, cx| this.activate(id, window, cx),
                     )
-                    .aria_label(t("显示标签页", "Show Tab")),
+                    .labelled(t("显示标签页", "Show Tab")),
                 )
                 .into_any_element(),
         )

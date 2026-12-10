@@ -765,14 +765,13 @@ impl Render for LittleWindow {
             .items_center()
             .justify_center()
             .gap(px(6.))
-            .child(icon(
-                if url.starts_with("https:") {
-                    "lock"
-                } else {
-                    "world"
-                },
-                rgba(colors().text_dim),
-            ))
+            .child({
+                // What the page's certificate and content say, not just its
+                // scheme: an https page with a bad certificate gets no lock.
+                let security = self.webview.read(cx).page_security();
+                let (mark, tint) = super::site_info::connection_mark(&url, security.as_ref());
+                icon(mark, rgba(tint))
+            })
             .child(
                 div()
                     .min_w_0()

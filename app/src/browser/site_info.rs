@@ -142,6 +142,29 @@ fn connection(url: &str, security: Option<&PageSecurity>) -> Connection {
     }
 }
 
+impl Connection {
+    /// Whatever is typed into this page can be read or tampered with on
+    /// the way: shown in the danger color, not the quiet gray of the rest.
+    fn is_not_secure(self) -> bool {
+        self == NOT_ENCRYPTED || self == BAD_CERTIFICATE
+    }
+
+    fn tint(self) -> u32 {
+        if self.is_not_secure() {
+            colors().danger
+        } else {
+            colors().text_dim
+        }
+    }
+}
+
+/// The icon and its color that sum up `url`'s connection, for chrome that
+/// has room for no more than that (a little window's address).
+pub(super) fn connection_mark(url: &str, security: Option<&PageSecurity>) -> (&'static str, u32) {
+    let connection = connection(url, security);
+    (connection.icon, connection.tint())
+}
+
 /// A date as "12 Mar 2027", from seconds since the Unix epoch. In UTC, which
 /// is what a certificate's dates are in.
 fn format_date(seconds: i64) -> String {
@@ -401,7 +424,10 @@ impl Render for SiteInfo {
                         .gap_2()
                         .mt_1()
                         .text_sm()
-                        .child(icon(self.connection.icon, rgba(colors().text_dim)))
+                        .when(self.connection.is_not_secure(), |row| {
+                            row.text_color(rgba(colors().danger))
+                        })
+                        .child(icon(self.connection.icon, rgba(self.connection.tint())))
                         .child(self.connection.title()),
                 )
                 .child(
@@ -496,7 +522,8 @@ impl BrowserWindow {
         let security = self
             .active_webview()
             .and_then(|page| page.read(cx).page_security());
-        let is_insecure = connection(url_str, security.as_ref()).icon == "alert-triangle";
+        let page_connection = connection(url_str, security.as_ref());
+        let is_insecure = page_connection.icon == "alert-triangle";
         let is_web = is_web_url(url_str);
         if !is_insecure && !is_web {
             return None;
@@ -514,7 +541,7 @@ impl BrowserWindow {
                 "alert-triangle",
                 crate::i18n::t("连接不安全", "Connection Not Secure"),
                 if enabled {
-                    rgba(colors().text_dim)
+                    rgba(page_connection.tint())
                 } else {
                     rgba(colors().text_faint)
                 },

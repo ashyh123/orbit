@@ -48,14 +48,14 @@ pub const DARK: Palette = Palette {
     glass_active: 0x3a3a3aff,
     glass_over_page: 0x1f1f1ff5,
     menu: 0x262626ff,
-    stroke: 0x2e2e2eff,
+    stroke: 0x383838ff,
     highlight: 0xffffff0d,
     shadow: 0x00000066,
     raised_shadow: 0x00000024,
     floating_shadow: 0x00000078,
     text: 0xe8eaedff,
     text_dim: 0x9aa0a6ff,
-    text_faint: 0x6e7378ff,
+    text_faint: 0x8a9096ff,
     accent: 0x7b9cffff,
     on_accent: 0x171717ff,
     selection: 0x7b9cff38,
@@ -77,10 +77,10 @@ pub const LIGHT: Palette = Palette {
     floating_shadow: 0x00000030,
     text: 0x18191cff,
     text_dim: 0x5f6368ff,
-    text_faint: 0x8b919aff,
-    accent: 0x3b82f6ff,
+    text_faint: 0x6b7280ff,
+    accent: 0x2563ebff,
     on_accent: 0xffffffff,
-    selection: 0x3b82f628,
+    selection: 0x2563eb28,
     danger: 0xd43c3cff,
 };
 
@@ -419,6 +419,13 @@ pub fn icon(name: &str, color: impl Into<Hsla>) -> impl IntoElement {
 /// The thin bright line along the top edge that makes a pane read as glass.
 pub fn edge_highlight() -> BoxShadow {
     BoxShadow::new(px(0.), px(1.), rgba(colors().highlight).into()).inset()
+}
+
+/// The ring a control wears while it holds keyboard focus: a 2px accent
+/// halo outside its edge, so it reads on any ground. Pair it with
+/// `focus_visible`, which only shows it when focus came from the keyboard.
+pub fn focus_ring() -> Vec<BoxShadow> {
+    vec![BoxShadow::new(px(0.), px(0.), rgba(colors().accent).into()).spread_radius(px(2.))]
 }
 
 /// A raised glass surface: translucent fill, hairline border, lit top edge.

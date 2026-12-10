@@ -607,7 +607,7 @@ impl BrowserWindow {
             "unresponsive-wait",
             id,
             crate::i18n::t("等待", "Wait"),
-            false,
+            true,
         )
         .on_click(
             cx.listener(move |this, _, _, cx| this.answer_page(tab, id, PageAnswer::Wait, cx)),
@@ -618,7 +618,7 @@ impl BrowserWindow {
                 "unresponsive-end",
                 id,
                 crate::i18n::t("结束进程", "End Process"),
-                true,
+                false,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.answer_page(tab, id, PageAnswer::EndProcess, cx)
@@ -632,7 +632,9 @@ impl BrowserWindow {
                 crate::i18n::t("此页面没有响应", "This page isn't responding"),
                 None,
             ),
-            vec![wait, end],
+            // Waiting loses nothing, so it is the lit answer, on the right
+            // where macOS puts the default; ending the page loses its state.
+            vec![end, wait],
         )
     }
 

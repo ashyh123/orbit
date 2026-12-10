@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, rgba, size, Animation, AnimationExt, AnyElement, App, Bounds, Context,
-    FontWeight, MouseButton, Role, Subscription, Task, WeakEntity, Window,
+    FontWeight, MouseButton, Role, SharedString, Subscription, Task, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
@@ -16,6 +16,7 @@ use super::{
 use crate::{
     i18n::t,
     style::is_dark,
+    ui::Labelled,
     window_chrome::{
         capture_parent_window, configure_liquid_glass_island, detach_floating_island,
         sync_floating_island, ParentWindowRef,
@@ -27,6 +28,9 @@ pub(super) const ISLAND_CORNER_RADIUS: f64 = 21.0;
 pub(super) const ISLAND_TOP_OFFSET: f64 = 12.0;
 const ISLAND_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const NUDGE_DURATION: Duration = Duration::from_millis(380);
+/// Extra width the island takes when it shows the agent's line, so a short
+/// reason ("Please sign in") reads whole instead of cut to a word.
+const ISLAND_DOING_EXTRA_WIDTH: f64 = 96.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AgentIslandMode {
@@ -61,6 +65,21 @@ impl AgentIslandMode {
             Self::TakenOver => t("已接管", "Taken Over"),
             Self::NeedsUser => t("需要你操作", "Your Turn"),
             Self::Finished => t("已完成", "Done"),
+        }
+    }
+
+    /// Whether the agent's own line (what it is doing, or why it needs the
+    /// person) belongs under the title. A manual take-over's line is stale.
+    pub(super) const fn shows_doing(self) -> bool {
+        matches!(self, Self::Working | Self::NeedsUser)
+    }
+
+    /// The island's width, with room for the agent's line when it has one.
+    pub(super) fn width_for(self, doing: &str) -> f64 {
+        if self.shows_doing() && !doing.trim().is_empty() {
+            self.width() + ISLAND_DOING_EXTRA_WIDTH
+        } else {
+            self.width()
         }
     }
 
@@ -213,10 +232,13 @@ impl AgentIslandWindow {
         true
     }
 
-    fn current_mode(&self, cx: &gpui::App) -> Option<AgentIslandMode> {
+    fn current_mode(&self, cx: &gpui::App) -> Option<(AgentIslandMode, SharedString)> {
         let browser = self.browser.upgrade()?;
         let agent = browser.read(cx).active_space_agent()?;
-        Some(AgentIslandMode::from_state(agent.state, agent.needs_user))
+        Some((
+            AgentIslandMode::from_state(agent.state, agent.needs_user),
+            agent.doing().clone(),
+        ))
     }
 }
 
@@ -228,7 +250,11 @@ impl gpui::Render for AgentIslandWindow {
         let dark = is_dark();
         self.ensure_glass_configured(window, dark);
 
-        let mode = self.current_mode(cx).unwrap_or(AgentIslandMode::Working);
+        let (mode, doing) = self
+            .current_mode(cx)
+            .unwrap_or((AgentIslandMode::Working, SharedString::default()));
+        let doing = Some(SharedString::from(doing.trim().to_string()))
+            .filter(|doing| mode.shows_doing() && !doing.is_empty());
         let nudging = self.is_nudging();
 
         let text_color = if dark { 0xF8FAFCFF } else { 0x0F172AF0 };
@@ -364,11 +390,29 @@ impl gpui::Render for AgentIslandWindow {
                     .child(leading)
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgba(text_color))
-                            .child(mode.title()),
+                            .id("agent-island-text")
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(if doing.is_some() { 12. } else { 13. }))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(text_color))
+                                    .child(mode.title()),
+                            )
+                            .when_some(doing, |text, doing| {
+                                text.labelled(doing.clone()).child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .line_height(px(13.))
+                                        .text_color(rgba(muted_color))
+                                        .child(doing),
+                                )
+                            }),
                     ),
             )
             .child(action_btn)
@@ -408,11 +452,12 @@ impl BrowserWindow {
             return;
         };
 
-        let mode = self
-            .active_space_agent()
-            .map(|agent| AgentIslandMode::from_state(agent.state, agent.needs_user));
+        let mode = self.active_space_agent().map(|agent| {
+            let mode = AgentIslandMode::from_state(agent.state, agent.needs_user);
+            (mode, mode.width_for(agent.doing()))
+        });
 
-        let Some(mode) = mode else {
+        let Some((_, island_width)) = mode else {
             if let Some(island) = self.agent_island {
                 let area = self.page_area();
                 let _ = island.update(cx, |island, island_window, cx| {
@@ -442,7 +487,7 @@ impl BrowserWindow {
                     island_window,
                     &parent_ref,
                     area,
-                    mode.width(),
+                    island_width,
                     ISLAND_HEIGHT,
                     ISLAND_TOP_OFFSET,
                     true,
@@ -463,7 +508,7 @@ impl BrowserWindow {
         let display = window.display(cx);
         let initial_bounds = Bounds {
             origin: gpui::point(px(0.), px(0.)),
-            size: size(px(mode.width() as f32), px(ISLAND_HEIGHT as f32)),
+            size: size(px(island_width as f32), px(ISLAND_HEIGHT as f32)),
         };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(initial_bounds)),

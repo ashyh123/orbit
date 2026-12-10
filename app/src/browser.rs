@@ -32,6 +32,7 @@ use gpui::{
 };
 use gpui_cef::{CrashKind, EditCommand, Webview, WebviewOptions, Zoom};
 
+use crate::ui::Labelled;
 use crate::{
     actions::*,
     command_bar::{CommandBar, CommandBarEvent, TabEntry},
@@ -3765,6 +3766,7 @@ impl BrowserWindow {
         let base = div()
             .id(id.into())
             .role(Role::Button)
+            .focus_visible(|s| s.shadow(crate::style::focus_ring()))
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -3853,7 +3855,7 @@ impl BrowserWindow {
             cx,
             |this, _, cx| this.toggle_sidebar(cx),
         )
-        .aria_label(if self.show_sidebar {
+        .labelled(if self.show_sidebar {
             t("隐藏边栏", "Hide Sidebar")
         } else {
             t("显示边栏", "Show Sidebar")
@@ -3878,7 +3880,7 @@ impl BrowserWindow {
                 self.icon_button("back", "arrow-left", can_go_back, cx, |this, _, cx| {
                     this.navigate_page(cx, |page| page.go_back())
                 })
-                .aria_label(t("后退", "Back")),
+                .labelled(t("后退", "Back")),
             )
             .child(
                 self.icon_button(
@@ -3888,7 +3890,7 @@ impl BrowserWindow {
                     cx,
                     |this, _, cx| this.navigate_page(cx, |page| page.go_forward()),
                 )
-                .aria_label(t("前进", "Forward")),
+                .labelled(t("前进", "Forward")),
             )
             .child(self.render_reload_button(has_page, cx))
     }
@@ -3902,14 +3904,24 @@ impl BrowserWindow {
         } else {
             colors().text_faint
         };
+        // While the page loads a press stops it, so the button says so: an x
+        // and "Stop", where the arrow would promise a reload it won't do.
+        let loading = has_page
+            && self
+                .active_webview()
+                .is_some_and(|page| page.read(cx).is_loading());
         let arrow = gpui::svg()
-            .path("icons/arrow-clockwise.svg")
+            .path(if loading {
+                "icons/x.svg"
+            } else {
+                "icons/arrow-clockwise.svg"
+            })
             .size(px(16.))
             .flex_shrink_0()
             .text_color(rgba(color));
         let nudged = self
             .reload_pressed
-            .filter(|(at, _)| at.elapsed() < RELOAD_NUDGE);
+            .filter(|(at, _)| !loading && at.elapsed() < RELOAD_NUDGE);
         let arrow = match nudged {
             // Each press its own, so one straight after another starts over.
             Some((_, press)) => arrow
@@ -3927,7 +3939,12 @@ impl BrowserWindow {
         let button = div()
             .id("reload")
             .role(Role::Button)
-            .aria_label(t("重新加载", "Reload"))
+            .labelled(if loading {
+                t("停止", "Stop")
+            } else {
+                t("重新加载", "Reload")
+            })
+            .focus_visible(|s| s.shadow(crate::style::focus_ring()))
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -4506,36 +4523,39 @@ impl BrowserWindow {
             .children(self.render_crash_mark(tab, cx))
             .children(self.render_unread_badge(tab, cx))
             .children(self.render_audio_button(tab, cx))
-            .when(!tab.pinned, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .invisible()
-                        .group_hover(group, |style| style.visible())
-                        .when(can_split, |buttons| {
-                            buttons.child(
-                                self.tab_button(
-                                    ElementId::NamedInteger("split-tab".into(), id),
-                                    "layout-columns",
-                                    cx,
-                                    move |this, window, cx| this.add_to_split(id, window, cx),
+            // Like a pinned tab's, these take no room until the pointer is
+            // on the row, so a title is not cut short by buttons it can't see.
+            .when(
+                !tab.pinned && self.hovered_tab == Some(id) && self.dragging_tab.is_none(),
+                |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .when(can_split, |buttons| {
+                                buttons.child(
+                                    self.tab_button(
+                                        ElementId::NamedInteger("split-tab".into(), id),
+                                        "layout-columns",
+                                        cx,
+                                        move |this, window, cx| this.add_to_split(id, window, cx),
+                                    )
+                                    .labelled(t("添加到分屏视图", "Add to Split View")),
                                 )
-                                .aria_label(t("添加到分屏视图", "Add to Split View")),
-                            )
-                        })
-                        .child(
-                            self.tab_button(
-                                ElementId::NamedInteger("close-tab".into(), id),
-                                "x",
-                                cx,
-                                move |this, window, cx| this.close_tab(id, window, cx),
-                            )
-                            .aria_label(t("关闭标签页", "Close Tab")),
-                        ),
-                )
-            })
+                            })
+                            .child(
+                                self.tab_button(
+                                    ElementId::NamedInteger("close-tab".into(), id),
+                                    "x",
+                                    cx,
+                                    move |this, window, cx| this.close_tab(id, window, cx),
+                                )
+                                .labelled(t("关闭标签页", "Close Tab")),
+                            ),
+                    )
+                },
+            )
             // Two buttons would cut long titles short, so they take no room
             // until they show. `group_hover` can't do that: it is not applied
             // during layout.
@@ -4565,7 +4585,7 @@ impl BrowserWindow {
                                         cx,
                                         move |this, window, cx| this.add_to_split(id, window, cx),
                                     )
-                                    .aria_label(t("添加到分屏视图", "Add to Split View")),
+                                    .labelled(t("添加到分屏视图", "Add to Split View")),
                                 )
                             })
                             .when(loaded, |buttons| {
@@ -4576,7 +4596,7 @@ impl BrowserWindow {
                                         cx,
                                         move |this, window, cx| this.close_tab(id, window, cx),
                                     )
-                                    .aria_label(t("休眠标签页", "Unload Tab")),
+                                    .labelled(t("休眠标签页", "Unload Tab")),
                                 )
                             })
                             .child(
@@ -4586,7 +4606,7 @@ impl BrowserWindow {
                                     cx,
                                     move |this, window, cx| this.remove_tab(id, window, cx),
                                 )
-                                .aria_label(t("取消固定", "Remove Pin")),
+                                .labelled(t("取消固定", "Remove Pin")),
                             ),
                     )
                 },
@@ -5917,19 +5937,19 @@ impl BrowserWindow {
                     cx,
                     |this, _, cx| this.find_step(false, cx),
                 )
-                .aria_label(t("上一个匹配项", "Previous Match")),
+                .labelled(t("上一个匹配项", "Previous Match")),
             )
             .child(
                 self.icon_button("find-next", "arrow-right", has_text, cx, |this, _, cx| {
                     this.find_step(true, cx)
                 })
-                .aria_label(t("下一个匹配项", "Next Match")),
+                .labelled(t("下一个匹配项", "Next Match")),
             )
             .child(
                 self.icon_button("find-close", "x", true, cx, |this, window, cx| {
                     this.close_find(window, cx)
                 })
-                .aria_label(t("关闭查找", "Close Find")),
+                .labelled(t("关闭查找", "Close Find")),
             )
     }
 

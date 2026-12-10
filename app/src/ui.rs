@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::{
     downloads::Item as DownloadItem,
-    style::{colors, icon, pill_active_bg, ring_active},
+    style::{colors, focus_ring, icon, pill_active_bg, ring_active},
 };
 
 /// A centered flex container (`flex().items_center().justify_center()`).
@@ -32,6 +32,43 @@ pub fn status_dot(size_px: f32, color: u32) -> Div {
         .bg(rgba(color))
 }
 
+/// A small label that names a control under the pointer: what an
+/// icon-only button does, since its picture alone may not say.
+pub struct Tooltip {
+    text: SharedString,
+}
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        crate::style::menu_surface()
+            .rounded(px(7.))
+            .px(px(8.))
+            .py(px(4.))
+            .text_xs()
+            .child(self.text.clone())
+    }
+}
+
+/// A tooltip builder for `.tooltip(..)` that shows `text`.
+pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    let text = text.into();
+    move |_, cx| {
+        let text = text.clone();
+        cx.new(|_| Tooltip { text }).into()
+    }
+}
+
+/// Names an icon-only control twice from one string: for VoiceOver
+/// (`aria_label`) and for the pointer (a tooltip).
+pub trait Labelled: StatefulInteractiveElement + Sized {
+    fn labelled(self, label: impl Into<SharedString>) -> Self {
+        let label = label.into();
+        self.aria_label(label.clone()).tooltip(tooltip(label))
+    }
+}
+
+impl<E: StatefulInteractiveElement> Labelled for E {}
+
 /// A square icon button with hover/active glass states when `enabled`.
 pub fn icon_btn(
     id: impl Into<ElementId>,
@@ -43,7 +80,8 @@ pub fn icon_btn(
     let base = div()
         .id(id.into())
         .role(Role::Button)
-        .aria_label(label)
+        .labelled(label)
+        .focus_visible(|s| s.shadow(focus_ring()))
         .size(px(size_px))
         .rounded(px(radius_px))
         .flex()
@@ -70,6 +108,7 @@ pub fn chip_btn(
         .id(id)
         .role(Role::Button)
         .aria_label(label)
+        .focus_visible(|s| s.shadow(focus_ring()))
         .h(px(26.))
         .px(px(8.))
         .rounded(px(7.))

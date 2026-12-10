@@ -7,6 +7,7 @@ use gpui_cef::{DownloadAction, DownloadState};
 
 use super::BrowserWindow;
 use crate::downloads::{Downloads, Item, Notice};
+use crate::ui::Labelled;
 
 impl BrowserWindow {
     /// Keeps this window's sidebar up to date. Only the window in front says
@@ -44,7 +45,7 @@ impl BrowserWindow {
                 self.icon_button(id("pause"), name, true, cx, move |this, _, cx| {
                     this.control_download(key, action, cx)
                 })
-                .aria_label(if paused {
+                .labelled(if paused {
                     crate::i18n::t("继续下载", "Resume Download")
                 } else {
                     crate::i18n::t("暂停下载", "Pause Download")
@@ -52,14 +53,14 @@ impl BrowserWindow {
                 self.icon_button(id("cancel"), "x", true, cx, move |this, _, cx| {
                     this.control_download(key, DownloadAction::Cancel, cx)
                 })
-                .aria_label(crate::i18n::t("取消下载", "Cancel Download")),
+                .labelled(crate::i18n::t("取消下载", "Cancel Download")),
             ]
         } else {
             vec![self
                 .icon_button(id("reveal"), "folder", true, cx, move |_, _, cx| {
                     Downloads::global(cx).read(cx).reveal(key, cx)
                 })
-                .aria_label(crate::i18n::t("在访达中显示", "Show in Finder"))]
+                .labelled(crate::i18n::t("在访达中显示", "Show in Finder"))]
         };
         crate::ui::render_download_row(
             id("row"),
