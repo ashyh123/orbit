@@ -18,8 +18,8 @@
 | [BUG-010](#bug-010) | 已修复 | [P1 逻辑/内存] `idle.rs` 归档与冻结竞态/30s 抖动、`Level::Warning` 误杀音频及标签关闭清理遗漏 | `app/src/browser/idle.rs`, `app/src/browser.rs`, `app/src/downloads.rs` | 2026-12-10 |
 | [BUG-011](#bug-011) | 已修复 | [P1 逻辑] 分屏多窗格跨 Space 污染、关闭活动窗格白屏与 `Cmd+9`/拖拽/全屏/Little 窗口状态机缺陷 | `app/src/browser/{split,tabdrag,fullscreen,little,session,links}.rs`, `app/src/browser.rs` | 2026-12-10 |
 | [BUG-012](#bug-012) | 已修复 | [P1 逻辑/安全] WAL Cookie 库只读导入失败、导入并发下标越界/死锁、Profile 切换漏迁 Favorites 与 `CloneSpace` 误删在用目录 | `app/src/browser_import/{cookies,history,firefox}.rs`, `app/src/browser/{import,profiles,agent}.rs`, `app/src/sync.rs` | 2026-12-10 |
-| [BUG-013](#bug-013) | 待修复 | [P1 并发/逻辑] Agent `FastRouter` 绕过暂停/线程池饿死/路由错乱、持久任务泄漏与 `Page::attach_with_ffi` 线程泄漏 | `app/src/agent/{fast_router,tools,page,server,mod,snapshot,pinned_context}.rs`, `app/src/browser/agent.rs`, `app/src/page_scripts/agent_renderer.js` | 2026-12-10 |
-| [BUG-014](#bug-014) | 待修复 | [P1 逻辑/并发] `sedna` CLI/MCP 取消与断连竞态、QuickJS 转换器语法错误、`sedna record` 失效与 `wait.conditions` 契约漂移 | `crates/orbit-agent/src/{mcp,client,tools,protocol,bin/orbit}.rs`, `crates/orbit-agent/src/script/{transform,sdk.js,runtime,session_host}.rs` | 2026-12-10 |
+| [BUG-013](#bug-013) | 已修复 | [P1 并发/逻辑] Agent `FastRouter` 绕过暂停/线程池饿死/路由错乱、持久任务泄漏与 `Page::attach_with_ffi` 线程泄漏 | `app/src/agent/{fast_router,tools,page,server,mod,snapshot,pinned_context}.rs`, `app/src/browser/agent.rs`, `app/src/page_scripts/agent_renderer.js` | 2026-12-10 |
+| [BUG-014](#bug-014) | 已修复 | [P1 逻辑/并发] `sedna` CLI/MCP 取消与断连竞态、QuickJS 转换器语法错误、`sedna record` 失效与 `wait.conditions` 契约漂移 | `crates/orbit-agent/src/{mcp,client,tools,protocol,bin/orbit}.rs`, `crates/orbit-agent/src/script/{transform,sdk.js,runtime,session_host}.rs` | 2026-12-10 |
 | [BUG-015](#bug-015) | 已修复 | [P1 逻辑/UI] 扩展 Hub 死窗口锁死安装、弹窗误关与跨 Profile 侧边栏残留、`shim.js` 破坏 `lastError` 及更新检查无超时 | `app/src/browser/extensions.rs`, `app/src/browser/extensions/{windows,menus,updates}.rs`, `app/src/extensions/{shim,host}.js` | 2026-12-10 |
 | [BUG-016](#bug-016) | 待修复 | [P1 UI/UX] GPUI 主界面交互与视觉缺陷（Emoji 框失焦、浅色 `Graphite` 光标不可见、Hub 状态点偏色、`TextInput` 无横向滚动、`TRACKED_PARENTS` 丢悬停与 `SiteInfo` 错位） | `app/src/browser/{space_dialog,hub,site_info,rename}.rs`, `app/src/{style,command_bar,text_input,ui}.rs`, `crates/gpui-cef/src/platform/cef/native.rs` | 2026-12-10 |
 | [BUG-017](#bug-017) | 待修复 | [P2 UI/UX] 内置网页与悬浮层缺陷（`welcome` 缺样式与切语言覆写、`SettingsWindow` 越界/不刷新、`AgentPip` 遮挡与串帧、`hint_mode` 盲区与偏移） | `app/src/extensions/{welcome.html,welcome.css,welcome.js,settings.js}`, `app/src/browser/{settings_window,agent_pip}.rs`, `app/src/page_scripts/hint_mode.js` | 2026-12-10 |
@@ -211,45 +211,22 @@
 <a id="bug-013"></a>
 ## BUG-013：Agent `FastRouter` 绕过暂停/线程池饿死/路由错乱、持久任务泄漏与 `Page::attach_with_ffi` 线程泄漏
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `app/src/agent/{fast_router,tools,page,server,mod,snapshot,pinned_context}.rs`、`app/src/browser/agent.rs`、`app/src/page_scripts/agent_renderer.js`
-
-### 现象与复现线索
-- 用户按 `Esc`/点击接管或 Hub 暂停 Agent 后，`eval`/`snapshot`/`wait` 等热路径仍可继续在后台执行甚至修改页面；4 个并发长 `wait`/`eval` 即可饿死全局热路径线程池并卡死所有会话。
-- 切换 Space 或传显式 `tab` 参数后，无 `tab` 热路径调用会错打到旧 Space 暂存标签或非活动标签；并发首次 attach 同标签会泄漏重复 `devtools-events-*` 线程；持久任务认领/新建不释放旧工作区导致用户 Space 永久锁定。
-- `agent_renderer.js` 在长页面持续积累死 `WeakRef`，且一次提取后全文档 `MutationObserver` 永不拆卸。
-
-### 根因与代码原理
-1. **`fast_router.rs:34, 134-155, 325-331, 447-456` & `browser/agent.rs:2024-2165`**：`agent_stop`/`toggle_agent_pause`/`hand_off` 未同步更新 `FastConn::paused`；全应用共享 4 个 `agent-fast-*` 线程，且 `Page::eval`（`page.rs:3640-3656`）不检查 `cancel_flag()`。
-2. **`tools.rs:1605-1736, 2115-2121, 2419-2430` & `server.rs:201-214`**：`page_of` 对显式 `tab` 也覆盖 `active_tab`；`agent_enters` 切空间未刷新 `fast_router`；热路径越过队列中在途慢路径变更抢跑。
-3. **`tools.rs:1888-1968, 6359-6540` & `mod.rs:721-746`**：`task_create`/`task_claim` 未调 `detach_current_workspace`，且 UI 关闭已分离任务 Space 时 `connection == 0` 无法清理 `Agents::tasks`。
-4. **`page.rs:1087-1186` & `snapshot.rs:812-846` & `pinned_context.rs:367-404` & `agent_renderer.js:279-356`**：`Page::attach_with_ffi` 释放锁后才插入 `SESSIONS` 导致 TOCTOU 重复起线程；`batch(then_snapshot: true)` 丢失 `frame_id` 且忽略子 iframe；`pinned_context` 将错误文案写入缓存；`agent_renderer.js` 无 teardown。
-
-### 修复方案
-1. 接管/暂停/`hand_off` 同步调用 `FastRouter::set_paused`；将长 `wait` 移出 4 线程池或池满回退 `background_executor`，让 `Page::eval` 响应 `cancel_flag()`；增加 `slow_pending` 屏障保证流水线顺序。
-2. 仅无显式 `tab` 时更新 `fast_router.active_tab`，切空间刷新状态；`task_create`/`task_claim` 先分离旧工作区并按 `space_id` 清理 `Agents::tasks`。
-3. 为 `Page::attach_with_ffi` 加单飞锁；修复 `batch`/iframe `frame_id` 与错误缓存；为 `agent_renderer.js` 增加 `FinalizationRegistry` 清扫与 detach/`pagehide` 拆卸。
+- **状态**：`已修复`（`c1a3254`）；修复日期 2026-12-10；涉及 `app/src/agent/{fast_router,tools,page,server,mod,snapshot,pinned_context}.rs`、`app/src/browser/agent.rs`、`app/src/page_scripts/agent_renderer.js`
+- **根因**：`agent_stop`/`toggle_agent_pause`/`hand_off` 未同步更新 `FastConn::paused`；全应用共享 4 个 `agent-fast-*` 线程且 `Page::eval` 不检查取消标记；`page_of` 对显式 `tab` 覆盖 `active_tab`、`agent_enters` 切空间未刷新 `fast_router`、热路径抢跑在途慢路径；`task_create`/`task_claim` 未先分离旧工作区且 UI 关闭分离任务 Space（`connection == 0`）未清理 `Agents::tasks`；`Page::attach_with_ffi` 存在 TOCTOU 重复起线程、`batch`/iframe 丢失 `frame_id` 或发射幻影 ref、`pinned_context` 缓存错误文案、`agent_renderer.js` 缺少 `WeakRef` 清扫与观察器拆卸。
+- **修复**：同步 `set_agent_paused` 并为 `FastRouter` 增加 `busy_workers` 池满回退与 per-connection `slow_pending` RAII 屏障；修复 `start_connection` 失败清理、`on_agent_space_closed` 按 `space_id` 清理 `Tasks`、`agent_enters`/`attach_space_for_connection` 重置、`detach_current_workspace` 与 `page_of` 显式标签守卫；引入 `Page::attach_with_ffi` 单飞锁、`eval_cancellable`、`run_renderer_tx_with_frame`、`screenshot_with_session`、iframe 预算/密钥字段检查、`pinned_context` 非错误缓存与 `agent_renderer.js` `FinalizationRegistry` + `pagehide`/detach teardown。
+- **验证**：`just fmt-check && just clippy && just test` + `just bundle && just smoke`（23 ok）+ `just verify --leak`（12 ok，RSS `1259.6 MB -> 1259.6 MB`，delta `-0.1 MB`）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
 <a id="bug-014"></a>
 ## BUG-014：`sedna` CLI/MCP 取消与断连竞态、QuickJS 转换器语法错误、`sedna record` 失效与 `wait.conditions` 契约漂移
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `crates/orbit-agent/src/{mcp,client,tools,protocol,record,bin/orbit}.rs`、`crates/orbit-agent/src/script/{transform,sdk.js,sdk.d.ts,runtime,session_host}.rs`、`crates/orbit-agent/assets/SKILL.md`
-
-### 现象与复现线索
-- `sedna mcp` 下刚发出的 `tools/call` 若立刻收到 `notifications/cancelled`，取消通知可能被静默丢弃；连接异常断开时无超时调用可能永久挂起。
-- `sedna record <name>`（不带 `--url`）在全新连接上总是找不到活动标签；`tools.rs` 文档描述 `wait.conditions` 使用 `for`，而服务端实际要求 `kind` 并直接拒绝 `for`。
-- QuickJS 转换器遇带行尾注释的 `1 + 2 // note\n;` 报 `SyntaxError`；`function f() {}` 重写缺分号导致后续 `[1,2]` 触发 ASI 报错。
-
-### 根因与代码原理
-1. **`mcp.rs:141-196, 324-340` & `client.rs:97-128, 275-308, 354-412`**：`in_flight.insert` 延迟到工作线程内执行；`client.rs` 的 `open` 与 `waiting` 分锁导致断连漏唤醒；`should_auto_launch` 误将 `ORBIT_DEV_AGENT_SOCKET` 当作默认路径触发 `/usr/bin/open` 僵尸子进程。
-2. **`transform.rs:854-912, 1059-1078`**：auto-return 在行注释末尾直接拼 `);`；`rewrite_fn_decl` 缺分号且破坏函数提升；`extract_object_prop_binding` 误匹配默认值三元表达式中的 `:`。
-3. **`tools.rs:589-593`、`sdk.js:407, 657-661`、`bin/orbit.rs:703-720, 1330-1429`、`SKILL.md`**：`wait.conditions` 契约与 `app/src/agent/tools.rs:4044` 漂移；`record` 未调 `take_over` 且读 `active` 而非 `showing`；`sedna run` 丢弃 `out.image`；多处提示仍写旧名 `orbit`。
-
-### 修复方案
-1. `mcp.rs` 在 `receive()` 同步插入 `in_flight`；`client.rs` 将 `open` 纳入 `waiting` 互斥锁并修复 `should_auto_launch` 与 `open` 子进程回收。
-2. 修复 `transform.rs` 行注释换行、函数声明分号/提升与默认值 `:` 扫描。
-3. 对齐 `wait.conditions` / `sdk.d.ts` / `SKILL.md` 契约，修复 `sedna record`（调用 `take_over` + 读取 `showing`）与 `sedna run` 图像输出，统一 CLI 文案为 `sedna`。
+- **状态**：`已修复`（`c1a3254`）；修复日期 2026-12-10；涉及 `crates/orbit-agent/src/{mcp,client,tools,protocol,record,doctor,bin/orbit}.rs`、`crates/orbit-agent/src/script/{transform,sdk.js,sdk.d.ts,runtime,session_host}.rs`、`crates/orbit-agent/assets/SKILL.md`
+- **根因**：`mcp.rs` 延迟注册 `in_flight` 导致即时 `notifications/cancelled` 竞态丢弃、持锁跨 `Client::connect` 且无 `id` 非法请求缺少 `-32600` 响应；`client.rs` 的 `open`/`waiting` 分锁致断连漏唤醒且 `should_auto_launch` 受 `ORBIT_DEV_AGENT_SOCKET` 污染、`/usr/bin/open` 产生僵尸子进程；`transform.rs` auto-return 注释末尾缺换行、`rewrite_fn_decl` 缺分号且破坏提升、`extract_object_prop_binding` 误匹配三元 `:`；`runtime.rs` 缺原子中断标记、NUL 守卫、`_pending` 清理、未捕获 Promise 跟踪与空闲 TTL 重启；`session_host.rs` 先释放 `flock` 后写 `.meta`；`wait.conditions`、`sdk.js`、`sedna record`（未调 `take_over` 且读 `active`）、`sedna run` 丢弃 `out.image` 与提示文案漂移。
+- **修复**：`mcp.rs` 同步注册 `in_flight`、解锁连接、`subscribe: false` 与 `-32600`/`id: null`；`client.rs` 合并 `WaitingState` 锁与 `AUTO_LAUNCH_LOCK`、基于 `default_profile_dir()` 判定自动拉起、`/usr/bin/open` `Stdio::null()` + `.status()` 回收并探测 `cli.sock`；`cli.rs` 将 `resolve_cli_choice` 移出主线程；修复 `transform.rs`、`runtime.rs`、`session_host.rs` 并对齐 `wait.conditions`（`kind`）、`sdk.js`/`sdk.d.ts`、`sedna record`/`run` 图像输出及 `SKILL.md`。
+- **验证**：`just fmt-check && just clippy && just test`（含 `transform`/`runtime`/`mcp`/`client`/`protocol`/`docs_tools`/`cli_dx` 单测）+ `just smoke`（23 ok）+ `just verify --leak`（12 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
