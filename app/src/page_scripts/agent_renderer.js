@@ -783,7 +783,16 @@
     // 7. Name from content (skip for form inputs / selects whose textContent is all options)
     if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && getTextContent) {
       try {
-        const text = nameFromContent(el);
+        let text;
+        if (call(setHas, OWN_TEXT_NAME_ROLES, role)) {
+          text = ownTextName(el);
+        } else if (call(setHas, WRAPPER_TEXT_ROLES, role)) {
+          // A paragraph or list item that only wraps a link or button would
+          // say the same words twice; prose with an inline link keeps it all.
+          text = ownTextName(el) ? nameFromContent(el) : '';
+        } else {
+          text = nameFromContent(el);
+        }
         if (text) return truncate(text, MAX_NAME_LEN);
       } catch (_) {}
     }
@@ -804,6 +813,21 @@
   // the aria-label of labelled descendants, skipping aria-hidden / hidden
   // subtrees. Falls back to the native textContent when nothing special is
   // inside, which keeps the common case as fast as before.
+  // Containers named from all their text repeat every child line under them
+  // (a card's title, body and footer, then each again). Like the browser's
+  // own accessibility tree, they get only the text no emitted descendant
+  // already shows.
+  const OWN_TEXT_NAME_ROLES = new _Set([
+    'article', 'region', 'main', 'navigation', 'banner', 'contentinfo', 'complementary',
+  ]);
+  const WRAPPER_TEXT_ROLES = new _Set(['paragraph', 'listitem']);
+
+  function ownTextName(el) {
+    const state = { out: '', budget: NAME_CONTENT_MAX_NODES, ownOnly: true };
+    appendNameFromContent(el, state);
+    return collapseWS(state.out);
+  }
+
   function nameFromContent(el) {
     let special = null;
     if (elQuerySelector && getFirstChild && getNextSibling) {
@@ -835,6 +859,12 @@
     const tag = lower(getTag(el));
     if (call(setHas, NAME_CONTENT_SKIP_TAGS, tag)) return;
     if (getAttr(el, 'aria-hidden') === 'true' || hasAttr(el, 'hidden')) return;
+    if (state.ownOnly) {
+      const role = computeRole(el, getTag(el));
+      if (role !== null && (call(setHas, INTERACTIVE_ROLES, role) || call(setHas, CONTENT_ROLES, role))) {
+        return;
+      }
+    }
     const label = collapseWS(getAttr(el, 'aria-label') || '');
     if (label) {
       state.out += ' ' + label + ' ';

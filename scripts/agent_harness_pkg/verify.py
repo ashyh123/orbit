@@ -795,6 +795,20 @@ def check_dom_edge_safety(ctx: VerifyContext) -> None:
             if token not in uni_snap or token not in uni_read:
                 raise CheckFailed(f"Unicode/emoji token {token!r} corrupted")
 
+        # A card's words appear once each: containers do not repeat their children's
+        # text, and a paragraph that only wraps a link does not repeat the link.
+        ctx.eval(
+            uni_tab,
+            "document.body.insertAdjacentHTML('beforeend', '<main><article><header><span>CardTitle</span></header>"
+            "<p>CardBody</p><p><a href=\"#c\">CardLink</a></p><footer>CardFoot</footer></article></main>"
+            "<p>Read the <a href=\"#d\">ProseLink</a> here</p>'); true",
+            "add card",
+        )
+        card_snap = ctx.ok("snapshot", {"tab": uni_tab, "interactive": False}, "snapshot card")
+        repeated = {w: card_snap.count(w) for w in ("CardTitle", "CardBody", "CardLink", "CardFoot") if card_snap.count(w) != 1}
+        if repeated or "Read the ProseLink here" not in card_snap:
+            raise CheckFailed(f"Snapshot repeats or loses card text {repeated}:\n{card_snap[-600:]}")
+
         # Open JS alert -> page-hitting calls refuse fast (<3s) and recover after dialog accept
         ctx.eval(uni_tab, "setTimeout(() => alert('QA_BLOCK'), 10); true", "schedule alert")
         _poll_until(
