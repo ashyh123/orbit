@@ -121,7 +121,7 @@
 <a id="bug-005"></a>
 ## BUG-005：UTF-8 字节切片 Panic 与 URL 权威解析（`\` 分隔符）缺陷
 
-- **状态**：`已修复`（`acedef9`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/adblock.rs`、`crates/orbit-agent/src/script/transform.rs`、`app/src/url.rs`、`app/src/extensions/access.rs`
+- **状态**：`已修复`（`acedef9`、`b98faca`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/adblock.rs`、`crates/orbit-agent/src/script/transform.rs`、`app/src/url.rs`、`app/src/extensions/access.rs`
 - **根因**：`adblock::ends_with_ignore_ascii_case` 对非 ASCII 主机做字节切片 Panic；`transform.rs` 对非字母数字多字节字符仅前进 1 字节导致下轮 `&src[start..]` 越界；`url::{display_host, host_range}` 与 `access::Address::parse` 漏掉 `\` 权威分隔符、大小写 `scheme` 及 IPv6 `[...]` 端口解析。
 - **修复**：`adblock` 改用 `as_bytes()` 比较；`transform.rs` 按 `char::is_alphanumeric()` / `ch.len_utf8()` 消费标点；`url.rs` 与 `access.rs` 统一 `['/', '?', '#', '\\']`、小写 `scheme` 与 IPv6 `[...]` 解析。
 - **验证**：`just fmt-check && just clippy && just test`（全量单测通过，含新增 UTF-8/反斜杠/IPv6 回归用例）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
@@ -132,7 +132,7 @@
 <a id="bug-006"></a>
 ## BUG-006：Web-to-Native `page_channel` `Symbol.for` 劫持与 CRX ZIP 校验绕过
 
-- **状态**：`已修复`（`acedef9`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/mod.rs`、`app/src/bin/helper.rs`、`app/src/page_scripts/*.js`、`app/src/page_channel.rs`、`app/src/browser/{page_events,share,notifications,extensions/store_page}.rs`、`app/src/extensions/{crx.rs,../extensions.rs}`
+- **状态**：`已修复`（`acedef9`、`b98faca`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/mod.rs`、`app/src/bin/helper.rs`、`app/src/page_scripts/*.js`、`app/src/page_channel.rs`、`app/src/browser/{page_events,share,notifications,extensions/store_page}.rs`、`app/src/extensions/{crx.rs,../extensions.rs}`
 - **根因**：`page_channel` 依赖可被网页篡改的 `window[Symbol.for(...)]` 并在多桥接间共用 Token；CRX `check_zip` 仅扫描尾部 `PK\x05\x06` 而未校验 `comment_len`、`cd_offset + cd_size == end` 及流式解压真实字节。
 - **修复**：将网页桥接迁至私有词法 IIFE + `CefProcessMessage("orbit.page.reply")`（`window` 零暴露，Token 在 `JSON.stringify` 外拼接）并按命名空间隔离 `PageChannels`；移除 `/usr/bin/unzip`，在 `crx.rs` 实现严格 EOCD/模式校验与 `flate2` 纯 Rust 流式解压限额及 CRC-32 校验。
 - **验证**：`just test`（含跨命名空间 Token 隔离、`is_secure`、伪造 EOCD/ZIP 炸弹/符号链接拒绝及 Deflate CRC 单测）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
@@ -143,7 +143,7 @@
 <a id="bug-007"></a>
 ## BUG-007：`Sedna.log` 泄露完整访问 URL 及 Adblock 选择器 `@import` 注入
 
-- **状态**：`已修复`（`acedef9`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/{page,adblock}.rs`、`app/src/browser/extensions/windows.rs`、`app/src/feedback.rs`
+- **状态**：`已修复`（`acedef9`、`b98faca`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/{page,adblock}.rs`、`app/src/browser/extensions/windows.rs`、`app/src/feedback.rs`
 - **根因**：`page.rs:515` 与 `extensions/windows.rs:863` 在 `INFO`/`WARN` 日志输出完整拦截 URL；`adblock::sanitize_cosmetic_selector` 未拦截 `;`/`@`/`/*`/`\` 且无自定义规则文件/URL 长度上限。
 - **修复**：将含 URL 日志降级为 `log::debug!`，并在 `feedback::log_to_send` 增加 `scheme://` 与 `USERPROFILE` 脱敏；`adblock.rs` 拒绝 `;`/`@`/`/*`/`*/`/`\` 并限制选择器长度/数量、4 MiB 自定义规则读取及 16 KiB URL 检查上限。
 - **验证**：`just test`（含 CSS 注入/规则上限/URL 脱敏单测）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
