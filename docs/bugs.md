@@ -13,9 +13,9 @@
 | [BUG-005](#bug-005) | 已修复 | [P1 安全/崩溃] UTF-8 字节切片 Panic 与 URL 权威解析（`\` 分隔符）缺陷 | `crates/gpui-cef/src/platform/cef/adblock.rs`, `crates/orbit-agent/src/script/transform.rs`, `app/src/url.rs`, `app/src/extensions/access.rs` | 2026-12-10 |
 | [BUG-006](#bug-006) | 已修复 | [P1 安全] Web-to-Native `page_channel` `Symbol.for` 劫持与 CRX ZIP 校验绕过 | `app/src/page_channel.rs`, `app/src/browser/share.rs`, `app/src/extensions/crx.rs`, `app/src/extensions.rs` | 2026-12-10 |
 | [BUG-007](#bug-007) | 已修复 | [P2 安全/隐私] `Sedna.log` 泄露完整访问 URL 及 Adblock 选择器 `@import` 注入 | `crates/gpui-cef/src/platform/cef/{page,adblock}.rs`, `app/src/browser/extensions/windows.rs`, `app/src/feedback.rs` | 2026-12-10 |
-| [BUG-008](#bug-008) | 待修复 | [P1 并发/内存] CEF 桥接并发安全缺陷（Pump 重入、IO 线程持 `Rc<PageState>`、OSR 缓冲回收撕裂与 `nsapp` 异常未恢复） | `crates/gpui-cef/src/platform/cef/{pump,page,capture,copy,nsapp,devtools_pipe,devtools_ffi,mod}.rs`, `crates/gpui-cef/src/devtools_router.rs` | 2026-12-10 |
-| [BUG-009](#bug-009) | 待修复 | [P1 内存/性能] GPU `sprite_atlas` 纹理泄漏、`AgentIsland` 主线程空转及子窗口孤儿泄漏 | `app/src/browser/{agent_pip,space_preview,agent_island,meeting,share,shared}.rs`, `app/src/browser.rs`, `app/src/window_chrome.rs` | 2026-12-10 |
-| [BUG-010](#bug-010) | 待修复 | [P1 逻辑/内存] `idle.rs` 归档与冻结竞态/30s 抖动、`Level::Warning` 误杀音频及标签关闭清理遗漏 | `app/src/browser/idle.rs`, `app/src/browser.rs`, `app/src/downloads.rs` | 2026-12-10 |
+| [BUG-008](#bug-008) | 已修复 | [P1 并发/内存] CEF 桥接并发安全缺陷（Pump 重入、IO 线程持 `Rc<PageState>`、OSR 缓冲回收撕裂与 `nsapp` 异常未恢复） | `crates/gpui-cef/src/platform/cef/{pump,page,capture,copy,nsapp,devtools_pipe,devtools_ffi,mod}.rs`, `crates/gpui-cef/src/devtools_router.rs` | 2026-12-10 |
+| [BUG-009](#bug-009) | 已修复 | [P1 内存/性能] GPU `sprite_atlas` 纹理泄漏、`AgentIsland` 主线程空转及子窗口孤儿泄漏 | `app/src/browser/{agent_pip,space_preview,agent_island,meeting,share,shared}.rs`, `app/src/browser.rs`, `app/src/window_chrome.rs` | 2026-12-10 |
+| [BUG-010](#bug-010) | 已修复 | [P1 逻辑/内存] `idle.rs` 归档与冻结竞态/30s 抖动、`Level::Warning` 误杀音频及标签关闭清理遗漏 | `app/src/browser/idle.rs`, `app/src/browser.rs`, `app/src/downloads.rs` | 2026-12-10 |
 | [BUG-011](#bug-011) | 待修复 | [P1 逻辑] 分屏多窗格跨 Space 污染、关闭活动窗格白屏与 `Cmd+9`/拖拽/全屏/Little 窗口状态机缺陷 | `app/src/browser/{split,tabdrag,fullscreen,little,session,links}.rs`, `app/src/browser.rs` | 2026-12-10 |
 | [BUG-012](#bug-012) | 待修复 | [P1 逻辑/安全] WAL Cookie 库只读导入失败、导入并发下标越界/死锁、Profile 切换漏迁 Favorites 与 `CloneSpace` 误删在用目录 | `app/src/browser_import/{cookies,history,firefox}.rs`, `app/src/browser/{import,profiles,agent}.rs`, `app/src/sync.rs` | 2026-12-10 |
 | [BUG-013](#bug-013) | 待修复 | [P1 并发/逻辑] Agent `FastRouter` 绕过暂停/线程池饿死/路由错乱、持久任务泄漏与 `Page::attach_with_ffi` 线程泄漏 | `app/src/agent/{fast_router,tools,page,server,mod,snapshot,pinned_context}.rs`, `app/src/browser/agent.rs`, `app/src/page_scripts/agent_renderer.js` | 2026-12-10 |
@@ -156,70 +156,33 @@
 <a id="bug-008"></a>
 ## BUG-008：CEF 桥接并发安全缺陷（Pump 重入、IO 线程持 `Rc<PageState>`、OSR 缓冲回收撕裂与 `nsapp` 异常未恢复）
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/{pump,page,capture,copy,nsapp,devtools_pipe,devtools_ffi,mod}.rs`、`crates/gpui-cef/src/devtools_router.rs`、`app/src/bin/helper.rs`
-
-### 现象与复现线索
-- 弹出原生右键菜单、文件选择框、打印面板、拖拽或 `window.prompt` 期间，60Hz `CFRunLoopTimer` 会递归重入 `tick()`，导致重入 `cef::do_message_loop_work()`、GPUI `App` 重复借用 Panic、或丢失 `RUNTIME_EVENTS`（下载/重启事件）。
-- 标签页关闭瞬间若 CEF IO 线程持有最后一个 `CefRequestHandler` 引用，`!Send` 的 `Rc<PageState>` 会在非主线程析构引发数据竞争。
-- OSR 后台帧编码偶发画面撕裂，或主线程抛出 ObjC `NSException` 后 `HANDLING_SEND_EVENT` 永久卡死在 `true`。
-
-### 根因与代码原理
-1. **`pump.rs:720-795`**：`CFRunLoopTimer` 运行于 `kCFRunLoopCommonModes` 但无重入守卫；`RUNTIME_EVENTS` 在 `RUNTIME_LISTENER` 被 `.take()` 期间也会被取空丢弃。
-2. **`page.rs:489-495, 574-601, 680-702`**：`InnerRequestHandler` 直接持有 `Rc<PageState>`，而 `auth_credentials` 与 `resource_request_handler` 运行于 CEF IO 线程。
-3. **`capture.rs:239, 302-449` & `copy.rs:53-111`**：`OsrFrameHandle::from_pixel_buffer` 仅 `CFRetain` `IOSurface` 而未持有 `CVPixelBuffer` 或 `IOSurfaceIncrementUseCount`，导致 `CVPixelBufferPool` 提前回收正被后台读取的缓冲；`encode_cached` 在锁外读 `seed` 且 `FrameCacheKey` 漏掉 `scale_factor`；`copy.rs` 缺 `CVMetalTextureGetTexture` 空指针检查且错误路径未 `flush` `texture_cache`。
-4. **`nsapp.rs:52-67` & `mod.rs:138-213, 381-387`**：`send_event` 未用 RAII 守卫恢复 `HANDLING_SEND_EVENT`；`Runtime::start` 失败前已置 `started = true`，导致 `Drop` 对未初始化 CEF 调用 `cef::shutdown()`。
-5. **`devtools_pipe.rs:163-388` & `devtools_ffi.rs:302-453` & `devtools_router.rs:112-162`**：pipe EOF 未调用 `router.end_all()` 致 `events()` 永久挂起，且 `Disconnected` 被错误折叠成超时；`helper.rs:519-540` 忽略 `execute_process` 非零退出码。
-
-### 修复方案
-1. `pump.rs` 增加线程局部 `IN_TICK` RAII 守卫，重入时标记待补帧并立即返回；仅当 `RUNTIME_LISTENER` 存在时消费 `RUNTIME_EVENTS`。
-2. `InnerRequestHandler` 拷贝 `answers_requests` 并用 `UiThreadOnly<Rc<PageState>>` 确保跨线程析构时投递回 UI 线程释放。
-3. `OsrFrameBacking` 直接持有 `CVPixelBuffer`；`encode_cached` 使用 `IOSurfaceLock` 返回的 `seed` 并把 `scale_factor` 纳入 `FrameCacheKey`；`copy.rs` 补空指针校验与失败路径 `flush(0)`。
-4. `nsapp::send_event` 与 `Runtime::start` 改用 RAII/状态枚举；`devtools_pipe` EOF 调用 `end_all()` 并区分 `Disconnected`；`helper.rs` 透传 `execute_process` 退出码。
+- **状态**：`已修复`（`3d20daa`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/{pump,page,capture,copy,nsapp,devtools_pipe,devtools_ffi,mod}.rs`、`crates/gpui-cef/src/devtools_router.rs`、`app/src/bin/helper.rs`
+- **根因**：60Hz `CFRunLoopTimer` 无重入守卫且可丢弃 `RUNTIME_EVENTS`；`InnerRequestHandler` 将 `!Send` `Rc<PageState>` 暴露给 CEF IO 线程；`OsrFrameHandle` 未保留 `CVPixelBuffer` 且 `encode_cached` 存在 `seed` TOCTOU 及缺少 `scale_factor`；`nsapp` `send_event` 与 `Runtime::start` 错误路径缺少 RAII 恢复；`devtools_pipe` EOF 未调 `router.end_all()` 且 `helper.rs` 丢弃 `execute_process` 退出码。
+- **修复**：`pump.rs` 增加 `IN_TICK` RAII 守卫与 `RuntimeListenerGuard`；`page.rs` 用 `UiThreadOnly` 将跨线程析构投递回 UI 线程；`capture.rs`/`copy.rs` 持有 `CVPixelBuffer`、用锁内 `seed`、`scale_factor` 缓存键、Metal 空指针校验与失败 `flush(0)`；`nsapp`/`mod.rs` 改用 RAII/后置标记；`devtools_router`/`pipe`/`ffi` 原子关闭并透传 `helper.rs` 退出码。
+- **验证**：`just fmt-check && just clippy && just test`（全量通过，含 `pump`/`capture`/`devtools_router`/`devtools_pipe` 新单测）+ `just smoke`（23 ok）+ `just verify --leak`（12 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
 <a id="bug-009"></a>
 ## BUG-009：GPU `sprite_atlas` 纹理泄漏、`AgentIsland` 主线程空转及子窗口孤儿泄漏
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `app/src/browser/{agent_pip,space_preview,agent_island,meeting,share,shared}.rs`、`app/src/browser.rs`、`app/src/window_chrome.rs`、`crates/gpui-cef/src/platform/cef/shared.rs`
-
-### 现象与复现线索
-- 打开 Agent PiP 观察 OSR 标签页时，每 250ms 泄漏约 1MB GPU 纹理（约 4MB/s）；关闭 Spaces Overview、触发内存压力、删除 Space 或关闭标签页时，当前主窗口 `sprite_atlas` 内的预览图和图标无法被驱逐。
-- 进入过 Agent Space 后即使切回普通 Space，`AgentIslandWindow` 的 120ms 轮询和浏览器通知观察器仍无限运行，工作态每帧执行 ~25 次同步 AppKit FFI。
-- 主窗口关闭后 `CallWindow` 残留为不可关闭的置顶玻璃窗；`SharePicker` 非正常关闭后阻塞后续所有屏幕共享请求。
-
-### 根因与代码原理
-1. **`agent_pip.rs:141, 223`**：`refresh_osr_preview` 与 `set_space` 直接覆盖 `preview_image` 而未调用 `cx.drop_image(old, ...)`。
-2. **`space_preview.rs:206, 214, 558` & `browser.rs:1882, 1955, 2712` & `memory_pressure.rs:175`**：GPUI `App::update_window_id` 更新期间会将当前 `Window` 从 `cx.windows` 暂移，`cx.drop_image(img, None)` 仅遍历 `cx.windows` 从而跳过当前更新中的窗口。同理 `shared.rs:106-129` `FrameSlot::stale_cpu` 仅能存 1 帧，连续来帧会丢失 `drop_image`。
-3. **`agent_island.rs:95-173, 322-376` & `window_chrome.rs:525-662`**：`render` 每帧无条件调用 `configure_liquid_glass_island`；隐藏时未暂停 `_poll` 与通知刷新。
-4. **`meeting.rs:348-379` & `share.rs:435-444` & `window_chrome.rs:436-496`**：`CallWindow` 缺 `observe_release_in`；`SharePicker` 缺 `on_release` 清理 `sharing.picker` 与 `thumbnails`；`window_chrome::COVERS` 存裸指针存在 UAF 风险。
-
-### 修复方案
-1. `AgentPipWindow` 替换图片时调用 `cx.drop_image`；各驱逐路径传入 `Some(window)`（或 `cx.defer`）；`FrameSlot::stale_cpu` 改为 `Vec<Arc<RenderImage>>`。
-2. `AgentIslandWindow` 缓存 `(configured, last_dark)` 并在隐藏时暂停轮询与重绘。
-3. 为 `CallWindow`、`SharePicker` 补齐 `on_release` 清理；`window_chrome` 改用 `NSUserInterfaceItemIdentifier` 查找 cover 视图并移除全局裸指针表。
+- **状态**：`已修复`（`3d20daa`）；修复日期 2026-12-10；涉及 `app/src/browser/{agent_pip,space_preview,agent_island,meeting,share,shared}.rs`、`app/src/browser.rs`、`app/src/window_chrome.rs`、`crates/gpui-cef/src/platform/cef/shared.rs`
+- **根因**：`AgentPipWindow` 覆盖预览图未 `drop_image`；窗口更新期间 `cx.drop_image(img, None)` 跳过正在更新的当前窗口且 `FrameSlot::stale_cpu` 仅存 1 帧；`AgentIslandWindow` 每帧重配玻璃层且隐藏后无限轮询；`CallWindow`/`SharePicker` 缺释放监听且 `window_chrome::COVERS` 存裸指针。
+- **修复**：`AgentPipWindow`、`space_preview`、`shared` 与 `browser` 统一通过 `cx.defer` 延迟驱逐 `sprite_atlas` 纹理并校验空间存活；`FrameSlot::stale_cpu` 改为 `Vec`；`AgentIslandWindow` 缓存主题配置并在隐藏时停轮询/停动画；`CallWindow`/`SharePicker` 补齐释放清理，`window_chrome` 改用 `NSUserInterfaceItemIdentifier` 查找子视图。
+- **验证**：`just test` + `just smoke`（23 ok）+ `just verify --leak`（12 ok，`cycle-leak-probe` 6 轮 RSS `1260.4 -> 1260.4 MB`，delta `+0.0 MB`）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
 <a id="bug-010"></a>
 ## BUG-010：`idle.rs` 归档与冻结竞态/30s 抖动、`Level::Warning` 误杀音频及标签关闭清理遗漏
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `app/src/browser/idle.rs`、`app/src/browser.rs`、`app/src/downloads.rs`
-
-### 现象与复现线索
-- 处于归档阈值的已加载 Today 标签页可能被误判“无未保存内容”而直接归档销毁；含未保存表单/`contenteditable` 的后台标签每 30 秒被冻结又解冻一次，持续抖动并触发 JS 内存回收。
-- 收到 `Level::Warning` 内存压力时，正在播放音乐/播客的后台标签被强行 `sleep_tab` 卸载，而已完成/空闲的 Agent Space 却毫发无损。
-- 标签归档、`clear_unpinned` 或 `delete_space` 后，`pinned_context`、`floated`、`space_adblock`、`self.closed` 及 `Downloads::List::items` 持续保留残留状态。
-
-### 根因与代码原理
-1. **`idle.rs:421-489`**：归档探测 `ask_if_idle`（429 行）调用 `eval` 先行 `unfreeze()`，紧接着同一次 tick 的 `to_freeze`（440 行）又将其冻结，打断 JS 异步回包致下一轮 `unanswered` 触发归档；回答 `"true"` 的标签保持 `frozen == false`，导致每 30s tick 重复 `freeze_tab` + `ask_if_idle`。
-2. **`idle.rs:181-183, 272, 625-648`**：`Level::Warning` 虽不冻结 `playing_audio`，但 `stays_awake()` 未保护 `playing_audio` 导致紧随其后的 `over_the_cap_with_limit` 直接将其卸载；`tab_uses()` 跳过所有 `is_agent_controlled()` 空间，使空闲 Agent Space 免于预警释放。
-3. **`idle.rs:503-520`、`browser.rs:2362-2389`、`downloads.rs:181-229, 435-456`**：`archive_tabs`/`clear_unpinned` 漏清 `pinned_context`/`splits`/`floated`；`Downloads::apply` 用 `running() < running` 判断完成会漏掉首包即终态的隐私下载清理，且 `List::items` 在内存中无限增长。
-
-### 修复方案
-1. `to_freeze` 排除 `self.idle.asked` 并为 `"true"` 应答设置退避冷却时间，避免 30s 反复冻结-探测。
-2. `stays_awake()` 保护 `playing_audio`（或 `Warning` 淘汰列表排除音频），并将空闲/已结束的 Agent Space 纳入 `Level::Warning` 释放范围。
-3. 抽离统一的 `teardown_tab` / `teardown_space` 清理原语；`Downloads::List::apply` 直接返回终态跃迁并在内存中裁剪非隐私历史至 `MAX_KEPT`。
+- **状态**：`已修复`（`3d20daa`）；修复日期 2026-12-10；涉及 `app/src/browser/idle.rs`、`app/src/browser.rs`、`app/src/downloads.rs`
+- **根因**：`tend_idle_tabs` 同 tick 先 `ask_if_idle` 解冻又立即 `freeze_tab`，且回答 `"true"` 的标签每 30s 抖动；`Level::Warning` 未保护 `playing_audio` 却放过已结束 Agent Space；`archive_tabs`/`clear_unpinned`/`delete_space` 漏清关联状态；`Downloads::List` 漏判瞬时终态且内存中无界增长。
+- **修复**：`to_freeze` 排除 `idle.asked` 并引入 `300s` `BUSY_BACKOFF`；`stays_awake()` 保护 `playing_audio`，`Level::Warning` 纳入空闲 Agent Space；`sleep_tab`/`on_idle_answer` 补齐异步前二次校验；抽离 `teardown_tab_page` 并限制 `self.closed`/`recent_cleared_urls`/`Downloads::List` 内存上限。
+- **验证**：`just test`（含 `idle`/`browser`/`downloads` 新单测）+ `just smoke`（23 ok）+ `just verify --leak`（12 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
