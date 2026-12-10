@@ -427,6 +427,8 @@ mod imp {
         }
     }
 
+    const GROUND_COVER_IDENTIFIER: &str = "orbit.window.ground.cover";
+
     /// Covers a window with a plain color, or takes the cover away again.
     ///
     /// A window is on the screen before anything has been drawn in it, and bare,
@@ -434,14 +436,8 @@ mod imp {
     /// everything else in the window, which shows without a frame having been
     /// drawn. `color` is 0xRRGGBB.
     pub fn set_ground(window: &Window, color: Option<u32>) {
-        use std::{cell::RefCell, collections::HashMap};
+        use objc2_foundation::{NSRect, NSString};
 
-        use objc2_foundation::NSRect;
-
-        thread_local! {
-            /// The cover each window has, by the window's own view.
-            static COVERS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
-        }
         /// `NSViewWidthSizable | NSViewHeightSizable`.
         const FILLS_ITS_PARENT: usize = 2 | 16;
 
@@ -459,12 +455,31 @@ mod imp {
         let Some(view) = ns_view_ptr(window) else {
             return;
         };
-        let before = COVERS.with(|covers| covers.borrow_mut().remove(&(view as usize)));
-        // SAFETY: as in `set_traffic_lights_hidden`. A cover is kept alive by the
-        // view it is in, and is only ever taken out of it here, on this thread.
+        let cover_id = NSString::from_str(GROUND_COVER_IDENTIFIER);
+        // SAFETY: as in `set_traffic_lights_hidden`. Existing cover subviews are
+        // discovered live via `[view subviews]` rather than cached raw pointers.
         unsafe {
-            if let Some(before) = before {
-                let _: () = msg_send![before as *mut AnyObject, removeFromSuperview];
+            let view = &*view;
+            let subviews: *mut AnyObject = msg_send![view, subviews];
+            let mut existing = Vec::new();
+            if !subviews.is_null() {
+                let count: usize = msg_send![subviews, count];
+                for i in 0..count {
+                    let subview: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+                    if subview.is_null() {
+                        continue;
+                    }
+                    let ident: *mut AnyObject = msg_send![&*subview, identifier];
+                    if !ident.is_null() {
+                        let is_match: Bool = msg_send![&*ident, isEqualToString: &*cover_id];
+                        if is_match.as_bool() {
+                            existing.push(subview);
+                        }
+                    }
+                }
+            }
+            for subview in existing {
+                let _: () = msg_send![&*subview, removeFromSuperview];
             }
             let Some(color) = color else {
                 return;
@@ -484,14 +499,16 @@ mod imp {
             if cover.is_null() {
                 return;
             }
-            let _: () = msg_send![cover, setWantsLayer: Bool::new(true)];
-            let layer: *mut AnyObject = msg_send![cover, layer];
-            let _: () = msg_send![layer, setBackgroundColor: cg_color];
-            let _: () = msg_send![cover, setAutoresizingMask: FILLS_ITS_PARENT];
+            let _: () = msg_send![&*cover, setIdentifier: &*cover_id];
+            let _: () = msg_send![&*cover, setWantsLayer: Bool::new(true)];
+            let layer: *mut AnyObject = msg_send![&*cover, layer];
+            if !layer.is_null() {
+                let _: () = msg_send![&*layer, setBackgroundColor: cg_color];
+            }
+            let _: () = msg_send![&*cover, setAutoresizingMask: FILLS_ITS_PARENT];
             let _: () = msg_send![view, addSubview: cover];
             // The view it is in holds it now.
             let _: () = msg_send![cover, release];
-            COVERS.with(|covers| covers.borrow_mut().insert(view as usize, cover as usize));
         }
     }
 

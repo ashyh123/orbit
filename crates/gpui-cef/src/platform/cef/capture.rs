@@ -236,8 +236,26 @@ mod macos_io {
 #[cfg(target_os = "macos")]
 use macos_io::*;
 
-type FrameCacheKey = (u32, u32, bool, bool, u8);
+type FrameCacheKey = (u32, u32, bool, Option<u32>, bool, u8);
 type FrameCache = Mutex<VecDeque<(FrameCacheKey, Arc<CapturedImage>)>>;
+
+fn frame_cache_key(
+    surface_id: u32,
+    seed: u32,
+    scale_css: bool,
+    scale_factor: f32,
+    format_jpeg: bool,
+    quality: u8,
+) -> FrameCacheKey {
+    (
+        surface_id,
+        seed,
+        scale_css,
+        scale_css.then(|| scale_factor.to_bits()),
+        format_jpeg,
+        quality,
+    )
+}
 
 const FRAME_CACHE_CAPACITY: usize = 16;
 
@@ -269,7 +287,13 @@ fn cache_insert(key: FrameCacheKey, image: Arc<CapturedImage>) {
 enum OsrFrameBacking {
     #[cfg(target_os = "macos")]
     #[allow(deprecated)]
-    IoSurface(IOSurface),
+    IoSurface {
+        surface: IOSurface,
+        /// Retained alongside `surface` (and dropped after it) so
+        /// `CVPixelBufferPool` cannot recycle the buffer while a background
+        /// thread is reading the `IOSurface`.
+        _pixel_buffer: CVPixelBuffer,
+    },
     Cpu(Arc<RenderImage>),
 }
 
@@ -281,10 +305,12 @@ pub struct OsrFrameHandle {
     scale_factor: f32,
 }
 
-// SAFETY: `IOSurface` is a kernel-backed CoreFoundation object. Retaining and
-// releasing it (`CFRetain` / `CFRelease`) and locking it read-only
-// (`IOSurfaceLock` / `IOSurfaceUnlock` with `kIOSurfaceLockReadOnly`) are
-// thread-safe across threads. `Arc<RenderImage>` is `Send + Sync`.
+// SAFETY: `IOSurface` and `CVPixelBuffer` are CoreFoundation objects whose
+// retain/release (`CFRetain` / `CFRelease`) are thread-safe across threads;
+// locking `IOSurface` read-only (`IOSurfaceLock` / `IOSurfaceUnlock` with
+// `kIOSurfaceLockReadOnly`) is thread-safe, and `_pixel_buffer` is only kept
+// alive so `CVPixelBufferPool` does not recycle the buffer during readback.
+// `Arc<RenderImage>` is `Send + Sync`.
 unsafe impl Send for OsrFrameHandle {}
 
 impl OsrFrameHandle {
@@ -296,8 +322,8 @@ impl OsrFrameHandle {
         }
     }
 
-    /// Retains the `IOSurface` backing `pixel_buffer` in O(1). Returns `None`
-    /// if the pixel buffer is not IOSurface-backed.
+    /// Retains the `IOSurface` and parent `CVPixelBuffer` in O(1). Returns
+    /// `None` if the pixel buffer is not IOSurface-backed.
     #[cfg(target_os = "macos")]
     pub(crate) fn from_pixel_buffer(
         pixel_buffer: &CVPixelBuffer,
@@ -315,7 +341,10 @@ impl OsrFrameHandle {
             IOSurface::wrap_under_get_rule(raw)
         };
         Some(Self {
-            backing: OsrFrameBacking::IoSurface(surface),
+            backing: OsrFrameBacking::IoSurface {
+                surface,
+                _pixel_buffer: pixel_buffer.clone(),
+            },
             scale_factor,
         })
     }
@@ -325,7 +354,7 @@ impl OsrFrameHandle {
     pub fn surface_id(&self) -> u32 {
         match &self.backing {
             #[cfg(target_os = "macos")]
-            OsrFrameBacking::IoSurface(surface) => {
+            OsrFrameBacking::IoSurface { surface, .. } => {
                 // SAFETY: `surface` is a valid retained `IOSurface`.
                 #[allow(deprecated)]
                 unsafe {
@@ -341,7 +370,7 @@ impl OsrFrameHandle {
     pub fn seed(&self) -> u32 {
         match &self.backing {
             #[cfg(target_os = "macos")]
-            OsrFrameBacking::IoSurface(surface) => {
+            OsrFrameBacking::IoSurface { surface, .. } => {
                 // SAFETY: `surface` is a valid retained `IOSurface`.
                 #[allow(deprecated)]
                 unsafe {
@@ -360,7 +389,8 @@ impl OsrFrameHandle {
 
     /// Returns a cached encoded image when the same `(surface_id, seed)` and
     /// encoding parameters were already captured, avoiding `IOSurfaceLock` and
-    /// pixel work; otherwise encodes and caches the result.
+    /// pixel work; otherwise encodes and caches the result keyed by the seed
+    /// observed atomically inside `IOSurfaceLock`.
     pub fn encode_cached(
         self,
         scale_css: bool,
@@ -369,11 +399,28 @@ impl OsrFrameHandle {
     ) -> Result<Arc<CapturedImage>, String> {
         let surface_id = self.surface_id();
         if surface_id != 0 {
-            let key = (surface_id, self.seed(), scale_css, format_jpeg, quality);
-            if let Some(cached) = cache_lookup(key) {
+            let scale_factor = self.scale_factor;
+            let pre_key = frame_cache_key(
+                surface_id,
+                self.seed(),
+                scale_css,
+                scale_factor,
+                format_jpeg,
+                quality,
+            );
+            if let Some(cached) = cache_lookup(pre_key) {
                 return Ok(cached);
             }
-            let encoded = Arc::new(self.encode(scale_css, format_jpeg, quality)?);
+            let (encoded, locked_seed) = self.encode_with_seed(scale_css, format_jpeg, quality)?;
+            let encoded = Arc::new(encoded);
+            let key = frame_cache_key(
+                surface_id,
+                locked_seed,
+                scale_css,
+                scale_factor,
+                format_jpeg,
+                quality,
+            );
             cache_insert(key, Arc::clone(&encoded));
             return Ok(encoded);
         }
@@ -389,14 +436,26 @@ impl OsrFrameHandle {
         format_jpeg: bool,
         quality: u8,
     ) -> Result<CapturedImage, String> {
-        let (rgb, out_w, out_h) = match self.backing {
+        self.encode_with_seed(scale_css, format_jpeg, quality)
+            .map(|(image, _)| image)
+    }
+
+    fn encode_with_seed(
+        self,
+        scale_css: bool,
+        format_jpeg: bool,
+        quality: u8,
+    ) -> Result<(CapturedImage, u32), String> {
+        let ((rgb, out_w, out_h), locked_seed) = match &self.backing {
             #[cfg(target_os = "macos")]
-            OsrFrameBacking::IoSurface(surface) => {
+            OsrFrameBacking::IoSurface { surface, .. } => {
                 #[allow(deprecated)]
                 let surf_ref = surface.as_concrete_TypeRef();
                 let mut seed: u32 = 0;
-                // SAFETY: `surf_ref` is retained by `surface`. Locking
-                // read-only synchronizes any pending GPU blit before CPU readback.
+                // SAFETY: `surf_ref` is retained by `surface` and its parent
+                // `_pixel_buffer` stays alive in `self.backing` until after
+                // `_guard` unlocks. Locking read-only synchronizes any pending
+                // GPU blit before CPU readback.
                 #[allow(deprecated)]
                 let status = unsafe {
                     IOSurfaceLock(
@@ -438,14 +497,17 @@ impl OsrFrameHandle {
                 // while the surface is locked read-only.
                 let bgra = unsafe { std::slice::from_raw_parts(base, byte_len) };
 
-                bgra_to_rgb(
-                    bgra,
-                    width,
-                    height,
-                    bytes_per_row,
-                    scale_css,
-                    self.scale_factor,
-                )?
+                (
+                    bgra_to_rgb(
+                        bgra,
+                        width,
+                        height,
+                        bytes_per_row,
+                        scale_css,
+                        self.scale_factor,
+                    )?,
+                    seed,
+                )
             }
             OsrFrameBacking::Cpu(image) => {
                 let size = image.size(0);
@@ -459,18 +521,22 @@ impl OsrFrameHandle {
                 let bytes_per_row = width
                     .checked_mul(4)
                     .ok_or_else(|| "CPU RenderImage row size overflow".to_string())?;
-                bgra_to_rgb(
-                    bgra,
-                    width,
-                    height,
-                    bytes_per_row,
-                    scale_css,
-                    self.scale_factor,
-                )?
+                (
+                    bgra_to_rgb(
+                        bgra,
+                        width,
+                        height,
+                        bytes_per_row,
+                        scale_css,
+                        self.scale_factor,
+                    )?,
+                    0,
+                )
             }
         };
 
-        encode_rgb(&rgb, out_w, out_h, format_jpeg, quality)
+        let image = encode_rgb(&rgb, out_w, out_h, format_jpeg, quality)?;
+        Ok((image, locked_seed))
     }
 }
 
@@ -720,22 +786,60 @@ mod tests {
 
         // Insert 17 distinct keys; entry 1 should be evicted when entry 17 arrives.
         for id in 1..=17u32 {
-            cache_insert((id, 100, true, true, 85), make_img(id as u8));
+            cache_insert(
+                frame_cache_key(id, 100, true, 2.0, true, 85),
+                make_img(id as u8),
+            );
         }
 
         assert!(
-            cache_lookup((1, 100, true, true, 85)).is_none(),
+            cache_lookup(frame_cache_key(1, 100, true, 2.0, true, 85)).is_none(),
             "oldest entry should have been evicted"
         );
-        let hit = cache_lookup((17, 100, true, true, 85)).expect("newest entry should hit");
+        let hit = cache_lookup(frame_cache_key(17, 100, true, 2.0, true, 85))
+            .expect("newest entry should hit");
         assert_eq!(hit.bytes, vec![17]);
 
         // Different seed must miss.
-        assert!(cache_lookup((17, 101, true, true, 85)).is_none());
+        assert!(cache_lookup(frame_cache_key(17, 101, true, 2.0, true, 85)).is_none());
 
         // clear_cache empties everything immediately.
         OsrFrameHandle::clear_cache();
-        assert!(cache_lookup((17, 100, true, true, 85)).is_none());
+        assert!(cache_lookup(frame_cache_key(17, 100, true, 2.0, true, 85)).is_none());
+    }
+
+    #[test]
+    fn frame_cache_key_differentiates_scale_factor_only_when_scaling_css() {
+        OsrFrameHandle::clear_cache();
+
+        let make_img = |marker: u8, width: u32| {
+            Arc::new(CapturedImage {
+                bytes: vec![marker],
+                mime: "image/jpeg",
+                width,
+                height: 1,
+            })
+        };
+
+        let key_2x = frame_cache_key(42, 7, true, 2.0, true, 85);
+        let key_1_5x = frame_cache_key(42, 7, true, 1.5, true, 85);
+        assert_ne!(key_2x, key_1_5x);
+
+        cache_insert(key_2x, make_img(2, 50));
+        cache_insert(key_1_5x, make_img(15, 67));
+
+        assert_eq!(cache_lookup(key_2x).unwrap().bytes, vec![2]);
+        assert_eq!(cache_lookup(key_1_5x).unwrap().bytes, vec![15]);
+
+        // When `scale_css` is false, `scale_factor` does not affect output pixels
+        // so both scale factors share the same cache key (`None` scale bits).
+        let unscaled_2x = frame_cache_key(42, 7, false, 2.0, true, 85);
+        let unscaled_1x = frame_cache_key(42, 7, false, 1.0, true, 85);
+        assert_eq!(unscaled_2x, unscaled_1x);
+        cache_insert(unscaled_2x, make_img(99, 100));
+        assert_eq!(cache_lookup(unscaled_1x).unwrap().bytes, vec![99]);
+
+        OsrFrameHandle::clear_cache();
     }
 
     #[test]

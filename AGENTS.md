@@ -40,7 +40,7 @@ Run `just doctor` once on a fresh macOS setup.
 2. **Browser smoke E2E (local macOS; CI runs check, unit tests, doc, and bundle build only)**:
    - `just bundle && just smoke` — builds `orbit-browser.app` and runs the 23-check CDP smoke suite.
 3. **Agent/Space/OSR E2E (local macOS; requires bundle)**:
-   - `just verify` — runs all 12 Agent/Space/OSR E2E checks (including `cycle-leak-probe`; `--only`, `--leak`, `--live`; `just verify --leak` runs the leak check).
+   - `just verify` — runs the 11 default Agent/Space/OSR E2E checks; the 12th, `cycle-leak-probe`, is opt-in (`just verify --leak`, or `--only cycle-leak-probe`). Also `--only`, `--skip`, `--list`, `--live`.
 
 4. **Release preflight (local macOS; before any release or tag)**:
    - `just preflight` — runs tiers 1–2 plus the `tools-and-core`, `quiet-space-handoff`, `isolation-guardrails` and `cycle-leak-probe` agent checks on a clean tree, then marks HEAD in `target/preflight/`. `xtask release`/`tag`/`publish` refuse an unmarked HEAD (`--skip-preflight` overrides with a warning). See `docs/release.md#preflight`.

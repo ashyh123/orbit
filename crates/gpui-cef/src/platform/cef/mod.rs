@@ -136,7 +136,7 @@ impl Runtime {
     /// `cx` pins the call site to "after gpui has created `NSApp`", and is
     /// kept for checking on gpui after a caught panic (see `crate::panics`).
     pub fn start(&self, cx: &mut App) -> crate::Result<()> {
-        if self.0.started.replace(true) {
+        if self.0.started.get() {
             return Ok(());
         }
         pump::set_app(cx.to_async());
@@ -211,6 +211,9 @@ impl Runtime {
                 false => Error::Initialize,
             });
         }
+        // Only mark started once `cef::initialize` succeeds so `RuntimeInner::drop`
+        // never invokes `cef::shutdown()` for an uninitialized runtime.
+        self.0.started.set(true);
 
         // Now that CEF is up: a CEF built with our patches hands over the
         // password manager's save prompt, and any other has nothing to find.

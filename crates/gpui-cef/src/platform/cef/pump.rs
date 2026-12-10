@@ -143,6 +143,9 @@ pub(crate) fn post(event: crate::RuntimeEvent) {
 
 pub(crate) fn set_runtime_listener(listener: RuntimeListener) {
     RUNTIME_LISTENER.with(|slot| *slot.borrow_mut() = Some(listener));
+    if RUNTIME_EVENTS.with(|events| !events.borrow().is_empty()) {
+        schedule(0.);
+    }
 }
 
 /// The application, for checking on gpui after a caught panic when no page
@@ -217,6 +220,8 @@ pub(crate) fn is_shut_down() -> bool {
 static SHUT_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
+    static IN_TICK: Cell<bool> = const { Cell::new(false) };
+    static REENTRANCY_PENDING: Cell<bool> = const { Cell::new(false) };
     static QUIT: Cell<Quit> = const { Cell::new(Quit::Running) };
     static QUIT_FINISHED: Cell<Option<fn()>> = const { Cell::new(None) };
     static RUNTIME_EVENTS: RefCell<Vec<crate::RuntimeEvent>> = const { RefCell::new(Vec::new()) };
@@ -731,10 +736,76 @@ fn flush_pending_native(state: &PumpState) -> usize {
     count
 }
 
+/// Re-entrancy guard for [`tick`]. The macOS `CFRunLoopTimer` runs in
+/// `kCFRunLoopCommonModes`, so nested run loops (native menus, open/save
+/// panels, drags, JS dialogs) can fire the timer again while an outer `tick()`
+/// is still executing. Re-entering `cef::do_message_loop_work()`, `tick_view`,
+/// or `finish_quit` corrupts state or double-borrows gpui's `App`.
+struct TickGuard;
+
+impl TickGuard {
+    fn try_enter() -> Option<Self> {
+        IN_TICK.with(|in_tick| {
+            if in_tick.replace(true) {
+                REENTRANCY_PENDING.with(|pending| pending.set(true));
+                return None;
+            }
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for TickGuard {
+    fn drop(&mut self) {
+        IN_TICK.with(|in_tick| in_tick.set(false));
+        if REENTRANCY_PENDING.with(|pending| pending.replace(false)) {
+            schedule(0.);
+        }
+    }
+}
+
+/// Dispatches queued runtime events only when a listener is installed.
+/// Returns `true` if the listener ran.
+fn drain_runtime_events() -> bool {
+    let has_events = RUNTIME_EVENTS.with(|events| !events.borrow().is_empty());
+    if !has_events {
+        return false;
+    }
+    // Taken out of its slot while it runs: a panic must not leave the
+    // slot borrowed for good. Only drain `RUNTIME_EVENTS` once a listener
+    // is present so events posted before `Runtime::on_event` are preserved.
+    struct RuntimeListenerGuard(Option<RuntimeListener>);
+    impl Drop for RuntimeListenerGuard {
+        fn drop(&mut self) {
+            if let Some(listener) = self.0.take() {
+                RUNTIME_LISTENER.with(|slot| {
+                    slot.borrow_mut().get_or_insert(listener);
+                });
+            }
+        }
+    }
+
+    let Some(listener) = RUNTIME_LISTENER.with(|slot| slot.borrow_mut().take()) else {
+        return false;
+    };
+    let mut guard = RuntimeListenerGuard(Some(listener));
+    let events = RUNTIME_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()));
+    if let Some(listener) = guard.0.as_mut() {
+        for event in events {
+            crate::panics::guard("a browser event", || listener(event));
+        }
+    }
+    true
+}
+
 fn tick(state: &PumpState) {
     if quit_finished() {
         return;
     }
+    let Some(_tick_guard) = TickGuard::try_enter() else {
+        schedule(0.);
+        return;
+    };
 
     let tick_start = std::time::Instant::now();
 
@@ -769,19 +840,7 @@ fn tick(state: &PumpState) {
     // message loop work above is CEF's and stays outside, so CEF is never
     // left halfway through it.
     let runtime_events_start = std::time::Instant::now();
-    let events = RUNTIME_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()));
-    if !events.is_empty() {
-        // Taken out of its slot while it runs: a panic must not leave the
-        // slot borrowed for good.
-        let listener = RUNTIME_LISTENER.with(|slot| slot.borrow_mut().take());
-        if let Some(mut listener) = listener {
-            for event in events {
-                crate::panics::guard("a browser event", || listener(event));
-            }
-            RUNTIME_LISTENER.with(|slot| {
-                slot.borrow_mut().get_or_insert(listener);
-            });
-        }
+    if drain_runtime_events() {
         check_after_panics(None);
     }
     let runtime_events_ms = runtime_events_start.elapsed().as_secs_f64() * 1000.0;
@@ -915,7 +974,7 @@ fn tick_view(view: &View) {
         tick_off_screen(view);
     }
 
-    let stale = view.shared.take_stale_cpu_frames();
+    let mut stale = view.shared.take_stale_cpu_frames();
     let messages = view.shared.take_messages();
     let events = view.shared.take_events();
     let dirty = view.shared.take_dirty();
@@ -924,9 +983,9 @@ fn tick_view(view: &View) {
     }
 
     let mut cx = view.cx.clone();
-    let _ = view.webview.update(&mut cx, |_, cx| {
+    let updated = view.webview.update(&mut cx, |_, cx| {
         // Release the textures the CPU path is done with.
-        for frame in stale {
+        for frame in std::mem::take(&mut stale) {
             cx.drop_image(frame, None);
         }
         for message in messages {
@@ -939,6 +998,13 @@ fn tick_view(view: &View) {
             cx.notify();
         }
     });
+    if updated.is_err() && !stale.is_empty() {
+        view.cx.update(|cx| {
+            for frame in stale {
+                cx.drop_image(frame, None);
+            }
+        });
+    }
 }
 
 /// Windowed mode: CEF draws, resizes and takes input by itself. What is left is
@@ -1023,5 +1089,76 @@ fn tick_off_screen(view: &View) {
     }
     if catching_up {
         schedule(CATCH_UP_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_guard_blocks_reentrancy_and_clears_on_drop() {
+        assert!(!IN_TICK.with(Cell::get));
+        assert!(!REENTRANCY_PENDING.with(Cell::get));
+
+        let outer = TickGuard::try_enter().expect("outer tick should enter");
+        assert!(IN_TICK.with(Cell::get));
+        assert!(!REENTRANCY_PENDING.with(Cell::get));
+
+        // Nested entry is refused and marks re-entrancy pending.
+        assert!(TickGuard::try_enter().is_none());
+        assert!(IN_TICK.with(Cell::get));
+        assert!(REENTRANCY_PENDING.with(Cell::get));
+
+        // Dropping the outer guard resets both flags and allows subsequent ticks.
+        drop(outer);
+        assert!(!IN_TICK.with(Cell::get));
+        assert!(!REENTRANCY_PENDING.with(Cell::get));
+
+        let next = TickGuard::try_enter().expect("subsequent tick should enter");
+        assert!(IN_TICK.with(Cell::get));
+        drop(next);
+        assert!(!IN_TICK.with(Cell::get));
+    }
+
+    #[test]
+    fn tick_guard_resets_after_unwind() {
+        let result = std::panic::catch_unwind(|| {
+            let _outer = TickGuard::try_enter().expect("outer tick should enter");
+            assert!(TickGuard::try_enter().is_none());
+            panic!("simulated tick panic");
+        });
+        assert!(result.is_err());
+        assert!(!IN_TICK.with(Cell::get));
+        assert!(!REENTRANCY_PENDING.with(Cell::get));
+        assert!(TickGuard::try_enter().is_some());
+    }
+
+    #[test]
+    fn runtime_events_wait_until_listener_is_installed() {
+        RUNTIME_LISTENER.with(|slot| *slot.borrow_mut() = None);
+        RUNTIME_EVENTS.with(|events| events.borrow_mut().clear());
+
+        post(crate::RuntimeEvent::Relaunched(vec![
+            "https://example.com".to_string()
+        ]));
+        // Without a listener installed, draining must not discard queued events.
+        assert!(!drain_runtime_events());
+        assert_eq!(RUNTIME_EVENTS.with(|events| events.borrow().len()), 1);
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_clone = Rc::clone(&seen);
+        set_runtime_listener(Box::new(move |event| {
+            if let crate::RuntimeEvent::Relaunched(args) = event {
+                seen_clone.borrow_mut().extend(args);
+            }
+        }));
+
+        assert!(drain_runtime_events());
+        assert_eq!(*seen.borrow(), vec!["https://example.com".to_string()]);
+        assert!(RUNTIME_EVENTS.with(|events| events.borrow().is_empty()));
+
+        // Clean up thread-local listener.
+        RUNTIME_LISTENER.with(|slot| *slot.borrow_mut() = None);
     }
 }

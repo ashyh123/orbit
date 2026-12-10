@@ -4,7 +4,9 @@
 
 ---
 
-## 已完成（Phases 0–10 主体，v0.3.0–v0.4.0）
+## 已完成（Phases 0–10 主体，v0.3.0–v0.3.5）
+
+> 开发中以“v0.4.0”命名的那批工作（如 `e2b3982`）已随 `v0.3.5` 发布；尚未发布过 0.4.0。
 
 各阶段细节见 [docs/agents.md](agents.md)（工具与架构）、[docs/benchmarks/README.md](benchmarks/README.md)（性能数据）与 git 历史（`git log -- docs/agent-roadmap.md`）。
 
@@ -26,7 +28,7 @@
 - [ ] **Live Swarm-of-Tabs Mosaic（"Agent Wall"）**（Phase 10）：`Promise.all` 扇出 4–9 个后台标签时平铺为 GPUI Metal 实时缩略网格，点击放大或接管。
 - [ ] **Local Site Boosts**（Phase 10）：按域名持久化本地 CSS/JS 增强。
 - [ ] **Windows/Linux 移植**（Phase 0 进行中）：已落地 Windows/Linux bundle（`xtask/src/bundle_{windows,linux}.rs`）、Windows 命名管道 `CliClient` 与跨平台 E2E harness；macOS 仍是唯一正式发布平台。
-- [ ] **外部依赖项**（v0.4.0）：H.264/AAC/HEVC CEF 构建，Apple Developer ID 签名/公证与 Sparkle 自动更新。
+- [ ] **外部依赖项**（原计划 v0.4.0，尚未完成）：H.264/AAC/HEVC CEF 构建，Apple Developer ID 签名/公证与 Sparkle 自动更新。
 
 ---
 

@@ -129,8 +129,20 @@ impl AgentPipWindow {
             _observe: observe,
             _refresh: refresh,
         };
+        cx.on_release(|this, cx| {
+            if let Some(old) = this.preview_image.take() {
+                cx.defer(move |cx| cx.drop_image(old, None));
+            }
+        })
+        .detach();
         pip.refresh_osr_preview(cx);
         pip
+    }
+
+    fn set_preview_image(&mut self, next: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        if let Some(old) = std::mem::replace(&mut self.preview_image, next) {
+            cx.defer(move |cx| cx.drop_image(old, None));
+        }
     }
 
     fn set_space(&mut self, space_id: u64, cx: &mut Context<Self>) {
@@ -138,7 +150,7 @@ impl AgentPipWindow {
             return;
         }
         self.space_id = space_id;
-        self.preview_image = None;
+        self.set_preview_image(None, cx);
         self.last_frame_key = None;
         self.capturing = false;
         self.refresh_osr_preview(cx);
@@ -220,7 +232,7 @@ impl AgentPipWindow {
             let _ = this.update(cx, |pip, cx| {
                 pip.capturing = false;
                 if let Some(img) = decoded {
-                    pip.preview_image = Some(img);
+                    pip.set_preview_image(Some(img), cx);
                     pip.last_frame_key = Some(key);
                     cx.notify();
                 }

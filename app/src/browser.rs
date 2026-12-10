@@ -15,7 +15,7 @@
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -643,6 +643,63 @@ struct ClosedTab {
 
 /// How many closes Cmd-Z goes back through.
 const UNDO_CLOSED_KEPT: usize = 30;
+/// How many closed tabs each window keeps in memory for Cmd-Shift-T
+/// (matches `crate::session::CLOSED_KEPT`).
+const CLOSED_KEPT: usize = 100;
+/// Maximum number of cleared sidebar Recent URLs kept in memory.
+const RECENT_CLEARED_URLS_CAP: usize = 256;
+
+/// Evicts an image from every window's sprite atlas once the current effect
+/// cycle returns any updating `BrowserWindow` to `App`.
+pub(super) fn drop_image_deferred(image: Arc<RenderImage>, cx: &mut App) {
+    cx.defer(move |cx| cx.drop_image(image, None));
+}
+
+/// Drops the oldest closed-tab entries when `closed` exceeds `cap`.
+fn cap_closed(closed: &mut Vec<(String, String)>, cap: usize) {
+    let over = closed.len().saturating_sub(cap);
+    if over > 0 {
+        closed.drain(..over);
+    }
+}
+
+/// FIFO-bounded URL set with O(1) membership lookups.
+#[derive(Default)]
+struct BoundedUrlSet {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl BoundedUrlSet {
+    fn insert(&mut self, url: String, cap: usize) {
+        if cap == 0 || !self.set.insert(url.clone()) {
+            return;
+        }
+        self.order.push_back(url);
+        while self.order.len() > cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+    }
+
+    fn remove(&mut self, url: &str) {
+        if self.set.remove(url) {
+            if let Some(pos) = self.order.iter().position(|entry| entry == url) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn contains(&self, url: &str) -> bool {
+        self.set.contains(url)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
 
 /// Closes a panel window laid over the browser window (the command bar).
 fn close_overlay(overlay: gpui::AnyWindowHandle, cx: &mut App) {
@@ -1014,7 +1071,7 @@ pub struct BrowserWindow {
     recent_open: bool,
     /// URLs cleared from the sidebar Recent footer (without erasing Cmd+Shift+T
     /// or full browser history).
-    recent_cleared_urls: HashSet<String>,
+    recent_cleared_urls: BoundedUrlSet,
     /// Laid-out window bounds of the top toolbar address pill, updated each
     /// render so `Cmd-L` / clicking the address bar anchors in place over it.
     address_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -1132,7 +1189,7 @@ impl BrowserWindow {
             preview_captured_at: HashMap::new(),
             overview_opening: false,
             recent_open: false,
-            recent_cleared_urls: HashSet::new(),
+            recent_cleared_urls: BoundedUrlSet::default(),
             address_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             last_user_space: None,
             space_adblock: HashMap::new(),
@@ -1692,7 +1749,7 @@ impl BrowserWindow {
                         .is_none_or(|old| !Arc::ptr_eq(old, &icon));
                     if changed {
                         if let Some(old) = tab.favicon.replace(icon) {
-                            cx.drop_image(old, None);
+                            drop_image_deferred(old, cx);
                         }
                         // A pinned site's icon is kept for the next launch.
                         if tab.pinned {
@@ -1888,8 +1945,7 @@ impl BrowserWindow {
             webview.read(cx).set_hidden(true);
         }
         let url = tab.url(cx);
-        self.recent_cleared_urls.remove(&url);
-        self.closed.push((url, tab.title(cx)));
+        self.push_closed(url, tab.title(cx));
         self.leave_tab(id, window, cx);
         let pinned = tab.pinned;
         let closed = ClosedTab {
@@ -1909,10 +1965,34 @@ impl BrowserWindow {
         self.sync_current_takeover_overlay(window, cx);
     }
 
+    fn push_closed(&mut self, url: String, title: String) {
+        self.recent_cleared_urls.remove(&url);
+        self.closed.push((url, title));
+        cap_closed(&mut self.closed, CLOSED_KEPT);
+    }
+
+    /// Cleans up per-tab runtime state (pinned agent context, splits, MRU,
+    /// floating PiP, tab lock, DevTools session, and hidden webview) when a
+    /// tab's page is discarded outside the interactive `close_tab` flow.
+    fn teardown_tab_page(&mut self, tab: &Tab, cx: &mut Context<Self>) {
+        let id = tab.id;
+        crate::agent::pinned_context::unpin(id, cx);
+        self.links.splits.leave(id);
+        self.recent.retain(|recent| *recent != id);
+        self.floated.remove(&id);
+        crate::agent::tools::evict_tab_lock(id);
+        if let Some(webview) = &tab.webview {
+            if let Some(target) = webview.read(cx).target_id() {
+                crate::agent::page::Page::evict(&target);
+            }
+            webview.read(cx).set_hidden(true);
+        }
+    }
+
     fn drop_closed_batch_favicons(batch: Vec<ClosedTab>, cx: &mut App) {
         for closed in batch {
             if let Some(old) = closed.tab.favicon {
-                cx.drop_image(old, None);
+                drop_image_deferred(old, cx);
             }
         }
     }
@@ -1982,7 +2062,7 @@ impl BrowserWindow {
                 .position(|space| space.id == closed.space)
             else {
                 if let Some(old) = closed.tab.favicon {
-                    cx.drop_image(old, None);
+                    drop_image_deferred(old, cx);
                 }
                 continue;
             };
@@ -2390,22 +2470,27 @@ impl BrowserWindow {
 
     /// Closes the unpinned tabs of this space, all but the one showing.
     fn clear_unpinned(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let showing = self.active;
         let mut cleared = 0;
         let mut index = 0;
         let mut undo = Vec::new();
         let space = self.spaces[self.current].id;
-        let tabs = &mut self.spaces[self.current].tabs;
-        while index < tabs.len() {
-            if tabs[index].pinned || Some(tabs[index].id) == showing {
+        while index < self.spaces[self.current].tabs.len() {
+            let (pinned, id) = {
+                let tab = &self.spaces[self.current].tabs[index];
+                (tab.pinned, tab.id)
+            };
+            if pinned || self.shows_tab(id) {
                 index += 1;
                 continue;
             }
-            let tab = tabs.remove(index);
+            let tab = self.spaces[self.current].tabs.remove(index);
             let url = tab.url(cx);
-            self.recent_cleared_urls.remove(&url);
-            self.closed.push((url, tab.title(cx)));
-            self.recent.retain(|recent| *recent != tab.id);
+            let title = tab.title(cx);
+            self.push_closed(url, title);
+            self.teardown_tab_page(&tab, cx);
+            if let Some(favicon) = tab.favicon.clone() {
+                drop_image_deferred(favicon, cx);
+            }
             undo.push(ClosedTab {
                 tab: tab.without_its_page(cx),
                 space,
@@ -2731,18 +2816,23 @@ impl BrowserWindow {
         }
         let mut removed = self.spaces.remove(index);
         self.remove_space_preview(removed.id, cx);
+        self.space_adblock.remove(&removed.id);
         if self.current > index {
             self.current -= 1;
         }
-        for tab in &removed.tabs {
+        for tab in removed.tabs.drain(..) {
             let url = tab.url(cx);
-            self.recent_cleared_urls.remove(&url);
-            self.closed.push((url, tab.title(cx)));
-            self.recent.retain(|recent| *recent != tab.id);
-        }
-        for tab in removed.tabs.drain(..).chain(removed.favorites.drain(..)) {
+            let title = tab.title(cx);
+            self.push_closed(url, title);
+            self.teardown_tab_page(&tab, cx);
             if let Some(old) = tab.favicon {
-                cx.drop_image(old, None);
+                drop_image_deferred(old, cx);
+            }
+        }
+        for tab in removed.favorites.drain(..) {
+            self.teardown_tab_page(&tab, cx);
+            if let Some(old) = tab.favicon {
+                drop_image_deferred(old, cx);
             }
         }
         self.save_spaces(cx);
@@ -5002,7 +5092,8 @@ impl BrowserWindow {
     /// browser history.
     fn clear_recent_records(&mut self, cx: &mut Context<Self>) {
         for (url, _) in self.collect_recent_candidates(false, usize::MAX, cx) {
-            self.recent_cleared_urls.insert(url);
+            self.recent_cleared_urls
+                .insert(url, RECENT_CLEARED_URLS_CAP);
         }
         self.recent_open = false;
         cx.notify();
@@ -6788,5 +6879,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cap_closed_retains_most_recent_entries() {
+        let mut closed: Vec<(String, String)> = (0..120)
+            .map(|i| (format!("https://example.com/{i}"), format!("Tab {i}")))
+            .collect();
+        cap_closed(&mut closed, CLOSED_KEPT);
+        assert_eq!(closed.len(), CLOSED_KEPT);
+        assert_eq!(closed.first().unwrap().0, "https://example.com/20");
+        assert_eq!(closed.last().unwrap().0, "https://example.com/119");
+    }
+
+    #[test]
+    fn bounded_url_set_evicts_oldest_in_fifo_order() {
+        let mut urls = BoundedUrlSet::default();
+        for i in 0..(RECENT_CLEARED_URLS_CAP + 10) {
+            urls.insert(format!("https://example.com/{i}"), RECENT_CLEARED_URLS_CAP);
+        }
+        assert_eq!(urls.len(), RECENT_CLEARED_URLS_CAP);
+        assert!(!urls.contains("https://example.com/0"));
+        assert!(!urls.contains("https://example.com/9"));
+        assert!(urls.contains("https://example.com/10"));
+        assert!(urls.contains(&format!(
+            "https://example.com/{}",
+            RECENT_CLEARED_URLS_CAP + 9
+        )));
+
+        // Re-inserting an existing URL does not evict anything.
+        urls.insert("https://example.com/10".into(), RECENT_CLEARED_URLS_CAP);
+        assert_eq!(urls.len(), RECENT_CLEARED_URLS_CAP);
+        assert!(urls.contains("https://example.com/10"));
+
+        // Removing frees a slot cleanly.
+        urls.remove("https://example.com/10");
+        assert!(!urls.contains("https://example.com/10"));
+        assert_eq!(urls.len(), RECENT_CLEARED_URLS_CAP - 1);
     }
 }

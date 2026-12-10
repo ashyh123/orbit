@@ -55,15 +55,20 @@ extern "C-unwind" fn send_event(this: *mut AnyObject, sel: Sel, event: *mut AnyO
     if unsafe { super::swipe::before_dispatch(event) } {
         return;
     }
-    // Restore the previous value so nesting stays correct.
-    let previous = HANDLING_SEND_EVENT.with(|flag| flag.replace(true));
+    struct HandlingGuard(bool);
+    impl Drop for HandlingGuard {
+        fn drop(&mut self) {
+            HANDLING_SEND_EVENT.with(|flag| flag.set(self.0));
+        }
+    }
+    // Restore the previous value even if `sendEvent:` unwinds, so nesting stays correct.
+    let _guard = HandlingGuard(HANDLING_SEND_EVENT.with(|flag| flag.replace(true)));
     unsafe {
         #[allow(static_mut_refs)]
         if let Some(original) = ORIGINAL_SEND_EVENT {
             original(this, sel, event);
         }
     }
-    HANDLING_SEND_EVENT.with(|flag| flag.set(previous));
 }
 
 /// `terminate:` as `NSApplication` has it.

@@ -73,14 +73,21 @@ impl AgentIslandMode {
     }
 }
 
+fn should_configure_glass(configured_dark: Option<bool>, dark: bool) -> bool {
+    configured_dark != Some(dark)
+}
+
 pub(super) struct AgentIslandWindow {
     browser: WeakEntity<BrowserWindow>,
     browser_window: WindowHandle<BrowserWindow>,
     parent_ref: ParentWindowRef,
+    configured_dark: Option<bool>,
+    visible: bool,
     nudge_until: Option<Instant>,
     nudge_seq: u64,
     _observe: Subscription,
-    _poll: Task<()>,
+    _observe_release: Subscription,
+    _poll: Option<Task<()>>,
 }
 
 impl AgentIslandWindow {
@@ -91,9 +98,33 @@ impl AgentIslandWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        configure_liquid_glass_island(window, ISLAND_CORNER_RADIUS, is_dark());
-        let observe = cx.observe(&browser, |_, _, cx| cx.notify());
-        let poll = cx.spawn_in(window, async move |this, cx| loop {
+        let dark = is_dark();
+        configure_liquid_glass_island(window, ISLAND_CORNER_RADIUS, dark);
+        let observe = cx.observe(&browser, |this, _, cx| {
+            if this.visible {
+                cx.notify();
+            }
+        });
+        let observe_release = cx.observe_release_in(&browser, window, |this, _, window, _| {
+            detach_floating_island(window, &this.parent_ref);
+            window.remove_window();
+        });
+        Self {
+            browser: browser.downgrade(),
+            browser_window,
+            parent_ref,
+            configured_dark: Some(dark),
+            visible: false,
+            nudge_until: None,
+            nudge_seq: 0,
+            _observe: observe,
+            _observe_release: observe_release,
+            _poll: None,
+        }
+    }
+
+    fn spawn_poll(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(ISLAND_POLL_INTERVAL).await;
             let keep_going = this
                 .update_in(cx, |island, window, cx| island.tick(window, cx))
@@ -101,19 +132,38 @@ impl AgentIslandWindow {
             if !keep_going {
                 break;
             }
-        });
-        Self {
-            browser: browser.downgrade(),
-            browser_window,
-            parent_ref,
-            nudge_until: None,
-            nudge_seq: 0,
-            _observe: observe,
-            _poll: poll,
+        })
+    }
+
+    fn ensure_glass_configured(&mut self, window: &Window, dark: bool) {
+        if should_configure_glass(self.configured_dark, dark) {
+            configure_liquid_glass_island(window, ISLAND_CORNER_RADIUS, dark);
+            self.configured_dark = Some(dark);
         }
     }
 
+    fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let changed = self.visible != visible;
+        self.visible = visible;
+        if visible {
+            if self._poll.is_none() {
+                self._poll = Some(Self::spawn_poll(window, cx));
+            }
+        } else {
+            self._poll = None;
+            self.nudge_until = None;
+            if changed {
+                // Render one inert frame so any repeating wave animations stop.
+                cx.notify();
+            }
+        }
+        changed
+    }
+
     pub(super) fn trigger_nudge(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
         self.nudge_until = Some(Instant::now() + NUDGE_DURATION);
         self.nudge_seq = self.nudge_seq.wrapping_add(1);
         cx.notify();
@@ -124,6 +174,9 @@ impl AgentIslandWindow {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.visible {
+            return false;
+        }
         let Some(browser) = self.browser.upgrade() else {
             detach_floating_island(window, &self.parent_ref);
             window.remove_window();
@@ -169,8 +222,11 @@ impl AgentIslandWindow {
 
 impl gpui::Render for AgentIslandWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.visible {
+            return div().id("agent-liquid-glass-island");
+        }
         let dark = is_dark();
-        configure_liquid_glass_island(window, ISLAND_CORNER_RADIUS, dark);
+        self.ensure_glass_configured(window, dark);
 
         let mode = self.current_mode(cx).unwrap_or(AgentIslandMode::Working);
         let nudging = self.is_nudging();
@@ -359,17 +415,19 @@ impl BrowserWindow {
         let Some(mode) = mode else {
             if let Some(island) = self.agent_island {
                 let area = self.page_area();
-                let _ = island.update(cx, |_, island_window, cx| {
-                    sync_floating_island(
-                        island_window,
-                        &parent_ref,
-                        area,
-                        AgentIslandMode::Working.width(),
-                        ISLAND_HEIGHT,
-                        ISLAND_TOP_OFFSET,
-                        false,
-                        cx,
-                    );
+                let _ = island.update(cx, |island, island_window, cx| {
+                    if island.set_visible(false, island_window, cx) {
+                        sync_floating_island(
+                            island_window,
+                            &parent_ref,
+                            area,
+                            AgentIslandMode::Working.width(),
+                            ISLAND_HEIGHT,
+                            ISLAND_TOP_OFFSET,
+                            false,
+                            cx,
+                        );
+                    }
                 });
             }
             return;
@@ -377,8 +435,9 @@ impl BrowserWindow {
 
         if let Some(island) = self.agent_island {
             let area = self.page_area();
-            let _ = island.update(cx, |_, island_window, cx| {
-                configure_liquid_glass_island(island_window, ISLAND_CORNER_RADIUS, is_dark());
+            let _ = island.update(cx, |island, island_window, cx| {
+                island.set_visible(true, island_window, cx);
+                island.ensure_glass_configured(island_window, is_dark());
                 sync_floating_island(
                     island_window,
                     &parent_ref,
@@ -511,5 +570,15 @@ mod tests {
             assert_eq!(AgentIslandMode::TakenOver.title(), "Taken Over");
             assert_eq!(AgentIslandMode::TakenOver.button_label(), "Resume Agent");
         });
+    }
+
+    #[test]
+    fn glass_configuration_only_runs_on_initial_or_theme_change() {
+        assert!(should_configure_glass(None, true));
+        assert!(should_configure_glass(None, false));
+        assert!(!should_configure_glass(Some(true), true));
+        assert!(!should_configure_glass(Some(false), false));
+        assert!(should_configure_glass(Some(true), false));
+        assert!(should_configure_glass(Some(false), true));
     }
 }

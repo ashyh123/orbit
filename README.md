@@ -63,7 +63,8 @@ Space with an unread badge. Press <kbd>Esc</kbd> at any moment to take over.
   when you leave the tab, and videos float in Picture in Picture.
 - **Peek and link routing.** Shift-click opens a link in a little window over
   the page. Links from other apps can go to a chosen Space by site.
-- **Small touches.** Idle Spaces sleep to free memory. Pinned web apps show their
+- **Small touches.** Background tabs freeze, and tabs left unused (or any, when
+  memory runs short) sleep to free memory. Pinned web apps show their
   unread counts. Copied links lose their tracking parameters.
 - **One-step import.** Cookies, bookmarks, history and extensions come over from
   Chrome, Arc, Dia, Edge, Brave, Firefox, Zen or Safari.

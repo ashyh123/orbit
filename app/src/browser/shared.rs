@@ -334,6 +334,22 @@ impl BrowserWindow {
             let boundary = space.pinned_count();
             space.tabs.insert(boundary, tab);
         }
+        let mut stale_previews = Vec::new();
+        for &space_id in old_spaces.keys() {
+            if let Some(old) = self.space_previews.remove(&space_id) {
+                stale_previews.push(old);
+            }
+            self.ephemeral_space_preview_jpegs.remove(&space_id);
+            self.preview_captured_at.remove(&space_id);
+            self.space_adblock.remove(&space_id);
+        }
+        if !stale_previews.is_empty() {
+            cx.defer(move |cx| {
+                for img in stale_previews {
+                    cx.drop_image(img, None);
+                }
+            });
+        }
         let orphans = old_spaces.into_values().flat_map(|space| space.tabs);
         let space = &mut self.spaces[orphan_home];
         let boundary = space.pinned_count();

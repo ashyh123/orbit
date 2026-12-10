@@ -177,8 +177,22 @@ impl List {
         self.items.insert(0, item);
     }
 
-    /// Brings the list up to date, and says if that finished a download.
-    pub fn apply(&mut self, update: DownloadUpdate, now: Instant) -> Option<Notice> {
+    /// Keeps at most [`MAX_KEPT`] finished non-private downloads in memory so
+    /// long-running sessions and `to_page()` broadcasts stay bounded.
+    fn trim_finished(&mut self) {
+        let mut kept_finished = 0usize;
+        self.items.retain(|item| {
+            if item.is_active() || item.private {
+                return true;
+            }
+            kept_finished += 1;
+            kept_finished <= MAX_KEPT
+        });
+    }
+
+    /// Brings the list up to date, returning any completion notice and whether
+    /// this update transitioned a download to a terminal finished state.
+    pub fn apply(&mut self, update: DownloadUpdate, now: Instant) -> (Option<Notice>, bool) {
         let url = if update.url.len() > MAX_URL {
             String::new()
         } else {
@@ -217,15 +231,17 @@ impl List {
             }
         };
         if !was_active || item.is_active() {
-            return None;
+            return (None, false);
         }
         item.finished = Some(now);
         item.speed = 0;
-        match item.state {
+        let notice = match item.state {
             DownloadState::Complete => Some(Notice::Finished(item.name())),
             DownloadState::Failed => Some(Notice::Failed(item.name())),
             _ => None,
-        }
+        };
+        self.trim_finished();
+        (notice, true)
     }
 
     /// How many downloads are still going, paused ones included.
@@ -434,9 +450,7 @@ impl Downloads {
 
     fn apply(&mut self, update: DownloadUpdate, cx: &mut Context<Self>) {
         let private = update.private;
-        let running = self.list.running();
-        let notice = self.list.apply(update, Instant::now());
-        let finished = self.list.running() < running;
+        let (notice, finished) = self.list.apply(update, Instant::now());
         self.changed(finished, cx);
         if finished {
             // Takes the finished row back out of the sidebar.
@@ -526,11 +540,11 @@ mod tests {
         let now = Instant::now();
         assert_eq!(
             list.apply(update(1, 50, DownloadState::InProgress), now),
-            None
+            (None, false)
         );
         assert_eq!(
             list.apply(update(1, 100, DownloadState::InProgress), now),
-            None
+            (None, false)
         );
         assert_eq!(list.items.len(), 1);
         assert_eq!(list.items[0].progress(), Some(0.5));
@@ -552,17 +566,17 @@ mod tests {
         list.apply(update(1, 50, DownloadState::InProgress), now);
         assert_eq!(
             list.apply(update(1, 200, DownloadState::Complete), now),
-            Some(Notice::Finished("a.zip".into()))
+            (Some(Notice::Finished("a.zip".into())), true)
         );
         // CEF repeats the last state.
         assert_eq!(
             list.apply(update(1, 200, DownloadState::Complete), now),
-            None
+            (None, false)
         );
         list.apply(update(2, 1, DownloadState::InProgress), now);
         assert_eq!(
             list.apply(update(2, 1, DownloadState::Failed), now),
-            Some(Notice::Failed("a.zip".into()))
+            (Some(Notice::Failed("a.zip".into())), true)
         );
     }
 
@@ -573,7 +587,7 @@ mod tests {
         list.apply(update(1, 50, DownloadState::InProgress), now);
         assert_eq!(
             list.apply(update(1, 50, DownloadState::Cancelled), now),
-            None
+            (None, true)
         );
     }
 
@@ -769,5 +783,93 @@ mod tests {
             .map(Item::name)
             .collect();
         assert_eq!(private, ["private-active.zip", "private-done.zip"]);
+    }
+
+    #[test]
+    fn instant_terminal_download_reports_finished() {
+        let mut list = List::default();
+        let now = Instant::now();
+
+        let (notice, finished) = list.apply(update(1, 200, DownloadState::Complete), now);
+        assert_eq!(notice, Some(Notice::Finished("a.zip".into())));
+        assert!(finished);
+        assert_eq!(list.running(), 0);
+        assert_eq!(list.items[0].finished, Some(now));
+        assert_eq!(list.items[0].speed, 0);
+
+        // Repeating the same terminal state does not report another finish.
+        assert_eq!(
+            list.apply(update(1, 200, DownloadState::Complete), now),
+            (None, false)
+        );
+
+        let private_cancelled = DownloadUpdate {
+            private: true,
+            ..update(2, 0, DownloadState::Cancelled)
+        };
+        assert_eq!(list.apply(private_cancelled, now), (None, true));
+        assert_eq!(list.in_sidebar(now, true).count(), 1);
+        list.drop_private(now + NOTICE_TIME);
+        assert_eq!(list.items.iter().filter(|item| item.private).count(), 0);
+
+        let private_failed = DownloadUpdate {
+            private: true,
+            ..update(3, 10, DownloadState::Failed)
+        };
+        assert_eq!(
+            list.apply(private_failed, now),
+            (Some(Notice::Failed("a.zip".into())), true)
+        );
+    }
+
+    #[test]
+    fn finished_non_private_downloads_are_trimmed_to_max_kept_in_memory() {
+        let mut list = List::default();
+        let now = Instant::now();
+
+        let mut active = update(1, 50, DownloadState::InProgress);
+        active.path = "/Users/me/Downloads/active.zip".into();
+        list.apply(active, now);
+
+        let mut private_done = update(2, 200, DownloadState::Complete);
+        private_done.path = "/Users/me/Downloads/private-done.zip".into();
+        private_done.private = true;
+        list.apply(private_done, now);
+
+        let extra = 15;
+        for i in 0..(MAX_KEPT + extra) {
+            let mut item = update(10 + i as u32, 200, DownloadState::Complete);
+            item.path = format!("/Users/me/Downloads/file-{i}.zip").into();
+            let (_, finished) = list.apply(item, now);
+            assert!(finished);
+        }
+
+        let finished_non_private: Vec<_> = list
+            .items()
+            .iter()
+            .filter(|item| !item.is_active() && !item.private)
+            .map(Item::name)
+            .collect();
+        assert_eq!(finished_non_private.len(), MAX_KEPT);
+        assert_eq!(
+            finished_non_private.first().map(String::as_str),
+            Some(format!("file-{}.zip", MAX_KEPT + extra - 1).as_str())
+        );
+        assert_eq!(
+            finished_non_private.last().map(String::as_str),
+            Some(format!("file-{extra}.zip").as_str())
+        );
+
+        // Active and private entries remain untouched by MAX_KEPT trimming.
+        assert_eq!(list.items().len(), MAX_KEPT + 2);
+        assert!(list.items().iter().any(|item| item.name() == "active.zip"));
+        assert!(list
+            .items()
+            .iter()
+            .any(|item| item.name() == "private-done.zip"));
+
+        // `to_page()` stays bounded to active + MAX_KEPT finished non-private entries.
+        let page = list.to_page();
+        assert_eq!(page.as_array().map(Vec::len), Some(MAX_KEPT + 1));
     }
 }

@@ -486,9 +486,105 @@ wrap_resource_request_handler! {
     }
 }
 
+/// Type-erased wrapper carrying a `!Send` value across threads solely so it can
+/// be dropped on CEF's UI thread.
+///
+/// The inner box is wrapped in `ManuallyDrop` so that if `post_task` fails at
+/// shutdown (or a queued task is discarded off the UI thread), the `!Send`
+/// value is leaked rather than dropped off the UI thread.
+struct UiDropPayload(std::mem::ManuallyDrop<Box<dyn std::any::Any>>);
+
+// SAFETY: `UiDropPayload` is never dereferenced off the UI thread; its inner
+// value is only dropped inside `drop_on_ui` after verifying
+// `cef::currently_on(ThreadId::UI) != 0`.
+unsafe impl Send for UiDropPayload {}
+
+impl UiDropPayload {
+    fn new<T: 'static>(value: T) -> Self {
+        Self(std::mem::ManuallyDrop::new(Box::new(value)))
+    }
+
+    fn drop_on_ui(mut self) {
+        // SAFETY: caller verified `cef::currently_on(ThreadId::UI) != 0`, and
+        // `self` is consumed so the inner value is dropped at most once.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
+wrap_task! {
+    struct DropOnUiThreadTask {
+        payload: Arc<Mutex<Option<UiDropPayload>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let Some(payload) = self
+                .payload
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take()
+            else {
+                return;
+            };
+            if cef::currently_on(ThreadId::UI) != 0 {
+                payload.drop_on_ui();
+            }
+        }
+    }
+}
+
+/// Keeps a UI-thread-only value (such as `Rc<PageState>`) inside a CEF handler
+/// that may receive its final release on CEF's IO thread.
+///
+/// If dropped on the UI thread, `T` drops immediately. If dropped off the UI
+/// thread, `T` is moved into a `cef::Task` posted to `ThreadId::UI` so its
+/// non-atomic refcounts are never touched off the UI thread (and leaked if
+/// `post_task` fails during shutdown).
+struct UiThreadOnly<T: 'static>(Option<T>);
+
+impl<T: 'static> UiThreadOnly<T> {
+    fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+}
+
+impl<T: Clone + 'static> Clone for UiThreadOnly<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: 'static> std::ops::Deref for UiThreadOnly<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("UiThreadOnly accessed after drop")
+    }
+}
+
+impl<T: 'static> Drop for UiThreadOnly<T> {
+    fn drop(&mut self) {
+        let Some(value) = self.0.take() else {
+            return;
+        };
+        if cef::currently_on(ThreadId::UI) != 0 {
+            drop(value);
+            return;
+        }
+        let payload = Arc::new(Mutex::new(Some(UiDropPayload::new(value))));
+        let mut task = DropOnUiThreadTask::new(payload);
+        if cef::post_task(ThreadId::UI, Some(&mut task)) != 0 {
+            super::pump::schedule(0.);
+        }
+    }
+}
+
 wrap_request_handler! {
     struct InnerRequestHandler {
-        page: Rc<PageState>,
+        page: UiThreadOnly<Rc<PageState>>,
+        // Copied from `PageState` at construction so IO-thread callbacks
+        // (`auth_credentials`) never dereference `self.page`.
+        answers_requests: bool,
         adblock: Arc<super::adblock::AdblockControl>,
         resource_handler: ResourceRequestHandler,
     }
@@ -570,8 +666,8 @@ wrap_request_handler! {
         }
 
         /// Runs on CEF's IO thread, where nothing of the webview's can be
-        /// touched. The pump picks the sign-in up from here (see
-        /// `PageState::take_auth_asks`).
+        /// touched. Never dereferences `self.page` (`UiThreadOnly<Rc<PageState>>`).
+        /// The pump picks the sign-in up from here (see `PageState::take_auth_asks`).
         fn auth_credentials(
             &self,
             browser: Option<&mut Browser>,
@@ -583,7 +679,7 @@ wrap_request_handler! {
             _scheme: Option<&CefString>,
             callback: Option<&mut AuthCallback>,
         ) -> ::std::os::raw::c_int {
-            if !self.page.answers_requests {
+            if !self.answers_requests {
                 return 0;
             }
             let (Some(browser), Some(callback)) = (browser, callback) else {
@@ -610,7 +706,7 @@ wrap_request_handler! {
             certificates: Option<&[Option<X509Certificate>]>,
             callback: Option<&mut SelectClientCertificateCallback>,
         ) -> ::std::os::raw::c_int {
-            if !self.page.answers_requests {
+            if !self.answers_requests {
                 return 0;
             }
             let (Some(certificates), Some(callback)) = (certificates, callback) else {
@@ -651,7 +747,7 @@ wrap_request_handler! {
             _browser: Option<&mut Browser>,
             callback: Option<&mut UnresponsiveProcessCallback>,
         ) -> ::std::os::raw::c_int {
-            if !self.page.answers_requests {
+            if !self.answers_requests {
                 return 0;
             }
             let Some(callback) = callback else { return 0 };
@@ -726,9 +822,15 @@ pub(crate) struct GpuiCefRequestHandler;
 impl GpuiCefRequestHandler {
     #[allow(clippy::new_ret_no_self)]
     pub(crate) fn new(page: Rc<PageState>) -> RequestHandler {
+        let answers_requests = page.answers_requests;
         let adblock = page.shared.adblock();
         let resource_handler = GpuiCefResourceRequestHandler::new(Arc::clone(&adblock));
-        InnerRequestHandler::new(page, adblock, resource_handler)
+        InnerRequestHandler::new(
+            UiThreadOnly::new(page),
+            answers_requests,
+            adblock,
+            resource_handler,
+        )
     }
 }
 

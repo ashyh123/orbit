@@ -604,10 +604,13 @@ impl BrowserWindow {
             false,
             None,
         );
+        let parent = cx.entity();
         let host = SharedString::from(display_host(origin));
         let request = request.to_string();
         let asked = request.clone();
         let opened = cx.open_window(options, move |window, cx| {
+            cx.observe_release_in(&parent, window, |_, window, _| window.remove_window())
+                .detach();
             cx.new(|cx| {
                 SharePicker::new(
                     browser, tab_id, request, host, has_access, sources, window, cx,
@@ -652,18 +655,24 @@ impl BrowserWindow {
         source: Option<SourceKind>,
         cx: &mut Context<Self>,
     ) {
-        let picker = self.sharing.picker.take();
+        let Some(picker) = self
+            .sharing
+            .picker
+            .take_if(|open| open.tab == tab_id && open.request == request)
+        else {
+            return;
+        };
         let Some(webview) = self.tab_webview(tab_id) else {
             return;
         };
-        let reply = match (source, picker) {
-            (Some(source), Some(picker)) if picker.tab == tab_id => {
+        let reply = match source {
+            Some(source) => {
                 self.sharing
                     .state
                     .source_chosen(tab_id, &picker.origin, Instant::now());
                 json!({ "id": request, "event": "picked", "source": source.media_id() })
             }
-            _ => json!({ "id": request, "event": "cancelled" }),
+            None => json!({ "id": request, "event": "cancelled" }),
         };
         reply_to_share(&webview, reply, cx);
     }
@@ -804,6 +813,7 @@ pub(super) struct SharePicker {
     sources: Vec<Source>,
     thumbnails: HashMap<usize, Arc<RenderImage>>,
     selected: Option<usize>,
+    finished: bool,
     focus: FocusHandle,
 }
 
@@ -821,6 +831,30 @@ impl SharePicker {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        cx.on_release(|this, cx| {
+            let remaining = std::mem::take(&mut this.thumbnails);
+            if !remaining.is_empty() {
+                cx.defer(move |cx| {
+                    for img in remaining.into_values() {
+                        cx.drop_image(img, None);
+                    }
+                });
+            }
+            if !this.finished {
+                this.finished = true;
+                let browser = this.browser;
+                let tab = this.tab;
+                let request = std::mem::take(&mut this.request);
+                cx.defer(move |cx| {
+                    browser
+                        .update(cx, |browser, _, cx| {
+                            browser.on_picked(tab, &request, None, cx);
+                        })
+                        .ok();
+                });
+            }
+        })
+        .detach();
         let kinds: Vec<SourceKind> = sources.iter().map(|source| source.kind).collect();
         // One by one, so that the list is usable right away and fills in.
         cx.spawn(async move |this, cx| {
@@ -833,7 +867,7 @@ impl SharePicker {
                 };
                 let open = this.update(cx, |this, cx| {
                     if let Some(old) = this.thumbnails.insert(index, picture) {
-                        cx.drop_image(old, None);
+                        cx.defer(move |cx| cx.drop_image(old, None));
                     }
                     cx.notify();
                 });
@@ -852,18 +886,20 @@ impl SharePicker {
             sources,
             thumbnails: HashMap::new(),
             selected: None,
+            finished: false,
             focus,
         }
     }
 
     fn finish(&mut self, share: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.finished = true;
         let source = self
             .selected
             .filter(|_| share)
             .and_then(|index| self.sources.get(index))
             .map(|source| source.kind);
         for (_, img) in self.thumbnails.drain() {
-            cx.drop_image(img, None);
+            cx.drop_image(img, Some(window));
         }
         let (tab, request) = (self.tab, std::mem::take(&mut self.request));
         self.browser

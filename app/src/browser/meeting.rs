@@ -83,6 +83,21 @@ impl Calls {
         let mut seen = self.prompts_seen.borrow_mut();
         seen.entry((tab, request)).or_insert_with(Instant::now);
     }
+
+    fn forget_tab(&mut self, tab_id: u64) {
+        self.controls.remove(&tab_id);
+        self.prompts_seen
+            .borrow_mut()
+            .retain(|(tab, _), _| *tab != tab_id);
+    }
+
+    fn retain_prompts(&self, tab_id: u64, pending_ids: &[u64]) {
+        let mut seen = self.prompts_seen.borrow_mut();
+        if seen.is_empty() {
+            return;
+        }
+        seen.retain(|(tab, req_id), _| *tab != tab_id || pending_ids.contains(req_id));
+    }
 }
 
 /// Whether a strip that appeared at `seen` has been up long enough to allow.
@@ -99,6 +114,7 @@ pub(super) struct CallWindow {
     browser: WeakEntity<BrowserWindow>,
     browser_window: WindowHandle<BrowserWindow>,
     _observe: Subscription,
+    _observe_release: Subscription,
 }
 
 /// Whether the microphone and camera are on, as the call page shows them.
@@ -118,7 +134,7 @@ enum Control {
 impl BrowserWindow {
     /// Follows a new webview's device requests and call state.
     pub(super) fn watch_calls(tab_id: u64, webview: &Entity<Webview>, cx: &mut Context<Self>) {
-        cx.observe(webview, |this, webview, cx| {
+        cx.observe(webview, move |this, webview, cx| {
             let page = webview.read(cx);
             // Chromium keeps zoom per site, for good: a call that popped out
             // and never came back (the app quit) left its site zoomed out.
@@ -144,6 +160,19 @@ impl BrowserWindow {
                 log::debug!("answering {} as remembered: {allow}", request.origin);
                 page.answer_permission(request.id, allow);
             }
+            // Drop timestamps for requests that were withdrawn or dismissed.
+            if !this.calls.prompts_seen.borrow().is_empty() {
+                let pending_ids: Vec<u64> = page
+                    .permission_requests()
+                    .into_iter()
+                    .map(|request| request.id)
+                    .collect();
+                this.calls.retain_prompts(tab_id, &pending_ids);
+            }
+        })
+        .detach();
+        cx.observe_release(webview, move |this, _, _| {
+            this.calls.forget_tab(tab_id);
         })
         .detach();
         cx.subscribe(webview, move |this, _, event: &WebviewEvent, cx| {
@@ -353,8 +382,11 @@ impl BrowserWindow {
                 crate::window_chrome::make_resizable(window);
                 // A resizable window gets its traffic lights back.
                 crate::window_chrome::set_traffic_lights_hidden(window, true);
+                let observe_release =
+                    cx.observe_release_in(&observed, window, |_, window, _| window.remove_window());
                 cx.new(|cx| CallWindow {
                     _observe: cx.observe(&observed, |_, _, cx| cx.notify()),
+                    _observe_release: observe_release,
                     browser,
                     browser_window,
                 })
@@ -1037,5 +1069,51 @@ mod tests {
         assert!(controls_script(None).contains(r#"const press = "";"#));
         assert!(controls_script(Some(Control::Camera)).contains(r#"const press = "cam";"#));
         assert!(controls_script(None).contains("gpui-cef:message:"));
+    }
+
+    #[test]
+    fn forget_tab_prunes_controls_and_prompts_for_only_that_tab() {
+        let mut calls = Calls::default();
+        calls.controls.insert(
+            1,
+            Controls {
+                microphone: Some(true),
+                camera: Some(false),
+            },
+        );
+        calls.controls.insert(
+            2,
+            Controls {
+                microphone: Some(false),
+                camera: Some(true),
+            },
+        );
+        calls.saw_prompt(1, 10);
+        calls.saw_prompt(1, 11);
+        calls.saw_prompt(2, 10);
+
+        calls.forget_tab(1);
+
+        assert!(!calls.controls.contains_key(&1));
+        assert!(calls.controls.contains_key(&2));
+        let seen = calls.prompts_seen.borrow();
+        assert!(!seen.contains_key(&(1, 10)));
+        assert!(!seen.contains_key(&(1, 11)));
+        assert!(seen.contains_key(&(2, 10)));
+    }
+
+    #[test]
+    fn retain_prompts_prunes_withdrawn_requests_for_tab() {
+        let calls = Calls::default();
+        calls.saw_prompt(1, 10);
+        calls.saw_prompt(1, 20);
+        calls.saw_prompt(2, 10);
+
+        calls.retain_prompts(1, &[20]);
+
+        let seen = calls.prompts_seen.borrow();
+        assert!(!seen.contains_key(&(1, 10)));
+        assert!(seen.contains_key(&(1, 20)));
+        assert!(seen.contains_key(&(2, 10)));
     }
 }

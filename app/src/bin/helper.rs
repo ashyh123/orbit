@@ -631,8 +631,18 @@ mod renderer {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn exit_code_from_cef(code: i32) -> std::process::ExitCode {
+    if code == 0 {
+        std::process::ExitCode::SUCCESS
+    } else {
+        let byte = code as u8;
+        std::process::ExitCode::from(if byte == 0 { 1 } else { byte })
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn main() {
+fn main() -> std::process::ExitCode {
     use cef::{api_hash, args::Args, execute_process, library_loader, sys};
 
     let args = Args::new();
@@ -656,29 +666,36 @@ fn main() {
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
 
     let mut app = renderer::OrbitHelperApp::new();
-    execute_process(
+    let code = execute_process(
         Some(args.as_main_args()),
         Some(&mut app),
         std::ptr::null_mut(),
     );
+    drop(app);
+    drop(_loader);
+    drop(_sandbox);
+    exit_code_from_cef(code)
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn main() {
+fn main() -> std::process::ExitCode {
     use cef::{api_hash, args::Args, execute_process, sys};
 
     let args = Args::new();
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
 
     let mut app = renderer::OrbitHelperApp::new();
-    execute_process(
+    let code = execute_process(
         Some(args.as_main_args()),
         Some(&mut app),
         std::ptr::null_mut(),
     );
+    drop(app);
+    exit_code_from_cef(code)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn main() {
+fn main() -> std::process::ExitCode {
     eprintln!("this helper is only used by CEF on macOS, Linux, and Windows");
+    std::process::ExitCode::SUCCESS
 }

@@ -105,7 +105,7 @@ pub(crate) enum Frame {
 #[derive(Default)]
 struct FrameSlot {
     frame: RefCell<Option<Frame>>,
-    stale_cpu: RefCell<Option<Arc<RenderImage>>>,
+    stale_cpu: RefCell<Vec<Arc<RenderImage>>>,
 }
 
 impl FrameSlot {
@@ -113,18 +113,22 @@ impl FrameSlot {
         // If the outgoing frame was a CPU one, it has to be dropped from gpui's
         // texture cache, so remember it.
         if let Some(Frame::Cpu(old)) = self.frame.replace(Some(frame)) {
-            *self.stale_cpu.borrow_mut() = Some(old);
+            self.stale_cpu.borrow_mut().push(old);
         }
     }
 
     fn clear(&self) {
         if let Some(Frame::Cpu(old)) = self.frame.replace(None) {
-            *self.stale_cpu.borrow_mut() = Some(old);
+            self.stale_cpu.borrow_mut().push(old);
         }
     }
 
-    fn take_stale(&self) -> Option<Arc<RenderImage>> {
-        self.stale_cpu.borrow_mut().take()
+    fn take_stale(&self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut *self.stale_cpu.borrow_mut())
+    }
+
+    fn has_stale(&self) -> bool {
+        !self.stale_cpu.borrow().is_empty()
     }
 }
 
@@ -570,7 +574,7 @@ impl Shared {
         {
             *self.copier.borrow_mut() = None;
         }
-        if self.view.stale_cpu.borrow().is_some() || self.popup.stale_cpu.borrow().is_some() {
+        if self.view.has_stale() || self.popup.has_stale() {
             self.dirty.set(true);
         }
     }
@@ -865,10 +869,9 @@ impl Shared {
 
     /// Takes the stale frames that gpui should release from its texture cache.
     pub(crate) fn take_stale_cpu_frames(&self) -> Vec<Arc<RenderImage>> {
-        [self.view.take_stale(), self.popup.take_stale()]
-            .into_iter()
-            .flatten()
-            .collect()
+        let mut stale = self.view.take_stale();
+        stale.extend(self.popup.take_stale());
+        stale
     }
 
     pub(crate) fn take_dirty(&self) -> bool {
@@ -1856,6 +1859,32 @@ mod tests {
         assert!(!shared.take_dirty());
         shared.release_osr_buffers();
         assert!(!shared.take_dirty());
+        assert!(shared.take_stale_cpu_frames().is_empty());
+    }
+
+    #[test]
+    fn replacing_multiple_cpu_frames_before_drain_keeps_every_stale_frame() {
+        let shared = Shared::new("about:blank".into());
+        let first = cpu_frame(2, 2);
+        let second = cpu_frame(2, 2);
+        let third = cpu_frame(2, 2);
+        let popup_first = cpu_frame(3, 3);
+        let popup_second = cpu_frame(3, 3);
+
+        // Multiple view and popup paints arrive before the next pump tick drains them.
+        shared.put_frame(Frame::Cpu(first.clone()));
+        shared.put_frame(Frame::Cpu(second.clone()));
+        shared.put_frame(Frame::Cpu(third));
+        shared.put_popup_frame(Frame::Cpu(popup_first.clone()));
+        shared.put_popup_frame(Frame::Cpu(popup_second.clone()));
+        shared.set_popup_visible(false);
+
+        let stale = shared.take_stale_cpu_frames();
+        assert_eq!(stale.len(), 4);
+        assert!(Arc::ptr_eq(&stale[0], &first));
+        assert!(Arc::ptr_eq(&stale[1], &second));
+        assert!(Arc::ptr_eq(&stale[2], &popup_first));
+        assert!(Arc::ptr_eq(&stale[3], &popup_second));
         assert!(shared.take_stale_cpu_frames().is_empty());
     }
 

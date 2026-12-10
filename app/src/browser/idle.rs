@@ -62,6 +62,9 @@ const WARN_PRESSURE_CAP: usize = 3;
 /// How long an agent still connected must go without a call before its
 /// Space may go cold: long enough for it to think between steps.
 const AGENT_QUIET: Duration = Duration::from_secs(5 * 60);
+/// How long to wait before freezing or probing a tab again after it answered
+/// that it has unsaved work or active media.
+const BUSY_BACKOFF: Duration = Duration::from_secs(300);
 /// What a page's answer starts with, among its messages.
 const ANSWER_PREFIX: &str = "orbit-idle:";
 /// Whether the page has something to lose, as a JavaScript expression. Looks
@@ -108,6 +111,9 @@ pub(super) struct SpareAgentTab {
 pub(super) struct IdleTabs {
     /// Tabs asked at the last look, and not answered yet.
     asked: HashSet<u64>,
+    /// Tabs that answered `"true"` (active work/media), mapped to the Unix
+    /// timestamp until which idle freezing and probing backs off.
+    busy_until: HashMap<u64, u64>,
     /// Tabs put to sleep since an agent last reached their page, so the next
     /// agent call that does is told, once, that the page was reloaded.
     slept: HashSet<u64>,
@@ -117,6 +123,28 @@ pub(super) struct IdleTabs {
     pub(super) spare_agent_tab: Option<SpareAgentTab>,
     /// Debounced timer task that allocates a replacement `spare_agent_tab`.
     pub(super) spare_warm_task: Option<Task<()>>,
+}
+
+impl IdleTabs {
+    fn is_busy(&self, id: u64, now: u64) -> bool {
+        is_busy(&self.busy_until, id, now)
+    }
+
+    fn mark_busy(&mut self, id: u64, now: u64) {
+        self.busy_until
+            .insert(id, now.saturating_add(BUSY_BACKOFF.as_secs()));
+    }
+
+    fn prune(&mut self, existing: &HashSet<u64>, now: u64) {
+        self.slept.retain(|id| existing.contains(id));
+        self.last_notify_purge.retain(|id, _| existing.contains(id));
+        self.busy_until
+            .retain(|id, until| existing.contains(id) && now < *until);
+    }
+}
+
+fn is_busy(busy_until: &HashMap<u64, u64>, id: u64, now: u64) -> bool {
+    busy_until.get(&id).is_some_and(|&until| now < until)
 }
 
 /// An agent in a Space, as far as the Space going cold goes.
@@ -215,7 +243,7 @@ impl TabUse {
 /// going to sleep, and each look asks again, as it may be done by now.
 fn to_archive(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
     tabs.iter()
-        .filter(|tab| !tab.pinned && !tab.in_use && !tab.in_call && !tab.held)
+        .filter(|tab| !tab.pinned && !tab.in_use && !tab.in_call && !tab.held && !tab.playing_audio)
         .filter(|tab| tab.unused_for(limit, now))
         .map(|tab| tab.id)
         .collect()
@@ -233,7 +261,7 @@ fn to_sleep(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
 
 /// Whether a tab can be frozen without losing user-visible playback or state.
 fn can_freeze(tab: &TabUse) -> bool {
-    tab.loaded && !tab.frozen && !tab.stays_awake() && !tab.playing_audio
+    tab.loaded && !tab.frozen && !tab.stays_awake()
 }
 
 /// The loaded background tabs that are ready to freeze. Tabs in the active
@@ -251,6 +279,53 @@ fn to_freeze(tabs: &[TabUse], tab_limit: Duration, space_limit: Duration, now: u
         })
         .map(|tab| tab.id)
         .collect()
+}
+
+/// Like [`to_freeze`], skipping tabs with an in-flight idle probe (`asked`) or
+/// still inside their post-`"true"` backoff window (`busy_until`).
+fn to_freeze_eligible(
+    tabs: &[TabUse],
+    tab_limit: Duration,
+    space_limit: Duration,
+    now: u64,
+    asked: &HashSet<u64>,
+    busy_until: &HashMap<u64, u64>,
+) -> Vec<u64> {
+    to_freeze(tabs, tab_limit, space_limit, now)
+        .into_iter()
+        .filter(|id| !asked.contains(id) && !is_busy(busy_until, *id, now))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleAnswerAction {
+    Archive,
+    Sleep,
+    Keep,
+}
+
+/// Decides what to do when a tab answers `"false"` (nothing to lose) to an
+/// idle probe, re-checking current eligibility so a tab asked only for archive
+/// that became pinned/held is not accidentally slept.
+fn decide_idle_answer(
+    id: u64,
+    user_tabs: &[TabUse],
+    cold_sleep_ids: &[u64],
+    archive_limit: Option<Duration>,
+    sleep_limit: Option<Duration>,
+    now: u64,
+) -> IdleAnswerAction {
+    if archive_limit.is_some_and(|limit| to_archive(user_tabs, limit, now).contains(&id)) {
+        return IdleAnswerAction::Archive;
+    }
+    let eligible_to_sleep = sleep_limit
+        .is_some_and(|limit| to_sleep(user_tabs, limit, now).contains(&id))
+        || cold_sleep_ids.contains(&id);
+    if eligible_to_sleep {
+        IdleAnswerAction::Sleep
+    } else {
+        IdleAnswerAction::Keep
+    }
 }
 
 /// The loaded Today tabs past `cap` most recently used, which sleep early
@@ -387,13 +462,13 @@ impl BrowserWindow {
 
     /// The loaded tabs of every cold agent Space that may sleep now.
     fn cold_space_tabs(&self, limit: Option<Duration>, now: u64, cx: &Context<Self>) -> Vec<u64> {
+        let window_id = self.browser_window_id(cx);
         (0..self.spaces.len())
             .filter(|&index| self.spaces[index].is_agent_controlled())
             .filter(|&index| is_cold(&self.space_use(index, cx), limit, now))
             .flat_map(|index| {
                 let space = &self.spaces[index];
                 let in_active_space = index == self.current;
-                let window_id = self.browser_window_id(cx);
                 let tabs: Vec<TabUse> = space
                     .favorites
                     .iter()
@@ -401,6 +476,28 @@ impl BrowserWindow {
                     .map(|tab| self.tab_use(tab, in_active_space, window_id, cx))
                     .collect();
                 to_sleep_cold(&tabs)
+            })
+            .filter(|id| !self.idle.is_busy(*id, now))
+            .collect()
+    }
+
+    /// Tabs of agent-controlled Spaces whose agent is idle or finished,
+    /// eligible for eviction under `Level::Warning` memory pressure.
+    fn idle_agent_space_tabs(&self, cx: &Context<Self>) -> Vec<TabUse> {
+        let window_id = self.browser_window_id(cx);
+        (0..self.spaces.len())
+            .filter(|&index| {
+                self.spaces[index].is_agent_controlled()
+                    && agent_lets_go(self.space_use(index, cx).agent)
+            })
+            .flat_map(|index| {
+                let space = &self.spaces[index];
+                let in_active_space = index == self.current;
+                space
+                    .favorites
+                    .iter()
+                    .chain(&space.tabs)
+                    .map(move |tab| self.tab_use(tab, in_active_space, window_id, cx))
             })
             .collect()
     }
@@ -444,6 +541,9 @@ impl BrowserWindow {
             let uses = self.tab_uses(cx);
             let mut archived = Vec::new();
             for id in to_archive(&uses, limit, now) {
+                if self.idle.is_busy(id, now) {
+                    continue;
+                }
                 let loaded = uses.iter().any(|tab| tab.id == id && tab.loaded);
                 if !loaded || unanswered.contains(&id) {
                     archived.push(id);
@@ -454,12 +554,16 @@ impl BrowserWindow {
             self.archive_tabs(archived, now, cx);
         }
         let existing: HashSet<u64> = self.all_tabs().map(|tab| tab.id).collect();
-        self.idle.slept.retain(|id| existing.contains(id));
-        self.idle
-            .last_notify_purge
-            .retain(|id, _| existing.contains(id));
+        self.idle.prune(&existing, now);
         let uses = self.tab_uses(cx);
-        for id in to_freeze(&uses, TAB_FREEZE_DELAY, SPACE_FREEZE_DELAY, now) {
+        for id in to_freeze_eligible(
+            &uses,
+            TAB_FREEZE_DELAY,
+            SPACE_FREEZE_DELAY,
+            now,
+            &self.idle.asked,
+            &self.idle.busy_until,
+        ) {
             self.freeze_tab(id, cx);
         }
         for tab in &uses {
@@ -500,7 +604,7 @@ impl BrowserWindow {
         let mut seen = HashSet::new();
         sleepy.retain(|id| seen.insert(*id));
         for id in sleepy {
-            if self.idle.asked.contains(&id) {
+            if self.idle.asked.contains(&id) || self.idle.is_busy(id, now) {
                 continue;
             }
             if unanswered.contains(&id) {
@@ -530,8 +634,10 @@ impl BrowserWindow {
             };
             let tab = self.spaces[space].tabs.remove(index);
             archived.push((tab.url(cx), tab.title(cx)));
-            self.recent.retain(|recent| *recent != id);
-            self.floated.remove(&id);
+            self.teardown_tab_page(&tab, cx);
+            if let Some(old) = tab.favicon {
+                super::drop_image_deferred(old, cx);
+            }
         }
         let count = archived.len();
         crate::archive::add(archived, now);
@@ -562,29 +668,67 @@ impl BrowserWindow {
         if !self.idle.asked.remove(&id) {
             return;
         }
+        let now = unix_now();
         if answer == "true" {
+            self.idle.mark_busy(id, now);
             return;
         }
-        let now = unix_now();
-        let overdue = self
-            .archive_limit()
-            .is_some_and(|limit| to_archive(&self.tab_uses(cx), limit, now).contains(&id));
-        if overdue {
-            self.archive_tabs(vec![id], now, cx);
-        } else {
-            self.sleep_tab(id, cx);
+        let settings = crate::settings::current();
+        let minutes = |minutes: u64| Duration::from_secs(minutes.saturating_mul(60));
+        let uses = self.tab_uses(cx);
+        let cold_sleep_ids =
+            self.cold_space_tabs(settings.space_sleep_minutes.map(minutes), now, cx);
+        match decide_idle_answer(
+            id,
+            &uses,
+            &cold_sleep_ids,
+            self.archive_limit(),
+            settings.tab_sleep_minutes.map(minutes),
+            now,
+        ) {
+            IdleAnswerAction::Archive => self.archive_tabs(vec![id], now, cx),
+            IdleAnswerAction::Sleep => self.sleep_tab(id, cx),
+            IdleAnswerAction::Keep => {}
         }
     }
 
     /// Unloads a background tab, leaving it as it looked. Showing it again
     /// loads it where it was.
     pub(super) fn sleep_tab(&mut self, id: u64, cx: &mut Context<Self>) {
-        // An agent may have started on it since it was asked.
-        if self.shows_tab(id) || self.agent_needs(id, cx) {
+        self.sleep_tab_internal(id, false, cx);
+    }
+
+    fn sleep_tab_internal(&mut self, id: u64, force_critical: bool, cx: &mut Context<Self>) {
+        // An agent, call, drag, floating video, or extension may have started
+        // using the tab since it was asked or queued for sleeping.
+        if self.shows_tab(id)
+            || self.agent_needs(id, cx)
+            || self.dragging_tab == Some(id)
+            || self.floated.contains(&id)
+        {
             return;
         }
-        // Its page goes, and any video floating from it with it.
-        self.floated.remove(&id);
+        let window_id = self.browser_window_id(cx);
+        let app: &App = cx;
+        let guarded = self.all_tabs().find(|tab| tab.id == id).is_some_and(|tab| {
+            let in_call = tab
+                .webview
+                .as_ref()
+                .is_some_and(|webview| webview.read(app).media_access().any());
+            let ext_held = self.extension_holds(tab, window_id, app);
+            let playing_audio = !force_critical && self.page_ui.audio.is_audible(id);
+            let notifies = !force_critical
+                && tab.webview.as_ref().is_some_and(|webview| {
+                    origin_of(&webview.read(app).url()).is_some_and(|origin| {
+                        let answer = self.notifications_answer(&origin);
+                        Permission::of(Some(&origin), answer) == Permission::Granted
+                    })
+                });
+            in_call || ext_held || playing_audio || notifies
+        });
+        if guarded {
+            return;
+        }
         let Some(tab) = self.tab_mut(id) else {
             return;
         };
@@ -670,6 +814,28 @@ impl BrowserWindow {
                         self.ask_if_idle(id, cx);
                     }
                 }
+                let idle_agent_tabs = self.idle_agent_space_tabs(cx);
+                for id in to_sleep_cold(&idle_agent_tabs) {
+                    self.sleep_tab(id, cx);
+                }
+                for tab in &idle_agent_tabs {
+                    if tab.loaded
+                        && !tab.in_use
+                        && !tab.in_call
+                        && !tab.held
+                        && !tab.playing_audio
+                        && !self.shows_tab(tab.id)
+                        && !self.agent_needs(tab.id, cx)
+                    {
+                        if let Some(webview) = self
+                            .all_tabs()
+                            .find(|t| t.id == tab.id)
+                            .and_then(|t| t.webview.as_ref())
+                        {
+                            webview.read(cx).purge_js_memory();
+                        }
+                    }
+                }
                 self.clear_space_previews_if_not_overview(cx);
             }
             crate::memory_pressure::Level::Critical => {
@@ -691,7 +857,7 @@ impl BrowserWindow {
                     }
                 }
                 for id in ids {
-                    self.sleep_tab(id, cx);
+                    self.sleep_tab_internal(id, true, cx);
                 }
                 self.clear_space_previews_if_not_overview(cx);
             }
@@ -1159,5 +1325,148 @@ mod tests {
             [2]
         );
         assert_eq!(over_the_cap_with_limit(&tabs, 0), [2]);
+    }
+
+    #[test]
+    fn to_freeze_excludes_asked_tabs_in_same_tick() {
+        let tabs = [tab(1, 1), tab(2, 1)];
+        let asked = HashSet::from([1]);
+        let busy = HashMap::new();
+        assert_eq!(
+            to_freeze_eligible(
+                &tabs,
+                TAB_FREEZE_DELAY,
+                SPACE_FREEZE_DELAY,
+                NOW,
+                &asked,
+                &busy,
+            ),
+            [2]
+        );
+    }
+
+    #[test]
+    fn busy_backoff_prevents_30s_freeze_and_probe_thrashing() {
+        let mut idle = IdleTabs::default();
+        let tabs = [tab(1, 1), tab(2, 1)];
+        idle.mark_busy(1, NOW);
+
+        // 30s later (next tick): tab 1 is still in backoff and must not be
+        // re-frozen or re-probed.
+        assert!(idle.is_busy(1, NOW + 30));
+        assert!(idle.is_busy(1, NOW + BUSY_BACKOFF.as_secs() - 1));
+        assert_eq!(
+            to_freeze_eligible(
+                &tabs,
+                TAB_FREEZE_DELAY,
+                SPACE_FREEZE_DELAY,
+                NOW + 30,
+                &idle.asked,
+                &idle.busy_until,
+            ),
+            [2]
+        );
+
+        // Once BUSY_BACKOFF expires, tab 1 becomes eligible again.
+        let after_backoff = NOW + BUSY_BACKOFF.as_secs();
+        assert!(!idle.is_busy(1, after_backoff));
+        assert_eq!(
+            to_freeze_eligible(
+                &tabs,
+                TAB_FREEZE_DELAY,
+                SPACE_FREEZE_DELAY,
+                after_backoff,
+                &idle.asked,
+                &idle.busy_until,
+            ),
+            [1, 2]
+        );
+
+        // Pruning drops closed tabs and expired backoff entries.
+        idle.mark_busy(1, NOW);
+        idle.mark_busy(2, NOW);
+        let existing = HashSet::from([1]);
+        idle.prune(&existing, NOW + 30);
+        assert!(idle.busy_until.contains_key(&1));
+        assert!(!idle.busy_until.contains_key(&2));
+        idle.prune(&existing, after_backoff);
+        assert!(idle.busy_until.is_empty());
+    }
+
+    #[test]
+    fn playing_audio_stays_awake_and_is_protected_under_warning_cap() {
+        let mut audio_tab = tab(1, 24);
+        audio_tab.playing_audio = true;
+        let quiet_tab = tab(2, 24);
+
+        assert!(audio_tab.stays_awake());
+        assert!(!can_freeze(&audio_tab));
+
+        let tabs = [audio_tab, quiet_tab];
+        assert_eq!(over_the_cap_with_limit(&tabs, 0), [2]);
+        assert_eq!(to_sleep(&tabs, HOUR, NOW), [2]);
+        assert_eq!(to_sleep_cold(&tabs), [2]);
+        assert_eq!(to_archive(&tabs, 12 * HOUR, NOW), [2]);
+
+        // Under Warning cap (3), a background music tab older than the cap stays loaded.
+        let mut pool: Vec<TabUse> = (0..6).map(|id| tab(id, id)).collect();
+        pool[5].playing_audio = true;
+        assert_eq!(over_the_cap_with_limit(&pool, WARN_PRESSURE_CAP), [3, 4]);
+    }
+
+    #[test]
+    fn on_idle_answer_does_not_sleep_ineligible_or_pinned_tab() {
+        // Tab asked by to_archive with tab_sleep_minutes = None, then pinned
+        // before its "false" answer arrived: must stay awake (Keep), not Sleep.
+        let pinned_tab = TabUse {
+            pinned: true,
+            ..tab(1, 24)
+        };
+        assert_eq!(
+            decide_idle_answer(1, &[pinned_tab], &[], Some(12 * HOUR), None, NOW),
+            IdleAnswerAction::Keep
+        );
+
+        // Tab asked by to_archive that became held before answering: Keep.
+        let held_tab = TabUse {
+            held: true,
+            ..tab(2, 24)
+        };
+        assert_eq!(
+            decide_idle_answer(2, &[held_tab], &[], Some(12 * HOUR), Some(HOUR), NOW),
+            IdleAnswerAction::Keep
+        );
+
+        // Unpinned overdue tab with archive enabled: Archive.
+        let overdue_today = tab(3, 24);
+        assert_eq!(
+            decide_idle_answer(3, &[overdue_today], &[], Some(12 * HOUR), None, NOW),
+            IdleAnswerAction::Archive
+        );
+
+        // Eligible tab under sleep timer: Sleep; ineligible (notifies): Keep.
+        let sleepy_tab = tab(4, 2);
+        let notifying_tab = TabUse {
+            notifies: true,
+            ..tab(5, 2)
+        };
+        assert_eq!(
+            decide_idle_answer(4, &[sleepy_tab], &[], None, Some(HOUR), NOW),
+            IdleAnswerAction::Sleep
+        );
+        assert_eq!(
+            decide_idle_answer(5, &[notifying_tab], &[], None, Some(HOUR), NOW),
+            IdleAnswerAction::Keep
+        );
+
+        // Cold agent Space tab: Sleep only if still in cold_sleep_ids.
+        assert_eq!(
+            decide_idle_answer(6, &[], &[6], None, None, NOW),
+            IdleAnswerAction::Sleep
+        );
+        assert_eq!(
+            decide_idle_answer(6, &[], &[], None, None, NOW),
+            IdleAnswerAction::Keep
+        );
     }
 }

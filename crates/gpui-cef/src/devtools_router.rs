@@ -52,6 +52,7 @@ struct Waiting {
 
 #[derive(Default)]
 struct State {
+    closed: bool,
     waiting: HashMap<u64, Waiting>,
     /// Per session, everyone listening. A listener that has gone is dropped
     /// the next time an event finds it gone.
@@ -81,7 +82,16 @@ impl Router {
         wake: Option<WakeCallback>,
     ) -> mpsc::Receiver<Answer> {
         let (sender, receiver) = mpsc::channel();
-        self.lock().waiting.insert(
+        let mut state = self.lock();
+        if state.closed {
+            drop(state);
+            sender.send(Err(SESSION_ENDED.to_string())).ok();
+            if let Some(wake) = wake {
+                wake();
+            }
+            return receiver;
+        }
+        state.waiting.insert(
             id,
             Waiting {
                 sender,
@@ -111,11 +121,14 @@ impl Router {
     /// the session does.
     pub fn subscribe(&self, session: &str) -> mpsc::Receiver<Event> {
         let (sender, receiver) = mpsc::channel();
-        self.lock()
-            .listeners
-            .entry(session.to_string())
-            .or_default()
-            .push(sender);
+        let mut state = self.lock();
+        if !state.closed {
+            state
+                .listeners
+                .entry(session.to_string())
+                .or_default()
+                .push(sender);
+        }
         receiver
     }
 
@@ -150,6 +163,7 @@ impl Router {
     pub fn end_all(&self) {
         let ended: Vec<Waiting> = {
             let mut state = self.lock();
+            state.closed = true;
             state.listeners.clear();
             state.waiting.drain().map(|(_, waiting)| waiting).collect()
         };
@@ -384,5 +398,50 @@ mod tests {
             rx_all.recv_timeout(SOON).unwrap(),
             Err(SESSION_ENDED.to_string())
         );
+    }
+
+    #[test]
+    fn post_close_subscribe_and_expect_fail_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let router = Router::default();
+        router.end_all();
+
+        // Post-close subscriptions return already-disconnected streams.
+        let root_events = router.subscribe(ROOT_SESSION);
+        let child_events = router.subscribe("S1");
+        assert!(matches!(
+            root_events.recv_timeout(SOON),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(matches!(
+            child_events.recv_timeout(SOON),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+
+        // Post-close `expect` and `expect_with_wake` immediately fail with
+        // `SESSION_ENDED` and invoke any wake callback without storing state.
+        let call = router.expect(100, None);
+        assert_eq!(
+            call.recv_timeout(SOON).unwrap(),
+            Err(SESSION_ENDED.to_string())
+        );
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = wakes.clone();
+        let wake: WakeCallback = Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        let call_with_wake = router.expect_with_wake(101, Some("S1"), Some(wake));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            call_with_wake.recv_timeout(SOON).unwrap(),
+            Err(SESSION_ENDED.to_string())
+        );
+
+        let state = router.lock();
+        assert!(state.closed);
+        assert!(state.waiting.is_empty());
+        assert!(state.listeners.is_empty());
     }
 }

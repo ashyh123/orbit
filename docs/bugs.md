@@ -52,9 +52,12 @@
   - `chrome_debug.log:378-379`：CEF `browser_info_manager.cc:853` 连续两次卡满 10 秒超时（`Timeout of new browser info response`）；
   - `chrome_debug.log:11, 20`：`host.html` 抛出 `Uncaught ReferenceError: __orbitReply is not defined`，随后精确 30 秒超时（`Failed to initialize Chrome side panel destination.`）；
   - `Sedna.log`：主线程出现 `190+` 次 `pump stall`（峰值 `cef=15354.7ms`）；
-  - `session.json`：Today 列表存在 7 个标签页（超过 `MOST_AWAKE = 6` 硬上限）。
+  - `session.json`：Today 列表存在 7 个标签页（超过当时的 `MOST_AWAKE = 6` 硬上限；该上限已在 `8d50063` 移除）。
 
 ### 根因与代码原理（四层协同导致）
+
+> 以下行号、常量与行为记录的是 2026-12-08 分析时的代码。此后根因 B、C 已修复（见修复方案中的完成标记），`idle.rs` 也在 `8d50063` 改为按内存压力卸载：常驻的 `MOST_AWAKE = 6` 上限已删除，仅在 macOS `Warning` 内存压力下按 LRU 保留 3 个（`WARN_PRESSURE_CAP`），`tab_sleep_minutes` 默认值由 30 改为 120。
+
 1. **根因 A（P0，直接打死“读取网页内容”）：CEF Alloy `OffscreenDocument` 子帧 10 秒超时 > 扩展 `js-kernel` 5 秒超时**
    - ChatGPT 扩展读取和操作网页的核心执行器运行在 `chrome.offscreen.createDocument("js-kernel-offscreen.html")` 中，其内部嵌套两层沙箱 iframe（`js-kernel-host.html` → `js-kernel.html`），并设下 **5 秒（`5e3`）**初始化硬超时（超时即抛 `JsKernelInitializationTimeoutError`）。
    - CEF Alloy 模式下，`OffscreenDocument` 的子帧不走 `CefBrowserHost` 正常创建流程，渲染进程发起同步 `GetNewBrowserInfo` 时无 `CefBrowserInfo` 应答，被 `cef/libcef/browser/browser_info_manager.cc:853` 阻塞整整 **10 秒**才超时放行（`10s > 5s`）。
@@ -73,18 +76,17 @@
 
 ### 修复方案（按优先级 P0 → P2）
 1. **P0 — 解决 CEF Alloy `OffscreenDocument` 10 秒超时**：在 `crates/gpui-cef` 补齐 Alloy 模式下扩展 `OffscreenDocument` 及其子帧的 `CefBrowserInfo` / `RenderFrameHost` 生命周期放行（或确认 CEF 158 `browser_info_manager.cc:853` 对隐藏扩展子帧的快速返回路径），避免 `GetNewBrowserInfo` 阻塞满 10 秒。
-2. **P1 — 让 `idle.rs` 感知扩展活动并自动解冻**：
+2. **P1 — 让 `idle.rs` 感知扩展活动并自动解冻**（已完成，`11ddae6`：`BrowserWindow::extension_holds` 让侧边栏/扩展访问持有的标签页免于冻结与休眠，扩展桥访问标签页时调用 `unfreeze_tab`）：
    - 在 `BrowserWindow::tab_use` / `agent_holds`（`app/src/browser/idle.rs:274-315`）中把关联了打开的扩展侧边栏或 `chrome.debugger` 的标签页纳入防冻结/防休眠保护；
    - 扩展桥访问或聚焦标签页时自动调用 `webview.unfreeze()`。
-3. **P1 — 消除 `host.html` 重载竞态与丢包**：
+3. **P1 — 消除 `host.html` 重载竞态与丢包**（已完成，`e070513`、`11ddae6`：可选链 `__orbitHold?.`/`__orbitReply?.`，`hello` 后重投在途调用）：
    - `app/src/browser/extensions.rs:1052-1056` 增加 URL/加载状态判重，避免无条件重载已就绪的 `host.html`；
    - `app/src/browser/extensions.rs:1339, 1350` 改为 `window.__orbitHold?.(...)` / `window.__orbitReply?.(...)`；
    - `app/src/extensions/shim.js:85-89` 在收到重载后的 `hello` 时，对 `pending` 中已 `ack` 未回包的调用重新投递并恢复超时/重发保护。
 4. **P2 — 主线程卡顿采样与协议提示**：采样排查 15.3s `cef=` 阻塞源；若用户需读取本地 HTML，引导使用 `http://127.0.0.1:<port>` 而非 `file://`。
 
 ### 临时规避方式
-- 将未使用的 Today 标签页控制在 6 个以内，避免触发 `MOST_AWAKE = 6` 快速卸载；
-- 尽量保持拓展区与目标本地网页停留在同一标签页/同一 Space，避免切走超过 2 分钟；
+- 根因 B/C 修复后，冻结与休眠不再影响侧边栏正在访问的标签页，无需再控制标签页数量或停留时间；剩余的失败主要来自根因 A（冷启动、Service Worker 重启后首次读取网页超时），可稍等后重试；
 - 一旦扩展侧边栏卡住，先关闭并重新打开侧边栏（必要时重载扩展）；本地文件改用本地 HTTP 服务（`http://localhost:...`）。
 
 ### 待与用户确认项

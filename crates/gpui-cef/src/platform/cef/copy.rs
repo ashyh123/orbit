@@ -61,8 +61,22 @@ impl SurfaceCopier {
             .create_pixel_buffer()
             .map_err(|status| format!("CVPixelBufferPoolCreatePixelBuffer failed: {status}"))?;
 
+        struct CacheFlushGuard<'a> {
+            cache: &'a CVMetalTextureCache,
+            armed: bool,
+        }
+        impl Drop for CacheFlushGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    // Otherwise the cache keeps CEF's surface marked in use.
+                    self.cache.flush(0);
+                }
+            }
+        }
+
+        let texture_cache = &self.texture_cache;
         let texture = |buffer: &CVPixelBuffer| {
-            self.texture_cache
+            texture_cache
                 .create_texture_from_image(
                     buffer.as_concrete_TypeRef(),
                     None,
@@ -75,19 +89,31 @@ impl SurfaceCopier {
                     format!("CVMetalTextureCacheCreateTextureFromImage failed: {status}")
                 })
         };
+        // Declared before the textures so it drops AFTER them (reverse drop
+        // order), flushing the cache on both normal and error exits once the
+        // CVMetalTextures are released.
+        let mut flush = CacheFlushGuard {
+            cache: texture_cache,
+            armed: false,
+        };
         let source_texture = texture(source)?;
+        flush.armed = true;
         let target_texture = texture(&target)?;
 
-        // SAFETY: both CVMetalTextures outlive the command buffer, which is
-        // waited on below.
+        // SAFETY: both pointers are checked non-null below, and both
+        // CVMetalTextures outlive the command buffer, which is waited on below.
         let (source_metal, target_metal) = unsafe {
+            let source_ptr = CVMetalTextureGetTexture(source_texture.as_concrete_TypeRef());
+            if source_ptr.is_null() {
+                return Err("CVMetalTextureGetTexture returned null for source texture".into());
+            }
+            let target_ptr = CVMetalTextureGetTexture(target_texture.as_concrete_TypeRef());
+            if target_ptr.is_null() {
+                return Err("CVMetalTextureGetTexture returned null for target texture".into());
+            }
             (
-                metal::TextureRef::from_ptr(CVMetalTextureGetTexture(
-                    source_texture.as_concrete_TypeRef(),
-                ) as *mut _),
-                metal::TextureRef::from_ptr(CVMetalTextureGetTexture(
-                    target_texture.as_concrete_TypeRef(),
-                ) as *mut _),
+                metal::TextureRef::from_ptr(source_ptr as *mut _),
+                metal::TextureRef::from_ptr(target_ptr as *mut _),
             )
         };
 
@@ -104,9 +130,6 @@ impl SurfaceCopier {
         command_buffer.commit();
         command_buffer.wait_until_completed();
 
-        drop((source_texture, target_texture));
-        // Otherwise the cache keeps CEF's surface marked in use.
-        self.texture_cache.flush(0);
         Ok(target)
     }
 

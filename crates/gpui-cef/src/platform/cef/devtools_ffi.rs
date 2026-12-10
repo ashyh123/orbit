@@ -309,9 +309,10 @@ impl DevToolsFfi {
         let mut pipeline = self.start_pipeline(session_id, &[(method, params)], None)?;
         let id = pipeline.ids[0];
         let answer_rx = pipeline.receivers[0].take().expect("receiver present");
-        let answer = answer_rx
-            .recv_timeout(timeout)
-            .map_err(|_| format!("{method} timed out"));
+        let answer = answer_rx.recv_timeout(timeout).map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => format!("{method} timed out"),
+            mpsc::RecvTimeoutError::Disconnected => SESSION_ENDED.to_string(),
+        });
         if answer.is_err() {
             self.router.forget(id);
         }

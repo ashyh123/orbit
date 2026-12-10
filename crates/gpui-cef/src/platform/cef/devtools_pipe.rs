@@ -27,7 +27,7 @@ use std::{
 use cef::{CefString, CommandLine, ImplCommandLine as _};
 use serde_json::{json, Value};
 
-use crate::devtools_router::{Answer, Event, Router};
+use crate::devtools_router::{Answer, Event, Router, SESSION_ENDED};
 
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
@@ -166,7 +166,10 @@ fn read_messages(messages: File, router: &Router) {
     loop {
         line.clear();
         match messages.read_until(0, &mut line) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => {
+                router.end_all();
+                return;
+            }
             Ok(_) => {}
         }
         if line.last() == Some(&0) {
@@ -262,9 +265,10 @@ fn send(session: Option<&str>, method: &str, params: Value, timeout: Duration) -
         pipe.router.forget(id);
         return Err(error);
     }
-    let answer = answer
-        .recv_timeout(timeout)
-        .map_err(|_| format!("{method} timed out"));
+    let answer = answer.recv_timeout(timeout).map_err(|err| match err {
+        mpsc::RecvTimeoutError::Timeout => format!("{method} timed out"),
+        mpsc::RecvTimeoutError::Disconnected => SESSION_ENDED.to_string(),
+    });
     if answer.is_err() {
         pipe.router.forget(id);
     }
@@ -422,7 +426,8 @@ pub fn loaded() -> Result<Vec<(String, PathBuf)>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::with_feature;
+    use super::{read_messages, with_feature, Router, SESSION_ENDED};
+    use std::{fs::File, sync::mpsc, time::Duration};
 
     #[test]
     fn a_feature_is_added_to_the_ones_that_are_off_already() {
@@ -437,5 +442,37 @@ mod tests {
     #[test]
     fn a_feature_that_is_off_already_is_not_named_twice() {
         assert_eq!(with_feature("A,Ours", "Ours"), "A,Ours");
+    }
+
+    #[test]
+    fn read_messages_ends_all_sessions_on_eof() {
+        let path = std::env::temp_dir().join(format!(
+            "gpui-cef-devtools-pipe-eof-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"").unwrap();
+        let file = File::open(&path).unwrap();
+
+        let router = Router::default();
+        let pending = router.expect(1, Some("S1"));
+        let events = router.subscribe("S1");
+
+        read_messages(file, &router);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            pending.recv_timeout(Duration::from_millis(100)).unwrap(),
+            Err(SESSION_ENDED.to_string())
+        );
+        assert!(matches!(
+            events.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        // Router remains closed after EOF.
+        let after = router.subscribe("S1");
+        assert!(matches!(
+            after.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 }

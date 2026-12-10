@@ -182,8 +182,8 @@ taking focus. Pointing `HOME` at a scratch folder gives a throwaway profile.
 ```sh
 just fmt-check && just clippy && just test  # Rust workspace tests + focused Python contract tests
 just bundle && just smoke                  # builds the app and runs 23 browser smoke E2E checks (local macOS gate)
-just verify                                # runs all 12 Agent/Space/OSR E2E checks (incl. cycle-leak-probe)
-just verify --leak                         # runs the leak probe (--only, --live also supported)
+just verify                                # runs the 11 default Agent/Space/OSR E2E checks
+just verify --leak                         # adds the 12th, cycle-leak-probe (--only, --live also supported)
 ```
 
 The unit tests cover the pure logic: input translation, URL handling, profile
