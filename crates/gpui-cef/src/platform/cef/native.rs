@@ -152,8 +152,8 @@ unsafe fn offer_to_page(this: *mut AnyObject, event: *mut AnyObject) -> Option<B
     }
     let page = super::pump::page_holding(responder)?;
     // Chromium's view takes key equivalents only with Command held.
-    let keystroke = super::webkit::keystroke_of(event)
-        .filter(|keystroke| keystroke.modifiers.platform)?;
+    let keystroke =
+        super::webkit::keystroke_of(event).filter(|keystroke| keystroke.modifiers.platform)?;
     let spellings = super::input::spellings(&keystroke);
     let (route, _) = page.shortcut_route(&spellings);
     if route != super::input::ShortcutRoute::PageFirst {

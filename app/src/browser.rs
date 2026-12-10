@@ -1772,10 +1772,9 @@ impl BrowserWindow {
             tab.crashed.is_some()
         });
         webview.read(cx).set_hidden(crashed);
+        // What the person shows is not the agent's target: only the agent's
+        // own calls move `control.active_tab`.
         self.active = Some(id);
-        if let Some(control) = self.spaces[self.current].control.as_mut() {
-            control.active_tab = Some(id);
-        }
         // A tab has been chosen in this run: the one that came back asleep
         // is no longer what to show next time.
         self.session.a_tab_was_shown();
@@ -1856,6 +1855,13 @@ impl BrowserWindow {
         if self.ask_page_to_close(id, window, cx) {
             return;
         }
+        self.close_tab_without_asking(id, window, cx);
+    }
+
+    /// `close_tab` once the page has had its say, or for an agent's close,
+    /// which cannot wait on one: the same unload-or-remove, Cmd-Shift-T and
+    /// Cmd-Z as Cmd-W.
+    fn close_tab_without_asking(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         crate::agent::pinned_context::unpin(id, cx);
         let Some(tab) = self.tab_mut(id) else {
             return;
@@ -2571,14 +2577,17 @@ impl BrowserWindow {
         self.spaces[index].delivered_unread = false;
         self.swipe = None;
         self.swipe_release = None;
+        // `last_active` is the later of what the person last showed here and
+        // what the agent last worked on; the agent's target alone may be a
+        // tab the person has since moved away from.
         let next = tab
+            .or(self.space().last_active)
             .or_else(|| {
                 self.space()
                     .control
                     .as_ref()
                     .and_then(|control| control.active_tab)
             })
-            .or(self.space().last_active)
             .filter(|id| self.in_view(*id))
             .or_else(|| self.most_recent_tab_in_view());
         // Starting a page that is asleep or was never opened holds the app up

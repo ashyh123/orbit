@@ -1401,12 +1401,9 @@ impl BrowserWindow {
             };
         }
         if !new_tab {
-            let current_tab = self.spaces[idx]
-                .control
-                .as_ref()
-                .and_then(|c| c.active_tab)
-                .or_else(|| self.spaces[idx].tabs.first().map(|t| t.id));
-            if let Some(id) = current_tab {
+            // With its tab gone and nothing of its own to fall back on, the
+            // agent gets a new tab rather than one of the person's.
+            if let Some(id) = self.agent_tab(Some(sid), None) {
                 self.agent_go(Some(sid), id, Go::To(url), window, cx);
                 return Some(id);
             }
@@ -1635,21 +1632,21 @@ impl BrowserWindow {
         }
     }
 
-    /// The tab an agent means: the one it named, or the one showing.
+    /// The tab an agent means: the one it named, or the one it last went to
+    /// itself. What the person clicks on is not it.
     pub(crate) fn agent_tab(&self, space_id: Option<u64>, tab: Option<u64>) -> Option<u64> {
         match space_id {
             Some(sid) => {
                 let idx = self.space_index_of(sid)?;
                 let space = &self.spaces[idx];
-                let id = tab
-                    .or_else(|| space.control.as_ref().and_then(|c| c.active_tab))
-                    .or_else(|| {
-                        space
-                            .tabs
-                            .first()
-                            .or_else(|| space.favorites.first())
-                            .map(|t| t.id)
-                    })?;
+                let id = match tab {
+                    Some(named) => named,
+                    None => agent_default_tab(
+                        space.control.as_ref().and_then(|c| c.active_tab),
+                        space.tabs.iter().map(|t| (t.id, t.origin)),
+                        space.favorites.iter().map(|t| t.id),
+                    )?,
+                };
                 space_contains_tab(space.favorites.iter().chain(&space.tabs).map(|t| t.id), id)
                     .then_some(id)
             }
@@ -1727,13 +1724,21 @@ impl BrowserWindow {
             return None;
         }
         if follow_active {
+            let mut retargeted = false;
             if let Some(control) = self.spaces[idx].control.as_mut() {
                 if control.active_tab != Some(tab) {
                     control.active_tab = Some(tab);
                     control.mark.cursor = None;
+                    retargeted = true;
                 }
             }
             self.spaces[idx].last_active = Some(tab);
+            // The agent may have just come onto the tab the person is on,
+            // or left it: the shield over it follows.
+            if retargeted && self.current == idx {
+                self.sync_current_takeover_overlay(window, cx);
+                cx.notify();
+            }
             if self.should_follow_agent_tab(idx, window) {
                 if self.page_of(tab).is_none() {
                     self.load_osr_tab_when_ready(tab, window, cx);
@@ -1817,6 +1822,44 @@ impl BrowserWindow {
         let Some(idx) = self.space_index_of(sid) else {
             return false;
         };
+        let space = &self.spaces[idx];
+        let Some(closing) = space
+            .tabs
+            .iter()
+            .map(|t| (t, false))
+            .chain(space.favorites.iter().map(|t| (t, true)))
+            .find(|(t, _)| t.id == tab)
+        else {
+            return false;
+        };
+        let (closing, favorite) = closing;
+        if agent_close_is_users(closing.origin, closing.pinned, favorite) {
+            // The person's tab: closed as Cmd-W closes it, so Cmd-Shift-T and
+            // Cmd-Z bring it back and a pinned one only unloads. Its page is
+            // not asked first: a "Leave site?" would hold the agent's call
+            // open on the person and bring the tab to the front.
+            release_agent_hold(closing, false, cx);
+            self.close_tab_without_asking(tab, window, cx);
+            let next_tab = self.spaces[idx]
+                .tabs
+                .iter()
+                .rev()
+                .map(|t| t.id)
+                .find(|id| *id != tab);
+            if let Some(control) = self.spaces[idx].control.as_mut() {
+                if control.active_tab == Some(tab) {
+                    control.active_tab = next_tab;
+                }
+                control.mark.cursor = None;
+            }
+            if self.spaces[idx].last_active == Some(tab) {
+                self.spaces[idx].last_active = next_tab;
+            }
+            self.save_spaces(cx);
+            self.sync_current_takeover_overlay(window, cx);
+            cx.notify();
+            return true;
+        }
         let Some(pos) = self.spaces[idx].tabs.iter().position(|t| t.id == tab) else {
             return false;
         };
@@ -2197,12 +2240,36 @@ impl BrowserWindow {
         })
     }
 
-    fn should_guard_agent_input(&self) -> bool {
+    /// Whether the tab showing is the one the agent of this Space is on.
+    fn agent_on_shown_tab(&self) -> bool {
+        let Some(shown) = self.active else {
+            return false;
+        };
+        match self
+            .spaces
+            .get(self.current)
+            .and_then(|s| s.control.as_ref())
+        {
+            Some(control) => control.active_tab.is_some_and(|target| {
+                target == shown || self.links.splits.together(Some(shown), target)
+            }),
+            // A window an agent has to itself: what shows is what it uses.
+            None => self.links.agent.is_some(),
+        }
+    }
+
+    /// Whether to shield the page showing, were the agent working.
+    fn agent_shield_if_working(&self) -> bool {
         should_guard_agent_input_decision(
-            self.agent_is_working(),
+            true,
             crate::settings::current().agents_quiet,
             self.active_tab_is_user_tab(),
+            self.agent_on_shown_tab(),
         )
+    }
+
+    fn should_guard_agent_input(&self) -> bool {
+        self.agent_is_working() && self.agent_shield_if_working()
     }
 
     pub(super) fn should_follow_agent_tab(&self, space_idx: usize, window: &Window) -> bool {
@@ -2250,11 +2317,7 @@ impl BrowserWindow {
 
     /// The person hands the current space/window back to the agent to continue.
     pub(super) fn agent_resume(&mut self, cx: &mut Context<Self>) {
-        let guard_input = should_guard_agent_input_decision(
-            true,
-            crate::settings::current().agents_quiet,
-            self.active_tab_is_user_tab(),
-        );
+        let guard_input = self.agent_shield_if_working();
         if let Some(agent) = self.active_space_agent_mut() {
             if agent.state == AgentState::TakenOver {
                 agent.set_state(AgentState::Working);
@@ -2291,11 +2354,7 @@ impl BrowserWindow {
                 cx.notify();
             }
         } else {
-            let guard_input = should_guard_agent_input_decision(
-                true,
-                crate::settings::current().agents_quiet,
-                self.active_tab_is_user_tab(),
-            );
+            let guard_input = self.agent_shield_if_working();
             if let Some(control) = self.spaces[idx].control.as_mut() {
                 if control.mark.state == AgentState::TakenOver {
                     control.mark.set_state(AgentState::Working);
@@ -2357,11 +2416,7 @@ impl BrowserWindow {
         };
         if let Some(idx) = idx {
             let sid = self.spaces[idx].id;
-            let guard_input = should_guard_agent_input_decision(
-                true,
-                crate::settings::current().agents_quiet,
-                self.active_tab_is_user_tab(),
-            );
+            let guard_input = self.agent_shield_if_working();
             if let Some(control) = self.spaces[idx].control.as_mut() {
                 control.mark.set_state(AgentState::Working);
                 control.mark.needs_user = false;
@@ -2419,8 +2474,7 @@ impl BrowserWindow {
         };
         let windowed = self.agent_window_is_windowed(cx);
         let area = self.page_area();
-        let quiet = crate::settings::current().agents_quiet;
-        let active_is_user_tab = self.active_tab_is_user_tab();
+        let shield_if_working = self.agent_shield_if_working();
 
         let mark = match space_id {
             Some(sid) => self
@@ -2442,11 +2496,7 @@ impl BrowserWindow {
         }
         if let Some(overlay) = mark.overlay.as_ref() {
             let paused = mark.state == AgentState::TakenOver;
-            let working_shield = should_guard_agent_input_decision(
-                mark.state == AgentState::Working,
-                quiet,
-                active_is_user_tab,
-            );
+            let working_shield = mark.state == AgentState::Working && shield_if_working;
             overlay.set_bounds(area, window);
             overlay.set_intent(&mark.doing, mark.color >> 8, paused);
             overlay.set_input_shield(working_shield);
@@ -2515,7 +2565,8 @@ impl BrowserWindow {
     }
 
     /// Esc in an agent's window takes it over from the agent, before the
-    /// page hears the key.
+    /// page hears the key: always while it works, shield or no shield, as
+    /// the dock says.
     pub(super) fn agent_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let held = event.keystroke.modifiers;
         if !held.modified()
@@ -2528,12 +2579,15 @@ impl BrowserWindow {
             cx.stop_propagation();
             return;
         }
-        if !self.should_guard_agent_input() {
+        if !self.agent_is_working() {
             return;
         }
         if !held.modified() && event.keystroke.key == "escape" {
             self.agent_stop(cx);
             cx.stop_propagation();
+            return;
+        }
+        if !self.agent_shield_if_working() {
             return;
         }
         // While the agent has the window, what the person types does not
@@ -2852,18 +2906,56 @@ fn is_user_tab_active(
     })
 }
 
+/// Whether the person's clicks and keys stay off the page showing while the
+/// agent works in this Space. Esc pauses a working agent whatever this says.
+///
+/// Quiet mode only keeps the agent from moving the person or the focus about.
+/// It lets the person go on using a tab of theirs while the agent works on
+/// another tab behind it; but on the tab the agent is on, two hands would undo
+/// each other, so that one is shielded, quiet or not.
 fn should_guard_agent_input_decision(
     is_working: bool,
     agents_quiet: bool,
     active_is_user_tab: bool,
+    agent_on_shown_tab: bool,
 ) -> bool {
     if !is_working {
         return false;
     }
-    if !agents_quiet {
-        return true;
+    !agents_quiet || agent_on_shown_tab || !active_is_user_tab
+}
+
+/// The tab an agent's call means when it names none. `remembered` is the
+/// last tab the agent itself went to. When the person has closed it, the
+/// agent's newest tab of its own stands in, never one of the person's; with
+/// none, there is no tab to act on. An agent yet to pick one (just after
+/// `take_over`) gets the first tab, as before.
+fn agent_default_tab(
+    remembered: Option<u64>,
+    tabs: impl IntoIterator<Item = (u64, super::TabOrigin)>,
+    favorites: impl IntoIterator<Item = u64>,
+) -> Option<u64> {
+    let tabs: Vec<(u64, super::TabOrigin)> = tabs.into_iter().collect();
+    let mut favorites = favorites.into_iter();
+    match remembered {
+        Some(id) => {
+            if tabs.iter().any(|(tab, _)| *tab == id) || favorites.any(|fav| fav == id) {
+                return Some(id);
+            }
+            tabs.iter()
+                .rev()
+                .find(|(_, origin)| *origin == super::TabOrigin::Agent)
+                .map(|(id, _)| *id)
+        }
+        None => tabs.first().map(|(id, _)| *id).or_else(|| favorites.next()),
     }
-    !active_is_user_tab
+}
+
+/// Whether an agent's `close_tab` on this tab must close it as the person's
+/// Cmd-W would: undoable, and a pinned tab or favorite only unloaded. Only a
+/// plain tab the agent opened itself may simply go.
+fn agent_close_is_users(origin: super::TabOrigin, pinned: bool, favorite: bool) -> bool {
+    origin == super::TabOrigin::User || pinned || favorite
 }
 
 impl BrowserWindow {
@@ -3351,19 +3443,58 @@ mod tests {
 
     #[test]
     fn should_guard_agent_input_decision_covers_all_branches() {
-        // Not working: never guard input regardless of quiet mode or active tab.
-        assert!(!should_guard_agent_input_decision(false, false, false));
-        assert!(!should_guard_agent_input_decision(false, false, true));
-        assert!(!should_guard_agent_input_decision(false, true, false));
-        assert!(!should_guard_agent_input_decision(false, true, true));
+        // (working, quiet, active_is_user_tab, agent_on_shown_tab)
+        for quiet in [false, true] {
+            for user_tab in [false, true] {
+                for on_shown in [false, true] {
+                    // Not working: never shielded.
+                    assert!(!should_guard_agent_input_decision(
+                        false, quiet, user_tab, on_shown
+                    ));
+                    // Not quiet: the agent may move tabs under the person.
+                    assert!(should_guard_agent_input_decision(
+                        true, false, user_tab, on_shown
+                    ));
+                }
+            }
+        }
+        // Quiet, agent on the tab the person sees: shielded, the person's tab
+        // or not, so two hands never type into one field.
+        assert!(should_guard_agent_input_decision(true, true, true, true));
+        assert!(should_guard_agent_input_decision(true, true, false, true));
+        // Quiet, the person on an agent-opened tab: shielded as before.
+        assert!(should_guard_agent_input_decision(true, true, false, false));
+        // Quiet, the person on their own tab, the agent on another: theirs to use.
+        assert!(!should_guard_agent_input_decision(true, true, true, false));
+    }
 
-        // Working and not quiet: always guard input.
-        assert!(should_guard_agent_input_decision(true, false, false));
-        assert!(should_guard_agent_input_decision(true, false, true));
+    #[test]
+    fn agent_default_tab_ignores_the_persons_tabs_when_its_own_is_gone() {
+        use super::TabOrigin::{Agent, User};
+        let tabs = [(1, User), (2, Agent), (3, User), (4, Agent), (5, User)];
+        // The tab it went to last, wherever the person is.
+        assert_eq!(agent_default_tab(Some(3), tabs, [9]), Some(3));
+        assert_eq!(agent_default_tab(Some(9), tabs, [9]), Some(9));
+        // The person closed it: its newest own tab, never theirs.
+        assert_eq!(agent_default_tab(Some(42), tabs, [9]), Some(4));
+        assert_eq!(
+            agent_default_tab(Some(42), [(1, User), (3, User)], [9]),
+            None
+        );
+        // Not picked yet (just after `take_over`): the first tab.
+        assert_eq!(agent_default_tab(None, tabs, [9]), Some(1));
+        assert_eq!(agent_default_tab(None, [], [9]), Some(9));
+        assert_eq!(agent_default_tab(None, [], []), None);
+    }
 
-        // Working and quiet: guard agent tabs, never user tabs.
-        assert!(should_guard_agent_input_decision(true, true, false));
-        assert!(!should_guard_agent_input_decision(true, true, true));
+    #[test]
+    fn agent_close_is_users_spares_only_plain_agent_tabs_the_fast_path() {
+        use super::TabOrigin::{Agent, User};
+        assert!(!agent_close_is_users(Agent, false, false));
+        assert!(agent_close_is_users(User, false, false));
+        assert!(agent_close_is_users(Agent, true, false));
+        assert!(agent_close_is_users(Agent, false, true));
+        assert!(agent_close_is_users(User, true, true));
     }
 
     #[test]
