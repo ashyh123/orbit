@@ -178,6 +178,10 @@ struct TabState {
     dead: bool,
     loading: bool,
     nav_seq: u64,
+    /// Bumped only by main-frame `Page.navigatedWithinDocument` (history
+    /// API, hash changes, SPA back/forward): navigations that keep the
+    /// loader id, so waiting for that to change would never end.
+    same_document_seq: u64,
     load_seq: u64,
     loader_id: Option<String>,
     /// Id of the main frame, learned from `Page.getFrameTree` or a
@@ -214,6 +218,7 @@ impl TabState {
             dead: false,
             loading: false,
             nav_seq: 0,
+            same_document_seq: 0,
             load_seq: 0,
             loader_id: None,
             main_frame_id: None,
@@ -323,6 +328,7 @@ impl TabState {
                 self.nav_seq = self.nav_seq.wrapping_add(1);
                 let frame_id = event.params.get("frameId").and_then(Value::as_str);
                 if self.is_main_frame(frame_id) {
+                    self.same_document_seq = self.same_document_seq.wrapping_add(1);
                     self.pending_nav = None;
                     if let Some(url) = event.params.get("url").and_then(Value::as_str) {
                         self.main_url = Some(url.to_string());
@@ -1240,6 +1246,13 @@ impl Page {
     /// navigations and same-document navigations.
     pub fn nav_seq(&self) -> u64 {
         self.lock_state().nav_seq
+    }
+
+    /// Counter of main-frame same-document navigations (history API, hash
+    /// changes, SPA back/forward), which keep the loader id. Take it with the
+    /// document before navigating and pass it to `wait_for_loader_change`.
+    pub fn same_document_seq(&self) -> u64 {
+        self.lock_state().same_document_seq
     }
 
     /// Cached main-frame loader id maintained by the DevTools event pump,
@@ -2983,10 +2996,13 @@ impl Page {
     }
 
     /// Waits on `TabState`'s condvar until `loader_id` changes from `before`,
-    /// `timeout` expires, or `cancel` is set.
+    /// the main frame navigates within its document (the same-document
+    /// counter moves from `before_same_document`), `timeout` expires, or
+    /// `cancel` is set. Returns whether the page moved.
     pub(crate) fn wait_for_loader_change(
         &self,
         before: &str,
+        before_same_document: u64,
         timeout: Duration,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<bool, String> {
@@ -2999,7 +3015,9 @@ impl Page {
             if st.dead {
                 return Ok(false);
             }
-            if st.loader_id.as_deref().is_some_and(|id| id != before) {
+            if st.loader_id.as_deref().is_some_and(|id| id != before)
+                || st.same_document_seq != before_same_document
+            {
                 return Ok(true);
             }
             st.loader_id.is_none()
@@ -3008,7 +3026,9 @@ impl Page {
             return Ok(true);
         }
         self.wait_state_loop(until, cancel, |st| {
-            if st.loader_id.as_deref().is_some_and(|id| id != before) {
+            if st.loader_id.as_deref().is_some_and(|id| id != before)
+                || st.same_document_seq != before_same_document
+            {
                 std::ops::ControlFlow::Break(true)
             } else {
                 std::ops::ControlFlow::Continue(Duration::from_millis(100))
@@ -5640,6 +5660,45 @@ mod tests {
     }
 
     #[test]
+    fn same_document_seq_counts_only_main_frame_within_document_navs() {
+        let mut st = TabState::new();
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+        st.apply_event(&ev(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "main", "loaderId": "L1", "url": "https://a.test/" } }),
+        ));
+        assert_eq!(st.same_document_seq, 0);
+
+        // A subframe changing its hash does not move the counter.
+        st.apply_event(&ev(
+            "Page.navigatedWithinDocument",
+            json!({ "frameId": "sub", "url": "https://b.test/#x" }),
+        ));
+        assert_eq!(st.same_document_seq, 0);
+
+        // The main frame going back within its document does, and keeps the loader.
+        assert!(st.apply_event(&ev(
+            "Page.navigatedWithinDocument",
+            json!({ "frameId": "main", "url": "https://a.test/#y" }),
+        )));
+        assert_eq!(st.same_document_seq, 1);
+        assert_eq!(st.loader_id.as_deref(), Some("L1"));
+        assert_eq!(st.main_url.as_deref(), Some("https://a.test/#y"));
+
+        // A cross-document navigation moves nav_seq but not the counter.
+        let nav_before = st.nav_seq;
+        st.apply_event(&ev(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "main", "loaderId": "L2", "url": "https://a.test/next" } }),
+        ));
+        assert!(st.nav_seq > nav_before);
+        assert_eq!(st.same_document_seq, 1);
+    }
+
+    #[test]
     fn tab_state_tracks_events_and_caps_logs() {
         let mut st = TabState::new();
         let ev = |method: &str, params: Value| Event {
@@ -5667,6 +5726,8 @@ mod tests {
 
         assert!(st.apply_event(&ev("Page.navigatedWithinDocument", json!({}))));
         assert_eq!(st.nav_seq, 2);
+        // No main frame id on the event: not counted as same-document.
+        assert_eq!(st.same_document_seq, 0);
 
         assert!(st.apply_event(&ev("Page.loadEventFired", json!({}))));
         assert!(!st.loading);

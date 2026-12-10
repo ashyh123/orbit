@@ -330,7 +330,8 @@ fn wave_bar(id: &'static str, max_height: f32, color: u32, phase_offset: f32) ->
             id,
             Animation::new(Duration::from_millis(1150))
                 .repeat()
-                .with_easing(gpui::ease_in_out),
+                .with_easing(gpui::ease_in_out)
+                .with_max_fps(super::MOTION_FPS),
             move |bar, delta| {
                 let shifted = (delta + phase_offset).fract();
                 let pulse = 1. - (2. * shifted - 1.).abs();

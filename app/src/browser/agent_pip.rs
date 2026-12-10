@@ -353,7 +353,8 @@ impl Render for AgentPipWindow {
                     "agent-pip-dot",
                     Animation::new(Duration::from_millis(1600))
                         .repeat()
-                        .with_easing(gpui::ease_in_out),
+                        .with_easing(gpui::ease_in_out)
+                        .with_max_fps(super::PULSE_FPS),
                     |dot, delta| {
                         let pulse = 1. - (2. * delta - 1.).abs();
                         dot.opacity(0.45 + 0.55 * pulse)

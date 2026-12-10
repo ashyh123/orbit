@@ -2476,7 +2476,8 @@ impl BrowserWindow {
                     "agent-aurora-frame",
                     Animation::new(Duration::from_millis(2800))
                         .repeat()
-                        .with_easing(gpui::ease_in_out),
+                        .with_easing(gpui::ease_in_out)
+                        .with_max_fps(super::PULSE_FPS),
                     |frame, delta| {
                         let pulse = 1. - (2. * delta - 1.).abs();
                         let rim = blend_rgba(AGENT_AURORA_A, AGENT_AURORA_B, pulse);
@@ -2507,7 +2508,8 @@ impl BrowserWindow {
                     "agent-wait-frame",
                     Animation::new(Duration::from_millis(2400))
                         .repeat()
-                        .with_easing(gpui::ease_in_out),
+                        .with_easing(gpui::ease_in_out)
+                        .with_max_fps(super::PULSE_FPS),
                     |frame, delta| {
                         let pulse = 1. - (2. * delta - 1.).abs();
                         let aura_alpha = (22. + 26. * pulse).round() as u8;
@@ -2613,7 +2615,8 @@ impl BrowserWindow {
                 "agent-breath",
                 Animation::new(Duration::from_millis(1800))
                     .repeat()
-                    .with_easing(gpui::ease_in_out),
+                    .with_easing(gpui::ease_in_out)
+                    .with_max_fps(super::MOTION_FPS),
                 |arrow, delta| {
                     // Up and down a couple of points, there and back.
                     let lift = 1. - (2. * delta - 1.).abs();
