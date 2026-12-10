@@ -106,7 +106,7 @@ pub struct SnapshotResult {
     pub next_ref: usize,
 }
 
-/// Options for [`Page::screenshot_with`].
+/// Options for [`Page::screenshot_with_session`].
 #[derive(Debug, Clone)]
 pub struct ScreenshotOptions {
     pub format: String,
@@ -128,7 +128,7 @@ impl Default for ScreenshotOptions {
     }
 }
 
-/// Output of [`Page::screenshot_with`].
+/// Output of [`Page::screenshot_with_session`].
 #[derive(Debug, Clone)]
 pub struct ScreenshotOutput {
     pub data: Option<String>,

@@ -974,6 +974,21 @@ mod imp {
                 let err = unsafe { GetLastError() };
                 if err == ERROR_PIPE_CONNECTED {
                     // Client connected between CreateNamedPipeW and ConnectNamedPipe.
+                } else if err == ERROR_NO_DATA {
+                    // A client connected and already hung up (a probe) before
+                    // ConnectNamedPipe ran. Free the instance and wait again on
+                    // it, rather than failing the listener.
+                    // SAFETY: `handle.0` is a server Named Pipe handle.
+                    unsafe {
+                        DisconnectNamedPipe(handle.0);
+                    }
+                    let mut guard = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = Some(handle);
+                    drop(guard);
+                    return self.accept_until(stop);
                 } else if err == ERROR_IO_PENDING {
                     let handles = [stop.0 .0, connect_ev.0];
                     // SAFETY: both handles are valid Win32 event handles.
