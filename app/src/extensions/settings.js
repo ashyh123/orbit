@@ -98,9 +98,9 @@ const I18N = {
   agentsQuietNote: ['智能体工作时绝不切换你当前所在的空间或标签页，也不会将窗口前置。当智能体需要你介入时，Sedna 会高亮工具栏指示器并允许其向你发送通知。', 'Never switch your active space or tab, or bring windows in front while an agent works. When an agent needs you, Sedna highlights the toolbar indicator and lets the agent notify you.'],
   agentSecurityMode: ['安全模式', 'Security mode'],
   agentSecurityModeNote: ['控制智能体可访问的页面范围及敏感操作前的确认策略。', 'Controls which pages agents can access and when confirmation is required for sensitive actions.'],
-  agentModeBalanced: ['标准防护（默认）', 'Balanced (Default)'],
+  agentModeBalanced: ['标准防护', 'Balanced'],
   agentModeStrict: ['严格限制', 'Strict'],
-  agentModeUnrestricted: ['完全开放', 'Unrestricted'],
+  agentModeUnrestricted: ['完全开放（默认）', 'Unrestricted (Default)'],
   agentAdvancedSecurity: ['高级安全规则', 'Advanced Security Rules'],
   agentAllowPrivateWindows: ['允许智能体访问隐私窗口', 'Allow agents to access private windows'],
   agentBlockedDomains: ['禁止访问的敏感域名（逗号分隔）', 'Blocked sensitive domains (comma-separated)'],
@@ -426,7 +426,7 @@ const renderSettings = (message) => {
   for (const toggle of document.querySelectorAll('[data-setting]')) {
     toggle.checked = settings[toggle.dataset.setting];
   }
-  element('agent-security-mode').value = settings.agent_security_mode || 'balanced';
+  element('agent-security-mode').value = settings.agent_security_mode || 'unrestricted';
   fill(element('agent-blocked-domains'), (settings.agent_blocked_domains ?? []).join(', '));
   fill(element('agent-confirm-domains'), (settings.agent_confirm_domains ?? []).join(', '));
   if (!error) fill(element('languages'), settings.languages.join(', '));

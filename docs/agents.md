@@ -58,6 +58,15 @@ and can be toggled off in Settings).
     `keep_experimental`) that starts and stops `agent.sock`;
   - unrestricted Space access by default: all Spaces (including private windows)
     are open to agents without `No access` or `Ask` gates;
+  - a security mode under Settings › Experimental (`agent_security_mode`,
+    local-only): `unrestricted` by default, which applies no policy;
+    `balanced` refuses blocked domains (built-in list plus
+    `agent_blocked_domains`), asks the person in the agent
+    island before state-changing actions on sensitive sites (built-in list plus
+    `agent_confirm_domains`), keeps private windows closed unless
+    `agent_allow_private_windows`, and filters secrets out of agent output;
+    `strict` also asks before every action that changes a page. Every call is still written to
+    `agent-audit.jsonl`, now with the caller's PID and executable;
   - unified **Space model** (`SpaceOwnership`, `TabOrigin`) and persistent
     **TaskSpaces** (`task`): one Space type shared by the user and agents. On
     the first `open` or `switch_space`, Sedna creates a normal Space inside the

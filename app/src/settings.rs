@@ -46,9 +46,12 @@ const VERSION: u64 = 1;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentSecurityMode {
-    #[default]
+    /// Confirms risky actions on sensitive sites and refuses blocked ones.
     Balanced,
     Strict,
+    /// The default: agents may do whatever the person can, as `AGENTS.md`
+    /// says. The person can choose a tighter mode in Settings.
+    #[default]
     Unrestricted,
 }
 
@@ -159,7 +162,7 @@ impl Default for Settings {
             float_videos: true,
             agents: true,
             agents_quiet: true,
-            agent_security_mode: AgentSecurityMode::Balanced,
+            agent_security_mode: AgentSecurityMode::Unrestricted,
             agent_allow_private_windows: false,
             agent_blocked_domains: Vec::new(),
             agent_confirm_domains: Vec::new(),
@@ -1040,7 +1043,10 @@ mod tests {
     #[test]
     fn agent_security_defaults_roundtrip_and_normalize() {
         let defaults = Settings::default();
-        assert_eq!(defaults.agent_security_mode, AgentSecurityMode::Balanced);
+        assert_eq!(
+            defaults.agent_security_mode,
+            AgentSecurityMode::Unrestricted
+        );
         assert!(!defaults.agent_allow_private_windows);
         assert!(defaults.agent_blocked_domains.is_empty());
         assert!(defaults.agent_confirm_domains.is_empty());
@@ -1048,7 +1054,7 @@ mod tests {
         let parsed_empty = Settings::from_json(&json!({}));
         assert_eq!(
             parsed_empty.agent_security_mode,
-            AgentSecurityMode::Balanced
+            AgentSecurityMode::Unrestricted
         );
         assert!(!parsed_empty.agent_allow_private_windows);
         assert!(parsed_empty.agent_blocked_domains.is_empty());
