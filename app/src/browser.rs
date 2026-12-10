@@ -37,6 +37,7 @@ use crate::{
     command_bar::{CommandBar, CommandBarEvent, TabEntry},
     i18n::{t, tf},
     style::*,
+    text_input::{self, TextInput},
     url::{display_host, host_range, own_page, site_start},
 };
 
@@ -764,69 +765,92 @@ fn menu_item(
         .child(div().min_w_0().truncate().child(label))
 }
 
-/// The find bar's text. It collects keys by hand and its selection is all or
-/// nothing: after Cmd-F or Cmd-A the next keystroke replaces everything.
-#[derive(Default)]
-struct LineEdit {
-    text: String,
-    all_selected: bool,
+/// The find bar: its field, and what the page was last searched for.
+struct FindBar {
+    input: Entity<TextInput>,
+    searched: String,
 }
 
-enum EditOutcome {
-    Edited,
+/// Whether the find field's text, now `committed`, is a new search. Not
+/// while an input method is composing (`None`): pinyin is no query. Nor
+/// for the same text again, which would step to the next match.
+fn needs_search(committed: Option<&str>, searched: &str) -> bool {
+    committed.is_some_and(|query| query != searched)
+}
+
+/// What Enter and Esc do in one of the browser's own fields. The rest of
+/// the keys are the field's, IME included.
+enum FieldKey {
     Submit { reverse: bool },
     Cancel,
-    Ignored,
 }
 
-impl LineEdit {
-    fn new(text: String, all_selected: bool) -> Self {
-        Self { text, all_selected }
-    }
-
-    fn insert(&mut self, input: &str) {
-        if self.all_selected {
-            self.text.clear();
-            self.all_selected = false;
-        }
-        // Pasting a multi-line string into a one-line field joins it up.
-        self.text.extend(
-            input
-                .chars()
-                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c }),
-        );
-    }
-
-    fn handle_key(&mut self, keystroke: &Keystroke) -> EditOutcome {
+impl FieldKey {
+    fn of(keystroke: &Keystroke) -> Option<Self> {
         match keystroke.key.as_str() {
-            "enter" => {
-                return EditOutcome::Submit {
-                    reverse: keystroke.modifiers.shift,
-                };
-            }
-            "escape" => return EditOutcome::Cancel,
-            "backspace" => {
-                if self.all_selected {
-                    self.text.clear();
-                    self.all_selected = false;
-                } else {
-                    self.text.pop();
-                }
-                return EditOutcome::Edited;
-            }
-            _ => {}
+            "enter" => Some(Self::Submit {
+                reverse: keystroke.modifiers.shift,
+            }),
+            "escape" => Some(Self::Cancel),
+            _ => None,
         }
-        // Shortcuts such as Cmd-A are not text input.
-        if keystroke.modifiers.platform || keystroke.modifiers.control {
-            return EditOutcome::Ignored;
-        }
-        match keystroke.key_char.as_deref() {
-            Some(input) => {
-                self.insert(input);
-                EditOutcome::Edited
-            }
-            None => EditOutcome::Ignored,
-        }
+    }
+}
+
+/// One of the browser's own one-line fields: find, the sidebar filter, a
+/// name being edited. It takes keys under `focus`, which the window watches,
+/// and starts with `text`, all selected if `select_all` so typing replaces
+/// it.
+fn browser_field(
+    placeholder: &'static str,
+    text: String,
+    select_all: bool,
+    focus: &FocusHandle,
+    cx: &mut App,
+) -> Entity<TextInput> {
+    let focus = focus.clone();
+    cx.new(|cx| {
+        let mut input = TextInput::new(placeholder, cx).with_focus_handle(focus);
+        input.set_text(text, select_all, cx);
+        input
+    })
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+
+    #[test]
+    fn pinyin_being_composed_does_not_search_the_page() {
+        // "ni" sits in the candidate window: nothing to look for yet.
+        assert!(!needs_search(None, ""));
+        assert!(!needs_search(None, "a"));
+        // Chosen, it is the query.
+        assert!(needs_search(Some("你"), ""));
+    }
+
+    #[test]
+    fn the_same_text_again_does_not_step_to_the_next_match() {
+        // A composition cancelled with Esc leaves the text as it was.
+        assert!(!needs_search(Some("你好"), "你好"));
+        // Deleted down to nothing, the search is cleared.
+        assert!(needs_search(Some(""), "a"));
+    }
+
+    #[test]
+    fn enter_and_esc_belong_to_the_bar_and_the_rest_to_the_field() {
+        let key = |source| FieldKey::of(&Keystroke::parse(source).unwrap());
+        assert!(matches!(
+            key("enter"),
+            Some(FieldKey::Submit { reverse: false })
+        ));
+        assert!(matches!(
+            key("shift-enter"),
+            Some(FieldKey::Submit { reverse: true })
+        ));
+        assert!(matches!(key("escape"), Some(FieldKey::Cancel)));
+        assert!(key("backspace").is_none());
+        assert!(key("a").is_none());
     }
 }
 
@@ -862,7 +886,7 @@ pub struct BrowserWindow {
     /// The address field is not drawn: the command bar has come out of it
     /// and lies over it, and the field's edge would show around the bar's.
     address_hidden: bool,
-    find: Option<LineEdit>,
+    find: Option<FindBar>,
     find_focus: FocusHandle,
     root_focus: FocusHandle,
     /// The tab whose right-click menu is open, and where it was clicked.
@@ -955,10 +979,10 @@ pub struct BrowserWindow {
     /// The folder whose right-click menu is open, and where it was clicked.
     folder_menu: Option<(u64, gpui::Point<Pixels>)>,
     /// The folder being renamed, and its name so far.
-    folder_edit: Option<(u64, LineEdit)>,
+    folder_edit: Option<(u64, Entity<TextInput>)>,
     folder_edit_focus: FocusHandle,
     /// The tab being renamed, and its name so far.
-    tab_edit: Option<(u64, LineEdit)>,
+    tab_edit: Option<(u64, Entity<TextInput>)>,
     tab_edit_focus: FocusHandle,
     /// Tabs whose video Orbit floated when they were left, to put back when
     /// they show again.
@@ -971,9 +995,11 @@ pub struct BrowserWindow {
     profile_extensions: HashMap<String, Option<bool>>,
     /// Full-window Spaces Overview Gallery is open.
     spaces_overview: bool,
-    /// Inline sidebar filter input is open.
-    sidebar_search_open: bool,
-    sidebar_filter: LineEdit,
+    /// The inline sidebar filter's field, while it is open.
+    sidebar_filter_input: Option<Entity<TextInput>>,
+    /// What the sidebar is filtered by: the field's committed text, so
+    /// pinyin still being composed filters nothing.
+    sidebar_filter: String,
     sidebar_filter_focus: FocusHandle,
     /// Cached real-page thumbnails per Space ID, only populated while Spaces Overview is open.
     space_previews: HashMap<u64, Arc<RenderImage>>,
@@ -1097,8 +1123,8 @@ impl BrowserWindow {
             reload_in_profile: None,
             profile_extensions: HashMap::new(),
             spaces_overview: false,
-            sidebar_search_open: false,
-            sidebar_filter: LineEdit::default(),
+            sidebar_filter_input: None,
+            sidebar_filter: String::new(),
             sidebar_filter_focus: cx.focus_handle(),
             space_previews: HashMap::new(),
             ephemeral_space_preview_jpegs: HashMap::new(),
@@ -1916,10 +1942,7 @@ impl BrowserWindow {
     /// been typed in since the last close, it undoes what was written.
     /// Otherwise it undoes the last close, as Arc does.
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let in_a_field = self.find_focus.is_focused(window)
-            || self.folder_edit_focus.is_focused(window)
-            || self.tab_edit_focus.is_focused(window);
-        if !in_a_field && !self.undo_closed.is_empty() {
+        if !self.in_a_field(window) && !self.undo_closed.is_empty() {
             let still_held = cx
                 .try_global::<crate::Engine>()
                 .is_some_and(|engine| engine.0.reserved_until_typing());
@@ -3295,10 +3318,24 @@ impl BrowserWindow {
         if self.active_webview().is_none() {
             return;
         }
-        match self.find.as_mut() {
+        match self.find.as_ref() {
             // Cmd-F again selects the query, ready to be replaced.
-            Some(find) => find.all_selected = true,
-            None => self.find = Some(LineEdit::new(String::new(), false)),
+            Some(find) => find.input.update(cx, |input, cx| {
+                let text = input.text().to_string();
+                input.set_text(text, true, cx);
+            }),
+            None => {
+                let placeholder = t("在页面中查找", "Find in page");
+                let input = browser_field(placeholder, String::new(), false, &self.find_focus, cx);
+                cx.subscribe(&input, |this, _, _: &text_input::Changed, cx| {
+                    this.find_typed(cx)
+                })
+                .detach();
+                self.find = Some(FindBar {
+                    input,
+                    searched: String::new(),
+                });
+            }
         }
         window.focus(&self.find_focus, cx);
         cx.notify();
@@ -3317,71 +3354,60 @@ impl BrowserWindow {
         cx.notify();
     }
 
+    /// Searches the page for what the find field holds. Not while an input
+    /// method is composing: the pinyin is not the query yet.
     fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let (Some(find), Some(webview)) = (self.find.as_ref(), self.active_webview()) else {
+        let Some(webview) = self.active_webview() else {
             return;
         };
-        webview.read(cx).find(&find.text, forward);
-    }
-
-    fn on_find_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(find) = self.find.as_mut() else {
             return;
         };
-        match find.handle_key(&event.keystroke) {
-            EditOutcome::Submit { reverse } => self.find_step(!reverse, cx),
-            EditOutcome::Cancel => self.close_find(window, cx),
-            EditOutcome::Edited => {
-                self.find_step(true, cx);
-                cx.notify();
-            }
-            EditOutcome::Ignored => {}
+        let Some(query) = find.input.read(cx).committed_text().map(str::to_string) else {
+            return;
+        };
+        webview.read(cx).find(&query, forward);
+        find.searched = query;
+    }
+
+    /// The find field's text changed: search as it is typed.
+    fn find_typed(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_ref() else {
+            return;
+        };
+        if needs_search(find.input.read(cx).committed_text(), &find.searched) {
+            self.find_step(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_find_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match FieldKey::of(&event.keystroke) {
+            Some(FieldKey::Submit { reverse }) => self.find_step(!reverse, cx),
+            Some(FieldKey::Cancel) => self.close_find(window, cx),
+            None => {}
         }
     }
 
     // Clipboard and editing
 
-    /// Copy, paste and friends go to whichever field has focus, and to the page
-    /// otherwise.
-    fn edit(&mut self, command: EditCommand, window: &mut Window, cx: &mut Context<Self>) {
-        let field = if self.find_focus.is_focused(window) {
-            self.find.as_mut()
-        } else if self.sidebar_filter_focus.is_focused(window) {
-            Some(&mut self.sidebar_filter)
-        } else if self.folder_edit_focus.is_focused(window) {
-            self.folder_edit.as_mut().map(|(_, edit)| edit)
-        } else if self.tab_edit_focus.is_focused(window) {
-            self.tab_edit.as_mut().map(|(_, edit)| edit)
-        } else {
-            None
-        };
-        let Some(field) = field else {
-            if let Some(webview) = self.active_webview() {
-                webview.read(cx).edit(command);
-            }
-            return;
-        };
+    /// Whether one of the browser's own fields has the keyboard.
+    fn in_a_field(&self, window: &Window) -> bool {
+        self.find_focus.is_focused(window)
+            || self.sidebar_filter_focus.is_focused(window)
+            || self.folder_edit_focus.is_focused(window)
+            || self.tab_edit_focus.is_focused(window)
+    }
 
-        match command {
-            EditCommand::Copy => {
-                cx.write_to_clipboard(ClipboardItem::new_string(field.text.clone()));
-            }
-            EditCommand::Cut => {
-                cx.write_to_clipboard(ClipboardItem::new_string(std::mem::take(&mut field.text)));
-                field.all_selected = false;
-            }
-            EditCommand::Paste => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    field.insert(&text);
-                }
-            }
-            EditCommand::SelectAll => field.all_selected = true,
-            EditCommand::Undo | EditCommand::Redo => {}
+    /// Copy, paste and friends go to the page. In the browser's own fields
+    /// the field takes them itself; what reaches here (undo) does nothing.
+    fn edit(&mut self, command: EditCommand, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_a_field(window) {
+            return;
         }
-        if self.find_focus.is_focused(window) && command != EditCommand::Copy {
-            self.find_step(true, cx);
+        if let Some(webview) = self.active_webview() {
+            webview.read(cx).edit(command);
         }
-        cx.notify();
     }
 
     fn copy_url(&mut self, markdown: bool, cx: &mut Context<Self>) {
@@ -3836,7 +3862,7 @@ impl BrowserWindow {
     /// on the left, and the inline filter toggle on the right. Navigation
     /// controls live in the top toolbar.
     fn render_titlebar(&self, layout: SidebarLayout, cx: &mut Context<Self>) -> impl IntoElement {
-        let filter_active = self.sidebar_search_open || !self.sidebar_filter.text.is_empty();
+        let filter_active = self.sidebar_filter_input.is_some() || !self.sidebar_filter.is_empty();
         let filter_toggle = div()
             .id("sidebar-filter-toggle")
             .role(Role::Button)
@@ -3854,15 +3880,11 @@ impl BrowserWindow {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                if this.sidebar_search_open {
-                    this.sidebar_search_open = false;
-                    this.sidebar_filter = LineEdit::default();
-                    window.focus(&this.root_focus, cx);
+                if this.sidebar_filter_input.is_some() {
+                    this.close_sidebar_filter(window, cx);
                 } else {
-                    this.sidebar_search_open = true;
-                    window.focus(&this.sidebar_filter_focus, cx);
+                    this.open_sidebar_filter(window, cx);
                 }
-                cx.notify();
             }))
             .child(icon(
                 "search",
@@ -3893,32 +3915,47 @@ impl BrowserWindow {
         }
     }
 
+    fn open_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = t("筛选标签页与历史记录...", "Filter tabs & history...");
+        let input = browser_field(
+            placeholder,
+            String::new(),
+            false,
+            &self.sidebar_filter_focus,
+            cx,
+        );
+        cx.subscribe(&input, |this, input, _: &text_input::Changed, cx| {
+            // Pinyin being composed leaves the filter as it was.
+            if let Some(query) = input.read(cx).committed_text() {
+                this.sidebar_filter = query.to_string();
+            }
+            cx.notify();
+        })
+        .detach();
+        self.sidebar_filter_input = Some(input);
+        window.focus(&self.sidebar_filter_focus, cx);
+        cx.notify();
+    }
+
+    fn close_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_filter_input = None;
+        self.sidebar_filter.clear();
+        window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
     fn render_sidebar_filter_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.sidebar_search_open {
-            return None;
-        }
-        let has_text = !self.sidebar_filter.text.is_empty();
+        let input = self.sidebar_filter_input.clone()?;
+        let has_text = !input.read(cx).text().is_empty();
         Some(
             div()
                 .id("sidebar-filter-bar")
-                .role(Role::SearchInput)
+                .role(Role::Group)
                 .aria_label(t("筛选标签页和历史记录", "Filter tabs and history"))
-                .aria_value(SharedString::from(self.sidebar_filter.text.clone()))
-                .track_focus(&self.sidebar_filter_focus)
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    match this.sidebar_filter.handle_key(&event.keystroke) {
-                        EditOutcome::Edited => {
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                        EditOutcome::Cancel => {
-                            cx.stop_propagation();
-                            this.sidebar_filter = LineEdit::default();
-                            this.sidebar_search_open = false;
-                            window.focus(&this.root_focus, cx);
-                            cx.notify();
-                        }
-                        EditOutcome::Submit { .. } | EditOutcome::Ignored => {}
+                    if let Some(FieldKey::Cancel) = FieldKey::of(&event.keystroke) {
+                        cx.stop_propagation();
+                        this.close_sidebar_filter(window, cx);
                     }
                 }))
                 .flex()
@@ -3935,10 +3972,7 @@ impl BrowserWindow {
                 .border_color(rgba(colors().stroke))
                 .text_xs()
                 .child(icon("search", rgba(colors().text_faint)))
-                .child(div().flex_1().min_w_0().child(Self::render_field_text(
-                    &self.sidebar_filter,
-                    t("筛选标签页与历史记录...", "Filter tabs & history..."),
-                )))
+                .child(input.clone())
                 .child(
                     div()
                         .id("sidebar-filter-clear")
@@ -3956,53 +3990,15 @@ impl BrowserWindow {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             if has_text {
-                                this.sidebar_filter = LineEdit::default();
+                                input.update(cx, |input, cx| input.set_text("", false, cx));
                             } else {
-                                this.sidebar_search_open = false;
-                                window.focus(&this.root_focus, cx);
+                                this.close_sidebar_filter(window, cx);
                             }
-                            cx.notify();
                         }))
                         .child(icon("x", rgba(colors().text_dim))),
                 )
                 .into_any_element(),
         )
-    }
-
-    /// The text of a field being edited, with a caret, or with the whole text
-    /// highlighted when it is all selected.
-    fn render_field_text(edit: &LineEdit, placeholder: &'static str) -> Div {
-        let caret = div()
-            .flex_shrink_0()
-            .w(px(1.5))
-            .h(px(16.))
-            .bg(rgba(colors().accent));
-        if edit.text.is_empty() {
-            return div().flex().items_center().min_w_0().child(caret).child(
-                div()
-                    .pl(px(2.))
-                    .text_color(rgba(colors().text_faint))
-                    .child(placeholder),
-            );
-        }
-        let text = div()
-            .min_w_0()
-            .truncate()
-            .text_color(rgba(colors().text))
-            .child(SharedString::from(edit.text.clone()));
-        if edit.all_selected {
-            div()
-                .flex()
-                .min_w_0()
-                .child(text.px(px(2.)).rounded(px(4.)).bg(rgba(colors().selection)))
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .min_w_0()
-                .child(text)
-                .child(caret)
-        }
     }
 
     /// The address pill in the top toolbar: clean full-width pill showing the
@@ -4929,7 +4925,7 @@ impl BrowserWindow {
 
     /// Whether `tab` matches the active sidebar filter (or if no filter is set).
     fn matches_sidebar_filter(&self, title: &str, url: &str) -> bool {
-        let query = self.sidebar_filter.text.trim().to_lowercase();
+        let query = self.sidebar_filter.trim().to_lowercase();
         if query.is_empty() {
             return true;
         }
@@ -4947,7 +4943,7 @@ impl BrowserWindow {
     ) -> Vec<(String, String)> {
         let mut seen_urls: HashSet<String> = self.all_tabs().map(|tab| tab.url(cx)).collect();
         let filter_query = apply_filter
-            .then(|| self.sidebar_filter.text.trim().to_lowercase())
+            .then(|| self.sidebar_filter.trim().to_lowercase())
             .filter(|q| !q.is_empty());
         let profile = profile_key(self.space().profile.as_deref());
         let history_entries = crate::history::History::global(cx)
@@ -5010,7 +5006,7 @@ impl BrowserWindow {
         if records.is_empty() {
             return None;
         }
-        let filtering = !self.sidebar_filter.text.trim().is_empty();
+        let filtering = !self.sidebar_filter.trim().is_empty();
         let expanded = self.recent_open || filtering;
         let count = records.len();
 
@@ -5139,7 +5135,7 @@ impl BrowserWindow {
         let today = &self.tabs()[self.pinned_count()..];
         let shown_pins = self.pin_rows();
         let offset = self.space_offset();
-        let filtering = !self.sidebar_filter.text.trim().is_empty();
+        let filtering = !self.sidebar_filter.trim().is_empty();
 
         let tabs = div()
             .id("space-tabs")
@@ -5781,13 +5777,12 @@ impl BrowserWindow {
     /// sits above it as a strip the way Chrome's does.
     fn render_find_bar(&self, floating: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let find = self.find.as_ref().expect("only rendered while finding");
+        let has_text = !find.input.read(cx).text().is_empty();
 
         floating_glass()
             .id("find-bar")
-            .role(Role::SearchInput)
+            .role(Role::Group)
             .aria_label(t("在页面中查找", "Find in page"))
-            .aria_value(SharedString::from(find.text.clone()))
-            .track_focus(&self.find_focus)
             .on_key_down(cx.listener(Self::on_find_key))
             .when(floating, |bar| {
                 bar.absolute().top(px(12.)).right(px(16.)).w(px(320.))
@@ -5802,29 +5797,22 @@ impl BrowserWindow {
             .gap_2()
             .text_sm()
             .child(icon("search", rgba(colors().text_dim)))
-            .child(div().flex_1().min_w_0().child(Self::render_field_text(
-                find,
-                t("在页面中查找", "Find in page"),
-            )))
+            .child(find.input.clone())
             .children(self.render_find_count(cx))
             .child(
                 self.icon_button(
                     "find-previous",
                     "arrow-left",
-                    !find.text.is_empty(),
+                    has_text,
                     cx,
                     |this, _, cx| this.find_step(false, cx),
                 )
                 .aria_label(t("上一个匹配项", "Previous Match")),
             )
             .child(
-                self.icon_button(
-                    "find-next",
-                    "arrow-right",
-                    !find.text.is_empty(),
-                    cx,
-                    |this, _, cx| this.find_step(true, cx),
-                )
+                self.icon_button("find-next", "arrow-right", has_text, cx, |this, _, cx| {
+                    this.find_step(true, cx)
+                })
                 .aria_label(t("下一个匹配项", "Next Match")),
             )
             .child(

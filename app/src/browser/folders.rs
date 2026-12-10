@@ -17,7 +17,7 @@ use gpui::{
     Render, Role, SharedString, Window,
 };
 
-use super::{menu_item, BrowserWindow, DropSlot, EditOutcome, LineEdit, Space, TAB_MENU_WIDTH};
+use super::{browser_field, menu_item, BrowserWindow, DropSlot, FieldKey, Space, TAB_MENU_WIDTH};
 use crate::{
     i18n::{t, tf},
     prefs::SavedFolder,
@@ -563,24 +563,18 @@ impl BrowserWindow {
             .folder_edit
             .as_ref()
             .filter(|(editing, _)| *editing == id)
-            .map(|(_, edit)| edit);
+            .map(|(_, edit)| edit.clone());
         let label = match edit {
             Some(edit) => div()
                 .id("folder-name")
-                .role(Role::TextInput)
-                .aria_label(t("文件夹名称", "Folder name"))
-                .aria_value(SharedString::from(edit.text.clone()))
-                .track_focus(&self.folder_edit_focus)
                 .on_key_down(cx.listener(Self::on_folder_edit_key))
                 .on_mouse_down_out(
                     cx.listener(|this, _, window, cx| this.finish_folder_edit(window, cx)),
                 )
+                .flex()
                 .flex_1()
                 .min_w_0()
-                .child(Self::render_field_text(
-                    edit,
-                    t("文件夹名称", "Folder name"),
-                ))
+                .child(edit)
                 .into_any_element(),
             None => div()
                 .flex_1()
@@ -808,7 +802,14 @@ impl BrowserWindow {
     fn start_folder_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let folders = &self.spaces[self.current].folders;
         if let Some(folder) = folders.iter().find(|folder| folder.id == id) {
-            self.folder_edit = Some((id, LineEdit::new(folder.name.clone(), true)));
+            let name = browser_field(
+                t("文件夹名称", "Folder name"),
+                folder.name.clone(),
+                true,
+                &self.folder_edit_focus,
+                cx,
+            );
+            self.folder_edit = Some((id, name));
             window.focus(&self.folder_edit_focus, cx);
             cx.notify();
         }
@@ -818,11 +819,11 @@ impl BrowserWindow {
         let Some((id, edit)) = self.folder_edit.take() else {
             return;
         };
-        let name = edit.text.trim();
+        let name = edit.read(cx).text().trim().to_string();
         let folders = &mut self.spaces[self.current].folders;
         if let Some(folder) = folders.iter_mut().find(|folder| folder.id == id) {
             if !name.is_empty() {
-                folder.name = name.to_string();
+                folder.name = name;
             }
         }
         self.save_spaces(cx);
@@ -838,13 +839,8 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, edit)) = self.folder_edit.as_mut() else {
-            return;
-        };
-        match edit.handle_key(&event.keystroke) {
-            EditOutcome::Submit { .. } | EditOutcome::Cancel => self.finish_folder_edit(window, cx),
-            EditOutcome::Edited => cx.notify(),
-            EditOutcome::Ignored => {}
+        if FieldKey::of(&event.keystroke).is_some() {
+            self.finish_folder_edit(window, cx);
         }
     }
 
