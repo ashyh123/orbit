@@ -1,5 +1,5 @@
 //! GUI workflow recorder: captures browser interactions and compiles them into
-//! parameterized local QuickJS skills (`~/.orbit/skills/`).
+//! parameterized local QuickJS skills (`~/.sedna/skills/`).
 
 use std::collections::HashSet;
 

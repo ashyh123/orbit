@@ -84,7 +84,7 @@ pub enum CommandBarEvent {
     CopyAnswer(String),
     /// A browser action, from the table in `actions.rs`.
     Run(Box<dyn Action>),
-    /// Run a local QuickJS skill by name (`~/.orbit/skills/<name>.js`).
+    /// Run a local QuickJS skill by name (`~/.sedna/skills/<name>.js`).
     RunSkill(String),
     Dismissed,
     /// The bar has finished going away, after any of the above: its window

@@ -1,448 +1,225 @@
-# Sedna
+<p align="center">
+  <img src="xtask/dmg/assets/mark.svg" width="140" alt="Sedna">
+</p>
 
-A macOS browser (`Sedna.app`) with a Rust + [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui)
-shell over Chromium, embedded through CEF 158. Each page is Chromium's own native
-view inside a gpui window, so scrolling, resizing, input and rendering are
-Chromium's, and the sidebar and everything around the page are gpui's.
+<h1 align="center">Sedna</h1>
 
-Forked and evolved from [emilnator/orbit](https://github.com/emilnator/orbit) (GPL-3.0),
-which started from [bokuweb/gpui-cef](https://github.com/bokuweb/gpui-cef) (MIT OR Apache-2.0).
-Icons are [Tabler Icons](https://tabler.io/icons) v3.49.0 (MIT, see `app/assets/icons/LICENSE`).
+<p align="center">
+  <b>A native macOS browser your AI agents can drive, with no AI inside.</b><br>
+  A Rust + GPUI shell over Chromium. A 43-tool MCP server. Page snapshots in a fraction of a millisecond.
+</p>
 
-- [docs/agents.md](docs/agents.md): MCP server, 43 agent tools, embedded QuickJS-NG
-  script runtime, and `sedna` CLI.
-- [docs/benchmarks/README.md](docs/benchmarks/README.md): browser and agent
-  benchmarks.
-- [docs/release.md](docs/release.md): release builds, signing, notarizing, the
-  Keychain switch, updates, bumping CEF, passkeys.
-- [docs/codecs.md](docs/codecs.md): building CEF with H.264, AAC and HEVC.
+<p align="center">
+  <img alt="Version 0.3.3" src="https://img.shields.io/badge/version-0.3.3-1f2328">
+  <img alt="macOS" src="https://img.shields.io/badge/platform-macOS-1f2328?logo=apple">
+  <img alt="Chromium 158 via CEF" src="https://img.shields.io/badge/engine-Chromium%20158%20(CEF)-1f2328">
+  <img alt="Rust" src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-1f2328?logo=rust">
+  <img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-1f2328">
+</p>
 
-## Run it
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#for-agents">For agents</a> ·
+  <a href="#by-the-numbers">Benchmarks</a> ·
+  <a href="docs/agents.md">Agent docs</a> ·
+  <a href="docs/development.md">Develop</a>
+</p>
+
+---
+
+## Why Sedna
+
+**Fast and native.** Sedna's window is on screen in **0.21 s**, about half of
+Chrome's 0.43 s in our launch benchmark. The sidebar, Spaces and command bar are
+drawn by [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui),
+Zed's GPU-accelerated UI framework. Every page is Chromium's own native view,
+so scrolling, input and rendering behave as they do in Chrome.
+
+**Made for agents, with no AI built in.** No model, no chat panel, no API key, no
+subscription. You bring Claude Code, Codex, Cursor, Gemini CLI or a local model.
+Sedna gives it a local MCP server, a scripting runtime and your real signed-in
+sessions, over a socket that only your user account can open.
+
+**Agents work in the background.** They work in background Spaces, never steal
+focus and never switch your tab. When they finish, they hand the result back as a
+Space with an unread badge. Press <kbd>Esc</kbd> at any moment to take over.
+
+## Features
+
+### A browser built for daily use
+
+- **Spaces and Splits.** Separate Spaces, each with its own color, pins and
+  (optionally) its own profile and extensions. Panes split side by side, and a
+  Spaces Overview grid shows them all.
+- **Command bar.** <kbd>⌘K</kbd> for tabs, commands, sums and your local skills.
+  <kbd>⌘⇧M</kbd> copies the page as clean Markdown.
+- **Keyboard hints.** <kbd>⌘⇧F</kbd> labels every link and button on the page,
+  so you can click by typing.
+- **Native ad blocking.** Brave's `adblock-rust` runs inside Chromium's network
+  layer, with cosmetic filtering, a per-site allowlist and custom rules.
+- **Chrome extensions.** Manifest V3 extensions install from the Chrome Web
+  Store, with pinning, popups and a resizable side panel.
+- **Calls and video.** Meet, Zoom and Teams calls pop out into a floating window
+  when you leave the tab, and videos float in Picture in Picture.
+- **Peek and link routing.** Shift-click opens a link in a little window over
+  the page. Links from other apps can go to a chosen Space by site.
+- **Small touches.** Idle Spaces sleep to free memory. Pinned web apps show their
+  unread counts. Copied links lose their tracking parameters.
+- **One-step import.** Cookies, bookmarks, history and extensions come over from
+  Chrome, Arc, Dia, Edge, Brave, Firefox, Zen or Safari.
+
+### A browser for your agents
+
+- **MCP in three sizes.** The full set of 43 tools, a 7-tool script-first set
+  (`--slim`, the default), or a 1-tool code mode (`--micro`) that shrinks the
+  tool schemas the agent must read by more than 100×.
+- **Scripts instead of round trips.** An embedded QuickJS-NG runtime runs a
+  whole workflow in one call (`sedna run`), with sessions that persist between
+  calls.
+- **Very fast page reads.** The renderer process writes accessibility snapshots
+  straight to shared memory (p50 about 0.13 ms), caches them, and can return
+  only what changed since the last snapshot.
+- **Real sessions.** Agents use your Main profile and its sign-ins by default.
+  They can also ask for a fresh `ephemeral` or `isolated` profile.
+- **Agents you can watch.** A ghost cursor and status bar show what the agent is
+  doing. A floating PiP window follows background work. Every call lands in a
+  `0600` JSONL audit log (`sedna audit`).
+- **Record once, replay for free.** `sedna record` turns a workflow you show it
+  once into a local QuickJS skill in `~/.sedna/skills/`. Replays take about 5 ms
+  and spend no LLM tokens.
+- **Built for real websites.** Covers uploads, downloads, popups, OAuth,
+  drag-and-drop, canvas, network mocking, HAR export, PDF export and raw CDP. It
+  also exposes sites' own WebMCP (`navigator.modelContext`) tools, and Sedna
+  passes 9 of the 9 checks in our stealth probe.
+- **Optional guardrails.** An agent can limit its own Space to
+  `allowed_domains` or to `read_only` access.
+
+## By the numbers
+
+**Launch time** (median time to a window on screen, warm start, M3 Pro):
+
+| Sedna | Chrome | Brave | Safari | Zen | Dia | Arc |
+|---|---|---|---|---|---|---|
+| **0.21 s** | 0.43 s | 0.43 s | 0.84 s | 0.98 s | 1.26 s | 2.55 s |
+
+**Agent operations** (p50), compared with EgoLite, a Chromium-based agent browser. Each step was timed in that browser's own script runtime:
+
+| Step | Sedna | EgoLite |
+|---|---|---|
+| Navigate (`goto`) | **36 ms** | 70 ms |
+| Full-text snapshot, 90 cards | **1.4 ms** | 3.9 ms |
+| Form task in one script | **63 ms** | 166 ms |
+| 4 snapshots in parallel | **0.43 ms** | 39 ms |
+| CLI cold start (`-e 1+1`) | **4.2 ms** | 106 ms |
+
+Sedna does not win everywhere. Brave and Safari use less memory at rest, and in
+the EgoLite comparison Sedna lost on screenshot freshness and on one SPA wait. The
+[benchmark notes](docs/benchmarks/README.md) list every reading, how it was
+taken, and where the comparison is not like for like.
+
+## Quick start
+
+There is no signed download yet. Build Sedna from source on a Mac (Xcode.app is
+not required):
 
 ```sh
 brew install cmake ninja just
-just doctor       # checks the prerequisites
-just run          # builds, assembles target/bundle/orbit-browser.app, opens it
+just doctor        # check prerequisites
+just run           # build the dev bundle and open it
 ```
 
-| | Why | How |
-|---|---|---|
-| cmake, ninja | building `libcef_dll_wrapper` | `brew install cmake ninja` |
-| gpui | a patched copy of Zed in `vendor/`, not in git | `scripts/vendor-gpui.sh` |
-| CEF binaries (~500MB) | downloaded into `$CEF_PATH` by `cef-dll-sys` on the first build | automatic |
-
-**Xcode.app is not required to build.** gpui's `runtime_shaders` feature hands
-shader source to Metal at runtime, so `xcrun metal` is not needed. Signing is
-another matter, see [docs/release.md](docs/release.md).
-
-On macOS you **must go through the bundle**. CEF locates
-`Contents/Frameworks/Chromium Embedded Framework.framework` and
-`Contents/Frameworks/<name> Helper.app` through the bundle layout, so a bare
-executable from `cargo run` cannot start.
-
-If building `libcef_dll_wrapper` fails with `fatal error: 'atomic' file not found`,
-a stale libc++ in `/Library/Developer/CommandLineTools/usr/include/c++/v1` is
-shadowing the complete one in the SDK. The `justfile` works around it through
-`CXXFLAGS`, but the real fix is reinstalling the Command Line Tools.
-
-## What it does
-
-A sidebar with Spaces and a **Spaces Overview** grid, **multi-pane Splits**,
-pinned and open tabs that can be renamed, a command bar, Chrome extensions
-(Manifest V3), **multi-browser & cookie import** (Chrome, Arc, Dia, Edge, Brave,
-Firefox, Zen, Safari), calls that pop out of the page, and videos that float
-when their tab is left, on sites where the Picture in Picture command has
-floated one before. Links from other apps can be sent to a space by site, in
-Settings. A shift-clicked link opens in a little window over the page, as Arc's
-Peek. Pinned tabs show the unread count a web app puts in its title, the command
-bar answers sums, and copied links leave their tracking parameters behind.
-
-A built-in **Agent MCP & QuickJS Script Runtime** (enabled by default under
-Settings › Experimental › Let agents use Sedna, with `agents_quiet: true`) lets
-external agents drive Sedna silently in the background through a 43-tool MCP
-server (`sedna mcp`, `sedna mcp --slim` for the 7-tool Script-First surface
-defaulted by `sedna setup-mcp`, or `sedna mcp --micro` for the 1-tool `script`
-Code Mode surface with >100x schema compression) and an embedded QuickJS-NG (`rquickjs`) script
-engine (`sedna run`, `sedna session`, and the MCP `script` tool) — including
-silent macOS cold-start (`--background`, opt-out `SEDNA_NO_AUTO_LAUNCH=1`),
-explicit Dispose vs. Deliver TaskSpace lifecycle (`release({ keep, name, present })`
-where delivered Spaces sleep when idle and never auto-destroy), `snapshot`
-compression (`compact`, `fold_lists`, `max_bytes`), native CEF IO-thread
-`adblock-rust` (`sedna://settings` toggle + `<profile>/adblock-rules.txt`),
-`0600` JSONL audit logging (`sedna audit`), direct semantic locators,
-unrestricted `cdp`, `cookies` / `storageState`, `pdf`, `set_audio_muted`,
-persistent `task` spaces, network mocking/HAR, `wait` visibility states and
-`waitForFunction`, cancellation propagation, Main profile default for `open` with
-optional `ephemeral` / `isolated` profile isolation, unrestricted Space access
-by default, and opt-in agent-declared guardrails (`open` with
-`allowed_domains` / `read_only`); see [docs/agents.md](docs/agents.md).
-
-### The `sedna` CLI
-
-Bundled at `Contents/MacOS/sedna`:
+For an optimized build in `/Applications`:
 
 ```sh
-sedna mcp [--slim | --micro]               # MCP server on stdin/stdout (43 tools full; --slim: 7-tool; --micro: 1-tool Code Mode)
+just release && just install
+```
+
+The first build downloads the CEF binaries (about 500 MB). See
+[docs/development.md](docs/development.md) for details and troubleshooting.
+
+## For agents
+
+Four commands connect an agent:
+
+```sh
+sedna install-cli      # put `sedna` on your PATH
+sedna setup-mcp        # configure Claude Code, Cursor, Codex, Gemini CLI, Antigravity, Windsurf…
+sedna install-skill    # teach your agent how to use Sedna (SKILL.md)
+sedna doctor           # check that everything is connected
+```
+
+If Sedna isn't running, the first agent call starts it in the background. A
+whole workflow fits in one script:
+
+```js
+// sedna run workflow.js
+const p = await orbit.open("https://example.com/login");
+await p.fill({ "css:#email": "ada@example.com" }, { submit: "css:#submit" });
+await p.waitForSelector(".dashboard", { state: "visible" });
+const pages = await p.fetchAll([{ url: "/api/items?page=1" }, { url: "/api/items?page=2" }]);
+await orbit.release({ summary: "Exported items", keep: [p.id], present: "notify" });
+```
+
+<details>
+<summary><b>The full <code>sedna</code> CLI</b></summary>
+
+```sh
+sedna mcp [--slim | --micro]               # MCP server on stdio (43 tools; --slim: 7-tool; --micro: 1-tool code mode)
 sedna run [-e <code> | <file>] [options]   # run a JavaScript workflow (--session, --reset, --timeout-ms, --json)
 sedna session <list | close <id>>          # manage persistent script sessions
-sedna call <tool> [json]                   # single agent tool call
-sedna tools                                # list MCP agent tools
-sedna install-cli [--path <dest>] [--uninstall] [--json]   # symlink `sedna` into PATH
-sedna setup-mcp [--client <name>] [--slim | --micro | --full] [--dry-run] [--json]  # configure MCP clients (defaults to --slim)
-sedna skill [--json]                       # print the built-in Sedna SKILL.md
-sedna install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>]  # install SKILL.md for agent clients
-sedna doctor [--json]                      # check CLI, sockets, sessions, and MCP setup
-sedna status [--json]                      # show live Sedna & agent status
-sedna audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--json]    # inspect local 0600 JSONL agent audit log
-sedna import list [--data-path <dir>]      # list detected browsers and profiles (uses cli.sock; no Agents switch needed)
+sedna call <tool> [json]                   # single tool call
+sedna tools                                # list the MCP tools
+sedna install-cli [--path <dest>] [--uninstall] [--json]
+sedna setup-mcp [--client <name>] [--slim | --micro | --full] [--dry-run] [--json]
+sedna skill [--json]                       # print the built-in SKILL.md
+sedna install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>]
+sedna record <name>                        # record a GUI workflow into a local skill
+sedna doctor [--json]                      # check CLI, sockets, sessions and MCP setup
+sedna status [--json]                      # live Sedna and agent status
+sedna audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--json]
+sedna import list [--data-path <dir>]      # detected browsers and profiles
 sedna import --browser <name> [...]        # import cookies, bookmarks, history, extensions
 ```
 
-Other work is landing quickly, so `git log` and the checks in
-`scripts/smoke_test.py` and `scripts/agent_harness.py` are the current record.
+</details>
 
-## How the page fits in
+Tools, socket security and the Space model are covered in
+[docs/agents.md](docs/agents.md).
 
-`crates/gpui-cef` is the engine layer. `Webview` is a gpui entity, so it goes in a
-layout like anything else, while CEF keeps a native `NSView` on the laid-out rect
-and `platform/cef/native.rs` rounds its corners.
+## Status
 
-The cost of a native view is that **gpui cannot draw over the page**. Anything
-shown above it has to be a strip that pushes the page down, a panel window like
-the command bar's, or the sidebar.
+Sedna is young and moving fast: version 0.3.3, macOS only for now, with a
+Windows/Linux port in progress. The current limits:
 
-`ORBIT_OSR=1` still renders off-screen and draws the page as a gpui element, through
-shared IOSurfaces with `ORBIT_CPU_FRAMES=1` as the slower fallback. It is the old
-default, kept as an option, and `platform/cef/ime.rs` and `copy.rs` serve only it.
+- **Unsigned builds**: no auto-update yet, and cookies use a fixed-key keychain.
+- **Video codecs**: stock CEF has no H.264, AAC or HEVC
+  ([build your own](docs/codecs.md)). Netflix-style streaming sites open in
+  WebKit with FairPlay.
+- **Passkeys**: waiting on an Apple entitlement
+  ([details](docs/release.md#passkeys)).
+- **Extensions**: no Manifest V2 support.
 
-### Settings for development
+## Documentation
 
-| Variable | Effect |
+| | |
 |---|---|
-| `ORBIT_DEBUG_PORT=9229` | Opens Chrome DevTools on that port. Off by default, as any local process could then drive the browser. |
-| `ORBIT_DEV_BACKGROUND=1` | Opens the window behind whatever is in front. |
-| `ORBIT_DOWNLOAD_DIR` | Where downloads go, instead of `~/Downloads`. |
-| `GPUI_CEF_LOG` | A file for CEF's log. Chromium's CHECK failures land here. |
-| `HOME` | Pointing it at a scratch folder gives a throwaway profile. |
-| `RUST_LOG` | The app's own logging, on stderr. |
+| [docs/agents.md](docs/agents.md) | MCP server, all 43 tools, QuickJS runtime, security model |
+| [docs/benchmarks/README.md](docs/benchmarks/README.md) | Browser and agent benchmarks, with methodology |
+| [docs/development.md](docs/development.md) | Building, architecture, extensions, calls, testing, project layout |
+| [docs/release.md](docs/release.md) | Release builds, signing, notarization, updates, passkeys |
+| [docs/codecs.md](docs/codecs.md) | Building CEF with H.264, AAC and HEVC |
 
-These, `ORBIT_DEV_*`, `ORBIT_OSR`, `ORBIT_CPU_FRAMES` and the `GPUI_CEF_*`
-switches (`GPUI_CEF_NO_SANDBOX`, `GPUI_CEF_FAKE_MEDIA`, `GPUI_CEF_INPUT_TRACE`)
-work in dev and ad-hoc builds only. A signed release (`xtask release --signed`)
-ignores all of them except `RUST_LOG` and `HOME`, `GPUI_CEF_LOG` included (it
-would let whoever launches the app choose where CEF writes), and ignores
-Chromium switches on its own command line too, such as `--remote-debugging-port`
-or `--load-extension`: anyone able to start the app could otherwise read every
-session in the profile. `app/src/dev.rs` decides.
+## Credits and license
 
-The profile lives in `~/Library/Application Support/Sedna/`. Sedna is its own
-product: it never moves or reads the folders, Keychain items or settings of
-Orbit Browser or the earlier Bark Browser, so both can be installed side by
-side (`app/src/brand.rs`). Bringing data over from them goes through the
-importer, like any other browser.
+Sedna is free software under the [GNU General Public License v3](LICENSE).
+You may use it, change it and pass it on. Anything you pass on that is built
+from it must come with its source, under the same license.
 
-## Extensions
-
-Chrome extensions (Manifest V3) run in Orbit's ordinary tabs. CEF's docs suggest
-this cannot work: windowed pages on macOS are forced to Alloy style, and the old
-CEF extension API is gone. But CEF always boots Chrome's layer now, so
-Chromium's extension system is there, and most of its APIs work on Alloy pages.
-What it cannot do is anything that goes through a tab strip or toolbar, which
-Alloy pages have none of: `chrome.tabs.query` returns nothing, there is no
-current window, and `action.onClicked` never fires.
-
-- `app/src/extensions.rs` installs. Chromium loads extensions only from folders
-  and forgets them at exit, so each lives in `Extensions/` in the profile,
-  and all are passed as `--load-extension` at launch. The folder is a copy of
-  the original with the bridge added.
-- `app/src/extensions/shim.js` is the bridge: it runs first in the extension's
-  pages and service worker and fills in `tabs`, `windows`, `action` and so on
-  from the browser's state. `host.js` is a hidden page per extension, the
-  browser's way in. Events travel as runtime messages because those wake a
-  sleeping worker.
-- `app/src/browser/extensions.rs` is the running side: the puzzle button and its
-  list, popups, install prompts, and tab events (found by comparing tabs after
-  each change).
-- `app/src/extensions/manage.*` is the Manage Extensions page. `chrome://extensions`
-  is blocked in Alloy, so this is a page of Orbit's own `orbit-core` extension in
-  an ordinary tab, shown as `sedna://extensions`. It talks to the hub through
-  `core.js`.
-- Each space on a profile of its own has its own extensions, with their own
-  data, as in Arc. `Extensions/spaces.json` says which profiles have
-  which extension and whether it is on in each. Chromium loads every
-  extension into every profile, so there is a hub per profile, with Orbit's
-  own extension's page in that profile turning off what it does not have,
-  and the bridge, popups and tab ids in that profile too.
-- Turning an extension off goes through `chrome.management.setEnabled`, which
-  keeps its data. Chromium forgets that at exit, so one off everywhere is left
-  out of `--load-extension`, and loaded over the pipe if turned back on.
-- The pipe only reaches the main profile. An extension added to a space on
-  another profile starts there with the next launch, and Orbit offers to
-  restart. The Web Store's own install button is greyed out in every profile
-  (`page_scripts/web_store.js`), so installs come through Orbit: the same
-  script puts a button of Orbit's over it, in the colors of the tab's space,
-  which fetches the extension the page's address names and asks, as Chrome
-  does, in a prompt of Orbit's over the page that the page cannot reach
-  (`browser/extensions/store_page.rs`, `install_prompt.rs`). It is
-  the only way in from the store: if the store's markup changes so the button
-  cannot be found, the store's own stays greyed until the script is fixed.
-- Chromium tells an extension loaded at launch that it was just installed, every
-  launch. The shim keeps the version it last saw in the extension's cache
-  storage and passes that on as an update, or not at all.
-- `platform/cef/devtools_pipe.rs` installs and removes without a relaunch, over
-  `--remote-debugging-pipe` held inside the process: no port is open. The pipe
-  alone sets `navigator.webdriver`, which breaks Google sign-in, so
-  `--disable-blink-features=AutomationControlled` must stay with it.
-- `CefBrowser::GetIdentifier` is **not** the `tabId` for Alloy pages, despite its
-  docs. The real one comes from `chrome.debugger.getTargets()`, called by a
-  built-in extension (`orbit-core`, the only one with that and `management`),
-  matched through each page's DevTools target id.
-
-`app/src/extensions/SECURITY.md` says what the bridge trusts and what it does not. Calls
-are checked in the browser against what each extension's manifest declared, and
-Web Store packages are checked against their RSA signature.
-
-`activeTab` is the browser's own doing where it can be: pressing an extension
-shows it that tab's address and lets it capture it. Chromium only grants the
-rest from a toolbar Alloy pages lack (`Extensions.triggerAction` needs a Chrome
-window as well), so an extension with `activeTab` and `scripting` gets every
-site, and the install prompt says so.
-
-Not there yet: Manifest V2 (Chromium refuses it, and adding one from a folder
-offers uBlock Origin Lite and Cookie-Editor in place of uBlock Origin and
-EditThisCookie), `permissions.request` for anything not granted at install, a
-new icon from `action.setIcon`, and moving a window with `windows.update`.
-
-To try one without a mouse: `ORBIT_DEV_EXTENSION=<folder>`,
-`ORBIT_DEV_STORE_EXTENSION=<id>`, `ORBIT_DEV_EXTENSION_OFFER=<folder>`,
-`ORBIT_DEV_EXTENSION_PRESS=<name>`, `ORBIT_DEV_EXTENSION_REMOVE=<name>`,
-`ORBIT_DEV_EXTENSIONS_MENU=1`, `ORBIT_DEV_EXTENSIONS_CLUSTER=1` (or `replay`), `ORBIT_DEV_MANAGE_EXTENSIONS=1`.
-
-## Calls (camera, microphone, screen)
-
-Alloy-style CEF browsers have no permission UI and deny `getUserMedia` by
-default, so Orbit Browser answers device requests itself
-(`platform/cef/media.rs`, `app/src/browser/meeting.rs`):
-
-- A request shows as a strip above the page. "Allow" is remembered per site in
-  `site-permissions.json` next to the profile (camera and microphone only;
-  screen sharing asks every time, with Orbit's own source picker, since CEF has
-  none). "Block" applies once.
-- A tab capturing the camera or microphone shows a red mark in its row.
-- Leaving a call's tab, for another tab or space, pops the call out into a
-  small floating window above every app (`CallWindow`): the page itself, with
-  mic, camera, back-to-tab and hang-up buttons. The windowed page moves
-  between gpui windows (`Webview::move_to_window`). The mic and camera buttons
-  press the call page's own buttons, found by their labels (Meet's
-  `data-is-muted`, Zoom's and Teams' aria-labels).
-
-To try it without real devices or the OS permission dialog:
-
-```sh
-GPUI_CEF_FAKE_MEDIA=1 ORBIT_DEV_CALL=https://webrtc.github.io/samples/src/content/getusermedia/gum/ \
-  target/bundle/orbit-browser.app/Contents/MacOS/orbit-browser
-```
-
-`ORBIT_DEV_CALL` opens the page, allows what it asks for, then opens a second tab
-so the call pops out. `ORBIT_DEV_BACKGROUND=1` keeps the window from
-taking focus. Pointing `HOME` at a scratch folder gives a throwaway profile.
-
-## Testing and typechecking
-
-```sh
-just fmt-check && just clippy && just test  # Rust workspace tests + focused Python contract tests
-just bundle && just smoke                  # builds the app and runs 23 browser smoke E2E checks (local macOS gate)
-just verify                                # runs all 12 Agent/Space/OSR E2E checks (incl. cycle-leak-probe)
-just verify --leak                         # runs the leak probe (--only, --live also supported)
-```
-
-The unit tests cover the pure logic: input translation, URL handling, profile
-and settings parsing, and what xtask decides about a bundle. Away from a Mac
-they run against the stub backend in `platform/unsupported.rs`:
-
-```sh
-cargo test -p orbit-browser -p gpui-cef --lib --bins
-cargo test -p xtask
-```
-
-To typecheck the macOS build on Linux, `cef/dox` skips CEF's native build. The
-`ring` crate needs a copy with its native build stubbed out too, which is not in
-this repository:
-
-```sh
-cargo --config 'patch.crates-io.ring.path="/path/to/ring"' check \
-  --target aarch64-apple-darwin -p orbit-browser --features cef/dox --bins
-```
-
-That proves types only. `cargo run -p xtask` does nothing away from a Mac, and
-its macOS code is checked the same way with `-p xtask`.
-
-### The smoke test
-
-`scripts/smoke_test.py` needs only Python's standard library. It launches a bundle
-with a throwaway `HOME` and Downloads folder, serves a local test site, and drives
-pages over CDP through links, downloads, fullscreen, HTTP auth and a renderer crash
-(media codec checks live separately in `scripts/codec_check.py`).
-
-It also checks what Orbit itself does around the pages, by two means. It runs
-commands from the command bar's table, the way the welcome page's buttons do,
-through the hidden page of Orbit's own extension. And it reads what Orbit saves in
-the throwaway profile: `session.json` for windows and tabs, `ui-preferences.json`
-for spaces and pins, `settings.json`. That covers pinning, closing and reopening
-tabs, new and private windows, Orbit's own pages, reader mode, zoom, Picture in
-Picture, a second launch, links from other apps and the space they are routed to.
-The last checks kill the app, quit it and start it again, to see tabs come back.
-
-```sh
-python3 scripts/smoke_test.py                       # the dev bundle
-python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app"
-python3 scripts/smoke_test.py --list
-```
-
-It prints a table and exits non-zero on a regression. Checks listed in
-`EXPECTED_FAILURES` show as `xfail`, never as a pass, and one that starts passing
-shows as `FIXED` until it is taken off the list. Results and logs go to
-`target/smoke`.
-
-It cannot see Orbit's own chrome. gpui is not a CDP target, so a prompt is only
-noticed by the page getting shorter, and a toast or a panel window is invisible.
-Each command run is in the app's log as `command: <name>`, and with
-`RUST_LOG=debug` each toast as `toast: <text>`.
-Chromium can treat a covered window as hidden, so on a Mac in use keep it in view.
-
-## Releasing
-
-```sh
-just release            # target/release-bundle/Orbit Browser.app, ad-hoc signed
-just install            # copies it to /Applications
-```
-
-`just release-signed` and `just notarize` need an Apple Developer account. What to
-set up, and what to do about your cookies first, is in [docs/release.md](docs/release.md).
-
-## Current limits
-
-- **No H.264, AAC or HEVC** with stock CEF, see [docs/codecs.md](docs/codecs.md).
-  Widevine is not there: it takes a licence from Google. Streaming sites (Netflix,
-  Disney+ and so on, `app/src/browser/engines.rs`) open in WebKit instead, the
-  engine macOS has, where their video plays with FairPlay. Such a tab has its
-  own sign-ins and no extensions.
-- **Unsigned so far.** Until a Developer ID exists, builds stay on the mock Keychain,
-  with cookies under a fixed key, and have no updater.
-- **Passkeys** need an entitlement from Apple, see [docs/release.md](docs/release.md#passkeys).
-- **Alloy-style pages.** Windowed pages on macOS are forced to CEF's Alloy style, so
-  there is no Chrome UI to fall back on, and `chrome://history`, `settings` and
-  friends are refused.
-- **macOS only.** The app is macOS-specific and the Windows job has been removed
-  from CI.
-- **Partly unproven.** The smoke test, the release bundle, signing, notarizing and
-  the updater were written away from a Mac: they are typechecked and their logic
-  is tested. CI's macOS job runs the smoke test on dev and ad-hoc release bundles
-  only, so Developer ID signing, notarizing and the updater first meet reality in
-  the first signed release run by hand.
-
-## Implementation notes (the mines that were stepped on)
-
-gpui and CEF both assume they own the foundations of the application, so making
-them coexist takes some care. Every item below was found by crashing into it.
-
-### Fighting over NSApplication
-
-There is one `NSApp` per process, and it is instantiated as **whichever class
-calls `sharedApplication` first**. Initializing CEF first produces a plain
-`NSApplication`, and gpui then crashes because the instance it fetches through
-`[GPUIApplication sharedApplication]` has none of its own ivars.
-
-Fix: split initialization in two and let gpui create `NSApp` before CEF is
-initialized (`init` then `Runtime::start`).
-
-### CefAppProtocol
-
-CEF and Chromium both CHECK
-`[NSApp conformsToProtocol:@protocol(CefAppProtocol)]` and abort with a SIGTRAP if
-it fails. gpui's class naturally knows nothing about it — and the protocol only
-exists in headers, so it is not even registered with the Objective-C runtime.
-
-Fix: register a protocol of the same name with `objc_allocateProtocol`, add
-`isHandlingSendEvent` / `setHandlingSendEvent:` implementations, and swizzle
-`sendEvent:` to raise the flag (`platform/cef/nsapp.rs`).
-
-### The message loop
-
-Calling `do_message_loop_work()` while gpui's `App` is borrowed lets gpui's paint
-callbacks re-enter from the run loop Chromium spins, which panics with
-`RefCell already borrowed`.
-
-On top of that, gpui's foreground executor barely runs tasks while the app is idle
-— measured at one tick every one to five seconds. Putting the pump there deadlocks
-the whole thing: the pump does not run, so CEF produces no frames, so gpui does not
-repaint, so the executor does not run.
-
-Fix: bypass gpui and install a `CFRunLoopTimer` on the main run loop at 60Hz
-(`platform/cef/pump.rs`). The callback comes straight from the run loop, so nobody
-is borrowing gpui's `App`.
-
-### The child process sandbox
-
-`cef-dll-sys` is built with `USE_SANDBOX=ON` by default. Without a
-`cef_sandbox_initialize` call in the helper, the GPU and network child processes
-die instantly with `exit_code=5`, and then nothing loads and nothing paints. The
-only symptom is a "GPU process exited unexpectedly" line, which makes it easy to
-miss.
-
-### Runtime lifetime
-
-Moving `Runtime` into the `Application::run` closure runs `cef_shutdown()` **the
-moment the closure returns** — that is, right after startup — killing Chromium
-mid-launch with a SIGTRAP.
-
-Fix: make `Runtime` an `Rc`-backed shared handle and pass the closure a clone.
-
-## Layout
-
-```
-app/                    the browser
-  src/main.rs           startup: CEF around gpui, the Engine global
-  src/browser.rs        the window
-  src/browser/          the window's features, as further impl blocks (splits, spaces overview, agent window, …)
-  src/agent/            agent socket server, snapshot/page engine, 43 tool handlers
-  src/browser_import/   multi-browser & cookie importers (Chrome, Arc, Dia, Edge, Brave, Firefox, Zen, Safari)
-  src/cli.rs            local cli.sock control server for `orbit import`
-  src/extensions/       the orbit-core extension and the extension bridge
-  src/updates.rs        Sparkle
-  src/bin/helper.rs     CEF's child process (including agent_renderer.js SHM bridge)
-crates/orbit-agent/     the `orbit` CLI, MCP server, socket protocol, and QuickJS-NG (`rquickjs`) script runtime
-crates/gpui-cef/        the engine layer
-  src/page.rs           public types
-  src/platform/cef/     macOS: the CEF backend
-    capture.rs          zero-copy OSR IOSurface screenshot capture
-    devtools_ffi.rs     per-tab in-process DevTools FFI transport
-    renderer_bridge.rs  browser-to-renderer SHM IPC bridge
-    handlers.rs         CEF-side callbacks
-    page.rs             dialogs, auth, context menu, downloads, find
-    media.rs            permission prompts
-    native.rs           the page's NSView
-    nsapp.rs            retrofit CefAppProtocol onto NSApp
-    pump.rs             drive CEF from a CFRunLoopTimer
-  src/platform/unsupported.rs   the stub backend other platforms build against
-xtask/                  bundling, release, signing, notarizing, installing
-  entitlements/         one file per kind of process
-  updates.json          the update feed and public key
-scripts/                smoke test, agent E2E & benchmark harness, codec build, gpui vendoring
-docs/                   agents, benchmarks, release, and codec routines
-```
-
-## License
-
-Orbit Browser is licensed under the [GNU General Public License, version 3](LICENSE).
-You may use it, change it and pass it on, and whatever you pass on that is
-built from it has to come with its source, under the same license.
-
-Its engine layer, `crates/gpui-cef`, started from
-[bokuweb/gpui-cef](https://github.com/bokuweb/gpui-cef), which is MIT OR
-Apache-2.0: those licenses and its copyright line are in `licenses/gpui-cef/`.
-The vendored copy of Zed's gpui is Apache-2.0, CEF and Chromium are BSD-style,
-and the icons are MIT (`app/assets/icons/LICENSE`). gpui depends on Zed's
-`ztracing` profiling crates; `scripts/vendor-gpui.sh` swaps them for
-`crates/ztracing-stub`, a no-op with the same API, as Zed's crate is too
-unless built for profiling.
+Sedna is an independent project. Its code was originally derived from
+[emilnator/orbit](https://github.com/emilnator/orbit) (GPL-3.0), whose copyright
+notice GPL-3.0 requires us to keep. Its engine layer, `crates/gpui-cef`, started
+from [bokuweb/gpui-cef](https://github.com/bokuweb/gpui-cef) (MIT OR Apache-2.0;
+see `licenses/gpui-cef/`). The vendored GPUI from [Zed](https://zed.dev) is
+Apache-2.0, CEF and Chromium are BSD-style, and the icons are
+[Tabler Icons](https://tabler.io/icons) (MIT). `scripts/vendor-gpui.sh` swaps
+Zed's `ztracing` crates for `crates/ztracing-stub`, a no-op with the same API.

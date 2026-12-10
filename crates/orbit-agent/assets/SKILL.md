@@ -15,7 +15,7 @@ metadata:
 
 # Sedna (`sedna` v{{VERSION}})
 
-Sedna is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts, enabled by default via `agents: true` in **Settings › Experimental › Let agents use Sedna**; `cli.sock` for `sedna import`, `sedna status`, and `sedna doctor`). If Sedna isn't running yet on macOS, `sedna` automatically launches it silently in the background (`--background`, opt out with `SEDNA_NO_AUTO_LAUNCH=1` or `ORBIT_NO_AUTO_LAUNCH=1`) without stealing focus.
+Sedna is a local-first macOS desktop browser with **zero built-in AI**. Agents connect over local `0600` Unix sockets (`agent.sock` for MCP/scripts, enabled by default via `agents: true` in **Settings › Experimental › Let agents use Sedna**; `cli.sock` for `sedna import`, `sedna status`, and `sedna doctor`). If Sedna isn't running yet on macOS, `sedna` automatically launches it silently in the background (`--background`, opt out with `SEDNA_NO_AUTO_LAUNCH=1` or `SEDNA_NO_AUTO_LAUNCH=1`) without stealing focus.
 
 > **Version Freshness & Truncation Guard**: `sedna skill` prints the version-matched guide ending with `[sedna-browser:skill] end of guide`. If `sedna --version` differs from `{{VERSION}}` or that sentinel line is missing, run `sedna skill` (or `sedna skill > "$TMPDIR/sedna-browser-skill.md"` and read in slices) before continuing.
 

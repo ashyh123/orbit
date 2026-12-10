@@ -6,7 +6,7 @@ memory of recent branches and must be checked there.
 
 ## The gap
 
-Orbit's share picker (`app/src/browser/share.rs`) lets the user choose a
+Sedna's share picker (`app/src/browser/share.rs`) lets the user choose a
 screen or a window. The page script (`app/src/page_scripts/display_capture.js`)
 then calls `getUserMedia` with `chromeMediaSource: 'desktop'` and the chosen
 `chromeMediaSourceId` (`screen:<id>:0` or `window:<id>:0`), and the app lets

@@ -1,18 +1,18 @@
-# Agents: Orbit as an MCP server
+# Agents: Sedna as an MCP server
 
-How an external agent — such as Claude Code, Codex, or Cursor — drives Orbit
-Browser over MCP or the `orbit` CLI, and how the implementation is structured.
+How an external agent — such as Claude Code, Codex, or Cursor — drives Sedna
+over MCP or the `sedna` CLI, and how the implementation is structured.
 
-The rule it follows: **Orbit has no AI in it.** No model, no chat, no API key,
+The rule it follows: **Sedna has no AI in it.** No model, no chat, no API key,
 nothing that calls an AI service. It offers a local interface, and shows plainly
 when an agent is connected. Its switch is under **Settings › Experimental › Let agents
-use Orbit** (`agents: true` by default, so `agent.sock` listens out of the box,
+use Sedna** (`agents: true` by default, so `agent.sock` listens out of the box,
 and can be toggled off in Settings).
 
 ## What is built
 
-- **The `orbit` CLI & MCP server** (`crates/orbit-agent/`):
-  - `orbit mcp [--slim | --micro]`: MCP server over stdio (`initialize`, `tools/list`,
+- **The `sedna` CLI & MCP server** (`crates/orbit-agent/`):
+  - `sedna mcp [--slim | --micro]`: MCP server over stdio (`initialize`, `tools/list`,
     `tools/call`, `ping`, `notifications/cancelled` with end-to-end
     cancellation propagation into `agent.sock` and QuickJS-NG scripts) exposing
     43 tools plus server instructions (`--slim` exposes the 7-tool Script-First
@@ -20,47 +20,47 @@ and can be toggled off in Settings).
     exposes a 1-tool `script` Code Mode surface for >100x handshake compression
     with `orbit.help(topic?)` while both still accept all 43 tools in
     `tools/call` and `script`);
-  - `orbit run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
+  - `sedna run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
     runs programmable JavaScript workflows in the embedded QuickJS-NG
     (`rquickjs`) runtime;
-  - `orbit session <list | close <id>>`: manages persistent script sessions
+  - `sedna session <list | close <id>>`: manages persistent script sessions
     (with `0600` stderr logging to `<session-socket>.log`);
-  - `orbit call <tool> [json]` and `orbit tools`: single-shot tool calls and
+  - `sedna call <tool> [json]` and `sedna tools`: single-shot tool calls and
     tool listing;
-  - `orbit install-cli [--path <dest>] [--uninstall] [--json]`: symlinks
-    `orbit` into `/usr/local/bin` or `~/.local/bin` (also exposed in
+  - `sedna install-cli [--path <dest>] [--uninstall] [--json]`: symlinks
+    `sedna` into `/usr/local/bin` or `~/.local/bin` (also exposed in
     Settings › Agents);
-  - `orbit setup-mcp [--client <name>] [--command <path>] [--slim | --micro | --full] [--dry-run] [--uninstall] [--json]`:
+  - `sedna setup-mcp [--client <name>] [--command <path>] [--slim | --micro | --full] [--dry-run] [--uninstall] [--json]`:
     auto-detects and configures Claude Code, Cursor, Antigravity, Codex, Gemini
     CLI, and Windsurf with `.bak` backups (defaults to `["mcp", "--slim"]`; pass
     `--micro` for 1-tool Code Mode or `--full` for all 43 tools);
-  - `orbit audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]`:
+  - `sedna audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]`:
     inspects `<profile>/agent-audit.jsonl` (`0600`, size-rotated, redacted);
-  - `orbit skill [--json]` and `orbit install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]`:
+  - `sedna skill [--json]` and `sedna install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]`:
     outputs or installs the built-in `orbit-browser` `SKILL.md`;
   - quiet macOS cold-start (`crates/orbit-agent/src/client.rs`): when the default
-    `agent.sock` is unreachable, `orbit` silently launches `Orbit Browser.app`
+    `agent.sock` is unreachable, `sedna` silently launches `Sedna.app`
     in the background (`/usr/bin/open -g -j -a <app> --args --background`,
-    opt-out via `ORBIT_NO_AUTO_LAUNCH=1`) and waits up to 10s for readiness;
-  - `orbit doctor [--json]` and `orbit status [--json]`: checks CLI/PATH,
+    opt-out via `SEDNA_NO_AUTO_LAUNCH=1`) and waits up to 10s for readiness;
+  - `sedna doctor [--json]` and `sedna status [--json]`: checks CLI/PATH,
     `cli.sock` `status` RPC, `agent.sock` `0600` permissions, active script
     sessions, and MCP client configs;
-  - `orbit import list` / `orbit import --browser <name> [...]`: multi-browser
+  - `sedna import list` / `sedna import --browser <name> [...]`: multi-browser
     profile and cookie/bookmark/history/extension import over a separate
     `cli.sock`;
   - socket security (`crates/orbit-agent/src/socket.rs`): private folder
     ownership check, `0600` permissions, `flock` single-owner lock, and
     `getpeereid` same-UID verification;
-  - bundled by `xtask` into `Contents/MacOS/orbit`, signed with the app, with
+  - bundled by `xtask` into `Contents/MacOS/sedna`, signed with the app, with
     dSYM preserved.
-- **In Orbit** (`app/src/agent/` and `app/src/browser/agent.rs`):
+- **In Sedna** (`app/src/agent/` and `app/src/browser/agent.rs`):
   - the `agents` setting (`true` by default, local-only across sync via
     `keep_experimental`) that starts and stops `agent.sock`;
   - unrestricted Space access by default: all Spaces (including private windows)
     are open to agents without `No access` or `Ask` gates;
   - unified **Space model** (`SpaceOwnership`, `TabOrigin`) and persistent
     **TaskSpaces** (`task`): one Space type shared by the user and agents. On
-    the first `open` or `switch_space`, Orbit creates a normal Space inside the
+    the first `open` or `switch_space`, Sedna creates a normal Space inside the
     existing `BrowserWindow` (using the user's Main profile by default, or
     per-session isolated profiles via `profile: "ephemeral"` / `"isolated"` /
     `profile_mode: "ephemeral" | "persistent" | "clone_space"`, with an optional
@@ -80,8 +80,8 @@ and can be toggled off in Settings).
     permanent `user` Space (marking a subtle unread indicator under `"notify"`
     that clears when entering the Space; delivered Spaces follow normal user
     Space sleep and are never auto-destroyed). Disconnecting or disabling
-    Agents cleans up only undelivered temporary Spaces; when no normal Orbit
-    window is open, Orbit opens a quiet background normal `BrowserWindow`
+    Agents cleans up only undelivered temporary Spaces; when no normal Sedna
+    window is open, Sedna opens a quiet background normal `BrowserWindow`
     (`WindowStart::quiet_home()`) so delivered Spaces retain full sidebar
     controls;
   - live agent UI: a subtle indicator on the **Spaces Overview** toolbar button
@@ -122,14 +122,14 @@ an agent is active in.
 
 ### Trying it in a dev build
 
-1. Ensure **Settings › Experimental › Let agents use Orbit** is on (`"agents": true`
-   by default in `~/Library/Application Support/Orbit Browser/settings.json`).
-2. Start Orbit (`just run`).
-3. Run `target/bundle/orbit-browser.app/Contents/MacOS/orbit call spaces` — it
+1. Ensure **Settings › Experimental › Let agents use Sedna** is on (`"agents": true`
+   by default in `~/Library/Application Support/Sedna/settings.json`).
+2. Start Sedna (`just run`).
+3. Run `target/bundle/orbit-browser.app/Contents/MacOS/sedna call spaces` — it
    lists the `Agents` space.
-4. Run `orbit call open '{"url": "https://example.com"}'` or run a workflow via
-   `orbit run -e 'const p = await orbit.open("https://example.com"); return await p.snapshot();'`.
-   For multi-step MCP sessions, connect a client to `orbit mcp`.
+4. Run `sedna call open '{"url": "https://example.com"}'` or run a workflow via
+   `sedna run -e 'const p = await orbit.open("https://example.com"); return await p.snapshot();'`.
+   For multi-step MCP sessions, connect a client to `sedna mcp`.
 5. Run the automated Agent/Space/OSR E2E suite with `just verify`
    (12 checks including `cycle-leak-probe`; `--only`, `--leak`, `--live`,
    or `just verify --leak` — see
@@ -137,24 +137,24 @@ an agent is active in.
 
 ## What the person sees
 
-- **Settings › Agents** (shown while **Settings › Experimental › Let agents use Orbit**
+- **Settings › Agents** (shown while **Settings › Experimental › Let agents use Sedna**
   is on, which it is by default) provides:
   - the MCP setup snippet (e.g.
-    `claude mcp add orbit -- "/Applications/Orbit Browser.app/Contents/MacOS/orbit" mcp --slim`,
+    `claude mcp add sedna -- "/Applications/Sedna.app/Contents/MacOS/sedna" mcp --slim`,
     or omit `--slim` for all 43 tools) with a copy button;
   - **Run agents silently in the background** (`agents_quiet`, on by default):
     never switches your active Space or tab, raises windows, or steals focus
-    while an agent works; instead, Orbit highlights the amber toolbar indicator
+    while an agent works; instead, Sedna highlights the amber toolbar indicator
     when an agent needs you (e.g., on `hand_off`) and keeps fallback standalone
     agent windows offscreen;
   - Space status: all Spaces (including private windows) are **Allowed** to
     agents by default.
-- **Background launch (`--background`).** Launching Orbit with `--background`
+- **Background launch (`--background`).** Launching Sedna with `--background`
   starts the app behind the current frontmost window without stealing focus.
-- **Unified Spaces (`SpaceOwnership` & `TabOrigin`).** Orbit has one Space
+- **Unified Spaces (`SpaceOwnership` & `TabOrigin`).** Sedna has one Space
   model shared by you and agents — there is no separate "Agent Space" type:
-  - When an agent calls `open`, Orbit creates a normal Space in your existing
-    Orbit window, named from the optional `name` argument (or the first page's
+  - When an agent calls `open`, Sedna creates a normal Space in your existing
+    Sedna window, named from the optional `name` argument (or the first page's
     host). By default it uses your **Main** profile so the agent can work with
     your existing sessions, or the agent can pass `profile: "ephemeral"` or
     `"isolated"` for a clean, logged-out profile.
@@ -165,7 +165,7 @@ an agent is active in.
     attaches directly to that Space and opens tabs there without creating a
     duplicate domain-named space, using that Space's profile and sign-ins
     (auto-detaching any prior workspace without closing user tabs;
-    `orbit call open '{"url":"...","space":"..."}'` preserves the tab in that
+    `sedna call open '{"url":"...","space":"..."}'` preserves the tab in that
     Space on exit).
 - **Spaces Overview indicator & live Space UI.** When one or more agents are
   active, the **Spaces Overview** toolbar button shows a subtle indicator so
@@ -190,10 +190,10 @@ an agent is active in.
   via `hand_off` + `wait_for_control` (for example during login, 2FA, or
   CAPTCHA). Closing the Space permanently stops the agent (`stopped`). When an
   agent finishes and calls `release`:
-  - with `keep` omitted or `[]` (the default), Orbit closes agent-opened tabs
+  - with `keep` omitted or `[]` (the default), Sedna closes agent-opened tabs
     and automatically destroys the Space if no user tabs remain;
   - with `keep: ["t4"]` or `keep: "all"` (plus optional `name` and
-    `present: "notify" | "switch" | "silent"`, default `"notify"`), Orbit
+    `present: "notify" | "switch" | "silent"`, default `"notify"`), Sedna
     retains those result tabs and delivers the Space to you as a permanent user
     Space (with a subtle unread badge under `"notify"` until you open it;
     delivered Spaces sleep when idle rather than auto-destroying).
@@ -202,13 +202,13 @@ an agent is active in.
 
 ```
 MCP Client (Claude Code / Codex / Cursor)
-  └── stdio (JSON-RPC) ──▶ orbit mcp ──┐
-                                       ├── Unix socket (agent.sock) ──▶ Orbit (app/src/agent/)
-CLI Script (`orbit run` / `session`)   │                                  ├─ Unified Spaces (SpaceOwnership, TabOrigin, BrowserWindow)
+  └── stdio (JSON-RPC) ──▶ sedna mcp ──┐
+                                       ├── Unix socket (agent.sock) ──▶ Sedna (app/src/agent/)
+CLI Script (`sedna run` / `session`)   │                                  ├─ Unified Spaces (SpaceOwnership, TabOrigin, BrowserWindow)
   └── QuickJS-NG (rquickjs) ───────────┘                                  ├─ RendererBridge (CEF SHM + agent_renderer.js + dirty_epoch)
                                                                           ├─ DevToolsFfi (per-tab BrowserHost FFI)
-CLI Import (`orbit import`)                                               └─ capture.rs (OSR IOSurface readback)
-  └── Unix socket (cli.sock) ─────────▶ Orbit (app/src/cli.rs)
+CLI Import (`sedna import`)                                               └─ capture.rs (OSR IOSurface readback)
+  └── Unix socket (cli.sock) ─────────▶ Sedna (app/src/cli.rs)
 ```
 
 ### Socket boundary (`agent.sock` vs `cli.sock`)
@@ -217,15 +217,15 @@ CLI Import (`orbit import`)                                               └─
   Created under `<profile>/agent.sock` (or the user's cache folder as
   `orbit-agent-<hash>.sock` when the profile path would exceed macOS's 103-byte
   `sockaddr_un` limit, via `protocol::socket_for_profile`). Active while
-  **Settings › Experimental › Let agents use Orbit** is enabled (`true` by default).
+  **Settings › Experimental › Let agents use Sedna** is enabled (`true` by default).
   Enforces owner-only directory checks, `0600` socket permissions, `flock`
   single-instance lock, and `getpeereid` same-UID peer verification. One
   connection corresponds to one agent session and one Space (`SpaceOwnership`).
 - **`cli.sock`** (`app/src/cli.rs`, `protocol::cli_socket_for_profile`):
-  A separate local control socket that runs unconditionally whenever Orbit is
+  A separate local control socket that runs unconditionally whenever Sedna is
   open — it does **not** require enabling Agents. It uses the same same-UID
   `Listener` checks and serves `hello`, `status`, `import_list`, and
-  `import_run` for `orbit import` / `orbit status`, never exposed to MCP clients.
+  `import_run` for `sedna import` / `sedna status`, never exposed to MCP clients.
 
 ### Fast-path page access & transport
 
@@ -264,22 +264,22 @@ CLI Import (`orbit import`)                                               └─
   without tab-switch contention.
 - **Embedded QuickJS-NG (`rquickjs`) script engine**
   (`crates/orbit-agent/src/script/`):
-  Compiles and runs JavaScript workflows in-process inside `orbit` (both via
-  the MCP `script` tool and the `orbit run` / `orbit session` CLI commands).
+  Compiles and runs JavaScript workflows in-process inside `sedna` (both via
+  the MCP `script` tool and the `sedna run` / `sedna session` CLI commands).
   Exposes top-level `await`, `orbit.*` tool bindings, `Page` handles, `findRef`,
   `sleep`, and `fs`, with optional persistent named sessions (`SessionManager`
   in `runtime.rs` and background `session_host.rs` for CLI sessions).
   The `script` tool's description is built from `script/sdk.d.ts`, a compact
   TypeScript declaration of that API; a unit test in `tools.rs` fails when it
   and `sdk.js` drift apart. Each run is evaluated under its own file name and
-  records every Orbit call with the script line that made it, so a failure
+  records every Sedna call with the script line that made it, so a failure
   answers with its message, the line (`transform.rs` keeps line numbers), and
   the calls that completed, all bounded in size. A returned value longer than
   `MAX_RETURN_BYTES` (32 KB of JSON) comes back cut, as a string, with a note.
 
-### Runtime boundaries & capabilities (enforced in Orbit)
+### Runtime boundaries & capabilities (enforced in Sedna)
 
-All checks run inside Orbit (`app/src/agent/tools.rs`, `app/src/agent/mod.rs`),
+All checks run inside Sedna (`app/src/agent/tools.rs`, `app/src/agent/mod.rs`),
 never trusting external clients over the socket:
 
 - **Every call & after every wait:** verifies the agent is connected and its
@@ -336,7 +336,7 @@ configures it) can scope itself by passing either option to `open`:
     `wait_for_control`, `scroll`, `hover`; navigation (`open`, `navigate`); and
     session management (`hand_off`, `release`, `task`, `take_over`,
     `switch_space`). `batch` steps and the `orbit.*` calls a `script` makes
-    reach Orbit as ordinary calls and are judged one by one.
+    reach Sedna as ordinary calls and are judged one by one.
 - **`allowed_domains: ["example.com", ...]`** allows each host and its
   subdomains (`example.com` allows `www.example.com`, not `notexample.com`).
   Entries may carry a scheme, port or path, which are ignored; a leading `*.`
@@ -368,7 +368,7 @@ configures it) can scope itself by passing either option to `open`:
     click the agent makes in such a tab can still leave the list once.
   - Tabs created other than by `open` or as a popup (for example a target
     created through `cdp`) are not filtered until the next call, and a
-    fallback standalone agent window (no Orbit window open) gets points 1
+    fallback standalone agent window (no Sedna window open) gets points 1
     and 3 only.
   - A refused navigation is cancelled silently in the page; the agent sees
     the page stay where it was.
@@ -377,7 +377,7 @@ configures it) can scope itself by passing either option to `open`:
 
 ## The 43 MCP tools
 
-MCP clients expose these as `mcp__orbit__<name>`. `tab` is optional on most
+MCP clients expose these as `mcp__sedna__<name>`. `tab` is optional on most
 tools and defaults to the active tab in the agent window (tab ids look like
 `t14`, as `open` and `tabs` return them). `then_snapshot` (default `false`) is supported on `click`, `type`,
 `press`, `scroll`, `select`, `upload`, `mouse`, `drag_and_drop`, and `batch`
@@ -389,7 +389,7 @@ default; pass `strict: false` to act on the first match).
 
 | Tool | Arguments & Defaults | Behavior |
 |---|---|---|
-| `open` | `url` (required), `new_tab` (default `true`), `name`, `profile` (`"ephemeral"` / `"isolated"` or omit for Main), `space`, `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id`, `allowed_domains` (opt-in host allowlist), `read_only` (opt-in, default `false`) | Opens a URL (any scheme) in the agent's Space (creating a unified Space in the existing Orbit window on first call, attaching directly to an existing user Space via `space` without creating a duplicate domain-named space, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). `orbit call open '{"url":"...","space":"..."}'` preserves the tab in that Space on exit. Returns the tab id. `allowed_domains` / `read_only` declare [opt-in guardrails](#opt-in-guardrails-allowed_domains-and-read_only). |
+| `open` | `url` (required), `new_tab` (default `true`), `name`, `profile` (`"ephemeral"` / `"isolated"` or omit for Main), `space`, `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id`, `allowed_domains` (opt-in host allowlist), `read_only` (opt-in, default `false`) | Opens a URL (any scheme) in the agent's Space (creating a unified Space in the existing Sedna window on first call, attaching directly to an existing user Space via `space` without creating a duplicate domain-named space, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). `sedna call open '{"url":"...","space":"..."}'` preserves the tab in that Space on exit. Returns the tab id. `allowed_domains` / `read_only` declare [opt-in guardrails](#opt-in-guardrails-allowed_domains-and-read_only). |
 | `tabs` | *(none)* | Lists the agent window's tabs: id, title, URL, loading state, and active flag. |
 | `navigate` | `tab`, `url` or `action` (`back` \| `forward` \| `reload`) | Navigates a tab (any URL scheme) or runs history/reload navigation. Returns the final URL. |
 | `close_tab` | `tab` (required) | Closes any tab in the active Space and evicts its page state. |
@@ -402,7 +402,7 @@ default; pass `strict: false` to act on the first match).
 | `select` | `tab`, `ref` or `locator`, `nth`, `strict` (default `true`), `values` (required array), `then_snapshot` (default `false`) | Selects options in a `<select>` element identified by `ref` or `locator`, by value or label. |
 | `hover` | `tab`, `ref` or `locator`, `nth`, `strict` (default `true`) | Moves the pointer over an element identified by `ref` or `locator` (e.g. for hover menus). |
 | `upload` | `tab`, `ref` (optional), `files` (required array of absolute paths, or `[]` to clear), `then_snapshot` (default `false`) | Attaches local files to a `<input type="file">` element (`ref`) or supplies files to the last intercepted file chooser dialog when `ref` is omitted. |
-| `downloads` | `action` (`list` \| `pause` \| `resume` \| `cancel` \| `reveal` \| `forget`, default `"list"`), `id`, `limit` (`1`–`200`, default `20`), `active_only` (default `false`) | Lists recent or active downloads tracked by Orbit (id/key, filename, state, path, bytes) or controls a download by `id`. |
+| `downloads` | `action` (`list` \| `pause` \| `resume` \| `cancel` \| `reveal` \| `forget`, default `"list"`), `id`, `limit` (`1`–`200`, default `20`), `active_only` (default `false`) | Lists recent or active downloads tracked by Sedna (id/key, filename, state, path, bytes) or controls a download by `id`. |
 | `wait_for_download` | `tab`, `save_as`, `timeout_ms` (`100`–`110000`, default `30000`), `since_key` | Waits for the next download triggered from `tab` to finish, optionally overriding its destination file or directory via `save_as` (works for `Content-Disposition`, `blob:`, and POST downloads). |
 | `mouse` | `tab`, `action` (`click` \| `move` \| `down` \| `up` \| `wheel`, required), `x` (required), `y` (required), `button` (`left` \| `right` \| `middle`, default `"left"`), `double` (default `false`), `delta_x` (default `0`), `delta_y` (default `0`), `modifiers` (`shift`, `control`, `alt`), `then_snapshot` (default `false`) | Dispatches coordinate-level mouse events for Canvas, WebGL, SVG, maps, and custom pointer widgets. |
 | `drag_and_drop` | `tab`, `source_ref` or `source_x`/`source_y`, `target_ref` or `target_x`/`target_y`, `steps` (`1`–`50`, default `10`), `then_snapshot` (default `false`) | Performs a smooth multi-step pointer drag from a source element or coordinate to a target element or coordinate. |
@@ -420,20 +420,20 @@ default; pass `strict: false` to act on the first match).
 | `take_over` | `reason` (required), `space` | Claims any existing user Space (including private windows, native `NSView`) so the agent can inspect and act on its open tabs, auto-detaching any prior workspace without closing user tabs. |
 | `hand_off` | `reason` (required), `non_blocking` (default `false`) | Prompts the user to take over the Space (e.g. for login, 2FA, or CAPTCHA). Set `non_blocking: true` to return immediately without blocking for control. |
 | `wait_for_control` | `timeout_ms` (`1000`–`600000`, default `300000`) | Waits without MCP client timeout until the user hands control back to the agent. |
-| `script` | `code` (required), `session`, `reset` (default `false`), `timeout_ms` (`100`–`600000`, default `60000`) | Runs programmable JavaScript (`await`, loops, `Promise.all`, `orbit.*`, `orbit.skill`/`orbit.skills`, `Page`, `page.webmcp`, `findRef`, `sleep`, `fs`) in the embedded QuickJS-NG runtime, optionally persisting state across calls in a named `session`. The default for multi-step work: its description carries the whole SDK as TypeScript declarations (`script/sdk.d.ts`), a thrown error or timeout names the failing script line and the Orbit calls that completed first, and a returned value over 32 KB of JSON is cut off with a note to filter inside the script. |
+| `script` | `code` (required), `session`, `reset` (default `false`), `timeout_ms` (`100`–`600000`, default `60000`) | Runs programmable JavaScript (`await`, loops, `Promise.all`, `orbit.*`, `orbit.skill`/`orbit.skills`, `Page`, `page.webmcp`, `findRef`, `sleep`, `fs`) in the embedded QuickJS-NG runtime, optionally persisting state across calls in a named `session`. The default for multi-step work: its description carries the whole SDK as TypeScript declarations (`script/sdk.d.ts`), a thrown error or timeout names the failing script line and the Sedna calls that completed first, and a returned value over 32 KB of JSON is cut off with a note to filter inside the script. |
 | `cdp` | `tab`, `method` (required), `params` | Raw Chrome DevTools Protocol escape hatch; accepts any well-formed `Domain.method` command. |
 | `cookies` | `tab`, `action` (`get` \| `set` \| `delete` \| `clear` \| `export_state` \| `import_state`, required), `urls`, `cookies`, `name`, `url`, `domain`, `path`, `state` | Reads/writes/deletes/clears cookies (including `HttpOnly`) and exports/imports `storageState` (`cookies` + origin `localStorage`). |
 | `pdf` | `tab`, `path` (required), `landscape` (default `false`), `print_background` (default `false`), `scale` (`0.1`–`2.0`, default `1.0`) | Renders the tab to a PDF file at `path`. |
 | `set_audio_muted` | `tab`, `muted` (required boolean) | Mutes or unmutes audio playback for a tab. |
 | `task` | `action` (`list` \| `create` \| `claim` \| `detach` \| `close`, required), `task_id`, `label`, `keep` (`"all"` or array of tab ids) | Manages persistent cross-turn `TaskSpace` lifecycles across stateless or reconnecting agent sessions. |
 | `release` | `summary`, `keep` (`"all"` or array of tab ids, default `[]`), `name`, `present` (`"notify"` \| `"switch"` \| `"silent"`, default `"notify"`), `close` (legacy) | Marks the agent's task finished with an optional user-facing summary. Default (`keep` omitted or `[]`) closes agent-opened tabs and auto-destroys the temporary Space with zero residue; `keep: ["t4"]` or `keep: "all"` retains those tabs and delivers a persistent user Space (optionally renamed via `name`, presented via `present: "notify"` unread badge, `"switch"`, or `"silent"`; delivered Spaces sleep when idle and never auto-destroy). On a taken-over Space, always detaches without closing user tabs. |
-| `space` | `action` (`info` \| `list_tabs` \| `create` \| `rename` \| `delete` \| `set_theme` \| `suspend` \| `wake` \| `set_adblock`, default `"info"`), `space`, `name`, `profile`, `theme`, `enabled` | Inspects or manages Orbit Spaces (metadata, tab listing, creation, renaming, deletion, theme presets, sleeping/waking tabs, per-space adblock). |
+| `space` | `action` (`info` \| `list_tabs` \| `create` \| `rename` \| `delete` \| `set_theme` \| `suspend` \| `wake` \| `set_adblock`, default `"info"`), `space`, `name`, `profile`, `theme`, `enabled` | Inspects or manages Sedna Spaces (metadata, tab listing, creation, renaming, deletion, theme presets, sleeping/waking tabs, per-space adblock). |
 | `split` | `action` (`status` \| `join` \| `add` \| `remove` \| `set_layout` \| `separate`, default `"status"`), `tab`, `other_tab`, `layout` (`single` \| `cols2` \| `cols3` \| `main_stack` \| `grid2x2`), `side` (`left` \| `right`) | Inspects or controls split-pane layouts in the active window. |
 | `pins` | `action` (`list` \| `pin` \| `unpin` \| `favorite` \| `unfavorite` \| `folder_create` \| `folder_move` \| `folder_delete`, default `"list"`), `tab`, `folder_id`, `name`, `space` | Lists or manages pinned tabs, favorites, and pin folders in a Space. |
 | `history` | `action` (`recent` \| `search` \| `forget`, default `"recent"`), `query`, `url`, `limit` (`1`–`200`, default `20`) | Lists recent browsing history, searches history entries, or forgets a URL. |
 | `extensions` | `action` (`list` \| `info` \| `set_enabled` \| `pin`, default `"list"`), `id`, `enabled`, `pinned` | Lists installed Chrome extensions, inspects details, toggles enabled state, or pins/unpins in the toolbar. |
 
-**Server instructions.** `orbit mcp` sends `tools::INSTRUCTIONS` on `initialize`
+**Server instructions.** `sedna mcp` sends `tools::INSTRUCTIONS` on `initialize`
 describing the snapshot/ref loop, `script` and `batch` workflows, space
 switching, `take_over`, `hand_off` / `wait_for_control`, and `paused` / `stopped` handling.
 
@@ -446,9 +446,9 @@ Settled:
   space (or `profile: "ephemeral"` / `"isolated"` for a clean session).
 - At most one agent per window; each agent gets its own window and cursor color.
 - It must always be obvious when an agent is working.
-- `cli.sock` (`orbit import`) stays strictly separated from `agent.sock` (MCP).
+- `cli.sock` (`sedna import`) stays strictly separated from `agent.sock` (MCP).
 
 ## MCP Resources & Agent Activity Drawer
 
-- **Live Pinned Context (`sedna://context/pinned`)**: `orbit mcp` (Full, Slim, and Micro modes) advertises MCP `resources` (`resources/list`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`). Users can press `Cmd+Shift+M` (`Copy Page as Markdown`) or use `Cmd+K` (`Pin Page for Agents (MCP)`) / the Hub Overview toggle / tab context menu to pin tabs for agents. Reads are cached by `dirty_epoch` + `url` and refresh silently on page changes without stealing focus.
+- **Live Pinned Context (`sedna://context/pinned`)**: `sedna mcp` (Full, Slim, and Micro modes) advertises MCP `resources` (`resources/list`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`). Users can press `Cmd+Shift+M` (`Copy Page as Markdown`) or use `Cmd+K` (`Pin Page for Agents (MCP)`) / the Hub Overview toggle / tab context menu to pin tabs for agents. Reads are cached by `dirty_epoch` + `url` and refresh silently on page changes without stealing focus.
 - **UI Agent Activity Drawer**: Browser Hub includes an `Agents` tab (`Cmd+K` → `Agent Activity`, or the `Activity` pill in the Agent Dock) backed by an in-memory 200-entry ring buffer unified across main-thread and `FastRouter` tool calls, with `All` / `Errors` / `This Space` filters and inline Pause/Resume/Stop controls.

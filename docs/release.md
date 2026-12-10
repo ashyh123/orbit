@@ -1,21 +1,24 @@
 # Releasing Sedna
 
-> **Note:** Official upstream `browsewithorbit.com` / `emilnator/orbit-releases` / `Q2DQ63L368` values have been cleared from `xtask/updates.json` and `xtask/telemetry.json`. Fill in your own Apple Team ID, Sparkle feed URL/key, and optional telemetry config before publishing signed releases.
+> **Note:** Sedna is an independent project. It has no signing, update or telemetry
+> configuration yet: `xtask/updates.json` and `xtask/telemetry.json` are empty, so
+> builds ship without the updater. Fill in your own Apple Team ID, Sparkle feed
+> URL/key, and optional telemetry config before publishing signed releases.
 
 Everything here runs on a Mac. Signing, notarization, the disk image, the feed
-and a delta update were proven by 0.1.0 and 0.1.1, published this way and checked
-live on 27 November 2026. What has not met a real run yet says so where it is
+and a delta update were proven upstream (Orbit Browser 0.1.0 and 0.1.1, 27 November
+2026) before Sedna split off; Sedna has not published a signed release itself. What has not met a real run yet says so where it is
 described. Read the output of each step.
 
 | Task | What it does |
 |---|---|
 | `cargo run -p xtask` | Dev profile into `target/bundle/orbit-browser.app`. Not sealed, the linker's ad-hoc signature only. |
-| `xtask release` | Release profile into `target/release-bundle/Orbit Browser.app`, ad-hoc signed. Runs on this Mac only. |
+| `xtask release` | Release profile into `target/release-bundle/Sedna.app`, ad-hoc signed. Runs on this Mac only. |
 | `xtask release --signed` | The same, built for the real Keychain and with the updater, signed with your Developer ID. |
 | `xtask sign [--ad-hoc] [APP]` | Signs a bundle that already exists, if it was built for that kind of signature. |
 | `xtask notarize [APP]` | Sends it to Apple, staples the ticket, zips the result into `target/updates/`, and makes a signed, notarized and stapled disk image beside it. |
 | `xtask publish [--skip-smoke] [--offline]` | The whole release, from a committed tree to files ready to upload. See [Publishing](#publishing). |
-| `xtask install [APP]` | Copies it to `/Applications/Orbit Browser.app`. Orbit has to be quit. |
+| `xtask install [APP]` | Copies it to `/Applications/Sedna.app`. Sedna has to be quit. |
 | `xtask sparkle` | Fetches the pinned Sparkle and prints where its tools are. |
 
 `xtask` here means `cargo run -p xtask --`, and the `justfile` has `release`,
@@ -49,7 +52,7 @@ be done for you.
    with your Team ID from the membership page:
 
    ```sh
-   xcrun notarytool store-credentials orbit-notary \
+   xcrun notarytool store-credentials sedna-notary \
      --apple-id you@example.com --team-id ABCDE12345
    ```
 
@@ -57,7 +60,7 @@ be done for you.
 
    ```sh
    export ORBIT_SIGN_IDENTITY="Developer ID Application: Your Name (ABCDE12345)"
-   export ORBIT_NOTARY_PROFILE=orbit-notary
+   export ORBIT_NOTARY_PROFILE=sedna-notary
    ```
 
 CI or another unattended machine can set `ORBIT_NOTARY_APPLE_ID`,
@@ -157,7 +160,7 @@ every copy of the app refuses the feed, for 20 days by default. To change it, ru
 
 ### Release notes
 
-Write them in Markdown as `Orbit Browser X.Y.Z.md` in the releases folder's
+Write them in Markdown as `Sedna X.Y.Z.md` in the releases folder's
 `updates/`, next to where the zip goes, before `xtask publish`. Step 1 says
 whether it found them. `generate_appcast` embeds them in the version's item,
 because publish passes `--embed-release-notes` (Sparkle 2.10.1's
@@ -171,44 +174,26 @@ before its archives offers users an update that fails.
 
 ### Where the files are served from
 
-`updates.browsewithorbit.com` is a Vercel project, `orbit-updates`, that holds
-nothing but redirects to the public repository `emilnator/orbit-releases`
-(checked out at `~/Developer/orbit-releases`, where `vercel.json` has them).
-The address in the app never changes; where it leads can.
+Not set up yet. `feed_url` in `xtask/updates.json` is the address every copy of
+the app checks; pick one that will never change (a domain you own that
+redirects, rather than a raw GitHub URL), because changing it later strands
+every installed copy on the old feed.
 
-| Address | Leads to |
-|---|---|
-| `/download` | `Orbit.Browser.dmg` of the latest GitHub release |
-| `/Orbit Browser X.Y.Z.zip` and `.dmg` | The same file in the release tagged `vX.Y.Z` |
-| `/Orbit BrowserX.Y.Z-A.B.C.delta` | That delta, in the release tagged `vX.Y.Z` |
-| `/appcast.xml` | `appcast.xml` on the repository's `main` branch |
+One way that works: publish each version as a GitHub release of your own
+repository and serve `appcast.xml` from a stable URL that redirects there.
+GitHub writes a space in a file's name as a dot, so `Sedna X.Y.Z.zip` is
+uploaded as `Sedna.X.Y.Z.zip`; the feed's archive URLs must match what your
+redirects serve. Do not mark a release as a pre-release if a `/download` link
+points at GitHub's `releases/latest`, which skips them.
 
-GitHub writes a space in a file's name as a dot, which is why the files are
-uploaded as `Orbit.Browser.X.Y.Z.zip`. To put a release up, after `xtask
-publish`, with `R` for the releases folder:
-
-```sh
-cd ~/Developer/orbit-releases
-cp "$R/X.Y.Z/Orbit Browser X.Y.Z.dmg" /tmp/Orbit.Browser.X.Y.Z.dmg
-cp "$R/X.Y.Z/Orbit Browser X.Y.Z.dmg" /tmp/Orbit.Browser.dmg
-cp "$R/updates/Orbit Browser X.Y.Z.zip" /tmp/Orbit.Browser.X.Y.Z.zip
-# and each new delta in $R/updates, its space written as a dot too
-gh release create vX.Y.Z /tmp/Orbit.Browser.X.Y.Z.dmg /tmp/Orbit.Browser.dmg \
-  /tmp/Orbit.Browser.X.Y.Z.zip --title "Orbit X.Y.Z" --notes "..."
-# Do not mark it a pre-release (no --prerelease, and leave the box unticked):
-# GitHub's releases/latest skips pre-releases, and /download leads there.
-# Check an archive through the address before the feed says it is there:
-curl -sL "https://updates.browsewithorbit.com/Orbit%20Browser%20X.Y.Z.zip" | shasum -a 256
-cp "$R/updates/appcast.xml" . && git commit -am "Orbit X.Y.Z" && git push
-```
-
-The delta rule worked for the first real delta, 0.1.1 from 0.1.0. Still check
-each new delta through the address before pushing its feed.
+Upload the archives and deltas first, check each through its public address
+(`curl -sL <url> | shasum -a 256` against the file in the releases folder),
+and publish `appcast.xml` last.
 
 ### The releases folder
 
 Everything that has to outlive `cargo clean` goes here, by default
-`~/Library/Application Support/Orbit Browser Releases`. `ORBIT_RELEASES_DIR` points
+`~/Library/Application Support/Sedna Releases`. `ORBIT_RELEASES_DIR` points
 it elsewhere, such as a synced or backed-up disk. It is refused inside
 `target/`.
 
@@ -235,7 +220,7 @@ make no feed:
 ```sh
 just preflight
 cargo run -p xtask -- release
-python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app"
+python3 scripts/smoke_test.py --bundle "target/release-bundle/Sedna.app"
 cargo run -p xtask -- release --signed
 cargo run -p xtask -- notarize
 cargo run -p xtask -- install
@@ -255,9 +240,9 @@ Check the result by hand once. CEF's guide says to verify the installed app and
 not just the build, because quarantine only applies to something downloaded:
 
 ```sh
-codesign --verify --deep --strict --verbose=2 "/Applications/Orbit Browser.app"
-codesign --display --entitlements :- "/Applications/Orbit Browser.app/Contents/Frameworks/orbit-browser Helper (Renderer).app"
-spctl --assess --type execute --verbose=2 "/Applications/Orbit Browser.app"
+codesign --verify --deep --strict --verbose=2 "/Applications/Sedna.app"
+codesign --display --entitlements :- "/Applications/Sedna.app/Contents/Frameworks/orbit-browser Helper (Renderer).app"
+spctl --assess --type execute --verbose=2 "/Applications/Sedna.app"
 ```
 
 Then upload the disk image from `target/updates/` somewhere, download it with a
@@ -285,7 +270,7 @@ Every process runs under the hardened runtime, with the files in
 
 These are CEF's documented starting point (`docs/code_signing.md` in CEF), which
 follows Chromium's own files. Chromium's list for the main app also has the photo
-library, which Orbit has no use for.
+library, which Sedna has no use for.
 
 `allow-unsigned-executable-memory` and `disable-library-validation` are left out
 on purpose. CEF's guide says to add them only for a demonstrated need, and they
@@ -317,8 +302,8 @@ The secret is kept in an item of Sedna's own, "Sedna Safe Storage"
 default, "Chromium Safe Storage", is shared by every unbranded Chromium on the Mac,
 and where another app had made it first, macOS would ask on first launch whether
 it may read that app's item. Sedna never reads or copies the items of Orbit
-Browser or of Chromium's default. Do not rename the item: the key stays behind
-under the old name and everyone is signed out.
+Browser or of Chromium's default. Do not rename the item: the key stays behind under the old name and everyone is
+signed out.
 
 **Moving to the real Keychain makes existing cookies unreadable.** The first signed
 launch creates a new secret, and everything encrypted under the old fixed key can
@@ -336,20 +321,20 @@ first on `chrome://password-manager/settings` and import the CSV again afterward
 
 Before the first signed launch:
 
-1. Make sure your password manager and 2FA recovery codes work without Orbit, since
+1. Make sure your password manager and 2FA recovery codes work without Sedna, since
    you are about to sign back in to everything.
 2. Note what you only have a session for, such as sites you signed in to with a
    link in an email.
-3. Quit Orbit and run `scripts/backup-profile.sh`. This is the way back.
+3. Quit Sedna and run `scripts/backup-profile.sh`. This is the way back.
 4. Build, sign, notarize and install as above. Do not run the signed build until
    the backup has finished.
-5. Launch `/Applications/Orbit Browser.app`, sign in again, and quit and relaunch
+5. Launch `/Applications/Sedna.app`, sign in again, and quit and relaunch
    to check that the sessions stick.
 
-To go back, quit Orbit, restore the backup, and run the old build.
+To go back, quit Sedna, restore the backup, and run the old build.
 
 **After the switch, keep dev builds off your profile.** They share
-`~/Library/Application Support/Orbit Browser` with the signed build and would read
+`~/Library/Application Support/Sedna` with the signed build and would read
 it with the fixed key. Run them with a throwaway home:
 
 ```sh
@@ -377,7 +362,7 @@ Sparkle can be done properly here, so it won. It stays out of the build unless
 `xtask/updates.json` is filled in and the release is signed by the team it names
 (see [Official keys](#official-keys)). It is pinned in
 `xtask/src/sparkle.rs` by version and SHA-256, and its XPC services are removed,
-because they only serve sandboxed apps and Orbit is not one.
+because they only serve sandboxed apps and Sedna is not one.
 
 What keeps unsigned code out: `SUPublicEDKey` makes Sparkle refuse an archive your
 key did not sign, `SUVerifyUpdateBeforeExtraction` checks that before anything is
@@ -401,7 +386,7 @@ Once:
    image, see below:
 
    ```sh
-   "$SPARKLE/generate_keys" -x orbit-sparkle-private-key
+   "$SPARKLE/generate_keys" -x sedna-sparkle-private-key
    ```
 
 3. Pick an https URL for the feed, and fill in `xtask/updates.json`:
@@ -492,7 +477,7 @@ prints the same report locally. The workflow has not run on GitHub yet.
 
 Back up first: an engine upgrade can damage a profile.
 
-1. Quit Orbit and run `scripts/backup-profile.sh`.
+1. Quit Sedna and run `scripts/backup-profile.sh`.
 2. Update the crate: `cargo update -p cef -p cef-dll-sys` within a major, or
    change `cef = "158"` in `Cargo.toml` for a new one.
 3. Make it build. `crates/gpui-cef/src/platform/cef/` is where the API changes
@@ -510,7 +495,7 @@ Back up first: an engine upgrade can damage a profile.
    ```sh
    export CEF_PATH="$HOME/.local/share/cef-codecs"
    cargo run -p xtask -- release
-   python3 scripts/smoke_test.py --bundle "target/release-bundle/Orbit Browser.app"
+   python3 scripts/smoke_test.py --bundle "target/release-bundle/Sedna.app"
    ```
 
    It is the guard for this routine: anything that newly fails is a regression
@@ -539,14 +524,14 @@ make passkey requests for any site.
   never has it.
 
 Once Apple has granted it, make a Developer ID provisioning profile for
-`com.browsewithorbit.app` with the capability in the developer portal, download it,
+`io.github.ashyh123.sedna` (`IDENTIFIER` in `xtask/src/main.rs`) with the capability in the developer portal, download it,
 and point `ORBIT_PROVISIONING_PROFILE` at it for `xtask release --signed`,
 `xtask sign` or `xtask publish`. xtask then decodes it with `security cms -D`
 and refuses it unless it is a macOS Developer ID profile, unexpired, for this
 bundle identifier, from the signing identity's team, and grants the passkey
 entitlement. It embeds it at `Contents/embedded.provisionprofile` and signs the
 main app, only, with `app.entitlements` plus three keys whose values come from
-the profile: `com.apple.application-identifier` (`TEAMID.com.browsewithorbit.app`),
+the profile: `com.apple.application-identifier` (`TEAMID.io.github.ashyh123.sedna`),
 `com.apple.developer.team-identifier`, and
 `com.apple.developer.web-browser.public-key-credential`. Without the variable
 nothing changes. Unproven: no such profile exists yet, so none of this has met a

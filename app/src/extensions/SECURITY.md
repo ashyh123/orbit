@@ -6,7 +6,7 @@ review was by reading, against unit tests and eight packages from the Web Store.
 
 ## Who is who
 
-- **Orbit and `orbit-core`: trusted.** `orbit-core` holds `debugger` and
+- **Sedna and `orbit-core`: trusted.** `orbit-core` holds `debugger` and
   `management`, so a script of anyone else's in it would own the browser. Its
   pages have a strict policy, no web-accessible files, and show what they are
   sent with `textContent`. Keep it that way in every page added to it.
@@ -38,7 +38,7 @@ listens on. So:
   rogue page that writes lines looking like orbit-core's and then sends the
   host page back home has said nothing. The browser's own check that the page
   is home when a message is handled is a second one, not the one relied on.
-- Orbit's own pages (welcome, settings, history and the rest) never write to
+- Sedna's own pages (welcome, settings, history and the rest) never write to
   the console. They post to `core.js` on a `BroadcastChannel`, which only pages
   of orbit-core's own origin can join, and `core.js` writes the line. A test
   holds every page script to that.
@@ -57,10 +57,10 @@ extension. These live in `access.rs` and the hub:
   extensions with `tabs`, a matching host permission, or an activeTab grant.
   This used to be filtered in the shim, which let any extension read every tab
   by posting to the channel itself.
-- Going by the manifest as the extension shipped it, not as Orbit rewrote it.
+- Going by the manifest as the extension shipped it, not as Sedna rewrote it.
 - `tabs.create`, `tabs.update` and friends open `http(s)`, `about:blank` and
   the extension's own pages. `file:`, `chrome:`, `javascript:`, `data:`,
-  `view-source:`, `orbit:` and other extensions' pages are refused.
+  `view-source:`, `sedna:` and other extensions' pages are refused.
 - `contextMenus`, `identity` and `sidePanel` calls need that permission.
   `captureVisibleTab` needs `<all_urls>` or activeTab, as in Chrome.
 - Popups and side panels must be pages of the extension. Tab ids must exist.

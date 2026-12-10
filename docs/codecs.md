@@ -7,7 +7,7 @@ fix is to build CEF yourself, with Chrome-branded FFmpeg.
 What that means for a public release, as we understand it (this is not legal
 advice): H.264 and AAC are covered by patent pools, and a build like this decodes
 them in software, with FFmpeg's decoders inside CEF. That is the patent exposure,
-and Orbit carries no licence for it. Shipping it this way is common practice for
+and Sedna carries no licence for it. Shipping it this way is common practice for
 small CEF-based apps, but it is a risk taken, not one ruled out. HEVC is not
 decoded by FFmpeg here: Chromium hands it to Apple's VideoToolbox, the decoder
 macOS comes with. FFmpeg itself is under the LGPL-2.1. Its notice is in the
@@ -129,7 +129,7 @@ The marker only says what was asked for. The `canPlayType` / `MediaSource` check
 `scripts/codec_check.py` are the proof that it worked:
 
 ```sh
-python3 scripts/codec_check.py --bundle "target/release-bundle/Orbit Browser.app"
+python3 scripts/codec_check.py --bundle "target/release-bundle/Sedna.app"
 ```
 
 On a stock bundle the four proprietary codec checks (`codec-h264`, `codec-aac`,
@@ -143,5 +143,5 @@ It would not fit on a hosted runner. A `macos-14` runner has a fraction of the
 200GB free and a few cores, a job stops after 6 hours, and it does not carry the
 Xcode this branch wants. A self-hosted Mac or a rented one is the only option.
 
-The result does not have to be rebuilt per Orbit build, only per CEF version, so
+The result does not have to be rebuilt per Sedna build, only per CEF version, so
 keep the output folder or the `.tar.bz2`.
