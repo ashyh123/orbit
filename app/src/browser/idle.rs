@@ -59,6 +59,10 @@ const NOTIFY_PURGE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// recently used beyond it are asked to sleep. Pinned tabs and favorites are the
 /// apps people keep open for their messages, so they are left out.
 const WARN_PRESSURE_CAP: usize = 3;
+/// How long a tab asked under `Warning` gets to answer before its silence
+/// counts as nothing to lose. The ask goes out when macOS says memory is
+/// short, which can be just before a look, so the look alone is no deadline.
+const PRESSURE_ANSWER_WINDOW: Duration = Duration::from_secs(10);
 /// How long an agent still connected must go without a call before its
 /// Space may go cold: long enough for it to think between steps.
 const AGENT_QUIET: Duration = Duration::from_secs(5 * 60);
@@ -112,9 +116,9 @@ pub(super) struct IdleTabs {
     /// Tabs asked at the last look, and not answered yet.
     asked: HashSet<u64>,
     /// Of those, the ones asked because memory is short (`Warning`), not
-    /// because of time: an answer of nothing to lose puts them to sleep
-    /// however recently they were used.
-    pressure_asked: HashSet<u64>,
+    /// because of time, and when: an answer of nothing to lose puts them to
+    /// sleep however recently they were used.
+    pressure_asked: HashMap<u64, Instant>,
     /// Tabs that answered `"true"` (active work/media), mapped to the Unix
     /// timestamp until which idle freezing and probing backs off.
     busy_until: HashMap<u64, u64>,
@@ -544,11 +548,20 @@ impl BrowserWindow {
         }
         let unanswered = std::mem::take(&mut self.idle.asked);
         // No answer by the next look counts as nothing to lose, for a tab
-        // asked under memory pressure as for any other.
-        for id in std::mem::take(&mut self.idle.pressure_asked) {
-            if unanswered.contains(&id) {
-                self.sleep_tab(id, cx);
-            }
+        // asked under memory pressure as for any other, once it has had
+        // `PRESSURE_ANSWER_WINDOW` to answer. One asked just before this look
+        // waits for the next, and its answer is still heard.
+        let (due, waiting) = split_pressure_asks(
+            std::mem::take(&mut self.idle.pressure_asked),
+            &unanswered,
+            Instant::now(),
+        );
+        for id in waiting.keys() {
+            self.idle.asked.insert(*id);
+        }
+        self.idle.pressure_asked = waiting;
+        for id in due {
+            self.sleep_tab(id, cx);
         }
         if let Some(limit) = self.archive_limit() {
             let uses = self.tab_uses(cx);
@@ -681,7 +694,7 @@ impl BrowserWindow {
         if !self.idle.asked.remove(&id) {
             return;
         }
-        let under_pressure = self.idle.pressure_asked.remove(&id);
+        let under_pressure = self.idle.pressure_asked.remove(&id).is_some();
         let now = unix_now();
         if answer == "true" {
             self.idle.mark_busy(id, now);
@@ -831,7 +844,10 @@ impl BrowserWindow {
                         self.ask_if_idle(id, cx);
                     }
                     if self.idle.asked.contains(&id) {
-                        self.idle.pressure_asked.insert(id);
+                        self.idle
+                            .pressure_asked
+                            .entry(id)
+                            .or_insert_with(Instant::now);
                     }
                 }
                 let idle_agent_tabs = self.idle_agent_space_tabs(cx);
@@ -885,9 +901,48 @@ impl BrowserWindow {
     }
 }
 
+/// Splits the tabs asked under memory pressure into those whose silence now
+/// counts as nothing to lose (unanswered, and asked at least
+/// `PRESSURE_ANSWER_WINDOW` ago) and those still waiting for an answer. A tab
+/// that answered is in neither.
+fn split_pressure_asks(
+    pressure_asked: HashMap<u64, Instant>,
+    unanswered: &HashSet<u64>,
+    now: Instant,
+) -> (Vec<u64>, HashMap<u64, Instant>) {
+    let mut due = Vec::new();
+    let mut waiting = HashMap::new();
+    for (id, asked_at) in pressure_asked {
+        if !unanswered.contains(&id) {
+            continue;
+        }
+        if now.saturating_duration_since(asked_at) >= PRESSURE_ANSWER_WINDOW {
+            due.push(id);
+        } else {
+            waiting.insert(id, asked_at);
+        }
+    }
+    due.sort_unstable();
+    (due, waiting)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_ask_just_before_a_look_waits_for_its_answer() {
+        let now = Instant::now();
+        let asked = HashMap::from([
+            (1, now - PRESSURE_ANSWER_WINDOW),     // had its window: due
+            (2, now - Duration::from_millis(5)),   // asked just now: waits
+            (3, now - PRESSURE_ANSWER_WINDOW * 3), // answered: dropped
+        ]);
+        let unanswered = HashSet::from([1, 2]);
+        let (due, waiting) = split_pressure_asks(asked, &unanswered, now);
+        assert_eq!(due, [1]);
+        assert_eq!(waiting.keys().copied().collect::<Vec<_>>(), [2]);
+    }
 
     const HOUR: Duration = Duration::from_secs(3600);
     const NOW: u64 = 1_800_000_000;

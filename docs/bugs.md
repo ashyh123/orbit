@@ -52,11 +52,11 @@
   - `chrome_debug.log:378-379`：CEF `browser_info_manager.cc:853` 连续两次卡满 10 秒超时（`Timeout of new browser info response`）；
   - `chrome_debug.log:11, 20`：`host.html` 抛出 `Uncaught ReferenceError: __orbitReply is not defined`，随后精确 30 秒超时（`Failed to initialize Chrome side panel destination.`）；
   - `Sedna.log`：主线程出现 `190+` 次 `pump stall`（峰值 `cef=15354.7ms`）；
-  - `session.json`：Today 列表存在 7 个标签页（超过当时的 `MOST_AWAKE = 6` 硬上限；该上限已在 `8d50063` 移除）。
+  - `session.json`：Today 列表存在 7 个标签页（超过当时的 `MOST_AWAKE = 6` 硬上限；该上限已在 `a1b62fe` 移除）。
 
 ### 根因与代码原理（四层协同导致）
 
-> 以下行号、常量与行为记录的是 2026-12-08 分析时的代码。此后根因 B、C 已修复（见修复方案中的完成标记），`idle.rs` 也在 `8d50063` 改为按内存压力卸载：常驻的 `MOST_AWAKE = 6` 上限已删除，仅在 macOS `Warning` 内存压力下按 LRU 保留 3 个（`WARN_PRESSURE_CAP`），`tab_sleep_minutes` 默认值由 30 改为 120。
+> 以下行号、常量与行为记录的是 2026-12-08 分析时的代码。此后根因 B、C 已修复（见修复方案中的完成标记），`idle.rs` 也在 `a1b62fe` 改为按内存压力卸载：常驻的 `MOST_AWAKE = 6` 上限已删除，仅在 macOS `Warning` 内存压力下按 LRU 保留 3 个（`WARN_PRESSURE_CAP`），`tab_sleep_minutes` 默认值由 30 改为 120。
 
 1. **根因 A（P0，直接打死“读取网页内容”）：CEF Alloy `OffscreenDocument` 子帧 10 秒超时 > 扩展 `js-kernel` 5 秒超时**
    - ChatGPT 扩展读取和操作网页的核心执行器运行在 `chrome.offscreen.createDocument("js-kernel-offscreen.html")` 中，其内部嵌套两层沙箱 iframe（`js-kernel-host.html` → `js-kernel.html`），并设下 **5 秒（`5e3`）**初始化硬超时（超时即抛 `JsKernelInitializationTimeoutError`）。
@@ -123,7 +123,7 @@
 <a id="bug-005"></a>
 ## BUG-005：UTF-8 字节切片 Panic 与 URL 权威解析（`\` 分隔符）缺陷
 
-- **状态**：`已修复`（`acedef9`、`b98faca`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/adblock.rs`、`crates/orbit-agent/src/script/transform.rs`、`app/src/url.rs`、`app/src/extensions/access.rs`
+- **状态**：`已修复`（`48549fa`、`3a5c855`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/adblock.rs`、`crates/orbit-agent/src/script/transform.rs`、`app/src/url.rs`、`app/src/extensions/access.rs`
 - **根因**：`adblock::ends_with_ignore_ascii_case` 对非 ASCII 主机做字节切片 Panic；`transform.rs` 对非字母数字多字节字符仅前进 1 字节导致下轮 `&src[start..]` 越界；`url::{display_host, host_range}` 与 `access::Address::parse` 漏掉 `\` 权威分隔符、大小写 `scheme` 及 IPv6 `[...]` 端口解析。
 - **修复**：`adblock` 改用 `as_bytes()` 比较；`transform.rs` 按 `char::is_alphanumeric()` / `ch.len_utf8()` 消费标点；`url.rs` 与 `access.rs` 统一 `['/', '?', '#', '\\']`、小写 `scheme` 与 IPv6 `[...]` 解析。
 - **验证**：`just fmt-check && just clippy && just test`（全量单测通过，含新增 UTF-8/反斜杠/IPv6 回归用例）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
@@ -134,7 +134,7 @@
 <a id="bug-006"></a>
 ## BUG-006：Web-to-Native `page_channel` `Symbol.for` 劫持与 CRX ZIP 校验绕过
 
-- **状态**：`已修复`（`acedef9`、`b98faca`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/mod.rs`、`app/src/bin/helper.rs`、`app/src/page_scripts/*.js`、`app/src/page_channel.rs`、`app/src/browser/{page_events,share,notifications,extensions/store_page}.rs`、`app/src/extensions/{crx.rs,../extensions.rs}`
+- **状态**：`已修复`（`48549fa`、`3a5c855`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/mod.rs`、`app/src/bin/helper.rs`、`app/src/page_scripts/*.js`、`app/src/page_channel.rs`、`app/src/browser/{page_events,share,notifications,extensions/store_page}.rs`、`app/src/extensions/{crx.rs,../extensions.rs}`
 - **根因**：`page_channel` 依赖可被网页篡改的 `window[Symbol.for(...)]` 并在多桥接间共用 Token；CRX `check_zip` 仅扫描尾部 `PK\x05\x06` 而未校验 `comment_len`、`cd_offset + cd_size == end` 及流式解压真实字节。
 - **修复**：将网页桥接迁至私有词法 IIFE + `CefProcessMessage("orbit.page.reply")`（`window` 零暴露，Token 在 `JSON.stringify` 外拼接）并按命名空间隔离 `PageChannels`；移除 `/usr/bin/unzip`，在 `crx.rs` 实现严格 EOCD/模式校验与 `flate2` 纯 Rust 流式解压限额及 CRC-32 校验。
 - **验证**：`just test`（含跨命名空间 Token 隔离、`is_secure`、伪造 EOCD/ZIP 炸弹/符号链接拒绝及 Deflate CRC 单测）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
@@ -145,7 +145,7 @@
 <a id="bug-007"></a>
 ## BUG-007：`Sedna.log` 泄露完整访问 URL 及 Adblock 选择器 `@import` 注入
 
-- **状态**：`已修复`（`acedef9`、`b98faca`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/{page,adblock}.rs`、`app/src/browser/extensions/windows.rs`、`app/src/feedback.rs`
+- **状态**：`已修复`（`48549fa`、`3a5c855`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/{page,adblock}.rs`、`app/src/browser/extensions/windows.rs`、`app/src/feedback.rs`
 - **根因**：`page.rs:515` 与 `extensions/windows.rs:863` 在 `INFO`/`WARN` 日志输出完整拦截 URL；`adblock::sanitize_cosmetic_selector` 未拦截 `;`/`@`/`/*`/`\` 且无自定义规则文件/URL 长度上限。
 - **修复**：将含 URL 日志降级为 `log::debug!`，并在 `feedback::log_to_send` 增加 `scheme://` 与 `USERPROFILE` 脱敏；`adblock.rs` 拒绝 `;`/`@`/`/*`/`*/`/`\` 并限制选择器长度/数量、4 MiB 自定义规则读取及 16 KiB URL 检查上限。
 - **验证**：`just test`（含 CSS 注入/规则上限/URL 脱敏单测）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
@@ -156,7 +156,8 @@
 <a id="bug-008"></a>
 ## BUG-008：CEF 桥接并发安全缺陷（Pump 重入、IO 线程持 `Rc<PageState>`、OSR 缓冲回收撕裂与 `nsapp` 异常未恢复）
 
-- **状态**：`已修复`（`3d20daa`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/{pump,page,capture,copy,nsapp,devtools_pipe,devtools_ffi,mod}.rs`、`crates/gpui-cef/src/devtools_router.rs`、`app/src/bin/helper.rs`
+- **状态**：`已修复`（`6307882`）；修复日期 2026-12-10；涉及 `crates/gpui-cef/src/platform/cef/{pump,page,capture,copy,nsapp,devtools_pipe,devtools_ffi,mod}.rs`、`crates/gpui-cef/src/devtools_router.rs`、`app/src/bin/helper.rs`
+- **复核补修**（2026-12-10）：`6307882` 在 `tick` 被重入拒绝时 `schedule(0.)`，重复定时器在嵌套 run loop（原生菜单、面板、拖拽）里会以 0 延迟反复触发、CPU 空转。改为只置 `REENTRANCY_PENDING`，由外层 `TickGuard` 释放时补调度（`crates/gpui-cef/src/platform/cef/pump.rs` `tick`）。
 - **根因**：60Hz `CFRunLoopTimer` 无重入守卫且可丢弃 `RUNTIME_EVENTS`；`InnerRequestHandler` 将 `!Send` `Rc<PageState>` 暴露给 CEF IO 线程；`OsrFrameHandle` 未保留 `CVPixelBuffer` 且 `encode_cached` 存在 `seed` TOCTOU 及缺少 `scale_factor`；`nsapp` `send_event` 与 `Runtime::start` 错误路径缺少 RAII 恢复；`devtools_pipe` EOF 未调 `router.end_all()` 且 `helper.rs` 丢弃 `execute_process` 退出码。
 - **修复**：`pump.rs` 增加 `IN_TICK` RAII 守卫与 `RuntimeListenerGuard`；`page.rs` 用 `UiThreadOnly` 将跨线程析构投递回 UI 线程；`capture.rs`/`copy.rs` 持有 `CVPixelBuffer`、用锁内 `seed`、`scale_factor` 缓存键、Metal 空指针校验与失败 `flush(0)`；`nsapp`/`mod.rs` 改用 RAII/后置标记；`devtools_router`/`pipe`/`ffi` 原子关闭并透传 `helper.rs` 退出码。
 - **验证**：`just fmt-check && just clippy && just test`（全量通过，含 `pump`/`capture`/`devtools_router`/`devtools_pipe` 新单测）+ `just smoke`（23 ok）+ `just verify --leak`（12 ok）。
@@ -167,7 +168,7 @@
 <a id="bug-009"></a>
 ## BUG-009：GPU `sprite_atlas` 纹理泄漏、`AgentIsland` 主线程空转及子窗口孤儿泄漏
 
-- **状态**：`已修复`（`3d20daa`）；修复日期 2026-12-10；涉及 `app/src/browser/{agent_pip,space_preview,agent_island,meeting,share,shared}.rs`、`app/src/browser.rs`、`app/src/window_chrome.rs`、`crates/gpui-cef/src/platform/cef/shared.rs`
+- **状态**：`已修复`（`6307882`）；修复日期 2026-12-10；涉及 `app/src/browser/{agent_pip,space_preview,agent_island,meeting,share,shared}.rs`、`app/src/browser.rs`、`app/src/window_chrome.rs`、`crates/gpui-cef/src/platform/cef/shared.rs`
 - **根因**：`AgentPipWindow` 覆盖预览图未 `drop_image`；窗口更新期间 `cx.drop_image(img, None)` 跳过正在更新的当前窗口且 `FrameSlot::stale_cpu` 仅存 1 帧；`AgentIslandWindow` 每帧重配玻璃层且隐藏后无限轮询；`CallWindow`/`SharePicker` 缺释放监听且 `window_chrome::COVERS` 存裸指针。
 - **修复**：`AgentPipWindow`、`space_preview`、`shared` 与 `browser` 统一通过 `cx.defer` 延迟驱逐 `sprite_atlas` 纹理并校验空间存活；`FrameSlot::stale_cpu` 改为 `Vec`；`AgentIslandWindow` 缓存主题配置并在隐藏时停轮询/停动画；`CallWindow`/`SharePicker` 补齐释放清理，`window_chrome` 改用 `NSUserInterfaceItemIdentifier` 查找子视图。
 - **验证**：`just test` + `just smoke`（23 ok）+ `just verify --leak`（12 ok，`cycle-leak-probe` 6 轮 RSS `1260.4 -> 1260.4 MB`，delta `+0.0 MB`）。
@@ -178,7 +179,8 @@
 <a id="bug-010"></a>
 ## BUG-010：`idle.rs` 归档与冻结竞态/30s 抖动、`Level::Warning` 误杀音频及标签关闭清理遗漏
 
-- **状态**：`已修复`（`3d20daa`）；修复日期 2026-12-10；涉及 `app/src/browser/idle.rs`、`app/src/browser.rs`、`app/src/downloads.rs`
+- **状态**：`已修复`（`6307882`）；修复日期 2026-12-10；涉及 `app/src/browser/idle.rs`、`app/src/browser.rs`、`app/src/downloads.rs`
+- **复核补修**（2026-12-10）：`c2b7099` 让 `Warning` 下被询问的标签在下一次巡检未回答即休眠，但询问在内存通知到达时发出，可能仅在巡检前几毫秒，有未保存内容的页面来不及回答就被卸载。现在每个压力询问记下发出时间，至少给 `PRESSURE_ANSWER_WINDOW`（10s）回答，未到期的留到下一次巡检并继续接受回答（`split_pressure_asks`，测试 `pressure_ask_just_before_a_look_waits_for_its_answer`）。
 - **根因**：`tend_idle_tabs` 同 tick 先 `ask_if_idle` 解冻又立即 `freeze_tab`，且回答 `"true"` 的标签每 30s 抖动；`Level::Warning` 未保护 `playing_audio` 却放过已结束 Agent Space；`archive_tabs`/`clear_unpinned`/`delete_space` 漏清关联状态；`Downloads::List` 漏判瞬时终态且内存中无界增长。
 - **修复**：`to_freeze` 排除 `idle.asked` 并引入 `300s` `BUSY_BACKOFF`；`stays_awake()` 保护 `playing_audio`，`Level::Warning` 纳入空闲 Agent Space；`sleep_tab`/`on_idle_answer` 补齐异步前二次校验；抽离 `teardown_tab_page` 并限制 `self.closed`/`recent_cleared_urls`/`Downloads::List` 内存上限。
 - **验证**：`just test`（含 `idle`/`browser`/`downloads` 新单测）+ `just smoke`（23 ok）+ `just verify --leak`（12 ok）。
@@ -201,6 +203,7 @@
 ## BUG-012：WAL Cookie 库只读导入失败、导入并发下标越界/死锁、Profile 切换漏迁 Favorites 与 `CloneSpace` 误删在用目录
 
 - **状态**：`已修复`（`9e932bb`）；修复日期 2026-12-10；涉及 `app/src/browser_import/{cookies,history,firefox,plan,tests,../browser_import}.rs`、`app/src/browser/{import,profiles,agent}.rs`、`app/src/sync.rs`
+- **复核补修**（2026-12-10）：`9e932bb` 迁走标签后 `SpaceControl::drop` 仍立即 `remove_dir_all`，而 CEF 异步关闭浏览器，目录可能仍在使用；切换 profile 模式时也直接删旧 clone 目录；修复方案中的启动清理未实现。现在 clone 目录经 `profiles::retire_clone_folder` 宽限 10s 后删除，切换模式时仍有标签在用则不删；启动时 `sweep_orphan_clone_folders` 删除创建进程已不在的 `agent-clone-*` 目录（测试 `sweep_removes_only_clone_folders_of_processes_that_are_gone`、`clone_profile_in_use_only_counts_tabs_on_that_clone`）。
 - **根因**：`read_cookie_db` 以只读打开 WAL 副本且未过滤容器/CHIPS 分区字段；`SpacePlan::target` 存易失 `Vec` 下标且 `IMPORTING` 缺 RAII 保护；`set_space_profile` 漏迁 `favorites`；`CloneSpace` 保留标签后直接 `remove_dir_all` 删掉在用临时目录；`sync::parse` 未过滤控制字符 `profile`。
 - **修复**：`read_cookie_db` 改用读写副本并过滤 `originAttributes`/`top_frame_site_key`；`SpacePlan::target` 改为稳定 `space_id` 并引入 `ImportGuard`；`set_space_profile` 与 `CloneSpace` 保留路径同步迁移标签/Favorites；`sync::parse` 校验 `sanitize_profile`。
 - **验证**：`just test`（含 WAL Cookie/分区/NULL 标题/`ImportGuard`/Arc/Profile 单测）+ `just smoke`（23 ok）+ `just verify`（11 ok）。

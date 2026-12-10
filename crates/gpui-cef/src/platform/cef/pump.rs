@@ -894,8 +894,12 @@ fn tick(state: &PumpState) {
     if quit_finished() {
         return;
     }
+    // A tick refused here is inside another (a nested run loop: a native
+    // menu, panel or drag). `try_enter` marks it pending and the outer tick's
+    // guard reschedules when it returns. Rescheduling at 0 here instead would
+    // fire again at once in every nested-loop pass, a spin for as long as the
+    // menu stays open.
     let Some(_tick_guard) = TickGuard::try_enter() else {
-        schedule(0.);
         return;
     };
 

@@ -743,6 +743,14 @@ fn main() {
     if let Some(profile) = brand::profile_dir() {
         brand::ensure_private_profile_dir(&profile);
     }
+    // Clone profiles an agent Space left behind when Sedna quit or crashed
+    // before deleting them. Off the main thread: nothing waits on it.
+    if let Err(err) = std::thread::Builder::new()
+        .name("sweep-clone-profiles".into())
+        .spawn(browser::profiles::sweep_orphan_clone_folders)
+    {
+        log::warn!("could not sweep leftover clone profiles: {err}");
+    }
 
     // Only a signed release has a stable identity for the Keychain to
     // trust. See docs/release.md before changing who gets this.
