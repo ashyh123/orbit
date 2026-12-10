@@ -16,11 +16,11 @@
 | [BUG-008](#bug-008) | 已修复 | [P1 并发/内存] CEF 桥接并发安全缺陷（Pump 重入、IO 线程持 `Rc<PageState>`、OSR 缓冲回收撕裂与 `nsapp` 异常未恢复） | `crates/gpui-cef/src/platform/cef/{pump,page,capture,copy,nsapp,devtools_pipe,devtools_ffi,mod}.rs`, `crates/gpui-cef/src/devtools_router.rs` | 2026-12-10 |
 | [BUG-009](#bug-009) | 已修复 | [P1 内存/性能] GPU `sprite_atlas` 纹理泄漏、`AgentIsland` 主线程空转及子窗口孤儿泄漏 | `app/src/browser/{agent_pip,space_preview,agent_island,meeting,share,shared}.rs`, `app/src/browser.rs`, `app/src/window_chrome.rs` | 2026-12-10 |
 | [BUG-010](#bug-010) | 已修复 | [P1 逻辑/内存] `idle.rs` 归档与冻结竞态/30s 抖动、`Level::Warning` 误杀音频及标签关闭清理遗漏 | `app/src/browser/idle.rs`, `app/src/browser.rs`, `app/src/downloads.rs` | 2026-12-10 |
-| [BUG-011](#bug-011) | 待修复 | [P1 逻辑] 分屏多窗格跨 Space 污染、关闭活动窗格白屏与 `Cmd+9`/拖拽/全屏/Little 窗口状态机缺陷 | `app/src/browser/{split,tabdrag,fullscreen,little,session,links}.rs`, `app/src/browser.rs` | 2026-12-10 |
-| [BUG-012](#bug-012) | 待修复 | [P1 逻辑/安全] WAL Cookie 库只读导入失败、导入并发下标越界/死锁、Profile 切换漏迁 Favorites 与 `CloneSpace` 误删在用目录 | `app/src/browser_import/{cookies,history,firefox}.rs`, `app/src/browser/{import,profiles,agent}.rs`, `app/src/sync.rs` | 2026-12-10 |
+| [BUG-011](#bug-011) | 已修复 | [P1 逻辑] 分屏多窗格跨 Space 污染、关闭活动窗格白屏与 `Cmd+9`/拖拽/全屏/Little 窗口状态机缺陷 | `app/src/browser/{split,tabdrag,fullscreen,little,session,links}.rs`, `app/src/browser.rs` | 2026-12-10 |
+| [BUG-012](#bug-012) | 已修复 | [P1 逻辑/安全] WAL Cookie 库只读导入失败、导入并发下标越界/死锁、Profile 切换漏迁 Favorites 与 `CloneSpace` 误删在用目录 | `app/src/browser_import/{cookies,history,firefox}.rs`, `app/src/browser/{import,profiles,agent}.rs`, `app/src/sync.rs` | 2026-12-10 |
 | [BUG-013](#bug-013) | 待修复 | [P1 并发/逻辑] Agent `FastRouter` 绕过暂停/线程池饿死/路由错乱、持久任务泄漏与 `Page::attach_with_ffi` 线程泄漏 | `app/src/agent/{fast_router,tools,page,server,mod,snapshot,pinned_context}.rs`, `app/src/browser/agent.rs`, `app/src/page_scripts/agent_renderer.js` | 2026-12-10 |
 | [BUG-014](#bug-014) | 待修复 | [P1 逻辑/并发] `sedna` CLI/MCP 取消与断连竞态、QuickJS 转换器语法错误、`sedna record` 失效与 `wait.conditions` 契约漂移 | `crates/orbit-agent/src/{mcp,client,tools,protocol,bin/orbit}.rs`, `crates/orbit-agent/src/script/{transform,sdk.js,runtime,session_host}.rs` | 2026-12-10 |
-| [BUG-015](#bug-015) | 待修复 | [P1 逻辑/UI] 扩展 Hub 死窗口锁死安装、弹窗误关与跨 Profile 侧边栏残留、`shim.js` 破坏 `lastError` 及更新检查无超时 | `app/src/browser/extensions.rs`, `app/src/browser/extensions/{windows,menus,updates}.rs`, `app/src/extensions/{shim,host}.js` | 2026-12-10 |
+| [BUG-015](#bug-015) | 已修复 | [P1 逻辑/UI] 扩展 Hub 死窗口锁死安装、弹窗误关与跨 Profile 侧边栏残留、`shim.js` 破坏 `lastError` 及更新检查无超时 | `app/src/browser/extensions.rs`, `app/src/browser/extensions/{windows,menus,updates}.rs`, `app/src/extensions/{shim,host}.js` | 2026-12-10 |
 | [BUG-016](#bug-016) | 待修复 | [P1 UI/UX] GPUI 主界面交互与视觉缺陷（Emoji 框失焦、浅色 `Graphite` 光标不可见、Hub 状态点偏色、`TextInput` 无横向滚动、`TRACKED_PARENTS` 丢悬停与 `SiteInfo` 错位） | `app/src/browser/{space_dialog,hub,site_info,rename}.rs`, `app/src/{style,command_bar,text_input,ui}.rs`, `crates/gpui-cef/src/platform/cef/native.rs` | 2026-12-10 |
 | [BUG-017](#bug-017) | 待修复 | [P2 UI/UX] 内置网页与悬浮层缺陷（`welcome` 缺样式与切语言覆写、`SettingsWindow` 越界/不刷新、`AgentPip` 遮挡与串帧、`hint_mode` 盲区与偏移） | `app/src/extensions/{welcome.html,welcome.css,welcome.js,settings.js}`, `app/src/browser/{settings_window,agent_pip}.rs`, `app/src/page_scripts/hint_mode.js` | 2026-12-10 |
 | [BUG-018](#bug-018) | 待修复 | [P1 工程/跨平台] CI/打包/跨平台与测试基建缺陷（Nightly 缺 `--skip-preflight`、开源声明漏 `sedna` 依赖、Windows 管道缺 Owner 校验与 `SetTimer` 饿死） | `.github/workflows/nightly.yml`, `xtask/src/{notices,bundle}.rs`, `crates/orbit-agent/src/socket.rs`, `crates/gpui-cef/src/platform/cef/pump.rs`, `scripts/` | 2026-12-10 |
@@ -189,47 +189,22 @@
 <a id="bug-011"></a>
 ## BUG-011：分屏多窗格跨 Space 污染、关闭活动窗格白屏与 `Cmd+9`/拖拽/全屏/Little 窗口状态机缺陷
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `app/src/browser/{split,tabdrag,fullscreen,little,session,links}.rs`、`app/src/browser.rs`
-
-### 现象与复现线索
-- 3/4 窗格分屏下点击活动额外窗格的关闭按钮 `×` 后窗口变白屏并错降为 `Single` 布局；从 3/4 窗格 Space 切到其他 Space 后，新 Space 被迫显示满屏 `Empty Pane`，原 Space 的额外窗格也永久丢失。
-- 存在分屏、折叠文件夹或折叠置顶时按 `Cmd+9` 无法跳转到最后一个标签页；从普通标签切换至额外分屏窗格（或 `agent_split_join`）时，旧网页原生 `NSView` 未隐藏并盖住当前页面。
-- 在 macOS 全屏进入动画前半段退出网页全屏后，窗口可能永久卡在原生全屏；`LittleWindow` 中的外部协议弹框不可见且泄露到 `u64::MAX`。
-
-### 根因与代码原理
-1. **`split.rs:708-735`**：`remove_from_split` 先从 `extra_panes` 移除 `id` 再调用 `base_pair_in_view()`，导致后者找不到 `active` 返回 `None` 并使 `self.active` 停留在已隐藏标签上。
-2. **`split.rs:554-563, 857-936` & `session.rs:495-532, 602-613`**：`Splits.layout` 和 `extra_panes` 为窗口全局而非按 Space 隔离，`sync_split` 跨 Space 误删 `extra_panes` 却保留 `layout`；`saved_splits` 将多窗格 `layout` 写入所有 Space 并在恢复时互相覆写。
-3. **`split.rs:447-461, 2455-2487`**：`Splits::together` 在多窗格下未校验 `from` 与 `to` 同组；`agent_split_join` 直接改写 `self.active` 跳过 `activate()`。
-4. **`browser.rs:6303-6306`**：`Cmd+9` 传入 `tabs().len() - 1` 索引更短的 `sidebar_order()`。
-5. **`fullscreen.rs:205-226`、`tabdrag.rs:60-100`、`little.rs:565-571, 795-809`**：`leave_page_fullscreen` 在动画未完成时跳过 `WINDOW_TRANSITION` 定时器；`drop_tab_at` 先保存置顶态再撕出导致拒撕且 `return_to_origin` 可能破坏置顶分区序；`LittleWindow` 传入 `NO_TAB` 使外部应用请求挂在 `u64::MAX`。
-
-### 修复方案
-1. `remove_from_split` 先计算 `base_pair_in_view()` 再修改 `extra_panes`，并通过 `activate()` 切换活动窗格；`Splits` 按 `space_id` 存储多窗格状态，统一由 `remove_from_split` 处理 `Cmd+W` 与撕出。
-2. `Splits::together` 校验双方同属当前可见分屏组；`agent_split_join` 改用 `activate()`；`Cmd+9` 改为 `sidebar_order().last().copied()`。
-3. 修复 `fullscreen.rs` 过渡定时器条件、`tabdrag.rs` 撕出前复位与分区边界钳制、以及 `LittleWindow` 独立处理 `Target::OtherApp`。
+- **状态**：`已修复`（`9e932bb`）；修复日期 2026-12-10；涉及 `app/src/browser/{split,tabdrag,fullscreen,little,session,links}.rs`、`app/src/browser.rs`
+- **根因**：`Splits.layout`/`extra_panes` 为窗口全局状态致跨 Space 污染；`remove_from_split` 先删后算 `base_pair_in_view()` 致白屏；`Splits::together`/`agent_split_join` 漏隐藏原生视图；`Cmd+9` 按 `tabs().len()` 索引更短的 `sidebar_order()`；`fullscreen`/`tabdrag`/`little`/`links` 存在过渡定时器、置顶分区与 `NO_TAB` 挂靠漏洞。
+- **修复**：`Splits` 改为按 `space_id` 隔离多窗格布局；`remove_from_split` 先算回退并经 `activate()` 切换；`Cmd+9` 改用 `sidebar_order().last()`；统一 `close_tab`/`tear_off`/`fullscreen`/`tabdrag`/`little`/`links` 守卫与清理。
+- **验证**：`just fmt-check && just clippy && just test`（含 `split`/`fullscreen`/`browser` 新单测）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
 <a id="bug-012"></a>
 ## BUG-012：WAL Cookie 库只读导入失败、导入并发下标越界/死锁、Profile 切换漏迁 Favorites 与 `CloneSpace` 误删在用目录
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `app/src/browser_import/{cookies,history,firefox}.rs`、`app/src/browser/{import,profiles,agent}.rs`、`app/src/sync.rs`
-
-### 现象与复现线索
-- 从 Firefox 系（Firefox/Zen/LibreWolf 等）或启用 WAL 的 Chromium 导入 Cookie 时直接报 `SQLITE_READONLY`/`SQLITE_CANTOPEN` 失败；同时会把隔离容器（`originAttributes`）和第三方 CHIPS 分区 Cookie 扁平化覆盖第一方登录态。
-- 导入流程在弹出系统钥匙串授权期间若用户增删/重排 Space，第二步提交直接越界 Panic 或写错 Space；若窗口关闭取消导入，全局 `IMPORTING` 锁永久卡死。
-- 切换 Space 的 Profile 后，Favorites 仍留在旧 Profile（跨 Profile 会话泄漏）；`CloneSpace` 模式下 Agent `release(keep: "all")` 保留标签后，底层 `agent-clone-*` 临时目录被直接 `remove_dir_all` 删除。
-
-### 根因与代码原理
-1. **`cookies.rs:211-214, 241-243, 302-303` & `history.rs:92-111`**：`DatabaseCopy::of` 复制 DB 与 `-wal` 但 `read_cookie_db` 以 `SQLITE_OPEN_READ_ONLY` 打开导致无法建 `-shm` 合并 WAL；SQL 未过滤 `originAttributes = ''` / `top_frame_site_key = ''`；`history.rs` 遇 `NULL` 标题或并发 `VACUUM` 时失败。
-2. **`import.rs:47, 192-253, 352-374, 928-997`**：`SpacePlan::target` 存储易失 `Vec` 下标；`IMPORTING` 仅在 `.await` 后手动复位，且 `run_safari_import` 未加锁。
-3. **`profiles.rs:517-542` & `sync.rs:87-96`**：`set_space_profile` 漏迁 `favorites`；`sync::parse` 未过滤含 `\0` 的保留 `profile` 名（如 `"\u0000agents"`）。
-4. **`agent.rs:237-250, 1008-1119` & `session.rs:440`**：`finish_agent_space_with_options` 保留标签时仅清 `space.profile` 未迁 `tab.profile`，随后 `SpaceControl::drop` 删掉仍在被 CEF 使用的临时目录。
-
-### 修复方案
-1. `read_cookie_db` 对隔离副本改用读写模式 `Connection::open` 并按表结构过滤非空分区字段；`history.rs` 使用 `coalesce(title, '')`、忽略 `-wal` 竞态消失并设 `busy_timeout`。
-2. `SpacePlan` 改用稳定 `space_id`，用 RAII `ImportGuard` 管理 `IMPORTING` 并覆盖 Safari 导入。
-3. `set_space_profile` 同步迁移 `favorites`；`sync::parse` 拒绝含控制字符/空字符的 `profile`；`CloneSpace` 保留标签前将 `tab.profile` 迁移出 `is_agent_clone` 并启动清理残留目录。
+- **状态**：`已修复`（`9e932bb`）；修复日期 2026-12-10；涉及 `app/src/browser_import/{cookies,history,firefox,plan,tests,../browser_import}.rs`、`app/src/browser/{import,profiles,agent}.rs`、`app/src/sync.rs`
+- **根因**：`read_cookie_db` 以只读打开 WAL 副本且未过滤容器/CHIPS 分区字段；`SpacePlan::target` 存易失 `Vec` 下标且 `IMPORTING` 缺 RAII 保护；`set_space_profile` 漏迁 `favorites`；`CloneSpace` 保留标签后直接 `remove_dir_all` 删掉在用临时目录；`sync::parse` 未过滤控制字符 `profile`。
+- **修复**：`read_cookie_db` 改用读写副本并过滤 `originAttributes`/`top_frame_site_key`；`SpacePlan::target` 改为稳定 `space_id` 并引入 `ImportGuard`；`set_space_profile` 与 `CloneSpace` 保留路径同步迁移标签/Favorites；`sync::parse` 校验 `sanitize_profile`。
+- **验证**：`just test`（含 WAL Cookie/分区/NULL 标题/`ImportGuard`/Arc/Profile 单测）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
@@ -281,21 +256,11 @@
 <a id="bug-015"></a>
 ## BUG-015：扩展 Hub 死窗口锁死安装、弹窗误关与跨 Profile 侧边栏残留、`shim.js` 破坏 `lastError` 及更新检查无超时
 
-- **状态**：`待修复`（优先级：`P1`）；发现日期 2026-12-10；涉及 `app/src/browser/extensions.rs`、`app/src/browser/extensions/{windows,menus,updates}.rs`、`app/src/extensions/{shim,host}.js`、`app/src/extensions.rs`
-
-### 现象与复现线索
-- 无第三方扩展时先开窗口 2 再关窗口 1，`Hub::windows[0]` 永远保留死句柄，导致后续所有扩展安装/启用静默消失直至重启。
-- 连续打开第二个扩展弹窗时，前弹窗失焦回调可能误关新弹窗；切到另一 Profile 的 Space 后，前 Profile 的窗口化侧边栏 `NSView` 仍遮挡新页面。
-- 扩展内调用触发过 `failWith` 后，后续原生 `chrome.storage` / `runtime.sendMessage` 永久丢失 `chrome.runtime.lastError`；扩展更新请求若网络卡死会永久锁死 `checking_updates`。
-
-### 根因与代码原理
-1. **`browser/extensions.rs:1030-1061, 1841-1849, 2220-2252`**：仅在 `extensions` 非空时才由 `send_events` 清理 `Hub::windows`，`Hub::add` 与 `focused_window` 直接取死掉的 `windows[0]` 并静默返回。
-2. **`browser/extensions.rs:2407-2481, 3116-3120` & `windows.rs:1290-1317`**：`PopupWindow` 的激活监听无条件调 `hub.close_popup` 且缺 `on_release`；`render_extension_panel` 仅隐藏当前 `space_hub` 的侧边栏。
-3. **`shim.js:153-160, 216-282, 556-583` & `host.js:12-37`**：`failWith` `delete chrome.runtime.lastError` 破坏原生 accessor；`host.js` `seen` 集合只增不减且未 `try/catch` `localStorage`；`contextMenus.remove` 泄漏 `onclick`；`MENUS` 与快捷键全局共享未按 Profile 隔离；`ureq::get` 无超时锁死 `checking_updates`。
-
-### 修复方案
-1. 在 `Hub::add`、`focused_window` 入口与窗口释放时清理 `Hub::windows`；`PopupWindow` 按 `window_id` 精确关闭并加 `on_release`；跨 Hub 同步隐藏非当前 Profile 侧边栏 `NSView`。
-2. `failWith` 保存并恢复原属性描述符；修复 `host.js` 容错与有界 `seen`、`contextMenus` 清理、`MENUS` 按 Profile 隔离及 `ureq::Agent` 超时配置。
+- **状态**：`已修复`（`9e932bb`）；修复日期 2026-12-10；涉及 `app/src/browser/extensions.rs`、`app/src/browser/extensions/{windows,menus,updates}.rs`、`app/src/extensions/{shim,host}.js`、`app/src/extensions.rs`
+- **根因**：`Hub::windows` 仅在 `extensions` 非空时清理致安装/聚焦锁死；`PopupWindow` 激活监听未校验窗口 ID 且缺释放清理；跨 Profile 切换未隐藏旧侧边栏；`MENUS`/快捷键跨 Profile 混用；`shim.js` `failWith` 破坏 `lastError` accessor、`host.js` `seen` 无界；`ureq` 无超时可锁死 `checking_updates`。
+- **修复**：入口清理死窗口与观察器句柄；`PopupWindow` 按 `window_id` 精确关闭并加 `on_release`；跨 Hub 隐藏非当前 Profile 侧边栏；`MENUS`/快捷键按 Profile 隔离聚合；修复 `shim.js`/`host.js` 并为 `ureq` 配置超时与原子 staging 路径。
+- **验证**：`just test`（含 `popup_matches_window`/`MENUS` 分区/staging nonce/`sidePanel` 单测）+ `just smoke`（23 ok）+ `just verify`（11 ok）。
+- **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
 
 ---
 
