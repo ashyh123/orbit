@@ -73,6 +73,10 @@ verify *ARGS:
 perf-space *ARGS:
     python3 scripts/perf_space.py "$@"
 
+# Local macOS perf bench: agent latency, token cost and concurrency over `sedna mcp` (needs a bundle).
+bench-agent *ARGS:
+    python3 scripts/agent_bench.py "$@"
+
 test:
     cargo test --workspace
     python3 -m unittest discover -s scripts -p 'test_*.py'
