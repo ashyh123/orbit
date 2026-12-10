@@ -8,9 +8,15 @@
 //! would go quiet and its unread count would stop where it was.
 //!
 //! Sleeping loses what a page holds in memory, so a page is asked first. Sound
-//! it plays and text typed into its forms keep it awake, as far as its own
-//! document can tell: `<audio>` and `<video>`, not Web Audio, and not iframes
-//! from other sites. No answer by the next look counts as nothing to lose.
+//! it plays, text typed into its forms, a focused rich-text editor
+//! (`contenteditable`, `designMode`) and an `onbeforeunload` handler keep it
+//! awake, in its own document and in every same-origin frame inside it. Sound
+//! from frames of other sites counts too, through what `audio.js` reports for
+//! each frame; Web Audio and `addEventListener("beforeunload")` cannot be
+//! seen from here. No answer by the next look counts as nothing to lose.
+//!
+//! Memory pressure asks the same way at `Warning`. Only `Critical` unloads
+//! without asking, as the system is about to start killing processes.
 //!
 //! A whole Space goes cold once nobody is in it: no window shows it, none of
 //! its tabs has been looked at for `space_sleep_minutes`, and no agent is at
@@ -54,13 +60,33 @@ const WARN_PRESSURE_CAP: usize = 3;
 const AGENT_QUIET: Duration = Duration::from_secs(5 * 60);
 /// What a page's answer starts with, among its messages.
 const ANSWER_PREFIX: &str = "orbit-idle:";
-/// Whether the page has something to lose, as a JavaScript expression.
+/// Whether the page has something to lose, as a JavaScript expression. Looks
+/// through every frame it can reach: a cross-origin one throws on `document`.
 const HAS_WORK_IN_IT: &str = r#"(() => {
   const playing = m => !m.paused && !m.ended && !m.muted && m.volume > 0;
   const typed = f => f.type !== 'hidden' && f.value !== f.defaultValue;
-  return [...document.querySelectorAll('audio, video')].some(playing)
-    || Boolean(document.pictureInPictureElement)
-    || [...document.querySelectorAll('textarea, input')].some(typed);
+  const editing = d => {
+    if (d.designMode === 'on') return true;
+    let el = d.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    return Boolean(el && el.isContentEditable);
+  };
+  const busy = (w, depth) => {
+    let d;
+    try { d = w.document; } catch (_) { return false; }
+    if (!d) return false;
+    if ([...d.querySelectorAll('audio, video')].some(playing)
+      || Boolean(d.pictureInPictureElement)
+      || [...d.querySelectorAll('textarea, input')].some(typed)
+      || editing(d)
+      || typeof w.onbeforeunload === 'function') return true;
+    if (depth >= 5) return false;
+    for (let i = 0; i < w.frames.length; i++) {
+      if (busy(w.frames[i], depth + 1)) return true;
+    }
+    return false;
+  };
+  return busy(window, 0);
 })()"#;
 
 /// At most one pre-warmed `about:blank` OSR webview held on behalf of an active
@@ -166,7 +192,12 @@ struct TabUse {
 impl TabUse {
     /// Whatever the time says, this page has to stay loaded.
     fn stays_awake(&self) -> bool {
-        self.in_use || self.in_call || self.notifies || self.crashed || self.held
+        self.in_use
+            || self.in_call
+            || self.notifies
+            || self.crashed
+            || self.held
+            || self.playing_audio
     }
 }
 
@@ -631,8 +662,12 @@ impl BrowserWindow {
                         }
                     }
                 }
+                // Asked first, as any tab going to sleep is: one with
+                // something to lose stays, and only `Critical` overrides it.
                 for id in over_the_cap_with_limit(&uses, WARN_PRESSURE_CAP) {
-                    self.sleep_tab(id, cx);
+                    if !self.idle.asked.contains(&id) {
+                        self.ask_if_idle(id, cx);
+                    }
                 }
                 self.clear_space_previews_if_not_overview(cx);
             }
@@ -1079,6 +1114,19 @@ mod tests {
         tabs[5].in_use = true;
         // With cap = WARN_PRESSURE_CAP (3), tab 5 (in_use), 0, 1 stay; 2, 3, 4 sleep.
         assert_eq!(over_the_cap_with_limit(&tabs, WARN_PRESSURE_CAP), [2, 3, 4]);
+    }
+
+    #[test]
+    fn a_tab_playing_sound_never_sleeps_even_from_a_cross_site_frame() {
+        // `playing_audio` comes from every frame's own report, so it covers
+        // what the page's question cannot see into.
+        let mut audible = tab(1, 1000);
+        audible.playing_audio = true;
+        let quiet = tab(2, 1000);
+        let tabs = [audible, quiet];
+        assert_eq!(to_sleep(&tabs, HOUR, NOW), [2]);
+        assert_eq!(over_the_cap_with_limit(&tabs, 0), [2]);
+        assert_eq!(to_sleep_cold(&tabs), [2]);
     }
 
     #[test]
