@@ -263,6 +263,58 @@ impl TabState {
             || self.pending_dialog.is_some()
     }
 
+    /// Fills in what a session attached mid-load missed. Events from before
+    /// `Page.enable` are never replayed: a page that committed its main-frame
+    /// `Page.frameNavigated` before then never gets a `main_url`, so it never
+    /// reads as arrived and `open` waits out its whole `LOAD` timeout.
+    ///
+    /// `frame` is `Page.getFrameTree`'s main frame and `ready_state` the
+    /// page's `document.readyState`, both read after `Page.enable`;
+    /// `load_seq_before` is `load_seq` from before they were read. What an
+    /// event already set wins, since events are at least as new. Returns
+    /// `true` if waiters should be notified.
+    fn seed_from_page(
+        &mut self,
+        frame: &Value,
+        ready_state: Option<&str>,
+        load_seq_before: u64,
+    ) -> bool {
+        let mut changed = false;
+        if self.main_frame_id.is_none() {
+            if let Some(id) = frame.get("id").and_then(Value::as_str) {
+                self.main_frame_id = Some(id.to_string());
+                changed = true;
+            }
+        }
+        if self.loader_id.is_none() {
+            if let Some(loader) = frame.get("loaderId").and_then(Value::as_str) {
+                self.loader_id = Some(loader.to_string());
+                changed = true;
+            }
+        }
+        if self.main_url.is_none() {
+            if let Some(url) = frame.get("url").and_then(Value::as_str) {
+                let fragment = frame
+                    .get("urlFragment")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.main_url = Some(format!("{url}{fragment}"));
+                changed = true;
+            }
+        }
+        // Still loading, and no load event since the read: the
+        // `Page.frameStartedLoading` was missed too. Once the page is known,
+        // `loading` false would read as arrived before it loaded.
+        if ready_state.is_some_and(|s| s != "complete")
+            && !self.loading
+            && self.load_seq == load_seq_before
+        {
+            self.loading = true;
+            changed = true;
+        }
+        changed
+    }
+
     /// Updates tab state from one DevTools event. Returns `true` if waiters on
     /// the condition variable should be notified.
     fn apply_event(&mut self, event: &Event) -> bool {
@@ -1098,6 +1150,7 @@ impl Page {
         // anti-bot detection. Console logs are captured natively via CEF
         // `DisplayHandler::on_console_message` in `Webview::console_logs`.
         let _ = tab_session.call_on(None, "Page.enable", json!({}), ANSWER);
+        seed_frame_state(&tab_session);
         let _ = tab_session.call_on(None, "Network.enable", json!({}), ANSWER);
         let _ = tab_session.call_on(
             None,
@@ -3116,7 +3169,22 @@ impl Page {
         {
             return Ok(true);
         }
-        self.wait_state_until(until, cancel, is_arrived)
+        let arrived = self.wait_state_until(until, cancel, is_arrived)?;
+        if !arrived {
+            let (loading, load_seq, nav_seq, has_url) = {
+                let st = self.lock_state();
+                (st.loading, st.load_seq, st.nav_seq, st.main_url.is_some())
+            };
+            let page_says = self
+                .ask("location.href !== 'about:blank' && document.readyState === 'complete'")
+                .ok();
+            log::warn!(
+                "agents: arrival wait ran out on {}: loading={loading} load_seq={load_seq} \
+                 nav_seq={nav_seq} main_url_known={has_url} page_arrived={page_says:?}",
+                self.target
+            );
+        }
+        Ok(arrived)
     }
 
     fn wait_url_event(
@@ -5210,6 +5278,30 @@ fn remaining_before(until: Instant) -> Option<Duration> {
     }
 }
 
+/// Reads the main frame and its readiness into a newly attached session's
+/// state (see [`TabState::seed_from_page`]). Failures leave the state to
+/// events alone, as before.
+fn seed_frame_state(session: &TabSession) {
+    let load_seq_before = super::lock_mutex(&session.state.0).load_seq;
+    let Ok(tree) = session.call_on(None, "Page.getFrameTree", json!({}), ANSWER) else {
+        return;
+    };
+    let ready = session
+        .call_on(
+            None,
+            "Runtime.evaluate",
+            json!({ "expression": "document.readyState", "returnByValue": true }),
+            ANSWER,
+        )
+        .ok();
+    let ready_state = ready.as_ref().and_then(|v| v["result"]["value"].as_str());
+    let (lock, cvar) = &*session.state;
+    let mut st = super::lock_mutex(lock);
+    if st.seed_from_page(&tree["frameTree"]["frame"], ready_state, load_seq_before) {
+        cvar.notify_all();
+    }
+}
+
 fn is_arrived(st: &TabState) -> bool {
     !st.loading
         && st
@@ -6361,6 +6453,74 @@ mod tests {
             || Err("Runtime.evaluate timed out".to_string()),
             || Ok(json!({})),
         ));
+    }
+
+    fn main_frame(url: &str) -> Value {
+        json!({ "id": "main", "loaderId": "L1", "url": url })
+    }
+
+    #[test]
+    fn seeding_recovers_a_navigation_committed_before_attach() {
+        // What the 15 s `open` stalls logged: load events seen, the main-frame
+        // `Page.frameNavigated` not (it fired before `Page.enable`).
+        let ev = |method: &str| Event {
+            method: method.to_string(),
+            params: json!({}),
+        };
+        let mut st = TabState::new();
+        st.apply_event(&ev("Page.loadEventFired"));
+        st.apply_event(&ev("Page.frameStoppedLoading"));
+        assert!(
+            !is_arrived(&st),
+            "the bug: a loaded page that never reads as arrived"
+        );
+
+        assert!(st.seed_from_page(&main_frame("http://127.0.0.1/basic"), Some("complete"), 0));
+        assert!(is_arrived(&st));
+        assert_eq!(st.main_frame_id.as_deref(), Some("main"));
+        assert_eq!(st.loader_id.as_deref(), Some("L1"));
+    }
+
+    #[test]
+    fn seeding_mid_load_waits_for_the_load_event() {
+        let mut st = TabState::new();
+        st.seed_from_page(
+            &main_frame("http://127.0.0.1/basic"),
+            Some("interactive"),
+            0,
+        );
+        assert!(st.loading);
+        assert!(!is_arrived(&st), "known address, not yet loaded");
+
+        st.apply_event(&Event {
+            method: "Page.loadEventFired".into(),
+            params: json!({}),
+        });
+        assert!(is_arrived(&st));
+    }
+
+    #[test]
+    fn seeding_does_not_undo_a_load_event_that_landed_meanwhile() {
+        // readyState was read as "loading", but the load event got there first.
+        let mut st = TabState::new();
+        st.apply_event(&Event {
+            method: "Page.loadEventFired".into(),
+            params: json!({}),
+        });
+        st.seed_from_page(&main_frame("http://127.0.0.1/basic"), Some("loading"), 0);
+        assert!(!st.loading);
+        assert!(is_arrived(&st));
+    }
+
+    #[test]
+    fn seeding_keeps_what_events_already_set() {
+        let mut st = TabState::new();
+        st.main_url = Some("http://127.0.0.1/newer".into());
+        st.main_frame_id = Some("main".into());
+        st.loader_id = Some("L2".into());
+        assert!(!st.seed_from_page(&main_frame("http://127.0.0.1/basic"), Some("complete"), 0));
+        assert_eq!(st.main_url.as_deref(), Some("http://127.0.0.1/newer"));
+        assert_eq!(st.loader_id.as_deref(), Some("L2"));
     }
 
     #[test]
