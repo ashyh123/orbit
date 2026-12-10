@@ -418,13 +418,28 @@ mod tests {
         drop(received);
         let serving = serve(&path, inbound).unwrap();
 
-        let client = socket::connect(&path).unwrap();
-        let mut line = String::new();
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let read = BufReader::new(&client).read_line(&mut line).unwrap();
-        assert_eq!(read, 0, "failed start_connection should shut down stream");
+        match socket::connect(&path) {
+            Ok(client) => {
+                let mut line = String::new();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let read = BufReader::new(&client).read_line(&mut line).unwrap();
+                assert_eq!(read, 0, "failed start_connection should shut down stream");
+            }
+            // On Windows the server can hang up before the client's owner
+            // check is done: ERROR_PIPE_NOT_CONNECTED (233), the same end.
+            Err(error) => assert!(
+                error.raw_os_error() == Some(233)
+                    || matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::NotConnected
+                    ),
+                "connect failed for another reason: {error}"
+            ),
+        }
         assert!(
             lock(&serving.open).is_empty(),
             "failed start_connection must not leak entry in open map"
