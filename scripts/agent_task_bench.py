@@ -253,15 +253,17 @@ def run_agent(arm: Arm, prompt: str, run_dir: pathlib.Path, args: argparse.Names
 
 
 def out_path(raw: str) -> pathlib.Path:
-    """`--out`, kept inside the checkout or a temporary folder."""
+    """`--out`, kept inside the checkout."""
+    base = os.path.realpath(str(ROOT))
     resolved = os.path.realpath(raw)
-    roots = [os.path.realpath(r) for r in (str(ROOT), tempfile.gettempdir(), "/tmp")]
-    if not any(os.path.commonpath([resolved, r]) == r for r in roots):
-        raise argparse.ArgumentTypeError(f"--out must be inside {ROOT} or a temporary folder, not {raw}")
+    if not resolved.startswith(base + os.sep):
+        raise argparse.ArgumentTypeError(f"--out must be inside {base}, not {raw}")
     return pathlib.Path(resolved)
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.out is not None:
+        args.out = out_path(str(args.out))
     if not os.environ.get("ANTHROPIC_API_KEY"):
         print("ANTHROPIC_API_KEY is not set: `claude --bare` uses only that key.", file=sys.stderr)
         return 2
@@ -469,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--timeout", type=float, default=180.0, help="seconds per run")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--no-baseline", action="store_true", help="skip the no-tool runs that show each side's fixed cost")
-    p.add_argument("--out", type=out_path, help="report path, inside the checkout or a temporary folder")
+    p.add_argument("--out", type=out_path, help="report path, inside the checkout")
     p.add_argument("--keep-scratch", action="store_true", help="keep each run's stream-json log and app logs")
     return run(p.parse_args(argv))
 

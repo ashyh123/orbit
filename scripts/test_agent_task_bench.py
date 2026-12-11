@@ -139,15 +139,13 @@ class ServerOracleTest(unittest.TestCase):
 
 
 class OutPathTest(unittest.TestCase):
-    def test_out_stays_in_the_checkout_or_a_temp_folder(self) -> None:
+    def test_out_stays_in_the_checkout(self) -> None:
         import argparse
-        import tempfile
 
         from agent_task_bench import ROOT, out_path
 
         self.assertEqual(out_path(str(ROOT / "docs/x.json")), (ROOT / "docs/x.json").resolve())
-        self.assertTrue(str(out_path(tempfile.gettempdir() + "/r.json")).endswith("r.json"))
-        for bad in ("/etc/x.json", str(ROOT / ".." / "elsewhere.json")):
+        for bad in ("/etc/x.json", str(ROOT / ".." / "elsewhere.json"), str(ROOT)):
             with self.assertRaises(argparse.ArgumentTypeError):
                 out_path(bad)
 
