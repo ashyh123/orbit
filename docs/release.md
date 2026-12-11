@@ -21,8 +21,11 @@ described. Read the output of each step.
 | `xtask install [APP]` | Copies it to `/Applications/Sedna.app`. Sedna has to be quit. |
 | `xtask sparkle` | Fetches the pinned Sparkle and prints where its tools are. |
 
-`xtask` here means `cargo run -p xtask --`, and the `justfile` has `release`,
-`release-signed`, `notarize`, `publish` and `install` recipes.
+`xtask` here means `cargo run -p xtask --`, and the `justfile` has `preflight`,
+`release`, `release-signed`, `tag`, `notarize`, `publish` and `install` recipes.
+Use the recipes: they run on stock Cargo through `scripts/stock-cargo.sh`, even
+where `~/.cargo/bin/cargo` is a replacement such as huacnlee/cargo, which moves
+`deps/` out of `target/` and deletes it, breaking the `.dSYM` links.
 
 The version comes from `[workspace.package]` in `Cargo.toml`. Bump it for every
 release: Sparkle compares it.
@@ -79,7 +82,7 @@ Then, for every release, bump `version` in `[workspace.package]`, commit, and:
 ```sh
 just preflight
 just tag
-cargo run -p xtask -- publish
+just publish
 ```
 
 ### Preflight
@@ -219,11 +222,11 @@ make no feed:
 
 ```sh
 just preflight
-cargo run -p xtask -- release
+just release
 python3 scripts/smoke_test.py --bundle "target/release-bundle/Sedna.app"
-cargo run -p xtask -- release --signed
-cargo run -p xtask -- notarize
-cargo run -p xtask -- install
+just release-signed
+just notarize
+just install
 ```
 
 The smoke test runs on the ad-hoc build of the same source: it drives the app
@@ -494,7 +497,7 @@ Back up first: an engine upgrade can damage a profile.
 
    ```sh
    export CEF_PATH="$HOME/.local/share/cef-codecs"
-   cargo run -p xtask -- release
+   just release
    python3 scripts/smoke_test.py --bundle "target/release-bundle/Sedna.app"
    ```
 
