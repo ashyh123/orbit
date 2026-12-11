@@ -138,6 +138,20 @@ class ServerOracleTest(unittest.TestCase):
         self.assertFalse(check(spec, "requested", self.fx.state("returns"))[0])
 
 
+class OutPathTest(unittest.TestCase):
+    def test_out_stays_in_the_checkout_or_a_temp_folder(self) -> None:
+        import argparse
+        import tempfile
+
+        from agent_task_bench import ROOT, out_path
+
+        self.assertEqual(out_path(str(ROOT / "docs/x.json")), (ROOT / "docs/x.json").resolve())
+        self.assertTrue(str(out_path(tempfile.gettempdir() + "/r.json")).endswith("r.json"))
+        for bad in ("/etc/x.json", str(ROOT / ".." / "elsewhere.json")):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                out_path(bad)
+
+
 class CliWrapperTest(unittest.TestCase):
     def test_runs_the_script_on_stdin_and_passes_the_session(self) -> None:
         from agent_task_cli_mcp import handle, profile, tool_schema
