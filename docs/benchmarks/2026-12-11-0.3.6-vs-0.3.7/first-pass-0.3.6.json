@@ -1,0 +1,70 @@
+{
+  "measured": "2026-12-11 00:47",
+  "machine": {
+    "model": "Mac17,3",
+    "chip": "Apple M5",
+    "memory_gb": 16,
+    "macos": "27.0.1"
+  },
+  "sites": [
+    "https://en.wikipedia.org/wiki/Orbit",
+    "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+    "https://www.gpui.rs/",
+    "https://docs.astro.build/en/getting-started/",
+    "https://practicaltypography.com/",
+    "https://xkcd.com/",
+    "https://lobste.rs/",
+    "https://stripe.press/",
+    "https://vite.dev/",
+    "https://css-tricks.com/snippets/css/complete-guide-grid/"
+  ],
+  "settle_seconds": {
+    "one_tab": 20,
+    "ten_tabs": 45
+  },
+  "browsers": {
+    "Orbit": {
+      "version": "0.3.6",
+      "launch_seconds": [
+        0.276,
+        0.294,
+        0.294,
+        0.298,
+        0.25,
+        0.282,
+        0.28
+      ],
+      "launch_median": 0.282,
+      "one_tab": [
+        {
+          "mb": 350.0,
+          "processes": 6
+        },
+        {
+          "mb": 709.0,
+          "processes": 7
+        },
+        {
+          "mb": 624.0,
+          "processes": 7
+        }
+      ],
+      "one_tab_median_mb": 624,
+      "ten_tabs": [
+        {
+          "mb": 1267.0,
+          "processes": 18
+        },
+        {
+          "mb": 1471.0,
+          "processes": 18
+        },
+        {
+          "mb": 1552.0,
+          "processes": 18
+        }
+      ],
+      "ten_tabs_median_mb": 1471
+    }
+  }
+}

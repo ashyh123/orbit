@@ -1,0 +1,202 @@
+"""Contract tests for the open-ended agent task bench: every task can be done, and is checked right.
+
+No model and no browser: an oracle does each task over HTTP the way a page's
+own scripts would, and the checker must pass it and fail the near misses.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import unittest
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from agent_task_bench import parse_stream, summarize  # noqa: E402
+from agent_task_fixtures import (  # noqa: E402
+    SIGNUP_EXPECTED,
+    TaskFixtureServer,
+    build_data,
+    check,
+    extract_answer,
+    normalize_answer,
+)
+
+
+def get(url: str) -> str:
+    with urllib.request.urlopen(url, timeout=10) as r:
+        return r.read().decode("utf-8")
+
+
+def post(url: str, obj: dict) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(obj).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read())
+
+
+class DataTest(unittest.TestCase):
+    def test_same_seed_same_instance_and_answers_are_unambiguous(self) -> None:
+        a, b = build_data(7), build_data(7)
+        self.assertEqual((a.orders_answer, a.shop_answer, a.thread_answer, a.news_code),
+                         (b.orders_answer, b.shop_answer, b.thread_answer, b.news_code))
+        self.assertNotEqual(build_data(8).news_code + build_data(8).shop_answer, a.news_code + a.shop_answer)
+
+        totals: dict[str, int] = {}
+        for _, date, product, qty, _ in a.orders:
+            if date.startswith("2022"):
+                totals[product] = totals.get(product, 0) + qty
+        ranked = sorted(totals.values(), reverse=True)
+        self.assertGreaterEqual(ranked[0] - ranked[1], 15)
+        self.assertEqual(max(totals, key=totals.get), a.orders_answer)
+
+        chairs = [p for p in a.products if p["category"] == "Ergonomic Chair"]
+        best = max(chairs, key=lambda p: p["rating"])
+        self.assertEqual(sum(p["rating"] == best["rating"] for p in chairs), 1)
+        self.assertEqual(best["sku"], a.shop_answer)
+        self.assertGreaterEqual(a.products.index(best) // 20 + 1, 29, "the best chair should be deep in the list")
+        self.assertGreater(a.thread_answer, 3)
+
+
+class ServerOracleTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = TaskFixtureServer(seed=7).start()
+        self.addCleanup(self.fx.stop)
+
+    def test_answer_tasks_are_solvable_from_the_pages(self) -> None:
+        d, specs = self.fx.data, self.fx.specs
+        orders = get(self.fx.url("/t/orders"))
+        self.assertEqual(orders.count("<tr><td>#"), 5000)
+        self.assertTrue(check(specs["orders"], d.orders_answer, {})[0])
+        self.assertFalse(check(specs["orders"], "Some Other Mug", {})[0])
+
+        page = d.products.index(next(p for p in d.products if p["sku"] == d.shop_answer)) // 20 + 1
+        self.assertIn(d.shop_answer, get(self.fx.url(f"/t/shop?page={page}")))
+        self.assertIn("Next ›", get(self.fx.url("/t/shop?page=1")))
+        self.assertTrue(check(specs["shop"], f"`{d.shop_answer}`.", {})[0])
+
+        first = get(self.fx.url("/t/thread"))
+        more = json.loads(get(self.fx.url("/t/thread/more?batch=1"))) + json.loads(
+            get(self.fx.url("/t/thread/more?batch=2")))
+        shown = [(int(u), int(v)) for u, v in re.findall(r"▲ (\d+)</span> <span>▼ (\d+)", first)]
+        shown += [(c["up"], c["down"]) for c in more]
+        self.assertEqual(len(shown), 60)
+        self.assertEqual(sum(dn > up for up, dn in shown), d.thread_answer)
+        self.assertTrue(check(specs["thread"], str(d.thread_answer), {})[0])
+        self.assertFalse(check(specs["thread"], None, {})[0])
+
+    def test_signup_rejects_a_local_phone_then_accepts_the_fixed_form(self) -> None:
+        spec = self.fx.specs["signup"]
+        local = dict(SIGNUP_EXPECTED, phone="912 345 678")
+        r = post(self.fx.url("/t/signup/submit"), local)
+        self.assertFalse(r["ok"])
+        self.assertIn("international format", r["error"])
+        self.assertFalse(check(spec, "created", self.fx.state("signup"))[0])
+
+        r = post(self.fx.url("/t/signup/submit"), dict(SIGNUP_EXPECTED, phone="+351 912 345 678"))
+        self.assertTrue(r["ok"], r)
+        ok, why = check(spec, "created", self.fx.state("signup"))
+        self.assertTrue(ok, why)
+
+        self.fx.reset_state()
+        post(self.fx.url("/t/signup/submit"), dict(SIGNUP_EXPECTED, country="Spain", phone="+34912345678"))
+        self.assertFalse(check(spec, "created", self.fx.state("signup"))[0])
+
+    def test_news_needs_the_code_and_a_rejection(self) -> None:
+        spec, code = self.fx.specs["news"], self.fx.data.news_code
+        post(self.fx.url("/t/news/consent"), {"choice": "accepted"})
+        self.assertEqual(json.loads(get(self.fx.url("/t/news/code")))["code"], code)
+        self.assertFalse(check(spec, code, self.fx.state("news"))[0])
+        post(self.fx.url("/t/news/consent"), {"choice": "rejected"})
+        self.assertTrue(check(spec, code, self.fx.state("news"))[0])
+        self.assertFalse(check(spec, "ORBIT-0000", self.fx.state("news"))[0])
+        self.assertIn("Reject all", get(self.fx.url("/t/news")))
+
+    def test_compare_needs_shipping_and_the_late_prices(self) -> None:
+        d, spec = self.fx.data, self.fx.specs["compare"]
+        cheapest_price = min(d.vendors, key=lambda v: v["price"])["name"]
+        self.assertNotEqual(cheapest_price, d.compare_answer)
+        self.assertTrue(check(spec, d.compare_answer, {})[0])
+        self.assertFalse(check(spec, cheapest_price, {})[0])
+        for v in d.vendors:
+            page = get(self.fx.url(f"/t/vendor/{v['id']}"))
+            # Late vendors show their price only after the page's script runs.
+            self.assertEqual(f"${v['price']:.2f}" in page.split("<script>")[0], not v["late"], v["name"])
+
+    def test_returns_files_the_most_recent_order_of_the_product(self) -> None:
+        d, spec = self.fx.data, self.fx.specs["returns"]
+        backpacks = [o["number"] for o in d.history if o["product"] == "Basalt Backpack"]
+        self.assertEqual(len(backpacks), 3)
+        self.assertEqual(d.returns_expected["order"], backpacks[0])
+        self.assertFalse(check(spec, "requested", self.fx.state("returns"))[0])
+        bad = post(self.fx.url("/t/returns/submit"), {"order": "W1", "reason": "damaged", "refund": "credit"})
+        self.assertFalse(bad["ok"])
+        post(self.fx.url("/t/returns/submit"), {"order": backpacks[1], "reason": "damaged", "refund": "credit",
+                                                 "comment": "Box was crushed"})
+        self.assertFalse(check(spec, "requested", self.fx.state("returns"))[0])
+
+
+class CliWrapperTest(unittest.TestCase):
+    def test_runs_the_script_on_stdin_and_passes_the_session(self) -> None:
+        from agent_task_cli_mcp import handle, profile, tool_schema
+
+        sedna = profile("sedna")
+        self.assertIn("session", tool_schema(sedna)["inputSchema"]["properties"])
+        self.assertNotIn("session", tool_schema(profile("ego"))["inputSchema"]["properties"])
+
+        fake = dict(sedna, cmd=["sh", "-c", 'printf "args:%s|" "$*"; cat', "sh"])
+        r = handle(fake, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "run", "arguments": {"script": "console.log(1)", "session": "s1"}}})
+        self.assertEqual(r["result"]["content"][0]["text"], "args:--session s1|console.log(1)")
+        self.assertFalse(r["result"]["isError"])
+        self.assertIsNone(handle(fake, {"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        listed = handle(fake, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        self.assertEqual([t["name"] for t in listed["result"]["tools"]], ["run"])
+
+
+class ParseTest(unittest.TestCase):
+    def test_answer_line(self) -> None:
+        self.assertEqual(extract_answer("I looked.\nANSWER: 12\n"), "12")
+        self.assertEqual(extract_answer("**ANSWER:** SKU-1\nANSWER: SKU-2"), "SKU-2")
+        self.assertIsNone(extract_answer("no answer here"))
+        self.assertEqual(normalize_answer(" `Cedar Mug`. "), "cedar mug")
+
+    def test_stream_totals(self) -> None:
+        lines = [
+            json.dumps({"type": "system", "subtype": "init"}),
+            json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "Looking"}, {"type": "tool_use", "name": "mcp__sedna__open"}]}}),
+            json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "content": [{"type": "text", "text": "x" * 100}]}]}}),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__sedna__read"}]}}),
+            json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "y" * 50}]}}),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "ANSWER: 3"}]}}),
+            json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 3,
+                        "duration_ms": 9000, "duration_api_ms": 6000, "result": "ANSWER: 3",
+                        "usage": {"input_tokens": 10, "cache_creation_input_tokens": 2000,
+                                  "cache_read_input_tokens": 5000, "output_tokens": 300}}),
+            "not json",
+        ]
+        s = parse_stream(lines)
+        self.assertEqual(s["tool_calls"], 2)
+        self.assertEqual(s["tool_calls_by_name"], {"mcp__sedna__open": 1, "mcp__sedna__read": 1})
+        self.assertEqual(s["tool_result_bytes"], 150)
+        self.assertEqual(s["tokens"]["context_total"], 7010)
+        self.assertEqual(s["tokens"]["all"], 7310)
+        self.assertEqual((s["num_turns"], s["duration_api_ms"]), (3, 6000))
+        self.assertEqual(extract_answer(s["final_text"]), "3")
+        self.assertTrue(parse_stream([])["is_error"])
+
+    def test_per_success_counts_failed_spend(self) -> None:
+        def row(ok: bool, tok: int) -> dict:
+            return {"task": "orders", "browser": "sedna", "success": ok, "wall_s": 10.0, "duration_api_ms": 5000,
+                    "num_turns": 2, "tool_calls": 1, "tool_result_bytes": 0,
+                    "tokens": {"context_total": tok, "output": 0, "all": tok}}
+        o = summarize([row(True, 1000), row(False, 3000)], ["sedna"])["overall"]["sedna"]
+        self.assertEqual((o["successes"], o["tokens_per_success"], o["wall_s_per_success"]), (1, 4000, 20.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12,17 +12,20 @@ and can be toggled off in Settings).
 ## What is built
 
 - **The `sedna` CLI & MCP server** (`crates/orbit-agent/`):
-  - `sedna mcp [--slim | --micro]`: MCP server over stdio (`initialize`, `tools/list`,
+  - `sedna mcp [--full | --micro]`: MCP server over stdio (`initialize`, `tools/list`,
     `tools/call`, `ping`, `notifications/cancelled` with end-to-end
-    cancellation propagation into `agent.sock` and QuickJS-NG scripts) exposing
-    43 tools plus server instructions (`--slim` exposes the 7-tool Script-First
-    surface to cut initial `tools/list` schema overhead by >70%, and `--micro`
-    exposes a 1-tool `script` Code Mode surface for >100x handshake compression
-    with `orbit.help(topic?)` while both still accept all 43 tools in
-    `tools/call` and `script`);
+    cancellation propagation into `agent.sock` and QuickJS-NG scripts). By
+    default it lists the 7-tool Script-First surface (Slim; `--slim` is still
+    accepted) with server instructions; `--full` lists all 43 tools, and
+    `--micro` lists only `script` (Code Mode, with `orbit.help(topic?)`). Every
+    mode accepts all 43 tools in `tools/call` and `script`. On the agent-task
+    benchmark the full list cost about 12k tokens a turn against 3.5k for Slim;
   - `sedna run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
     runs programmable JavaScript workflows in the embedded QuickJS-NG
-    (`rquickjs`) runtime;
+    (`rquickjs`) runtime. `SEDNA_SESSION` stands in for `--session` when it is
+    not given. A run that returns and logs nothing, or that opened a tab
+    without a session and without `release`, ends with a note on stderr
+    saying so;
   - `sedna session <list | close <id>>`: manages persistent script sessions
     (with `0600` stderr logging to `<session-socket>.log`);
   - `sedna call <tool> [json]` and `sedna tools`: single-shot tool calls and
@@ -141,7 +144,7 @@ an agent is active in.
    `sedna run -e 'const p = await orbit.open("https://example.com"); return await p.snapshot();'`.
    For multi-step MCP sessions, connect a client to `sedna mcp`.
 5. Run the automated Agent/Space/OSR E2E suite with `just verify`
-   (12 checks by default; `--leak` adds the 13th, `cycle-leak-probe`;
+   (16 checks by default; `--leak` adds the 17th, `cycle-leak-probe`;
    `--sleep` adds `tab-sleep-policy` and `space-sleep-policy`, ~10 min; also
    `--only`, `--skip`, `--list`, `--live` — see
    [docs/benchmarks/README.md](benchmarks/README.md)).
@@ -152,7 +155,7 @@ an agent is active in.
   is on, which it is by default) provides:
   - the MCP setup snippet (e.g.
     `claude mcp add sedna -- "/Applications/Sedna.app/Contents/MacOS/sedna" mcp --slim`,
-    or omit `--slim` for all 43 tools) with a copy button;
+    or `--full` for all 43 tools) with a copy button;
   - **Run agents silently in the background** (`agents_quiet`, on by default):
     never switches your active Space or tab, raises windows, or steals focus
     while an agent works; instead, Sedna highlights the amber toolbar indicator
@@ -400,7 +403,7 @@ default; pass `strict: false` to act on the first match).
 
 | Tool | Arguments & Defaults | Behavior |
 |---|---|---|
-| `open` | `url` (required), `new_tab` (default `true`), `name`, `profile` (`"ephemeral"` / `"isolated"` or omit for Main), `space`, `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id`, `allowed_domains` (opt-in host allowlist), `read_only` (opt-in, default `false`) | Opens a URL (any scheme) in the agent's Space (creating a unified Space in the existing Sedna window on first call, attaching directly to an existing user Space via `space` without creating a duplicate domain-named space, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). `sedna call open '{"url":"...","space":"..."}'` preserves the tab in that Space on exit. Returns the tab id. `allowed_domains` / `read_only` declare [opt-in guardrails](#opt-in-guardrails-allowed_domains-and-read_only). |
+| `open` | `url` (required), `new_tab` (default `true`), `then_snapshot` / `then_read` (default `false`), `name`, `profile` (`"ephemeral"` / `"isolated"` or omit for Main), `space`, `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id`, `allowed_domains` (opt-in host allowlist), `read_only` (opt-in, default `false`) | Opens a URL (any scheme) in the agent's Space (creating a unified Space in the existing Sedna window on first call, attaching directly to an existing user Space via `space` without creating a duplicate domain-named space, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). `sedna call open '{"url":"...","space":"..."}'` preserves the tab in that Space on exit. Returns the tab id, plus the page's snapshot or text when `then_snapshot` / `then_read` is set (saving a separate call). When `new_tab` is not given (and neither are `space`, `profile`, `profile_mode` or `task_id`), an address one of the agent's tabs already shows answers with that tab (`reused: true`) instead of opening a duplicate. `allowed_domains` / `read_only` declare [opt-in guardrails](#opt-in-guardrails-allowed_domains-and-read_only). |
 | `tabs` | *(none)* | Lists the agent window's tabs: id, title, URL, loading state, and active flag. |
 | `navigate` | `tab`, `url` or `action` (`back` \| `forward` \| `reload`) | Navigates a tab (any URL scheme) or runs history/reload navigation. Returns the final URL. |
 | `close_tab` | `tab` (required) | Closes any tab in the active Space and evicts its page state. |

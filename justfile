@@ -94,6 +94,11 @@ perf-space *ARGS:
 bench-agent *ARGS:
     {{python}} scripts/agent_bench.py "$@"
 
+# Local macOS bench: open-ended tasks done by a real Claude Code agent with Sedna and with EgoLite;
+# success, tokens, turns and time. Needs ANTHROPIC_API_KEY and a release bundle.
+bench-agent-tasks *ARGS:
+    {{python}} scripts/agent_task_bench.py "$@"
+
 test:
     cargo test --workspace
     {{python}} -m unittest discover -s scripts -p 'test_*.py'

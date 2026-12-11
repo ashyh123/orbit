@@ -882,25 +882,7 @@ async fn run(
         "navigate" => navigate(connection, params, cancel, cx).await,
         "close_tab" => close_tab(connection, params, cx),
         "snapshot" => snapshot(connection, params, cancel, cx).await,
-        "read" => {
-            let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
-            refuse_while_dialog_open(&ph.target)?;
-            let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
-            let mut val = off_main(cx, move || {
-                run_read_blocking(ph.tab, &ph.target, ph.ffi, &live)
-            })
-            .await?;
-            let nonce = cx.update(|cx| super::connection_nonce(connection, cx));
-            let mode = crate::settings::current().agent_security_mode;
-            if mode != crate::settings::AgentSecurityMode::Unrestricted {
-                if let Some(text) = val.get("text").and_then(Value::as_str) {
-                    val["text"] = Value::String(crate::agent::sanitizer::sanitize_page_output(
-                        text, mode, &nonce, true,
-                    ));
-                }
-            }
-            Ok(val)
-        }
+        "read" => read_page(connection, params, cancel, cx).await,
         "click" => click(connection, params, cancel, cx).await,
         "type" => type_text(connection, params, cancel, cx).await,
         "press" => press(connection, params, cancel, cx).await,
@@ -2259,6 +2241,7 @@ async fn open(
         hold_to_guardrails(connection, cx);
     });
 
+    let picked_profile_mode = profile_mode.is_some();
     if let (Some(mode), Some(sid)) = (profile_mode, space_id) {
         window
             .update(cx, |this, _, cx| {
@@ -2268,42 +2251,134 @@ async fn open(
             .map_err(failed)?;
     }
 
-    // In the tab showing, what was there before is another document.
-    let before = match new_tab {
-        true => None,
-        false => current_document(connection, cancel.as_ref(), cx).await,
+    // Agents repeat their opening line in every script; opening an address
+    // one of their tabs already shows would only pile up duplicates.
+    let plain = params.get("new_tab").is_none()
+        && space_arg.is_none()
+        && task_id.is_none()
+        && params.get("profile").is_none()
+        && !picked_profile_mode;
+    let showing = if plain {
+        window
+            .update(cx, |this, _, cx| this.agent_tabs(space_id, cx))
+            .map_err(|_| no_window())?
+            .into_iter()
+            .find(|listed| same_address(&listed.url, &url))
+    } else {
+        None
     };
-    acting(connection, cancel.as_ref(), cx)?;
-    let tab = window
-        .update(cx, |this, window, cx| {
-            this.agent_open(space_id, &url, new_tab, window, cx)
-        })
-        .map_err(|_| no_window())?
-        .ok_or_else(no_window)?;
-    forget_refs(connection, tab, cx);
-    let loaded = match arrive(connection, tab, before, cancel.as_ref(), cx).await {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            // A tab made for a page that could not be had is no use to keep.
-            if new_tab {
-                window
-                    .update(cx, |this, window, cx| {
-                        this.agent_close(space_id, tab, window, cx)
-                    })
-                    .ok();
+
+    let (tab, loaded, did) = if let Some(listed) = showing {
+        (listed.id, !listed.loading, "Already open in")
+    } else {
+        // In the tab showing, what was there before is another document.
+        let before = match new_tab {
+            true => None,
+            false => current_document(connection, cancel.as_ref(), cx).await,
+        };
+        acting(connection, cancel.as_ref(), cx)?;
+        let tab = window
+            .update(cx, |this, window, cx| {
+                this.agent_open(space_id, &url, new_tab, window, cx)
+            })
+            .map_err(|_| no_window())?
+            .ok_or_else(no_window)?;
+        forget_refs(connection, tab, cx);
+        let loaded = match arrive(connection, tab, before, cancel.as_ref(), cx).await {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                // A tab made for a page that could not be had is no use to keep.
+                if new_tab {
+                    window
+                        .update(cx, |this, window, cx| {
+                            this.agent_close(space_id, tab, window, cx)
+                        })
+                        .ok();
+                }
+                forget_refs(connection, tab, cx);
+                return Err(error);
             }
-            forget_refs(connection, tab, cx);
-            return Err(error);
-        }
+        };
+        (tab, loaded, "Opened")
     };
-    let mut opened = describe_tab(window, space_id, tab, "Opened", loaded, cx)?;
+    let mut opened = describe_tab(window, space_id, tab, did, loaded, cx)?;
+    if did != "Opened" {
+        opened["reused"] = Value::Bool(true);
+    }
     if let Some(sid) = space_id {
         opened["space_id"] = Value::String(sid.to_string());
     }
     if !guardrails.is_unrestricted() {
         opened["guardrails"] = Value::String(guardrails.describe());
     }
+    // Most opens are followed by a look at the page; answering with it saves the agent a turn.
+    let view = json!({ "tab": tab_name(tab) });
+    for (wanted, key) in [
+        (wants_snapshot(params), "snapshot"),
+        (wants_read(params), "read"),
+    ] {
+        if !wanted || !loaded {
+            continue;
+        }
+        let got = match key {
+            "snapshot" => snapshot(connection, &view, cancel.clone(), cx).await?,
+            _ => read_page(connection, &view, cancel.clone(), cx).await?,
+        };
+        let mut got_text = got["text"].as_str().unwrap_or_default().to_string();
+        if key == "read" {
+            got_text = clip_read(&got_text, OPEN_READ_MAX_CHARS);
+            // What there is to act on, so a read needs no snapshot after it.
+            if !wants_snapshot(params) {
+                let acts = snapshot(connection, &view, cancel.clone(), cx).await?;
+                got_text.push_str(&actionable_tail(acts["text"].as_str().unwrap_or_default()));
+            }
+        }
+        let text = opened["text"].as_str().unwrap_or_default().to_string();
+        opened["text"] = Value::String(format!("{text}\n\n{got_text}"));
+        opened[key] = Value::String(got_text);
+    }
     Ok(opened)
+}
+
+/// The most of a page's text `open` with `then_read` answers with: past it,
+/// the agent is better served filtering the page in a script.
+const OPEN_READ_MAX_CHARS: usize = 12_000;
+
+/// The most of an interactive snapshot `then_read` adds after the text.
+const OPEN_ACTS_MAX_BYTES: usize = 3_000;
+
+/// `text` cut to `max` characters, saying how much was left out.
+fn clip_read(text: &str, max: usize) -> String {
+    let total = text.chars().count();
+    if total <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max).collect();
+    format!(
+        "{kept}\n… ({} more characters. Filter the page in a `script` with page.eval rather than reading it all.)",
+        total - max
+    )
+}
+
+/// The element lines of an interactive snapshot, headed for a read, or a
+/// note on how many there are when they would not be short.
+fn actionable_tail(snapshot_text: &str) -> String {
+    let lines: Vec<&str> = snapshot_text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("- "))
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let body = lines.join("\n");
+    if body.len() <= OPEN_ACTS_MAX_BYTES {
+        format!("\n\nTo click or type in:\n{body}")
+    } else {
+        format!(
+            "\n\n({} things to click or type in: take a `snapshot` to see them.)",
+            lines.len()
+        )
+    }
 }
 
 async fn navigate(
@@ -2927,6 +3002,19 @@ fn wants_snapshot(params: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a tab at `shown` is already at `wanted`, give or take a trailing slash.
+fn same_address(shown: &str, wanted: &str) -> bool {
+    shown.trim_end_matches('/') == wanted.trim_end_matches('/')
+}
+
+/// Whether the caller asked for the page's text appended to an `open` reply.
+fn wants_read(params: &Value) -> bool {
+    params
+        .get("then_read")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// What `click` says it did. The nudge to take a snapshot is left out when
 /// one is already attached (`then_snapshot`).
 fn click_reply(name: &str, went: Option<&str>, snapshot_attached: bool) -> String {
@@ -3306,6 +3394,32 @@ fn capture_snapshot_off_main(job: SnapshotCaptureJob) -> Result<SnapshotCaptureO
         used_renderer: false,
         cached_epoch: 0,
     })
+}
+
+/// The page's visible text, as the `read` tool answers it.
+async fn read_page(
+    connection: u64,
+    params: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, Error> {
+    let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
+    refuse_while_dialog_open(&ph.target)?;
+    let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
+    let mut val = off_main(cx, move || {
+        run_read_blocking(ph.tab, &ph.target, ph.ffi, &live)
+    })
+    .await?;
+    let nonce = cx.update(|cx| super::connection_nonce(connection, cx));
+    let mode = crate::settings::current().agent_security_mode;
+    if mode != crate::settings::AgentSecurityMode::Unrestricted {
+        if let Some(text) = val.get("text").and_then(Value::as_str) {
+            val["text"] = Value::String(crate::agent::sanitizer::sanitize_page_output(
+                text, mode, &nonce, true,
+            ));
+        }
+    }
+    Ok(val)
 }
 
 async fn snapshot(
@@ -9252,6 +9366,49 @@ mod tests {
         let merged = merge_tab_refs(Some(prev), fresh);
         assert!(merged.last_texts.len() <= MAX_SNAPSHOT_VIEWS);
         assert_eq!(merged.last_texts[&header_view()], "h");
+    }
+
+    #[test]
+    fn open_read_is_clipped_and_lists_what_to_act_on() {
+        assert_eq!(clip_read("abc", 5), "abc");
+        let clipped = clip_read("abcdefgh", 3);
+        assert!(
+            clipped.starts_with("abc\n… (5 more characters."),
+            "{clipped}"
+        );
+        let snap = "Title\nhttps://x\n\n- button \"Reject all\" [ref=e2]\n- link \"Next\" [url=/p2, ref=e3]\n";
+        assert_eq!(
+            actionable_tail(snap),
+            "\n\nTo click or type in:\n- button \"Reject all\" [ref=e2]\n- link \"Next\" [url=/p2, ref=e3]"
+        );
+        assert_eq!(
+            actionable_tail("Title\n(Nothing on this page can be clicked)"),
+            ""
+        );
+        let many: String = (0..400)
+            .map(|i| format!("- link \"Page {i}\" [ref=e{i}]\n"))
+            .collect();
+        assert_eq!(
+            actionable_tail(&many),
+            "\n\n(400 things to click or type in: take a `snapshot` to see them.)"
+        );
+    }
+
+    #[test]
+    fn same_address_ignores_only_a_trailing_slash() {
+        assert!(same_address("https://example.com/", "https://example.com"));
+        assert!(same_address(
+            "http://127.0.0.1:9/t/shop",
+            "http://127.0.0.1:9/t/shop"
+        ));
+        assert!(!same_address(
+            "http://127.0.0.1:9/t/shop?page=2",
+            "http://127.0.0.1:9/t/shop"
+        ));
+        assert!(!same_address(
+            "https://example.com/a",
+            "https://example.com/b"
+        ));
     }
 
     #[test]

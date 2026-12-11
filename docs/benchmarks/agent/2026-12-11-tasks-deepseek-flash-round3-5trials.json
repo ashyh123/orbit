@@ -1,0 +1,2983 @@
+{
+  "meta": {
+    "started": "2026-12-11 13:36",
+    "minutes": 18.5,
+    "git_sha": "4dc6301",
+    "claude_version": "2.1.336 (Claude Code)",
+    "model_arg": "deepseek-flash",
+    "api_base": "api.deepseek.com",
+    "max_turns": 20,
+    "timeout_s": 180.0,
+    "trials": 5,
+    "seed": 7,
+    "bundle": "/Users/ashyh666/.gemini/antigravity/scratch/orbit/target/release-bundle/Sedna.app",
+    "sedna_mcp_mode": "slim",
+    "sedna_version": "sedna 0.3.7",
+    "egolite_version": "ego-browser 0.6.4.33",
+    "os": "macOS 27.0.1",
+    "cpu": "Apple M5",
+    "power": "ac"
+  },
+  "runs": [
+    {
+      "task": "baseline",
+      "browser": "sedna",
+      "trial": 0,
+      "success": true,
+      "why": "",
+      "answer": "ok",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 1,
+      "duration_ms": 856,
+      "duration_api_ms": 380,
+      "cost_usd_reported": 0.01763,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 3506,
+        "cache_creation": 0,
+        "cache_read": 0,
+        "output": 4,
+        "context_total": 3506,
+        "all": 3510
+      },
+      "tool_calls": 0,
+      "tool_calls_by_name": {},
+      "tool_result_bytes": 0,
+      "wall_s": 1.81,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "baseline",
+      "browser": "sedna-cli",
+      "trial": 0,
+      "success": true,
+      "why": "",
+      "answer": "ok",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 1,
+      "duration_ms": 747,
+      "duration_api_ms": 334,
+      "cost_usd_reported": 0.01116,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 2212,
+        "cache_creation": 0,
+        "cache_read": 0,
+        "output": 4,
+        "context_total": 2212,
+        "all": 2216
+      },
+      "tool_calls": 0,
+      "tool_calls_by_name": {},
+      "tool_result_bytes": 0,
+      "wall_s": 1.79,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "baseline",
+      "browser": "egolite",
+      "trial": 0,
+      "success": true,
+      "why": "",
+      "answer": "ok",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 1,
+      "duration_ms": 906,
+      "duration_api_ms": 410,
+      "cost_usd_reported": 0.0295,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5880,
+        "cache_creation": 0,
+        "cache_read": 0,
+        "output": 4,
+        "context_total": 5880,
+        "all": 5884
+      },
+      "tool_calls": 0,
+      "tool_calls_by_name": {},
+      "tool_result_bytes": 0,
+      "wall_s": 1.69,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "sedna",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 9958,
+      "duration_api_ms": 9039,
+      "cost_usd_reported": 0.08590300000000001,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5965,
+        "cache_creation": 0,
+        "cache_read": 32256,
+        "output": 1598,
+        "context_total": 38221,
+        "all": 39819
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 4,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 4542,
+      "wall_s": 10.82,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "sedna-cli",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 8862,
+      "duration_api_ms": 7868,
+      "cost_usd_reported": 0.07667299999999999,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5081,
+        "cache_creation": 0,
+        "cache_read": 27136,
+        "output": 1508,
+        "context_total": 32217,
+        "all": 33725
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 6
+      },
+      "tool_result_bytes": 4654,
+      "wall_s": 9.8,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "egolite",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 5,
+      "duration_ms": 8512,
+      "duration_api_ms": 6916,
+      "cost_usd_reported": 0.091874,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 8612,
+        "cache_creation": 0,
+        "cache_read": 32128,
+        "output": 1310,
+        "context_total": 40740,
+        "all": 42050
+      },
+      "tool_calls": 4,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 4
+      },
+      "tool_result_bytes": 7243,
+      "wall_s": 9.28,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "egolite",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 11231,
+      "duration_api_ms": 9194,
+      "cost_usd_reported": 0.115688,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 9032,
+        "cache_creation": 0,
+        "cache_read": 51456,
+        "output": 1792,
+        "context_total": 60488,
+        "all": 62280
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 6
+      },
+      "tool_result_bytes": 6003,
+      "wall_s": 11.99,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "sedna-cli",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 9429,
+      "duration_api_ms": 8549,
+      "cost_usd_reported": 0.09322899999999999,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6820,
+        "cache_creation": 0,
+        "cache_read": 30208,
+        "output": 1761,
+        "context_total": 37028,
+        "all": 38789
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 6
+      },
+      "tool_result_bytes": 9769,
+      "wall_s": 10.28,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "sedna",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 9062,
+      "duration_api_ms": 8057,
+      "cost_usd_reported": 0.08127899999999999,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6974,
+        "cache_creation": 0,
+        "cache_read": 32768,
+        "output": 1201,
+        "context_total": 39742,
+        "all": 40943
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 2,
+        "mcp__sedna__script": 3,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 6734,
+      "wall_s": 9.86,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "sedna",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 10,
+      "duration_ms": 12023,
+      "duration_api_ms": 10072,
+      "cost_usd_reported": 0.088493,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6029,
+        "cache_creation": 0,
+        "cache_read": 45696,
+        "output": 1420,
+        "context_total": 51725,
+        "all": 53145
+      },
+      "tool_calls": 9,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__snapshot": 1,
+        "mcp__sedna__script": 6,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 4330,
+      "wall_s": 12.85,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "sedna-cli",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 16,
+      "duration_ms": 24577,
+      "duration_api_ms": 20306,
+      "cost_usd_reported": 0.15821699999999997,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6627,
+        "cache_creation": 0,
+        "cache_read": 81664,
+        "output": 3370,
+        "context_total": 88291,
+        "all": 91661
+      },
+      "tool_calls": 15,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 15
+      },
+      "tool_result_bytes": 8470,
+      "wall_s": 25.41,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "egolite",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 17,
+      "duration_ms": 34379,
+      "duration_api_ms": 24781,
+      "cost_usd_reported": 0.22136700000000004,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 11420,
+        "cache_creation": 0,
+        "cache_read": 153984,
+        "output": 3491,
+        "context_total": 165404,
+        "all": 168895
+      },
+      "tool_calls": 16,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 16
+      },
+      "tool_result_bytes": 12570,
+      "wall_s": 35.14,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "egolite",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 10,
+      "duration_ms": 24988,
+      "duration_api_ms": 11932,
+      "cost_usd_reported": 0.141171,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 8684,
+        "cache_creation": 0,
+        "cache_read": 74752,
+        "output": 2415,
+        "context_total": 83436,
+        "all": 85851
+      },
+      "tool_calls": 9,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 9
+      },
+      "tool_result_bytes": 4459,
+      "wall_s": 25.75,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "sedna-cli",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 10,
+      "duration_ms": 17560,
+      "duration_api_ms": 12382,
+      "cost_usd_reported": 0.105564,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6771,
+        "cache_creation": 0,
+        "cache_read": 39168,
+        "output": 2085,
+        "context_total": 45939,
+        "all": 48024
+      },
+      "tool_calls": 9,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 9
+      },
+      "tool_result_bytes": 10443,
+      "wall_s": 18.44,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "sedna",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 8,
+      "duration_ms": 11253,
+      "duration_api_ms": 8733,
+      "cost_usd_reported": 0.092371,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6547,
+        "cache_creation": 0,
+        "cache_read": 38272,
+        "output": 1620,
+        "context_total": 44819,
+        "all": 46439
+      },
+      "tool_calls": 7,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 5,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 4934,
+      "wall_s": 12.09,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "sedna",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 8,
+      "duration_ms": 7018,
+      "duration_api_ms": 6289,
+      "cost_usd_reported": 0.056488000000000003,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5127,
+        "cache_creation": 0,
+        "cache_read": 29056,
+        "output": 653,
+        "context_total": 34183,
+        "all": 34836
+      },
+      "tool_calls": 7,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 3,
+        "mcp__sedna__snapshot": 2,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 2609,
+      "wall_s": 7.84,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "sedna-cli",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 8822,
+      "duration_api_ms": 6491,
+      "cost_usd_reported": 0.049285,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 3563,
+        "cache_creation": 0,
+        "cache_read": 16640,
+        "output": 926,
+        "context_total": 20203,
+        "all": 21129
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 6
+      },
+      "tool_result_bytes": 1291,
+      "wall_s": 9.67,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "egolite",
+      "trial": 1,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 7723,
+      "duration_api_ms": 5234,
+      "cost_usd_reported": 0.06947300000000001,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7481,
+        "cache_creation": 0,
+        "cache_read": 33536,
+        "output": 612,
+        "context_total": 41017,
+        "all": 41629
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 5
+      },
+      "tool_result_bytes": 3921,
+      "wall_s": 8.47,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "egolite",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 5,
+      "duration_ms": 8471,
+      "duration_api_ms": 6948,
+      "cost_usd_reported": 0.075992,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 8021,
+        "cache_creation": 0,
+        "cache_read": 29824,
+        "output": 839,
+        "context_total": 37845,
+        "all": 38684
+      },
+      "tool_calls": 4,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 4
+      },
+      "tool_result_bytes": 5162,
+      "wall_s": 9.27,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "sedna-cli",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 9968,
+      "duration_api_ms": 9130,
+      "cost_usd_reported": 0.081502,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6411,
+        "cache_creation": 0,
+        "cache_read": 25344,
+        "output": 1471,
+        "context_total": 31755,
+        "all": 33226
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 5
+      },
+      "tool_result_bytes": 8007,
+      "wall_s": 10.8,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "sedna",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 8276,
+      "duration_api_ms": 7378,
+      "cost_usd_reported": 0.06322900000000001,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5030,
+        "cache_creation": 0,
+        "cache_read": 23808,
+        "output": 1047,
+        "context_total": 28838,
+        "all": 29885
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 3,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 2916,
+      "wall_s": 9.09,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "sedna",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 9,
+      "duration_ms": 13341,
+      "duration_api_ms": 12439,
+      "cost_usd_reported": 0.10614299999999999,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7341,
+        "cache_creation": 0,
+        "cache_read": 50176,
+        "output": 1774,
+        "context_total": 57517,
+        "all": 59291
+      },
+      "tool_calls": 8,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 6,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 6325,
+      "wall_s": 14.16,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "sedna-cli",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 8,
+      "duration_ms": 17501,
+      "duration_api_ms": 12606,
+      "cost_usd_reported": 0.09491599999999999,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5097,
+        "cache_creation": 0,
+        "cache_read": 32512,
+        "output": 2127,
+        "context_total": 37609,
+        "all": 39736
+      },
+      "tool_calls": 7,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 7
+      },
+      "tool_result_bytes": 4920,
+      "wall_s": 18.4,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "egolite",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 9,
+      "duration_ms": 14419,
+      "duration_api_ms": 12290,
+      "cost_usd_reported": 0.146053,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 10548,
+        "cache_creation": 0,
+        "cache_read": 75776,
+        "output": 2217,
+        "context_total": 86324,
+        "all": 88541
+      },
+      "tool_calls": 8,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 8
+      },
+      "tool_result_bytes": 9368,
+      "wall_s": 15.19,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "egolite",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 17,
+      "duration_ms": 31184,
+      "duration_api_ms": 24693,
+      "cost_usd_reported": 0.23448999999999998,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 11074,
+        "cache_creation": 0,
+        "cache_read": 157440,
+        "output": 4016,
+        "context_total": 168514,
+        "all": 172530
+      },
+      "tool_calls": 16,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 16
+      },
+      "tool_result_bytes": 10317,
+      "wall_s": 31.69,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "sedna-cli",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 16,
+      "duration_ms": 32402,
+      "duration_api_ms": 28159,
+      "cost_usd_reported": 0.20849700000000004,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7062,
+        "cache_creation": 0,
+        "cache_read": 93824,
+        "output": 5051,
+        "context_total": 100886,
+        "all": 105937
+      },
+      "tool_calls": 15,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 15
+      },
+      "tool_result_bytes": 9987,
+      "wall_s": 33.03,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "sedna",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": null,
+      "is_error": true,
+      "subtype": "error_max_turns",
+      "terminal_reason": "max_turns",
+      "num_turns": 21,
+      "duration_ms": 24166,
+      "duration_api_ms": 22516,
+      "cost_usd_reported": 0.19106,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 9292,
+        "cache_creation": 0,
+        "cache_read": 131200,
+        "output": 3160,
+        "context_total": 140492,
+        "all": 143652
+      },
+      "tool_calls": 20,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__read": 1,
+        "mcp__sedna__snapshot": 1,
+        "mcp__sedna__script": 17
+      },
+      "tool_result_bytes": 12246,
+      "wall_s": 25.01,
+      "timed_out": false,
+      "exit_code": 1
+    },
+    {
+      "task": "thread",
+      "browser": "sedna",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 9,
+      "duration_ms": 14711,
+      "duration_api_ms": 13396,
+      "cost_usd_reported": 0.12753599999999998,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7045,
+        "cache_creation": 0,
+        "cache_read": 51072,
+        "output": 2671,
+        "context_total": 58117,
+        "all": 60788
+      },
+      "tool_calls": 8,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 6,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 6890,
+      "wall_s": 15.52,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "sedna-cli",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 12,
+      "duration_ms": 18464,
+      "duration_api_ms": 15654,
+      "cost_usd_reported": 0.13072199999999998,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7368,
+        "cache_creation": 0,
+        "cache_read": 52864,
+        "output": 2698,
+        "context_total": 60232,
+        "all": 62930
+      },
+      "tool_calls": 11,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 11
+      },
+      "tool_result_bytes": 11253,
+      "wall_s": 19.36,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "egolite",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 13637,
+      "duration_api_ms": 8726,
+      "cost_usd_reported": 0.121825,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 9113,
+        "cache_creation": 0,
+        "cache_read": 49920,
+        "output": 2052,
+        "context_total": 59033,
+        "all": 61085
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 6
+      },
+      "tool_result_bytes": 7322,
+      "wall_s": 14.44,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "egolite",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 8232,
+      "duration_api_ms": 5155,
+      "cost_usd_reported": 0.06917,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7226,
+        "cache_creation": 0,
+        "cache_read": 33280,
+        "output": 656,
+        "context_total": 40506,
+        "all": 41162
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 5
+      },
+      "tool_result_bytes": 3139,
+      "wall_s": 8.96,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "sedna-cli",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 17838,
+      "duration_api_ms": 7023,
+      "cost_usd_reported": 0.057624999999999996,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 3503,
+        "cache_creation": 0,
+        "cache_read": 17920,
+        "output": 1246,
+        "context_total": 21423,
+        "all": 22669
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 6
+      },
+      "tool_result_bytes": 1551,
+      "wall_s": 18.71,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "sedna",
+      "trial": 2,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 10,
+      "duration_ms": 9969,
+      "duration_api_ms": 7313,
+      "cost_usd_reported": 0.075403,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5653,
+        "cache_creation": 0,
+        "cache_read": 40576,
+        "output": 1074,
+        "context_total": 46229,
+        "all": 47303
+      },
+      "tool_calls": 9,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__snapshot": 2,
+        "mcp__sedna__script": 5,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 3375,
+      "wall_s": 10.81,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "sedna",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 6933,
+      "duration_api_ms": 5928,
+      "cost_usd_reported": 0.065847,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5428,
+        "cache_creation": 0,
+        "cache_read": 24064,
+        "output": 1067,
+        "context_total": 29492,
+        "all": 30559
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 3,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 3589,
+      "wall_s": 7.71,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "sedna-cli",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 7790,
+      "duration_api_ms": 6628,
+      "cost_usd_reported": 0.071048,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 4679,
+        "cache_creation": 0,
+        "cache_read": 22656,
+        "output": 1453,
+        "context_total": 27335,
+        "all": 28788
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 6
+      },
+      "tool_result_bytes": 5175,
+      "wall_s": 8.57,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "egolite",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 4,
+      "duration_ms": 6155,
+      "duration_api_ms": 4600,
+      "cost_usd_reported": 0.071641,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 8226,
+        "cache_creation": 0,
+        "cache_read": 22272,
+        "output": 775,
+        "context_total": 30498,
+        "all": 31273
+      },
+      "tool_calls": 3,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 3
+      },
+      "tool_result_bytes": 6578,
+      "wall_s": 6.86,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "egolite",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 8,
+      "duration_ms": 10703,
+      "duration_api_ms": 8847,
+      "cost_usd_reported": 0.19671999999999998,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 20794,
+        "cache_creation": 0,
+        "cache_read": 92800,
+        "output": 1854,
+        "context_total": 113594,
+        "all": 115448
+      },
+      "tool_calls": 7,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 7
+      },
+      "tool_result_bytes": 34880,
+      "wall_s": 11.47,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "sedna-cli",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 8,
+      "duration_ms": 8638,
+      "duration_api_ms": 7635,
+      "cost_usd_reported": 0.08155599999999999,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5186,
+        "cache_creation": 0,
+        "cache_read": 29952,
+        "output": 1626,
+        "context_total": 35138,
+        "all": 36764
+      },
+      "tool_calls": 7,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 7
+      },
+      "tool_result_bytes": 5238,
+      "wall_s": 9.48,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "sedna",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 10,
+      "duration_ms": 10999,
+      "duration_api_ms": 9680,
+      "cost_usd_reported": 0.137845,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 11675,
+        "cache_creation": 0,
+        "cache_read": 71040,
+        "output": 1758,
+        "context_total": 82715,
+        "all": 84473
+      },
+      "tool_calls": 9,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 7,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 16936,
+      "wall_s": 11.77,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "sedna",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 18,
+      "duration_ms": 25979,
+      "duration_api_ms": 19894,
+      "cost_usd_reported": 0.160764,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 8074,
+        "cache_creation": 0,
+        "cache_read": 101888,
+        "output": 2778,
+        "context_total": 109962,
+        "all": 112740
+      },
+      "tool_calls": 17,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__read": 1,
+        "mcp__sedna__script": 14,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 6545,
+      "wall_s": 26.77,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "sedna-cli",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 12,
+      "duration_ms": 27673,
+      "duration_api_ms": 14811,
+      "cost_usd_reported": 0.123913,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5478,
+        "cache_creation": 0,
+        "cache_read": 52096,
+        "output": 2819,
+        "context_total": 57574,
+        "all": 60393
+      },
+      "tool_calls": 11,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 11
+      },
+      "tool_result_bytes": 5546,
+      "wall_s": 28.46,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "egolite",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 15,
+      "duration_ms": 21985,
+      "duration_api_ms": 16142,
+      "cost_usd_reported": 0.17815399999999998,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 10370,
+        "cache_creation": 0,
+        "cache_read": 123008,
+        "output": 2592,
+        "context_total": 133378,
+        "all": 135970
+      },
+      "tool_calls": 14,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 14
+      },
+      "tool_result_bytes": 10680,
+      "wall_s": 22.74,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "egolite",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 13845,
+      "duration_api_ms": 10550,
+      "cost_usd_reported": 0.13377999999999998,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 10058,
+        "cache_creation": 0,
+        "cache_read": 52480,
+        "output": 2290,
+        "context_total": 62538,
+        "all": 64828
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 6
+      },
+      "tool_result_bytes": 10280,
+      "wall_s": 14.61,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "sedna-cli",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 10,
+      "duration_ms": 14704,
+      "duration_api_ms": 10559,
+      "cost_usd_reported": 0.086027,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 4358,
+        "cache_creation": 0,
+        "cache_read": 33024,
+        "output": 1909,
+        "context_total": 37382,
+        "all": 39291
+      },
+      "tool_calls": 9,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 9
+      },
+      "tool_result_bytes": 3507,
+      "wall_s": 15.52,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "sedna",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 9504,
+      "duration_api_ms": 8882,
+      "cost_usd_reported": 0.08853899999999999,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5993,
+        "cache_creation": 0,
+        "cache_read": 30848,
+        "output": 1726,
+        "context_total": 36841,
+        "all": 38567
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 4,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 4651,
+      "wall_s": 10.36,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "sedna",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 12,
+      "duration_ms": 11250,
+      "duration_api_ms": 10515,
+      "cost_usd_reported": 0.0882,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5859,
+        "cache_creation": 0,
+        "cache_read": 50560,
+        "output": 1345,
+        "context_total": 56419,
+        "all": 57764
+      },
+      "tool_calls": 11,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__snapshot": 3,
+        "mcp__sedna__script": 5,
+        "mcp__sedna__read": 1,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 2778,
+      "wall_s": 12.06,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "sedna-cli",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 7248,
+      "duration_api_ms": 4882,
+      "cost_usd_reported": 0.040443,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 3374,
+        "cache_creation": 0,
+        "cache_read": 13696,
+        "output": 669,
+        "context_total": 17070,
+        "all": 17739
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 5
+      },
+      "tool_result_bytes": 1745,
+      "wall_s": 8.05,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "egolite",
+      "trial": 3,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 8192,
+      "duration_api_ms": 5627,
+      "cost_usd_reported": 0.07107200000000001,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7258,
+        "cache_creation": 0,
+        "cache_read": 33664,
+        "output": 718,
+        "context_total": 40922,
+        "all": 41640
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 5
+      },
+      "tool_result_bytes": 3244,
+      "wall_s": 8.92,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "egolite",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 4,
+      "duration_ms": 4887,
+      "duration_api_ms": 3607,
+      "cost_usd_reported": 0.064177,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7795,
+        "cache_creation": 0,
+        "cache_read": 21504,
+        "output": 578,
+        "context_total": 29299,
+        "all": 29877
+      },
+      "tool_calls": 3,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 3
+      },
+      "tool_result_bytes": 5026,
+      "wall_s": 5.62,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "sedna-cli",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 11,
+      "duration_ms": 16994,
+      "duration_api_ms": 15289,
+      "cost_usd_reported": 0.12254399999999999,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5810,
+        "cache_creation": 0,
+        "cache_read": 50688,
+        "output": 2726,
+        "context_total": 56498,
+        "all": 59224
+      },
+      "tool_calls": 10,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 10
+      },
+      "tool_result_bytes": 7973,
+      "wall_s": 17.82,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "sedna",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 8417,
+      "duration_api_ms": 7453,
+      "cost_usd_reported": 0.077579,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5884,
+        "cache_creation": 0,
+        "cache_read": 26368,
+        "output": 1399,
+        "context_total": 32252,
+        "all": 33651
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 3,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 4975,
+      "wall_s": 9.24,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "sedna",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 16,
+      "duration_ms": 19554,
+      "duration_api_ms": 17995,
+      "cost_usd_reported": 0.17120099999999996,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 8101,
+        "cache_creation": 0,
+        "cache_read": 104192,
+        "output": 3144,
+        "context_total": 112293,
+        "all": 115437
+      },
+      "tool_calls": 15,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__snapshot": 1,
+        "mcp__sedna__script": 12,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 6865,
+      "wall_s": 20.4,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "sedna-cli",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 10,
+      "duration_ms": 11024,
+      "duration_api_ms": 9769,
+      "cost_usd_reported": 0.10384600000000001,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6274,
+        "cache_creation": 0,
+        "cache_read": 45952,
+        "output": 1980,
+        "context_total": 52226,
+        "all": 54206
+      },
+      "tool_calls": 9,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 9
+      },
+      "tool_result_bytes": 7351,
+      "wall_s": 11.94,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "egolite",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 10710,
+      "duration_api_ms": 8863,
+      "cost_usd_reported": 0.121685,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 9954,
+        "cache_creation": 0,
+        "cache_read": 52480,
+        "output": 1827,
+        "context_total": 62434,
+        "all": 64261
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 6
+      },
+      "tool_result_bytes": 8884,
+      "wall_s": 11.45,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "egolite",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 14,
+      "duration_ms": 20857,
+      "duration_api_ms": 14260,
+      "cost_usd_reported": 0.17212299999999997,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 10554,
+        "cache_creation": 0,
+        "cache_read": 118656,
+        "output": 2401,
+        "context_total": 129210,
+        "all": 131611
+      },
+      "tool_calls": 13,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 13
+      },
+      "tool_result_bytes": 11137,
+      "wall_s": 21.62,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "sedna-cli",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 20,
+      "duration_ms": 27439,
+      "duration_api_ms": 23687,
+      "cost_usd_reported": 0.225694,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 9741,
+        "cache_creation": 0,
+        "cache_read": 134528,
+        "output": 4389,
+        "context_total": 144269,
+        "all": 148658
+      },
+      "tool_calls": 19,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 19
+      },
+      "tool_result_bytes": 17302,
+      "wall_s": 28.36,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "sedna",
+      "trial": 4,
+      "success": false,
+      "why": "error_max_turns max_turns no account created (1 rejected attempts)",
+      "answer": null,
+      "is_error": true,
+      "subtype": "error_max_turns",
+      "terminal_reason": "max_turns",
+      "num_turns": 21,
+      "duration_ms": 20066,
+      "duration_api_ms": 19126,
+      "cost_usd_reported": 0.16689800000000002,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 9036,
+        "cache_creation": 0,
+        "cache_read": 119936,
+        "output": 2470,
+        "context_total": 128972,
+        "all": 131442
+      },
+      "tool_calls": 20,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__read": 2,
+        "mcp__sedna__script": 13,
+        "mcp__sedna__snapshot": 4
+      },
+      "tool_result_bytes": 10373,
+      "wall_s": 20.87,
+      "timed_out": false,
+      "exit_code": 1
+    },
+    {
+      "task": "thread",
+      "browser": "sedna",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 10,
+      "duration_ms": 14805,
+      "duration_api_ms": 14106,
+      "cost_usd_reported": 0.129607,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6991,
+        "cache_creation": 0,
+        "cache_read": 53504,
+        "output": 2716,
+        "context_total": 60495,
+        "all": 63211
+      },
+      "tool_calls": 9,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__snapshot": 1,
+        "mcp__sedna__script": 6,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 6532,
+      "wall_s": 15.64,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "sedna-cli",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 11,
+      "duration_ms": 15920,
+      "duration_api_ms": 11999,
+      "cost_usd_reported": 0.09716000000000001,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5683,
+        "cache_creation": 0,
+        "cache_read": 39040,
+        "output": 1969,
+        "context_total": 44723,
+        "all": 46692
+      },
+      "tool_calls": 10,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 10
+      },
+      "tool_result_bytes": 6203,
+      "wall_s": 16.81,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "egolite",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 10531,
+      "duration_api_ms": 7144,
+      "cost_usd_reported": 0.09450700000000001,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 8398,
+        "cache_creation": 0,
+        "cache_read": 38784,
+        "output": 1325,
+        "context_total": 47182,
+        "all": 48507
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 5
+      },
+      "tool_result_bytes": 5677,
+      "wall_s": 11.27,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "egolite",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 7535,
+      "duration_api_ms": 5172,
+      "cost_usd_reported": 0.074309,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7607,
+        "cache_creation": 0,
+        "cache_read": 34048,
+        "output": 770,
+        "context_total": 41655,
+        "all": 42425
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 5
+      },
+      "tool_result_bytes": 3987,
+      "wall_s": 8.29,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "sedna-cli",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 9674,
+      "duration_api_ms": 5650,
+      "cost_usd_reported": 0.045571,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 3508,
+        "cache_creation": 0,
+        "cache_read": 16512,
+        "output": 791,
+        "context_total": 20020,
+        "all": 20811
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 6
+      },
+      "tool_result_bytes": 1044,
+      "wall_s": 10.49,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "sedna",
+      "trial": 4,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 9,
+      "duration_ms": 7241,
+      "duration_api_ms": 6605,
+      "cost_usd_reported": 0.06623000000000001,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5566,
+        "cache_creation": 0,
+        "cache_read": 35200,
+        "output": 832,
+        "context_total": 40766,
+        "all": 41598
+      },
+      "tool_calls": 8,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 4,
+        "mcp__sedna__snapshot": 2,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 3599,
+      "wall_s": 8.06,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "sedna",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 8348,
+      "duration_api_ms": 7448,
+      "cost_usd_reported": 0.07618,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 5871,
+        "cache_creation": 0,
+        "cache_read": 25600,
+        "output": 1361,
+        "context_total": 31471,
+        "all": 32832
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 3,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 4576,
+      "wall_s": 9.18,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "sedna-cli",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 10780,
+      "duration_api_ms": 9875,
+      "cost_usd_reported": 0.084062,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 4073,
+        "cache_creation": 0,
+        "cache_read": 18944,
+        "output": 2169,
+        "context_total": 23017,
+        "all": 25186
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 5
+      },
+      "tool_result_bytes": 4206,
+      "wall_s": 11.65,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "orders",
+      "browser": "egolite",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "Harbor Headphones",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 4,
+      "duration_ms": 6237,
+      "duration_api_ms": 4980,
+      "cost_usd_reported": 0.06841,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7871,
+        "cache_creation": 0,
+        "cache_read": 21760,
+        "output": 727,
+        "context_total": 29631,
+        "all": 30358
+      },
+      "tool_calls": 3,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 3
+      },
+      "tool_result_bytes": 5004,
+      "wall_s": 6.99,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "egolite",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 10280,
+      "duration_api_ms": 8403,
+      "cost_usd_reported": 0.161455,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 18030,
+        "cache_creation": 0,
+        "cache_read": 66560,
+        "output": 1521,
+        "context_total": 84590,
+        "all": 86111
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 6
+      },
+      "tool_result_bytes": 29831,
+      "wall_s": 11.02,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "sedna-cli",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 9,
+      "duration_ms": 12246,
+      "duration_api_ms": 11300,
+      "cost_usd_reported": 0.11114299999999999,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6780,
+        "cache_creation": 0,
+        "cache_read": 43136,
+        "output": 2227,
+        "context_total": 49916,
+        "all": 52143
+      },
+      "tool_calls": 8,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 8
+      },
+      "tool_result_bytes": 8598,
+      "wall_s": 13.12,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "shop",
+      "browser": "sedna",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "SKU-13697-757",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 6,
+      "duration_ms": 8186,
+      "duration_api_ms": 7071,
+      "cost_usd_reported": 0.075923,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6782,
+        "cache_creation": 0,
+        "cache_read": 27776,
+        "output": 1125,
+        "context_total": 34558,
+        "all": 35683
+      },
+      "tool_calls": 5,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 2,
+        "mcp__sedna__script": 2,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 6869,
+      "wall_s": 9.06,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "sedna",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": null,
+      "is_error": true,
+      "subtype": "error_max_turns",
+      "terminal_reason": "max_turns",
+      "num_turns": 21,
+      "duration_ms": 23030,
+      "duration_api_ms": 22035,
+      "cost_usd_reported": 0.19036600000000004,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 9132,
+        "cache_creation": 0,
+        "cache_read": 122112,
+        "output": 3346,
+        "context_total": 131244,
+        "all": 134590
+      },
+      "tool_calls": 20,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__read": 1,
+        "mcp__sedna__script": 18
+      },
+      "tool_result_bytes": 11523,
+      "wall_s": 23.86,
+      "timed_out": false,
+      "exit_code": 1
+    },
+    {
+      "task": "signup",
+      "browser": "sedna-cli",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 8,
+      "duration_ms": 20094,
+      "duration_api_ms": 8913,
+      "cost_usd_reported": 0.07310299999999999,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 4485,
+        "cache_creation": 0,
+        "cache_read": 25856,
+        "output": 1510,
+        "context_total": 30341,
+        "all": 31851
+      },
+      "tool_calls": 7,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 7
+      },
+      "tool_result_bytes": 4426,
+      "wall_s": 21.0,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "signup",
+      "browser": "egolite",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "created",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 12,
+      "duration_ms": 19264,
+      "duration_api_ms": 14281,
+      "cost_usd_reported": 0.160781,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 10386,
+        "cache_creation": 0,
+        "cache_read": 97152,
+        "output": 2411,
+        "context_total": 107538,
+        "all": 109949
+      },
+      "tool_calls": 11,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 11
+      },
+      "tool_result_bytes": 11848,
+      "wall_s": 20.01,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "egolite",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 8,
+      "duration_ms": 17885,
+      "duration_api_ms": 9447,
+      "cost_usd_reported": 0.110145,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 8552,
+        "cache_creation": 0,
+        "cache_read": 56320,
+        "output": 1569,
+        "context_total": 64872,
+        "all": 66441
+      },
+      "tool_calls": 7,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 7
+      },
+      "tool_result_bytes": 6235,
+      "wall_s": 18.62,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "sedna-cli",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 8,
+      "duration_ms": 12276,
+      "duration_api_ms": 9099,
+      "cost_usd_reported": 0.086048,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 4923,
+        "cache_creation": 0,
+        "cache_read": 28416,
+        "output": 1889,
+        "context_total": 33339,
+        "all": 35228
+      },
+      "tool_calls": 7,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 7
+      },
+      "tool_result_bytes": 5350,
+      "wall_s": 13.11,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "thread",
+      "browser": "sedna",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "16",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 10,
+      "duration_ms": 12023,
+      "duration_api_ms": 11117,
+      "cost_usd_reported": 0.10520800000000001,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 6805,
+        "cache_creation": 0,
+        "cache_read": 50816,
+        "output": 1831,
+        "context_total": 57621,
+        "all": 59452
+      },
+      "tool_calls": 9,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__script": 7,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 6448,
+      "wall_s": 12.83,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "sedna",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 8,
+      "duration_ms": 6506,
+      "duration_api_ms": 5617,
+      "cost_usd_reported": 0.05338300000000001,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 4821,
+        "cache_creation": 0,
+        "cache_read": 29056,
+        "output": 590,
+        "context_total": 33877,
+        "all": 34467
+      },
+      "tool_calls": 7,
+      "tool_calls_by_name": {
+        "mcp__sedna__open": 1,
+        "mcp__sedna__snapshot": 3,
+        "mcp__sedna__script": 2,
+        "mcp__sedna__release": 1
+      },
+      "tool_result_bytes": 2143,
+      "wall_s": 7.35,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "sedna-cli",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 7,
+      "duration_ms": 10094,
+      "duration_api_ms": 4823,
+      "cost_usd_reported": 0.043035000000000004,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 3472,
+        "cache_creation": 0,
+        "cache_read": 16000,
+        "output": 707,
+        "context_total": 19472,
+        "all": 20179
+      },
+      "tool_calls": 6,
+      "tool_calls_by_name": {
+        "mcp__sedna-cli__run": 6
+      },
+      "tool_result_bytes": 834,
+      "wall_s": 10.96,
+      "timed_out": false,
+      "exit_code": 0
+    },
+    {
+      "task": "news",
+      "browser": "egolite",
+      "trial": 5,
+      "success": true,
+      "why": "",
+      "answer": "NOVA-4726",
+      "is_error": false,
+      "subtype": "success",
+      "terminal_reason": "completed",
+      "num_turns": 8,
+      "duration_ms": 8880,
+      "duration_api_ms": 5842,
+      "cost_usd_reported": 0.087471,
+      "models": [
+        "deepseek-flash"
+      ],
+      "tokens": {
+        "input": 7838,
+        "cache_creation": 0,
+        "cache_read": 48512,
+        "output": 961,
+        "context_total": 56350,
+        "all": 57311
+      },
+      "tool_calls": 7,
+      "tool_calls_by_name": {
+        "mcp__ego-browser__run": 7
+      },
+      "tool_result_bytes": 3946,
+      "wall_s": 9.62,
+      "timed_out": false,
+      "exit_code": 0
+    }
+  ],
+  "summary": {
+    "per_task": {
+      "baseline": {
+        "sedna": {
+          "runs": 1,
+          "successes": 1,
+          "wall_s": 1.8,
+          "model_s": 0.4,
+          "turns": 1,
+          "tool_calls": 0,
+          "context_tokens": 3506,
+          "output_tokens": 4,
+          "tool_result_kb": 0.0
+        },
+        "sedna-cli": {
+          "runs": 1,
+          "successes": 1,
+          "wall_s": 1.8,
+          "model_s": 0.3,
+          "turns": 1,
+          "tool_calls": 0,
+          "context_tokens": 2212,
+          "output_tokens": 4,
+          "tool_result_kb": 0.0
+        },
+        "egolite": {
+          "runs": 1,
+          "successes": 1,
+          "wall_s": 1.7,
+          "model_s": 0.4,
+          "turns": 1,
+          "tool_calls": 0,
+          "context_tokens": 5880,
+          "output_tokens": 4,
+          "tool_result_kb": 0.0
+        }
+      },
+      "news": {
+        "sedna": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 8.1,
+          "model_s": 6.6,
+          "turns": 9,
+          "tool_calls": 8,
+          "context_tokens": 40766,
+          "output_tokens": 832,
+          "tool_result_kb": 2.7
+        },
+        "sedna-cli": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 10.5,
+          "model_s": 5.7,
+          "turns": 7,
+          "tool_calls": 6,
+          "context_tokens": 20020,
+          "output_tokens": 791,
+          "tool_result_kb": 1.3
+        },
+        "egolite": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 8.9,
+          "model_s": 5.2,
+          "turns": 6,
+          "tool_calls": 5,
+          "context_tokens": 41017,
+          "output_tokens": 718,
+          "tool_result_kb": 3.8
+        }
+      },
+      "orders": {
+        "sedna": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 9.2,
+          "model_s": 7.4,
+          "turns": 6,
+          "tool_calls": 5,
+          "context_tokens": 31471,
+          "output_tokens": 1361,
+          "tool_result_kb": 4.4
+        },
+        "sedna-cli": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 10.8,
+          "model_s": 9.1,
+          "turns": 7,
+          "tool_calls": 6,
+          "context_tokens": 31755,
+          "output_tokens": 1508,
+          "tool_result_kb": 5.1
+        },
+        "egolite": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 7.0,
+          "model_s": 5.0,
+          "turns": 4,
+          "tool_calls": 3,
+          "context_tokens": 30498,
+          "output_tokens": 775,
+          "tool_result_kb": 5.0
+        }
+      },
+      "shop": {
+        "sedna": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 11.8,
+          "model_s": 9.7,
+          "turns": 9,
+          "tool_calls": 8,
+          "context_tokens": 57517,
+          "output_tokens": 1758,
+          "tool_result_kb": 6.7
+        },
+        "sedna-cli": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 11.9,
+          "model_s": 9.8,
+          "turns": 8,
+          "tool_calls": 7,
+          "context_tokens": 37609,
+          "output_tokens": 1980,
+          "tool_result_kb": 7.2
+        },
+        "egolite": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 11.5,
+          "model_s": 8.9,
+          "turns": 7,
+          "tool_calls": 6,
+          "context_tokens": 84590,
+          "output_tokens": 1827,
+          "tool_result_kb": 9.1
+        }
+      },
+      "signup": {
+        "sedna": {
+          "runs": 5,
+          "successes": 4,
+          "wall_s": 23.9,
+          "model_s": 19.9,
+          "turns": 21,
+          "tool_calls": 20,
+          "context_tokens": 128972,
+          "output_tokens": 2778,
+          "tool_result_kb": 10.1
+        },
+        "sedna-cli": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 28.4,
+          "model_s": 20.3,
+          "turns": 16,
+          "tool_calls": 15,
+          "context_tokens": 88291,
+          "output_tokens": 3370,
+          "tool_result_kb": 8.3
+        },
+        "egolite": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 22.7,
+          "model_s": 16.1,
+          "turns": 15,
+          "tool_calls": 14,
+          "context_tokens": 133378,
+          "output_tokens": 2592,
+          "tool_result_kb": 10.9
+        }
+      },
+      "thread": {
+        "sedna": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 12.8,
+          "model_s": 11.1,
+          "turns": 9,
+          "tool_calls": 8,
+          "context_tokens": 57621,
+          "output_tokens": 1831,
+          "tool_result_kb": 6.3
+        },
+        "sedna-cli": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 16.8,
+          "model_s": 12.0,
+          "turns": 10,
+          "tool_calls": 9,
+          "context_tokens": 44723,
+          "output_tokens": 1969,
+          "tool_result_kb": 6.1
+        },
+        "egolite": {
+          "runs": 5,
+          "successes": 5,
+          "wall_s": 14.6,
+          "model_s": 9.4,
+          "turns": 7,
+          "tool_calls": 6,
+          "context_tokens": 62538,
+          "output_tokens": 2052,
+          "tool_result_kb": 6.1
+        }
+      }
+    },
+    "overall": {
+      "sedna": {
+        "runs": 25,
+        "successes": 24,
+        "success_rate": 0.96,
+        "tokens_total": 1562567,
+        "output_tokens_total": 43706,
+        "wall_s_total": 333.2,
+        "turns_total": 261,
+        "tool_calls_total": 236,
+        "tokens_per_success": 65107,
+        "wall_s_per_success": 13.9
+      },
+      "sedna-cli": {
+        "runs": 25,
+        "successes": 25,
+        "success_rate": 1.0,
+        "tokens_total": 1174979,
+        "output_tokens_total": 51076,
+        "wall_s_total": 399.2,
+        "turns_total": 236,
+        "tool_calls_total": 211,
+        "tokens_per_success": 46999,
+        "wall_s_per_success": 16.0
+      },
+      "egolite": {
+        "runs": 25,
+        "successes": 25,
+        "success_rate": 1.0,
+        "tokens_total": 1858717,
+        "output_tokens_total": 41719,
+        "wall_s_total": 359.3,
+        "turns_total": 205,
+        "tool_calls_total": 180,
+        "tokens_per_success": 74349,
+        "wall_s_per_success": 14.4
+      }
+    }
+  }
+}

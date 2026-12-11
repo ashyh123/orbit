@@ -676,18 +676,22 @@ def _wait_for_paint(mcp: McpClient) -> None:
 
 
 def check_tools_and_core(ctx: VerifyContext) -> None:
-    # Tool parity (full + --slim)
+    # Tool parity (--full, and the default Slim surface with and without --slim)
     expected = _parse_rust_tool_names()
-    actual = {t["name"] for t in ctx.mcp.list_tools() if isinstance(t, dict) and "name" in t}
+    with ctx.open_mcp(("--full",), client_name="orbit-verify-full") as full_mcp:
+        actual = {t["name"] for t in full_mcp.list_tools() if isinstance(t, dict) and "name" in t}
     if actual != expected:
         raise CheckFailed(f"MCP tools/list mismatch: missing={sorted(expected - actual)} extra={sorted(actual - expected)}")
+    default_names = {t["name"] for t in ctx.mcp.list_tools() if isinstance(t, dict) and "name" in t}
 
     with ctx.open_mcp(("--slim",), client_name="orbit-verify-slim") as slim_mcp:
         slim_tools = slim_mcp.list_tools()
         slim_names = {t["name"] for t in slim_tools if isinstance(t, dict) and "name" in t}
         expected_slim = {"script", "open", "snapshot", "read", "hand_off", "wait_for_control", "release"}
-        if slim_names != expected_slim:
-            raise CheckFailed(f"MCP --slim tools/list mismatch: got {sorted(slim_names)}")
+        if slim_names != expected_slim or default_names != expected_slim:
+            raise CheckFailed(
+                f"MCP Slim tools/list mismatch: --slim {sorted(slim_names)}, default {sorted(default_names)}"
+            )
         slim_bytes = len(json.dumps({"tools": slim_tools}).encode("utf-8"))
         if slim_bytes >= 15000:
             raise CheckFailed(f"MCP --slim tools/list payload too large: {slim_bytes}B")
@@ -2681,6 +2685,211 @@ def check_agent_security_policy(ctx: VerifyContext) -> None:
 
 VerifyCheckFn = Callable[[VerifyContext], None]
 
+# ---------------------------------------------------------------------------
+# agent-form-fill: page.fill by label, through the MCP `script` tool
+# ---------------------------------------------------------------------------
+
+
+def check_agent_form_fill(ctx: VerifyContext) -> None:
+    url = ctx.srv.url("/form-labels")
+    code = f"""
+const p = await orbit.open({json.dumps(url)}, {{ new_tab: true }});
+try {{
+  const fields = {{
+    "Username": "ada", "Name": "Ada L", "Email address": "ada@example.test", "Phone number": "912 345",
+    "Referral code": "ADA1", "Country": "Portugal", "Plan": "Pro", "I agree": true, "Nickname": "lovelace",
+  }};
+  const first = await p.fill(fields, {{ submit: "Save profile" }});
+  await p.click('tab "More"');
+  const second = await p.fill({{ "Nickname": "lovelace" }}, {{ submit: "Save profile" }});
+  const third = await p.fill({{ "Phone number": "+351 912 345" }}, {{ submit: "Save profile" }});
+  const page = await p.evaluate(() => ({{
+    mirror: document.getElementById("mirror").textContent,
+    ok: document.getElementById("ok").textContent,
+    marks: document.querySelectorAll("[data-orbit-fill]").length,
+  }}));
+  return {{ first, second, third, page }};
+}} finally {{
+  await p.close().catch(() => null);
+}}
+"""
+    out = json.loads(ctx.ok("script", {"code": code}, "page.fill by label", metric="form_fill_by_label", timeout=60.0))
+    first, second, third, page = out["first"], out["second"], out["third"], out["page"]
+
+    # 1. Every field is found by its label, the one on the Extras tab after
+    # opening it; the one no tab is tied to is named, and nothing is submitted.
+    want_filled = ["Username", "Name", "Email address", "Phone number", "Referral code", "Country", "Plan", "I agree"]
+    if first.get("filled") != want_filled:
+        raise CheckFailed(f"fill by label filled {first.get('filled')!r}, want {want_filled!r}")
+    missing = first.get("not_filled") or []
+    if [m.get("field") for m in missing] != ["Nickname"] or "not visible" not in missing[0].get("why", ""):
+        raise CheckFailed(f"hidden field not reported as not visible: {missing!r}")
+    if first.get("submitted") is not False or "Did not submit" not in first.get("text", ""):
+        raise CheckFailed(f"fill submitted with a field left out: {first!r}")
+    if "steps" in first:
+        raise CheckFailed("fill kept each step's reply although every step worked")
+
+    # 2. After revealing the field (by a snapshot line), submit; the page's validation error comes back.
+    if second.get("submitted") is not True or not any("Phone must start with +" in e for e in second.get("errors") or []):
+        raise CheckFailed(f"validation error not reported after submit: {second!r}")
+
+    # 3. Fixing the phone, on the Main tab Extras hid, saves the whole form,
+    # with real input events behind it.
+    if third.get("errors"):
+        raise CheckFailed(f"errors after a valid submit: {third.get('errors')!r}")
+    saved = page.get("ok", "")
+    if not saved.startswith("Saved "):
+        raise CheckFailed(f"form not saved: {page!r}")
+    data = json.loads(saved[len("Saved "):])
+    want = {
+        "username": "ada", "full_name": "Ada L", "email": "ada@example.test", "phone": "+351 912 345",
+        "country": "pt", "plan": "pro", "terms": "on", "referral": "ADA1", "nickname": "lovelace",
+    }
+    if data != want:
+        raise CheckFailed(f"saved form {data!r}, want {want!r}")
+    if not any("Saved" in s for s in third.get("status") or []):
+        raise CheckFailed(f"status message not reported: {third!r}")
+    if page.get("mirror") != "mirror:Ada L":
+        raise CheckFailed(f"input events did not fire: {page!r}")
+    if page.get("marks") != 0:
+        raise CheckFailed(f"fill left {page.get('marks')} data-orbit-fill marks in the page")
+
+
+# ---------------------------------------------------------------------------
+# agent-playwright-aliases: the Playwright names models reach for work
+# ---------------------------------------------------------------------------
+
+
+def check_agent_playwright_aliases(ctx: VerifyContext) -> None:
+    url = ctx.srv.url("/form-labels")
+    code = f"""
+const p = await orbit.open({json.dumps(url)}, {{ new_tab: true }});
+try {{
+  await p.getByLabel("Username").fill("grace");
+  await p.locator("input[name=full_name]").fill("Grace H");
+  await p.getByPlaceholder("Phone number").fill("+1 555 0100");
+  await p.getByLabel("Email address").fill("grace@example.test");
+  await p.selectOption('combobox "Country"', "Spain");
+  await p.check("css:input[name=terms]");
+  await p.check("css:input[name=terms]");
+  await p.getByRole("tab", {{ name: "Extras" }}).click();
+  await p.getByLabel("Referral code").fill("GH");
+  const extrasShown = await p.isVisible("#extras");
+  await p.getByRole("tab", {{ name: "Main" }}).click();
+  await p.locator("input[name=plan]").nth(1).click();
+  await p.getByText("Save profile", {{ exact: true }}).click();
+  await p.getByRole("status").waitFor({{ timeout: 5000 }});
+  return {{
+    extrasShown,
+    tabs: await p.getByRole("tab").count(),
+    tabNames: await p.locator("[role=tablist]").locator("button").allTextContents(),
+    status: await p.textContent("#ok"),
+    name: await p.inputValue("input[name=full_name]"),
+    terms: await p.locator("input[name=terms]").isChecked(),
+    plan: await p.getAttribute("input[name=plan]:checked", "value"),
+    hasForm: (await p.content()).includes('id="f"'),
+  }};
+}} finally {{
+  await p.close().catch(() => null);
+}}
+"""
+    out = json.loads(ctx.ok("script", {"code": code}, "Playwright-style calls", timeout=60.0))
+    want = {
+        "extrasShown": True,
+        "tabs": 3,
+        "tabNames": ["Main", "Extras", "More"],
+        "name": "Grace H",
+        "terms": True,
+        "plan": "pro",
+        "hasForm": True,
+    }
+    got = {k: out.get(k) for k in want}
+    if got != want:
+        raise CheckFailed(f"Playwright-style calls answered {got!r}, want {want!r}")
+    status = out.get("status") or ""
+    if not status.startswith("Saved "):
+        raise CheckFailed(f"form not saved through Playwright-style calls: {out!r}")
+    data = json.loads(status[len("Saved "):])
+    if (data.get("username"), data.get("country"), data.get("referral"), data.get("terms")) != ("grace", "es", "GH", "on"):
+        raise CheckFailed(f"saved {data!r}")
+
+
+# ---------------------------------------------------------------------------
+# agent-page-reading: link addresses, late content, Response-like fetch
+# ---------------------------------------------------------------------------
+
+
+def check_agent_page_reading(ctx: VerifyContext) -> None:
+    code = f"""
+const p = await orbit.open({json.dumps(ctx.srv.url("/page2"))}, {{ new_tab: true }});
+try {{
+  const snap = await p.snapshot();
+  await p.goto({json.dumps(ctx.srv.url("/late-price"))});
+  const text = await p.read();
+  const r = await p.fetch({json.dumps(ctx.srv.url("/api/items?page=1"))});
+  const body = await r.json();
+  const raw = await r.text();
+  const asString = r.text.slice(0, 1) + `${{r.text}}`.slice(0, 1) + r.text.length;
+  return {{ snap, text, items: Array.isArray(body.items) ? body.items.length : -1, raw: raw.slice(0, 1), summary: typeof r.summary, asString, rawLen: raw.length }};
+}} finally {{
+  await p.close().catch(() => null);
+}}
+"""
+    out = json.loads(ctx.ok("script", {"code": code}, "page reading", timeout=60.0))
+    if "url=/basic" not in out.get("snap", ""):
+        raise CheckFailed(f"snapshot does not show where the link goes: {out.get('snap')!r}")
+    text = out.get("text", "")
+    if "Price: $42.50" not in text or "Loading price" in text:
+        raise CheckFailed(f"read() answered before the page filled in: {text!r}")
+    if out.get("asString") != "{{" + str(out.get("rawLen")):
+        raise CheckFailed(f"r.text does not also read as the body string: {out!r}")
+    if out.get("items", -1) <= 0 or out.get("raw") != "{" or out.get("summary") != "string":
+        raise CheckFailed(f"fetch reply is not Response-like: {out!r}")
+
+
+# ---------------------------------------------------------------------------
+# agent-open-reuse: `open` answers with the tab already at an address
+# ---------------------------------------------------------------------------
+
+
+def check_agent_open_reuse(ctx: VerifyContext) -> None:
+    url = ctx.srv.url(f"/page2?reuse={os.getpid()}")
+    opened: list[str] = []
+    try:
+        res, _, _ = ctx.mcp.call_tool("open", {"url": url})
+        first = parse_tab_id(require_ok(res, "open"))
+        opened.append(first)
+
+        res, _, _ = ctx.mcp.call_tool("open", {"url": url, "then_read": True})
+        text = require_ok(res, "open the same address")
+        again = parse_tab_id(text)
+        if again != first or "Already open" not in text:
+            raise CheckFailed(f"second open made {again} instead of answering with {first}: {text!r}")
+        if "You reached Page 2." not in text:
+            raise CheckFailed(f"then_read did not attach the page's text: {text!r}")
+        if "To click or type in:" not in text or "url=/basic" not in text:
+            raise CheckFailed(f"then_read did not list what can be acted on: {text!r}")
+
+        res, _, _ = ctx.mcp.call_tool("open", {"url": url, "new_tab": True})
+        dup = parse_tab_id(require_ok(res, "open with new_tab"))
+        opened.append(dup)
+        if dup == first:
+            raise CheckFailed("new_tab: true answered with the existing tab")
+
+        res, _, _ = ctx.mcp.call_tool("open", {"url": url + "&other=1"})
+        other = parse_tab_id(require_ok(res, "open another address"))
+        opened.append(other)
+        if other in (first, dup):
+            raise CheckFailed("a different address reused a tab")
+
+        found = ctx.ok("script", {"code": f"return (await orbit.open({json.dumps(url)})).id;"}, "script open reuses")
+        if found.strip().strip('"') not in (first, dup):
+            raise CheckFailed(f"orbit.open in a script opened {found} instead of reusing {first}")
+    finally:
+        for tab in opened:
+            _close_tab_quietly(ctx.mcp, tab)
+
+
 CHECKS: list[tuple[str, VerifyCheckFn]] = [
     ("tools-and-core", check_tools_and_core),
     ("osr-screenshot", check_osr_screenshot),
@@ -2694,6 +2903,10 @@ CHECKS: list[tuple[str, VerifyCheckFn]] = [
     ("agent-push-wait-and-fastpath", check_agent_push_wait_and_fastpath),
     ("agent-phase-b-turbo-skills-webmcp", check_agent_phase_b_turbo_skills_webmcp),
     ("agent-security-policy", check_agent_security_policy),
+    ("agent-form-fill", check_agent_form_fill),
+    ("agent-playwright-aliases", check_agent_playwright_aliases),
+    ("agent-page-reading", check_agent_page_reading),
+    ("agent-open-reuse", check_agent_open_reuse),
 ]
 
 LEAK_CHECKS: list[tuple[str, VerifyCheckFn]] = [

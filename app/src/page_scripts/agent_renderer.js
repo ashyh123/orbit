@@ -1488,6 +1488,7 @@
                   disabled: computeDisabled(el, tag),
                   required: computeRequired(el, tag),
                   interactive: isInteractive,
+                  url: role === 'link' ? linkUrl(el) : null,
                 };
               }
             }
@@ -2289,6 +2290,17 @@
     ) {
       ctx.roleCiSubstrMatches[ctx.roleCiSubstrMatches.length] = entry;
     }
+  }
+
+  // A link's address as the page wrote it (short, relative kept), so the
+  // agent can open it without reading the DOM; none for script or # links.
+  function linkUrl(el) {
+    if (!hasAttr(el, 'href')) return null;
+    const raw = call(strTrim, getAttr(el, 'href') || '');
+    if (raw.length === 0 || raw.length > 200) return null;
+    const low = lower(raw);
+    if (call(strStartsWith, low, 'javascript:') || call(strStartsWith, raw, '#')) return null;
+    return raw;
   }
 
   function matchHrefElement(el, tag, offsetX, offsetY, ctx) {

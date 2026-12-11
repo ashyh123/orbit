@@ -268,7 +268,7 @@ pub fn setup_clients(
 }
 
 /// Configures `clients` under `home` with the requested [`McpMode`]
-/// (`["mcp"]`, `["mcp", "--slim"]`, or `["mcp", "--micro"]`).
+/// (`["mcp", "--full"]`, `["mcp", "--slim"]`, or `["mcp", "--micro"]`).
 pub fn setup_clients_with_mode(
     home: &Path,
     clients: &[McpClient],
@@ -434,7 +434,7 @@ pub(crate) fn write_with_backup(
 
 fn mcp_args(mode: McpMode) -> &'static [&'static str] {
     match mode {
-        McpMode::Full => &["mcp"],
+        McpMode::Full => &["mcp", "--full"],
         McpMode::Slim => &["mcp", "--slim"],
         McpMode::Micro => &["mcp", "--micro"],
     }
@@ -736,7 +736,10 @@ mod tests {
             assert_eq!(full[0].action, "updated");
             let parsed_full: Value =
                 serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
-            assert_eq!(parsed_full["mcpServers"]["sedna"]["args"], json!(["mcp"]));
+            assert_eq!(
+                parsed_full["mcpServers"]["sedna"]["args"],
+                json!(["mcp", "--full"])
+            );
 
             // --micro switches to 1-tool Code Mode args.
             let micro =

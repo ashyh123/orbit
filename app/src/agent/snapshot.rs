@@ -219,6 +219,8 @@ pub struct RendererNode {
     pub required: bool,
     #[serde(deserialize_with = "null_as_default")]
     pub interactive: bool,
+    /// A link's address as the page wrote it.
+    pub url: Option<String>,
 }
 
 /// Geometry of a visible `<iframe>` element reported by the main frame extractor.
@@ -728,6 +730,9 @@ pub fn build_from_renderer_with_options(
             }
             if node.required {
                 attributes.push("required".to_string());
+            }
+            if let Some(url) = node.url.as_deref().filter(|u| !u.is_empty()) {
+                attributes.push(format!("url={}", clean_with_limit(url, max_name)));
             }
             let value_suffix = if HAS_VALUE.contains(&node.role.as_str()) {
                 if node.hidden {
@@ -1986,6 +1991,29 @@ mod tests {
         assert_eq!(snap.refs.len(), 4);
         assert_eq!(snap.refs[0].renderer_ref, Some(("main-1".to_string(), 2)));
         assert_eq!(snap.refs[0].frame_offset, (0.0, 0.0));
+    }
+
+    #[test]
+    fn build_from_renderer_shows_where_a_link_goes() {
+        let raw = json!({
+            "ok": true,
+            "nodes": [
+                { "id": 1, "role": "link", "name": "Parcelia", "url": "/t/vendor/1", "interactive": true },
+                { "id": 2, "role": "link", "name": "Menu", "url": null, "interactive": true }
+            ],
+            "iframes": []
+        });
+        let frames = vec![RendererFrameInput {
+            frame_id: "main-1".to_string(),
+            is_main: true,
+            url: "https://example.com/".to_string(),
+            data: RendererExtract::from_value(&raw),
+        }];
+        let (snap, _) = build_from_renderer(&frames, false, None, 1);
+        assert_eq!(
+            snap.text,
+            "- link \"Parcelia\" [url=/t/vendor/1, ref=e1]\n- link \"Menu\" [ref=e2]\n"
+        );
     }
 
     #[test]
