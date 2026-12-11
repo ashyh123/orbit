@@ -336,7 +336,7 @@ pub fn space_backdrop(_theme: &SpaceTheme, _size: gpui::Size<gpui::Pixels>) -> D
         .top_0()
         .left_0()
         .size_full()
-        .bg(rgba(canvas_bg()))
+        .bg(rgba(rail_bg()))
 }
 
 /// How strong the grain is when it only breaks up the bands of a gradient.
@@ -597,6 +597,33 @@ pub fn page_card_shadow() -> Vec<BoxShadow> {
         BoxShadow::new(px(0.), px(down), rgba(colors().shadow).into()).blur_radius(px(blur)),
         BoxShadow::new(px(0.), px(1.), rgba(0x0000003d).into()).blur_radius(px(3.)),
     ]
+}
+
+/// Subtle rim border for the inset main browser island.
+pub fn main_island_border() -> u32 {
+    if is_dark() {
+        0xffffff12
+    } else {
+        0x00000014
+    }
+}
+
+/// Soft ambient elevation + top specular edge highlight for the inset main
+/// browser island.
+pub fn main_island_shadow() -> Vec<BoxShadow> {
+    if is_dark() {
+        vec![
+            edge_highlight(),
+            BoxShadow::new(px(0.), px(4.), rgba(0x00000052).into()).blur_radius(px(14.)),
+            BoxShadow::new(px(0.), px(1.), rgba(0x00000038).into()).blur_radius(px(3.)),
+        ]
+    } else {
+        vec![
+            edge_highlight(),
+            BoxShadow::new(px(0.), px(6.), rgba(0x0f172a14).into()).blur_radius(px(20.)),
+            BoxShadow::new(px(0.), px(1.), rgba(0x0f172a0a).into()).blur_radius(px(4.)),
+        ]
+    }
 }
 
 /// The shadow under a card that floats over the page in the space's own

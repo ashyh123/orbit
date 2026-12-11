@@ -2471,13 +2471,16 @@ impl BrowserWindow {
             Some(webview) => {
                 webview.read(cx).set_overlay(overlay);
                 webview.read(cx).set_overlay_spots(spots.to_vec());
-                if webview.read(cx).corner_radius() != px(radius) {
+                if webview.read(cx).corner_radius() != px(radius)
+                    || webview.read(cx).bottom_corners_only()
+                {
                     webview.update(cx, |webview, cx| {
-                        webview.set_corner_radius(px(radius));
+                        webview.set_rounded_corners(px(radius), false);
                         cx.notify();
                     });
                 }
-                self.render_page(webview, radius, cx).into_any_element()
+                self.render_page(webview, radius, false, false, cx)
+                    .into_any_element()
             }
             None => div()
                 .size_full()
@@ -2634,13 +2637,16 @@ impl BrowserWindow {
         webview.read(cx).set_overlay(overlay);
         // What reaches over the pages reaches over this half too.
         webview.read(cx).set_overlay_spots(spots);
-        if webview.read(cx).corner_radius() != px(radius) {
+        if webview.read(cx).corner_radius() != px(radius) || webview.read(cx).bottom_corners_only()
+        {
             webview.update(cx, |webview, cx| {
-                webview.set_corner_radius(px(radius));
+                webview.set_rounded_corners(px(radius), false);
                 cx.notify();
             });
         }
-        let other = self.render_page(webview, radius, cx).into_any_element();
+        let other = self
+            .render_page(webview, radius, false, false, cx)
+            .into_any_element();
         let active_framed = self.render_pane_frame(active, page, radius, cx);
         let other_framed = self.render_pane_frame(partner, other, radius, cx);
         // Each has its share of what the gap leaves.
