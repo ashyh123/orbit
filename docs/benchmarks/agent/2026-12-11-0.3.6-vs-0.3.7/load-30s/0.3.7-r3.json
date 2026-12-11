@@ -1,0 +1,120 @@
+{
+  "meta": {
+    "schema": "orbit-agent-bench/1",
+    "timestamp": "2026-12-10T17:26:59+00:00",
+    "git_sha": "9487609",
+    "git_dirty": false,
+    "bundle": "/private/tmp/claude-501/s/447204667718/scratchpad/bundles/0.3.7/Sedna.app",
+    "build_profile": "dev",
+    "cli_version": "sedna 0.3.7",
+    "os": "Darwin 27.0.1",
+    "arch": "arm64",
+    "cpu": "Apple M5",
+    "cpu_count": 10,
+    "load_avg_1m": 4.09,
+    "rounds": 3,
+    "runs": 10,
+    "warmup": 2,
+    "seed": 1,
+    "power": "ac",
+    "low_power_mode": false
+  },
+  "warnings": [
+    "dev-profile bundle: fine for A/B within one profile, not for published numbers"
+  ],
+  "metrics": {},
+  "errors": {},
+  "load": {
+    "unit": "snapshot -> type -> click on /basic",
+    "seconds": 30.0,
+    "levels": {
+      "1": {
+        "agents": 1,
+        "units": 1391,
+        "throughput_units_per_s": 46.37,
+        "scaling_efficiency": 1.0,
+        "unit": {
+          "runs": 1391,
+          "p50_ms": 22.57,
+          "p95_ms": 40.7,
+          "min_ms": 1.71,
+          "max_ms": 71.64,
+          "p90_ms": 32.4,
+          "mean_ms": 21.57,
+          "mad_ms": 3.18,
+          "ci95_p50_ms": [
+            22.24,
+            22.95
+          ],
+          "p99_ms": 49.23
+        },
+        "call_p50_ms": 0.97,
+        "call_p99_ms": 35.1,
+        "errors": 0,
+        "all_workers_proved": true,
+        "rss_mb_before": 744.56,
+        "rss_mb_after": 1084.8
+      },
+      "4": {
+        "agents": 4,
+        "units": 15441,
+        "throughput_units_per_s": 514.7,
+        "scaling_efficiency": 2.775,
+        "unit": {
+          "runs": 15441,
+          "p50_ms": 4.77,
+          "p95_ms": 25.57,
+          "min_ms": 1.65,
+          "max_ms": 77.12,
+          "p90_ms": 22.15,
+          "mean_ms": 7.77,
+          "mad_ms": 1.74,
+          "ci95_p50_ms": [
+            4.71,
+            4.83
+          ],
+          "p99_ms": 34.02
+        },
+        "call_p50_ms": 1.23,
+        "call_p99_ms": 22.48,
+        "errors": 0,
+        "all_workers_proved": true,
+        "rss_mb_before": 1088.5,
+        "rss_mb_after": 1072.06
+      },
+      "8": {
+        "agents": 8,
+        "units": 15244,
+        "throughput_units_per_s": 508.13,
+        "scaling_efficiency": 1.37,
+        "unit": {
+          "runs": 15244,
+          "p50_ms": 13.76,
+          "p95_ms": 31.37,
+          "min_ms": 3.53,
+          "max_ms": 86.57,
+          "p90_ms": 25.93,
+          "mean_ms": 15.74,
+          "mad_ms": 3.79,
+          "ci95_p50_ms": [
+            13.66,
+            13.86
+          ],
+          "p99_ms": 42.66
+        },
+        "call_p50_ms": 3.96,
+        "call_p99_ms": 22.34,
+        "errors": 0,
+        "all_workers_proved": true,
+        "rss_mb_before": 1067.97,
+        "rss_mb_after": 1544.17
+      }
+    }
+  },
+  "resources": {
+    "rss_mb_start": 531.05,
+    "rss_mb_after_scenarios": 714.53,
+    "rss_mb_end": 1096.61,
+    "proc_count_end": 7
+  }
+}

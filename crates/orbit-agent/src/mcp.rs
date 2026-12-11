@@ -32,6 +32,12 @@ use crate::{
     tools::{self, INSTRUCTIONS, TOOLS},
 };
 
+/// Added to the instructions in Slim mode, where each tool call is a turn the agent pays for again.
+const SLIM_NOTE: &str = "\
+- Slim MCP mode is active. Do multi-step work in one `script` call: open the page, act, wait and read what you need there, and end the same script with `orbit.release()`, instead of a call each for `open`, `snapshot`, `read` and `release`. Use the separate tools only to look at a page you do not know yet: `open` with then_snapshot or then_read answers with the page in the same call.
+- Fill a whole form in one call: `await page.fill({ \"Email\": \"a@b.c\", \"Country\": \"Portugal\", \"Newsletter\": \"Weekly\" }, { submit: \"Create account\" })`. Put every field in it, those on other tabs or steps too: it opens them. It answers with what it filled, what it could not find, and the error or status the page showed after submitting. When the page confirms, you are done: no need to check further.
+- Native browser controls: `orbit.space`, `orbit.split`, `orbit.pins`, `orbit.history`, `orbit.extensions`, `orbit.downloads`.";
+
 /// The MCP versions this server speaks, newest first. A client asking for
 /// another is answered with the newest, as the specification says.
 pub const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -331,9 +337,7 @@ impl<W: Write + Send + 'static> Server<W> {
             });
         }
         let instructions = if self.mode == McpMode::Slim {
-            format!(
-                "{INSTRUCTIONS}\n\n- Slim MCP mode is active: use `script` for multi-step flows and native browser controls (`orbit.space`, `orbit.split`, `orbit.pins`, `orbit.history`, `orbit.extensions`, `orbit.downloads`)."
-            )
+            format!("{INSTRUCTIONS}\n\n{SLIM_NOTE}")
         } else {
             INSTRUCTIONS.to_string()
         };

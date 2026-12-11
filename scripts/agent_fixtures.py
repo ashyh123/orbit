@@ -136,6 +136,73 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/late-price":
+            # A price filled in by script after the page has loaded.
+            body = _html_page(
+                "Orbit Late Price",
+                """
+                <h1>Late price</h1><p id="p">Loading price…</p>
+                <script>setTimeout(() => { document.getElementById("p").textContent = "Price: $42.50"; }, 900);</script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/form-labels":
+            # page.fill by label: wrapping <label>, for=, aria-label, placeholder,
+            # "Name" next to "Username", a select, a radio group, a checkbox, a
+            # field on a hidden tab, input events, and a validation error.
+            body = _html_page(
+                "Orbit Label Form",
+                """
+                <div role="tablist">
+                  <button type="button" role="tab" id="tab-main" aria-controls="main">Main</button>
+                  <button type="button" role="tab" id="tab-extras" aria-controls="extras">Extras</button>
+                  <button type="button" role="tab" id="tab-more">More</button>
+                </div>
+                <p id="err" role="alert"></p>
+                <p id="ok" role="status"></p>
+                <form id="f" onsubmit="return false">
+                  <fieldset id="main">
+                    <label>Username <input name="username" autocomplete="off"></label>
+                    <label for="nm">Name</label><input id="nm" name="full_name">
+                    <input aria-label="Email address" name="email" type="email">
+                    <input placeholder="Phone number" name="phone">
+                    <label>Country <select name="country"><option value="">Choose</option>
+                      <option value="pt">Portugal</option><option value="es">Spain</option></select></label>
+                    Plan:
+                    <label><input type="radio" name="plan" value="free"> Free</label>
+                    <label><input type="radio" name="plan" value="pro"> Pro</label>
+                    <label><input type="checkbox" name="terms"> I agree</label>
+                    <span id="mirror"></span>
+                  </fieldset>
+                  <fieldset id="extras" hidden><legend>Extras</legend>
+                    <label>Referral code <input name="referral"></label></fieldset>
+                  <fieldset id="more" hidden><label>Nickname <input name="nickname"></label></fieldset>
+                  <button type="button" id="save">Save profile</button>
+                </form>
+                <script>
+                  document.getElementById("nm").addEventListener("input", (e) => {
+                    document.getElementById("mirror").textContent = "mirror:" + e.target.value;
+                  });
+                  document.getElementById("tab-more").onclick = () => { document.getElementById("more").hidden = false; };
+                  const show = (id) => ["main", "extras"].forEach((p) => { document.getElementById(p).hidden = p !== id; });
+                  document.getElementById("tab-main").onclick = () => show("main");
+                  document.getElementById("tab-extras").onclick = () => show("extras");
+                  document.getElementById("save").onclick = () => {
+                    const d = Object.fromEntries(new FormData(document.getElementById("f")));
+                    const err = document.getElementById("err"), ok = document.getElementById("ok");
+                    if (!String(d.phone || "").startsWith("+")) {
+                      err.textContent = "Phone must start with +"; ok.textContent = ""; return;
+                    }
+                    err.textContent = ""; ok.textContent = "Saved " + JSON.stringify(d);
+                  };
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
         if path == "/page2":
             body = _html_page(
                 "Orbit Page 2",

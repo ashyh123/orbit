@@ -17,8 +17,12 @@ pub use runtime::SessionManager;
 /// High-level Orbit JavaScript SDK loaded once per QuickJS context.
 pub const SDK_JS: &str = include_str!("sdk.js");
 
-/// TypeScript declaration surface for the Orbit JavaScript SDK.
-pub const SDK_DTS: &str = include_str!("sdk.d.ts");
+/// The whole TypeScript declaration surface of the Orbit JavaScript SDK, for
+/// `orbit.help()`: the core the `script` tool carries, then the rest.
+pub const SDK_DTS: &str = concat!(include_str!("sdk.d.ts"), include_str!("sdk-more.d.ts"));
+
+/// The less common part of [`SDK_DTS`], for `orbit.help("more")`.
+pub const SDK_DTS_MORE: &str = include_str!("sdk-more.d.ts");
 
 /// Default script execution timeout in milliseconds (60 seconds).
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
@@ -141,6 +145,9 @@ pub struct ScriptOutput {
     pub image: Option<Value>,
     pub logs: Vec<String>,
     pub duration_ms: u64,
+    /// The run opened a tab and did not `release`: without a session, its
+    /// Space and Page handles end with the run.
+    pub left_tabs_open: bool,
 }
 
 impl ScriptOutput {
@@ -236,6 +243,7 @@ mod tests {
             image: Some(extracted),
             logs: vec![],
             duration_ms: 12,
+            left_tabs_open: false,
         };
         let tool_val = out.to_tool_value();
         assert!(tool_val.get("text").is_none());
@@ -264,6 +272,7 @@ mod tests {
             image: Some(extracted),
             logs: vec!["captured".to_string()],
             duration_ms: 5,
+            left_tabs_open: false,
         };
         let tool_val = out.to_tool_value();
         assert_eq!(

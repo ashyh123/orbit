@@ -143,6 +143,7 @@ pub fn run_in_session(
             image,
             logs,
             duration_ms,
+            left_tabs_open: false,
         })
     } else {
         let err_code = reply

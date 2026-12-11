@@ -184,6 +184,7 @@ fn handle_skill_inner(op: &str, args_json: &str) -> Result<Value, String> {
 const HELP_TOPICS_INDEX: &str = "\
 Orbit Script SDK Topics:
   all       Full TypeScript SDK declaration (default)
+  more      The less common API the `script` tool description leaves out
   orbit     Top-level orbit.* namespace
   page      Page class methods
   nav       open, tabs, page, goto, back, forward, reload, close
@@ -204,6 +205,7 @@ pub fn handle_help(topic: &str) -> String {
     match lower.as_str() {
         "" | "all" | "full" | "sdk" => super::SDK_DTS.to_string(),
         "topics" | "index" | "list" => HELP_TOPICS_INDEX.to_string(),
+        "more" | "rest" | "extra" => super::SDK_DTS_MORE.to_string(),
         "orbit" => extract_dts_block("declare const orbit: {", "};"),
         "page" => extract_dts_block("declare class Page {", "}"),
         "fs" | "files" => extract_dts_block("declare const fs: {", "};"),
@@ -313,6 +315,8 @@ pub fn handle_help(topic: &str) -> String {
     }
 }
 
+/// Every block that opens with `start_prefix` (the core declaration and its
+/// continuation in the rest), each up to its `end_line`.
 fn extract_dts_block(start_prefix: &str, end_line: &str) -> String {
     let mut out = Vec::new();
     let mut in_block = false;
@@ -325,7 +329,7 @@ fn extract_dts_block(start_prefix: &str, end_line: &str) -> String {
         } else {
             out.push(line);
             if line.trim() == end_line {
-                break;
+                in_block = false;
             }
         }
     }
@@ -522,6 +526,11 @@ mod tests {
 
         assert!(handle_help("orbit").contains("declare const orbit:"));
         assert!(handle_help("page").contains("declare class Page"));
+        // A topic block takes its continuation from the less common part too.
+        assert!(handle_help("page").contains("mouseWheel("));
+        assert!(handle_help("orbit").contains("extensions("));
+        assert_eq!(handle_help("more"), super::super::SDK_DTS_MORE);
+        assert!(!super::super::SDK_DTS_MORE.contains("fill(fields"));
         assert!(handle_help("nav").contains("goto(url: string)"));
         assert!(handle_help("navigation").contains("open(url: string"));
         assert!(handle_help("input").contains("click("));

@@ -261,7 +261,7 @@ struct RunArgs {
         conflicts_with = "file"
     )]
     eval: Option<String>,
-    /// Persist top-level variables and Page handles across runs
+    /// Persist top-level variables and Page handles across runs (default: $SEDNA_SESSION)
     #[arg(long, value_name = "ID")]
     session: Option<String>,
     /// Reset the named session before running
@@ -379,12 +379,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve MCP on stdin and stdout
+    /// Serve MCP on stdin and stdout (7 Script-First tools; --full for all, --micro for `script` alone)
     Mcp {
-        #[arg(long, conflicts_with = "micro")]
+        /// The default; kept so configurations written as `mcp --slim` still work
+        #[arg(long, hide = true, conflicts_with_all = ["micro", "full"])]
         slim: bool,
-        #[arg(long, conflicts_with = "slim")]
+        /// Expose only the `script` tool
+        #[arg(long, conflicts_with_all = ["slim", "full"])]
         micro: bool,
+        /// Expose every tool
+        #[arg(long, conflicts_with_all = ["slim", "micro"])]
+        full: bool,
     },
     /// Run a JavaScript workflow in Sedna's embedded QuickJS-NG runtime
     Run(RunArgs),
@@ -447,12 +452,12 @@ fn main() -> ExitCode {
         }
     };
     match cli.command {
-        Command::Mcp { slim, micro } => serve(if micro {
+        Command::Mcp { micro, full, .. } => serve(if micro {
             mcp::McpMode::Micro
-        } else if slim {
-            mcp::McpMode::Slim
-        } else {
+        } else if full {
             mcp::McpMode::Full
+        } else {
+            mcp::McpMode::Slim
         }),
         Command::Run(args) => run_script_cli(args),
         Command::Session(args) => run_session_cli(args),
@@ -725,6 +730,7 @@ fn exec_script_request(
         timeout_ms: timeout_ms.clamp(100, MAX_TIMEOUT_MS),
         cancel: None,
     };
+    let stateless = session.is_none();
     let outcome = match session {
         Some(id) => session_host::run_in_session(&socket, &id, req),
         None => Client::connect(&socket, subcmd, env!("CARGO_PKG_VERSION"))
@@ -746,6 +752,9 @@ fn exec_script_request(
                     }
                 }
             }
+            for note in run_notes(&out, stateless) {
+                eprintln!("{subcmd}: {note}");
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -753,6 +762,35 @@ fn exec_script_request(
             ExitCode::FAILURE
         }
     }
+}
+
+/// What an agent running scripts one call at a time would otherwise find out a call later.
+#[cfg(feature = "script")]
+fn run_notes(out: &ScriptOutput, stateless: bool) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    if out.value.is_null() && out.logs.is_empty() && out.image.is_none() {
+        notes.push(
+            "the script returned nothing and logged nothing. End it with the expression you want back, or console.log it.",
+        );
+    }
+    if stateless && out.left_tabs_open {
+        notes.push(
+            "this run had no --session, so its Page handles and variables are gone and the tabs it opened close with it. \
+             Pass --session <id> (or set SEDNA_SESSION) to keep them for the next run, or call orbit.release() when done.",
+        );
+    }
+    notes
+}
+
+/// `--session`, else `SEDNA_SESSION`, so an agent can set its session once for every run.
+#[cfg(feature = "script")]
+fn session_or_env(session: Option<String>) -> Option<String> {
+    session.or_else(|| {
+        std::env::var("SEDNA_SESSION")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+    })
 }
 
 #[cfg(feature = "script")]
@@ -780,7 +818,14 @@ fn run_script_cli(args: RunArgs) -> ExitCode {
             buf
         }
     };
-    exec_script_request("sedna run", code, session, reset, timeout_ms, json)
+    exec_script_request(
+        "sedna run",
+        code,
+        session_or_env(session),
+        reset,
+        timeout_ms,
+        json,
+    )
 }
 
 #[cfg(not(feature = "script"))]
@@ -2068,12 +2113,35 @@ mod tests {
 
     #[cfg(feature = "script")]
     #[test]
+    fn run_notes_flag_silent_runs_and_tabs_lost_without_a_session() {
+        let out = |value: Value, logs: Vec<String>, left_tabs_open: bool| ScriptOutput {
+            value,
+            image: None,
+            logs,
+            duration_ms: 1,
+            left_tabs_open,
+        };
+        let silent = run_notes(&out(Value::Null, vec![], false), false);
+        assert_eq!(silent.len(), 1);
+        assert!(silent[0].contains("returned nothing"));
+        assert!(run_notes(&out(json!(2), vec![], false), true).is_empty());
+        assert!(run_notes(&out(Value::Null, vec!["hi".into()], false), true).is_empty());
+
+        let lost = run_notes(&out(json!("t1"), vec![], true), true);
+        assert_eq!(lost.len(), 1);
+        assert!(lost[0].contains("--session"));
+        assert!(run_notes(&out(json!("t1"), vec![], true), false).is_empty());
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
     fn format_run_output_preserves_extracted_image() {
         let out = ScriptOutput {
             value: json!({}),
             image: Some(json!({ "data": "iVBOR", "mime": "image/png" })),
             logs: vec![],
             duration_ms: 12,
+            left_tabs_open: false,
         };
         let as_json = format_run_json(&out);
         assert_eq!(as_json["image"]["data"], json!("iVBOR"));

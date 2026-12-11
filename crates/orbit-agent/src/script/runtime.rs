@@ -140,6 +140,9 @@ impl RunFailure {
     }
 }
 
+/// The `site` sdk.js gives a call it makes on its own behalf.
+const SDK_OWN_CALL: &str = "orbit:sdk";
+
 /// One Orbit call a script made, kept to explain a failed run.
 #[derive(Debug, Clone)]
 struct CallRecord {
@@ -148,6 +151,9 @@ struct CallRecord {
     /// The script line that made the call, when its stack showed it.
     line: Option<usize>,
     outcome: CallOutcome,
+    /// Made by the SDK on its own behalf (a click's settle), not by the
+    /// script: left out of the calls a failure lists.
+    own: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,11 +708,17 @@ impl JsEngine {
         match run_result {
             Ok(mut value) => {
                 let image = super::extract_inline_image(&mut value);
+                let done = |method: &str| {
+                    calls
+                        .iter()
+                        .any(|c| c.method == method && c.outcome == CallOutcome::Done)
+                };
                 Ok(ScriptOutput {
                     value: super::bound_return_value(value),
                     image,
                     logs,
                     duration_ms,
+                    left_tabs_open: done("open") && !done("release"),
                 })
             }
             Err(RunFailure::Timeout { trace }) => {
@@ -1036,6 +1048,7 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
                             method: method.clone(),
                             line,
                             outcome: CallOutcome::Pending,
+                            own: site == SDK_OWN_CALL,
                         });
                         (
                             st.client.clone(),
@@ -1483,7 +1496,10 @@ fn describe_failure(
         ));
     }
     let list = |outcome: CallOutcome| {
-        let matching: Vec<&CallRecord> = calls.iter().filter(|c| c.outcome == outcome).collect();
+        let matching: Vec<&CallRecord> = calls
+            .iter()
+            .filter(|c| c.outcome == outcome && !c.own)
+            .collect();
         let skipped = matching.len().saturating_sub(MAX_LISTED_CALLS);
         let mut names: Vec<String> = matching[skipped..]
             .iter()
@@ -2752,6 +2768,7 @@ mod tests {
                 id,
                 method: format!("method_{id}"),
                 line: Some(1),
+                own: false,
                 outcome: match id % 3 {
                     0 => CallOutcome::Done,
                     1 => CallOutcome::Failed,

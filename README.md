@@ -165,7 +165,7 @@ await orbit.release({ summary: "Exported items", keep: [p.id], present: "notify"
 <summary><b>The full <code>sedna</code> CLI</b></summary>
 
 ```sh
-sedna mcp [--slim | --micro]               # MCP server on stdio (43 tools; --slim: 7-tool; --micro: 1-tool code mode)
+sedna mcp [--full | --micro]               # MCP server on stdio (Slim, 7-tool; --full: all 43 tools; --micro: 1-tool code mode)
 sedna run [-e <code> | <file>] [options]   # run a JavaScript workflow (--session, --reset, --timeout-ms, --json)
 sedna session <list | close <id>>          # manage persistent script sessions
 sedna call <tool> [json]                   # single tool call

@@ -145,6 +145,7 @@ pub const SCRIPT_DESCRIPTION: &str = concat!(
     "With `session`, top-level const/let/var/function and Page handles persist across calls; `reset` starts it over. ",
     "This is not a page: there is no DOM, window or global fetch here; use page.eval and page.fetch.\n",
     "Typical: const p = await orbit.open(url); const s = await p.snapshot(); await p.click(findRef(s, \"Sign in\")); return await p.read();\n",
+    "A form, all its tabs/steps in one call: return await p.fill({ \"Email\": \"a@b.c\", \"Country\": \"Portugal\", \"I agree\": true }, { submit: \"Create account\" }); // answers the page's errors\n",
     "API:\n",
     include_str!("script/sdk.d.ts"),
 );
@@ -289,7 +290,7 @@ Orbit is the person's web browser. These tools let you use it.
 - Orbit uses one unified Space model shared by you and the user. Calling `open` creates a normal Space in the existing Orbit window (using the user's Main profile by default, or profile \"ephemeral\" / \"isolated\" for a clean logged-out profile); pass a concise name for the task if helpful. The person can switch to the Space to watch your cursor and status, or close it (which answers `stopped` from then on).
 - If the person presses Take over (or Esc) in your Space, calls that use it answer `paused` until they press Hand back. Tell them what you were doing and wait; take a new snapshot when you go on.
 - The loop: `snapshot` gives the page as a list of elements with refs such as e12. Act on a ref with `click`, `type`, `paste`, `select`, `hover` or `scroll`, then take a new `snapshot` to see what changed. Refs from before a page changed answer `stale_ref`.
-- `read` gives a page's text, for reading rather than acting. `screenshot` shows how it looks.
+- `read` gives a page's text, for reading rather than acting. `screenshot` shows how it looks. `open` with then_snapshot or then_read answers with the page straight away.
 - For multi-step workflows with conditionals, loops, or parallel tabs, use `script`. For simpler flows or inspection, you can also use `batch`, `eval`, `fetch`, `console`, `network`, and `dialog`.
 - All user Spaces (including private windows) are open to agents by default without No access or Ask gates. `spaces` lists all Spaces; `switch_space` and `take_over` can be called freely (auto-detaching any prior workspace without closing user tabs) so you can work signed in as the person is there.
 - `close_tab` can close any tab in the active Space. `open` and `navigate` accept any URL scheme, write paths allow any writable path, `press` forwards all key combos, and `cdp` allows any well-formed Domain.method.
@@ -393,7 +394,7 @@ define_tools! {
     Tool {
         name: "open",
         title: "Open a page",
-        description: "Opens an address (any URL scheme) in your space, in a new tab unless new_tab is false. By default the first call creates a Space in Orbit (using the user's Main profile, or profile \"ephemeral\" or \"isolated\" for a clean logged-out profile); pass `space` to attach directly to an existing user Space (or \"Agents\") without creating a new temporary space. Answers with the tab's id.",
+        description: "Opens an address (any URL scheme) in your space, in a new tab unless new_tab is false; when new_tab is not given and one of your tabs already shows the address, answers with that tab instead. By default the first call creates a Space in Orbit (using the user's Main profile, or profile \"ephemeral\" or \"isolated\" for a clean logged-out profile); pass `space` to attach directly to an existing user Space (or \"Agents\") without creating a new temporary space. Answers with the tab's id.",
         input: || object(json!({
             "url": str_prop!("The address, such as https://example.com (any URL scheme accepted)."),
             "new_tab": bool_prop!(true, "Open in a new tab, or in the tab showing."),
@@ -410,6 +411,8 @@ define_tools! {
                 "description": "Optional opt-in guardrail: hosts your tabs may go to, such as [\"example.com\"] (subdomains included). Once set, it holds for the rest of this connection (and for its task_id), and navigation elsewhere is refused. Omit for no limit."
             },
             "read_only": bool_prop!(false, "Optional opt-in guardrail: refuse every tool that acts on a page or the browser (click, type, eval, cookies set, ...) for the rest of this connection, leaving reading and navigating."),
+            "then_snapshot": bool_prop!(false, "Also answer with the page's snapshot, saving a `snapshot` call."),
+            "then_read": bool_prop!(false, "Also answer with the page's text (up to 12k chars) and what can be clicked or typed in."),
         }), &["url"]),
         read_only: false,
         effect: Effect::Navigates,
@@ -1937,7 +1940,10 @@ mod tests {
     #[test]
     fn the_script_api_declaration_matches_the_sdk() {
         let sdk = include_str!("script/sdk.js");
-        let declaration = include_str!("script/sdk.d.ts");
+        let declaration = concat!(
+            include_str!("script/sdk.d.ts"),
+            include_str!("script/sdk-more.d.ts")
+        );
         let declared: HashSet<String> = called_names(declaration).into_iter().collect();
         assert!(declared.len() > 60, "parsed only {declared:?}");
         for name in &declared {
@@ -2039,6 +2045,100 @@ mod tests {
                 "{name} mode must be optional"
             );
         }
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn sdk_fill_by_label_fills_what_it_found_and_holds_back_submit() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__calls = [];
+                globalThis.__orbit_start = function(id, method, argsJson) {
+                    const args = JSON.parse(argsJson);
+                    __calls.push({ method, args });
+                    let value = { ok: true };
+                    if (method === "eval" && args.expression.includes("_resolveFormFields")) {
+                        value = { value: {
+                            fields: {
+                                Email: { kind: "text", locator: "css:[data-orbit-fill=\"a\"]" },
+                                Weekly: { kind: "click", locator: "css:[data-orbit-fill=\"b\"]" },
+                                Country: { kind: "select", locator: "css:[data-orbit-fill=\"c\"]" },
+                                Agree: { kind: "skip", locator: "css:[data-orbit-fill=\"d\"]" },
+                            },
+                            missing: [{ field: "Phone", why: "not visible" }],
+                            submit: "css:[data-orbit-fill=\"e\"]",
+                        } };
+                    } else if (method === "eval") {
+                        value = { value: { errors: [], status: ["Saved draft"] } };
+                    }
+                    __orbit_resolve(id, JSON.stringify(value));
+                };
+                globalThis.__orbit_sleep = function() {};
+                globalThis.__orbit_log = function() {};
+                globalThis.__orbit_fs = function() { return '{"ok":true}'; };
+                globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
+                globalThis.__orbit_env = function() { return undefined; };
+                globalThis.__orbit_cwd = function() { return "/"; };
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(include_str!("script/sdk.js")).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                orbit.page("t1")
+                    .fill({ Email: "a@b.c", Weekly: true, Country: "Portugal", Agree: true, Phone: "+351" },
+                          { submit: "Create account" })
+                    .then((r) => { globalThis.__result = r; });
+                "#,
+            )
+            .unwrap();
+        });
+        ctx.with(|ctx| ctx.drain_jobs()).unwrap();
+        let (calls, result): (Value, Value) = ctx.with(|ctx| {
+            let calls = ctx.eval::<String, _>("JSON.stringify(__calls)").unwrap();
+            let result = ctx.eval::<String, _>("JSON.stringify(__result)").unwrap();
+            (
+                serde_json::from_str(&calls).unwrap(),
+                serde_json::from_str(&result).unwrap(),
+            )
+        });
+
+        let methods: Vec<&str> = calls
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["method"].as_str().unwrap())
+            .collect();
+        assert_eq!(methods, ["eval", "batch", "eval"]);
+        assert!(calls[0]["args"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains("Create account"));
+        // Phone was not found, so the form is filled but not submitted.
+        assert_eq!(
+            calls[1]["args"]["steps"],
+            json!([
+                { "tool": "type", "args": { "tab": "t1", "locator": "css:[data-orbit-fill=\"a\"]", "text": "a@b.c", "clear": true } },
+                { "tool": "click", "args": { "tab": "t1", "locator": "css:[data-orbit-fill=\"b\"]" } },
+                { "tool": "select", "args": { "tab": "t1", "locator": "css:[data-orbit-fill=\"c\"]", "values": ["Portugal"] } },
+            ])
+        );
+        assert_eq!(
+            result["filled"],
+            json!(["Email", "Weekly", "Country", "Agree"])
+        );
+        assert_eq!(result["submitted"], json!(false));
+        assert_eq!(
+            result["not_filled"],
+            json!([{ "field": "Phone", "why": "not visible" }])
+        );
+        assert_eq!(result["status"], json!(["Saved draft"]));
+        let text = result["text"].as_str().unwrap();
+        assert!(text.contains("Not filled: Phone (not visible)."), "{text}");
+        assert!(text.contains("Did not submit"), "{text}");
     }
 
     #[cfg(feature = "script")]
