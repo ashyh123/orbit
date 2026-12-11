@@ -113,7 +113,7 @@ keeps a `CEF_PATH` you set.
 
 ```sh
 export CEF_PATH="$HOME/.local/share/cef-codecs"
-cargo run -p xtask -- release
+just release
 ```
 
 Every bundle prints which CEF went in:

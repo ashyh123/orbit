@@ -98,35 +98,38 @@ test:
     cargo test --workspace
     {{python}} -m unittest discover -s scripts -p 'test_*.py'
 
+# Release recipes below run on stock Cargo (scripts/stock-cargo.sh), even when
+# ~/.cargo/bin/cargo is a replacement such as huacnlee/cargo.
+
 # Local macOS gate before any release or tag: on a clean tree, runs fmt,
 # clippy, tests, bundle, smoke and a few agent checks, then marks HEAD as
 # passed in target/preflight/. release, tag and publish refuse an unmarked HEAD.
 preflight:
-    cargo run -p xtask -- preflight
+    scripts/stock-cargo.sh run -p xtask -- preflight
 
 # A release-profile bundle in target/release-bundle, ad-hoc signed
 release *ARGS:
-    cargo run -p xtask -- release "$@"
+    scripts/stock-cargo.sh run -p xtask -- release "$@"
 
 # The same, built for the Keychain and signed with ORBIT_SIGN_IDENTITY
 release-signed *ARGS:
-    cargo run -p xtask -- release --signed "$@"
+    scripts/stock-cargo.sh run -p xtask -- release --signed "$@"
 
 # Tag HEAD as vVERSION once it has passed preflight. Pushes nothing.
 tag *ARGS:
-    cargo run -p xtask -- tag "$@"
+    scripts/stock-cargo.sh run -p xtask -- tag "$@"
 
 # Send the signed release to Apple and staple the ticket
 notarize:
-    cargo run -p xtask -- notarize
+    scripts/stock-cargo.sh run -p xtask -- notarize
 
 # The whole release into ORBIT_RELEASES_DIR, ending with what to upload
 publish *ARGS:
-    cargo run -p xtask -- publish "$@"
+    scripts/stock-cargo.sh run -p xtask -- publish "$@"
 
 # Copy the release to /Applications
 install:
-    cargo run -p xtask -- install
+    scripts/stock-cargo.sh run -p xtask -- install
 
 fmt:
     cargo fmt
