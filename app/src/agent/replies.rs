@@ -133,7 +133,8 @@ pub fn dialog_blocks_message(kind: &str, message: &str) -> String {
     };
     format!(
         "{article} {kind}dialog is open on this page ({message:?}), and the page can't be read \
-         or used until it is answered. Call `dialog` to accept or dismiss it, then try again."
+         or used until it is answered. Call `dialog` to accept or dismiss it, then try again (in a \
+         script: `await page.dialog(true)` now, or `page.once(\"dialog\", d => d.accept())` before the action)."
     )
 }
 
@@ -253,7 +254,8 @@ mod tests {
         assert_eq!(
             dialog_blocks_message("confirm", "ok?"),
             "A confirm dialog is open on this page (\"ok?\"), and the page can't be read \
-             or used until it is answered. Call `dialog` to accept or dismiss it, then try again."
+             or used until it is answered. Call `dialog` to accept or dismiss it, then try again (in a \
+             script: `await page.dialog(true)` now, or `page.once(\"dialog\", d => d.accept())` before the action)."
         );
         assert!(dialog_blocks_message("", "hi").starts_with("A dialog is open"));
         assert!(dialog_blocks_message("alert", "hi").starts_with("An alert dialog is open"));

@@ -23,9 +23,17 @@
     });
   };
 
+  // A timeout as a number or as Playwright passes it: { timeout } (or
+  // { timeoutMs }, { timeout_ms }).
+  function _ms(t) {
+    if (t && typeof t === "object") t = t.timeout ?? t.timeoutMs ?? t.timeout_ms;
+    return t === undefined || t === null ? undefined : Number(t);
+  }
+
   function _waitKind(page, kind, value, timeoutMs) {
     const p = { for: kind };
     if (value !== undefined) p.value = String(value);
+    timeoutMs = _ms(timeoutMs);
     if (timeoutMs !== undefined) p.timeout_ms = timeoutMs;
     return page.wait(p);
   }
@@ -59,16 +67,21 @@
 
   globalThis.__orbit_clear_pending = function () {
     _pending.clear();
+    // Each script ends its own timers and calls. A later script in the
+    // same session can still read after a click, but must start a fresh wait.
+    if (_actions) {
+      for (const action of _actions.values()) action.wait = null;
+    }
   };
 
   function _normalizeTimeoutOpts(opts) {
     if (typeof opts === "number") return { timeout_ms: opts };
     if (!opts || typeof opts !== "object") return {};
     const out = { ...opts };
-    if (out.timeoutMs !== undefined) {
-      if (out.timeout_ms === undefined) out.timeout_ms = out.timeoutMs;
-      delete out.timeoutMs;
-    }
+    const ms = _ms(out);
+    delete out.timeout;
+    delete out.timeoutMs;
+    if (ms !== undefined) out.timeout_ms = ms;
     return out;
   }
 
@@ -92,16 +105,61 @@
     });
   };
 
-  // After a click, the next read of the page first lets the requests the
-  // click started finish, so it reads the page's answer and not the one
-  // before it. A wait or watch in between does its own waiting instead.
-  async function _settle(page) {
-    if (!page._unsettled) return;
-    page._unsettled = false;
+  // setTimeout / clearTimeout, as page code has them: scripts copied from a
+  // browser reach for `new Promise(r => setTimeout(r, 500))`.
+  globalThis.setTimeout = function (fn, ms, ...args) {
+    const id = _nextId++;
+    _pending.set(id, {
+      resolve: () => { if (typeof fn === "function") fn(...args); },
+      reject: () => {},
+    });
+    __orbit_sleep(id, Math.max(0, Number(ms) || 0));
+    return id;
+  };
+  globalThis.clearTimeout = function (id) {
+    _pending.delete(id);
+  };
+
+  // All Page handles for a tab share the latest click. Each click gets a
+  // fresh record so an older wait can only retire its own action.
+  let _actions;
+
+  async function _click(page, target, opts) {
+    const { settle, ...rest } = opts || {};
+    const res = await _call("click", { tab: page.id, ...rest, ...target });
+    await _answerDialog(page, res);
+    if (settle !== false && rest.mode !== "fast" && !(res && res.receipt && res.receipt.dialog && !(res.dialog && res.dialog.answered))) {
+      _actions ??= new Map();
+      _actions.set(page.id, { wait: null });
+    }
+    return res;
+  }
+
+  function _shareWait(tab, wait) {
+    const action = _actions?.get(tab);
+    if (!action || action.wait) return wait;
+    action.wait = wait.finally(() => {
+      if (_actions?.get(tab) === action) _actions.delete(tab);
+    });
+    return action.wait;
+  }
+
+  async function _networkIdle(tab) {
     try {
       await sleep(60);
-      await _call("wait", { tab: page.id, for: "networkidle", timeout_ms: 3000 }, true);
+      if (_actions?.has(tab)) await _call("wait", { tab, for: "networkidle", timeout_ms: 3000 }, true);
     } catch (_) { /* a page that keeps polling is read as it is */ }
+  }
+
+  function _settle(tab) {
+    const action = _actions?.get(tab);
+    if (action) return action.wait ?? _shareWait(tab, _networkIdle(tab));
+  }
+
+  async function _navigate(page, params) {
+    const res = await _call("navigate", { tab: page.id, ...params });
+    _actions?.delete(page.id);
+    return _absorbMeta(page, res);
   }
 
   // --- console ---
@@ -376,16 +434,48 @@
     );
   }
 
-  // A line copied from a snapshot, `textbox "Email"`, names a role and an
-  // accessible name: it becomes the role locator for them.
+  function _parseTextFilter(value) {
+    if (typeof value !== "string") return null;
+    const s = value.trim();
+    const hm = s.match(/^(.*?):has-text\(\s*(["'])([\s\S]*)\2\s*\)$/);
+    if (hm) return { base: hm[1].trim() || "*", text: hm[3] };
+    const pm = s.match(/^(.*?)\s*>>\s*text=(.+)$/);
+    if (pm) {
+      let text = pm[2].trim();
+      const qm = text.match(/^(["'])([\s\S]*)\1$/);
+      if (qm) text = qm[2];
+      return { base: pm[1].trim() || "*", text };
+    }
+    return null;
+  }
+
+  // A line copied from a snapshot, `textbox "Email"` or `button 'Next month'`,
+  // names a role and an accessible name: it becomes the role locator for them.
+  // Single-quoted matching is restricted to valid ARIA role tokens so normal
+  // UI text with apostrophes ("Don't save", "User's guide") is not misclassified.
   function _loc(value) {
     if (typeof value !== "string") return value;
     const v = value.trim();
-    const m = v.match(/^-?\s*([a-z]+) "(.*)"(?:\s*\[[^\]]*\])?$/);
+    const tf = _parseTextFilter(v);
+    if (tf) {
+      if (tf.base === "button") return `role:button[name=${JSON.stringify(tf.text)}]`;
+      if (tf.base === "a") return `role:link[name=${JSON.stringify(tf.text)}]`;
+      return "css:" + v;
+    }
+    const m = v.match(/^-?\s*([a-z]+) "(.*)"(?:\s*\[[^\]]*\])?$/)
+      || v.match(/^-?\s*(button|link|textbox|checkbox|radio|combobox|listbox|option|tab|menuitem|switch|heading|img|row|cell|gridcell|searchbox|spinbutton|slider|dialog|alert|treeitem|menuitemcheckbox|menuitemradio) '(.*)'(?:\s*\[[^\]]*\])?$/);
     if (m) return `role:${m[1]}[name=${JSON.stringify(m[2])}]`;
-    // A bare css selector: #id, .class, [attr], tag[attr], tag.class, a > b.
-    if (!_isLocator(v) && !_isRef(v) && /^([#.\[]|[a-z][\w-]*([#.\[:]|\s*[>+~]\s*))/i.test(v)) return "css:" + v;
+    // A bare css selector: #id, .class, [attr], tag[attr], tag.class, tag:pseudo, a > b.
+    if (!_isLocator(v) && !_isRef(v) && /^([#.\[]|[a-z][\w-]*([#.][a-z_-]|#[0-9]|\[|:[a-z:-]|\s*[>+~]\s*\S))/i.test(v)) return "css:" + v;
     return value;
+  }
+
+  // What to click or hover: as _loc, and anything that is still not a ref
+  // or locator is the text it shows ("T-4821", "Next ›").
+  function _pointLoc(value) {
+    const t = _loc(value);
+    if (typeof t !== "string" || _isLocator(t) || _isRef(t) || t.startsWith("label=")) return t;
+    return t.trim() ? "text=" + t.trim() : t;
   }
 
   function _isRef(value) {
@@ -414,6 +504,12 @@
       const by = el.getAttribute("aria-labelledby");
       if (by) add(by.split(/\s+/).map((id) => textOf(document.getElementById(id))).join(" "), 3);
       for (const l of el.labels || []) add(textOf(l), 3);
+      if (!(el.labels && el.labels.length)) {
+        const lbl = el.closest && el.closest("label");
+        if (lbl) add(textOf(lbl), 3);
+      }
+      const role = el.getAttribute && el.getAttribute("role");
+      if (role === "switch" || role === "checkbox" || role === "combobox") add(textOf(el), 2);
       add(el.getAttribute("placeholder"), 2);
       add(el.getAttribute("name"), 2);
       add(el.id, 1);
@@ -429,7 +525,7 @@
       return best;
     };
     const controls = Array.from(document.querySelectorAll(
-      "input, select, textarea, [contenteditable=''], [contenteditable='true'], [role=textbox], [role=combobox]"
+      "input, select, textarea, [contenteditable=''], [contenteditable='true'], [role=textbox], [role=combobox], [role=switch], [role=checkbox]"
     )).filter((el) => !(el.tagName === "INPUT" && /^(hidden|submit|button|reset|image|file)$/i.test(el.type)));
     const truthy = (v) => v === true || /^(true|yes|on|1|checked)$/i.test(String(v));
     let n = 0;
@@ -466,7 +562,7 @@
     const fields = {};
     const missing = [];
     for (const [rawKey, value] of arg.fields) {
-      const key = norm(rawKey);
+      const key = norm(String(rawKey).replace(/^label=/i, ""));
       let best = null;
       let bestScore = 0;
       for (const el of controls) {
@@ -481,6 +577,15 @@
       let kind = "text";
       if (el.tagName === "SELECT") {
         kind = "select";
+      } else if (/^(INPUT|TEXTAREA)$/i.test(el.tagName) && (
+        el.getAttribute("role") === "combobox"
+        || el.hasAttribute("aria-autocomplete")
+        || el.getAttribute("aria-haspopup") === "listbox"
+        || (el.getAttribute("aria-controls") && document.getElementById(el.getAttribute("aria-controls"))?.getAttribute("role") === "listbox")
+      )) {
+        kind = "autocomplete";
+      } else if (el.getAttribute("role") === "combobox" && !/^(SELECT|INPUT|TEXTAREA)$/i.test(el.tagName)) {
+        kind = "combobox";
       } else if (el.type === "radio") {
         const group = el.name ? controls.filter((c) => c.type === "radio" && c.name === el.name) : [el];
         const want = norm(value);
@@ -494,6 +599,9 @@
         kind = el.checked ? "skip" : "click";
       } else if (el.type === "checkbox") {
         kind = el.checked === truthy(value) ? "skip" : "click";
+      } else if (el.getAttribute("role") === "switch" || el.getAttribute("role") === "checkbox") {
+        const checked = el.getAttribute("aria-checked") === "true";
+        kind = checked === truthy(value) ? "skip" : "click";
       }
       let reveal = null;
       if (!visible(el)) {
@@ -549,6 +657,24 @@
     }
     document.querySelectorAll("[role=status], [aria-live=polite]").forEach((el) => { if (visible(el)) add(status, el.innerText); });
     return { errors, status };
+  }
+
+  async function _answerDialog(page, res) {
+    const info = res && res.receipt && res.receipt.dialog;
+    const handlers = page._onDialog;
+    if (!info || !handlers || !handlers.length) return;
+    const h = handlers[0];
+    if (h.once) handlers.shift();
+    let answered = false;
+    const dialog = {
+      type: () => String(info.type || "dialog"),
+      message: () => String(info.message || ""),
+      defaultValue: () => String(info.default_prompt || info.defaultValue || ""),
+      accept: async (text) => { answered = true; return page.dialog(true, text); },
+      dismiss: async () => { answered = true; return page.dialog(false); },
+    };
+    await h.fn(dialog);
+    res.dialog = { type: dialog.type(), message: dialog.message(), answered };
   }
 
   function _targetArg(key) {
@@ -609,7 +735,9 @@
     return res;
   }
 
-  const _LOADING_LINE = /^\s*(…|\.{3}|loading(\s[^\n]{0,30})?(…|\.{3})?)\s*$/im;
+  // One line that is only a placeholder: "…", "Loading…", "Searching…". A bare
+  // "Loading" with no ellipsis can stay for good (GitHub's folded assets).
+  const _LOADING_LINE = /^[ \t]*(…|\.{3}|[a-z]+ing\b[^\n]{0,30}?(…|\.{3}))[ \t]*$/im;
 
   // A fetch reply also reads like the browser's Response: r.text(), r.json().
   // Orbit's one-line summary moves to r.summary.
@@ -649,17 +777,19 @@
       }
     }
 
-    async goto(url) {
-      return _absorbMeta(this, await _call("navigate", { tab: this.id, url: String(url) }));
+    goto(url) { return _navigate(this, { url: String(url) }); }
+    back() { return _navigate(this, { action: "back" }); }
+    forward() { return _navigate(this, { action: "forward" }); }
+    reload() { return _navigate(this, { action: "reload" }); }
+    async close() {
+      const res = await _call("close_tab", { tab: this.id });
+      _actions?.delete(this.id);
+      return res;
     }
 
-    async back() { return _absorbMeta(this, await _call("navigate", { tab: this.id, action: "back" })); }
-    async forward() { return _absorbMeta(this, await _call("navigate", { tab: this.id, action: "forward" })); }
-    async reload() { return _absorbMeta(this, await _call("navigate", { tab: this.id, action: "reload" })); }
-    close() { return _call("close_tab", { tab: this.id }); }
-
     async snapshot(opts = {}) {
-      if (this._unsettled) await _settle(this);
+      const wait = _settle(this.id);
+      if (wait) await wait;
       const res = await _call("snapshot", { tab: this.id, ...opts });
       const text = (res && res.text !== undefined) ? _absorbHeader(this, res.text) : String(res);
       // Nothing to act on: answer with what the page says, saving a read().
@@ -674,7 +804,8 @@
     }
 
     async read() {
-      if (this._unsettled) await _settle(this);
+      const wait = _settle(this.id);
+      if (wait) await wait;
       const res = await _call("read", { tab: this.id });
       const text = (res && res.text !== undefined) ? _absorbHeader(this, res.text) : String(res);
       // A page still filling in ("Loading…", a lone "…") is read again once
@@ -682,7 +813,11 @@
       if (!_LOADING_LINE.test(text)) return text;
       try {
         await this.waitForFunction(
-          "(src) => !new RegExp(src, 'im').test(document.body ? document.body.innerText : '')",
+          // The page's text and its same-origin frames', as read() gives it.
+          "(src) => { const re = new RegExp(src, 'im'); const has = (d, n) => { if (!d || !d.body) return false; " +
+            "if (re.test(d.body.innerText || '')) return true; if (n > 3) return false; " +
+            "for (const f of [...d.getElementsByTagName('iframe'), ...d.getElementsByTagName('frame')]) { let c = null; try { c = f.contentDocument; } catch (e) {} " +
+            "if (has(c, n + 1)) return true; } return false; }; try { return !has(document, 0); } catch (e) { return true; } }",
           _LOADING_LINE.source,
           2500,
         );
@@ -691,20 +826,33 @@
       return (again && again.text !== undefined) ? _absorbHeader(this, again.text) : String(again);
     }
 
-    async click(target, opts = {}) {
-      target = _loc(target);
-      const { settle, ...rest } = opts || {};
-      const res = _isLocator(target)
-        ? await _call("click", { tab: this.id, ...rest, locator: target })
-        : await _call("click", { tab: this.id, ...rest, ref: _normRef(target) });
-      if (settle !== false && rest.mode !== "fast") this._unsettled = true;
-      return res;
+    click(target, opts = {}) {
+      const tf = _parseTextFilter(target);
+      if (tf && tf.base !== "button" && tf.base !== "a") return this.locator(target).click(opts);
+      return _click(this, _targetArg(_pointLoc(target)), opts);
+    }
+
+    // page.on("dialog", d => d.accept()), as in Playwright: a confirm, alert
+    // or prompt an action opens is handed to the handler in the same call.
+    on(event, fn) {
+      if (event === "dialog" && typeof fn === "function") (this._onDialog ||= []).push({ fn, once: false });
+      return this;
+    }
+    once(event, fn) {
+      if (event === "dialog" && typeof fn === "function") (this._onDialog ||= []).push({ fn, once: true });
+      return this;
+    }
+    off(event, fn) {
+      if (event === "dialog" && this._onDialog) this._onDialog = this._onDialog.filter((h) => h.fn !== fn);
+      return this;
     }
 
     type(target, text, opts = {}) {
       if (text === undefined) {
         return _call("type", { tab: this.id, text: String(target) });
       }
+      const tf = _parseTextFilter(target);
+      if (tf && tf.base !== "button" && tf.base !== "a") return this.locator(target).type(text, opts);
       target = _loc(target);
       if (_isLocator(target)) {
         return _call("type", { tab: this.id, ...opts, locator: target, text: String(text) });
@@ -719,6 +867,15 @@
     // and status messages it shows, so the agent needs no look of its own.
     async fill(targetOrFields, textOrOpts, opts = {}) {
       if (typeof targetOrFields !== "object" || targetOrFields === null || Array.isArray(targetOrFields)) {
+        if (typeof targetOrFields === "string" && textOrOpts !== undefined) {
+          const tf = _parseTextFilter(targetOrFields);
+          if (tf && tf.base !== "button" && tf.base !== "a") return this.locator(targetOrFields).fill(textOrOpts, opts);
+          const loc = _loc(targetOrFields);
+          if (!_isRef(loc) && !_isLocator(loc)) {
+            const label = loc.startsWith("label=") ? loc.slice(6) : targetOrFields;
+            return this.fill({ [label]: textOrOpts }, opts);
+          }
+        }
         return this.type(targetOrFields, textOrOpts, { clear: true, ...opts });
       }
       const callOpts = textOrOpts ?? {};
@@ -749,6 +906,7 @@
       }
       const mode = callOpts.mode ? { mode: callOpts.mode } : {};
       const steps = [];
+      const comboboxOps = [];
       const filled = [];
       // Fields already showing first, then each hidden panel's fields after a
       // click on the tab that shows it.
@@ -773,6 +931,10 @@
         if (byLabel(key)) {
           const hit = found[key];
           if (!hit) continue;
+          if (hit.kind === "combobox" || hit.kind === "autocomplete") {
+            comboboxOps.push({ key, val: Array.isArray(val) ? val[0] : val, hit });
+            continue;
+          }
           filled.push(key);
           if (hit.kind === "skip") continue;
           reveal(hit.reveal);
@@ -792,6 +954,57 @@
           steps.push({ tool: "type", args: { tab: this.id, ..._targetArg(key), text: String(val), clear: true, ...mode } });
         }
       }
+      let res = { ok: true, text: "" };
+      let preBatchFailed = false;
+      const preStepErrors = [];
+      if (steps.length && comboboxOps.length) {
+        res = await _call("batch", {
+          steps,
+          ...(callOpts.stop_on_error !== undefined ? { stop_on_error: callOpts.stop_on_error } : {}),
+          ...mode,
+        });
+        if (res && Array.isArray(res.steps)) {
+          for (const st of res.steps) {
+            if (st && st.ok === false) {
+              preBatchFailed = true;
+              preStepErrors.push(st.error || st.text || "step failed");
+            }
+          }
+        }
+        steps.length = 0;
+      }
+      for (const op of comboboxOps) {
+        if (op.hit.reveal && op.hit.reveal !== shown) {
+          await _click(this, { locator: op.hit.reveal }, mode);
+          shown = op.hit.reveal;
+        }
+        if (op.hit.kind === "autocomplete") {
+          await _call("type", { tab: this.id, locator: op.hit.locator, text: String(op.val), clear: true, ...mode });
+          await sleep(80);
+          const optLoc = await this.eval(_resolveTextFilter, {
+            expr: "css:[role=option]",
+            filters: [{ text: String(op.val) }],
+            token: "loc" + (++_locSeq),
+          });
+          if (optLoc) {
+            await _click(this, { locator: optLoc }, mode);
+          }
+          filled.push(op.key);
+        } else {
+          await _click(this, { locator: op.hit.locator }, mode);
+          const optLoc = await this.eval(_resolveTextFilter, {
+            expr: "css:[role=option]",
+            filters: [{ text: String(op.val) }],
+            token: "loc" + (++_locSeq),
+          });
+          if (optLoc) {
+            await _click(this, { locator: optLoc }, mode);
+            filled.push(op.key);
+          } else {
+            notFilled.push({ field: op.key, why: `no option "${op.val}"` });
+          }
+        }
+      }
       const keyOrder = entries.map(([key]) => key);
       filled.sort((x, y) => keyOrder.indexOf(x) - keyOrder.indexOf(y));
       // Submitting with a field left out only earns a validation error.
@@ -807,7 +1020,6 @@
           },
         });
       }
-      let res = { ok: true, text: "" };
       if (steps.length) {
         res = await _call("batch", {
           steps,
@@ -817,19 +1029,28 @@
         });
       }
       if (!res || typeof res !== "object") res = { value: res };
+      const batchFailed = Array.isArray(res.steps) && res.steps.some((st) => st && st.ok === false);
+      const failed = preBatchFailed || batchFailed;
+      const submitOk = submit && (!failed || (!preBatchFailed && res.steps.length === steps.length && res.steps[steps.length - 1]?.ok !== false));
+      const stepErrors = [
+        ...preStepErrors,
+        ...(batchFailed ? res.steps.filter((st) => st && st.ok === false).map((st) => st.error || st.text || "step failed") : []),
+      ];
+      res.ok = !failed && notFilled.length === 0;
       res.filled = filled;
-      res.submitted = submit;
+      res.submitted = submitOk;
       if (notFilled.length) res.not_filled = notFilled;
-      if (submit || labelled.length || submitByLabel) {
-        if (submit) {
+      let feedback = null;
+      if (submitOk || labelled.length || submitByLabel) {
+        if (submitOk) {
           try { await this.waitForNetworkIdle(3000); } catch (_) { /* a page that keeps polling still answers below */ }
         }
-        const feedback = await this.eval(_formFeedback, submit);
-        if (feedback && feedback.errors && feedback.errors.length) res.errors = feedback.errors;
+        feedback = await this.eval(_formFeedback, submitOk);
         if (feedback && feedback.status && feedback.status.length) res.status = feedback.status;
       }
+      const allErrors = [...stepErrors, ...((feedback && feedback.errors) || [])];
+      if (allErrors.length) res.errors = allErrors;
       // Each step's own reply is noise once every step worked.
-      const failed = Array.isArray(res.steps) && res.steps.some((st) => st && st.ok === false);
       let detail = "";
       if (failed) {
         detail = res.text || "";
@@ -840,7 +1061,7 @@
       const lines = [`Filled ${filled.length ? filled.join(", ") : "nothing"}.`];
       for (const miss of notFilled) lines.push(`Not filled: ${miss.field} (${miss.why}).`);
       if (submitTarget !== undefined && submitTarget !== null) {
-        lines.push(submit ? "Submitted." : "Did not submit, because of the fields above.");
+        lines.push(submitOk ? (!allErrors.length && !notFilled.length ? "Submitted cleanly (no errors)." : "Submitted.") : failed ? "Submit failed." : "Did not submit, because of the fields above.");
       }
       for (const err of res.errors || []) lines.push(`Page error: ${err}`);
       for (const msg of res.status || []) lines.push(`Page status: ${msg}`);
@@ -870,7 +1091,9 @@
     }
 
     hover(target, opts = {}) {
-      target = _loc(target);
+      const tf = _parseTextFilter(target);
+      if (tf && tf.base !== "button" && tf.base !== "a") return this.locator(target).hover(opts);
+      target = _pointLoc(target);
       if (_isLocator(target)) {
         return _call("hover", { tab: this.id, ...opts, locator: target });
       }
@@ -986,20 +1209,20 @@
     }
 
     wait(opts = {}) {
-      this._unsettled = false;
-      return _call("wait", { tab: this.id, ..._normalizeTimeoutOpts(opts) });
+      const o = _normalizeTimeoutOpts(opts);
+      // wait({ ms }) or wait({ timeout_ms }) with nothing to wait for is a pause.
+      if (o.for === undefined && o.value === undefined && o.text === undefined && o.selector === undefined) {
+        const ms = o.ms !== undefined ? o.ms : o.timeout_ms;
+        if (ms !== undefined) return _shareWait(this.id, sleep(ms).then(() => ({ text: `Waited ${Number(ms) || 0} ms.` })));
+      }
+      return _shareWait(this.id, _call("wait", { tab: this.id, ...o }));
     }
 
     waitForText(value, timeoutMs) { return _waitKind(this, "text", value, timeoutMs); }
     waitForSelector(selector, opts) {
-      this._unsettled = false;
       const params = { for: "selector", value: String(selector) };
-      if (typeof opts === "number") params.timeout_ms = opts;
-      else if (opts && typeof opts === "object") {
-        if (opts.state !== undefined) params.state = String(opts.state);
-        if (opts.timeout_ms !== undefined) params.timeout_ms = opts.timeout_ms;
-        else if (opts.timeoutMs !== undefined) params.timeout_ms = opts.timeoutMs;
-      }
+      if (opts && typeof opts === "object" && opts.state !== undefined) params.state = String(opts.state);
+      if (_ms(opts) !== undefined) params.timeout_ms = _ms(opts);
       return this.wait(params);
     }
     waitForFunction(fn, arg, opts) {
@@ -1013,10 +1236,9 @@
     waitForLoad(timeoutMs) { return _waitThenRefresh(this, "load", undefined, timeoutMs); }
 
     watch(conditions, opts = {}) {
-      this._unsettled = false;
       const list = Array.isArray(conditions) ? conditions : [conditions];
       const extra = _normalizeTimeoutOpts(opts);
-      return _call("wait", { tab: this.id, for: "watch", conditions: list, ...extra });
+      return this.wait({ for: "watch", conditions: list, ...extra });
     }
 
     evaluate(fnOrExpr, arg, timeoutMs) {
@@ -1024,7 +1246,8 @@
     }
 
     async eval(fnOrExpr, arg, timeoutMs) {
-      if (this._unsettled) await _settle(this);
+      const wait = _settle(this.id);
+      if (wait) await wait;
       let expression;
       if (typeof fnOrExpr === "function") {
         const serializedArg = arg === undefined ? "" : JSON.stringify(arg);
@@ -1049,8 +1272,11 @@
     }
 
     async fetchAll(requests, opts = {}) {
-      const list = Array.isArray(requests) ? requests : [requests];
-      const res = await _call("fetch", { tab: this.id, requests: list, ...opts });
+      const list = (Array.isArray(requests) ? requests : [requests])
+        .map((r) => (typeof r === "string" || r instanceof URL ? { url: String(r) } : r));
+      if (!list.length) return { text: "Fetched 0 requests (0 ok).", results: [], count: 0 };
+      const callOpts = typeof opts === "number" ? { concurrency: opts } : (opts ?? {});
+      const res = await _call("fetch", { tab: this.id, requests: list, ...callOpts });
       if (Array.isArray(res)) return res.map(_asResponse);
       if (res && Array.isArray(res.results)) res.results = res.results.map(_asResponse);
       return res;
@@ -1156,6 +1382,11 @@
     }
 
     dialog(accept = true, promptText) {
+      // dialog({ accept: false, promptText }) as well as dialog(false).
+      if (accept && typeof accept === "object") {
+        if (promptText === undefined) promptText = accept.promptText ?? accept.prompt_text ?? accept.text;
+        accept = accept.accept !== undefined ? accept.accept : true;
+      }
       const params = { tab: this.id, accept: Boolean(accept) };
       if (promptText !== undefined) params.prompt_text = String(promptText);
       return _call("dialog", params);
@@ -1251,15 +1482,86 @@
     }
   }
 
+  let _locSeq = 0;
+
+  // Runs in the page (serialized by page.eval): filters elements by text/RegExp,
+  // tags the nth visible match with a temporary data-orbit-loc attribute, and returns its css locator.
+  function _resolveTextFilter(arg) {
+    const collapse = (t) => String(t == null ? "" : t).replace(/\s+/g, " ").trim();
+    const visible = (el) => {
+      if (!el.isConnected || !el.getClientRects().length) return false;
+      const st = getComputedStyle(el);
+      return st.visibility !== "hidden" && st.display !== "none";
+    };
+    const matches = (el, f) => {
+      const raw = el.innerText || el.textContent || "";
+      if (f.source !== undefined) return new RegExp(f.source, f.flags || "").test(raw);
+      return collapse(raw).toLowerCase().includes(collapse(f.text).toLowerCase());
+    };
+    const implicit = {
+      button: "button, input[type=button], input[type=submit], input[type=reset]",
+      link: "a[href]",
+      textbox: "input:not([type]), input[type=text], input[type=email], input[type=search], input[type=tel], input[type=url], input[type=password], input[type=number], textarea, [contenteditable=true]",
+      checkbox: "input[type=checkbox]", radio: "input[type=radio]", combobox: "select",
+      heading: "h1, h2, h3, h4, h5, h6", listitem: "li", row: "tr", cell: "td", img: "img", option: "option",
+    };
+    let list;
+    if (arg.expr.startsWith("css:")) {
+      list = Array.from(document.querySelectorAll(arg.expr.slice(4)));
+    } else if (arg.expr.startsWith("role:")) {
+      const m = arg.expr.slice(5).match(/^([a-z]+)/);
+      const sel = m ? ((implicit[m[1]] ? implicit[m[1]] + ", " : "") + `[role=${m[1]}]`) : "*";
+      list = Array.from(new Set(document.querySelectorAll(sel)));
+    } else {
+      list = Array.from(document.querySelectorAll(arg.expr));
+    }
+    const filtered = list.filter(visible).filter((el) => arg.filters.every((f) => matches(el, f)));
+    const idx = arg.nth == null ? 0 : arg.nth < 0 ? filtered.length + arg.nth : arg.nth;
+    const hit = filtered[idx];
+    if (!hit) return null;
+    hit.setAttribute("data-orbit-loc", arg.token);
+    return `css:[data-orbit-loc="${arg.token}"]`;
+  }
+
   class Locator {
-    constructor(page, expr, opts = {}, nth) {
+    constructor(page, expr, opts = {}, nth, filters = []) {
       this.page = page;
       this.expr = expr;
-      this.opts = opts && typeof opts === "object" ? { ...opts } : {};
+      const rawOpts = opts && typeof opts === "object" ? opts : {};
+      const { hasText, name, ...restOpts } = rawOpts;
+      this.opts = restOpts;
       this.index = nth;
+      this._filters = Array.isArray(filters) ? [...filters] : [];
+      if (this.expr.startsWith("css:")) {
+        const tf = _parseTextFilter(this.expr.slice(4));
+        if (tf) {
+          this.expr = "css:" + tf.base;
+          this._filters.push(tf.text);
+        }
+      }
+      const optFilter = hasText !== undefined ? hasText : name;
+      if (optFilter !== undefined) this._applyTextFilter(optFilter);
     }
-    // What the click/type tools take: a label is found (and marked) in the page first.
+    _applyTextFilter(filter) {
+      if (typeof filter === "string") {
+        if (this.expr === "css:button") { this.expr = `role:button[name=${JSON.stringify(filter)}]`; return; }
+        if (this.expr === "css:a") { this.expr = `role:link[name=${JSON.stringify(filter)}]`; return; }
+      }
+      this._filters.push(filter);
+    }
+    // What the click/type tools take: a label or text-filtered selector is found (and marked) in the page first.
     async _target() {
+      if (this._filters.length) {
+        const filters = this._filters.map((f) => (f instanceof RegExp ? { source: f.source, flags: f.flags } : { text: String(f) }));
+        const locator = await this.page.eval(_resolveTextFilter, {
+          expr: this.expr,
+          filters,
+          nth: this.index,
+          token: "loc" + (++_locSeq),
+        });
+        if (!locator) throw new Error(`No visible element matching ${this.expr} with text ${filters.map((f) => f.source ? `/${f.source}/` : JSON.stringify(f.text)).join(", ")}`);
+        return { locator };
+      }
       if (this.expr.startsWith("label=")) {
         const label = this.expr.slice(6);
         const res = await this.page.eval(_resolveFormFields, {
@@ -1279,21 +1581,25 @@
       const t = await this._target();
       const expr = t.ref ? null : t.locator;
       if (!expr) throw new Error("A ref cannot be read this way; use page.eval");
-      return this.page.eval(_locQuery, { expr, what, attr, nth: this.index });
+      return this.page.eval(_locQuery, { expr, what, attr, nth: this._filters.length ? undefined : this.index });
     }
-    locator(sub) {
+    locator(sub, opts = {}) {
       const inner = _locExpr(sub);
-      if (this.expr.startsWith("css:") && inner.startsWith("css:")) return new Locator(this.page, `${this.expr} ${inner.slice(4)}`, this.opts);
-      return new Locator(this.page, inner, this.opts);
+      if (this.expr.startsWith("css:") && inner.startsWith("css:")) return new Locator(this.page, `${this.expr} ${inner.slice(4)}`, { ...this.opts, ...opts });
+      return new Locator(this.page, inner, { ...this.opts, ...opts });
     }
-    nth(i) { return new Locator(this.page, this.expr, this.opts, i); }
+    filter(opts = {}) {
+      const raw = opts && typeof opts === "object" ? opts : {};
+      const next = new Locator(this.page, this.expr, this.opts, this.index, this._filters);
+      const optFilter = raw.hasText !== undefined ? raw.hasText : raw.name;
+      if (optFilter !== undefined) next._applyTextFilter(optFilter);
+      return next;
+    }
+    nth(i) { return new Locator(this.page, this.expr, this.opts, i, this._filters); }
     first() { return this.nth(0); }
     last() { return this.nth(-1); }
     async click(o = {}) {
-      const { settle, ...rest } = o || {};
-      const res = await this._act("click", {}, rest);
-      if (settle !== false && rest.mode !== "fast") this.page._unsettled = true;
-      return res;
+      return _click(this.page, await this._target(), { ...this.opts, ...o });
     }
     fill(text, o) { return this._act("type", { text: String(text), clear: true }, o); }
     type(text, o) { return this._act("type", { text: String(text) }, o); }
@@ -1424,7 +1730,7 @@
       return _call("wait_for_control", params);
     },
 
-    release(summaryOrOpts) {
+    async release(summaryOrOpts) {
       const params = {};
       if (typeof summaryOrOpts === "string") {
         params.summary = summaryOrOpts;
@@ -1449,7 +1755,9 @@
       } else if (summaryOrOpts !== undefined && summaryOrOpts !== null) {
         params.summary = String(summaryOrOpts);
       }
-      return _call("release", params);
+      const res = await _call("release", params);
+      _actions = undefined;
+      return res;
     },
 
     async skill(name, params = {}) {

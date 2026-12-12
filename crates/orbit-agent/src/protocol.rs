@@ -35,9 +35,16 @@ pub const CLI_SOCKET_NAME: &str = "cli.sock";
 /// while a copy of Orbit serves the socket, so only one does.
 pub const LOCK_SUFFIX: &str = ".lock";
 
-/// The profile folder's name, under `~/Library/Application Support`. The app
-/// has its own copy in `brand.rs`, and a test there checks they agree.
-pub const PROFILE_FOLDER: &str = "Sedna";
+/// Both the browser and CLI must use the same profile and sockets. A local
+/// preview is opt-in at build time only and cannot affect signed releases.
+pub const PROFILE_FOLDER: &str = if cfg!(target_os = "macos")
+    && option_env!("ORBIT_LOCAL_PREVIEW").is_some()
+    && option_env!("ORBIT_SIGNED_RELEASE").is_none()
+{
+    "Sedna Preview"
+} else {
+    "Sedna"
+};
 
 /// Puts the socket somewhere else, for tests and development. Both ends read
 /// it; a signed release of Orbit ignores it, as it does every `ORBIT_DEV_`

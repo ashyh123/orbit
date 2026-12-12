@@ -19,6 +19,7 @@ declare class Page { // continued
   textContent(t: Target): Promise<string | null>; innerText(t: Target): Promise<string | null>; inputValue(t: Target): Promise<string | null>;
   getAttribute(t: Target, name: string): Promise<string | null>; isVisible(t: Target): Promise<boolean>; content(): Promise<string>;
   waitForLoadState(state?: string, opts?: { timeout?: number }); waitForURL(url: string | RegExp, opts?: number | { timeout?: number }); waitForTimeout(ms: number);
+  off(event: "dialog", fn: Function): Page;
   evaluate(fnOrExpr: Function | string, arg?: any, timeoutMs?: number): Promise<any>; // = eval
   keyDown(key, modifiers?); keyUp(key, modifiers?);
   mouse(action: string, x: number, y: number, opts?: Opts); mouseClick(x, y, opts?); mouseMove(x, y, opts?);
@@ -34,7 +35,7 @@ declare class Page { // continued
   cdp(method: string, params?: Opts);
   cookies(urls?: string | string[]); setCookies(cookies: Opts | Opts[]); deleteCookies(nameOrOpts?: string | Opts); clearCookies();
   exportStorageState(); importStorageState(state: Opts);
-  setAudioMuted(muted: boolean); dialog(accept?: boolean, promptText?: string);
+  setAudioMuted(muted: boolean);
   findRef(snapshot: string, query: string | RegExp): Ref | null; findRefs(snapshot: string, query: string | RegExp): Ref[];
   webmcp: { list(): Promise<any>; call(name: string, args?: Opts): Promise<any> };
 }

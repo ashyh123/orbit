@@ -32,11 +32,36 @@ use crate::{
     tools::{self, INSTRUCTIONS, TOOLS},
 };
 
-/// Added to the instructions in Slim mode, where each tool call is a turn the agent pays for again.
-const SLIM_NOTE: &str = "\
-- Slim MCP mode is active. Do multi-step work in one `script` call: open the page, act, wait and read what you need there, and end the same script with `orbit.release()`, instead of a call each for `open`, `snapshot`, `read` and `release`. Use the separate tools only to look at a page you do not know yet: `open` with then_snapshot or then_read answers with the page in the same call.
-- Fill a whole form in one call: `await page.fill({ \"Email\": \"a@b.c\", \"Country\": \"Portugal\", \"Newsletter\": \"Weekly\" }, { submit: \"Create account\" })`. Put every field in it, those on other tabs or steps too: it opens them. It answers with what it filled, what it could not find, and the error or status the page showed after submitting. When the page confirms, you are done: no need to check further.
-- Native browser controls: `orbit.space`, `orbit.split`, `orbit.pins`, `orbit.history`, `orbit.extensions`, `orbit.downloads`.";
+/// Dedicated instructions for Slim MCP mode (the default). Built for minimum
+/// turns: every extra LLM round-trip costs ~1.3s, far more than tool latency.
+const SLIM_INSTRUCTIONS: &str = "\
+Slim MCP mode is active (3 tools: `script`, `hand_off`, `wait_for_control`). Sedna is the person's web browser.
+
+## Core rule: minimize turns with `script`
+Drive every task through `script` (`Page` handles and top-level variables automatically persist across calls on this MCP connection — reuse `p` directly and NEVER re-call `orbit.open(sameUrl)` on later turns; pass `session` only for isolated parallel sessions).
+
+Target 1-3 `script` calls per task:
+1. **Call 1 — open, inspect, and solve if possible**: Start in `script` (`const p = await orbit.open(url);`). If the page already has the data you need (tables, text, links, pagination), extract/fetch/compute the answer and call `await orbit.release()` in that SAME first call. Otherwise, return BOTH what you need to decide AND actionable controls/refs for the next step (e.g. `{ text: (await p.read()).slice(0, 4000), snap: await p.snapshot({ scope: \"full\" }) }`, or DOM/control state from `p.eval(...)`).
+2. **Batch every planned action into ONE script**: Use JS `if`, loops, `Promise.all`, `p.apis()`, `p.eval`, and `findRef` in one script — pagination loops, \"Load more\" loops, visiting multiple URLs in parallel, computing final counts/max/winners in JS (never return raw lists to count manually), toggling multiple controls, or chaining cascading/dynamic widgets inside one script (`await p.click(trigger); const s = await p.snapshot({ scope: \"full\" }); await p.click(findRef(s, /.../));`) instead of ending the turn after every click. For multi-page HTML extraction, check `p.apis()` first or parse fetched pages inside `p.eval(async (urls) => { const dp = new DOMParser(); ... }, urls)` instead of guessing HTML regexes across turns.
+3. **Release inside your final script**: As soon as a script computes the final answer or confirms a submission succeeded (`r.submitted && !r.errors && !r.not_filled`), call `await orbit.release()` right before `return` in that SAME script.
+4. **Stop on the first clean result — never re-verify**: Once `p.fill(..., { submit })` succeeds or your script aggregated the complete dataset, release and answer immediately. Do NOT reload to verify persistence, do NOT probe guessed URLs/endpoints (`/accounts`, `/login`), do NOT resubmit, and do NOT dump HTML or re-run the same computation just to double-check.
+
+## High-leverage patterns
+- **Forms (including multi-tab / multi-step / `<details>`)**: `const r = await p.fill({ \"Email\": \"ada@example.com\", \"Plan\": \"Pro\", \"Agree\": true }, { submit: \"Submit\" });` — opens hidden tabs/steps automatically and returns `{ ok, filled, not_filled?, errors?, submitted, status?, text }`. Note: `: [hidden]` on password inputs in snapshots only masks the secret value — they are normal fillable fields. 2-arg `p.fill(targetOrLabel, val)` also resolves labels and clears first (`p.type` appends). On a validation error, fix only that field with `p.fill({ \"Field\": val }, { submit: \"...\" })`.
+- **Dynamic widgets (switches, custom dropdowns, autocomplete comboboxes, calendars)**: Chain open/fill + pick in one script (`await p.click(dropdown); await p.click(\"Dark mode\");` or `await p.fill(combo, \"Tokyo\"); await p.click(\"Tokyo\");`, or call `await p.snapshot({ scope: \"full\" })` + `findRef(...)` inside the same script when new options/steps appear).
+- **Dialogs (`alert`/`confirm`/`prompt`)**: Arm `p.once(\"dialog\", d => d.accept());` right before the click that triggers it, or call `await p.dialog(true)` if one is already open.
+- **Avoid error turns**: `p.url`/`p.title` are properties (not functions); `p.press(\"Escape\")` (no `p.key()`); `await orbit.tabs()` is async; no `sleep()`/`setTimeout()` after `open`, `click`, or `fill` (`read` auto-waits for `Loading…`/`Searching…`).
+
+## Spaces, profiles, and the person
+- `orbit.open(url)` opens a quiet Space in the user's Main profile (or pass `profile: \"ephemeral\"` / `\"isolated\"` for a clean logged-out profile). All user Spaces (including private windows) are open via `orbit.spaces()`, `orbit.switchSpace(...)`, and `orbit.takeOver(...)`.
+- `orbit.release()` closes your tabs and temporary Space; pass `{ keep: [p] | \"all\", name, present: \"notify\" | \"switch\" | \"silent\" }` to hand result pages to the user.
+- Native browser controls: `orbit.space`, `orbit.split`, `orbit.pins`, `orbit.history`, `orbit.extensions`, `orbit.downloads`.
+- Password and card fields are omitted from snapshots. Never ask for passwords; call `hand_off` + `wait_for_control` (or `orbit.handOff` / `orbit.waitForControl`) for login, 2FA, or CAPTCHA. If the person takes over, calls answer `paused`; if they close your Space, `stopped`.";
+
+/// Formats a Slim-mode tool definition for `tools/list`.
+fn slim_tool_to_mcp(tool: &tools::Tool) -> Value {
+    tool.to_mcp()
+}
 
 /// The MCP versions this server speaks, newest first. A client asking for
 /// another is answered with the newest, as the specification says.
@@ -46,6 +71,7 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
 
 /// Who the agent is, from `initialize`, for Orbit to show.
 #[derive(Clone)]
@@ -210,7 +236,7 @@ impl<W: Write + Send + 'static> Server<W> {
         };
         // Notifications carry no `id` and expect no response. Handle
         // `notifications/cancelled` by signalling the matching in-flight call.
-        let Some(id) = message.get("id") else {
+        let Some(request_id) = message.get("id") else {
             if method == "notifications/cancelled" {
                 if let Some(request_id) = message.get("params").and_then(|p| p.get("requestId")) {
                     let key = request_id.to_string();
@@ -226,7 +252,7 @@ impl<W: Write + Send + 'static> Server<W> {
             }
             return None;
         };
-        if !(id.is_string() || id.is_number()) {
+        if !(request_id.is_string() || request_id.is_number()) {
             self.fail(
                 Value::Null,
                 INVALID_REQUEST,
@@ -234,7 +260,7 @@ impl<W: Write + Send + 'static> Server<W> {
             );
             return None;
         }
-        let id = id.clone();
+        let id = request_id.clone();
         let params = match message.get("params") {
             None | Some(Value::Null) => json!({}),
             Some(params @ Value::Object(_)) => params.clone(),
@@ -251,53 +277,35 @@ impl<W: Write + Send + 'static> Server<W> {
                     McpMode::Full => TOOLS.iter().map(tools::Tool::to_mcp).collect(),
                     McpMode::Slim => tools::slim_tools()
                         .into_iter()
-                        .map(tools::Tool::to_mcp)
+                        .map(slim_tool_to_mcp)
                         .collect(),
                     McpMode::Micro => vec![tools::micro_tool()],
                 };
                 self.answer(id, json!({ "tools": listed }));
             }
             "tools/call" => {
-                // Register synchronously before spawning so an immediate
-                // `notifications/cancelled` on the next stdin line never races
-                // past registration.
-                let cancel = self.register_in_flight(&id);
-                let cancel_on_err = cancel.clone();
-                let key_on_err = id.to_string();
                 let server = self.clone();
-                match std::thread::Builder::new()
-                    .name("orbit-tool-call".into())
-                    .spawn(move || server.call_tool_with_cancel(id, &params, cancel))
-                {
-                    Ok(handle) => return Some(handle),
-                    Err(_) => self.unregister_in_flight(&key_on_err, &cancel_on_err),
-                }
+                return self.start_request(request_id, |cancel| {
+                    std::thread::Builder::new()
+                        .name("orbit-tool-call".into())
+                        .spawn(move || server.call_tool_with_cancel(id, &params, cancel))
+                });
             }
             "resources/list" => {
-                let cancel = self.register_in_flight(&id);
-                let cancel_on_err = cancel.clone();
-                let key_on_err = id.to_string();
                 let server = self.clone();
-                match std::thread::Builder::new()
-                    .name("orbit-resources-list".into())
-                    .spawn(move || server.list_resources(id, cancel))
-                {
-                    Ok(handle) => return Some(handle),
-                    Err(_) => self.unregister_in_flight(&key_on_err, &cancel_on_err),
-                }
+                return self.start_request(request_id, |cancel| {
+                    std::thread::Builder::new()
+                        .name("orbit-resources-list".into())
+                        .spawn(move || server.list_resources(id, cancel))
+                });
             }
             "resources/read" => {
-                let cancel = self.register_in_flight(&id);
-                let cancel_on_err = cancel.clone();
-                let key_on_err = id.to_string();
                 let server = self.clone();
-                match std::thread::Builder::new()
-                    .name("orbit-resources-read".into())
-                    .spawn(move || server.read_resource(id, &params, cancel))
-                {
-                    Ok(handle) => return Some(handle),
-                    Err(_) => self.unregister_in_flight(&key_on_err, &cancel_on_err),
-                }
+                return self.start_request(request_id, |cancel| {
+                    std::thread::Builder::new()
+                        .name("orbit-resources-read".into())
+                        .spawn(move || server.read_resource(id, &params, cancel))
+                });
             }
             "resources/subscribe" => self.subscribe_resource(id, &params, true),
             "resources/unsubscribe" => self.subscribe_resource(id, &params, false),
@@ -308,6 +316,27 @@ impl<W: Write + Send + 'static> Server<W> {
             ),
         }
         None
+    }
+
+    fn start_request(
+        &self,
+        id: &Value,
+        spawn: impl FnOnce(Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>>,
+    ) -> Option<JoinHandle<()>> {
+        // The next input line may cancel the request before the worker starts.
+        let cancel = self.register_in_flight(id);
+        match spawn(cancel.clone()) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                self.unregister_in_flight(&id.to_string(), &cancel);
+                self.fail(
+                    id.clone(),
+                    INTERNAL_ERROR,
+                    &format!("Couldn't start request worker: {err}"),
+                );
+                None
+            }
+        }
     }
 
     fn initialize(&self, params: &Value) -> Value {
@@ -337,7 +366,7 @@ impl<W: Write + Send + 'static> Server<W> {
             });
         }
         let instructions = if self.mode == McpMode::Slim {
-            format!("{INSTRUCTIONS}\n\n{SLIM_NOTE}")
+            SLIM_INSTRUCTIONS.to_string()
         } else {
             INSTRUCTIONS.to_string()
         };
@@ -501,6 +530,9 @@ impl<W: Write + Send + 'static> Server<W> {
     #[cfg(feature = "script")]
     fn call_script(&self, arguments: &Value, cancel: Arc<AtomicBool>) -> Result<Value, Error> {
         let mut req = ScriptRequest::from_args(arguments)?;
+        if req.session.is_none() {
+            req.session = Some("__default__".to_string());
+        }
         req.cancel = Some(cancel);
         let client = self.orbit()?;
         let out = self.sessions.run(client, req)?;
@@ -861,6 +893,39 @@ mod tests {
     }
 
     #[test]
+    fn worker_spawn_failure_replies_once_and_clears_the_request() {
+        let output = Output::default();
+        let server = Server {
+            socket: PathBuf::new(),
+            output: Mutex::new(output.clone()),
+            agent: Mutex::new(Agent {
+                name: "An agent".into(),
+                version: String::new(),
+            }),
+            orbit: Mutex::default(),
+            connect_lock: Mutex::default(),
+            in_flight: Mutex::default(),
+            subscribed_resources: Mutex::default(),
+            mode: McpMode::Slim,
+            #[cfg(feature = "script")]
+            sessions: SessionManager::new(),
+        };
+        let id = json!("abc");
+        let worker = server.start_request(&id, |_| Err(std::io::Error::other("no threads")));
+        assert!(worker.is_none());
+        assert!(server.in_flight.lock().unwrap().is_empty());
+        let messages = output.messages();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["jsonrpc"], "2.0");
+        assert_eq!(messages[0]["id"], id);
+        assert_eq!(messages[0]["error"]["code"], -32603);
+        assert!(messages[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no threads"));
+    }
+
+    #[test]
     fn nothing_reaches_orbit_again_once_the_agent_has_left() {
         let folder = Folder::new("mcp-left");
         let path = folder.0.join("agent.sock");
@@ -961,6 +1026,28 @@ mod tests {
                 "arguments": { "code": "typeof count", "session": "mcp-persist", "reset": true }
             }),
         );
+        // 4. Omitting `session` defaults to persistent connection session, supports const redeclare and reset
+        server.call_tool(
+            json!(6),
+            &json!({
+                "name": "script",
+                "arguments": { "code": "const count = 40; count" }
+            }),
+        );
+        server.call_tool(
+            json!(7),
+            &json!({
+                "name": "script",
+                "arguments": { "code": "const count = 99; count + 1" }
+            }),
+        );
+        server.call_tool(
+            json!(8),
+            &json!({
+                "name": "script",
+                "arguments": { "code": "typeof count", "reset": true }
+            }),
+        );
 
         server.hang_up();
         orbit.join().unwrap();
@@ -991,6 +1078,21 @@ mod tests {
         let r5 = &answers["5"]["result"];
         assert_eq!(r5["isError"], false, "r5: {r5}");
         assert!(r5["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("undefined"));
+
+        let r6 = &answers["6"]["result"];
+        assert_eq!(r6["isError"], false, "r6: {r6}");
+        assert!(r6["content"][0]["text"].as_str().unwrap().contains("40"));
+
+        let r7 = &answers["7"]["result"];
+        assert_eq!(r7["isError"], false, "r7: {r7}");
+        assert!(r7["content"][0]["text"].as_str().unwrap().contains("100"));
+
+        let r8 = &answers["8"]["result"];
+        assert_eq!(r8["isError"], false, "r8: {r8}");
+        assert!(r8["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("undefined"));
@@ -1193,13 +1295,58 @@ mod tests {
             .contains("Slim MCP mode is active"));
 
         let listed = answers["2"]["result"]["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), 7);
+        assert_eq!(listed.len(), 3);
         assert!(listed.iter().any(|t| t["name"] == "script"));
+        assert!(listed.iter().any(|t| t["name"] == "hand_off"));
+        assert!(listed.iter().any(|t| t["name"] == "wait_for_control"));
         assert!(!listed.iter().any(|t| t["name"] == "tabs"));
 
         // Non-slim tool `tabs` is still callable directly via tools/call.
         assert_eq!(answers["3"]["result"]["isError"], false);
         assert_eq!(answers["3"]["result"]["content"][0]["text"], "tabs {}");
+    }
+
+    #[test]
+    fn slim_mode_exposes_three_tools_without_altering_full() {
+        let slim_names: Vec<&str> = tools::slim_tools().into_iter().map(|t| t.name).collect();
+        assert_eq!(slim_names, vec!["hand_off", "wait_for_control", "script"]);
+        for name in ["open", "snapshot", "read", "release"] {
+            let tool = tools::find(name).unwrap();
+            assert!(!tool.to_mcp()["description"].as_str().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn prompts_do_not_leak_heldout_benchmark_literals() {
+        let skill = crate::skill::skill_markdown();
+        let sources = [
+            ("SCRIPT_DESCRIPTION", tools::SCRIPT_DESCRIPTION),
+            ("SLIM_INSTRUCTIONS", SLIM_INSTRUCTIONS),
+            ("INSTRUCTIONS", tools::INSTRUCTIONS),
+            ("SKILL.md", skill.as_str()),
+        ];
+        for (source_name, text) in sources {
+            let lower = text.to_ascii_lowercase();
+            for forbidden in [
+                "deutsch",
+                "europe/lisbon",
+                "newsletter",
+                "create account",
+                "portugal",
+                "marta",
+                "sam lee",
+                "basalt",
+                "walnut",
+                "t-4821",
+                "orbit_releases_dir",
+                "v0.3.5",
+            ] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "{source_name} must not contain benchmark fixture literal {forbidden:?}"
+                );
+            }
+        }
     }
 
     #[test]

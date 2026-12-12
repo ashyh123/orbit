@@ -243,6 +243,83 @@ fn install_cli_and_setup_mcp_isolated() {
     assert!(!link_path.exists());
 }
 
+#[cfg(all(unix, feature = "script"))]
+#[test]
+fn concurrent_named_runs_share_one_host_and_can_reuse_the_name_after_close() {
+    use orbit_agent::script::session_host::{close_session, session_socket_path};
+    use std::sync::Barrier;
+
+    const ID: &str = "concurrent";
+    struct Cleanup<'a>(&'a Path, orbit_agent::socket::Stop);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = close_session(self.0, ID);
+            self.1.stop();
+        }
+    }
+
+    let base = TempDir::new("orbit-js", Some(Path::new("/tmp")));
+    let home = base.path().canonicalize().unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let agent = home.join("agent.sock");
+    let session = session_socket_path(&agent, ID);
+    assert!(session.as_os_str().len() <= 103);
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("ORBIT_DEV_AGENT_SOCKET", agent.to_str().unwrap()),
+        ("SEDNA_NO_AUTO_LAUNCH", "1"),
+    ];
+    let listener = Listener::bind(&agent).unwrap();
+    let (stop, stopped) = stop_pair().unwrap();
+    let cleanup = Cleanup(&agent, stop);
+    let server = thread::spawn(move || {
+        while let Ok(Some(stream)) = listener.accept_until(&stopped) {
+            handle_mock_cli_conn(stream, env!("CARGO_PKG_VERSION"));
+        }
+    });
+
+    let increment = || {
+        let result = run_orbit_json(
+            &[
+                "run",
+                "--session",
+                ID,
+                "--json",
+                "-e",
+                "globalThis.turn = (globalThis.turn || 0) + 1; return globalThis.turn;",
+            ],
+            &env,
+        );
+        result["value"].as_u64().unwrap()
+    };
+    let start = Barrier::new(4);
+    let mut values = thread::scope(|scope| {
+        let calls: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    increment()
+                })
+            })
+            .collect();
+        calls
+            .into_iter()
+            .map(|call| call.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    values.sort_unstable();
+    assert_eq!(values, [1, 2, 3, 4]);
+    assert_eq!(increment(), 5);
+    let close = run_orbit(&["session", "close", ID], &env);
+    assert!(close.status.success(), "{close:?}");
+    assert!(!session.exists());
+    assert!(!session.with_extension("meta").exists());
+    assert_eq!(increment(), 1);
+
+    drop(cleanup);
+    server.join().unwrap();
+}
+
 #[test]
 fn doctor_and_status_against_mock_cli_socket() {
     #[cfg(unix)]
@@ -396,7 +473,7 @@ fn audit_cli_handles_missing_and_filtered_logs() {
 }
 
 #[test]
-fn mcp_slim_exposes_seven_core_tools_under_12kb() {
+fn mcp_slim_exposes_three_core_tools_under_12kb() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sedna"))
         .args(["mcp", "--slim"])
         .stdin(std::process::Stdio::piped())
@@ -446,12 +523,12 @@ fn mcp_slim_exposes_seven_core_tools_under_12kb() {
     let tools = tools_list_line["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 3);
     let raw_len = serde_json::to_string(&tools_list_line["result"])
         .unwrap()
         .len();
     assert!(
-        raw_len < 15_000,
+        raw_len < 12_288,
         "slim tools/list payload grew to {raw_len} bytes"
     );
 }

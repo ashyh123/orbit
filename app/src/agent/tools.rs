@@ -2372,7 +2372,7 @@ fn actionable_tail(snapshot_text: &str) -> String {
     }
     let body = lines.join("\n");
     if body.len() <= OPEN_ACTS_MAX_BYTES {
-        format!("\n\nTo click or type in:\n{body}")
+        format!("\n\nTo click or type in (in a `script`: p.click(\"e1\")):\n{body}")
     } else {
         format!(
             "\n\n({} things to click or type in: take a `snapshot` to see them.)",
@@ -2983,7 +2983,7 @@ async fn collect_action_receipt(
         let kind = dlg["type"].as_str().unwrap_or("dialog");
         let msg = dlg["message"].as_str().unwrap_or_default();
         note.push_str(&format!(
-            " [Open {kind} dialog: {msg:?} — call `dialog` to accept or dismiss it.]"
+            " [Open {kind} dialog: {msg:?} — call `dialog` (in a script: `await page.dialog(true)` now, or `page.once(\"dialog\", d => d.accept())` before the action).]"
         ));
     }
 
@@ -9379,7 +9379,7 @@ mod tests {
         let snap = "Title\nhttps://x\n\n- button \"Reject all\" [ref=e2]\n- link \"Next\" [url=/p2, ref=e3]\n";
         assert_eq!(
             actionable_tail(snap),
-            "\n\nTo click or type in:\n- button \"Reject all\" [ref=e2]\n- link \"Next\" [url=/p2, ref=e3]"
+            "\n\nTo click or type in (in a `script`: p.click(\"e1\")):\n- button \"Reject all\" [ref=e2]\n- link \"Next\" [url=/p2, ref=e3]"
         );
         assert_eq!(
             actionable_tail("Title\n(Nothing on this page can be clicked)"),

@@ -465,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tasks", default="", help="comma-separated; default all (orders,shop,signup,thread,news,compare,returns)")
     p.add_argument("--trials", type=int, default=1, help="runs a side per task; 5+ for numbers to keep")
     p.add_argument("--sedna-mode", choices=("slim", "full", "micro"), default="slim",
-                   help="`sedna mcp` surface: slim (7 tools, what `sedna setup` installs), full (43), micro (1)")
+                   help="`sedna mcp` surface: slim (3 tools, what `sedna setup` installs), full (43), micro (1)")
     p.add_argument("--model", default="sonnet")
     p.add_argument("--max-turns", type=int, default=20)
     p.add_argument("--timeout", type=float, default=180.0, help="seconds per run")
