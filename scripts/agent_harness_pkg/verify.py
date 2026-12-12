@@ -3106,7 +3106,12 @@ try {{
   const body = await r.json();
   const raw = await r.text();
   const asString = r.text.slice(0, 1) + `${{r.text}}`.slice(0, 1) + r.text.length;
-  return {{ snap, text, items: Array.isArray(body.items) ? body.items.length : -1, raw: raw.slice(0, 1), summary: typeof r.summary, asString, rawLen: raw.length }};
+  await p.goto({json.dumps(ctx.srv.url("/watch-iframe"))});
+  await p.waitForText("IFRAME_L1_READY", 3000);
+  await p.waitForText("IFRAME_L2_READY", 3000);
+  await p.click("css:#replace-iframe");
+  await p.waitForText("IFRAME_REPLACED_READY", 3000);
+  return {{ snap, text, items: Array.isArray(body.items) ? body.items.length : -1, raw: raw.slice(0, 1), summary: typeof r.summary, asString, rawLen: raw.length, iframeWaitOk: true }};
 }} finally {{
   await p.close().catch(() => null);
 }}
@@ -3121,6 +3126,8 @@ try {{
         raise CheckFailed(f"r.text does not also read as the body string: {out!r}")
     if out.get("items", -1) <= 0 or out.get("raw") != "{" or out.get("summary") != "string":
         raise CheckFailed(f"fetch reply is not Response-like: {out!r}")
+    if not out.get("iframeWaitOk"):
+        raise CheckFailed(f"iframe waitForText did not succeed: {out!r}")
 
 
 # ---------------------------------------------------------------------------

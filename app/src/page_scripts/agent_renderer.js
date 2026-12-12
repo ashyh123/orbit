@@ -56,6 +56,8 @@
   const frRegister = _FinalizationRegistry ? _FinalizationRegistry.prototype.register : null;
   const setHas = Set.prototype.has;
   const setAdd = Set.prototype.add;
+  const setClear = Set.prototype.clear;
+  const setForEach = Set.prototype.forEach;
   const moObserve = MutationObserver.prototype.observe;
   const moDisconnect = MutationObserver.prototype.disconnect;
   const promiseResolve = _Promise.resolve.bind(_Promise);
@@ -2838,6 +2840,8 @@
 
   // --- Op: watch_arm / watch_cancel (Push-based DOM & navigation watch) ---
   const activeWatches = new _Map();
+  const observedWatchDocs = new _Set();
+  const watchedIframes = new _Set();
   let watchObserver = null;
   let watchNavListenersInstalled = false;
 
@@ -2888,6 +2892,57 @@
     return true;
   }
 
+  function collectSameOriginFrameDocs(rootDoc, maxDepth) {
+    const out = [];
+    const seen = new _Set();
+    if (!rootDoc || !docGetElementsByTagName) return out;
+    call(setAdd, seen, rootDoc);
+    function visit(d, depth) {
+      if (depth >= maxDepth) return;
+      const tags = ['iframe', 'frame'];
+      for (let t = 0; t < tags.length; t++) {
+        let coll = null;
+        try {
+          coll = call(docGetElementsByTagName, d, tags[t]);
+        } catch (_) {
+          continue;
+        }
+        const len = collLength(coll);
+        for (let i = 0; i < len; i++) {
+          const child = getAccessibleIframeDoc(coll[i]);
+          if (child && !call(setHas, seen, child)) {
+            call(setAdd, seen, child);
+            out[out.length] = child;
+            visit(child, depth + 1);
+          }
+        }
+      }
+    }
+    visit(rootDoc, 0);
+    return out;
+  }
+
+  function bodyHasText(targetDoc, text) {
+    const body = getDocBody ? call(getDocBody, targetDoc) : null;
+    if (!body) return false;
+    let txt = null;
+    if (getInnerText) {
+      try {
+        txt = call(getInnerText, body);
+      } catch (_) {
+        txt = null;
+      }
+    }
+    if (typeof txt !== 'string' && getTextContent) {
+      try {
+        txt = call(getTextContent, body);
+      } catch (_) {
+        txt = null;
+      }
+    }
+    return typeof txt === 'string' && call(strIndexOf, txt, text) !== -1;
+  }
+
   function evaluateSingleWatchCondition(cond) {
     if (!cond || typeof cond !== 'object') return false;
     const kind = cond.kind;
@@ -2909,26 +2964,12 @@
     }
     if (kind === 'text') {
       if (typeof cond.text !== 'string') return false;
-      const body = getDocBody ? call(getDocBody, doc) : null;
-      if (!body) return false;
-      let txt = '';
-      try {
-        txt = getInnerText
-          ? call(getInnerText, body)
-          : getTextContent
-            ? call(getTextContent, body)
-            : '';
-      } catch (_) {
-        return false;
+      if (bodyHasText(doc, cond.text)) return true;
+      const frameDocs = collectSameOriginFrameDocs(doc, 3);
+      for (let i = 0; i < frameDocs.length; i++) {
+        if (bodyHasText(frameDocs[i], cond.text)) return true;
       }
-      if (typeof txt !== 'string') {
-        try {
-          txt = getTextContent ? call(getTextContent, body) : '';
-        } catch (_) {
-          return false;
-        }
-      }
-      return typeof txt === 'string' && call(strIndexOf, txt, cond.text) !== -1;
+      return false;
     }
     if (kind === 'url') {
       if (typeof cond.url !== 'string') return false;
@@ -2988,11 +3029,66 @@
     watchNavListenersInstalled = add;
   }
 
+  function onWatchMutationOrFrameLoad() {
+    syncWatchFrameObservers();
+    evaluateActiveWatches();
+  }
+
+  function syncWatchFrameObservers() {
+    if (!watchObserver) return;
+    const docs = [doc];
+    const frameDocs = collectSameOriginFrameDocs(doc, 3);
+    for (let i = 0; i < frameDocs.length; i++) {
+      docs[docs.length] = frameDocs[i];
+    }
+    for (let i = 0; i < docs.length; i++) {
+      const targetDoc = docs[i];
+      if (!targetDoc) continue;
+      if (!call(setHas, observedWatchDocs, targetDoc)) {
+        const targetRoot = (getDocElement ? call(getDocElement, targetDoc) : null) || targetDoc;
+        if (targetRoot) {
+          try {
+            call(moObserve, watchObserver, targetRoot, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              characterData: true,
+            });
+            call(setAdd, observedWatchDocs, targetDoc);
+          } catch (_) {}
+        }
+      }
+      if (!docGetElementsByTagName) continue;
+      const tags = ['iframe', 'frame'];
+      for (let t = 0; t < tags.length; t++) {
+        let coll = null;
+        try {
+          coll = call(docGetElementsByTagName, targetDoc, tags[t]);
+        } catch (_) {
+          continue;
+        }
+        const len = collLength(coll);
+        for (let j = 0; j < len; j++) {
+          const frameEl = coll[j];
+          if (frameEl && !call(setHas, watchedIframes, frameEl)) {
+            safeCall(etAddEventListener, frameEl, undefined, 'load', onWatchMutationOrFrameLoad);
+            call(setAdd, watchedIframes, frameEl);
+          }
+        }
+      }
+    }
+  }
+
   function teardownWatchListeners() {
     if (watchObserver) {
       safeCall(moDisconnect, watchObserver, undefined);
       watchObserver = null;
     }
+    call(setForEach, watchedIframes, function(frameEl) {
+      safeCall(etRemoveEventListener, frameEl, undefined, 'load', onWatchMutationOrFrameLoad);
+    });
+    call(setClear, watchedIframes);
+    call(setClear, observedWatchDocs);
     if (watchNavListenersInstalled) {
       toggleWatchNavListeners(false);
     }
@@ -3026,20 +3122,11 @@
   function ensureWatchListeners() {
     ensureTeardownHook();
     if (!watchObserver) {
-      const root = (getDocElement ? call(getDocElement, doc) : null) || doc;
-      if (root) {
-        try {
-          const obs = new _MutationObserver(evaluateActiveWatches);
-          call(moObserve, obs, root, {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            characterData: true,
-          });
-          watchObserver = obs;
-        } catch (_) {}
-      }
+      try {
+        watchObserver = new _MutationObserver(onWatchMutationOrFrameLoad);
+      } catch (_) {}
     }
+    syncWatchFrameObservers();
     if (!watchNavListenersInstalled) {
       toggleWatchNavListeners(true);
     }

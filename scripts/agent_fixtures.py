@@ -341,6 +341,79 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/watch-iframe":
+            body = _html_page(
+                "Orbit Watch Iframe Fixture",
+                """
+                <h1>Watch Iframe Fixture</h1>
+                <button id="replace-iframe" type="button">Replace Iframe</button>
+                <div id="dynamic-slot">
+                  <iframe id="dynamic-iframe" src="/watch-iframe-initial" width="320" height="60"></iframe>
+                </div>
+                <iframe id="l1-frame" src="/watch-iframe-l1" width="360" height="160"></iframe>
+                <script>
+                  document.getElementById('replace-iframe').addEventListener('click', () => {
+                    const slot = document.getElementById('dynamic-slot');
+                    const next = document.createElement('iframe');
+                    next.id = 'dynamic-iframe-next';
+                    next.src = '/watch-iframe-replaced';
+                    next.width = '320';
+                    next.height = '60';
+                    slot.replaceChildren(next);
+                  });
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/watch-iframe-l1":
+            body = _html_page(
+                "Watch Iframe L1",
+                """
+                <p id="l1-out">IFRAME_L1_PENDING</p>
+                <iframe id="l2-frame" src="/watch-iframe-l2" width="300" height="70"></iframe>
+                <script>
+                  setTimeout(() => {
+                    document.getElementById('l1-out').textContent = 'IFRAME_L1_READY';
+                  }, 120);
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/watch-iframe-l2":
+            body = _html_page(
+                "Watch Iframe L2",
+                """
+                <p id="l2-out">IFRAME_L2_PENDING</p>
+                <script>
+                  setTimeout(() => {
+                    document.getElementById('l2-out').textContent = 'IFRAME_L2_READY';
+                  }, 120);
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/watch-iframe-initial":
+            body = _html_page(
+                "Watch Iframe Initial",
+                """<p id="dyn-out">IFRAME_INITIAL</p>""",
+            )
+            self._send(body)
+            return
+
+        if path == "/watch-iframe-replaced":
+            body = _html_page(
+                "Watch Iframe Replaced",
+                """<p id="dyn-out">IFRAME_REPLACED_READY</p>""",
+            )
+            self._send(body)
+            return
+
         if path == "/iframe-shadow":
             oopif_src = f"{self.cross_origin_base}/oopif-inner"
             body = _html_page(
