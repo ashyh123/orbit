@@ -762,24 +762,24 @@
     return res;
   }
 
+  function _isFillFieldMeta(m) {
+    return Boolean(m && !m.isReveal && m.key !== null);
+  }
+
   function _recordFillBatchResults(batchRes, meta, filled, notFilled) {
-    let failed = false;
-    const errors = [];
     const bSteps = Array.isArray(batchRes?.steps) ? batchRes.steps : null;
     if (!bSteps) {
-      if (batchRes?.ok === false) {
-        const err = batchRes.error || batchRes.text || "batch failed";
-        errors.push(err);
-        for (const m of meta) {
-          if (m && !m.isReveal && m.key !== null) notFilled.push({ field: m.key, why: err });
-        }
-        return { failed: true, errors };
+      const keys = meta.filter(_isFillFieldMeta).map((m) => m.key);
+      if (batchRes?.ok !== false) {
+        filled.push(...keys);
+        return { failed: false, errors: [] };
       }
-      for (const m of meta) {
-        if (m && !m.isReveal && m.key !== null) filled.push(m.key);
-      }
-      return { failed: false, errors };
+      const err = batchRes.error || batchRes.text || "batch failed";
+      notFilled.push(...keys.map((field) => ({ field, why: err })));
+      return { failed: true, errors: [err] };
     }
+    let failed = false;
+    const errors = [];
     for (let i = 0; i < bSteps.length; i++) {
       const st = bSteps[i];
       const m = meta[i];
@@ -787,12 +787,36 @@
         failed = true;
         const err = st.error || st.text || "step failed";
         errors.push(err);
-        if (m && !m.isReveal && m.key !== null) notFilled.push({ field: m.key, why: err });
-      } else if (m && !m.isReveal && m.key !== null) {
+        if (_isFillFieldMeta(m)) notFilled.push({ field: m.key, why: err });
+      } else if (_isFillFieldMeta(m)) {
         filled.push(m.key);
       }
     }
     return { failed, errors };
+  }
+
+  async function _runOneComboboxOp(page, op, shown, mode) {
+    let nextShown = shown;
+    if (op.hit.reveal && op.hit.reveal !== nextShown) {
+      await _click(page, { locator: op.hit.reveal }, mode);
+      nextShown = op.hit.reveal;
+    }
+    if (op.hit.kind === "autocomplete") {
+      await _call("type", { tab: page.id, locator: op.hit.locator, text: String(op.val), clear: true, ...mode });
+      await sleep(80);
+    } else {
+      await _click(page, { locator: op.hit.locator }, mode);
+    }
+    const optRes = await page.eval(_resolveComboboxOption, {
+      triggerLocator: op.hit.locator,
+      value: String(op.val),
+      token: "loc" + (++_locSeq),
+    });
+    if (!optRes?.locator) {
+      return { ok: false, shown: nextShown, why: optRes?.error || `no option "${op.val}"` };
+    }
+    await _click(page, { locator: optRes.locator }, mode);
+    return { ok: true, shown: nextShown };
   }
 
   async function _runComboboxOps(page, comboboxOps, opts) {
@@ -801,39 +825,21 @@
     let failed = false;
     const errors = [];
     for (const op of comboboxOps) {
+      let step;
       try {
-        if (op.hit.reveal && op.hit.reveal !== shown) {
-          await _click(page, { locator: op.hit.reveal }, mode);
-          shown = op.hit.reveal;
-        }
-        if (op.hit.kind === "autocomplete") {
-          await _call("type", { tab: page.id, locator: op.hit.locator, text: String(op.val), clear: true, ...mode });
-          await sleep(80);
-        } else {
-          await _click(page, { locator: op.hit.locator }, mode);
-        }
-        const optRes = await page.eval(_resolveComboboxOption, {
-          triggerLocator: op.hit.locator,
-          value: String(op.val),
-          token: "loc" + (++_locSeq),
-        });
-        if (optRes?.locator) {
-          await _click(page, { locator: optRes.locator }, mode);
-          filled.push(op.key);
-          continue;
-        }
-        failed = true;
-        const why = optRes?.error || `no option "${op.val}"`;
-        notFilled.push({ field: op.key, why });
-        errors.push(why);
-        if (stopOnError) break;
+        step = await _runOneComboboxOp(page, op, shown, mode);
+        shown = step.shown;
       } catch (err) {
-        failed = true;
-        const why = err?.message ? String(err.message) : String(err);
-        notFilled.push({ field: op.key, why });
-        errors.push(why);
-        if (stopOnError) break;
+        step = { ok: false, why: err?.message ? String(err.message) : String(err) };
       }
+      if (step.ok) {
+        filled.push(op.key);
+        continue;
+      }
+      failed = true;
+      notFilled.push({ field: op.key, why: step.why });
+      errors.push(step.why);
+      if (stopOnError) break;
     }
     return { failed, errors };
   }
