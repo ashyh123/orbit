@@ -173,6 +173,25 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/sleep-shadow-draft":
+            body = _html_page(
+                "Orbit Sleep Shadow Draft",
+                """
+                <h1>Sleep Shadow Draft</h1>
+                <div id="shadow-host"></div>
+                <script>
+                  window.__shadowLoadToken = Math.random().toString(36).slice(2);
+                  const root = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+                  const ta = document.createElement('textarea');
+                  ta.id = 'shadow-draft-box';
+                  ta.placeholder = 'Shadow draft text';
+                  root.appendChild(ta);
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
         if path == "/late-price":
             # A price filled in by script after the page has loaded.
             body = _html_page(
