@@ -140,6 +140,10 @@ struct Tab {
     resume_url: Option<String>,
     /// When the tab was last showing, in seconds since the epoch.
     last_used: u64,
+    /// When the tab last stopped being shown (monotonic, so lid-close sleep
+    /// does not count toward short freeze/sleep timers). `None` while shown or
+    /// before first load.
+    inactive_since: Option<Instant>,
     /// The page's process died, and the page has not been reloaded since.
     crashed: Option<CrashKind>,
     /// The folder it is in, in its space. Only ever set on pinned tabs.
@@ -164,6 +168,7 @@ impl Tab {
             favicon: None,
             resume_url: None,
             last_used: crate::session::unix_now(),
+            inactive_since: None,
             crashed: None,
             folder: None,
             profile: None,
@@ -278,6 +283,12 @@ impl Space {
 
     fn is_agent_controlled(&self) -> bool {
         self.control.is_some()
+    }
+
+    fn is_task_space(&self) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|control| control.created_for_task)
     }
 
     fn has_protected_content(&self) -> bool {
@@ -1834,6 +1845,34 @@ impl BrowserWindow {
         Self::watch_split_focus(tab_id, webview, window, cx);
     }
 
+    /// Marks a tab as hidden in the background, starting its monotonic
+    /// inactive clock if not already running.
+    pub(super) fn mark_tab_hidden(&mut self, id: u64) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.inactive_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Marks a tab as actively shown, clearing its inactive clock and any
+    /// pending idle/pressure probe.
+    pub(super) fn mark_tab_active(&mut self, id: u64) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.last_used = crate::session::unix_now();
+            tab.inactive_since = None;
+        }
+        self.idle.clear_pending_probe(id);
+    }
+
+    /// Marks a background tab as explicitly woken, resetting its idle clocks so
+    /// it stays loaded for a full interval.
+    pub(super) fn mark_tab_woken(&mut self, id: u64) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.last_used = crate::session::unix_now();
+            tab.inactive_since = Some(Instant::now());
+        }
+        self.idle.clear_pending_probe(id);
+    }
+
     /// Shows a tab, loading it first if it has never been opened. A tab in
     /// another space switches to that space.
     fn activate(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1852,6 +1891,11 @@ impl BrowserWindow {
         }
         // Whatever was asked for last is what shows.
         self.waiting_for_profile = None;
+        let prev_shown = if self.active != Some(id) && !self.tabs_together(self.active, id) {
+            self.visible_pane_ids()
+        } else {
+            Vec::new()
+        };
         if self.active != Some(id) {
             self.close_find(window, cx);
             self.close_space_editor(window, cx);
@@ -1881,6 +1925,14 @@ impl BrowserWindow {
         // What the person shows is not the agent's target: only the agent's
         // own calls move `control.active_tab`.
         self.active = Some(id);
+        for prev_id in prev_shown {
+            if !self.shows_tab(prev_id) {
+                self.mark_tab_hidden(prev_id);
+            }
+        }
+        for shown_id in self.visible_pane_ids() {
+            self.mark_tab_active(shown_id);
+        }
         // A tab has been chosen in this run: the one that came back asleep
         // is no longer what to show next time.
         self.session.a_tab_was_shown();
@@ -2711,6 +2763,9 @@ impl BrowserWindow {
             if !keep_osr_visible {
                 webview.read(cx).set_hidden(true);
             }
+        }
+        for shown_id in self.visible_pane_ids() {
+            self.mark_tab_hidden(shown_id);
         }
         self.active = None;
         self.current = index;

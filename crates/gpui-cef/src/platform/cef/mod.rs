@@ -782,6 +782,7 @@ pub(crate) fn popup_created(shared: &Rc<Shared>, browser: &mut Browser) {
             None => log::error!("CEF created no native view for a popup"),
         }
     }
+    shared.set_hidden(true);
     POPUPS.with(|popups| {
         popups.borrow_mut().insert(
             seed.id,
@@ -838,6 +839,7 @@ impl Webview {
     /// Creates the webview and starts loading the first page.
     pub fn new(window: &mut Window, cx: &mut Context<Self>, options: WebviewOptions) -> Self {
         let shared = Shared::new(options.url.clone());
+        shared.set_hidden(options.hidden);
         // Provisional size until layout runs. CEF refuses to create a browser
         // with a zero-sized view.
         let initial_bounds = options.initial_bounds.unwrap_or(Bounds {
@@ -1099,6 +1101,7 @@ impl Webview {
             shared.set_layout(bounds, window.scale_factor(), native::parent_view(window));
             shared.request_native_hidden(false);
         }
+        shared.set_hidden(false);
         Some(Self::finish(
             shared,
             media,
@@ -1723,47 +1726,18 @@ impl Webview {
         self.shared.is_frozen()
     }
 
-    /// Asks V8 to release as much JS heap memory as possible without unloading the page.
-    pub fn purge_js_memory(&self) {
-        #[cfg(target_os = "macos")]
-        if self.shared.webkit().is_some() {
-            return;
-        }
-        if let Some(host) = self.host() {
-            host.execute_dev_tools_method(
-                0,
-                Some(&"Memory.forciblyPurgeJavaScriptMemory".into()),
-                None,
-            );
-        }
-    }
-
-    /// Freezes a background Chromium page via `Page.setWebLifecycleState("frozen")`
-    /// after purging JS memory. Returns `false` if already frozen, WebKit, or no host.
+    /// Freezes a hidden background Chromium page via `Page.setWebLifecycleState("frozen")`.
+    /// Returns `false` if visible, already frozen, WebKit, or no host.
     pub fn freeze(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        if self.shared.webkit().is_some() {
-            return false;
-        }
-        if self.shared.is_frozen() {
-            return false;
-        }
-        self.purge_js_memory();
-        if self.set_web_lifecycle_state("frozen") {
-            self.shared.set_frozen(true);
-            true
-        } else {
-            false
-        }
+        self.shared
+            .transition_freeze(|| self.set_web_lifecycle_state("frozen"))
     }
 
     /// Resumes a frozen Chromium page via `Page.setWebLifecycleState("active")`.
     pub fn unfreeze(&self) {
-        if !self.shared.is_frozen() {
-            return;
-        }
-        self.shared.set_frozen(false);
-        self.set_web_lifecycle_state("active");
+        self.shared.transition_unfreeze(|| {
+            self.set_web_lifecycle_state("active");
+        });
     }
 
     fn set_web_lifecycle_state(&self, state: &str) -> bool {
@@ -1787,9 +1761,9 @@ impl Webview {
     /// Tells CEF whether the page is on screen. A hidden page stops painting
     /// and throttles its timers, which is what keeps background tabs cheap.
     pub fn set_hidden(&self, hidden: bool) {
-        if !hidden {
-            self.unfreeze();
-        }
+        self.shared.transition_hidden(hidden, || {
+            self.set_web_lifecycle_state("active");
+        });
         if let Some(host) = self.host() {
             host.was_hidden(hidden as _);
         }

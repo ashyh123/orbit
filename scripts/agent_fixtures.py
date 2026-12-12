@@ -136,6 +136,43 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/sleep-interactive":
+            body = _html_page(
+                "Orbit Sleep Interactive",
+                """
+                <h1>Sleep Interactive</h1>
+                <div>
+                  <button id="inc-btn" type="button">Increment</button>
+                  <span id="count">0</span>
+                </div>
+                <div>
+                  <textarea id="draft-box" placeholder="Draft text"></textarea>
+                </div>
+                <div>Ticks: <span id="ticks">0</span></div>
+                <script>
+                  window.__sleepEvents = { freeze: 0, resume: 0 };
+                  document.addEventListener('freeze', () => {
+                    window.__sleepEvents.freeze += 1;
+                  });
+                  document.addEventListener('resume', () => {
+                    window.__sleepEvents.resume += 1;
+                  });
+                  let count = 0;
+                  document.getElementById('inc-btn').addEventListener('click', () => {
+                    count += 1;
+                    document.getElementById('count').textContent = String(count);
+                  });
+                  let ticks = 0;
+                  setInterval(() => {
+                    ticks += 1;
+                    document.getElementById('ticks').textContent = String(ticks);
+                  }, 200);
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
         if path == "/late-price":
             # A price filled in by script after the page has loaded.
             body = _html_page(

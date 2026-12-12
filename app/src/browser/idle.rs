@@ -52,16 +52,14 @@ const TICK: Duration = Duration::from_secs(30);
 /// How long a background tab in the active Space waits before freezing.
 const TAB_FREEZE_DELAY: Duration = Duration::from_secs(120);
 /// How long a background tab in another Space waits before freezing.
-const SPACE_FREEZE_DELAY: Duration = Duration::from_secs(30);
-/// How often a notifying background tab purges JS memory without unloading.
-const NOTIFY_PURGE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const SPACE_FREEZE_DELAY: Duration = Duration::from_secs(120);
 /// How many Today tabs stay loaded under `Warning` memory pressure; the least
 /// recently used beyond it are asked to sleep. Pinned tabs and favorites are the
 /// apps people keep open for their messages, so they are left out.
 const WARN_PRESSURE_CAP: usize = 3;
 /// How long a tab asked under `Warning` gets to answer before its silence
-/// counts as nothing to lose. The ask goes out when macOS says memory is
-/// short, which can be just before a look, so the look alone is no deadline.
+/// counts as unknown and enters backoff. The ask goes out when macOS says memory
+/// is short, which can be just before a look, so the look alone is no deadline.
 const PRESSURE_ANSWER_WINDOW: Duration = Duration::from_secs(10);
 /// How long an agent still connected must go without a call before its
 /// Space may go cold: long enough for it to think between steps.
@@ -125,8 +123,6 @@ pub(super) struct IdleTabs {
     /// Tabs put to sleep since an agent last reached their page, so the next
     /// agent call that does is told, once, that the page was reloaded.
     slept: HashSet<u64>,
-    /// When each notifying background tab last had `purge_js_memory()` run.
-    last_notify_purge: HashMap<u64, u64>,
     /// Pre-warmed spare OSR webview for active agent sessions (0 when idle).
     pub(super) spare_agent_tab: Option<SpareAgentTab>,
     /// Debounced timer task that allocates a replacement `spare_agent_tab`.
@@ -143,9 +139,13 @@ impl IdleTabs {
             .insert(id, now.saturating_add(BUSY_BACKOFF.as_secs()));
     }
 
+    pub(super) fn clear_pending_probe(&mut self, id: u64) {
+        self.asked.remove(&id);
+        self.pressure_asked.remove(&id);
+    }
+
     fn prune(&mut self, existing: &HashSet<u64>, now: u64) {
         self.slept.retain(|id| existing.contains(id));
-        self.last_notify_purge.retain(|id, _| existing.contains(id));
         self.busy_until
             .retain(|id, until| existing.contains(id) && now < *until);
     }
@@ -187,13 +187,21 @@ struct SpaceUse {
 }
 
 /// Whether nobody is in a Space any more, so all of it may sleep. `limit` is
-/// `space_sleep_minutes`; `None` turns this off.
+/// `space_sleep_minutes`; `None` turns this off. Idle duration is measured from
+/// the later of user last-left and agent last-call-finished (`quiet_for`).
 fn is_cold(space: &SpaceUse, limit: Option<Duration>, now: u64) -> bool {
     let Some(limit) = limit else {
         return false;
     };
-    !space.shown
-        && agent_lets_go(space.agent)
+    if space.shown {
+        return false;
+    }
+    let agent_quiet_long_enough = match space.agent {
+        None | Some(AgentUse::Finished) => true,
+        Some(AgentUse::TakenOver) => false,
+        Some(AgentUse::Working { quiet_for, calling }) => !calling && quiet_for >= limit,
+    };
+    agent_quiet_long_enough
         && space
             .last_used
             .is_none_or(|last| now.saturating_sub(last) >= limit.as_secs())
@@ -227,6 +235,7 @@ struct TabUse {
     playing_audio: bool,
     in_active_space: bool,
     last_used: u64,
+    inactive_elapsed: Duration,
 }
 
 impl TabUse {
@@ -245,13 +254,24 @@ impl TabUse {
     fn unused_for(&self, limit: Duration, now: u64) -> bool {
         now.saturating_sub(self.last_used) >= limit.as_secs()
     }
+
+    fn inactive_for(&self, limit: Duration) -> bool {
+        self.inactive_elapsed >= limit
+    }
 }
 
 /// The Today tabs due for the archive. A loaded one is asked first, like one
 /// going to sleep, and each look asks again, as it may be done by now.
 fn to_archive(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
     tabs.iter()
-        .filter(|tab| !tab.pinned && !tab.in_use && !tab.in_call && !tab.held && !tab.playing_audio)
+        .filter(|tab| {
+            !tab.pinned
+                && !tab.in_use
+                && !tab.in_call
+                && !tab.notifies
+                && !tab.held
+                && !tab.playing_audio
+        })
         .filter(|tab| tab.unused_for(limit, now))
         .map(|tab| tab.id)
         .collect()
@@ -259,10 +279,10 @@ fn to_archive(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
 
 /// The loaded tabs that could be unloaded. A crashed tab is left, so its row
 /// keeps saying what happened to it.
-fn to_sleep(tabs: &[TabUse], limit: Duration, now: u64) -> Vec<u64> {
+fn to_sleep(tabs: &[TabUse], limit: Duration) -> Vec<u64> {
     tabs.iter()
         .filter(|tab| tab.loaded && !tab.stays_awake())
-        .filter(|tab| tab.unused_for(limit, now))
+        .filter(|tab| tab.inactive_for(limit))
         .map(|tab| tab.id)
         .collect()
 }
@@ -274,7 +294,7 @@ fn can_freeze(tab: &TabUse) -> bool {
 
 /// The loaded background tabs that are ready to freeze. Tabs in the active
 /// Space use `tab_limit`, while tabs in other Spaces use `space_limit`.
-fn to_freeze(tabs: &[TabUse], tab_limit: Duration, space_limit: Duration, now: u64) -> Vec<u64> {
+fn to_freeze(tabs: &[TabUse], tab_limit: Duration, space_limit: Duration) -> Vec<u64> {
     tabs.iter()
         .filter(|tab| can_freeze(tab))
         .filter(|tab| {
@@ -283,7 +303,7 @@ fn to_freeze(tabs: &[TabUse], tab_limit: Duration, space_limit: Duration, now: u
             } else {
                 space_limit
             };
-            tab.unused_for(limit, now)
+            tab.inactive_for(limit)
         })
         .map(|tab| tab.id)
         .collect()
@@ -299,7 +319,7 @@ fn to_freeze_eligible(
     asked: &HashSet<u64>,
     busy_until: &HashMap<u64, u64>,
 ) -> Vec<u64> {
-    to_freeze(tabs, tab_limit, space_limit, now)
+    to_freeze(tabs, tab_limit, space_limit)
         .into_iter()
         .filter(|id| !asked.contains(id) && !is_busy(busy_until, *id, now))
         .collect()
@@ -329,7 +349,7 @@ fn decide_idle_answer(
         return IdleAnswerAction::Archive;
     }
     let eligible_to_sleep = sleep_limit
-        .is_some_and(|limit| to_sleep(user_tabs, limit, now).contains(&id))
+        .is_some_and(|limit| to_sleep(user_tabs, limit).contains(&id))
         || sleep_ids.contains(&id);
     if eligible_to_sleep {
         IdleAnswerAction::Sleep
@@ -369,14 +389,15 @@ impl BrowserWindow {
         .detach();
     }
 
-    /// The tabs of the person's own Spaces, for the per-tab timer, the
-    /// pressure cap and the archive. Agent Spaces only sleep as a whole, once cold.
+    /// The tabs of the person's own Spaces (and borrowed user Spaces), for the
+    /// per-tab timer, the pressure cap and the archive. Agent TaskSpaces only
+    /// sleep as a whole, once cold.
     fn tab_uses(&self, cx: &Context<Self>) -> Vec<TabUse> {
         let window_id = self.browser_window_id(cx);
         self.spaces
             .iter()
             .enumerate()
-            .filter(|(_, space)| !space.is_agent_controlled())
+            .filter(|(_, space)| !space.is_task_space())
             .flat_map(|(index, space)| {
                 let in_active_space = index == self.current;
                 space
@@ -426,6 +447,10 @@ impl BrowserWindow {
             playing_audio: self.page_ui.audio.is_audible(tab.id),
             in_active_space,
             last_used: tab.last_used,
+            inactive_elapsed: tab
+                .inactive_since
+                .filter(|_| !self.shows_tab(tab.id))
+                .map_or(Duration::ZERO, |since| since.elapsed()),
         }
     }
 
@@ -470,11 +495,11 @@ impl BrowserWindow {
         }
     }
 
-    /// The loaded tabs of every cold agent Space that may sleep now.
+    /// The loaded tabs of every cold agent TaskSpace that may sleep now.
     fn cold_space_tabs(&self, limit: Option<Duration>, now: u64, cx: &Context<Self>) -> Vec<u64> {
         let window_id = self.browser_window_id(cx);
         (0..self.spaces.len())
-            .filter(|&index| self.spaces[index].is_agent_controlled())
+            .filter(|&index| self.spaces[index].is_task_space())
             .filter(|&index| is_cold(&self.space_use(index, cx), limit, now))
             .flat_map(|index| {
                 let space = &self.spaces[index];
@@ -491,14 +516,13 @@ impl BrowserWindow {
             .collect()
     }
 
-    /// Tabs of agent-controlled Spaces whose agent is idle or finished,
+    /// Tabs of agent TaskSpaces whose agent is idle or finished,
     /// eligible for eviction under `Level::Warning` memory pressure.
     fn idle_agent_space_tabs(&self, cx: &Context<Self>) -> Vec<TabUse> {
         let window_id = self.browser_window_id(cx);
         (0..self.spaces.len())
             .filter(|&index| {
-                self.spaces[index].is_agent_controlled()
-                    && agent_lets_go(self.space_use(index, cx).agent)
+                self.spaces[index].is_task_space() && agent_lets_go(self.space_use(index, cx).agent)
             })
             .flat_map(|index| {
                 let space = &self.spaces[index];
@@ -536,6 +560,7 @@ impl BrowserWindow {
 
     fn tend_idle_tabs(&mut self, cx: &mut Context<Self>) {
         let now = unix_now();
+        let instant_now = Instant::now();
         let showing: Vec<u64> = self
             .all_tabs()
             .map(|tab| tab.id)
@@ -544,25 +569,43 @@ impl BrowserWindow {
         for id in showing {
             if let Some(tab) = self.tab_mut(id) {
                 tab.last_used = now;
+                tab.inactive_since = None;
+            }
+        }
+        let missing_inactive: Vec<u64> = self
+            .all_tabs()
+            .filter(|tab| {
+                tab.webview.is_some() && !self.shows_tab(tab.id) && tab.inactive_since.is_none()
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for id in missing_inactive {
+            if let Some(tab) = self.tab_mut(id) {
+                tab.inactive_since = Some(instant_now);
             }
         }
         let unanswered = std::mem::take(&mut self.idle.asked);
-        // No answer by the next look counts as nothing to lose, for a tab
-        // asked under memory pressure as for any other, once it has had
-        // `PRESSURE_ANSWER_WINDOW` to answer. One asked just before this look
-        // waits for the next, and its answer is still heard.
+        // Unanswered probes (normal or pressure past `PRESSURE_ANSWER_WINDOW`)
+        // are treated as unknown and enter a bounded backoff rather than being
+        // blindly discarded. One asked just before this look waits for the
+        // next, and its answer is still heard.
         let (due, waiting) = split_pressure_asks(
             std::mem::take(&mut self.idle.pressure_asked),
             &unanswered,
-            Instant::now(),
+            instant_now,
         );
         for id in waiting.keys() {
             self.idle.asked.insert(*id);
         }
-        self.idle.pressure_asked = waiting;
         for id in due {
-            self.sleep_tab(id, cx);
+            self.idle.mark_busy(id, now);
         }
+        for id in &unanswered {
+            if !waiting.contains_key(id) {
+                self.idle.mark_busy(*id, now);
+            }
+        }
+        self.idle.pressure_asked = waiting;
         if let Some(limit) = self.archive_limit() {
             let uses = self.tab_uses(cx);
             let mut archived = Vec::new();
@@ -571,7 +614,7 @@ impl BrowserWindow {
                     continue;
                 }
                 let loaded = uses.iter().any(|tab| tab.id == id && tab.loaded);
-                if !loaded || unanswered.contains(&id) {
+                if !loaded {
                     archived.push(id);
                 } else {
                     self.ask_if_idle(id, cx);
@@ -592,39 +635,11 @@ impl BrowserWindow {
         ) {
             self.freeze_tab(id, cx);
         }
-        for tab in &uses {
-            if tab.loaded && tab.notifies && !tab.in_use {
-                let last = self
-                    .idle
-                    .last_notify_purge
-                    .get(&tab.id)
-                    .copied()
-                    .unwrap_or(tab.last_used);
-                if now.saturating_sub(last) >= NOTIFY_PURGE_INTERVAL.as_secs()
-                    && !self.shows_tab(tab.id)
-                    && !self.agent_needs(tab.id, cx)
-                {
-                    let purged = if let Some(webview) = self
-                        .all_tabs()
-                        .find(|t| t.id == tab.id)
-                        .and_then(|t| t.webview.as_ref())
-                    {
-                        webview.read(cx).purge_js_memory();
-                        true
-                    } else {
-                        false
-                    };
-                    if purged {
-                        self.idle.last_notify_purge.insert(tab.id, now);
-                    }
-                }
-            }
-        }
         let settings = crate::settings::current();
         let minutes = |minutes: u64| Duration::from_secs(minutes.saturating_mul(60));
         let mut sleepy = Vec::new();
         if let Some(limit) = settings.tab_sleep_minutes.map(minutes) {
-            sleepy = to_sleep(&uses, limit, now);
+            sleepy = to_sleep(&uses, limit);
         }
         sleepy.extend(self.cold_space_tabs(settings.space_sleep_minutes.map(minutes), now, cx));
         let mut seen = HashSet::new();
@@ -633,11 +648,7 @@ impl BrowserWindow {
             if self.idle.asked.contains(&id) || self.idle.is_busy(id, now) {
                 continue;
             }
-            if unanswered.contains(&id) {
-                self.sleep_tab(id, cx);
-            } else {
-                self.ask_if_idle(id, cx);
-            }
+            self.ask_if_idle(id, cx);
         }
     }
 
@@ -676,10 +687,12 @@ impl BrowserWindow {
     fn ask_if_idle(&mut self, id: u64, cx: &App) {
         let page = self.all_tabs().find(|tab| tab.id == id);
         if let Some(webview) = page.and_then(|tab| tab.webview.as_ref()) {
+            let view = webview.read(cx);
+            if view.is_frozen() {
+                view.unfreeze();
+            }
             let script = format!("{ANSWER_PREFIX:?} + {HAS_WORK_IN_IT}");
-            webview
-                .read(cx)
-                .eval(&gpui_cef::post_message_script(&script));
+            view.eval(&gpui_cef::post_message_script(&script));
             self.idle.asked.insert(id);
         }
     }
@@ -783,8 +796,8 @@ impl BrowserWindow {
         cx.notify();
     }
 
-    /// Freezes a background tab via `Page.setWebLifecycleState("frozen")` after
-    /// purging JS memory, keeping its page and scroll/DOM state intact.
+    /// Freezes a background tab via `Page.setWebLifecycleState("frozen")`,
+    /// keeping its JS execution context and scroll/DOM state intact.
     fn freeze_tab(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.shows_tab(id) || self.agent_needs(id, cx) {
             return;
@@ -808,7 +821,7 @@ impl BrowserWindow {
         self.idle.spare_agent_tab = None;
     }
 
-    /// Responds to a macOS memory-pressure notification by freezing/purging
+    /// Responds to a macOS memory-pressure notification by asking/freezing
     /// background tabs on `Warning` or immediately sleeping them on `Critical`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn on_memory_pressure(
@@ -819,28 +832,12 @@ impl BrowserWindow {
         self.evict_spare_agent_tab(cx);
         match level {
             crate::memory_pressure::Level::Warning => {
+                let now = unix_now();
                 let uses = self.tab_uses(cx);
-                for tab in &uses {
-                    if can_freeze(tab) {
-                        self.freeze_tab(tab.id, cx);
-                    } else if tab.loaded
-                        && !tab.in_use
-                        && !self.shows_tab(tab.id)
-                        && !self.agent_needs(tab.id, cx)
-                    {
-                        if let Some(webview) = self
-                            .all_tabs()
-                            .find(|t| t.id == tab.id)
-                            .and_then(|t| t.webview.as_ref())
-                        {
-                            webview.read(cx).purge_js_memory();
-                        }
-                    }
-                }
                 // Asked first, as any tab going to sleep is: one with
                 // something to lose stays, and only `Critical` overrides it.
                 for id in over_the_cap_with_limit(&uses, WARN_PRESSURE_CAP) {
-                    if !self.idle.asked.contains(&id) {
+                    if !self.idle.asked.contains(&id) && !self.idle.is_busy(id, now) {
                         self.ask_if_idle(id, cx);
                     }
                     if self.idle.asked.contains(&id) {
@@ -850,27 +847,14 @@ impl BrowserWindow {
                             .or_insert_with(Instant::now);
                     }
                 }
+                for tab in &uses {
+                    if can_freeze(tab) && !self.idle.asked.contains(&tab.id) {
+                        self.freeze_tab(tab.id, cx);
+                    }
+                }
                 let idle_agent_tabs = self.idle_agent_space_tabs(cx);
                 for id in to_sleep_cold(&idle_agent_tabs) {
                     self.sleep_tab(id, cx);
-                }
-                for tab in &idle_agent_tabs {
-                    if tab.loaded
-                        && !tab.in_use
-                        && !tab.in_call
-                        && !tab.held
-                        && !tab.playing_audio
-                        && !self.shows_tab(tab.id)
-                        && !self.agent_needs(tab.id, cx)
-                    {
-                        if let Some(webview) = self
-                            .all_tabs()
-                            .find(|t| t.id == tab.id)
-                            .and_then(|t| t.webview.as_ref())
-                        {
-                            webview.read(cx).purge_js_memory();
-                        }
-                    }
                 }
                 self.clear_space_previews_if_not_overview(cx);
             }
@@ -967,6 +951,7 @@ mod tests {
             playing_audio: false,
             in_active_space: true,
             last_used: NOW - hours * 3600,
+            inactive_elapsed: Duration::from_secs(hours * 3600),
         }
     }
 
@@ -1012,11 +997,24 @@ mod tests {
             ..space(600)
         };
         assert!(!is_cold(&recent, SPACE_LIMIT, NOW));
-        let quiet = SpaceUse {
+        // 5 minutes quiet is not enough when space_sleep_minutes is 10 minutes.
+        let five_min = SpaceUse {
             agent: working(5),
             ..space(600)
         };
+        assert!(!is_cold(&five_min, SPACE_LIMIT, NOW));
+        // Full 10 minutes quiet from both user and agent allows cold sleep.
+        let quiet = SpaceUse {
+            agent: working(10),
+            ..space(600)
+        };
         assert!(is_cold(&quiet, SPACE_LIMIT, NOW));
+        // User left recently (5 min ago), agent quiet for 60 min: still warm.
+        let user_recent = SpaceUse {
+            agent: working(60),
+            ..space(5)
+        };
+        assert!(!is_cold(&user_recent, SPACE_LIMIT, NOW));
         // However long since its last call began, one still under way is work.
         let calling = SpaceUse {
             agent: Some(AgentUse::Working {
@@ -1097,7 +1095,7 @@ mod tests {
         ];
         assert_eq!(to_sleep_cold(&tabs), [2]);
         // Nor does the per-tab timer or the cap put it to sleep.
-        assert_eq!(to_sleep(&tabs, HOUR, NOW), [2]);
+        assert_eq!(to_sleep(&tabs, HOUR), [2]);
     }
 
     #[test]
@@ -1157,7 +1155,7 @@ mod tests {
     fn a_clock_set_back_makes_nothing_look_old() {
         let tabs = [tab(1, 0)];
         assert!(to_archive(&tabs, HOUR, NOW - 3600).is_empty());
-        assert!(to_sleep(&tabs, HOUR, NOW - 3600).is_empty());
+        assert!(to_sleep(&tabs, HOUR).is_empty());
     }
 
     #[test]
@@ -1175,7 +1173,7 @@ mod tests {
                 ..tab(4, 2)
             },
         ];
-        assert_eq!(to_sleep(&tabs, HOUR, NOW), [1, 2]);
+        assert_eq!(to_sleep(&tabs, HOUR), [1, 2]);
     }
 
     #[test]
@@ -1191,7 +1189,7 @@ mod tests {
                 ..tab(2, 99)
             },
         ];
-        assert!(to_sleep(&tabs, HOUR, NOW).is_empty());
+        assert!(to_sleep(&tabs, HOUR).is_empty());
     }
 
     #[test]
@@ -1218,7 +1216,7 @@ mod tests {
                 ..tab(2, 99)
             },
         ];
-        assert!(to_sleep(&tabs, HOUR, NOW).is_empty());
+        assert!(to_sleep(&tabs, HOUR).is_empty());
     }
 
     #[test]
@@ -1227,7 +1225,7 @@ mod tests {
             loaded: false,
             ..tab(1, 99)
         }];
-        assert!(to_sleep(&tabs, HOUR, NOW).is_empty());
+        assert!(to_sleep(&tabs, HOUR).is_empty());
     }
 
     #[test]
@@ -1236,7 +1234,7 @@ mod tests {
             crashed: true,
             ..tab(1, 99)
         }];
-        assert!(to_sleep(&tabs, HOUR, NOW).is_empty());
+        assert!(to_sleep(&tabs, HOUR).is_empty());
     }
 
     #[test]
@@ -1321,24 +1319,26 @@ mod tests {
 
     #[test]
     fn to_freeze_uses_tab_delay_for_active_space_and_space_delay_for_other_spaces() {
+        assert_eq!(SPACE_FREEZE_DELAY, Duration::from_secs(120));
+
         let mut active_fresh = tab(1, 0);
-        active_fresh.last_used = NOW - 60;
+        active_fresh.inactive_elapsed = Duration::from_secs(60);
         active_fresh.in_active_space = true;
 
         let mut active_due = tab(2, 0);
-        active_due.last_used = NOW - 120;
+        active_due.inactive_elapsed = Duration::from_secs(120);
         active_due.in_active_space = true;
 
         let mut other_fresh = tab(3, 0);
-        other_fresh.last_used = NOW - 29;
+        other_fresh.inactive_elapsed = Duration::from_secs(119);
         other_fresh.in_active_space = false;
 
         let mut other_due = tab(4, 0);
-        other_due.last_used = NOW - 30;
+        other_due.inactive_elapsed = Duration::from_secs(120);
         other_due.in_active_space = false;
 
         let mut other_audio = tab(5, 0);
-        other_audio.last_used = NOW - 300;
+        other_audio.inactive_elapsed = Duration::from_secs(300);
         other_audio.in_active_space = false;
         other_audio.playing_audio = true;
 
@@ -1350,7 +1350,7 @@ mod tests {
             other_audio,
         ];
         assert_eq!(
-            to_freeze(&tabs, TAB_FREEZE_DELAY, SPACE_FREEZE_DELAY, NOW),
+            to_freeze(&tabs, TAB_FREEZE_DELAY, SPACE_FREEZE_DELAY),
             [2, 4]
         );
     }
@@ -1371,7 +1371,7 @@ mod tests {
         audible.playing_audio = true;
         let quiet = tab(2, 1000);
         let tabs = [audible, quiet];
-        assert_eq!(to_sleep(&tabs, HOUR, NOW), [2]);
+        assert_eq!(to_sleep(&tabs, HOUR), [2]);
         assert_eq!(over_the_cap_with_limit(&tabs, 0), [2]);
         assert_eq!(to_sleep_cold(&tabs), [2]);
     }
@@ -1395,10 +1395,7 @@ mod tests {
 
         let tabs = [held_tab, unheld_tab];
         assert!(!can_freeze(&tabs[0]));
-        assert_eq!(
-            to_freeze(&tabs, TAB_FREEZE_DELAY, SPACE_FREEZE_DELAY, NOW),
-            [2]
-        );
+        assert_eq!(to_freeze(&tabs, TAB_FREEZE_DELAY, SPACE_FREEZE_DELAY), [2]);
         assert_eq!(over_the_cap_with_limit(&tabs, 0), [2]);
     }
 
@@ -1479,7 +1476,7 @@ mod tests {
 
         let tabs = [audio_tab, quiet_tab];
         assert_eq!(over_the_cap_with_limit(&tabs, 0), [2]);
-        assert_eq!(to_sleep(&tabs, HOUR, NOW), [2]);
+        assert_eq!(to_sleep(&tabs, HOUR), [2]);
         assert_eq!(to_sleep_cold(&tabs), [2]);
         assert_eq!(to_archive(&tabs, 12 * HOUR, NOW), [2]);
 
@@ -1563,5 +1560,84 @@ mod tests {
             decide_idle_answer(7, &[fresh], &[7], Some(12 * HOUR), timer, NOW),
             IdleAnswerAction::Sleep
         );
+    }
+
+    #[test]
+    fn notifying_tabs_are_exempt_from_archiving() {
+        let notifying = TabUse {
+            notifies: true,
+            ..tab(1, 48)
+        };
+        let regular = tab(2, 48);
+        assert_eq!(to_archive(&[notifying, regular], 12 * HOUR, NOW), [2]);
+    }
+
+    #[test]
+    fn freeze_and_sleep_use_monotonic_inactive_elapsed_not_wall_clock() {
+        // Wall-clock `last_used` jumped far ahead (e.g. macOS lid-close sleep),
+        // but `inactive_elapsed` is only 30s: must neither freeze nor sleep.
+        let lid_slept = TabUse {
+            last_used: NOW - 24 * 3600,
+            inactive_elapsed: Duration::from_secs(30),
+            ..tab(1, 0)
+        };
+        assert!(to_freeze(&[lid_slept], TAB_FREEZE_DELAY, SPACE_FREEZE_DELAY).is_empty());
+        assert!(to_sleep(&[lid_slept], HOUR).is_empty());
+        // Wall-clock `to_archive` still uses `last_used`.
+        assert_eq!(to_archive(&[lid_slept], 12 * HOUR, NOW), [1]);
+    }
+
+    #[test]
+    fn clear_pending_probe_removes_asked_and_pressure_asked() {
+        let mut idle = IdleTabs::default();
+        idle.asked.insert(1);
+        idle.asked.insert(2);
+        idle.pressure_asked.insert(1, Instant::now());
+        idle.pressure_asked.insert(2, Instant::now());
+
+        idle.clear_pending_probe(1);
+        assert!(!idle.asked.contains(&1));
+        assert!(!idle.pressure_asked.contains_key(&1));
+        assert!(idle.asked.contains(&2));
+        assert!(idle.pressure_asked.contains_key(&2));
+    }
+
+    #[test]
+    fn unanswered_pressure_probe_enters_backoff_instead_of_blind_discard() {
+        let mut idle = IdleTabs::default();
+        let now_inst = Instant::now();
+        idle.asked.insert(1);
+        idle.pressure_asked
+            .insert(1, now_inst - PRESSURE_ANSWER_WINDOW);
+        let unanswered = std::mem::take(&mut idle.asked);
+        let (due, waiting) = split_pressure_asks(
+            std::mem::take(&mut idle.pressure_asked),
+            &unanswered,
+            now_inst,
+        );
+        assert_eq!(due, [1]);
+        assert!(waiting.is_empty());
+        for id in due {
+            idle.mark_busy(id, NOW);
+        }
+        assert!(idle.is_busy(1, NOW + 30));
+        assert!(!idle.is_busy(1, NOW + BUSY_BACKOFF.as_secs()));
+    }
+
+    #[test]
+    fn is_task_space_distinguishes_task_spaces_from_borrowed_user_spaces() {
+        let mut user_space = crate::browser::Space::new(1, "", "", crate::style::theme_preset(0));
+        assert!(!user_space.is_task_space());
+        assert!(!user_space.is_agent_controlled());
+
+        let mut control = crate::browser::agent::SpaceControl::for_test(false);
+        user_space.control = Some(control);
+        assert!(user_space.is_agent_controlled());
+        assert!(!user_space.is_task_space());
+
+        control = crate::browser::agent::SpaceControl::for_test(true);
+        user_space.control = Some(control);
+        assert!(user_space.is_agent_controlled());
+        assert!(user_space.is_task_space());
     }
 }

@@ -699,7 +699,7 @@ impl BrowserWindow {
     }
 
     /// Ordered tab IDs currently displayed across visible panes (1..=4).
-    fn visible_pane_ids(&self) -> Vec<u64> {
+    pub(super) fn visible_pane_ids(&self) -> Vec<u64> {
         let Some(active) = self.active else {
             return Vec::new();
         };
@@ -954,7 +954,7 @@ impl BrowserWindow {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let hide_tab = |this: &Self, tab_id: u64, cx: &gpui::App| {
+        let hide_tab = |this: &mut Self, tab_id: u64, cx: &gpui::App| {
             if let Some(webview) = this
                 .all_tabs()
                 .find(|tab| tab.id == tab_id)
@@ -962,6 +962,7 @@ impl BrowserWindow {
             {
                 webview.read(cx).set_hidden(true);
             }
+            this.mark_tab_hidden(tab_id);
         };
         let space_id = self.tab_space_id(id).unwrap_or_else(|| self.space().id);
         let base = if space_id == self.space().id {
@@ -1275,6 +1276,7 @@ impl BrowserWindow {
                         this.float_video_of(id, cx);
                     }
                     webview.read(cx).set_hidden(true);
+                    this.mark_tab_hidden(id);
                 }
             }
             if this.is_page_fullscreen() || this.spaces_overview {
@@ -1283,6 +1285,7 @@ impl BrowserWindow {
             match page {
                 Some((id, webview)) => {
                     webview.read(cx).set_hidden(false);
+                    this.mark_tab_active(id);
                     this.land_video_of(id, cx);
                 }
                 // Never opened: the next render shows it.
@@ -1297,6 +1300,7 @@ impl BrowserWindow {
             }
             for (id, webview) in extra_pages {
                 webview.read(cx).set_hidden(false);
+                this.mark_tab_active(id);
                 this.land_video_of(id, cx);
             }
             let mut loaded_any = false;
@@ -1758,6 +1762,9 @@ impl BrowserWindow {
                 since: Instant::now(),
                 gone: Some(pair.other(active)),
             });
+        }
+        if !self.shows_tab(tab) {
+            self.mark_tab_hidden(tab);
         }
         cx.notify();
     }

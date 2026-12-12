@@ -231,6 +231,8 @@ pub(crate) struct Shared {
     renderer_bridge: Arc<super::renderer_bridge::RendererBridge>,
     /// Off-screen mode: whether `BrowserHost::was_hidden(1)` is currently active.
     osr_hidden: Cell<bool>,
+    /// Whether this webview is currently hidden (windowed or off-screen).
+    hidden: Cell<bool>,
     /// Whether this Chromium tab is currently frozen via `Page.setWebLifecycleState`.
     frozen: Cell<bool>,
     /// The page's icon, decoded to BGRA, once CEF has downloaded it.
@@ -341,6 +343,7 @@ impl Shared {
     shared_accessors!(
         cell_get_set:
             (osr_hidden, osr_hidden, set_osr_hidden, bool),
+            (hidden, is_hidden, set_hidden, bool),
             (frozen, is_frozen, set_frozen, bool),
             (backdrop, backdrop, set_backdrop, u32),
             (broken, is_broken, set_broken, bool),
@@ -383,6 +386,42 @@ impl Shared {
 
     pub(crate) fn adblock(&self) -> Arc<super::adblock::AdblockControl> {
         Arc::clone(&self.adblock)
+    }
+
+    /// Transitions a hidden, non-frozen Chromium page to frozen via `apply_frozen`.
+    /// Returns `false` if WebKit, visible (`!is_hidden()`), already frozen, or
+    /// `apply_frozen()` fails.
+    pub(crate) fn transition_freeze(&self, apply_frozen: impl FnOnce() -> bool) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.webkit().is_some() {
+            return false;
+        }
+        if !self.is_hidden() || self.is_frozen() {
+            return false;
+        }
+        if apply_frozen() {
+            self.set_frozen(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears `frozen` and invokes `apply_active` if the page is currently frozen.
+    pub(crate) fn transition_unfreeze(&self, apply_active: impl FnOnce()) {
+        if !self.is_frozen() {
+            return;
+        }
+        self.set_frozen(false);
+        apply_active();
+    }
+
+    /// Updates `hidden` and unfreezes via `apply_active` when becoming visible.
+    pub(crate) fn transition_hidden(&self, hidden: bool, apply_active: impl FnOnce()) {
+        self.set_hidden(hidden);
+        if !hidden {
+            self.transition_unfreeze(apply_active);
+        }
     }
 
     pub(crate) fn set_adblock_enabled(&self, enabled: bool) {
@@ -1833,6 +1872,91 @@ mod tests {
         assert!(shared.is_frozen());
         shared.set_frozen(false);
         assert!(!shared.is_frozen());
+    }
+
+    #[test]
+    fn hidden_defaults_false_and_toggles() {
+        let shared = Shared::new("about:blank".into());
+        assert!(!shared.is_hidden());
+        shared.set_hidden(true);
+        assert!(shared.is_hidden());
+        shared.set_hidden(false);
+        assert!(!shared.is_hidden());
+    }
+
+    #[test]
+    fn freeze_refuses_visible_page_and_does_not_apply_lifecycle() {
+        let shared = Shared::new("about:blank".into());
+        let mut called = false;
+        assert!(!shared.transition_freeze(|| {
+            called = true;
+            true
+        }));
+        assert!(!called);
+        assert!(!shared.is_frozen());
+    }
+
+    #[test]
+    fn freeze_succeeds_only_when_hidden_and_not_already_frozen() {
+        let shared = Shared::new("about:blank".into());
+        shared.set_hidden(true);
+
+        let mut calls = 0;
+        assert!(shared.transition_freeze(|| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 1);
+        assert!(shared.is_frozen());
+
+        // Second freeze while already frozen is a no-op.
+        assert!(!shared.transition_freeze(|| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 1);
+        assert!(shared.is_frozen());
+    }
+
+    #[test]
+    fn freeze_failure_leaves_frozen_false() {
+        let shared = Shared::new("about:blank".into());
+        shared.set_hidden(true);
+        assert!(!shared.transition_freeze(|| false));
+        assert!(!shared.is_frozen());
+    }
+
+    #[test]
+    fn showing_frozen_page_unfreezes_and_blocks_refreeze_until_hidden_again() {
+        let shared = Shared::new("about:blank".into());
+        shared.transition_hidden(true, || panic!("hiding must not unfreeze"));
+        assert!(shared.is_hidden());
+        assert!(shared.transition_freeze(|| true));
+        assert!(shared.is_frozen());
+
+        let mut active_calls = 0;
+        shared.transition_hidden(false, || {
+            // Frozen state must already be cleared before notifying Chromium.
+            assert!(!shared.is_frozen());
+            active_calls += 1;
+        });
+        assert_eq!(active_calls, 1);
+        assert!(!shared.is_hidden());
+        assert!(!shared.is_frozen());
+
+        // Unfreezing again when already active is a no-op.
+        shared.transition_unfreeze(|| active_calls += 1);
+        assert_eq!(active_calls, 1);
+
+        // Cannot freeze again while visible.
+        assert!(!shared.transition_freeze(|| true));
+        assert!(!shared.is_frozen());
+
+        // Once hidden again, freezing succeeds.
+        shared.transition_hidden(true, || active_calls += 1);
+        assert_eq!(active_calls, 1);
+        assert!(shared.transition_freeze(|| true));
+        assert!(shared.is_frozen());
     }
 
     #[test]
