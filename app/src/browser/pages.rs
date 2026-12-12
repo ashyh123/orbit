@@ -349,6 +349,38 @@ fn on_page_request(request: &Value, cx: &mut App) {
                 });
             }
         }
+        // Tucks private windows behind the front normal window without taking
+        // OS focus, so a private window opened at the same bounds does not
+        // occlude every normal tab on smaller displays.
+        ("dev", "lower-private") if crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some() => {
+            let target = normal_browser_window(cx).and_then(|handle| {
+                handle
+                    .update(cx, |this, window, _| {
+                        (!this.is_private())
+                            .then(|| crate::window_chrome::window_number(window))
+                            .flatten()
+                    })
+                    .ok()
+                    .flatten()
+            });
+            if let Some(target_number) = target {
+                for window in cx.windows() {
+                    if let Some(handle) = window.downcast::<BrowserWindow>() {
+                        handle
+                            .update(cx, |this, window, cx| {
+                                if this.is_private() {
+                                    crate::window_chrome::show_behind(
+                                        window,
+                                        Some(target_number),
+                                        cx,
+                                    );
+                                }
+                            })
+                            .ok();
+                    }
+                }
+            }
+        }
         ("settings", "export") => export(cx),
         ("settings", "import") => import(cx),
         ("settings" | "welcome", "default-browser") => {

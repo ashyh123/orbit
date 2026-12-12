@@ -1778,29 +1778,36 @@ def check_private_window(ctx):
         raise Failed(f"New Private Window opened no page{ctx.said(mark)}")
     # Not a tab for the checks after this: nothing in it is saved.
     ctx.avoid.add(target["id"])
-    private = ctx.attach(target)
-    url = ctx.site.url("/target?cookies=private")
-    ctx.notes["private_url"] = url
-    error = private.goto(url).get("errorText")
-    if error:
-        raise Failed(f"the test site did not load in the new window: {error}")
-    if has_cookie(private, "normal"):
-        raise Failed("the new window sees a cookie set in a normal tab: it is not private")
-    private.eval(f"document.cookie = '{COOKIE.format('private')}; path=/; max-age=3600'; 1")
-    if not has_cookie(private, "private"):
-        raise Failed("the private window could not set a cookie of its own")
-    if has_cookie(normal, "private"):
-        raise Failed("a cookie set in the private window shows up in a normal tab")
-    # Legitimate quiet-window wait: wait past SAVE_DELAY to prove the private
-    # window is NOT persisted to session.json.
-    time.sleep(SAVE_DELAY + 1.5)
-    session = ctx.session()
-    if url in session_tabs(session) or len(session_windows(session)) != windows:
-        raise Failed(
-            f"{SESSION_FILE} has {len(session_windows(session))} windows where it "
-            f"had {windows}: the private window is being saved"
-        )
-    return f"no cookie crosses either way, and {SESSION_FILE} leaves the window out"
+    try:
+        private = ctx.attach(target)
+        url = ctx.site.url("/target?cookies=private")
+        ctx.notes["private_url"] = url
+        error = private.goto(url).get("errorText")
+        if error:
+            raise Failed(f"the test site did not load in the new window: {error}")
+        if has_cookie(private, "normal"):
+            raise Failed("the new window sees a cookie set in a normal tab: it is not private")
+        private.eval(f"document.cookie = '{COOKIE.format('private')}; path=/; max-age=3600'; 1")
+        if not has_cookie(private, "private"):
+            raise Failed("the private window could not set a cookie of its own")
+        if has_cookie(normal, "private"):
+            raise Failed("a cookie set in the private window shows up in a normal tab")
+        # Legitimate quiet-window wait: wait past SAVE_DELAY to prove the private
+        # window is NOT persisted to session.json.
+        time.sleep(SAVE_DELAY + 1.5)
+        session = ctx.session()
+        if url in session_tabs(session) or len(session_windows(session)) != windows:
+            raise Failed(
+                f"{SESSION_FILE} has {len(session_windows(session))} windows where it "
+                f"had {windows}: the private window is being saved"
+            )
+        return f"no cookie crosses either way, and {SESSION_FILE} leaves the window out"
+    finally:
+        if not ctx.attached:
+            ctx.page_request("dev", "lower-private")
+            wait_until(
+                lambda: normal.peek("document.visibilityState") == "visible", 5, 0.1
+            )
 
 
 @check("renderer-crash-survival", "A renderer crash leaves the browser alive")
