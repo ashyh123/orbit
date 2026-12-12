@@ -2562,6 +2562,222 @@ def check_space_sleep_policy(ctx: VerifyContext) -> None:
                 )
 
 
+IDLE_TICK_WAIT_S = 35.0
+
+
+def _active_space_snapshot(cli_sock: pathlib.Path) -> dict[str, Any]:
+    with CliClient(cli_sock) as fresh:
+        fresh.hello()
+        window = fresh.call("dev_verify_state", {})["normal_windows"][0]
+    return next(s for s in window["spaces"] if s["id"] == window["active_space_id"])
+
+
+def check_tab_freeze_usability(ctx: VerifyContext) -> None:
+    """Verify post-freeze interactivity, Warning draft preservation, and space wake idle-clock reset."""
+    with _sleep_app(ctx, "tab-freeze-usability", {}) as (app, cli):
+        with app.mcp_client() as mcp:
+            mcp.initialize(client_name="orbit-verify-freeze-usability")
+            try:
+                active_space = _active_space_snapshot(app.cli_sock_path)
+                user_space_id = active_space["id"]
+
+                # 1. Post-freeze interactivity: open /sleep-interactive, click #inc-btn,
+                # type draft, switch away, trigger Warning freeze (<= 3 tabs), switch back,
+                # click #inc-btn and verify count == 2, draft preserved, and eval works.
+                require_ok(
+                    mcp.call_tool("take_over", {"space_id": str(user_space_id), "reason": "freeze usability setup"})[0],
+                    "take_over user space",
+                )
+                sleep_tab = parse_tab_id(
+                    require_ok(
+                        mcp.call_tool("open", {"url": ctx.srv.url("/sleep-interactive"), "new_tab": True})[0],
+                        "open /sleep-interactive",
+                    )
+                )
+                require_ok(
+                    mcp.call_tool("wait", {"tab": sleep_tab, "for": "selector", "value": "#inc-btn", "timeout_ms": 5000})[0],
+                    "wait #inc-btn",
+                )
+                require_ok(mcp.call_tool("click", {"tab": sleep_tab, "locator": "css:#inc-btn"})[0], "click #inc-btn #1")
+                count1 = require_ok(
+                    mcp.call_tool("eval", {"tab": sleep_tab, "expression": "document.getElementById('count').textContent"})[0],
+                    "eval count == 1",
+                ).strip()
+                if count1 != "1":
+                    raise CheckFailed(f"expected #count == '1' before freeze, got {count1!r}")
+
+                require_ok(
+                    mcp.call_tool(
+                        "type",
+                        {"tab": sleep_tab, "locator": "css:#draft-box", "text": "draft-keep", "clear": True},
+                    )[0],
+                    "type draft-keep",
+                )
+                require_ok(
+                    mcp.call_tool("open", {"url": ctx.srv.url("/basic?freeze=other"), "new_tab": True})[0],
+                    "open other tab to background /sleep-interactive",
+                )
+                require_ok(
+                    mcp.call_tool("release", {"keep": "all", "summary": "freeze trigger"})[0],
+                    "release before freeze",
+                )
+
+                cli.call("dev_verify_memory_pressure", {"level": "warning"})
+                _poll_until(
+                    lambda: _active_space_snapshot(app.cli_sock_path),
+                    lambda sp: int(sp["loaded_tab_count"]) >= 2,
+                    timeout=10.0,
+                    interval=0.25,
+                    label="tabs remain loaded after freeze with <= 3 tabs",
+                )
+
+                require_ok(
+                    mcp.call_tool(
+                        "take_over",
+                        {"space_id": str(user_space_id), "tab_id": sleep_tab, "reason": "verify post-freeze interactivity"},
+                    )[0],
+                    "take_over back to sleep_tab",
+                )
+                require_ok(
+                    mcp.call_tool("click", {"tab": sleep_tab, "locator": "css:#inc-btn"})[0],
+                    "click #inc-btn #2 after freeze",
+                )
+                post_freeze_raw = require_ok(
+                    mcp.call_tool(
+                        "eval",
+                        {
+                            "tab": sleep_tab,
+                            "expression": (
+                                "JSON.stringify({"
+                                "count: document.getElementById('count').textContent, "
+                                "draft: document.getElementById('draft-box').value, "
+                                "events: window.__sleepEvents"
+                                "})"
+                            ),
+                        },
+                    )[0],
+                    "eval post-freeze state",
+                )
+                if "Cannot find default execution context" in post_freeze_raw:
+                    raise CheckFailed(f"post-freeze eval hit missing execution context: {post_freeze_raw!r}")
+                post_freeze = json.loads(post_freeze_raw)
+                if post_freeze.get("count") != "2":
+                    raise CheckFailed(f"expected #count == '2' after post-freeze click, got {post_freeze!r}")
+                if post_freeze.get("draft") != "draft-keep":
+                    raise CheckFailed(f"expected #draft-box == 'draft-keep' after freeze, got {post_freeze!r}")
+
+                # 2. Warning preserves draft tab: with >= 6 loaded tabs including
+                # background /sleep-interactive containing "draft-keep", Warning
+                # sleeps non-draft excess tabs while keeping the draft tab loaded.
+                current_tabs = int(_active_space_snapshot(app.cli_sock_path)["tab_count"])
+                needed = max(0, 6 - current_tabs)
+                for i in range(needed):
+                    require_ok(
+                        mcp.call_tool("open", {"url": ctx.srv.url(f"/basic?fill={i}"), "new_tab": True})[0],
+                        f"open fill tab {i}",
+                    )
+                if needed == 0:
+                    require_ok(
+                        mcp.call_tool("open", {"url": ctx.srv.url("/basic?fill=extra"), "new_tab": True})[0],
+                        "open extra tab to background sleep_tab",
+                    )
+                require_ok(
+                    mcp.call_tool("release", {"keep": "all", "summary": "warning draft check"})[0],
+                    "release before warning",
+                )
+
+                total_tabs = int(_active_space_snapshot(app.cli_sock_path)["tab_count"])
+                if total_tabs < 6:
+                    raise CheckFailed(f"expected >= 6 tabs for Warning draft check, got {total_tabs}")
+                _poll_until(
+                    lambda: _active_loaded(app.cli_sock_path),
+                    lambda n: n >= total_tabs,
+                    timeout=30.0,
+                    interval=0.5,
+                    label=f"{total_tabs} loaded tabs before warning",
+                )
+
+                cli.call("dev_verify_memory_pressure", {"level": "warning"})
+                loaded_after_warning = _poll_until(
+                    lambda: _active_loaded(app.cli_sock_path),
+                    lambda n: n <= 4,
+                    timeout=70.0,
+                    interval=1.0,
+                    label="Warning sleeps non-draft excess tabs",
+                )
+                if loaded_after_warning >= total_tabs:
+                    raise CheckFailed(f"expected excess non-draft tabs to sleep, still {loaded_after_warning}/{total_tabs}")
+
+                require_ok(
+                    mcp.call_tool(
+                        "take_over",
+                        {"space_id": str(user_space_id), "tab_id": sleep_tab, "reason": "verify draft tab survived warning"},
+                    )[0],
+                    "take_over to check draft tab",
+                )
+                draft_after_warning = json.loads(
+                    require_ok(
+                        mcp.call_tool(
+                            "eval",
+                            {
+                                "tab": sleep_tab,
+                                "expression": (
+                                    "JSON.stringify({"
+                                    "count: document.getElementById('count').textContent, "
+                                    "draft: document.getElementById('draft-box').value"
+                                    "})"
+                                ),
+                            },
+                        )[0],
+                        "eval draft tab after warning",
+                    )
+                )
+                if draft_after_warning.get("draft") != "draft-keep" or draft_after_warning.get("count") != "2":
+                    raise CheckFailed(f"draft tab was lost or reloaded under Warning: {draft_after_warning!r}")
+
+                # 3. Explicit wake resets idle clock: suspend background tabs, call
+                # `space wake`, release, and verify woken tabs stay loaded across
+                # the next 30s idle tick rather than immediately re-unloading.
+                require_ok(
+                    mcp.call_tool("space", {"action": "suspend", "space": str(user_space_id)})[0],
+                    "space suspend",
+                )
+                _poll_until(
+                    lambda: _active_loaded(app.cli_sock_path),
+                    lambda n: n < total_tabs,
+                    timeout=15.0,
+                    interval=0.5,
+                    label="tabs suspended before space wake",
+                )
+                require_ok(
+                    mcp.call_tool("space", {"action": "wake", "space": str(user_space_id)})[0],
+                    "space wake",
+                )
+                require_ok(
+                    mcp.call_tool("release", {"keep": "all", "summary": "wake idle clock check"})[0],
+                    "release after space wake",
+                )
+                _poll_until(
+                    lambda: _active_loaded(app.cli_sock_path),
+                    lambda n: n >= total_tabs,
+                    timeout=30.0,
+                    interval=0.5,
+                    label="all tabs loaded after space wake",
+                )
+
+                # Legitimate idle-tick window: `app/src/browser/idle.rs` runs its
+                # idle look every 30s; wait past one tick to prove woken tabs do
+                # not immediately re-unload.
+                time.sleep(IDLE_TICK_WAIT_S)
+                loaded_after_tick = _active_loaded(app.cli_sock_path)
+                if loaded_after_tick < total_tabs:
+                    raise CheckFailed(
+                        f"woken tabs immediately re-unloaded on next idle tick: {loaded_after_tick}/{total_tabs} loaded"
+                    )
+            finally:
+                _release_quietly(mcp, "tab-freeze-usability done")
+
+
 def check_agent_security_policy(ctx: VerifyContext) -> None:
     if ctx.live or ctx.app is None:
         raise SkipCheck("requires isolated dev-verify mode")
@@ -2907,6 +3123,7 @@ CHECKS: list[tuple[str, VerifyCheckFn]] = [
     ("agent-playwright-aliases", check_agent_playwright_aliases),
     ("agent-page-reading", check_agent_page_reading),
     ("agent-open-reuse", check_agent_open_reuse),
+    ("tab-freeze-usability", check_tab_freeze_usability),
 ]
 
 LEAK_CHECKS: list[tuple[str, VerifyCheckFn]] = [

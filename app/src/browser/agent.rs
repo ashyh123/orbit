@@ -412,6 +412,24 @@ impl SpaceControl {
             },
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(created_for_task: bool) -> Self {
+        Self {
+            connection: 1,
+            last_call: Instant::now(),
+            created_for_task,
+            mark: AgentMark::new("test".to_string(), false, 0),
+            active_tab: None,
+            bound_space: None,
+            stashed_tabs: HashMap::new(),
+            profile_mode: AgentProfileMode::Persistent,
+            ephemeral_store: None,
+            temp_profile_dir: None,
+            default_profile: None,
+            allowed_domains: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1365,6 +1383,19 @@ impl BrowserWindow {
                 DeliverPresent::Silent => {
                     self.spaces[idx].delivered_unread = false;
                 }
+            }
+        }
+        let delivered_tab_ids: Vec<u64> = self.spaces[idx]
+            .favorites
+            .iter()
+            .chain(&self.spaces[idx].tabs)
+            .map(|tab| tab.id)
+            .collect();
+        for tab_id in delivered_tab_ids {
+            if self.shows_tab(tab_id) {
+                self.mark_tab_active(tab_id);
+            } else {
+                self.mark_tab_woken(tab_id);
             }
         }
         self.save_spaces(cx);
@@ -3254,6 +3285,11 @@ impl BrowserWindow {
         for id in self.space_tab_ids(space_id, false) {
             if self.profile_ready_for(id, window, cx) {
                 self.load_tab(id, false, window, cx);
+                if self.shows_tab(id) {
+                    self.mark_tab_active(id);
+                } else {
+                    self.mark_tab_woken(id);
+                }
                 count += 1;
             }
         }

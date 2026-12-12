@@ -18,12 +18,14 @@ import tempfile
 import time
 import unittest
 import unittest.mock
+import urllib.request
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import agent_fixtures  # noqa: E402
 import smoke_test as smoke  # noqa: E402
 from agent_harness_pkg import client as harness_client  # noqa: E402
 from agent_harness_pkg import verify  # noqa: E402
@@ -194,12 +196,34 @@ class SymbolizeCrashScriptTests(unittest.TestCase):
 
 
 class VerifyHarnessTests(unittest.TestCase):
-    def test_all_16_checks_registered_and_budget_realistic(self) -> None:
-        self.assertEqual(len(verify.CHECKS), 16)
+    def test_all_17_checks_registered_and_budget_realistic(self) -> None:
+        self.assertEqual(len(verify.CHECKS), 17)
+        check_names = [name for name, _ in verify.CHECKS]
+        self.assertIn("tab-freeze-usability", check_names)
         self.assertEqual(len(verify.LEAK_CHECKS), 1)
         self.assertEqual(len(verify.SLEEP_CHECKS), 2)
+        sleep_names = [name for name, _ in verify.SLEEP_CHECKS]
+        self.assertEqual(sleep_names, ["tab-sleep-policy", "space-sleep-policy"])
         self.assertGreater(verify.IMMEDIATE_WAIT_BUDGET_MS, 20.0)
         self.assertLess(verify.IMMEDIATE_WAIT_BUDGET_MS, 3000.0)
+
+    def test_sleep_interactive_fixture_route(self) -> None:
+        with agent_fixtures.FixtureServer() as srv:
+            with urllib.request.urlopen(srv.url("/sleep-interactive"), timeout=5.0) as resp:
+                self.assertEqual(resp.status, 200)
+                body = resp.read().decode("utf-8")
+        for token in (
+            'id="inc-btn"',
+            'id="count"',
+            '<textarea id="draft-box"',
+            'id="ticks"',
+            "setInterval(",
+            "200",
+            "window.__sleepEvents",
+            "'freeze'",
+            "'resume'",
+        ):
+            self.assertIn(token, body)
 
     def test_scoped_orphan_session_host_detection_ignores_unrelated_host_processes(self) -> None:
         ps_text = "\n".join(
