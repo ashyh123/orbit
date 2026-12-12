@@ -46,6 +46,29 @@ pub(in crate::browser) fn toolbar_anchor_base_y() -> f32 {
         + top_tabs_extra_y(crate::settings::current().tab_bar_layout == TabBarLayout::Top)
 }
 
+fn top_strip_icon_button(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(colors().glass_hover)))
+        .active(|style| style.bg(rgba(colors().glass_active)))
+        .focus_visible(|style| style.shadow(crate::style::focus_ring()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(icon_name, rgba(colors().text_dim)))
+}
+
 impl BrowserWindow {
     pub(super) fn is_top_tabs(&self) -> bool {
         crate::settings::current().tab_bar_layout == TabBarLayout::Top
@@ -85,26 +108,10 @@ impl BrowserWindow {
                 t("切换到侧边栏", "Switch to Sidebar"),
             )
         };
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(colors().glass_hover)))
-            .active(|style| style.bg(rgba(colors().glass_active)))
-            .focus_visible(|style| style.shadow(crate::style::focus_ring()))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.toggle_tab_bar_layout(cx);
-            }))
-            .child(icon(icon_name, rgba(colors().text_dim)))
+        top_strip_icon_button(id, icon_name, label).on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_tab_bar_layout(cx);
+        }))
     }
 
     /// Renders the universal horizontal top tab strip on the window shell.
@@ -151,25 +158,13 @@ impl BrowserWindow {
             regular_items.push(self.render_top_regular_tab(tab, cx));
         }
 
-        let new_tab_button = div()
-            .id("top-new-tab")
-            .role(Role::Button)
-            .aria_label(t("新建标签页", "New Tab"))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(colors().glass_hover)))
-            .active(|style| style.bg(rgba(colors().glass_active)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.open_new_tab_home(window, cx);
-            }))
-            .child(icon("plus", rgba(colors().text_dim)));
+        let new_tab_button =
+            top_strip_icon_button("top-new-tab", "plus", t("新建标签页", "New Tab")).on_click(
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_new_tab_home(window, cx);
+                }),
+            );
 
         div()
             .flex()
@@ -209,7 +204,12 @@ impl BrowserWindow {
             .child(self.render_layout_switch_button("switch-to-sidebar", false, cx))
     }
 
-    fn render_top_pinned_tab(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
+    fn top_tab_shell(
+        &self,
+        tab: &Tab,
+        prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> (gpui::Stateful<gpui::Div>, SharedString, AnyElement, bool) {
         let id = tab.id;
         let active = self.active == Some(id);
         let loading = tab
@@ -228,15 +228,12 @@ impl BrowserWindow {
         } else {
             Self::render_tab_icon(tab, mark_color)
         };
-        div()
-            .id(ElementId::NamedInteger("top-pin-tab".into(), id))
+        let base = div()
+            .id(ElementId::NamedInteger(prefix.into(), id))
             .role(Role::Tab)
-            .aria_label(title)
+            .aria_label(title.clone())
             .flex()
-            .flex_shrink_0()
             .items_center()
-            .justify_center()
-            .w(px(32.))
             .h(px(28.))
             .rounded(px(9.))
             .cursor_pointer()
@@ -257,30 +254,22 @@ impl BrowserWindow {
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.activate(id, window, cx);
-            }))
+            }));
+        (base, title, mark, active)
+    }
+
+    fn render_top_pinned_tab(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
+        let (base, _, mark, _) = self.top_tab_shell(tab, "top-pin-tab", cx);
+        base.flex_shrink_0()
+            .justify_center()
+            .w(px(32.))
             .child(mark)
             .into_any_element()
     }
 
     fn render_top_regular_tab(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
         let id = tab.id;
-        let active = self.active == Some(id);
-        let loading = tab
-            .webview
-            .as_ref()
-            .is_some_and(|w| w.read(cx).is_loading());
-        let title = SharedString::from(tab.name.clone().unwrap_or_else(|| tab.title(cx)));
-        let mark_color: gpui::Hsla = rgba(if active {
-            colors().text
-        } else {
-            colors().text_dim
-        })
-        .into();
-        let mark = if loading {
-            Self::render_loading_mark(id, mark_color)
-        } else {
-            Self::render_tab_icon(tab, mark_color)
-        };
+        let (base, title, mark, active) = self.top_tab_shell(tab, "top-tab", cx);
         let audio_btn = self.render_audio_button(tab, cx);
         let close_group = SharedString::from(format!("top-tab-group-{id}"));
         let close_btn = div()
@@ -306,38 +295,19 @@ impl BrowserWindow {
             }))
             .child(icon("x", rgba(colors().text_dim)));
 
-        div()
-            .id(ElementId::NamedInteger("top-tab".into(), id))
-            .group(close_group)
-            .role(Role::Tab)
-            .aria_label(title.clone())
-            .flex()
+        base.group(close_group)
             .flex_1()
             .min_w(px(96.))
             .max_w(px(210.))
-            .h(px(28.))
             .px(px(8.))
             .gap(px(6.))
-            .items_center()
-            .rounded(px(9.))
             .overflow_hidden()
-            .cursor_pointer()
             .text_xs()
             .text_color(rgba(if active {
                 colors().text
             } else {
                 colors().text_dim
             }))
-            .when(active, |el| {
-                el.bg(rgba(canvas_bg()))
-                    .border_1()
-                    .border_color(rgba(main_island_border()))
-            })
-            .when(!active, |el| {
-                el.hover(|style| style.bg(rgba(colors().glass_hover)))
-            })
-            .focus_visible(|style| style.border_1().border_color(rgba(ring_active())))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| {
@@ -345,14 +315,6 @@ impl BrowserWindow {
                     this.close_tab(id, window, cx);
                 }),
             )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event, _, cx| this.open_tab_menu(id, event, cx)),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.activate(id, window, cx);
-            }))
             .child(mark)
             .child(div().flex_1().min_w_0().truncate().child(title))
             .children(audio_btn)
