@@ -901,7 +901,12 @@ fn run_session_host(id: &str) -> ExitCode {
         Ok(socket) => socket,
         Err(code) => return code,
     };
-    match session_host::serve_session(&socket, id, Duration::from_secs(1800)) {
+    match session_host::serve_session_with_ready(
+        &socket,
+        id,
+        orbit_agent::script::runtime::DEFAULT_SESSION_IDLE_TTL,
+        std::io::stdout(),
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("sedna __session-host: {} ({})", error.message, error.code);

@@ -1641,6 +1641,8 @@ mod tests {
                 return;
             };
             let mut writer = stream.try_clone().unwrap();
+            // The test page in t99 exposes a new version after every wait.
+            let mut version = 0;
             for line in BufReader::new(stream).lines() {
                 let Ok(line) = line else { break };
                 let Ok(req) = Request::from_line(&line) else {
@@ -1670,6 +1672,17 @@ mod tests {
                             "title": "Example Domain",
                             "text": "Opened t42",
                         }),
+                    ),
+                    "wait" if req.params["tab"] == "t99" => {
+                        version += 1;
+                        Reply::ok(
+                            req.id,
+                            json!({ "happened": req.params["value"] != "#missing" }),
+                        )
+                    }
+                    "read" | "snapshot" | "eval" if req.params["tab"] == "t99" => Reply::ok(
+                        req.id,
+                        json!({ "value": version, "text": version.to_string() }),
                     ),
                     "snapshot" => Reply::ok(
                         req.id,
@@ -1738,7 +1751,7 @@ mod tests {
                     }
                     "wait" | "type" | "select" | "hover" | "cdp" | "cookies" | "pdf"
                     | "set_audio_muted" | "network" | "task" | "release" | "hand_off"
-                    | "take_over" => Reply::ok(
+                    | "take_over" | "close_tab" => Reply::ok(
                         req.id,
                         json!({
                             "method": req.method,
@@ -1845,6 +1858,129 @@ mod tests {
             .unwrap();
         assert_eq!(out.value, json!([1, 2, 3, 4]));
 
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parallel_reads_share_one_wait_across_handles_in_either_order() {
+        let (_folder, client, server) = connect_mock("read-order");
+        let mgr = SessionManager::new();
+        let out = run_once(
+            &mgr,
+            &client,
+            r##"
+                const a = orbit.page("t99"), b = orbit.page(a.id);
+                await a.click("e1");
+                const first = await Promise.all([a.read(), b.snapshot(), a.eval("version")]);
+                await b.locator("#more").click();
+                const second = await Promise.all([a.eval("version"), b.snapshot(), b.read()]);
+                return [first, second, await a.read()];
+            "##,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(out.value, json!([["1", "1", 1], [2, "2", "2"], "2"]));
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_older_wait_cannot_consume_a_new_click_or_block_another_tab() {
+        let (_folder, client, server) = connect_mock("wait-race");
+        let mgr = SessionManager::new();
+        let out = run_once(
+            &mgr,
+            &client,
+            r#"
+                const a = orbit.page("t99"), b = orbit.page(a.id);
+                await a.click("e1");
+                const start = __orbit_start;
+                const held = new Promise(resolve => {
+                    globalThis.__orbit_start = (id, method, params, site) => {
+                        if (method === "wait") resolve(() => start(id, method, params, site));
+                        else start(id, method, params, site);
+                    };
+                });
+                const first = a.read();
+                const resume = await held;
+                globalThis.__orbit_start = start;
+                await orbit.page("t7").snapshot();
+                await b.click("e2");
+                resume();
+                return [await first, await a.read(), await b.read()];
+            "#,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(out.value, json!(["1", "2", "2"]));
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_waits_opt_outs_and_document_changes_avoid_extra_waits() {
+        let (_folder, client, server) = connect_mock("wait-clear");
+        let mgr = SessionManager::new();
+        let out = run_once(
+            &mgr,
+            &client,
+            r##"
+                const a = orbit.page("t99"), b = orbit.page(a.id);
+                await a.click("e1");
+                const ready = await b.waitForSelector("#ready");
+                const result = [ready.happened, await a.read()];
+                await a.click("e1");
+                const timeout = await b.waitForSelector("#missing");
+                result.push(timeout.happened, await a.read());
+                await a.click("e1", {settle: false});
+                await b.locator("#more").click({mode: "fast"});
+                result.push(await a.read(), await b.read());
+                for (const clear of [() => b.goto("about:blank"), () => b.close(), () => orbit.release()]) {
+                    await a.click("e1");
+                    await clear();
+                    result.push(await a.read());
+                }
+                return result;
+            "##,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(
+            out.value,
+            json!([true, "1", false, "2", "2", "2", "2", "2", "2"])
+        );
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn named_session_keeps_clicks_but_restarts_abandoned_waits() {
+        let (_folder, client, server) = connect_mock("wait-session");
+        let mgr = SessionManager::new();
+        let run = |code: &str| {
+            mgr.run(
+                client.clone(),
+                ScriptRequest {
+                    code: code.into(),
+                    session: Some("wait-session".into()),
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+        };
+        run("const p = orbit.page('t99'); await p.click('e1');").unwrap();
+        let read = "return await orbit.page('t99').read();";
+        assert_eq!(run(read).unwrap().value, "1");
+        let err =
+            run("await p.click('e1'); void p.read(); throw new Error('abandoned');").unwrap_err();
+        assert!(err.message.contains("abandoned"), "{err}");
+        assert_eq!(run(read).unwrap().value, "2");
         mgr.close_all();
         drop(client);
         server.join().unwrap();
@@ -2334,6 +2470,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.value, json!(42));
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_habits_work_in_scripts() {
+        let (_folder, client, server) = connect_mock("habits");
+        let mgr = SessionManager::new();
+
+        let code = r##"
+            const order = [];
+            setTimeout(() => order.push("late"), 40);
+            const dropped = setTimeout(() => order.push("cleared"), 10);
+            clearTimeout(dropped);
+            setTimeout((a, b) => order.push(a + b), 5, "ar", "gs");
+            await new Promise((r) => setTimeout(r, 60));
+
+            const page = await orbit.open("https://example.com");
+            const t0 = Date.now();
+            const paused = await page.wait({ timeout_ms: 30 });
+            const waited = Date.now() - t0;
+            const byText = await page.click("T-4821", { settle: false });
+            const byRef = await page.click("e3", { settle: false });
+            const byCss = await page.click("#go", { settle: false });
+            return { order, paused, waited, byText: byText.clicked, byRef: byRef.clicked, byCss: byCss.clicked };
+        "##;
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code: code.into(),
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.value["order"], json!(["args", "late"]));
+        assert_eq!(out.value["paused"]["text"], json!("Waited 30 ms."));
+        assert!(out.value["waited"].as_u64().unwrap() >= 25, "{}", out.value);
+        assert_eq!(out.value["byText"]["locator"], json!("text=T-4821"));
+        assert_eq!(out.value["byRef"]["ref"], json!("e3"));
+        assert_eq!(out.value["byCss"]["locator"], json!("css:#go"));
 
         mgr.close_all();
         drop(client);

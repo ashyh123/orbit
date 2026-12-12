@@ -687,7 +687,7 @@ def check_tools_and_core(ctx: VerifyContext) -> None:
     with ctx.open_mcp(("--slim",), client_name="orbit-verify-slim") as slim_mcp:
         slim_tools = slim_mcp.list_tools()
         slim_names = {t["name"] for t in slim_tools if isinstance(t, dict) and "name" in t}
-        expected_slim = {"script", "open", "snapshot", "read", "hand_off", "wait_for_control", "release"}
+        expected_slim = {"script", "hand_off", "wait_for_control"}
         if slim_names != expected_slim or default_names != expected_slim:
             raise CheckFailed(
                 f"MCP Slim tools/list mismatch: --slim {sorted(slim_names)}, default {sorted(default_names)}"

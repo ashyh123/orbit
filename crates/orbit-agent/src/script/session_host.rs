@@ -9,10 +9,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -99,8 +96,7 @@ pub fn run_in_session(
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            spawn_session_host(orbit_socket, session_id)?;
-            wait_for_session_socket(&sock_path, Duration::from_secs(5))?
+            spawn_session_host(orbit_socket, session_id, &sock_path)?
         }
         Err(err) => {
             return Err(Error::new(
@@ -158,7 +154,14 @@ pub fn run_in_session(
     }
 }
 
-fn spawn_session_host(orbit_socket: &Path, session_id: &str) -> Result<(), Error> {
+const READY: u8 = b'R';
+const CONTENDED: u8 = b'C';
+
+fn spawn_session_host(
+    orbit_socket: &Path,
+    session_id: &str,
+    sock_path: &Path,
+) -> Result<Stream, Error> {
     if let Some(folder) = orbit_socket.parent().filter(|p| !p.as_os_str().is_empty()) {
         check_private_folder(folder).map_err(|err| {
             Error::new(
@@ -167,8 +170,7 @@ fn spawn_session_host(orbit_socket: &Path, session_id: &str) -> Result<(), Error
             )
         })?;
     }
-    let sock_path = session_socket_path(orbit_socket, session_id);
-    let log_path = log_path_for(&sock_path);
+    let log_path = log_path_for(sock_path);
     let stderr = open_session_log(&log_path).map_or_else(|_| Stdio::null(), Stdio::from);
 
     let exe = std::env::current_exe().map_err(|err| {
@@ -182,7 +184,7 @@ fn spawn_session_host(orbit_socket: &Path, session_id: &str) -> Result<(), Error
         .arg(session_id)
         .env(SOCKET_OVERRIDE, orbit_socket)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(stderr);
     #[cfg(windows)]
     {
@@ -191,13 +193,80 @@ fn spawn_session_host(orbit_socket: &Path, session_id: &str) -> Result<(), Error
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    cmd.spawn().map_err(|err| {
+    let mut child = cmd.spawn().map_err(|err| {
         Error::new(
             code::FAILED,
             format!("Couldn't spawn session host for '{session_id}': {err}"),
         )
     })?;
-    Ok(())
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pipe = child.stdout.take().expect("session host stdout is piped");
+    let status = read_startup_signal(pipe, deadline);
+    let contended = match status {
+        Ok(READY) => false,
+        Ok(CONTENDED) => true,
+        other => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = other
+                .err()
+                .unwrap_or_else(|| io::Error::other("invalid readiness signal"));
+            return Err(Error::new(
+                code::FAILED,
+                format!(
+                    "Session host for '{session_id}' failed to start: {err}. See {}",
+                    log_path.display()
+                ),
+            ));
+        }
+    };
+
+    // A competing host can own the lock before it has bound its socket.
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match connect(sock_path) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if contended
+                    && Instant::now() < deadline
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                std::thread::sleep(backoff.min(deadline.saturating_duration_since(Instant::now())));
+                backoff = (backoff * 2).min(Duration::from_millis(50));
+            }
+            Err(err) => {
+                return Err(Error::new(
+                    code::FAILED,
+                    format!(
+                        "Couldn't connect to session socket {}: {err}",
+                        sock_path.display()
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+fn read_startup_signal(mut pipe: impl Read + Send + 'static, deadline: Instant) -> io::Result<u8> {
+    // ChildStdout has no portable read timeout. On timeout the caller stops
+    // the child, closing the pipe and releasing the reader.
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("orbit-session-ready".into())
+        .spawn(move || {
+            let mut signal = [0];
+            let _ = tx.send(pipe.read_exact(&mut signal).map(|()| signal[0]));
+        })?;
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for session readiness",
+            )
+        })?
 }
 
 fn open_session_log(log_path: &Path) -> io::Result<fs::File> {
@@ -206,28 +275,6 @@ fn open_session_log(log_path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     opts.mode(0o600);
     opts.open(log_path)
-}
-
-fn wait_for_session_socket(sock_path: &Path, timeout: Duration) -> Result<Stream, Error> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match connect(sock_path) {
-            Ok(stream) => return Ok(stream),
-            Err(err) => {
-                if Instant::now() >= deadline {
-                    return Err(Error::new(
-                        code::FAILED,
-                        format!(
-                            "Session host socket {} did not become ready within {} s: {err}",
-                            sock_path.display(),
-                            timeout.as_secs(),
-                        ),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
 }
 
 fn exchange_ndjson(mut stream: Stream, request: &Value) -> Result<Value, Error> {
@@ -286,39 +333,22 @@ impl Drop for CleanupGuard {
     }
 }
 
-struct ActiveGuard<'a> {
-    active: &'a AtomicUsize,
-    last_activity: &'a Mutex<Instant>,
-}
-
-impl<'a> ActiveGuard<'a> {
-    fn enter(active: &'a AtomicUsize, last_activity: &'a Mutex<Instant>) -> Self {
-        active.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut ts) = last_activity.lock() {
-            *ts = Instant::now();
-        }
-        Self {
-            active,
-            last_activity,
-        }
-    }
-}
-
-impl Drop for ActiveGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut ts) = self.last_activity.lock() {
-            *ts = Instant::now();
-        }
-        self.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 /// Serves a persistent session daemon for `session_id` until closed, idle for
 /// `idle_timeout`, or Orbit disconnects.
 pub fn serve_session(
     orbit_socket: &Path,
     session_id: &str,
     idle_timeout: Duration,
+) -> Result<(), Error> {
+    serve_session_with_ready(orbit_socket, session_id, idle_timeout, io::sink())
+}
+
+/// The hidden CLI host reports readiness to the spawning process on its private pipe.
+pub fn serve_session_with_ready(
+    orbit_socket: &Path,
+    session_id: &str,
+    idle_timeout: Duration,
+    mut ready: impl Write,
 ) -> Result<(), Error> {
     if session_id.contains('\0') {
         return Err(Error::new(
@@ -330,6 +360,9 @@ pub fn serve_session(
     let meta_path = meta_path_for(&sock_path);
 
     let listener = Listener::bind(&sock_path).map_err(|err| {
+        if err.kind() == io::ErrorKind::AddrInUse {
+            let _ = ready.write_all(&[CONTENDED]).and_then(|()| ready.flush());
+        }
         Error::new(
             code::FAILED,
             format!(
@@ -339,11 +372,8 @@ pub fn serve_session(
         )
     })?;
 
-    // Declared AFTER `listener` so Rust drops `_cleanup` FIRST (removing
-    // `.meta` while `listener` still holds the `flock`) and drops `listener`
-    // SECOND (removing `.sock` under its `(dev, ino)` guard and releasing the
-    // `flock`).
-    let _cleanup = CleanupGuard {
+    // On early returns, remove metadata before releasing the listener lock.
+    let cleanup = CleanupGuard {
         meta_path: meta_path.clone(),
     };
 
@@ -352,79 +382,91 @@ pub fn serve_session(
     let (stop, stopped) = socket::stop_pair()
         .map_err(|err| Error::new(code::FAILED, format!("Couldn't create stop pipe: {err}")))?;
 
-    let sessions = SessionManager::new();
+    let sessions = SessionManager::with_limits(idle_timeout, 1);
     let client_slot: Arc<Mutex<Option<Arc<Client>>>> = Arc::new(Mutex::new(None));
-    let last_activity = Arc::new(Mutex::new(Instant::now()));
-    let active_requests = Arc::new(AtomicUsize::new(0));
-    let shutdown = Arc::new(AtomicBool::new(false));
-
+    // This host serves one request at a time. None means a request is running.
+    let idle_since = Arc::new(Mutex::new(Some(Instant::now())));
+    let (shutdown, shutdown_rx) = mpsc::channel::<()>();
     let watchdog = {
-        let stop_handle = stop;
         let client_slot = client_slot.clone();
-        let last_activity = last_activity.clone();
-        let active_requests = active_requests.clone();
-        let shutdown = shutdown.clone();
-        let poll_interval = idle_timeout
-            .checked_div(4)
-            .unwrap_or(Duration::from_millis(50))
-            .clamp(Duration::from_millis(10), Duration::from_millis(250));
-        let safe_wd_name: String = session_id.chars().filter(|&c| c != '\0').take(32).collect();
+        let idle_since = idle_since.clone();
+        let poll_interval =
+            (idle_timeout / 4).clamp(Duration::from_millis(10), Duration::from_millis(250));
+        let safe_wd_name: String = session_id.chars().take(32).collect();
         std::thread::Builder::new()
             .name(format!("orbit-session-wd-{safe_wd_name}"))
             .spawn(move || loop {
-                if shutdown.load(Ordering::Relaxed) {
-                    stop_handle.stop();
+                let disconnected = client_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|client| !client.is_open());
+                let idle = idle_since
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some_and(|since| since.elapsed() >= idle_timeout);
+                if disconnected || idle {
+                    stop.stop();
                     break;
                 }
-                if let Ok(guard) = client_slot.lock() {
-                    if let Some(client) = guard.as_ref() {
-                        if !client.is_open() {
-                            stop_handle.stop();
-                            break;
-                        }
-                    }
+                if !matches!(
+                    shutdown_rx.recv_timeout(poll_interval),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
                 }
-                if active_requests.load(Ordering::Relaxed) == 0 {
-                    let idle = last_activity
-                        .lock()
-                        .map(|ts| ts.elapsed() >= idle_timeout)
-                        .unwrap_or(false);
-                    if idle {
-                        stop_handle.stop();
-                        break;
-                    }
-                }
-                std::thread::sleep(poll_interval);
             })
-            .ok()
+            .map_err(|err| {
+                Error::new(
+                    code::FAILED,
+                    format!("Couldn't start session watchdog: {err}"),
+                )
+            })?
     };
 
-    loop {
-        let stream = match listener.accept_until(&stopped) {
+    ready
+        .write_all(&[READY])
+        .and_then(|()| ready.flush())
+        .map_err(|err| {
+            Error::new(
+                code::FAILED,
+                format!("Couldn't signal session readiness: {err}"),
+            )
+        })?;
+    drop(ready);
+
+    let close_reply = loop {
+        let mut stream = match listener.accept_until(&stopped) {
             Ok(Some(stream)) => stream,
-            Ok(None) => break,
+            Ok(None) => break None,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => continue,
-            Err(_) => break,
+            Err(_) => break None,
         };
 
-        let _active = ActiveGuard::enter(&active_requests, &last_activity);
-        let should_exit =
-            handle_connection(stream, orbit_socket, session_id, &sessions, &client_slot);
-        if should_exit {
-            shutdown.store(true, Ordering::Relaxed);
-            break;
+        *idle_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if handle_connection(
+            &mut stream,
+            orbit_socket,
+            session_id,
+            &sessions,
+            &client_slot,
+        ) {
+            break Some(stream);
         }
-    }
+        *idle_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    };
 
-    shutdown.store(true, Ordering::Relaxed);
+    drop(shutdown);
     sessions.close_all();
-    if let Ok(mut guard) = client_slot.lock() {
-        if let Some(client) = guard.take() {
-            client.close();
-        }
+    if let Some(client) = client_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        client.close();
     }
-    if let Some(handle) = watchdog {
-        handle.join().ok();
+    let _ = watchdog.join();
+    drop(cleanup);
+    drop(listener);
+    if let Some(mut stream) = close_reply {
+        // A successful close permits the caller to reuse the name immediately.
+        let _ = write_reply(&mut stream, &json!({ "ok": true }));
     }
     Ok(())
 }
@@ -470,23 +512,21 @@ fn write_meta_file(
 
 /// Handles one client connection. Returns `true` if the session daemon should exit.
 fn handle_connection(
-    stream: Stream,
+    writer: &mut Stream,
     orbit_socket: &Path,
     session_id: &str,
     sessions: &SessionManager,
     client_slot: &Mutex<Option<Arc<Client>>>,
 ) -> bool {
-    let mut writer = match stream.try_clone() {
-        Ok(w) => w,
-        Err(_) => return false,
-    };
-    let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    match (&mut reader).take(MAX_LINE as u64 + 1).read_line(&mut line) {
+    match BufReader::new(&mut *writer)
+        .take(MAX_LINE as u64 + 1)
+        .read_line(&mut line)
+    {
         Ok(0) | Err(_) => return false,
         Ok(_) if line.len() > MAX_LINE => {
             let _ = write_reply(
-                &mut writer,
+                writer,
                 &json!({ "ok": false, "code": code::BAD_REQUEST, "message": "Request line too long." }),
             );
             return false;
@@ -498,7 +538,7 @@ fn handle_connection(
         Ok(v) => v,
         Err(_) => {
             let _ = write_reply(
-                &mut writer,
+                writer,
                 &json!({ "ok": false, "code": code::BAD_REQUEST, "message": "Invalid JSON request." }),
             );
             return false;
@@ -507,14 +547,11 @@ fn handle_connection(
 
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     match op {
-        "close" => {
-            let _ = write_reply(&mut writer, &json!({ "ok": true }));
-            true
-        }
+        "close" => true,
         "run" => {
             let Some(script_code) = req.get("code").and_then(Value::as_str) else {
                 let _ = write_reply(
-                    &mut writer,
+                    writer,
                     &json!({ "ok": false, "code": code::BAD_REQUEST, "message": "Missing 'code' string." }),
                 );
                 return false;
@@ -530,7 +567,7 @@ fn handle_connection(
                 Ok(c) => c,
                 Err(err) => {
                     let _ = write_reply(
-                        &mut writer,
+                        writer,
                         &json!({ "ok": false, "code": err.code, "message": err.message }),
                     );
                     return false;
@@ -556,11 +593,11 @@ fn handle_connection(
                     if let Some(image) = output.image {
                         payload["image"] = image;
                     }
-                    let _ = write_reply(&mut writer, &payload);
+                    let _ = write_reply(writer, &payload);
                 }
                 Err(err) => {
                     let _ = write_reply(
-                        &mut writer,
+                        writer,
                         &json!({ "ok": false, "code": err.code, "message": err.message }),
                     );
                 }
@@ -569,7 +606,7 @@ fn handle_connection(
         }
         other => {
             let _ = write_reply(
-                &mut writer,
+                writer,
                 &json!({
                     "ok": false,
                     "code": code::UNKNOWN_METHOD,
@@ -618,12 +655,17 @@ pub fn close_session(orbit_socket: &Path, session_id: &str) -> Result<(), Error>
 
     match connect(&sock_path) {
         Ok(stream) => {
-            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            let _ = exchange_ndjson(stream, &json!({ "op": "close" }));
-            // Wait briefly for the daemon's Drop guard to finish removing files.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while (sock_path.exists() || meta_path.exists()) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(15));
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .map_err(|err| {
+                    Error::new(code::FAILED, format!("Couldn't set close timeout: {err}"))
+                })?;
+            let reply = exchange_ndjson(stream, &json!({ "op": "close" }))?;
+            if reply.get("ok") != Some(&Value::Bool(true)) {
+                return Err(Error::new(
+                    code::FAILED,
+                    format!("Session '{session_id}' did not confirm close."),
+                ));
             }
             Ok(())
         }
@@ -763,6 +805,23 @@ mod tests {
     use crate::protocol::{Reply, Request};
     use crate::socket::tests::Folder;
 
+    #[test]
+    fn startup_distinguishes_timeout_from_a_host_that_quit() {
+        let (pipe, _writer) = io::pipe().unwrap();
+        assert_eq!(
+            read_startup_signal(pipe, Instant::now())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            read_startup_signal(io::empty(), Instant::now() + Duration::from_secs(5))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
     fn mock_orbit(listener: Listener) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let Ok(stream) = listener.accept() else {
@@ -779,6 +838,7 @@ mod tests {
                 let reply = match req.method.as_str() {
                     "hello" => Reply::ok(req.id, json!({ "protocol": 1, "orbit": "test" })),
                     "echo" => Reply::ok(req.id, req.params),
+                    "disconnect" => break,
                     other => Reply::error(
                         req.id,
                         Error::new(code::UNKNOWN_METHOD, format!("no {other}")),
@@ -811,20 +871,22 @@ mod tests {
     fn serve_run_list_and_close_session_against_mock_orbit() {
         let folder = Folder::new("sess-host");
         let orbit_sock = folder.0.join("agent.sock");
-        let _orbit = mock_orbit(Listener::bind(&orbit_sock).unwrap());
+        let orbit = mock_orbit(Listener::bind(&orbit_sock).unwrap());
 
         let session_id = "test-session";
         let serve_sock = orbit_sock.clone();
+        let (signal, ready) = io::pipe().unwrap();
         let server_thread = std::thread::spawn(move || {
-            serve_session(&serve_sock, session_id, Duration::from_secs(30)).unwrap();
+            serve_session_with_ready(&serve_sock, session_id, Duration::from_secs(30), ready)
+                .unwrap();
         });
 
         let sess_sock = session_socket_path(&orbit_sock, session_id);
         let sess_meta = meta_path_for(&sess_sock);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !sess_meta.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert_eq!(
+            read_startup_signal(signal, Instant::now() + Duration::from_secs(5)).unwrap(),
+            READY
+        );
         #[cfg(unix)]
         assert!(sess_sock.exists(), "session socket should exist");
         assert!(sess_meta.exists(), "session meta should exist");
@@ -867,12 +929,67 @@ mod tests {
         .unwrap();
         assert_eq!(out2.value, json!(15));
 
-        // Close session and verify cleanup.
         close_session(&orbit_sock, session_id).unwrap();
-        server_thread.join().unwrap();
         assert!(!sess_sock.exists(), "session socket should be removed");
         assert!(!sess_meta.exists(), "session meta should be removed");
         assert!(list_sessions(&orbit_sock).is_empty());
+        server_thread.join().unwrap();
+        orbit.join().unwrap();
+    }
+
+    #[test]
+    fn browser_disconnect_stops_the_host_without_waiting_for_idle() {
+        let folder = Folder::new("sess-eof");
+        let orbit_sock = folder.0.join("agent.sock");
+        let orbit = mock_orbit(Listener::bind(&orbit_sock).unwrap());
+        let (signal, ready) = io::pipe().unwrap();
+        let (done, finished) = mpsc::channel();
+        let serve_sock = orbit_sock.clone();
+        let server = std::thread::spawn(move || {
+            let result =
+                serve_session_with_ready(&serve_sock, "eof", Duration::from_secs(30), ready);
+            done.send(result).unwrap();
+        });
+        assert_eq!(
+            read_startup_signal(signal, Instant::now() + Duration::from_secs(5)).unwrap(),
+            READY
+        );
+        let req = ScriptRequest::from_args(&json!({
+            "code": "return await orbit.call('disconnect', {});",
+            "timeout_ms": 2000,
+        }))
+        .unwrap();
+        assert!(run_in_session(&orbit_sock, "eof", req).is_err());
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        server.join().unwrap();
+        orbit.join().unwrap();
+        assert!(list_sessions(&orbit_sock).is_empty());
+        assert!(!session_socket_path(&orbit_sock, "eof").exists());
+    }
+
+    #[test]
+    fn close_requires_an_acknowledgement() {
+        let folder = Folder::new("no-ack");
+        let orbit_sock = folder.0.join("agent.sock");
+        let sock = session_socket_path(&orbit_sock, "test");
+        let listener = Listener::bind(&sock).unwrap();
+        let failed = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream).read_line(&mut request).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap()["op"],
+                "close"
+            );
+        });
+        assert_eq!(
+            close_session(&orbit_sock, "test").unwrap_err().code,
+            code::FAILED
+        );
+        failed.join().unwrap();
     }
 
     #[test]

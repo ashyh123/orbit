@@ -137,17 +137,38 @@ impl Tool {
 /// as TypeScript declarations (`script/sdk.d.ts`, checked against `sdk.js`).
 #[cfg(feature = "cli")]
 pub const SCRIPT_DESCRIPTION: &str = concat!(
-    "Runs JavaScript in Orbit's embedded QuickJS-NG runtime, so one call can do a whole multi-step browser task ",
-    "(await, if/else, loops, try/catch, Promise.all) instead of one tool call per step. ",
-    "The code is the body of an async function: `return` a value, or end with a bare expression, and it comes back as JSON; ",
-    "console.log lines come back as logs. Keep the result small: JSON over 32 KB is cut off, so filter inside the script. ",
-    "If the script throws or times out, the error names the failing line and the orbit calls that finished first. ",
-    "With `session`, top-level const/let/var/function and Page handles persist across calls; `reset` starts it over. ",
-    "This is not a page: there is no DOM, window or global fetch here; use page.eval and page.fetch.\n",
-    "Typical: const p = await orbit.open(url); const s = await p.snapshot(); await p.click(findRef(s, \"Sign in\")); return await p.read();\n",
-    "A form, all its tabs/steps in one call: return await p.fill({ \"Email\": \"a@b.c\", \"Country\": \"Portugal\", \"I agree\": true }, { submit: \"Create account\" }); // answers the page's errors\n",
+    "PRIMARY TOOL: async JS in QuickJS-NG (not a page DOM: use p.eval/p.fetch).\n",
+    "RULES (solve in 1-3 script calls; each extra call costs a full model turn):\n",
+    "1. `p` and top-level vars persist automatically across calls — NEVER re-call `orbit.open(sameUrl)` on later turns.\n",
+    "2. Call 1: open; if answer is already on the page, compute + `await orbit.release()` in Call 1. Else return BOTH `{ text: (await p.read()).slice(0,4000), snap: await p.snapshot({ scope:'full' }) }`.\n",
+    "3. Whole forms & widgets in ONE call: pass ALL target fields (including hidden tabs/steps, switches, dropdowns, autocomplete comboboxes; `: [hidden]` passwords are fillable) into `p.fill({...}, { submit })`; chain cascading widgets inside one script via `await p.snapshot({ scope:'full' })` + `findRef(...)`.\n",
+    "4. Multi-page / bulk lists: check `p.apis()` first, or fetch+parse inside `p.eval(async (urls) => { const dp = new DOMParser(); ... }, urls)` — NEVER fetch raw HTML into QuickJS and iterate regexes across turns.\n",
+    "5. STOP on first clean answer or confirmation (`r.submitted && !r.errors && !r.not_filled`): `await orbit.release()` and reply IMMEDIATELY. NEVER reload to verify, probe guessed URLs (`/accounts`, `/login`), or re-run clean aggregations.\n",
     "API:\n",
     include_str!("script/sdk.d.ts"),
+    "\nPitfalls: `p.url`/`p.title` are props; `p.press('Escape')` (no `p.key`); `await orbit.tabs()`; `p.fetchAll` `r.body` is string; `p.fill` clears (`p.type` appends); filter/aggregate in JS (>32KB cut off); no `sleep`/`setTimeout` (`read` waits out `Loading…`).\n",
+    "Example:\n",
+    "```js\n",
+    "// 1. Open+recon (or compute+release in Call 1)\n",
+    "const p = await orbit.open('https://example.com');\n",
+    "return { text: (await p.read()).slice(0,4000), snap: await p.snapshot({ scope:'full' }) };\n",
+    "// 2. Whole form (all tabs/steps) + stop immediately on confirmation\n",
+    "const r = await p.fill({ Email:'ada@example.com', Plan:'Pro', Agree:true }, { submit:'Submit' });\n",
+    "if (r.submitted && !r.errors && !r.not_filled) { await orbit.release(); return r; }\n",
+    "// 3. Dynamic widgets (dropdown, autocomplete combobox, cascading ref) + dialog\n",
+    "await p.click(dropRef); await p.click('Dark mode');\n",
+    "await p.fill(comboRef, 'Tokyo'); await p.click('Tokyo');\n",
+    "const s = await p.snapshot({ scope:'full' });\n",
+    "p.once('dialog', d => d.accept()); await p.click(findRef(s, /confirm/i) || 'Confirm');\n",
+    "// 4. Multi-page HTML/API aggregation in DOM (no regex trial-and-error) + release\n",
+    "const apis = await p.apis();\n",
+    "const total = await p.eval(async (urls) => {\n",
+    "  const dp = new DOMParser(); let sum = 0;\n",
+    "  for (const u of urls) { const d = dp.parseFromString(await (await fetch(u)).text(), 'text/html'); sum += d.querySelectorAll('tr').length; }\n",
+    "  return sum;\n",
+    "}, ['/list?page=1', '/list?page=2']);\n",
+    "await orbit.release(); return { total, apis: apis.length };\n",
+    "```",
 );
 
 #[cfg(feature = "cli")]
@@ -165,19 +186,11 @@ pub fn find(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.name == name)
 }
 
-/// Core tools exposed in `orbit mcp --slim` (Script-First mode): cuts
-/// `tools/list` schema overhead by >74% while keeping `script` + `open` +
-/// `snapshot` + `read` + human hand-off / release directly addressable.
+/// Core tools exposed in `orbit mcp --slim` (Script-First mode): exposes only
+/// `script` plus human hand-off (`hand_off`, `wait_for_control`), cutting
+/// `tools/list` schema overhead while keeping all 43 tools callable inside `script`.
 #[cfg(feature = "cli")]
-pub const SLIM_TOOL_NAMES: &[&str] = &[
-    "script",
-    "open",
-    "snapshot",
-    "read",
-    "hand_off",
-    "wait_for_control",
-    "release",
-];
+pub const SLIM_TOOL_NAMES: &[&str] = &["script", "hand_off", "wait_for_control"];
 
 /// Returns the subset of [`TOOLS`] exposed in `orbit mcp --slim`, preserving
 /// declaration order.
@@ -195,7 +208,7 @@ pub fn slim_tools() -> Vec<&'static Tool> {
 pub enum McpMode {
     /// All 43 tools with full schemas and server instructions.
     Full,
-    /// 7-tool Script-First surface (`orbit mcp --slim`).
+    /// 3-tool Script-First surface (`orbit mcp --slim`).
     Slim,
     /// 1-tool Code Mode (`orbit mcp --micro`): >100x schema compression.
     Micro,
@@ -924,8 +937,8 @@ define_tools! {
         title: "Run JavaScript workflow",
         description: SCRIPT_DESCRIPTION,
         input: || object(json!({
-            "code": str_prop!("JavaScript code to execute."),
-            "session": str_prop!("Named session id to persist top-level variables and Page handles across calls."),
+            "code": str_prop!("Async JS workflow; combine open, inspect/act loops, JS aggregation, and conditional `await orbit.release()` in 1-3 calls."),
+            "session": str_prop!("Optional session id (defaults to a persistent connection session; pass a distinct id only for isolated parallel sessions)."),
             "reset": bool_prop!(false, "Reset the named session before running."),
             "timeout_ms": int_prop!(100, 600000, 60000, "Execution timeout in milliseconds."),
         }), &["code"]),
@@ -1993,10 +2006,10 @@ mod tests {
     }
 
     #[test]
-    fn slim_tools_exposes_seven_core_tools_and_stays_compact() {
+    fn slim_tools_exposes_three_core_tools_and_stays_compact() {
         let slim = slim_tools();
         assert_eq!(slim.len(), SLIM_TOOL_NAMES.len());
-        assert_eq!(slim.len(), 7);
+        assert_eq!(slim.len(), 3);
         for name in SLIM_TOOL_NAMES {
             assert!(
                 slim.iter().any(|tool| tool.name == *name),
@@ -2008,7 +2021,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            payload.len() < 15_000,
+            payload.len() < 12_288,
             "slim tools/list payload grew to {} bytes",
             payload.len()
         );
@@ -2076,7 +2089,7 @@ mod tests {
                     }
                     __orbit_resolve(id, JSON.stringify(value));
                 };
-                globalThis.__orbit_sleep = function() {};
+                globalThis.__orbit_sleep = function(id) { __orbit_resolve(id, ""); };
                 globalThis.__orbit_log = function() {};
                 globalThis.__orbit_fs = function() { return '{"ok":true}'; };
                 globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
@@ -2154,7 +2167,7 @@ mod tests {
                     __calls.push({ method, args: JSON.parse(argsJson) });
                     __orbit_resolve(id, JSON.stringify({ ok: true }));
                 };
-                globalThis.__orbit_sleep = function() {};
+                globalThis.__orbit_sleep = function(id) { __orbit_resolve(id, ""); };
                 globalThis.__orbit_log = function() {};
                 globalThis.__orbit_fs = function() { return '{"ok":true}'; };
                 globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
@@ -2220,5 +2233,728 @@ mod tests {
                 }
             ])
         );
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn sdk_fill_two_arg_label_delegates_to_label_resolution() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__calls = [];
+                globalThis.__orbit_start = function(id, method, argsJson) {
+                    const args = JSON.parse(argsJson);
+                    __calls.push({ method, args });
+                    let value = { ok: true };
+                    if (method === "eval" && args.expression.includes("_resolveFormFields")) {
+                        value = { value: {
+                            fields: {
+                                "Full name": { kind: "text", locator: "css:[data-orbit-fill=\"n1\"]" },
+                                "Email": { kind: "text", locator: "css:[data-orbit-fill=\"e1\"]" },
+                            },
+                            missing: [],
+                            submit: null,
+                        } };
+                    } else if (method === "eval") {
+                        value = { value: { errors: [], status: [] } };
+                    }
+                    __orbit_resolve(id, JSON.stringify(value));
+                };
+                globalThis.__orbit_sleep = function(id) { __orbit_resolve(id, ""); };
+                globalThis.__orbit_log = function() {};
+                globalThis.__orbit_fs = function() { return '{"ok":true}'; };
+                globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
+                globalThis.__orbit_env = function() { return undefined; };
+                globalThis.__orbit_cwd = function() { return "/"; };
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(include_str!("script/sdk.js")).unwrap();
+            ctx.eval::<(), _>(
+                r##"
+                (async () => {
+                    const p = orbit.page("t1");
+                    await p.fill("e3", "direct-ref");
+                    await p.fill("#bio", "direct-css");
+                    await p.fill("Full name", "Ada Lovelace");
+                    await p.fill("label=Email", "ada@example.com");
+                    globalThis.__done = true;
+                })();
+                "##,
+            )
+            .unwrap();
+        });
+        ctx.with(|ctx| ctx.drain_jobs()).unwrap();
+        let calls: Value = ctx.with(|ctx| {
+            let done = ctx.eval::<bool, _>("Boolean(globalThis.__done)").unwrap();
+            assert!(done, "async script did not complete");
+            serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__calls)").unwrap())
+                .unwrap()
+        });
+        let arr = calls.as_array().unwrap();
+        // First two calls are direct `type` (ref and CSS selector); no eval lookup.
+        assert_eq!(arr[0]["method"], "type");
+        assert_eq!(arr[0]["args"]["ref"], "e3");
+        assert_eq!(arr[0]["args"]["clear"], true);
+        assert_eq!(arr[1]["method"], "type");
+        assert_eq!(arr[1]["args"]["locator"], "css:#bio");
+        assert_eq!(arr[1]["args"]["clear"], true);
+        // Plain label and `label=` prefix delegate to object-form label resolution.
+        assert_eq!(arr[2]["method"], "eval");
+        assert!(arr[2]["args"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains("_resolveFormFields"));
+        assert_eq!(arr[3]["method"], "batch");
+        assert_eq!(
+            arr[3]["args"]["steps"][0]["args"]["locator"],
+            r#"css:[data-orbit-fill="n1"]"#
+        );
+        assert_eq!(arr[3]["args"]["steps"][0]["args"]["text"], "Ada Lovelace");
+        assert_eq!(arr[5]["method"], "eval");
+        assert!(arr[5]["args"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains(r#""Email""#));
+        assert_eq!(arr[6]["method"], "batch");
+        assert_eq!(
+            arr[6]["args"]["steps"][0]["args"]["locator"],
+            r#"css:[data-orbit-fill="e1"]"#
+        );
+        assert_eq!(
+            arr[6]["args"]["steps"][0]["args"]["text"],
+            "ada@example.com"
+        );
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn sdk_fetch_all_accepts_plain_url_strings() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__calls = [];
+                globalThis.__orbit_start = function(id, method, argsJson) {
+                    __calls.push({ method, args: JSON.parse(argsJson) });
+                    __orbit_resolve(id, JSON.stringify({
+                        results: [
+                            { status: 200, ok: true, url: "https://a.test", body: "alpha" },
+                            { status: 200, ok: true, url: "https://b.test", body: "beta" },
+                        ]
+                    }));
+                };
+                globalThis.__orbit_sleep = function(id) { __orbit_resolve(id, ""); };
+                globalThis.__orbit_log = function() {};
+                globalThis.__orbit_fs = function() { return '{"ok":true}'; };
+                globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
+                globalThis.__orbit_env = function() { return undefined; };
+                globalThis.__orbit_cwd = function() { return "/"; };
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(include_str!("script/sdk.js")).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                orbit.page("t1")
+                    .fetchAll(["https://a.test", { url: "https://b.test", method: "POST" }], { concurrency: 4 })
+                    .then((r) => { globalThis.__res = r.results.map(x => x.body); });
+                "#,
+            )
+            .unwrap();
+        });
+        ctx.with(|ctx| ctx.drain_jobs()).unwrap();
+        let (calls, res): (Value, Value) = ctx.with(|ctx| {
+            (
+                serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__calls)").unwrap())
+                    .unwrap(),
+                serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__res)").unwrap())
+                    .unwrap(),
+            )
+        });
+        assert_eq!(calls[0]["method"], "fetch");
+        assert_eq!(
+            calls[0]["args"]["requests"],
+            json!([
+                { "url": "https://a.test" },
+                { "url": "https://b.test", "method": "POST" }
+            ])
+        );
+        assert_eq!(calls[0]["args"]["concurrency"], 4);
+        assert_eq!(res, json!(["alpha", "beta"]));
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn sdk_loc_does_not_misclassify_labels_or_punctuated_text_as_css() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__calls = [];
+                globalThis.__orbit_start = function(id, method, argsJson) {
+                    const args = JSON.parse(argsJson);
+                    __calls.push({ method, args });
+                    let value = { ok: true };
+                    if (method === "eval" && args.expression.includes("_resolveFormFields")) {
+                        value = { value: {
+                            fields: {
+                                "Email:": { kind: "text", locator: "css:[data-orbit-fill=\"e\"]" },
+                                "label=Full name": { kind: "text", locator: "css:[data-orbit-fill=\"n\"]" },
+                            },
+                            missing: [],
+                            submit: null,
+                        } };
+                    } else if (method === "eval") {
+                        value = { value: { errors: [], status: [] } };
+                    }
+                    __orbit_resolve(id, JSON.stringify(value));
+                };
+                globalThis.__orbit_sleep = function(id) { __orbit_resolve(id, ""); };
+                globalThis.__orbit_log = function() {};
+                globalThis.__orbit_fs = function() { return '{"ok":true}'; };
+                globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
+                globalThis.__orbit_env = function() { return undefined; };
+                globalThis.__orbit_cwd = function() { return "/"; };
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(include_str!("script/sdk.js")).unwrap();
+            ctx.eval::<(), _>(
+                r##"
+                (async () => {
+                    const p = orbit.page("t1");
+                    await p.click("Next >", { settle: false });
+                    await p.click("Dr. Smith", { settle: false });
+                    await p.click("div > span", { settle: false });
+                    await p.click("button.save", { settle: false });
+                    await p.click("li:first-child", { settle: false });
+                    await p.fill("Email:", "ada@example.com");
+                    await p.fill({ "Email:": "ada@example.com", "label=Full name": "Ada" });
+                    globalThis.__done = true;
+                })();
+                "##,
+            )
+            .unwrap();
+        });
+        ctx.with(|ctx| ctx.drain_jobs()).unwrap();
+        let calls: Value = ctx.with(|ctx| {
+            assert!(ctx.eval::<bool, _>("Boolean(globalThis.__done)").unwrap());
+            serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__calls)").unwrap())
+                .unwrap()
+        });
+        let arr = calls.as_array().unwrap();
+        assert_eq!(arr[0]["args"]["locator"], "text=Next >");
+        assert_eq!(arr[1]["args"]["locator"], "text=Dr. Smith");
+        assert_eq!(arr[2]["args"]["locator"], "css:div > span");
+        assert_eq!(arr[3]["args"]["locator"], "css:button.save");
+        assert_eq!(arr[4]["args"]["locator"], "css:li:first-child");
+        // Trailing-colon 2-arg fill routes through label resolution, not invalid `css:Email:`.
+        assert_eq!(arr[5]["method"], "eval");
+        assert!(arr[5]["args"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains("_resolveFormFields"));
+        // Object-form fill strips `label=` inside `_resolveFormFields`.
+        assert_eq!(arr[8]["method"], "eval");
+        let expr = arr[8]["args"]["expression"].as_str().unwrap();
+        assert!(expr.contains(r#"replace(/^label=/i, "")"#));
+        assert!(expr.contains(r#""Email:""#));
+        assert!(expr.contains(r#""label=Full name""#));
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn sdk_fill_batch_failure_marks_not_submitted_and_populates_errors() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__orbit_start = function(id, method, argsJson) {
+                    const args = JSON.parse(argsJson);
+                    let value = { ok: true };
+                    if (method === "eval" && args.expression.includes("_resolveFormFields")) {
+                        value = { value: {
+                            fields: {
+                                Email: { kind: "text", locator: "css:[data-orbit-fill=\"a\"]" },
+                            },
+                            missing: [],
+                            submit: "css:[data-orbit-fill=\"s\"]",
+                        } };
+                    } else if (method === "batch") {
+                        value = {
+                            text: "step 2 failed",
+                            steps: [
+                                { ok: true, text: "Typed" },
+                                { ok: false, error: "Submit button detached" },
+                            ],
+                        };
+                    } else if (method === "eval") {
+                        value = { value: { errors: [], status: [] } };
+                    }
+                    __orbit_resolve(id, JSON.stringify(value));
+                };
+                globalThis.__orbit_sleep = function(id) { __orbit_resolve(id, ""); };
+                globalThis.__orbit_log = function() {};
+                globalThis.__orbit_fs = function() { return '{"ok":true}'; };
+                globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
+                globalThis.__orbit_env = function() { return undefined; };
+                globalThis.__orbit_cwd = function() { return "/"; };
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(include_str!("script/sdk.js")).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                orbit.page("t1")
+                    .fill({ Email: "ada@example.com" }, { submit: "Submit" })
+                    .then((r) => { globalThis.__res = r; });
+                "#,
+            )
+            .unwrap();
+        });
+        ctx.with(|ctx| ctx.drain_jobs()).unwrap();
+        let res: Value = ctx.with(|ctx| {
+            serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__res)").unwrap()).unwrap()
+        });
+        assert_eq!(res["ok"], json!(false));
+        assert_eq!(res["submitted"], json!(false));
+        assert_eq!(res["errors"], json!(["Submit button detached"]));
+        assert!(res["text"].as_str().unwrap().contains("Submit failed."));
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn sdk_fetch_all_handles_url_instances_numeric_concurrency_and_empty_array() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__calls = [];
+                globalThis.__orbit_url_parse = function(input) {
+                    const m = input.match(/^(https?:)\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/);
+                    return JSON.stringify({
+                        protocol: m[1], username: "", password: "", hostname: m[2], port: "",
+                        pathname: m[3] || "/", search: m[4] || "", hash: m[5] || "",
+                        origin: m[1] + "//" + m[2],
+                    });
+                };
+                globalThis.__orbit_qs_parse = function() { return "[]"; };
+                globalThis.__orbit_qs_stringify = function() { return ""; };
+                globalThis.__orbit_start = function(id, method, argsJson) {
+                    __calls.push({ method, args: JSON.parse(argsJson) });
+                    __orbit_resolve(id, JSON.stringify({
+                        results: [{ status: 200, ok: true, url: "https://a.test/1", body: "ok" }]
+                    }));
+                };
+                globalThis.__orbit_sleep = function(id) { __orbit_resolve(id, ""); };
+                globalThis.__orbit_log = function() {};
+                globalThis.__orbit_fs = function() { return '{"ok":true}'; };
+                globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
+                globalThis.__orbit_env = function() { return undefined; };
+                globalThis.__orbit_cwd = function() { return "/"; };
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(include_str!("script/sdk.js")).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                (async () => {
+                    const p = orbit.page("t1");
+                    globalThis.__empty = await p.fetchAll([]);
+                    globalThis.__one = await p.fetchAll([new URL("https://a.test/1")], 3);
+                })();
+                "#,
+            )
+            .unwrap();
+        });
+        ctx.with(|ctx| ctx.drain_jobs()).unwrap();
+        let (calls, empty, one): (Value, Value, Value) = ctx.with(|ctx| {
+            (
+                serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__calls)").unwrap())
+                    .unwrap(),
+                serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__empty)").unwrap())
+                    .unwrap(),
+                serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__one)").unwrap())
+                    .unwrap(),
+            )
+        });
+        assert_eq!(empty["results"], json!([]));
+        assert_eq!(empty["count"], json!(0));
+        assert_eq!(calls.as_array().unwrap().len(), 1);
+        assert_eq!(
+            calls[0]["args"]["requests"],
+            json!([{ "url": "https://a.test/1" }])
+        );
+        assert_eq!(calls[0]["args"]["concurrency"], json!(3));
+        assert_eq!(one["results"][0]["body"], json!("ok"));
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn script_description_example_parses_as_valid_async_js() {
+        let start = SCRIPT_DESCRIPTION
+            .find("```js\n")
+            .expect("SCRIPT_DESCRIPTION should contain a ```js example block")
+            + "```js\n".len();
+        let end = SCRIPT_DESCRIPTION[start..]
+            .find("\n```")
+            .expect("SCRIPT_DESCRIPTION example block should close with ```")
+            + start;
+        let snippet = &SCRIPT_DESCRIPTION[start..end];
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let wrapped = format!("(async function() {{\n{snippet}\n}})");
+            ctx.eval::<rquickjs::Value, _>(wrapped)
+                .expect("SCRIPT_DESCRIPTION JS example must parse cleanly");
+        });
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn sdk_locators_support_single_quoted_roles_and_playwright_text_filters() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__calls = [];
+                globalThis.__orbit_start = function(id, method, argsJson) {
+                    const args = JSON.parse(argsJson);
+                    __calls.push({ method, args });
+                    let value = { ok: true };
+                    if (method === "eval") {
+                        const code = args.expression || "";
+                        if (code.includes("_resolveTextFilter")) {
+                            if (code.includes("missing-card")) {
+                                value = { value: null };
+                            } else {
+                                value = { value: 'css:[data-orbit-loc="loc1"]' };
+                            }
+                        } else if (code.includes("_resolveFormFields")) {
+                            value = { value: { fields: { "Don't save": { kind: "text", locator: "css:#dont-save" } }, missing: [], submit: null } };
+                        } else {
+                            value = { value: { errors: [], status: [] } };
+                        }
+                    }
+                    __orbit_resolve(id, JSON.stringify(value));
+                };
+                globalThis.__orbit_sleep = function(id) { __orbit_resolve(id, ""); };
+                globalThis.__orbit_log = function() {};
+                globalThis.__orbit_fs = function() { return '{"ok":true}'; };
+                globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
+                globalThis.__orbit_env = function() { return undefined; };
+                globalThis.__orbit_cwd = function() { return "/"; };
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(include_str!("script/sdk.js")).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__errMsg = "";
+                globalThis.__fatal = "";
+                (async () => {
+                    const p = orbit.page("t1");
+                    // Single-quoted role lines vs normal UI text with apostrophes
+                    await p.click("button 'Next month'", { settle: false });
+                    await p.fill("textbox 'Your name'", "Ada");
+                    await p.click("Don't save", { settle: false });
+                    await p.click("User's guide", { settle: false });
+                    await p.fill("Don't save", "yes");
+
+                    // Playwright-style :has-text / >> text= / locator opts / filter
+                    await p.click("button:has-text('Continue')", { settle: false });
+                    await p.click("button >> text=Continue", { settle: false });
+                    await p.click("a:has-text('Learn more')", { settle: false });
+                    await p.hover("button:has-text('Continue')");
+                    await p.locator("button", { hasText: "Continue" }).click({ settle: false });
+                    await p.locator("button", { name: "Continue" }).click({ settle: false });
+                    await p.locator("div.card", { hasText: "Annual" }).click({ settle: false });
+                    await p.locator("div.card").filter({ hasText: "Annual" }).hover();
+                    await p.click("div.card:has-text('Annual')", { settle: false });
+
+                    let errMsg = "";
+                    try {
+                        await p.locator("div.missing-card", { hasText: "Nope" }).click({ settle: false });
+                    } catch (e) {
+                        errMsg = e.message;
+                    }
+                    globalThis.__errMsg = errMsg;
+                })().catch((e) => { globalThis.__fatal = String(e && e.stack || e); });
+                "#,
+            )
+            .unwrap();
+        });
+        ctx.with(|ctx| ctx.drain_jobs()).unwrap();
+        let (calls, err_msg, fatal): (Value, String, String) = ctx.with(|ctx| {
+            (
+                serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__calls)").unwrap())
+                    .unwrap(),
+                ctx.eval::<String, _>("__errMsg").unwrap(),
+                ctx.eval::<String, _>("__fatal").unwrap(),
+            )
+        });
+        assert_eq!(fatal, "", "unexpected JS error: {fatal}");
+
+        let calls = calls.as_array().unwrap();
+        // Verify hasText and name NEVER leak into any _call RPC args
+        for call in calls {
+            let args = call["args"].as_object().unwrap();
+            assert!(
+                !args.contains_key("hasText"),
+                "hasText leaked into RPC args: {call}"
+            );
+            assert!(
+                !args.contains_key("name"),
+                "name leaked into RPC args: {call}"
+            );
+        }
+
+        let click_locators: Vec<&str> = calls
+            .iter()
+            .filter(|c| c["method"] == "click")
+            .filter_map(|c| c["args"]["locator"].as_str())
+            .collect();
+        assert_eq!(
+            click_locators,
+            vec![
+                r#"role:button[name="Next month"]"#,
+                "text=Don't save",
+                "text=User's guide",
+                r#"role:button[name="Continue"]"#,
+                r#"role:button[name="Continue"]"#,
+                r#"role:link[name="Learn more"]"#,
+                r#"role:button[name="Continue"]"#,
+                r#"role:button[name="Continue"]"#,
+                r#"css:[data-orbit-loc="loc1"]"#,
+                r#"css:[data-orbit-loc="loc1"]"#,
+            ]
+        );
+
+        let type_locators: Vec<&str> = calls
+            .iter()
+            .filter(|c| c["method"] == "type")
+            .filter_map(|c| c["args"]["locator"].as_str())
+            .collect();
+        assert_eq!(type_locators, vec![r#"role:textbox[name="Your name"]"#]);
+
+        let batch_locators: Vec<&str> = calls
+            .iter()
+            .filter(|c| c["method"] == "batch")
+            .flat_map(|c| c["args"]["steps"].as_array().into_iter().flatten())
+            .filter_map(|s| s["args"]["locator"].as_str())
+            .collect();
+        assert_eq!(batch_locators, vec!["css:#dont-save"]);
+
+        let hover_locators: Vec<&str> = calls
+            .iter()
+            .filter(|c| c["method"] == "hover")
+            .filter_map(|c| c["args"]["locator"].as_str())
+            .collect();
+        assert_eq!(
+            hover_locators,
+            vec![
+                r#"role:button[name="Continue"]"#,
+                r#"css:[data-orbit-loc="loc1"]"#,
+            ]
+        );
+
+        assert!(
+            err_msg.contains("No visible element matching"),
+            "expected clear error message, got: {err_msg}"
+        );
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn sdk_fill_sets_ok_true_on_success_and_handles_custom_combobox() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__calls = [];
+                globalThis.__orbit_start = function(id, method, argsJson) {
+                    const args = JSON.parse(argsJson);
+                    __calls.push({ method, args });
+                    let value = { ok: true };
+                    if (method === "eval") {
+                        const code = args.expression || "";
+                        if (code.includes("_resolveFormFields")) {
+                            value = {
+                                value: {
+                                    fields: {
+                                        "Theme": { kind: "combobox", locator: "css:[data-orbit-fill=\"f1-0\"]" },
+                                    },
+                                    missing: [],
+                                    submit: "css:[data-orbit-fill=\"f1-1\"]",
+                                    submitReveal: null,
+                                }
+                            };
+                        } else if (code.includes("_resolveTextFilter")) {
+                            value = { value: "css:[data-orbit-loc=\"opt1\"]" };
+                        } else {
+                            value = { value: { errors: [], status: ["Saved"] } };
+                        }
+                    } else if (method === "batch") {
+                        value = { steps: [{ ok: true }], text: "Done." };
+                    }
+                    __orbit_resolve(id, JSON.stringify(value));
+                };
+                globalThis.__orbit_sleep = function(id) { __orbit_resolve(id, ""); };
+                globalThis.__orbit_log = function() {};
+                globalThis.__orbit_fs = function() { return '{"ok":true}'; };
+                globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
+                globalThis.__orbit_env = function() { return undefined; };
+                globalThis.__orbit_cwd = function() { return "/"; };
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(include_str!("script/sdk.js")).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__err = "";
+                (async () => {
+                    const p = orbit.page("t1");
+                    globalThis.__res = await p.fill({ "Theme": "Dark" }, { submit: "Save" });
+                })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+                "#,
+            )
+            .unwrap();
+        });
+        ctx.with(|ctx| ctx.drain_jobs()).unwrap();
+        let (err, res, calls): (String, Value, Value) = ctx.with(|ctx| {
+            let err = ctx
+                .eval::<String, _>("String(globalThis.__err || '')")
+                .unwrap();
+            assert_eq!(err, "", "unexpected async error: {err}");
+            (
+                err,
+                serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__res)").unwrap())
+                    .unwrap(),
+                serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__calls)").unwrap())
+                    .unwrap(),
+            )
+        });
+        let _ = err;
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["submitted"], true);
+        assert_eq!(res["filled"], json!(["Theme"]));
+        let arr = calls.as_array().unwrap();
+        assert!(arr
+            .iter()
+            .any(|c| c["method"] == "click"
+                && c["args"]["locator"] == r#"css:[data-orbit-fill="f1-0"]"#));
+        assert!(arr
+            .iter()
+            .any(|c| c["method"] == "click"
+                && c["args"]["locator"] == r#"css:[data-orbit-loc="opt1"]"#));
+        assert!(
+            !arr.iter().any(|c| c["method"] == "type"),
+            "combobox must not emit type: {calls}"
+        );
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn sdk_fill_handles_autocomplete_combobox_and_clean_submit_text() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__calls = [];
+                globalThis.__orbit_start = function(id, method, argsJson) {
+                    const args = JSON.parse(argsJson);
+                    __calls.push({ method, args });
+                    let value = { ok: true };
+                    if (method === "eval") {
+                        const code = args.expression || "";
+                        if (code.includes("_resolveFormFields")) {
+                            value = {
+                                value: {
+                                    fields: {
+                                        "City": { kind: "autocomplete", locator: "css:[data-orbit-fill=\"f2-0\"]" },
+                                    },
+                                    missing: [],
+                                    submit: "css:[data-orbit-fill=\"f2-1\"]",
+                                    submitReveal: null,
+                                }
+                            };
+                        } else if (code.includes("_resolveTextFilter")) {
+                            value = { value: "css:[data-orbit-loc=\"auto1\"]" };
+                        } else {
+                            value = { value: { errors: [], status: ["Saved"] } };
+                        }
+                    } else if (method === "batch") {
+                        value = { steps: [{ ok: true }], text: "Done." };
+                    }
+                    __orbit_resolve(id, JSON.stringify(value));
+                };
+                globalThis.__orbit_sleep = function(id) { __orbit_resolve(id, ""); };
+                globalThis.__orbit_log = function() {};
+                globalThis.__orbit_fs = function() { return '{"ok":true}'; };
+                globalThis.__orbit_skill = function() { return '{"ok":true,"value":{}}'; };
+                globalThis.__orbit_env = function() { return undefined; };
+                globalThis.__orbit_cwd = function() { return "/"; };
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(include_str!("script/sdk.js")).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__err = "";
+                (async () => {
+                    const p = orbit.page("t1");
+                    globalThis.__res = await p.fill({ "City": "Tokyo" }, { submit: "Save" });
+                })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+                "#,
+            )
+            .unwrap();
+        });
+        ctx.with(|ctx| ctx.drain_jobs()).unwrap();
+        let (res, calls): (Value, Value) = ctx.with(|ctx| {
+            let err = ctx
+                .eval::<String, _>("String(globalThis.__err || '')")
+                .unwrap();
+            assert_eq!(err, "", "unexpected async error: {err}");
+            (
+                serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__res)").unwrap())
+                    .unwrap(),
+                serde_json::from_str(&ctx.eval::<String, _>("JSON.stringify(__calls)").unwrap())
+                    .unwrap(),
+            )
+        });
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["submitted"], true);
+        assert_eq!(res["filled"], json!(["City"]));
+        assert!(
+            res["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Submitted cleanly (no errors)."),
+            "unexpected summary text: {}",
+            res["text"]
+        );
+        let arr = calls.as_array().unwrap();
+        assert!(arr.iter().any(|c| c["method"] == "type"
+            && c["args"]["locator"] == r#"css:[data-orbit-fill="f2-0"]"#
+            && c["args"]["clear"] == true));
+        assert!(arr.iter().any(|c| c["method"] == "eval"
+            && c["args"]["expression"]
+                .as_str()
+                .unwrap_or("")
+                .contains("_resolveTextFilter")));
+        assert!(arr
+            .iter()
+            .any(|c| c["method"] == "click"
+                && c["args"]["locator"] == r#"css:[data-orbit-loc="auto1"]"#));
     }
 }

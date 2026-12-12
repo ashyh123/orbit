@@ -16,14 +16,18 @@ metadata:
 
 Sedna is the person's macOS browser. Drive it with `sedna run` scripts (CLI) or the `script` tool of `sedna mcp`. If Sedna is not running, `sedna` starts it silently in the background. If `sedna --version` is not {{VERSION}} or this guide does not end with `[sedna-browser:skill] end of guide`, run `sedna skill` again.
 
-## How to work
+## How to work (minimize turns — target 1-3 scripts per task)
 
-- **One script per step of the task, not one call per action.** Open, act, wait and read inside one script; branch with `if`/loops on what the page shows. A failure names the script line and the calls that completed, so fix that line and rerun.
-- **Use a session from the first run:** `sedna run --session <id>` (or set `SEDNA_SESSION`) keeps variables and `Page` handles for the next run. A run without one loses its pages when it ends.
-- **Reuse your page:** `orbit.open(url)` returns the tab already showing that address in your session instead of opening another; pass `new_tab: true` for a second copy. In later runs use the `Page` variable you kept.
-- **Say what you want back:** end the script with the value (or `console.log` it). `snapshot()` and `read()` return strings. Results over 32 KB of JSON are cut off, so filter in the script.
-- **Finish with `orbit.release()`** in your last script. `sedna session close <id>` ends the session.
-- MCP: `sedna mcp` exposes 7 tools (`--full` for all, `--micro` for `script` only). Do the work in `script`; `open` with `then_snapshot: true` or `then_read: true` looks at an unknown page in one call. `sedna tools` lists every tool, `sedna call <tool> '{...}'` runs one.
+Every extra script call costs a full model turn (~1.3s), far more than browser work.
+
+1. **Always use a constant session from Call 1:** pass `session: "s"` (CLI: `sedna run --session s` or `SEDNA_SESSION=s`). Top-level variables like `const p = ...` persist across calls — reuse `p` directly (there is NO `Page.get()`). Without a saved variable, use `const [p] = await orbit.tabs()`. `orbit.open(url)` also returns an existing tab on that URL unless `new_tab: true`.
+2. **Call 1 — open, inspect, and solve if possible:** If the page already has the data you need (tables, text, links, pagination), extract/fetch/compute the answer and call `await orbit.release()` in Call 1. Otherwise, never end a non-final script blind: return BOTH what you need to decide AND actionable controls/refs for the next step (e.g. `return { text: (await p.read()).slice(0, 4000), snap: await p.snapshot({ scope: "full" }) };` or DOM state from `p.eval(...)`).
+3. **Batch all planned actions into ONE script:** Use JS `if`, loops, `Promise.all`, `p.apis()`, `p.eval`, and `findRef` inside one script — pagination loops, "Load more" loops, visiting multiple URLs in parallel, computing final counts/max/winners in JS (never return raw arrays to count manually), toggling controls, or chaining cascading/dynamic widgets inside the same script (`await p.click(trigger); const s = await p.snapshot({ scope: "full" }); await p.click(findRef(s, /.../));`) instead of ending the turn after every click. For multi-page HTML lists, check `p.apis()` first or fetch+parse inside `p.eval(async (urls) => { const dp = new DOMParser(); ... }, urls)` instead of fetching raw HTML into QuickJS and iterating regexes across turns. Filter/aggregate in JS (JSON over 32 KB is cut off).
+4. **Conditional release inside your final script:** Never spend a separate turn just to call `release`. End your action/extraction script with a check that releases immediately when done:
+   `if (doneOrConfirmed) await orbit.release(); return result;`
+   (`sedna session close <id>` ends a CLI session.)
+5. **Stop on the first clean result — never re-verify:** Once the page confirms an action or your script aggregated the complete dataset, release and answer immediately. Do NOT reload to check persistence, do NOT probe guessed URLs/endpoints, and do NOT dump HTML or run a second cross-check computation on data you already aggregated cleanly.
+6. **MCP:** `sedna mcp` defaults to Slim mode (3 tools: `script`, `hand_off`, `wait_for_control`; `--full` for all 43, `--micro` for `script` only). `script` persists variables across calls on the same connection automatically. `sedna tools` lists every tool, `sedna call <tool> '{...}'` runs one.
 
 ## Spaces and profiles
 
@@ -33,33 +37,56 @@ Sedna is the person's macOS browser. Drive it with `sedna run` scripts (CLI) or 
 
 ## SDK (`sedna run`)
 
-Globals: `orbit`, `Page`, `sleep(ms)`, `console.*`, `fs.*`, `env`, `cwd`, `findRef(snap, query)`, `findRefs`, `URL`, `OrbitError`. `orbit.help(topic?)` prints the full API (`orbit.help("network")`, `"cookies"`, `"space"`, ...).
+Globals: `orbit`, `Page`, `sleep(ms)`, `console.*`, `fs.*`, `env`, `cwd`, `findRef(snap, query)`, `findRefs`, `URL`, `OrbitError`. `orbit.help(topic?)` prints the full API (`orbit.help("more")`, `"network"`, `"cookies"`, `"space"`, ...).
+
+**Common pitfalls (avoid error turns):**
+- `p.url` and `p.title` are **string properties**, NOT functions (never `p.url()`).
+- `p.press("Escape")` sends keys (there is NO `p.key()`).
+- `await orbit.tabs()` / `await orbit.pages()` are **async** (must `await`).
+- `p.fetchAll(reqs, opts)` accepts URL strings or `{ url, method?, body? }` objects and returns `{ results: [{ status, ok, url, body, text(), json() }] }` — iterate `res.results`, and read the plain string `r.body`. Inspect 1 sample `r.body` or current page DOM before writing HTML regexes.
+- **Whole-form `p.fill` & password inputs:** `p.fill({ "Label": val, ... }, { submit: "Button" })` takes human labels AND opens ALL hidden tabs/steps automatically — put **EVERY** field from the user's goal (even fields on tabs you haven't opened yet!) into that ONE call. Note: `: [hidden]` on password inputs in snapshots only masks the secret value — they are normal fillable fields (never dump HTML or click tabs manually to find them). 2-arg `p.fill(targetOrLabel, text)` also resolves labels and clears first; `p.type(target, text)` appends without clearing.
+- **No Playwright-only selectors/methods:** Never use `:has-text(...)` CSS pseudo-selectors or `p.$()` — use standard CSS, plain visible text in `p.click("Next")`, or `p.eval(() => ...)`. The script is NOT a page DOM: put DOM code in `p.eval(() => ...)` (alias `p.evaluate`).
+- **No `sleep()` or `setTimeout()` after `open`, `click`, or `fill`**: `open` waits for load, `read`/`snapshot`/`eval` after `click` auto-wait for network idle, and `read` auto-waits for `Loading…`/`Searching…`. Use `p.waitForText(...)` or `p.waitForSelector(...)` only for explicitly delayed UI.
 
 ```js
+// 1. Open + recon (always return both text and full snapshot if another turn is needed)
 const p = await orbit.open("https://example.com");
-const snap = await p.snapshot({ scope: "full" });      // string: '- button "Sign in" [ref=e4]' lines
-await p.click("e4");                                     // a ref, or a locator: "text=Sign in", "role:button[name='Go']", "css:#q"
+const [text, snap] = [await p.read(), await p.snapshot({ scope: "full" })];
 
-// A whole form in one call, keyed by label; answers what it filled and what the page said after submit
-const r = await p.fill({ "Email": "ada@example.com", "Country": "Portugal", "Newsletter": "Weekly", "I agree": true },
-                       { submit: "Create account" });
-if (r.not_filled || r.errors) return r.text;            // "Not filled: Phone (not visible: open its tab ...)" / "Page error: ..."
-await p.batch([{ tool: "click", args: { ref: "e4" } }], { mode: "auto" }); // mode: "auto" | "trusted" | "fast"
+// 2. Click by ref, visible text, snapshot line, or CSS selector
+await p.click("e4");                                     // or "Sign in", "role:button[name='Go']", "#save"
+await p.press("Escape");
 
-await p.waitForText("Saved");                            // waits instead of sleep()
-await p.watch([{ kind: "network", value: "/api/save" }, { kind: "selector", value: ".done", state: "visible" }]);
-const text = await p.read();                             // string
+// 3. Whole form in one call (opens hidden tabs/steps/details automatically)
+const r = await p.fill(
+  { "Email": "ada@example.com", "Plan": "Pro", "Agree": true },
+  { submit: "Submit" }
+);
+if (r.submitted && !r.errors && !r.not_filled) { await orbit.release(); return r; }
 
-// Many pages: fetch the data instead of clicking through them
-const apis = await p.apis();                             // endpoints the page called
-const pages = await p.fetchAll([{ url: "/api/items?page=1" }, { url: "/api/items?page=2" }], { concurrency: 6 });
+// 4. Dynamic/cascading widgets: chain open/fill + pick (or in-script snapshot) in ONE script
+await p.click(dropdownRef); await p.click("Dark mode");
+await p.fill(comboRef, "Tokyo"); await p.click("Tokyo");
+await p.click("Next");
+const s2 = await p.snapshot({ scope: "full" });
+await p.click(findRef(s2, /confirm/i) || "Confirm");
 
+// 5. Dialogs (alert/confirm/prompt): arm before click, or answer an open one with p.dialog(true)
+p.once("dialog", d => d.accept());
+await p.click("Confirm");
+
+// 6. Bulk pages / multi-URL / large tables: parse with DOMParser in p.eval (no regex trial-and-error) + release
+const total = await p.eval(async (urls) => {
+  const dp = new DOMParser(); let n = 0;
+  for (const u of urls) { const d = dp.parseFromString(await (await fetch(u)).text(), "text/html"); n += d.querySelectorAll("tr").length; }
+  return n;
+}, urls);
 await orbit.release({ summary: "Done" });
+return total;
 ```
 
-- `page.apis()` / `network(action="apis")` list the endpoints a page called; `page.fetchAll(requests, { concurrency })` fetches many pages in the page's own signed-in session.
-- `page.watch(...)` / `wait(for="watch")` race several conditions without polling.
-- Forms: `page.fill` with labels, refs or locators, every field in one call (it opens tabs and steps itself); when the page confirms, stop; `then_snapshot: true` on `fill`, `click`, `type` and `page.batch` returns the page after the action.
+- `page.apis()` / `network(action="apis")` list endpoints a page called; `page.fetchAll(requests, { concurrency })` fetches many pages in the page's session (returns `{ results }`); `page.watch(...)` / `wait(for="watch")` race several conditions without polling.
+- Forms & batch: `page.fill` with labels/refs/locators fills every field in one call (opens tabs/steps itself); `page.batch(steps, { mode })` (`"auto" | "trusted" | "fast"`) runs low-level steps in one round trip; `then_snapshot: true` on `fill`, `click`, `type`, and `page.batch` returns the snapshot after acting.
 - Saved scripts in `~/.sedna/skills/`: `sedna skill save|list|run|rm`, or `orbit.skill(name, params)` and `orbit.skills` in a script.
 - WebMCP (`navigator.modelContext`): when the snapshot header shows `[webmcp: ...]`, use `page.webmcp.list()` and `page.webmcp.call(name, args)`.
 

@@ -15,7 +15,8 @@ and can be toggled off in Settings).
   - `sedna mcp [--full | --micro]`: MCP server over stdio (`initialize`, `tools/list`,
     `tools/call`, `ping`, `notifications/cancelled` with end-to-end
     cancellation propagation into `agent.sock` and QuickJS-NG scripts). By
-    default it lists the 7-tool Script-First surface (Slim; `--slim` is still
+    default it lists the 3-tool Script-First surface (Slim: `script`, `hand_off`,
+    `wait_for_control`; `--slim` is still
     accepted) with server instructions; `--full` lists all 43 tools, and
     `--micro` lists only `script` (Code Mode, with `orbit.help(topic?)`). Every
     mode accepts all 43 tools in `tools/call` and `script`. On the agent-task

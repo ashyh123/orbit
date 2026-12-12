@@ -71,7 +71,7 @@ Space with an unread badge. Press <kbd>Esc</kbd> at any moment to take over.
 
 ### A browser for your agents
 
-- **MCP in three sizes.** The full set of 43 tools, a 7-tool script-first set
+- **MCP in three sizes.** The full set of 43 tools, a 3-tool script-first set
   (`--slim`, the default), or a 1-tool code mode (`--micro`) that shrinks the
   tool schemas the agent must read by more than 100×.
 - **Scripts instead of round trips.** An embedded QuickJS-NG runtime runs a

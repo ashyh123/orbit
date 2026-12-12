@@ -189,7 +189,9 @@ fn format_output_text(value: &Value, logs: &[String]) -> String {
     match value {
         Value::Null => {
             if parts.is_empty() {
-                parts.push("Done.".to_string());
+                parts.push(
+                    "Done. (No output returned or logged; end with `return <value>` or `console.log(...)` to see a value.)".to_string(),
+                );
             }
         }
         Value::String(s) => parts.push(s.clone()),
