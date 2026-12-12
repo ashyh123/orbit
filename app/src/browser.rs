@@ -535,6 +535,20 @@ const MAIN_ISLAND_RADIUS: f32 = 14.;
 /// Horizontal padding inside the top toolbar of the main island so controls
 /// stay clear of the `MAIN_ISLAND_RADIUS` corner arcs.
 const MAIN_ISLAND_TOOLBAR_PAD_X: f32 = 12.;
+const TOOLBAR_BUTTON_SIZE: f32 = 32.;
+const TOOLBAR_BUTTON_GAP: f32 = 2.;
+const TOOLBAR_RIGHT_INSET: f32 = MAIN_ISLAND_INSET + 1. + MAIN_ISLAND_TOOLBAR_PAD_X;
+
+/// Popovers start four pixels below the toolbar, inside the main island.
+fn toolbar_popup_top(top_tabs: bool) -> f32 {
+    let inset = if top_tabs {
+        top_tabs::top_tabs_extra_y(true)
+    } else {
+        MAIN_ISLAND_INSET
+    };
+    inset + 1. + TITLEBAR_HEIGHT + 4.
+}
+
 /// Corner radius of split panes inside the inset main island (`MAIN_ISLAND_RADIUS - PAGE_GAP`).
 pub(in crate::browser) const SPLIT_PANE_RADIUS: f32 = 8.;
 /// How far inside the sidebar's right padding the resize hit zone extends.
@@ -4454,8 +4468,31 @@ impl BrowserWindow {
         )
     }
 
-    /// Full-width 44px top toolbar above the page area: navigation, full-width
-    /// address pill, extensions, and Spaces Overview.
+    fn toolbar_button(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        open: bool,
+    ) -> Stateful<Div> {
+        div()
+            .id(id.into())
+            .role(Role::Button)
+            .labelled(label)
+            .relative()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(TOOLBAR_BUTTON_SIZE))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .when(open, |btn| btn.bg(rgba(pill_active_bg())))
+            .when(!open, |btn| btn.hover(|s| s.bg(rgba(colors().glass_hover))))
+            .active(|s| s.bg(rgba(colors().glass_active)))
+            .focus_visible(|s| s.shadow(focus_ring()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    }
+
+    /// Full-width navigation, address bar and toolbar actions.
     fn render_top_toolbar(
         &self,
         fullscreen: bool,
@@ -4464,69 +4501,17 @@ impl BrowserWindow {
     ) -> impl IntoElement {
         let show_collapsed_toggle = !self.show_sidebar && !top_tabs;
 
-        let grid_dot = || div().size(px(4.)).rounded(px(1.)).bg(rgba(colors().text));
         let agent_indicator = self.toolbar_agent_indicator();
-        let spaces_overview_button = div()
-            .id("spaces-overview-button")
-            .role(Role::Button)
-            .aria_label(t("空间概览", "Spaces Overview"))
-            .relative()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded_full()
-            .bg(rgba(pill_active_bg()))
-            .border_1()
-            .border_color(rgba(match agent_indicator {
-                Some(color) => agent::with_alpha(color, 0x99),
-                None => colors().stroke,
-            }))
-            .cursor_pointer()
-            .hover(|style| {
-                style
-                    .bg(rgba(colors().glass_hover))
-                    .border_color(rgba(match agent_indicator {
-                        Some(color) => agent::with_alpha(color, 0xcc),
-                        None => ring_active(),
-                    }))
-            })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.toggle_spaces_overview(window, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().flex().gap(px(2.)).child(grid_dot()).child(grid_dot()))
-                    .child(div().flex().gap(px(2.)).child(grid_dot()).child(grid_dot())),
-            )
-            .when_some(agent_indicator, |btn, dot_color| {
-                btn.child(
-                    div()
-                        .absolute()
-                        .top(px(-1.))
-                        .right(px(-1.))
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(rgba(dot_color))
-                        .with_animation(
-                            "spaces-overview-agent-dot",
-                            Animation::new(Duration::from_millis(1800))
-                                .repeat()
-                                .with_easing(gpui::ease_in_out)
-                                .with_max_fps(PULSE_FPS),
-                            |dot, delta| {
-                                let pulse = 1. - (2. * delta - 1.).abs();
-                                dot.opacity(0.45 + 0.55 * pulse)
-                            },
-                        ),
-                )
-            });
+        let spaces_overview_button = Self::toolbar_button(
+            "spaces-overview-button",
+            agent_indicator.label(),
+            self.overview_opening,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.toggle_spaces_overview(window, cx);
+        }))
+        .child(agent_indicator.icon());
 
         div()
             .flex()
@@ -4557,7 +4542,7 @@ impl BrowserWindow {
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(TOOLBAR_BUTTON_GAP))
                     .child(self.render_extensions_button(cx))
                     .child(spaces_overview_button)
                     .child(self.render_hub_button(cx));

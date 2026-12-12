@@ -2,14 +2,24 @@
 //! with miniature workspace thumbnails, quick switching, deletion, and
 //! one-click space creation.
 
+use std::time::Duration;
+
 use gpui::{
-    div, prelude::*, px, relative, rgba, AnyElement, App, Context, ElementId, FontWeight,
-    ImageSource, MouseButton, ObjectFit, Role, SharedString, Window,
+    div, prelude::*, px, relative, rgba, Animation, AnimationExt, AnyElement, App, BoxShadow,
+    Context, ElementId, FontWeight, ImageSource, MouseButton, ObjectFit, Role, SharedString,
+    Window,
 };
 use serde_json::{json, Value};
 
-use super::{home_url, BrowserWindow, Space};
-use crate::{style::*, url::display_host};
+use super::{
+    agent::{with_alpha, ToolbarAgentIndicator},
+    home_url, BrowserWindow, Space, PULSE_FPS,
+};
+use crate::{
+    i18n::{t, tf},
+    style::*,
+    url::display_host,
+};
 
 const OVERVIEW_H_PAD: f32 = 24.;
 const OVERVIEW_GAP: f32 = 20.;
@@ -48,6 +58,27 @@ fn compute_overview_layout(viewport_width: f32, space_count: usize) -> OverviewL
         card_w,
         card_h: (card_w * OVERVIEW_ASPECT).floor().max(1.),
     }
+}
+
+fn overview_space_tier(space: &Space) -> u8 {
+    if space.control.as_ref().is_some_and(|c| c.needs_attention()) {
+        0
+    } else if space.is_agent_controlled() {
+        1
+    } else {
+        2
+    }
+}
+
+fn overview_display_order_by_tiers(tiers: impl IntoIterator<Item = u8>) -> Vec<usize> {
+    let tiers: Vec<u8> = tiers.into_iter().collect();
+    let mut order: Vec<usize> = (0..tiers.len()).collect();
+    order.sort_by_key(|&idx| tiers[idx]);
+    order
+}
+
+fn overview_display_order(spaces: &[Space]) -> Vec<usize> {
+    overview_display_order_by_tiers(spaces.iter().map(overview_space_tier))
 }
 
 impl BrowserWindow {
@@ -215,10 +246,16 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = self.spaces.len();
-        let title = crate::i18n::tf(
+        let indicator = self.toolbar_agent_indicator();
+        let title = tf(
             || format!("{count} 个空间"),
             || format!("{count} {}", if count == 1 { "Space" } else { "Spaces" }),
         );
+        let title = if indicator.count > 0 {
+            format!("{title} · {}", indicator.summary())
+        } else {
+            title
+        };
         let layout = compute_overview_layout(f32::from(window.viewport_size().width), count);
 
         let header = div()
@@ -245,12 +282,14 @@ impl BrowserWindow {
             .child(
                 div()
                     .id("spaces-overview-close")
+                    .role(Role::Button)
+                    .aria_label(crate::i18n::t("关闭空间概览", "Close Spaces Overview"))
+                    .focus_visible(|style| style.shadow(focus_ring()))
                     .size(px(32.))
                     .flex_shrink_0()
                     .rounded_full()
-                    .bg(rgba(crate::style::pill_active_bg()))
-                    .border_1()
-                    .border_color(rgba(crate::style::ring_active()))
+                    .when(indicator.waiting == 0, |btn| btn.bg(rgba(pill_active_bg())))
+                    .hover(|style| style.bg(rgba(colors().glass_hover)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -259,15 +298,14 @@ impl BrowserWindow {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_spaces_overview(window, cx);
                     }))
-                    .child(render_overview_grid_icon()),
+                    .child(indicator.icon()),
             );
 
         let persisted_count = self.spaces.iter().filter(|s| s.should_persist()).count();
-        let mut items: Vec<AnyElement> = self
-            .spaces
-            .iter()
-            .enumerate()
-            .map(|(index, space)| {
+        let mut items: Vec<AnyElement> = overview_display_order(&self.spaces)
+            .into_iter()
+            .map(|index| {
+                let space = &self.spaces[index];
                 let deletable = !space.should_persist() || persisted_count > 1;
                 self.render_space_card(index, space, layout.card_w, layout.card_h, deletable, cx)
             })
@@ -343,9 +381,10 @@ impl BrowserWindow {
         let is_current = index == self.current;
         let preview = self.space_previews.get(&space.id).cloned();
 
-        let agent_glow = space.control.as_ref().map(|control| {
-            if control.needs_attention() {
-                super::agent::AGENT_WAIT
+        let waiting = space.control.as_ref().is_some_and(|c| c.needs_attention());
+        let agent_glow = space.control.as_ref().map(|_| {
+            if waiting {
+                attention_color()
             } else {
                 super::agent::AGENT_AURORA_A
             }
@@ -367,6 +406,14 @@ impl BrowserWindow {
                     .unwrap_or_else(|| crate::i18n::t("个人", "Personal"))
             });
         let group_name = SharedString::from(format!("space-overview-card-{}", space.id));
+        let space_id = space.id;
+        let mut label = space_name.to_string();
+        if is_current {
+            label.push_str(crate::i18n::t("，当前空间", ", current space"));
+        }
+        if waiting {
+            label.push_str(t("，待你处理", ", needs attention"));
+        }
 
         let thumbnail = div()
             .id(ElementId::NamedInteger(
@@ -374,6 +421,8 @@ impl BrowserWindow {
                 space.id,
             ))
             .group(group_name.clone())
+            .role(Role::Button)
+            .aria_label(label)
             .relative()
             .w(px(card_w))
             .h(px(card_h))
@@ -403,14 +452,28 @@ impl BrowserWindow {
                     .hover(|style| style.border_color(rgba(crate::style::ring_active())))
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.close_spaces_overview(window, cx);
-                this.enter_space(index, None, window, cx);
+                if let Some(index) = this.spaces.iter().position(|s| s.id == space_id) {
+                    this.close_spaces_overview(window, cx);
+                    if index == this.current {
+                        this.focus_page(window, cx);
+                    } else {
+                        this.enter_space(index, None, window, cx);
+                    }
+                }
             }));
 
         let thumbnail = if let Some(preview) = preview {
+            // GPUI clips an image to its own radii. Follow the inner edge of
+            // the card so a bright preview can't cover the status outline.
+            let inset = if agent_glow.is_some() || is_current {
+                2.
+            } else {
+                1.
+            };
             thumbnail.child(
                 gpui::img(ImageSource::Render(preview))
                     .size_full()
+                    .rounded(px(12. - inset))
                     .object_fit(ObjectFit::Cover),
             )
         } else {
@@ -608,7 +671,11 @@ impl BrowserWindow {
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.confirm_delete_space(index, window, cx);
+                                if let Some(index) =
+                                    this.spaces.iter().position(|s| s.id == space_id)
+                                {
+                                    this.confirm_delete_space(index, window, cx);
+                                }
                             }))
                             .child(icon("x", rgba(colors().text_dim))),
                     ),
@@ -630,7 +697,23 @@ impl BrowserWindow {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .when(delivered_unread, |row| {
+                    .when(waiting, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(10.))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(rgba(attention_color()))
+                                .shadow(vec![BoxShadow::new(
+                                    px(0.),
+                                    px(0.),
+                                    rgba(with_alpha(attention_color(), 0x80)).into(),
+                                )
+                                .blur_radius(px(5.))]),
+                        )
+                    })
+                    .when(delivered_unread && !waiting, |row| {
                         row.child(
                             div()
                                 .w(px(6.))
@@ -652,8 +735,18 @@ impl BrowserWindow {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_color(rgba(colors().text_faint))
-                    .child(profile_label.to_string()),
+                    .max_w(px(card_w * 0.55))
+                    .truncate()
+                    .text_color(rgba(if waiting {
+                        colors().text
+                    } else {
+                        colors().text_faint
+                    }))
+                    .child(if waiting {
+                        format!("{} · {profile_label}", t("待你处理", "Needs attention"))
+                    } else {
+                        profile_label.to_string()
+                    }),
             );
 
         div()
@@ -713,15 +806,121 @@ impl BrowserWindow {
     }
 }
 
-/// Crisp 2x2 4-square grid icon built with GPUI divs for the top-right toggle.
-fn render_overview_grid_icon() -> impl IntoElement {
-    let dot = || div().size(px(5.)).rounded(px(1.5)).bg(rgba(colors().text));
+fn attention_color() -> u32 {
+    if is_dark() {
+        0xffd951ff
+    } else {
+        0xeab308ff
+    }
+}
+
+impl ToolbarAgentIndicator {
+    fn summary(self) -> String {
+        let Self { count, waiting } = self;
+        let agents = if count == 1 { "Agent" } else { "Agents" };
+        if waiting > 0 {
+            tf(
+                || format!("{count} 个 Agent，{waiting} 个待你处理"),
+                || format!("{count} {agents}, {waiting} awaiting input"),
+            )
+        } else {
+            tf(
+                || format!("{count} 个 Agent"),
+                || format!("{count} {agents}"),
+            )
+        }
+    }
+
+    pub(super) fn label(self) -> SharedString {
+        let title = t("空间概览", "Spaces Overview");
+        if self.count == 0 {
+            title.into()
+        } else {
+            format!("{title} · {}", self.summary()).into()
+        }
+    }
+
+    pub(super) fn icon(self) -> impl IntoElement {
+        div()
+            .relative()
+            .size(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(self.waiting > 0, |icon| icon.child(attention_ring()))
+            .when_else(
+                self.count == 0,
+                |icon| icon.child(sized_icon("layout-grid", 19., rgba(colors().text_dim))),
+                |icon| icon.child(self.grid()),
+            )
+    }
+
+    fn grid(self) -> impl IntoElement {
+        let (side, cell, gap) = if self.count <= 4 {
+            (2, 7., 3.)
+        } else {
+            (3, 5., 2.)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(gap))
+            .children((0..side).map(|row| {
+                div().flex().gap(px(gap)).children((0..side).map(|col| {
+                    let index = row * side + col;
+                    let tile = div().size(px(cell)).rounded(px(cell * 0.26));
+                    let color = if index < self.waiting {
+                        attention_color()
+                    } else {
+                        colors().accent
+                    };
+                    // Smaller cells would be hard to count. Keep the exact total
+                    // in the tooltip, accessible name and overview title.
+                    if index == 8 && self.count > 9 {
+                        tile.flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().absolute().h(px(1.5)).w_full().bg(rgba(color)))
+                            .child(div().absolute().w(px(1.5)).h_full().bg(rgba(color)))
+                    } else if index < self.waiting {
+                        tile.rounded_full().bg(rgba(color))
+                    } else if index < self.count {
+                        tile.bg(rgba(color))
+                    } else {
+                        tile.border_1().border_color(rgba(colors().text_faint))
+                    }
+                }))
+            }))
+    }
+}
+
+/// Only outstanding handoffs and approvals animate. The outline remains visible
+/// even in the dimmest frame and when GPUI suppresses motion.
+fn attention_ring() -> impl IntoElement {
+    let gold = attention_color();
     div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(div().flex().gap(px(2.)).child(dot()).child(dot()))
-        .child(div().flex().gap(px(2.)).child(dot()).child(dot()))
+        .absolute()
+        .inset_0()
+        .rounded_full()
+        .border_1()
+        .border_color(rgba(gold))
+        .with_animation(
+            "spaces-attention-ring",
+            Animation::new(Duration::from_millis(2400))
+                .repeat()
+                .with_easing(gpui::ease_in_out)
+                .with_max_fps(PULSE_FPS),
+            move |ring, delta| {
+                let pulse = 1. - (2. * delta - 1.).abs();
+                ring.bg(rgba(with_alpha(gold, (18. + 24. * pulse) as u8)))
+                    .shadow(vec![BoxShadow::new(
+                        px(0.),
+                        px(0.),
+                        rgba(with_alpha(gold, (85. + 90. * pulse) as u8)).into(),
+                    )
+                    .blur_radius(px(5. + 4. * pulse))])
+            },
+        )
 }
 
 #[cfg(test)]
@@ -819,5 +1018,27 @@ mod tests {
             assert_eq!(layout.cols, MAX_OVERVIEW_COLS);
             assert_eq!(layout.card_w, MAX_CARD_W);
         }
+    }
+
+    #[test]
+    fn overview_display_order_preserves_user_space_indices() {
+        assert_eq!(overview_display_order(&[]), Vec::<usize>::new());
+        let spaces = vec![
+            Space::new(1, "Work", "", theme_preset(0)),
+            Space::new(2, "Personal", "", theme_preset(1)),
+            Space::new(3, "Play", "", theme_preset(2)),
+        ];
+        assert_eq!(overview_display_order(&spaces), vec![0, 1, 2]);
+        for (pos, &idx) in overview_display_order(&spaces).iter().enumerate() {
+            assert_eq!(spaces[idx].id, (pos + 1) as u64);
+        }
+    }
+
+    #[test]
+    fn overview_display_order_ranks_attention_agent_user_and_preserves_tier_stability() {
+        // Tiers: 0 = needs attention, 1 = working agent, 2 = regular user space.
+        let tiers = [2, 1, 0, 2, 1, 0, 2];
+        let order = overview_display_order_by_tiers(tiers);
+        assert_eq!(order, vec![2, 5, 1, 4, 0, 3, 6]);
     }
 }

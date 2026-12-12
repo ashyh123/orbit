@@ -9,14 +9,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     div, prelude::*, px, rgb, rgba, AnyElement, App, Context, Div, ElementId, EventEmitter,
-    FocusHandle, FontWeight, MouseButton, Role, SharedString, Stateful, Subscription, Task,
-    WeakEntity, Window,
+    FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, ScrollHandle, SharedString, Stateful,
+    Subscription, Task, WeakEntity, Window,
 };
 use gpui_cef::{DownloadAction, DownloadState, Zoom};
 
 use super::{
     agent::{self, AGENT_AURORA_A, AGENT_WAIT},
-    close_overlay, BrowserWindow, SIDEBAR_PAD_X,
+    close_overlay, toolbar_popup_top, BrowserWindow, TOOLBAR_RIGHT_INSET,
 };
 use crate::{
     agent::audit::{self, ActivityEntry},
@@ -26,7 +26,8 @@ use crate::{
     style::*,
 };
 
-const HUB_WIDTH: f32 = 290.;
+const HUB_WIDTH: f32 = 344.;
+const ROW_HEIGHT: f32 = 36.;
 const HUB_RECENT_DOWNLOAD_LIMIT: usize = 10;
 const HUB_ACTIVITY_LIMIT: usize = 200;
 const HUB_ACTIVITY_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -40,6 +41,18 @@ pub(super) enum HubTab {
     Agents,
     Downloads,
     Tools,
+}
+
+impl HubTab {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Overview => t("设置及更多", "Settings and More"),
+            Self::Spaces => t("空间", "Spaces"),
+            Self::Agents => t("Agent 活动", "Agent Activity"),
+            Self::Downloads => t("下载", "Downloads"),
+            Self::Tools => t("更多工具", "More Tools"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -70,6 +83,8 @@ pub(super) enum HubAction {
     OpenPasswords,
     ManageExtensions,
     OpenImport,
+    NewTab,
+    NewWindow,
     NewPrivateWindow,
     ToggleAgentsQuiet,
     OpenAgentsSettings,
@@ -92,8 +107,8 @@ pub(super) enum HubEvent {
 
 /// Computes the maximum height of the floating hub panel so it stays inside
 /// the browser window even at Orbit's minimum `720×480` size.
-pub(super) fn hub_panel_max_height(window_height: f32) -> f32 {
-    (window_height - TITLEBAR_HEIGHT - 24.).clamp(260., 600.)
+fn hub_panel_max_height(window_height: f32, top_tabs: bool) -> f32 {
+    (window_height - toolbar_popup_top(top_tabs) - 16.).clamp(0., 640.)
 }
 
 /// Formats a CEF zoom factor (e.g. `1.0`, `1.25`) as a percentage label.
@@ -112,18 +127,15 @@ pub(super) fn agents_settings_tab(agents_enabled: bool) -> &'static str {
     }
 }
 
-/// Priority color for the subtle status dot on `#browser-hub-button`:
-/// active downloads (accent) > agent needs attention (amber) > delivered unread (aurora).
+/// The adjacent Spaces button owns handoff alerts. Reserve this dot for
+/// downloads and unread deliveries.
 pub(super) fn hub_button_badge_color(
     active_downloads: usize,
-    agent_needs_attention: bool,
     has_delivered_unread: bool,
     accent: u32,
 ) -> Option<u32> {
     if active_downloads > 0 {
         Some(accent)
-    } else if agent_needs_attention {
-        Some(AGENT_WAIT)
     } else if has_delivered_unread {
         Some(AGENT_AURORA_A)
     } else {
@@ -229,7 +241,6 @@ struct HubSnapshot {
     current_space_audit_label: String,
     agents_enabled: bool,
     agents_quiet: bool,
-    agent_spaces_count: usize,
 }
 
 impl HubSnapshot {
@@ -248,7 +259,7 @@ impl HubSnapshot {
             .map(|w| w.read(cx).zoom_factor())
             .unwrap_or(1.0);
         let active_url = browser.active_tab().map(|t| t.url(cx)).unwrap_or_default();
-        let has_page = !active_url.is_empty();
+        let has_page = !active_url.is_empty() && !super::is_new_tab_url(&active_url);
         let can_reader = !is_private
             && (active_url.starts_with("https://") || active_url.starts_with("http://"));
         let page_insecure = browser
@@ -263,7 +274,6 @@ impl HubSnapshot {
             .active_tab()
             .is_some_and(|tab| crate::agent::pinned_context::is_pinned(tab.id, cx));
 
-        let mut agent_spaces_count = 0usize;
         let mut active_agents = Vec::new();
         let all_space_names = crate::browser::space_names(cx);
         let current_space_audit_label = all_space_names
@@ -278,9 +288,6 @@ impl HubSnapshot {
             .enumerate()
             .map(|(index, space)| {
                 let has_agent = space.control.is_some();
-                if has_agent {
-                    agent_spaces_count += 1;
-                }
                 let space_name = if space.name.trim().is_empty() {
                     t("未命名", "Untitled").to_string()
                 } else {
@@ -339,7 +346,6 @@ impl HubSnapshot {
             current_space_audit_label,
             agents_enabled: cfg.agents,
             agents_quiet: cfg.agents_quiet,
-            agent_spaces_count,
         }
     }
 }
@@ -348,6 +354,9 @@ pub(super) struct BrowserHub {
     browser: WeakEntity<BrowserWindow>,
     initial_snap: Option<HubSnapshot>,
     active_tab: HubTab,
+    back_stack: Vec<HubTab>,
+    scroll: ScrollHandle,
+    row_focus: Vec<FocusHandle>,
     activity_filter: ActivityFilter,
     last_activity_seq: u64,
     _poll_task: Option<Task<()>>,
@@ -358,6 +367,18 @@ pub(super) struct BrowserHub {
 
 impl EventEmitter<HubEvent> for BrowserHub {}
 
+/// Direct scroll children, including separators and rows with several controls.
+#[derive(Default)]
+struct MenuRows(Vec<AnyElement>);
+
+impl FluentBuilder for MenuRows {}
+
+impl ParentElement for MenuRows {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.0.extend(elements);
+    }
+}
+
 struct ActionRowSpec {
     id: &'static str,
     icon: AnyElement,
@@ -366,6 +387,35 @@ struct ActionRowSpec {
     enabled: bool,
     action: HubAction,
     close: bool,
+}
+
+impl ActionRowSpec {
+    fn command(
+        id: &'static str,
+        icon: &'static str,
+        label: &'static str,
+        action: HubAction,
+    ) -> Self {
+        Self {
+            id,
+            icon: menu_icon(icon),
+            label: label.into(),
+            right: None,
+            enabled: true,
+            action,
+            close: true,
+        }
+    }
+
+    fn shortcut(mut self, keys: &'static str) -> Self {
+        self.right = Some(shortcut_label(keys));
+        self
+    }
+
+    fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
 }
 
 impl BrowserHub {
@@ -382,6 +432,9 @@ impl BrowserHub {
             browser: browser.downgrade(),
             initial_snap: Some(initial_snap),
             active_tab: initial_tab,
+            back_stack: Vec::new(),
+            scroll: ScrollHandle::new(),
+            row_focus: Vec::new(),
             activity_filter: ActivityFilter::All,
             last_activity_seq: audit::activity_seq(),
             _poll_task: None,
@@ -470,39 +523,49 @@ impl BrowserHub {
         }
     }
 
-    fn navigate_to(&mut self, tab: HubTab, cx: &mut Context<Self>) {
+    fn navigate_to(&mut self, tab: HubTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.back_stack.push(self.active_tab);
+        self.show_tab(tab, window, cx);
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.back_stack.pop().unwrap_or_default();
+        self.show_tab(tab, window, cx);
+    }
+
+    fn show_tab(&mut self, tab: HubTab, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = tab;
+        self.scroll = ScrollHandle::new();
         self.sync_activity_polling(cx);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
-    fn subview_header(&self, title: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    fn subview_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("hub-subview-back")
             .role(Role::Button)
-            .aria_label(t("返回菜单", "Back to Menu"))
-            .h(px(30.))
-            .px(px(6.))
-            .rounded(px(7.))
+            .aria_label(t("返回上一级", "Go Back"))
+            .tab_index(0)
+            .focus_visible(|s| s.bg(rgba(colors().glass_active)))
+            .h(px(ROW_HEIGHT))
+            .flex_shrink_0()
+            .px(px(10.))
+            .rounded(px(8.))
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(10.))
             .cursor_pointer()
             .hover(|s| s.bg(rgba(colors().glass_hover)))
             .active(|s| s.bg(rgba(colors().glass_active)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.navigate_to(HubTab::Overview, cx);
-            }))
-            .child(icon("chevron-left", rgba(colors().text_dim)))
+            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)))
+            .child(menu_icon("chevron-left"))
             .child(
                 div()
-                    .truncate()
-                    .text_xs()
+                    .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgba(colors().text))
-                    .child(title),
+                    .child(self.active_tab.title()),
             )
-            .into_any_element()
     }
 
     fn action_row(&self, spec: ActionRowSpec, cx: &mut Context<Self>) -> AnyElement {
@@ -519,410 +582,398 @@ impl BrowserHub {
         }
     }
 
+    fn submenu(
+        &self,
+        id: &'static str,
+        icon_name: &'static str,
+        tab: HubTab,
+        detail: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let right = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(13.))
+            .text_color(rgba(colors().text_dim))
+            .children(detail)
+            .child(chevron_right());
+        menu_row(
+            id,
+            menu_icon(icon_name),
+            tab.title(),
+            Some(right.into_any_element()),
+            true,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| this.navigate_to(tab, window, cx)))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "right" && !event.keystroke.modifiers.modified() {
+                this.navigate_to(tab, window, cx);
+                cx.stop_propagation();
+            }
+        }))
+    }
+
+    fn zoom_row(&self, snap: &HubSnapshot, cx: &mut Context<Self>) -> impl IntoElement {
+        let control = |id, label, action: HubAction, cx: &mut Context<Self>| {
+            icon_btn(id, 28., 7., label, snap.has_page).when(snap.has_page, |btn| {
+                btn.tab_index(0)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.trigger(action.clone(), false, window, cx);
+                    }))
+            })
+        };
+        let controls = div()
+            .flex()
+            .items_center()
+            .p(px(2.))
+            .rounded(px(9.))
+            .bg(rgba(rail_bg()))
+            .child(
+                control(
+                    "hub-zoom-out",
+                    t("缩小", "Zoom Out"),
+                    HubAction::ZoomOut,
+                    cx,
+                )
+                .child(icon("minus", rgba(colors().text))),
+            )
+            .child(
+                control(
+                    "hub-zoom-reset",
+                    t("重置缩放", "Reset Zoom"),
+                    HubAction::ZoomReset,
+                    cx,
+                )
+                .aria_value(snap.zoom_percent.clone())
+                .w(px(58.))
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(snap.zoom_percent.clone()),
+            )
+            .child(
+                control("hub-zoom-in", t("放大", "Zoom In"), HubAction::ZoomIn, cx)
+                    .child(icon("plus", rgba(colors().text))),
+            );
+
+        row_layout(
+            "hub-zoom",
+            menu_icon("zoom-in"),
+            t("缩放", "Zoom"),
+            Some(controls.into_any_element()),
+            true,
+        )
+        .role(Role::Group)
+        .h(px(44.))
+    }
+
+    fn adblock_row(&self, snap: &HubSnapshot, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = snap.adblock_enabled;
+        let count = snap.adblock_blocked;
+        let status = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when(enabled && count > 0, |row| {
+                row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgba(colors().text_dim))
+                        .child(tf(
+                            || format!("已拦截 {count} 项"),
+                            || format!("{count} blocked"),
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .w(px(32.))
+                    .h(px(18.))
+                    .rounded_full()
+                    .p(px(2.))
+                    .flex()
+                    .when(enabled, |el| el.justify_end())
+                    .bg(rgba(if enabled {
+                        colors().accent
+                    } else {
+                        colors().text_faint
+                    }))
+                    .child(crate::ui::status_dot(
+                        14.,
+                        if enabled {
+                            colors().on_accent
+                        } else {
+                            0xffffffff
+                        },
+                    )),
+            );
+        menu_row(
+            "hub-adblock-toggle",
+            menu_icon("shield"),
+            t("在此空间拦截广告", "Block Ads in This Space"),
+            Some(status.into_any_element()),
+            true,
+        )
+        .role(Role::Switch)
+        .aria_toggled(enabled.into())
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.trigger(HubAction::ToggleSpaceAdblock, false, window, cx);
+        }))
+    }
+
+    fn agents_row(&self, snap: &HubSnapshot, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = snap.active_agents.len();
+        let detail = if snap.spaces.iter().any(|space| space.needs_attention) {
+            Some(div().child(t("需要确认", "Needs you")).into_any_element())
+        } else if count > 0 {
+            Some(
+                div()
+                    .child(tf(
+                        || format!("{count} 个活跃"),
+                        || format!("{count} active"),
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        self.submenu(
+            "hub-nav-agents",
+            "code-circle-2",
+            HubTab::Agents,
+            detail,
+            cx,
+        )
+    }
+
     fn render_root_menu(
         &self,
         snap: &HubSnapshot,
         active_downloads: usize,
-        has_space_alert: bool,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let space_right = div()
+    ) -> MenuRows {
+        let space = div()
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(7.))
             .when(!snap.is_private, |el| {
                 el.child(crate::ui::status_dot(
-                    6.,
+                    8.,
                     crate::ui::rgb_to_rgba(snap.current_space_accent),
                 ))
             })
             .child(
                 div()
-                    .max_w(px(96.))
+                    .max_w(px(148.))
                     .truncate()
-                    .text_xs()
-                    .text_color(rgba(colors().text_dim))
-                    .child(SharedString::from(snap.current_space_name.clone())),
+                    .child(snap.current_space_name.clone()),
             )
-            .when(has_space_alert, |el| {
-                el.child(crate::ui::status_dot(5., AGENT_AURORA_A))
-            })
-            .child(chevron_right())
-            .into_any_element();
-
-        let spaces_row = menu_row(
-            "hub-nav-spaces",
-            icon(
-                if snap.is_private { "eye-off" } else { "users" },
-                rgba(colors().text_dim),
-            )
-            .into_any_element(),
-            t("空间", "Spaces"),
-            Some(space_right),
-            true,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.navigate_to(HubTab::Spaces, cx);
-        }));
-
-        let zoom_row = div()
-            .h(px(30.))
-            .px(px(8.))
-            .rounded(px(7.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon("adjustments-horizontal", rgba(colors().text_dim)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(if snap.has_page {
-                                colors().text
-                            } else {
-                                colors().text_faint
-                            }))
-                            .child(t("缩放", "Zoom")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(
-                        small_action("hub-zoom-out", t("缩小", "Zoom Out"), snap.has_page)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.trigger(HubAction::ZoomOut, false, window, cx);
-                            }))
-                            .child(icon("minus", rgba(colors().text_dim))),
-                    )
-                    .child(
-                        div()
-                            .id("hub-zoom-reset")
-                            .role(Role::Button)
-                            .aria_label(t("重置缩放", "Reset Zoom"))
-                            .px(px(6.))
-                            .h(px(20.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgba(if snap.has_page {
-                                colors().text
-                            } else {
-                                colors().text_faint
-                            }))
-                            .when(snap.has_page, |el| {
-                                el.cursor_pointer()
-                                    .hover(|s| s.bg(rgba(colors().glass_hover)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.trigger(HubAction::ZoomReset, false, window, cx);
-                                    }))
-                            })
-                            .child(SharedString::from(snap.zoom_percent.clone())),
-                    )
-                    .child(
-                        small_action("hub-zoom-in", t("放大", "Zoom In"), snap.has_page)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.trigger(HubAction::ZoomIn, false, window, cx);
-                            }))
-                            .child(icon("plus", rgba(colors().text_dim))),
-                    ),
-            );
-
-        let split_right = snap.split_active.then(|| {
+            .when(snap.spaces.iter().any(|s| s.delivered_unread), |el| {
+                el.child(crate::ui::status_dot(6., AGENT_AURORA_A))
+            });
+        let downloads = (active_downloads > 0).then(|| {
             div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(crate::ui::status_dot(6., colors().accent))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(colors().text_dim))
-                        .child(t("开启", "On")),
-                )
+                .child(tf(
+                    || format!("{active_downloads} 个进行中"),
+                    || format!("{active_downloads} active"),
+                ))
                 .into_any_element()
         });
 
-        let adblock_status = if snap.adblock_enabled {
-            if snap.adblock_blocked > 0 {
-                tf(
-                    || format!("开启 · {}", snap.adblock_blocked),
-                    || format!("On · {}", snap.adblock_blocked),
-                )
-            } else {
-                t("开启", "On").to_string()
-            }
-        } else {
-            t("关闭", "Off").to_string()
-        };
-
-        let downloads_right = if active_downloads > 0 {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .child(crate::ui::status_dot(6., colors().accent))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(colors().text_dim))
-                        .child(SharedString::from(format!("{active_downloads}"))),
-                )
-                .child(chevron_right())
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(shortcut_label("⌘⇧J"))
-                .child(chevron_right())
-                .into_any_element()
-        };
-
-        let agent_needs_attention = snap.spaces.iter().any(|s| s.needs_attention);
-        let agent_dot_color = if !snap.agents_enabled {
-            colors().text_faint
-        } else if agent_needs_attention {
-            AGENT_WAIT
-        } else {
-            AGENT_AURORA_A
-        };
-        let agent_status = if !snap.agents_enabled {
-            t("关闭", "Off").to_string()
-        } else if snap.agent_spaces_count > 0 {
-            tf(
-                || format!("{} 个活跃", snap.agent_spaces_count),
-                || format!("{} active", snap.agent_spaces_count),
+        MenuRows::default()
+            .child(
+                self.action_row(
+                    ActionRowSpec::command(
+                        "hub-new-tab",
+                        "plus",
+                        t("新建标签页", "New Tab"),
+                        HubAction::NewTab,
+                    )
+                    .shortcut("⌘T"),
+                    cx,
+                ),
             )
-        } else if snap.agents_quiet {
-            t("静默", "Quiet").to_string()
-        } else {
-            t("就绪", "Ready").to_string()
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-quick-private",
-                    icon: icon("eye-off", rgba(colors().text_dim)).into_any_element(),
-                    label: t("新建无痕窗口", "New Private Window").into(),
-                    right: Some(shortcut_label("⌘⇧N")),
-                    enabled: true,
-                    action: HubAction::NewPrivateWindow,
-                    close: true,
-                },
-                cx,
-            ))
-            .child(spaces_row)
-            .child(menu_separator())
-            .child(zoom_row)
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-find-in-page",
-                    icon: icon("search", rgba(colors().text_dim)).into_any_element(),
-                    label: t("在页面中查找", "Find in Page").into(),
-                    right: Some(shortcut_label("⌘F")),
-                    enabled: snap.has_page,
-                    action: HubAction::FindInPage,
-                    close: true,
-                },
-                cx,
-            ))
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-reader-mode",
-                    icon: icon("book", rgba(colors().text_dim)).into_any_element(),
-                    label: t("阅读模式", "Reader Mode").into(),
-                    right: None,
-                    enabled: snap.can_reader,
-                    action: HubAction::StartReaderMode,
-                    close: true,
-                },
-                cx,
-            ))
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-split-view",
-                    icon: icon("layout-columns", rgba(colors().text_dim)).into_any_element(),
-                    label: t("分屏视图", "Split View").into(),
-                    right: split_right,
-                    enabled: true,
-                    action: HubAction::ToggleSplitView,
-                    close: true,
-                },
+            .child(
+                self.action_row(
+                    ActionRowSpec::command(
+                        "hub-new-window",
+                        "window",
+                        t("新建窗口", "New Window"),
+                        HubAction::NewWindow,
+                    )
+                    .shortcut("⌘N"),
+                    cx,
+                ),
+            )
+            .child(
+                self.action_row(
+                    ActionRowSpec::command(
+                        "hub-quick-private",
+                        "eye-off",
+                        t("新建无痕窗口", "New Private Window"),
+                        HubAction::NewPrivateWindow,
+                    )
+                    .shortcut("⇧⌘N"),
+                    cx,
+                ),
+            )
+            .child(hub_separator())
+            .child(self.submenu(
+                "hub-nav-spaces",
+                "layout-grid",
+                HubTab::Spaces,
+                Some(space.into_any_element()),
                 cx,
             ))
             .child(
                 self.action_row(
-                    ActionRowSpec {
-                        id: "hub-adblock-toggle",
-                        icon: crate::ui::status_dot(
-                            7.,
-                            if snap.adblock_enabled {
-                                colors().accent
-                            } else {
-                                colors().text_faint
-                            },
-                        )
-                        .into_any_element(),
-                        label: t("广告拦截", "Adblock").into(),
-                        right: Some(
-                            div()
-                                .text_xs()
-                                .text_color(rgba(colors().text_faint))
-                                .child(SharedString::from(adblock_status))
-                                .into_any_element(),
-                        ),
-                        enabled: true,
-                        action: HubAction::ToggleSpaceAdblock,
-                        close: false,
-                    },
+                    ActionRowSpec::command(
+                        "hub-quick-history",
+                        "history",
+                        t("历史记录", "History"),
+                        HubAction::OpenHistory,
+                    )
+                    .shortcut("⌘Y"),
                     cx,
                 ),
             )
-            .child(menu_separator())
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-quick-history",
-                    icon: icon("history", rgba(colors().text_dim)).into_any_element(),
-                    label: t("历史记录", "History").into(),
-                    right: Some(shortcut_label("⌘Y")),
-                    enabled: true,
-                    action: HubAction::OpenHistory,
-                    close: true,
-                },
+            .child(self.submenu(
+                "hub-nav-downloads",
+                "download",
+                HubTab::Downloads,
+                downloads,
                 cx,
             ))
-            .child(
-                menu_row(
-                    "hub-nav-downloads",
-                    icon("download", rgba(colors().text_dim)).into_any_element(),
-                    t("下载", "Downloads"),
-                    Some(downloads_right),
-                    true,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.navigate_to(HubTab::Downloads, cx);
-                })),
-            )
-            .child(
-                menu_row(
-                    "hub-nav-tools",
-                    icon("puzzle", rgba(colors().text_dim)).into_any_element(),
-                    t("扩展与工具", "Extensions & Tools"),
-                    Some(chevron_right()),
-                    true,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.navigate_to(HubTab::Tools, cx);
-                })),
-            )
-            .child(
-                menu_row(
-                    "hub-nav-agents",
-                    crate::ui::status_dot(7., agent_dot_color).into_any_element(),
-                    t("Agent 桥接", "Agent Bridge"),
-                    Some(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(colors().text_faint))
-                                    .child(SharedString::from(agent_status)),
-                            )
-                            .child(chevron_right())
-                            .into_any_element(),
+            .when(!snap.is_private, |col| {
+                col.child(self.action_row(
+                    ActionRowSpec::command(
+                        "hub-quick-extensions",
+                        "puzzle",
+                        t("管理扩展程序", "Manage Extensions"),
+                        HubAction::ManageExtensions,
                     ),
-                    true,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.navigate_to(HubTab::Agents, cx);
-                })),
+                    cx,
+                ))
+            })
+            .child(hub_separator())
+            .child(self.zoom_row(snap, cx))
+            .child(
+                self.action_row(
+                    ActionRowSpec::command(
+                        "hub-find-in-page",
+                        "search",
+                        t("在页面中查找", "Find in Page"),
+                        HubAction::FindInPage,
+                    )
+                    .shortcut("⌘F")
+                    .enabled(snap.has_page),
+                    cx,
+                ),
             )
-            .child(menu_separator())
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-footer-settings",
-                    icon: icon("settings", rgba(colors().text_dim)).into_any_element(),
-                    label: t("设置", "Settings").into(),
-                    right: Some(shortcut_label("⌘,")),
-                    enabled: true,
-                    action: HubAction::OpenSettings,
-                    close: true,
-                },
-                cx,
-            ))
+            .child(
+                self.action_row(
+                    ActionRowSpec::command(
+                        "hub-reader-mode",
+                        "book",
+                        t("阅读模式", "Reader Mode"),
+                        HubAction::StartReaderMode,
+                    )
+                    .enabled(snap.can_reader),
+                    cx,
+                ),
+            )
+            .child(
+                self.action_row(
+                    ActionRowSpec::command(
+                        "hub-split-view",
+                        "layout-columns",
+                        if snap.split_active {
+                            t("退出分屏", "Exit Split View")
+                        } else {
+                            t("分屏视图", "Split View")
+                        },
+                        HubAction::ToggleSplitView,
+                    )
+                    .shortcut("⌃⇧S")
+                    .enabled(snap.has_page || snap.split_active),
+                    cx,
+                ),
+            )
+            .child(self.adblock_row(snap, cx))
+            .when(!snap.active_agents.is_empty(), |col| {
+                col.child(self.agents_row(snap, cx))
+            })
     }
 
-    fn render_spaces_view(&self, snap: &HubSnapshot, cx: &mut Context<Self>) -> impl IntoElement {
+    fn root_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
-            .child(self.subview_header(t("空间", "Spaces"), cx))
-            .child(menu_separator())
+            .flex_shrink_0()
+            .child(
+                hub_separator().when(self.scroll.max_offset().y > px(0.), |line| line.opacity(0.)),
+            )
+            .child(self.submenu(
+                "hub-nav-tools",
+                "adjustments-horizontal",
+                HubTab::Tools,
+                None,
+                cx,
+            ))
+            .child(
+                self.action_row(
+                    ActionRowSpec::command(
+                        "hub-footer-settings",
+                        "settings",
+                        t("设置", "Settings"),
+                        HubAction::OpenSettings,
+                    )
+                    .shortcut("⌘,"),
+                    cx,
+                ),
+            )
+    }
+
+    fn render_spaces_view(&self, snap: &HubSnapshot, cx: &mut Context<Self>) -> MenuRows {
+        MenuRows::default()
             .children(
                 snap.spaces
                     .iter()
-                    .map(|space| self.render_space_row(space, false, cx)),
+                    .map(|space| self.render_space_row(space, cx)),
             )
-            .child(menu_separator())
+            .child(hub_separator())
             .when(!snap.is_private, |col| {
                 col.child(self.action_row(
-                    ActionRowSpec {
-                        id: "hub-new-space",
-                        icon: icon("plus", rgba(colors().text_dim)).into_any_element(),
-                        label: t("新建空间", "New Space").into(),
-                        right: None,
-                        enabled: true,
-                        action: HubAction::NewSpace,
-                        close: true,
-                    },
+                    ActionRowSpec::command(
+                        "hub-new-space",
+                        "plus",
+                        t("新建空间", "New Space"),
+                        HubAction::NewSpace,
+                    ),
                     cx,
                 ))
                 .child(self.action_row(
-                    ActionRowSpec {
-                        id: "hub-edit-space",
-                        icon: icon("pencil", rgba(colors().text_dim)).into_any_element(),
-                        label: t("编辑当前空间", "Edit Current Space").into(),
-                        right: None,
-                        enabled: true,
-                        action: HubAction::EditCurrentSpace,
-                        close: true,
-                    },
+                    ActionRowSpec::command(
+                        "hub-edit-space",
+                        "pencil",
+                        t("编辑当前空间", "Edit Current Space"),
+                        HubAction::EditCurrentSpace,
+                    ),
                     cx,
                 ))
             })
             .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-all-overview",
-                    icon: icon("layout-columns", rgba(colors().text_dim)).into_any_element(),
-                    label: t("空间概览", "Spaces Overview").into(),
-                    right: None,
-                    enabled: true,
-                    action: HubAction::OpenSpacesOverview,
-                    close: true,
-                },
+                ActionRowSpec::command(
+                    "hub-all-overview",
+                    "layout-grid",
+                    t("空间概览", "Spaces Overview"),
+                    HubAction::OpenSpacesOverview,
+                ),
                 cx,
             ))
     }
 
-    fn render_tools_view(&self, snap: &HubSnapshot, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tools_view(&self, snap: &HubSnapshot, cx: &mut Context<Self>) -> MenuRows {
         let site_icon = if snap.page_insecure {
             icon("alert-triangle", rgba(AGENT_WAIT))
         } else {
@@ -939,35 +990,19 @@ impl BrowserHub {
             t("显示边栏", "Show Sidebar")
         };
 
-        div()
-            .flex()
-            .flex_col()
-            .child(self.subview_header(t("扩展与工具", "Extensions & Tools"), cx))
-            .child(menu_separator())
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-quick-extensions",
-                    icon: icon("puzzle", rgba(colors().text_dim)).into_any_element(),
-                    label: t("扩展程序", "Extensions").into(),
-                    right: None,
-                    enabled: true,
-                    action: HubAction::ManageExtensions,
-                    close: true,
-                },
-                cx,
-            ))
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-quick-passwords",
-                    icon: icon("key", rgba(colors().text_dim)).into_any_element(),
-                    label: t("密码", "Passwords").into(),
-                    right: None,
-                    enabled: !snap.is_private,
-                    action: HubAction::OpenPasswords,
-                    close: true,
-                },
-                cx,
-            ))
+        MenuRows::default()
+            .child(
+                self.action_row(
+                    ActionRowSpec::command(
+                        "hub-quick-passwords",
+                        "key",
+                        t("密码", "Passwords"),
+                        HubAction::OpenPasswords,
+                    )
+                    .enabled(!snap.is_private),
+                    cx,
+                ),
+            )
             .child(self.action_row(
                 ActionRowSpec {
                     id: "hub-site-info",
@@ -981,45 +1016,49 @@ impl BrowserHub {
                 cx,
             ))
             .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-quick-import",
-                    icon: icon("external-link", rgba(colors().text_dim)).into_any_element(),
-                    label: t("导入数据", "Import Data").into(),
-                    right: None,
-                    enabled: true,
-                    action: HubAction::OpenImport,
-                    close: true,
-                },
+                ActionRowSpec::command(
+                    "hub-quick-import",
+                    "external-link",
+                    t("导入数据", "Import Data"),
+                    HubAction::OpenImport,
+                ),
                 cx,
             ))
-            .child(menu_separator())
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-footer-sidebar",
-                    icon: icon(sidebar_icon, rgba(colors().text_dim)).into_any_element(),
-                    label: sidebar_label.into(),
-                    right: Some(shortcut_label("⌘S")),
-                    enabled: true,
-                    action: HubAction::ToggleSidebar,
-                    close: false,
+            .child(hub_separator())
+            .when(
+                settings::current().tab_bar_layout == settings::TabBarLayout::Sidebar,
+                |col| {
+                    col.child(
+                        self.action_row(
+                            ActionRowSpec::command(
+                                "hub-footer-sidebar",
+                                sidebar_icon,
+                                sidebar_label,
+                                HubAction::ToggleSidebar,
+                            )
+                            .shortcut("⌘S"),
+                            cx,
+                        ),
+                    )
                 },
-                cx,
-            ))
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-footer-devtools",
-                    icon: icon("code", rgba(colors().text_dim)).into_any_element(),
-                    label: t("开发者工具", "Developer Tools").into(),
-                    right: Some(shortcut_label("⌥⌘I")),
-                    enabled: true,
-                    action: HubAction::OpenDevTools,
-                    close: true,
-                },
-                cx,
-            ))
+            )
+            .child(self.agents_row(snap, cx))
+            .child(
+                self.action_row(
+                    ActionRowSpec::command(
+                        "hub-footer-devtools",
+                        "code",
+                        t("开发者工具", "Developer Tools"),
+                        HubAction::OpenDevTools,
+                    )
+                    .shortcut("⌥⌘I")
+                    .enabled(snap.has_page),
+                    cx,
+                ),
+            )
     }
 
-    fn render_agents_view(&self, snap: &HubSnapshot, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_agents_view(&self, snap: &HubSnapshot, cx: &mut Context<Self>) -> MenuRows {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -1400,11 +1439,7 @@ impl BrowserHub {
                         .into_any_element()
                 });
 
-        div()
-            .flex()
-            .flex_col()
-            .child(self.subview_header(t("Agent 桥接", "Agent Bridge"), cx))
-            .child(menu_separator())
+        MenuRows::default()
             .when(snap.agents_enabled, |col| {
                 col.child(
                     self.action_row(
@@ -1480,7 +1515,7 @@ impl BrowserHub {
             .child(self.action_row(
                 ActionRowSpec {
                     id: "hub-agent-configure",
-                    icon: icon("settings", rgba(colors().text_dim)).into_any_element(),
+                    icon: menu_icon("settings"),
                     label: t("Agent 设置", "Agent Settings").into(),
                     right: Some(chevron_right()),
                     enabled: true,
@@ -1489,9 +1524,9 @@ impl BrowserHub {
                 },
                 cx,
             ))
-            .child(menu_separator())
+            .child(hub_separator())
             .child(spaces_section)
-            .child(menu_separator())
+            .child(hub_separator())
             .child(
                 div()
                     .flex()
@@ -1507,47 +1542,38 @@ impl BrowserHub {
         &self,
         downloads: &[DownloadItem],
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> MenuRows {
         let has_finished = downloads.iter().any(|item| !item.is_active());
-        div()
-            .flex()
-            .flex_col()
-            .child(self.subview_header(t("下载", "Downloads"), cx))
-            .child(menu_separator())
-            .child(if downloads.is_empty() {
-                div()
-                    .py_5()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .child(icon("download", rgba(colors().text_faint)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(colors().text_dim))
-                            .child(t("暂无下载", "No downloads yet")),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(
-                        downloads
-                            .iter()
-                            .map(|item| self.render_download_row(item, false, cx)),
-                    )
-                    .into_any_element()
+        MenuRows::default()
+            .when(downloads.is_empty(), |col| {
+                col.child(
+                    div()
+                        .py_5()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .child(menu_icon("download"))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgba(colors().text_dim))
+                                .child(t("暂无下载", "No downloads yet")),
+                        ),
+                )
             })
-            .child(menu_separator())
+            .children(
+                downloads
+                    .iter()
+                    .map(|item| self.render_download_row(item, cx)),
+            )
+            .child(hub_separator())
             .when(has_finished, |col| {
                 col.child(self.action_row(
                     ActionRowSpec {
                         id: "hub-clear-downloads",
-                        icon: icon("trash", rgba(colors().text_dim)).into_any_element(),
+                        icon: menu_icon("trash"),
                         label: t("清除已完成", "Clear Finished").into(),
                         right: None,
                         enabled: true,
@@ -1557,28 +1583,24 @@ impl BrowserHub {
                     cx,
                 ))
             })
-            .child(self.action_row(
-                ActionRowSpec {
-                    id: "hub-open-downloads",
-                    icon: icon("download", rgba(colors().text_dim)).into_any_element(),
-                    label: t("全部下载", "All Downloads").into(),
-                    right: Some(shortcut_label("⌘⇧J")),
-                    enabled: true,
-                    action: HubAction::OpenDownloadsPage,
-                    close: true,
-                },
-                cx,
-            ))
+            .child(
+                self.action_row(
+                    ActionRowSpec::command(
+                        "hub-open-downloads",
+                        "download",
+                        t("全部下载", "All Downloads"),
+                        HubAction::OpenDownloadsPage,
+                    )
+                    .shortcut("⇧⌘J"),
+                    cx,
+                ),
+            )
     }
 
-    fn render_space_row(
-        &self,
-        space: &HubSpaceSummary,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_space_row(&self, space: &HubSpaceSummary, cx: &mut Context<Self>) -> AnyElement {
         let index = space.index;
-        let tabs_text = if !compact && space.sleeping_count > 0 {
+        let tabs = if space.tab_count == 1 { "tab" } else { "tabs" };
+        let tabs_text = if space.sleeping_count > 0 {
             tf(
                 || {
                     format!(
@@ -1588,7 +1610,7 @@ impl BrowserHub {
                 },
                 || {
                     format!(
-                        "{} tabs · {} sleeping",
+                        "{} {tabs} · {} sleeping",
                         space.tab_count, space.sleeping_count
                     )
                 },
@@ -1596,11 +1618,15 @@ impl BrowserHub {
         } else {
             tf(
                 || format!("{} 个标签页", space.tab_count),
-                || format!("{} tabs", space.tab_count),
+                || format!("{} {tabs}", space.tab_count),
             )
         };
         div()
             .id(ElementId::NamedInteger("hub-space-row".into(), space.id))
+            .tab_index(0)
+            .focus_visible(|s| s.shadow(focus_ring()))
+            .min_h(px(ROW_HEIGHT))
+            .flex_shrink_0()
             .role(Role::Button)
             .aria_label(SharedString::from(tf(
                 || format!("切换到 {}", space.name),
@@ -1638,7 +1664,7 @@ impl BrowserHub {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .text_size(px(14.))
                             .font_weight(if space.is_active {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -1671,7 +1697,7 @@ impl BrowserHub {
                                     },
                                     0x28,
                                 )))
-                                .text_size(px(10.))
+                                .text_size(px(12.))
                                 .text_color(rgba(if space.needs_attention {
                                     AGENT_WAIT
                                 } else {
@@ -1696,27 +1722,22 @@ impl BrowserHub {
                             div()
                                 .max_w(px(72.))
                                 .truncate()
-                                .text_size(px(10.))
-                                .text_color(rgba(colors().text_faint))
+                                .text_size(px(12.))
+                                .text_color(rgba(colors().text_dim))
                                 .child(SharedString::from(space.profile_label.clone())),
                         )
                     })
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .text_color(rgba(colors().text_faint))
+                            .text_size(px(12.))
+                            .text_color(rgba(colors().text_dim))
                             .child(SharedString::from(tabs_text)),
                     ),
             )
             .into_any_element()
     }
 
-    fn render_download_row(
-        &self,
-        item: &DownloadItem,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_download_row(&self, item: &DownloadItem, cx: &mut Context<Self>) -> AnyElement {
         let key = item.key;
         let active = item.is_active();
         let paused = item.state == DownloadState::Paused;
@@ -1780,7 +1801,7 @@ impl BrowserHub {
         crate::ui::render_download_row(
             ElementId::NamedInteger("hub-dl-row".into(), key),
             item,
-            compact,
+            false,
             controls,
             cx.listener(|this, _, window, cx| {
                 this.trigger(HubAction::OpenDownloadsPage, true, window, cx);
@@ -1811,65 +1832,153 @@ impl Render for BrowserHub {
                     .collect(),
             )
         };
-        let has_space_alert = snap
-            .spaces
-            .iter()
-            .any(|s| s.delivered_unread || s.needs_attention);
-
-        let extra_y = crate::browser::top_tabs::top_tabs_extra_y(
-            crate::settings::current().tab_bar_layout == crate::settings::TabBarLayout::Top,
-        );
-        let max_h = hub_panel_max_height(f32::from(window.viewport_size().height) - extra_y);
-
-        let body = match self.active_tab {
-            HubTab::Overview => self
-                .render_root_menu(&snap, active_downloads, has_space_alert, cx)
-                .into_any_element(),
-            HubTab::Spaces => self.render_spaces_view(&snap, cx).into_any_element(),
-            HubTab::Agents => self.render_agents_view(&snap, cx).into_any_element(),
-            HubTab::Downloads => self
-                .render_downloads_view(&recent_downloads, cx)
-                .into_any_element(),
-            HubTab::Tools => self.render_tools_view(&snap, cx).into_any_element(),
+        let top_tabs = settings::current().tab_bar_layout == settings::TabBarLayout::Top;
+        let max_h = hub_panel_max_height(f32::from(window.viewport_size().height), top_tabs);
+        let root = self.active_tab == HubTab::Overview;
+        let rows = match self.active_tab {
+            HubTab::Overview => self.render_root_menu(&snap, active_downloads, cx),
+            HubTab::Spaces => self.render_spaces_view(&snap, cx),
+            HubTab::Agents => self.render_agents_view(&snap, cx),
+            HubTab::Downloads => self.render_downloads_view(&recent_downloads, cx),
+            HubTab::Tools => self.render_tools_view(&snap, cx),
         };
-
-        let panel = menu_surface()
-            .absolute()
-            .top(px(crate::browser::top_tabs::toolbar_anchor_base_y() + 6.))
-            .right(px(SIDEBAR_PAD_X))
-            .w(px(HUB_WIDTH))
-            .max_h(px(max_h))
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .id("hub-scroll-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .child(body),
+        // A row can contain several tab stops (e.g. zoom). Scroll to the enclosing
+        // row regardless of which control the keyboard reached.
+        self.row_focus
+            .resize_with(rows.0.len(), || cx.focus_handle());
+        let body = div()
+            .id(("hub-scroll-body", self.active_tab as usize))
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .children(
+                self.row_focus
+                    .iter()
+                    .zip(rows.0)
+                    .map(|(focus, row)| div().track_focus(focus).flex_shrink_0().child(row)),
             );
 
-        crate::ui::dismissible_backdrop(&self.focus, cx, |this, window, cx| {
-            this.finish(false, window, cx)
-        })
-        .child(panel)
-        .into_any_element()
+        // Keep Back and Settings reachable even when the list is taller than the window.
+        let panel = menu_surface()
+            .absolute()
+            .top(px(toolbar_popup_top(top_tabs)))
+            .right(px(TOOLBAR_RIGHT_INSET))
+            .w(px(HUB_WIDTH))
+            .max_h(px(max_h))
+            .p(px(8.))
+            .rounded(px(16.))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!root, |panel| {
+                panel.child(self.subview_header(cx)).child(hub_separator())
+            })
+            .child(body)
+            .when(root, |panel| panel.child(self.root_footer(cx)))
+            .child(scroll_indicator(self.scroll.clone()));
+
+        div()
+            .relative()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let stroke = &event.keystroke;
+                let modifiers = stroke.modifiers;
+                if modifiers.platform || modifiers.control || modifiers.alt {
+                    return;
+                }
+                match stroke.key.as_str() {
+                    "escape" if this.active_tab == HubTab::Overview => {
+                        this.finish(false, window, cx)
+                    }
+                    "escape" | "left" if this.active_tab != HubTab::Overview => {
+                        this.back(window, cx)
+                    }
+                    "up" | "down" | "tab" => {
+                        if stroke.key == "up" || (stroke.key == "tab" && modifiers.shift) {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        if let Some(index) = this
+                            .row_focus
+                            .iter()
+                            .position(|row| row.contains_focused(window, cx))
+                        {
+                            this.scroll.scroll_to_item(index);
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.finish(false, window, cx)),
+            )
+            .child(panel)
+            .into_any_element()
     }
 }
 
-use crate::ui::{chip_btn as chip_button, icon_btn};
+use crate::ui::icon_btn;
+
+/// The scroll viewport is only known after layout. Paint its position in the
+/// panel padding, outside the rows' hit targets.
+fn scroll_indicator(scroll: ScrollHandle) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let extent = scroll.max_offset().y;
+            if extent <= px(0.) {
+                return;
+            }
+            let viewport = scroll.bounds();
+            let height = viewport.size.height;
+            let thumb = (height * (height / (height + extent)))
+                .max(px(20.))
+                .min(height);
+            let offset = (-scroll.offset().y / extent).clamp(0., 1.);
+            let bounds = gpui::Bounds::new(
+                gpui::point(
+                    viewport.right() + px(2.),
+                    viewport.top() + (height - thumb) * offset,
+                ),
+                gpui::size(px(3.), thumb),
+            );
+            window.paint_quad(gpui::fill(bounds, rgba(colors().text_faint)).corner_radii(px(1.5)));
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+fn chip_button(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    crate::ui::chip_btn(id, label, active, enabled).when(enabled, |btn| btn.tab_index(0))
+}
+
+fn menu_icon(name: &str) -> AnyElement {
+    sized_icon(name, 18., rgba(colors().text_dim)).into_any_element()
+}
+
+fn hub_separator() -> Div {
+    menu_separator().mx(px(10.)).my(px(6.))
+}
 
 fn small_action(id: impl Into<ElementId>, label: &'static str, enabled: bool) -> Stateful<Div> {
-    icon_btn(id, 20., 5., label, enabled)
+    icon_btn(id, 26., 6., label, enabled).when(enabled, |btn| btn.tab_index(0))
 }
 
 fn shortcut_label(keys: &'static str) -> AnyElement {
     div()
-        .text_xs()
-        .text_color(rgba(colors().text_faint))
+        .text_size(px(13.))
+        .text_color(rgba(colors().text_dim))
         .child(keys)
         .into_any_element()
 }
@@ -1885,29 +1994,48 @@ fn menu_row(
     right: Option<AnyElement>,
     enabled: bool,
 ) -> Stateful<Div> {
+    let base = row_layout(id, icon_el, label, right, enabled).role(Role::Button);
+    if enabled {
+        base.tab_index(0)
+            .focus_visible(|s| s.bg(rgba(colors().glass_active)))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(colors().glass_hover)))
+            .active(|s| s.bg(rgba(colors().glass_active)))
+    } else {
+        base.opacity(0.65)
+    }
+}
+
+fn row_layout(
+    id: &'static str,
+    icon_el: AnyElement,
+    label: impl Into<SharedString>,
+    right: Option<AnyElement>,
+    enabled: bool,
+) -> Stateful<Div> {
     let label = label.into();
-    let base = div()
+    div()
         .id(id)
-        .role(Role::Button)
         .aria_label(label.clone())
-        .h(px(30.))
-        .px(px(8.))
-        .rounded(px(7.))
+        .h(px(ROW_HEIGHT))
+        .flex_shrink_0()
+        .px(px(10.))
+        .rounded(px(8.))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.))
-        .text_xs()
+        .gap(px(11.))
+        .text_size(px(14.))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(11.))
                 .child(
                     div()
-                        .size(px(16.))
+                        .size(px(18.))
                         .flex()
                         .flex_shrink_0()
                         .items_center()
@@ -1927,15 +2055,7 @@ fn menu_row(
         )
         .when_some(right, |row, el| {
             row.child(div().flex_shrink_0().flex().items_center().child(el))
-        });
-
-    if enabled {
-        base.cursor_pointer()
-            .hover(|s| s.bg(rgba(colors().glass_hover)))
-            .active(|s| s.bg(rgba(colors().glass_active)))
-    } else {
-        base.opacity(0.45)
-    }
+        })
 }
 
 impl BrowserWindow {
@@ -1948,55 +2068,24 @@ impl BrowserWindow {
             .read(cx)
             .list()
             .active_for_window(self.is_private());
-        let agent_needs_attention = self
-            .spaces
-            .iter()
-            .any(|s| s.control.as_ref().is_some_and(|c| c.needs_attention()));
         let has_delivered_unread = self.spaces.iter().any(|s| s.delivered_unread);
-        let badge_color = hub_button_badge_color(
-            active_downloads,
-            agent_needs_attention,
-            has_delivered_unread,
-            colors().accent,
-        );
+        let badge_color =
+            hub_button_badge_color(active_downloads, has_delivered_unread, colors().accent);
         let open = self.is_hub_open();
 
-        div()
-            .id("browser-hub-button")
-            .role(Role::Button)
-            .aria_label(t("浏览器控制中心", "Browser Hub"))
-            .relative()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded_full()
-            .bg(rgba(if open {
-                pill_active_bg()
-            } else {
-                colors().glass
-            }))
-            .border_1()
-            .border_color(rgba(if open { ring_active() } else { colors().stroke }))
-            .cursor_pointer()
-            .hover(|style| {
-                style
-                    .bg(rgba(colors().glass_hover))
-                    .border_color(rgba(ring_active()))
-            })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        Self::toolbar_button("browser-hub-button", HubTab::Overview.title(), open)
+            .aria_expanded(open)
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 this.toggle_hub(window, cx);
             }))
-            .child(icon("dots", rgba(colors().text_dim)))
+            .child(sized_icon("ellipsis", 20., rgba(colors().text)))
             .when_some(badge_color, |btn, dot| {
                 btn.child(
                     div()
                         .absolute()
-                        .top(px(-1.))
-                        .right(px(-1.))
+                        .top(px(3.))
+                        .right(px(3.))
                         .size(px(6.))
                         .rounded_full()
                         .bg(rgba(dot)),
@@ -2136,6 +2225,10 @@ impl BrowserWindow {
             HubAction::OpenPasswords => self.open_passwords(window, cx),
             HubAction::ManageExtensions => self.manage_extensions(cx),
             HubAction::OpenImport => self.open_settings_tab(Some("import"), window, cx),
+            HubAction::NewTab => self.open_new_tab_home(window, cx),
+            HubAction::NewWindow => {
+                crate::open_window(super::WindowStart::home(), cx);
+            }
             HubAction::NewPrivateWindow => match super::WindowStart::private() {
                 Some(start) => {
                     crate::open_window(start, cx);
@@ -2182,6 +2275,10 @@ impl BrowserWindow {
                     | HubAction::EditCurrentSpace
                     | HubAction::NewSpace
                     | HubAction::FindInPage
+                    | HubAction::NewTab
+                    | HubAction::NewWindow
+                    | HubAction::NewPrivateWindow
+                    | HubAction::OpenSpacesOverview
             )
         {
             self.focus_page(window, cx);
@@ -2202,10 +2299,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn panel_height_clamps_for_min_and_large_windows() {
-        assert_eq!(hub_panel_max_height(480.), 412.);
-        assert_eq!(hub_panel_max_height(200.), 260.);
-        assert_eq!(hub_panel_max_height(1200.), 600.);
+    fn panel_reserves_space_for_the_toolbar_and_bottom_margin() {
+        for top_tabs in [false, true] {
+            let top = toolbar_popup_top(top_tabs);
+            let panel = hub_panel_max_height(480., top_tabs);
+            assert_eq!(top + panel, 464.);
+            // The minimum window can still show a full group plus both footer commands.
+            assert!(panel >= 5. * ROW_HEIGHT + 2. * 9. + 13.);
+            assert_eq!(hub_panel_max_height(1200., top_tabs), 640.);
+        }
+        assert!(hub_panel_max_height(480., true) < hub_panel_max_height(480., false));
     }
 
     #[test]
@@ -2223,25 +2326,20 @@ mod tests {
     }
 
     #[test]
-    fn hub_button_badge_prioritizes_download_then_attention_then_unread() {
+    fn hub_button_badge_prioritizes_downloads_over_unread_deliveries() {
         assert_eq!(
-            hub_button_badge_color(2, true, true, 0x112233ff),
+            hub_button_badge_color(2, true, 0x112233ff),
             Some(0x112233ff)
         );
         assert_eq!(
-            hub_button_badge_color(0, true, true, 0x112233ff),
-            Some(AGENT_WAIT)
-        );
-        assert_eq!(
-            hub_button_badge_color(0, false, true, 0x112233ff),
+            hub_button_badge_color(0, true, 0x112233ff),
             Some(AGENT_AURORA_A)
         );
-        assert_eq!(hub_button_badge_color(0, false, false, 0x112233ff), None);
+        assert_eq!(hub_button_badge_color(0, false, 0x112233ff), None);
     }
 
     #[test]
-    fn hub_width_and_activity_filters_and_formatters() {
-        assert_eq!(HUB_WIDTH, 290.);
+    fn activity_filters_and_formatters() {
         assert_eq!(HubTab::default(), HubTab::Overview);
         assert_ne!(HubTab::Tools, HubTab::Overview);
 
