@@ -1,5 +1,7 @@
 # Sedna Bug 台账
 
+[文档索引](README.md) · [当前计划](current-plan.md) · [排查与登记流程](../.agents/rules/bug-triage-workflow.md)
+
 记录用户反馈并经代码定位确认的 Bug、底层原理与待实施修复方案。**默认攒批集中修复**；每条修复并过验证门禁后更新状态为 `已修复`，并把条目压缩为根因、修复、验证与提交摘要（完整排查过程留在 git 历史中）。
 
 ## 索引
@@ -24,6 +26,19 @@
 | [BUG-016](#bug-016) | 已修复 | [P1 UI/UX] GPUI 主界面交互与视觉缺陷（Emoji 框失焦、浅色 `Graphite` 光标不可见、Hub 状态点偏色、`TextInput` 无横向滚动、`TRACKED_PARENTS` 丢悬停与 `SiteInfo` 错位） | `app/src/browser/{space_dialog,hub,site_info,rename}.rs`, `app/src/{style,command_bar,text_input,ui}.rs`, `crates/gpui-cef/src/platform/cef/native.rs` | 2026-12-10 |
 | [BUG-017](#bug-017) | 已修复 | [P2 UI/UX] 内置网页与悬浮层缺陷（`welcome` 缺样式与切语言覆写、`SettingsWindow` 越界/不刷新、`AgentPip` 遮挡与串帧、`hint_mode` 盲区与偏移） | `app/src/extensions/{welcome.html,welcome.css,welcome.js,settings.js}`, `app/src/browser/{settings_window,agent_pip}.rs`, `app/src/page_scripts/hint_mode.js` | 2026-12-10 |
 | [BUG-018](#bug-018) | 已修复 | [P1 工程/跨平台] CI/打包/跨平台与测试基建缺陷（Nightly 缺 `--skip-preflight`、开源声明漏 `sedna` 依赖、Windows 管道缺 Owner 校验与 `SetTimer` 饿死） | `.github/workflows/nightly.yml`, `xtask/src/{notices,bundle}.rs`, `crates/orbit-agent/src/socket.rs`, `crates/gpui-cef/src/platform/cef/pump.rs`, `scripts/` | 2026-12-10 |
+| [BUG-019](#bug-019) | 待修复 | [P1] 混合表单遇错仍触发保存，回执却称未提交 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-12 |
+| [BUG-020](#bug-020) | 待修复 | [P1] 筛选表格行后，子定位器可能点击另一行 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-12 |
+| [BUG-021](#bug-021) | 待修复 | [P2] 文字筛选后集合只返回首项，空集抛异常 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-12 |
+| [BUG-022](#bug-022) | 待修复 | [P1] 组合框将精确选项误选为较早的部分匹配项 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-12 |
+| [BUG-023](#bug-023) | 已修复 | [P1] 内存警告下开放式 Shadow DOM 中的文本草稿丢失 | `app/src/browser/idle.rs` | 2026-12-12 |
+| [BUG-024](#bug-024) | 待修复 | [P2] 同源二级 iframe 更新文字时等待超时 | `app/src/page_scripts/agent_renderer.js`、`app/src/agent/page.rs` | 2026-12-12 |
+| [BUG-025](#bug-025) | 已修复 | [P1] 常用站点把页面标题当作目标网址 | `app/src/browser/ntp.rs`、`app/src/ntp_store.rs` | 2026-12-12 |
+| [BUG-026](#bug-026) | 已修复 | [P1] 另一窗口修改主题会覆盖刚保存的快捷方式 | `app/src/browser/ntp.rs`、`app/src/ntp_store.rs` | 2026-12-12 |
+| [BUG-027](#bug-027) | 已修复 | [P1] 私密窗口空白页读取普通历史，快捷方式写回共用配置 | `app/src/browser/{links,extensions,ntp}.rs`、`app/src/ntp_store.rs` | 2026-12-12 |
+| [BUG-028](#bug-028) | 待修复 | [P2] ⌘T 实际打开搜索引擎首页，与命令栏引导不符 | `app/src/browser.rs`、`README.md`、`docs/agents.md` | 2026-12-12 |
+| [BUG-029](#bug-029) | 待修复 | [P2] 对话框提示文案与断言不一致，阻断 just test | `app/src/agent/replies.rs` | 2026-12-12 |
+| [BUG-030](#bug-030) | 待修复 | [P3] README 中 Slim 工具数量前后不一致 | `README.md`、`crates/orbit-agent/tests/docs_tools.rs` | 2026-12-12 |
+| [BUG-031](#bug-031) | 待修复 | [P2] 顶部标签模式没有原生网页操作提示的显示位置 | `app/src/browser.rs`、`app/src/browser/top_tabs.rs` | 2026-12-12 |
 
 ---
 
@@ -274,3 +289,139 @@
 - **修复**：`nightly.yml` 补 `--skip-preflight`；`notices::shipped` 合并 `orbit-browser` 与 `orbit-agent` 依赖；`bundle.rs` 原子替换 Mach-O 刷新 inode；`socket.rs` Windows 分支按用户 SID 隔离命名管道并校验服务端 Owner SID；`pump.rs` 引入 `TimerDeadline` 仅在 `wanted < next_fire` 时重设 `SetTimer`；修复 `backup-profile.sh`（删 `*.sock`）、`symbolize-crash.sh`、`justfile`、`smoke_test.py` 与 `verify.py`（500ms 确定性轮询、非掩盖 `finally`、隔离态进程扫描）。
 - **验证**：`just fmt-check && just clippy && just test`（含 `xtask`/`socket`/`pump` 单测与 80 项 Python 契约测试）+ `just bundle && just smoke`（23 ok）+ `just verify --leak`（12 ok，RSS `1262.8 MB -> 1263.2 MB`，delta `+0.5 MB`，`orphan_session_hosts=0`）。
 - **完整排查记录**：`git show 05fbd6c:docs/bugs.md`
+
+---
+
+## 2026-12-12 排查范围
+
+本轮检查基于 `b266ab6` 上的本地工作树。BUG-019 至 BUG-024 使用 `just bundle` 生成的开发包、隔离的临时 HOME 和本地测试页。浏览器和 CLI 的 SHA-256 前 12 位分别为 `fc2cc1eb0217` 和 `6f8ff635619d`。BUG-025、BUG-026 直接运行了 Rust 映射或存储逻辑。标注“静态追踪”的条目尚未通过 macOS 原生窗口操作复验。
+
+同一开发包上，现有的 `agent-form-fill`、`agent-playwright-aliases` 和 `agent-page-reading` 三项检查均通过。另用本地页面测试 BUG-019 至 BUG-024 的边界情况，每项执行两次，结果一致。表单通过 `preventDefault()` 和本地计数器记录提交，没有向外发送数据。
+
+<a id="bug-019"></a>
+## BUG-019　混合表单遇错仍触发保存，回执却称未提交
+
+- **状态** `待修复` · P1 · 2026-12-12 · `crates/orbit-agent/src/script/sdk.js`
+- **复现（本地 CEF）** 准备一个能选 Dark 的自定义 Theme 组合框和保存表单，故意不提供 `#missing`。执行 `await p.fill({"#missing":"x", Theme:"Dark"}, {submit:"#save", stop_on_error:true})`。首步输入失败，页面仍选择 Dark 并触发一次 submit，回执却是 `ok:false, submitted:false`，还把 `#missing` 列入 `filled`。去掉 Theme 后提交数为 0。
+- **根因** `crates/orbit-agent/src/script/sdk.js:960–976` 将普通字段单独分批，收到失败步骤后只记下 `preBatchFailed`。第 1011 行只检查 `notFilled`，第 1023–1041 行仍派发保存，之后又用前批失败标志否定真实提交。服务端 `app/src/agent/tools.rs:7929–7938,8097–8101` 将普通步骤失败放进结果数组。
+- **建议与规避** 默认或显式要求遇错停止时立即结束后续操作，只记录成功步骤。回归用例同时检查页面提交计数和 SDK 回执。暂把填写与提交拆开，失败时先核对页面结果，避免重试造成重复提交。
+
+---
+
+<a id="bug-020"></a>
+## BUG-020　筛选表格行后，子定位器可能点击另一行
+
+- **状态** `待修复` · P1 · 2026-12-12 · `crates/orbit-agent/src/script/sdk.js`
+- **复现（本地 CEF）** Bob、Amy、Ada 三行各有一个按钮。`await p.locator("tr", {hasText:"Amy"}).locator("button").first().click()` 触发了 Bob 行的点击处理器。
+- **根因** `crates/orbit-agent/src/script/sdk.js:1527–1544` 将筛选条件存入 `_filters`。第 1586–1589 行拼接子选择器时仅带上 `opts`，父级过滤和索引均丢失，最终等同于取首个 `tr button`。
+- **建议与规避** 先解析包含筛选条件和索引的父级，再限定子元素范围。用调换行序的表格验证只点中目标行。暂用含稳定行 ID 的完整选择器。
+
+---
+
+<a id="bug-021"></a>
+## BUG-021　文字筛选后集合只返回首项，空集抛异常
+
+- **状态** `待修复` · P2 · 2026-12-12 · `crates/orbit-agent/src/script/sdk.js`
+- **复现（本地 CEF）** 三行分别为 Bob、Amy、Ada。对 `p.locator("tr", {hasText:"A"})` 调用 `count()` 得到 1，`allInnerTexts()` 只含 Amy。筛选不存在的名字时 `count()` 抛出 `No visible element matching`。
+- **根因** `crates/orbit-agent/src/script/sdk.js:1518–1523,1553–1564,1580–1584` 在集合读取前就选取并标记单个元素，找不到时按操作失败抛错。
+- **建议与规避** 集合查询保留完整匹配集，按 0、1、多项回归 `count`、`all`、`allInnerTexts`。暂先读取所有行，再用脚本过滤。
+
+---
+
+<a id="bug-022"></a>
+## BUG-022　组合框将精确选项误选为较早的部分匹配项
+
+- **状态** `待修复` · P1 · 2026-12-12 · `crates/orbit-agent/src/script/sdk.js`
+- **复现（本地 CEF）** 自定义 City 组合框依次列出 New York 和 York。`await p.fill({City:"York"})` 返回 `ok:true`，选项点击处理器记录的却是 New York。
+- **根因** `crates/orbit-agent/src/script/sdk.js:994–1004` 查找页面上所有 `[role=option]`。第 1496–1499、1518–1523 行按子串匹配并取首项，未优先完整匹配，也没有限定当前列表。
+- **建议与规避** 在关联列表内优先完整匹配，歧义时报出候选项。用不同顺序和两个可见列表测试。暂按唯一选项 ID 点击，提交前读回实际值。
+
+---
+
+<a id="bug-023"></a>
+## BUG-023　内存警告下开放式 Shadow DOM 中的文本草稿丢失
+
+- **状态**：`已修复`（`3494344`）；修复日期 2026-12-12；涉及 `app/src/browser/idle.rs`、`scripts/agent_fixtures.py`、`scripts/agent_harness_pkg/verify.py`
+- **根因**：`HAS_WORK_IN_IT` 探测脚本不穿透开放式 `shadowRoot`，且未校验 `checkbox`/`radio` 的 `checked !== defaultChecked`，导致开放式 Shadow DOM 中的未保存草稿在 `Warning` 内存压力下被误判为空闲并卸载。
+- **修复**：新增递归 `rootBusy(root, shadowDepth)`（深度上限 8），遍历所有开放式 `shadowRoot` 并检查表单脏状态（排除 `hidden`）；在 `/sleep-shadow-draft` fixture 与 `tab-freeze-usability` 中增加常规 DOM 与开放式 Shadow DOM 双草稿对照验证。
+- **验证**：`node -e` 7 项 mock-DOM 检查通过、`cargo test -p orbit-browser -- idle`（43 passed）、`just fmt-check && just clippy && just test`（全量 + 95 项 Python 契约测试通过）、`just smoke`（23 ok）、`just verify --only tab-freeze-usability`（ok）。
+
+---
+
+<a id="bug-024"></a>
+## BUG-024　同源二级 iframe 更新文字时等待超时
+
+- **状态** `待修复` · P2 · 2026-12-12 · `app/src/page_scripts/agent_renderer.js`、`app/src/agent/page.rs`
+- **复现（本地 CEF）** 等待开始后只在同源二级 iframe 内更新正文。约 120 ms 后出现的文字让 `waitForText(..., 800)` 返回 `happened:false`，随后的 `read()` 和第二次等待均能命中。相同的一级 iframe 首次等待即命中。
+- **根因** `app/src/page_scripts/agent_renderer.js:2972–2980` 在首次查询时递归匹配，3074–3098 行只观察主文档和当时直接子帧的变化。`app/src/agent/page.rs:3492–3496` 在监听超时后直接返回 false，第 71–87 行读取正文时仍会递归。
+- **建议与规避** 让读取、匹配和监听遍历相同的文档，帧加载或替换后更新观察对象。回归测一级、二级和替换帧。超时后可再读一次确认结果，避免重复操作。
+
+---
+
+<a id="bug-025"></a>
+## BUG-025　常用站点把页面标题当作目标网址
+
+- **状态**：`已修复`（`4b89b9f`）；修复日期 2026-12-12；涉及 `app/src/browser/ntp.rs`、`app/src/ntp_store.rs`
+- **根因**：`ntp.rs` 构造 `(url, title)` 元组，而 `ntp_store::resolve_shortcuts` 按 `(name, url)` 解包，导致带空格标题被过滤、单词标题变成 `https://<title>`。
+- **修复**：引入具名结构体 `TopSite { name, url }` 与纯函数 `top_sites_from_history`，空/空白标题回退到 `display_host(&url)`。
+- **验证**：`cargo test -p orbit-browser -- ntp`（8 passed，含单词标题、带空格标题、路径/查询参数保留与空标题回退单测）、`just fmt-check && just clippy && just test`、`just smoke`（23 ok）。
+
+---
+
+<a id="bug-026"></a>
+## BUG-026　另一窗口修改主题会覆盖刚保存的快捷方式
+
+- **状态**：`已修复`（`4b89b9f`）；修复日期 2026-12-12；涉及 `app/src/browser/ntp.rs`、`app/src/ntp_store.rs`、`app/src/main.rs`
+- **根因**：每个 `BrowserWindow` 各自缓存一份 `NtpPrefs`，修改任一字段均整份覆写同一文件，导致多窗口相互覆盖较新字段。
+- **修复**：新增全局共享实体 `NtpPrefsStore`（在 `main.rs` 初始化，窗口通过 `cx.observe` 订阅刷新），`NtpPrefsStore::update` 复用 `update_ntp_prefs_at` 先读最新磁盘状态再按字段合并并原子写回。
+- **验证**：`cargo test -p orbit-browser -- ntp`（含 `update_ntp_prefs_at_merges_multi_window_updates` 跨窗口合并单测）、`just fmt-check && just clippy && just test`、`just smoke`（23 ok）。
+
+---
+
+<a id="bug-027"></a>
+## BUG-027　私密窗口空白页读取普通历史，快捷方式写回共用配置
+
+- **状态**：`已修复`（`4b89b9f`）；修复日期 2026-12-12；涉及 `app/src/browser/ntp.rs`、`app/src/browser.rs`、`app/src/ntp_store.rs`
+- **根因**：私密 Space 的 `profile: None` 被映射到 Main；NTP 空白页与侧栏最近列表未区分 `is_private()` 直接读取普通历史/归档与主档案 Favicon 磁盘缓存，快捷方式读写共用 `ntp_prefs.json`。
+- **修复**：私密窗口 NTP 改用仅驻留内存的 `private_prefs`（默认 `show_resume: false`），跳过 `History::global` 与 `load_cached_favicon`；`collect_recent_candidates` 在私密窗口仅返回会话内 `self.closed`，跳过全局 `archive` 与 `History`。
+- **验证**：`cargo test -p orbit-browser -- ntp` 与 `recent`（含 `private_ntp_prefs_and_history_stay_isolated_from_shared_disk_state`、`private_recent_candidates_excludes_archive_and_history`）、`just fmt-check && just clippy && just test`、`just smoke`（23 ok）。
+
+---
+
+<a id="bug-028"></a>
+## BUG-028　⌘T 实际打开搜索引擎首页，与命令栏引导不符
+
+- **状态** `待修复` · P2 · 2026-12-12 · `app/src/browser.rs`、`README.md`、`docs/agents.md`
+- **触发条件（静态追踪）** `README.md:56`、`docs/agents.md:482` 和 `app/src/extensions/settings.js:148` 引导通过 ⌘T 打开命令栏。实际快捷键会打开搜索引擎首页。
+- **根因** `app/src/actions.rs:142` 绑定的 `NewTab` 在 `app/src/browser.rs:6392` 进入 `open_new_tab_home`，第 1995–1999 行先关闭命令栏再打开第 111–113 行的首页。第 4294、6482 行均只打开当前标签模式。
+- **建议与规避** 统一快捷键行为和引导文案，补测按键后首字落在哪个输入框。当前可用 ⌘L 进入命令栏。
+
+---
+
+<a id="bug-029"></a>
+## BUG-029　对话框提示文案与断言不一致，阻断 just test
+
+- **状态** `待修复` · P2 · 2026-12-12 · `app/src/agent/replies.rs`
+- **复现（单测）** `just test` 在浏览器二进制测试中得到 1187 通过、1 失败。单独运行 `cargo test -p orbit-browser --bin orbit-browser dialog_message_names_the_dialog_and_the_way_out` 可定位到该断言。
+- **根因** `app/src/agent/replies.rs:134–137` 提示用 `page.dialog(true)` 回答已打开的弹框，或事先注册 `page.once`。第 254–258 行仍断言旧的 `page.on` 文案。此失败只证明提示文本不一致。
+- **建议** 保留两种处理时机，断言弹框类型、消息和操作指引。修复前可单独运行 Python 契约测试，完整门禁仍应视为失败。
+
+---
+
+<a id="bug-030"></a>
+## BUG-030　README 中 Slim 工具数量前后不一致
+
+- **状态** `待修复` · P3 · 2026-12-12 · `README.md`、`crates/orbit-agent/tests/docs_tools.rs`
+- **复现（CLI）** 默认 `sedna mcp` 的 `tools/list` 返回 3 项，`--full` 返回 43 项，`--micro` 返回 1 项。`README.md:185` 仍写 Slim 有 7 项。
+- **根因** `crates/orbit-agent/src/tools.rs:193` 已将 Slim 改为三个工具。`crates/orbit-agent/tests/docs_tools.rs:64–68` 特意忽略 `7-tool` 这类表述，当前测试通过也无法发现这一处漂移。
+- **建议与规避** 统一 README 的示例与正文，为各模式单独核对数量。暂以 `tools/list` 或 `docs/agents.md:21` 为准。
+
+---
+
+<a id="bug-031"></a>
+## BUG-031　顶部标签模式没有原生网页操作提示的显示位置
+
+- **状态** `待修复` · P2 · 2026-12-12 · `app/src/browser.rs`、`app/src/browser/top_tabs.rs`
+- **触发条件（静态追踪）** macOS 顶部标签布局下打开普通原生网页并复制网址。复制代码会设置成功提示，但布局中没有位置显示它。
+- **根因** `app/src/browser.rs:1697,1782` 默认使用原生网页。第 3658–3666 行触发提示，第 5190–5194、5228 行将原生网页的提示放进侧栏。第 6138 行在顶部标签布局移除侧栏，第 6291–6296 行又排除了原生网页的浮层提示。
+- **建议与规避** 在顶部工具栏保留提示区域，分别验证原生网页和离屏网页都恰好显示一次提示。暂切换到展开的侧栏布局。

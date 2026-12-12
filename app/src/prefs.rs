@@ -1000,6 +1000,11 @@ fn load_favicon(path: &std::path::Path) -> Option<Arc<gpui::RenderImage>> {
     Some(icon)
 }
 
+/// Loads a cached favicon PNG for `url` if one exists.
+pub fn load_cached_favicon(url: &str) -> Option<Arc<gpui::RenderImage>> {
+    favicon_path(url).and_then(|path| load_favicon(&path))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

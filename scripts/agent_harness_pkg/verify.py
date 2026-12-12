@@ -2666,20 +2666,47 @@ def check_tab_freeze_usability(ctx: VerifyContext) -> None:
                 if post_freeze.get("draft") != "draft-keep":
                     raise CheckFailed(f"expected #draft-box == 'draft-keep' after freeze, got {post_freeze!r}")
 
-                # 2. Warning preserves draft tab: with >= 6 loaded tabs including
-                # background /sleep-interactive containing "draft-keep", Warning
-                # sleeps non-draft excess tabs while keeping the draft tab loaded.
-                current_tabs = int(_active_space_snapshot(app.cli_sock_path)["tab_count"])
-                needed = max(0, 6 - current_tabs)
-                for i in range(needed):
+                # 2. Warning preserves draft tabs: open an open Shadow DOM
+                # draft tab alongside /sleep-interactive ("draft-keep") and push
+                # both outside WARN_PRESSURE_CAP = 3 with 3 newer non-draft tabs.
+                # Warning must sleep non-draft excess tabs while keeping both
+                # draft tabs loaded without reload.
+                shadow_tab = parse_tab_id(
+                    require_ok(
+                        mcp.call_tool("open", {"url": ctx.srv.url("/sleep-shadow-draft"), "new_tab": True})[0],
+                        "open /sleep-shadow-draft",
+                    )
+                )
+                require_ok(
+                    mcp.call_tool("wait", {"tab": shadow_tab, "for": "selector", "value": "#shadow-host", "timeout_ms": 5000})[0],
+                    "wait #shadow-host",
+                )
+                shadow_before = json.loads(
+                    require_ok(
+                        mcp.call_tool(
+                            "eval",
+                            {
+                                "tab": shadow_tab,
+                                "expression": (
+                                    "(() => {"
+                                    " const ta = document.getElementById('shadow-host').shadowRoot.getElementById('shadow-draft-box');"
+                                    " ta.value = 'shadow-draft-keep';"
+                                    " ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));"
+                                    " return JSON.stringify({ draft: ta.value, token: window.__shadowLoadToken });"
+                                    "})()"
+                                ),
+                            },
+                        )[0],
+                        "type shadow-draft-keep",
+                    )
+                )
+                if shadow_before.get("draft") != "shadow-draft-keep" or not shadow_before.get("token"):
+                    raise CheckFailed(f"failed to prepare open shadow DOM draft: {shadow_before!r}")
+
+                for i in range(3):
                     require_ok(
                         mcp.call_tool("open", {"url": ctx.srv.url(f"/basic?fill={i}"), "new_tab": True})[0],
                         f"open fill tab {i}",
-                    )
-                if needed == 0:
-                    require_ok(
-                        mcp.call_tool("open", {"url": ctx.srv.url("/basic?fill=extra"), "new_tab": True})[0],
-                        "open extra tab to background sleep_tab",
                     )
                 require_ok(
                     mcp.call_tool("release", {"keep": "all", "summary": "warning draft check"})[0],
@@ -2700,7 +2727,7 @@ def check_tab_freeze_usability(ctx: VerifyContext) -> None:
                 cli.call("dev_verify_memory_pressure", {"level": "warning"})
                 loaded_after_warning = _poll_until(
                     lambda: _active_loaded(app.cli_sock_path),
-                    lambda n: n <= 4,
+                    lambda n: n <= 5 and n < total_tabs,
                     timeout=70.0,
                     interval=1.0,
                     label="Warning sleeps non-draft excess tabs",
@@ -2734,6 +2761,39 @@ def check_tab_freeze_usability(ctx: VerifyContext) -> None:
                 )
                 if draft_after_warning.get("draft") != "draft-keep" or draft_after_warning.get("count") != "2":
                     raise CheckFailed(f"draft tab was lost or reloaded under Warning: {draft_after_warning!r}")
+
+                require_ok(
+                    mcp.call_tool(
+                        "take_over",
+                        {"space_id": str(user_space_id), "tab_id": shadow_tab, "reason": "verify shadow draft tab survived warning"},
+                    )[0],
+                    "take_over to check shadow draft tab",
+                )
+                shadow_after_warning = json.loads(
+                    require_ok(
+                        mcp.call_tool(
+                            "eval",
+                            {
+                                "tab": shadow_tab,
+                                "expression": (
+                                    "JSON.stringify({"
+                                    "draft: document.getElementById('shadow-host').shadowRoot.getElementById('shadow-draft-box').value, "
+                                    "token: window.__shadowLoadToken"
+                                    "})"
+                                ),
+                            },
+                        )[0],
+                        "eval shadow draft tab after warning",
+                    )
+                )
+                if (
+                    shadow_after_warning.get("draft") != "shadow-draft-keep"
+                    or shadow_after_warning.get("token") != shadow_before.get("token")
+                ):
+                    raise CheckFailed(
+                        f"open shadow DOM draft tab was lost or reloaded under Warning: "
+                        f"before={shadow_before!r} after={shadow_after_warning!r}"
+                    )
 
                 # 3. Explicit wake resets idle clock: suspend background tabs, call
                 # `space wake`, release, and verify woken tabs stay loaded across

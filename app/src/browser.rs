@@ -63,6 +63,7 @@ mod meeting;
 mod move_offer;
 mod notice;
 mod notifications;
+mod ntp;
 mod onboarding;
 mod page_events;
 mod page_requests;
@@ -1169,6 +1170,8 @@ pub struct BrowserWindow {
     space_adblock: HashMap<u64, bool>,
     /// WebMCP tools discovered per tab ID, surfaced as an "Agent-Ready" badge.
     webmcp_tools: HashMap<u64, Vec<String>>,
+    /// Chrome-style New Tab Page state (prefs, realbox input, shortcut modal, drawer).
+    ntp: ntp::NtpState,
 }
 
 impl BrowserWindow {
@@ -1283,6 +1286,7 @@ impl BrowserWindow {
             last_user_space: None,
             space_adblock: HashMap::new(),
             webmcp_tools: HashMap::new(),
+            ntp: ntp::NtpState::new(cx),
         }
     }
 
@@ -5255,47 +5259,33 @@ impl BrowserWindow {
         let filter_query = apply_filter
             .then(|| self.sidebar_filter.trim().to_lowercase())
             .filter(|q| !q.is_empty());
-        let profile = profile_key(self.space().profile.as_deref());
-        let history_entries = crate::history::History::global(cx)
-            .read(cx)
-            .recent(&profile, 10);
-        let archived_entries = crate::archive::recent(8);
-
-        let mut records: Vec<(String, String)> = Vec::new();
-        let mut push_record = |url: String, title: String| {
-            if records.len() >= limit || url.is_empty() {
-                return;
-            }
-            if self.recent_cleared_urls.contains(&url) || !seen_urls.insert(url.clone()) {
-                return;
-            }
-            let display_title = if title.trim().is_empty() {
-                display_host(&url)
-            } else {
-                title
-            };
-            let matches = match &filter_query {
-                Some(query) => {
-                    display_title.to_lowercase().contains(query)
-                        || url.to_lowercase().contains(query)
-                }
-                None => true,
-            };
-            if matches {
-                records.push((url, display_title));
-            }
+        let (archived_entries, history_entries) = if self.is_private() {
+            (Vec::new(), Vec::new())
+        } else {
+            let profile = profile_key(self.space().profile.as_deref());
+            let history = crate::history::History::global(cx)
+                .read(cx)
+                .recent(&profile, 10)
+                .into_iter()
+                .map(|entry| (entry.url, entry.title))
+                .collect();
+            let archived = crate::archive::recent(8)
+                .into_iter()
+                .map(|item| (item.url, item.title))
+                .collect();
+            (archived, history)
         };
 
-        for (url, title) in self.closed.iter().rev() {
-            push_record(url.clone(), title.clone());
-        }
-        for item in archived_entries {
-            push_record(item.url, item.title);
-        }
-        for entry in history_entries {
-            push_record(entry.url, entry.title);
-        }
-        records
+        collect_recent_candidates_from_sources(
+            self.is_private(),
+            &self.closed,
+            archived_entries,
+            history_entries,
+            &mut seen_urls,
+            &self.recent_cleared_urls,
+            filter_query.as_deref(),
+            limit,
+        )
     }
 
     /// Clears the sidebar Recent footer without erasing `Cmd+Shift+T` or full
@@ -5918,191 +5908,6 @@ impl BrowserWindow {
             })
     }
 
-    /// Zero-friction modern home / empty state when no tab is open.
-    fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let profile = profile_key(self.space().profile.as_deref());
-        let mut sites: Vec<(String, String)> = Vec::new();
-        let mut seen = HashSet::new();
-        for entry in crate::history::History::global(cx)
-            .read(cx)
-            .recent(&profile, 16)
-        {
-            if sites.len() >= 8 {
-                break;
-            }
-            let host = display_host(&entry.url);
-            if host.is_empty() || !seen.insert(host.clone()) {
-                continue;
-            }
-            let label = if entry.title.trim().is_empty() {
-                host
-            } else {
-                entry.title
-            };
-            sites.push((entry.url, label));
-        }
-        if sites.is_empty() {
-            for (url, label) in [
-                ("https://github.com", "GitHub"),
-                ("https://docs.rs", "Docs.rs"),
-                ("https://www.rust-lang.org", "Rust"),
-                ("https://news.ycombinator.com", "Hacker News"),
-            ] {
-                sites.push((url.to_string(), label.to_string()));
-            }
-        }
-
-        let action_pill = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .role(Role::Button)
-                .h(px(32.))
-                .px(px(14.))
-                .rounded_full()
-                .bg(rgba(colors().glass))
-                .border_1()
-                .border_color(rgba(colors().stroke))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgba(colors().text_dim))
-                .cursor_pointer()
-                .hover(|style| {
-                    style
-                        .bg(rgba(colors().glass_hover))
-                        .text_color(rgba(colors().text))
-                })
-                .child(label)
-        };
-
-        div()
-            .size_full()
-            .bg(rgba(canvas_bg()))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(20.))
-            .px(px(24.))
-            .child(
-                div()
-                    .text_2xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgba(colors().text))
-                    .child(crate::brand::SHORT_NAME),
-            )
-            .child(
-                div()
-                    .id("home-search-pill")
-                    .role(Role::Button)
-                    .aria_label(t("搜索或输入网址", "Search or enter address"))
-                    .w(px(440.))
-                    .max_w_full()
-                    .h(px(42.))
-                    .px(px(16.))
-                    .rounded_full()
-                    .bg(rgba(colors().glass))
-                    .border_1()
-                    .border_color(rgba(colors().stroke))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(colors().glass_hover)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_command_bar(true, window, cx);
-                    }))
-                    .child(icon("search", rgba(colors().text_faint)))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(colors().text_faint))
-                            .child(t("搜索或输入网址", "Search or enter address")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .child(
-                        action_pill("home-spaces-overview", t("空间概览", "Spaces Overview"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_spaces_overview(window, cx);
-                            })),
-                    )
-                    .child(
-                        action_pill("home-split-view", t("分屏视图", "Split View")).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.set_layout_kind(split::LayoutKind::Columns2, window, cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        action_pill("home-import-data", t("导入数据", "Import Data")).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.open_settings_tab(Some("import"), window, cx);
-                            }),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(480.))
-                    .max_w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .children(sites.into_iter().enumerate().map(|(idx, (url, label))| {
-                        let host = display_host(&url);
-                        let open_url = url.clone();
-                        div()
-                            .id(ElementId::NamedInteger("home-site".into(), idx as u64))
-                            .role(Role::Button)
-                            .w(px(112.))
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(10.))
-                            .bg(rgba(rail_bg()))
-                            .border_1()
-                            .border_color(rgba(colors().stroke))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style
-                                    .bg(rgba(colors().glass_hover))
-                                    .border_color(rgba(ring_active()))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_tab(open_url.clone(), window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgba(colors().text))
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(10.))
-                                    .text_color(rgba(colors().text_faint))
-                                    .child(host),
-                            )
-                    })),
-            )
-    }
-
     /// Whether the active page is a native view, which gpui cannot draw over.
     /// Overlays then sit beside the page instead of on it.
     fn page_is_windowed(&self, cx: &App) -> bool {
@@ -6499,7 +6304,7 @@ impl BrowserWindow {
                 .size_full()
                 .bg(rgba(crate::style::onboarding_ground()))
                 .into_any_element(),
-            (None, None) => self.render_empty_state(cx).into_any_element(),
+            (None, None) => self.render_ntp(window, cx).into_any_element(),
         };
         let find_bar = self
             .find
@@ -7346,4 +7151,101 @@ mod tests {
         assert_eq!(order_folded, vec![4, 6]);
         assert_eq!(order_folded.last().copied(), Some(6));
     }
+
+    #[test]
+    fn private_recent_candidates_excludes_archive_and_history() {
+        let closed = vec![(
+            "https://private-session.test/page".to_string(),
+            "Private Tab".to_string(),
+        )];
+        let archived = vec![(
+            "https://archived.test/item".to_string(),
+            "Archived Item".to_string(),
+        )];
+        let history = vec![(
+            "https://regular-history.test/visit".to_string(),
+            "Regular Visit".to_string(),
+        )];
+
+        let mut private_seen = HashSet::new();
+        let private_results = collect_recent_candidates_from_sources(
+            true,
+            &closed,
+            archived.clone(),
+            history.clone(),
+            &mut private_seen,
+            &BoundedUrlSet::default(),
+            None,
+            10,
+        );
+        assert_eq!(
+            private_results,
+            vec![(
+                "https://private-session.test/page".to_string(),
+                "Private Tab".to_string(),
+            )]
+        );
+
+        let mut normal_seen = HashSet::new();
+        let normal_results = collect_recent_candidates_from_sources(
+            false,
+            &closed,
+            archived,
+            history,
+            &mut normal_seen,
+            &BoundedUrlSet::default(),
+            None,
+            10,
+        );
+        assert_eq!(normal_results.len(), 3);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_recent_candidates_from_sources(
+    is_private: bool,
+    closed: &[(String, String)],
+    archived: Vec<(String, String)>,
+    history: Vec<(String, String)>,
+    seen_urls: &mut HashSet<String>,
+    cleared_urls: &BoundedUrlSet,
+    filter_query: Option<&str>,
+    limit: usize,
+) -> Vec<(String, String)> {
+    let mut records: Vec<(String, String)> = Vec::new();
+    let mut push_record = |url: String, title: String| {
+        if records.len() >= limit || url.is_empty() {
+            return;
+        }
+        if cleared_urls.contains(&url) || !seen_urls.insert(url.clone()) {
+            return;
+        }
+        let display_title = if title.trim().is_empty() {
+            display_host(&url)
+        } else {
+            title
+        };
+        let matches = match filter_query {
+            Some(query) => {
+                display_title.to_lowercase().contains(query) || url.to_lowercase().contains(query)
+            }
+            None => true,
+        };
+        if matches {
+            records.push((url, display_title));
+        }
+    };
+
+    for (url, title) in closed.iter().rev() {
+        push_record(url.clone(), title.clone());
+    }
+    if !is_private {
+        for (url, title) in archived {
+            push_record(url, title);
+        }
+        for (url, title) in history {
+            push_record(url, title);
+        }
+    }
+    records
 }

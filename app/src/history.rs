@@ -10,6 +10,7 @@
 //! (see `browser::profile_key`).
 
 use std::{
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
@@ -119,6 +120,67 @@ fn frecency(entry: &Entry, now: f64) -> f64 {
     let recency = 0.5_f64.powf(age_days / HALF_LIFE_DAYS);
     let use_count = 1. + f64::from(entry.visits) + TYPED_WEIGHT * f64::from(entry.typed);
     use_count.sqrt() * (0.1 + 0.9 * recency)
+}
+
+/// Whether `candidate` is a better representative URL for a host than `current`.
+fn is_better_representative(
+    candidate: &Entry,
+    candidate_score: f64,
+    current: &Entry,
+    current_score: f64,
+) -> bool {
+    match candidate_score.total_cmp(&current_score) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            let cand_key = (
+                !candidate.is_front_page(),
+                candidate.url.contains(['?', '#']),
+                candidate.url.len(),
+                &candidate.url,
+            );
+            let curr_key = (
+                !current.is_front_page(),
+                current.url.contains(['?', '#']),
+                current.url.len(),
+                &current.url,
+            );
+            cand_key < curr_key
+        }
+    }
+}
+
+fn top_sites_at(entries: &[Entry], now: f64, limit: usize) -> Vec<Entry> {
+    if limit == 0 || entries.is_empty() {
+        return Vec::new();
+    }
+    let mut by_host: HashMap<String, (f64, f64, &Entry)> = HashMap::new();
+    for entry in entries {
+        let host = crate::url::display_host(&entry.url).to_ascii_lowercase();
+        if host.is_empty() {
+            continue;
+        }
+        let score = frecency(entry, now);
+        match by_host.get_mut(&host) {
+            Some((total_score, best_score, best_entry)) => {
+                *total_score += score;
+                if is_better_representative(entry, score, best_entry, *best_score) {
+                    *best_score = score;
+                    *best_entry = entry;
+                }
+            }
+            None => {
+                by_host.insert(host, (score, score, entry));
+            }
+        }
+    }
+    let mut ranked: Vec<(f64, &Entry)> = by_host
+        .into_values()
+        .map(|(total, _, entry)| (total, entry))
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.url.cmp(&b.1.url)));
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(_, entry)| entry.clone()).collect()
 }
 
 /// Whether `word` starts somewhere in `text` that a reader would call the
@@ -313,7 +375,33 @@ pub struct History {
 #[derive(Default)]
 struct Copy {
     entries: Vec<Entry>,
+    /// Shared by the sidebar and the new tab page. Indices avoid retaining
+    /// duplicate titles, URLs and their normalized forms in every profile.
+    recent: OnceCell<Vec<usize>>,
     refreshed: Option<Instant>,
+}
+
+impl Copy {
+    fn edit(&mut self) -> &mut Vec<Entry> {
+        self.recent.take();
+        &mut self.entries
+    }
+
+    fn recent_indices(&self, limit: usize) -> Vec<usize> {
+        let mut indices: Vec<_> = (0..self.entries.len()).collect();
+        let newest_first = |&a: &usize, &b: &usize| {
+            self.entries[b]
+                .last_visit
+                .total_cmp(&self.entries[a].last_visit)
+                .then_with(|| a.cmp(&b))
+        };
+        if indices.len() > limit {
+            indices.select_nth_unstable_by(limit, newest_first);
+            indices.truncate(limit);
+        }
+        indices.sort_unstable_by(newest_first);
+        indices
+    }
 }
 
 struct HistoryHandle(Entity<History>);
@@ -340,24 +428,39 @@ impl History {
 
     /// Up to `limit` most recently visited entries for `profile`, newest first.
     pub fn recent(&self, profile: &str, limit: usize) -> Vec<Entry> {
+        const CACHED: usize = 16;
+        let Some(copy) = self.copies.get(profile) else {
+            return Vec::new();
+        };
         if limit == 0 {
             return Vec::new();
         }
-        let mut refs: Vec<&Entry> = self.entries(profile).iter().collect();
-        if refs.is_empty() {
+        let indices = if limit <= CACHED {
+            copy.recent.get_or_init(|| copy.recent_indices(CACHED))
+        } else {
+            &copy.recent_indices(limit)
+        };
+        indices
+            .iter()
+            .take(limit)
+            .map(|&i| copy.entries[i].clone())
+            .collect()
+    }
+
+    /// Up to `limit` most frecent sites for `profile`, aggregated per host.
+    pub fn top_sites(&self, profile: &str, limit: usize) -> Vec<Entry> {
+        let Some(copy) = self.copies.get(profile) else {
+            return Vec::new();
+        };
+        if limit == 0 {
             return Vec::new();
         }
-        if refs.len() > limit {
-            refs.select_nth_unstable_by(limit, |a, b| b.last_visit.total_cmp(&a.last_visit));
-            refs.truncate(limit);
-        }
-        refs.sort_by(|a, b| b.last_visit.total_cmp(&a.last_visit));
-        refs.into_iter().cloned().collect()
+        top_sites_at(&copy.entries, now_ms(), limit)
     }
 
     pub fn add(&mut self, profile: &str, found: Vec<Entry>, cx: &mut Context<Self>) {
         let copy = self.copies.entry(profile.to_string()).or_default();
-        merge(&mut copy.entries, found);
+        merge(copy.edit(), found);
         cx.notify();
     }
 
@@ -371,7 +474,7 @@ impl History {
             .filter(|entry| !known.contains(entry.url.as_str()))
             .collect();
         if !found.is_empty() {
-            merge(&mut copy.entries, found);
+            merge(copy.edit(), found);
             cx.notify();
         }
     }
@@ -396,7 +499,7 @@ impl History {
     /// Forgets a page in a profile: in the copy at once, and in Chromium.
     pub fn forget(&mut self, profile: &str, url: &str, cx: &mut Context<Self>) {
         if let Some(copy) = self.copies.get_mut(profile) {
-            copy.entries.retain(|entry| entry.url != url);
+            copy.edit().retain(|entry| entry.url != url);
         }
         let address = Value::from(url);
         crate::browser::eval_in_core_of(profile, &format!("window.__orbitForget?.({address})"), cx);
@@ -664,10 +767,10 @@ mod tests {
                     entry("https://newest.example/", "Newest", 1, 0, 0.5),
                     entry("https://mid.example/", "Mid", 2, 0, 3.),
                 ],
-                refreshed: None,
+                ..Copy::default()
             },
         );
-        let history = History { copies };
+        let mut history = History { copies };
         let urls: Vec<_> = history
             .recent("default", 2)
             .into_iter()
@@ -676,5 +779,51 @@ mod tests {
         assert_eq!(urls, ["https://newest.example/", "https://mid.example/"]);
         assert!(history.recent("other", 5).is_empty());
         assert!(history.recent("default", 0).is_empty());
+        let copy = history.copies.get_mut("default").unwrap();
+        copy.edit().remove(1);
+        assert_eq!(history.recent("default", 1)[0].title, "Mid");
+        let copy = history.copies.get_mut("default").unwrap();
+        merge(
+            copy.edit(),
+            vec![entry("https://old.example/", "Updated", 5, 1, 0.)],
+        );
+        assert_eq!(history.recent("default", 1)[0].title, "Updated");
+        assert_eq!(history.recent("default", 100).len(), 2);
+    }
+
+    #[test]
+    fn top_sites_deduplicates_hosts_and_ranks_by_frecency() {
+        let now = now_ms();
+        let mut copies = HashMap::new();
+        copies.insert(
+            "default".to_string(),
+            Copy {
+                entries: vec![
+                    // Same host (github.com), different URLs; tied score on two entries -> shorter/front-page wins.
+                    entry(
+                        "https://github.com/rust-lang/rust/issues",
+                        "Issues",
+                        2,
+                        0,
+                        now - 1_000.,
+                    ),
+                    entry("https://www.github.com/", "GitHub", 2, 0, now - 1_000.),
+                    // High visit + typed site should beat a single-visit site.
+                    entry("https://docs.rs/", "Docs.rs", 20, 5, now - 2_000.),
+                    // Low visit, non-typed site.
+                    entry("https://news.ycombinator.com/", "HN", 1, 0, now - 1_000.),
+                ],
+                ..Copy::default()
+            },
+        );
+        let history = History { copies };
+        let top = history.top_sites("default", 10);
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].url, "https://docs.rs/");
+        assert_eq!(top[1].url, "https://www.github.com/");
+        assert_eq!(top[2].url, "https://news.ycombinator.com/");
+        assert_eq!(history.top_sites("default", 2).len(), 2);
+        assert!(history.top_sites("default", 0).is_empty());
+        assert!(history.top_sites("missing", 5).is_empty());
     }
 }

@@ -73,20 +73,31 @@ const ANSWER_PREFIX: &str = "orbit-idle:";
 /// through every frame it can reach: a cross-origin one throws on `document`.
 const HAS_WORK_IN_IT: &str = r#"(() => {
   const playing = m => !m.paused && !m.ended && !m.muted && m.volume > 0;
-  const typed = f => f.type !== 'hidden' && f.value !== f.defaultValue;
+  const typed = f => f.type !== 'hidden'
+    && ((f.type === 'checkbox' || f.type === 'radio')
+      ? f.checked !== f.defaultChecked
+      : f.value !== f.defaultValue);
   const editing = d => {
     if (d.designMode === 'on') return true;
     let el = d.activeElement;
     while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
     return Boolean(el && el.isContentEditable);
   };
+  const rootBusy = (root, shadowDepth) => {
+    if ([...root.querySelectorAll('audio, video')].some(playing)
+      || Boolean(root.pictureInPictureElement)
+      || [...root.querySelectorAll('textarea, input')].some(typed)) return true;
+    if (shadowDepth >= 8) return false;
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot && rootBusy(el.shadowRoot, shadowDepth + 1)) return true;
+    }
+    return false;
+  };
   const busy = (w, depth) => {
     let d;
     try { d = w.document; } catch (_) { return false; }
     if (!d) return false;
-    if ([...d.querySelectorAll('audio, video')].some(playing)
-      || Boolean(d.pictureInPictureElement)
-      || [...d.querySelectorAll('textarea, input')].some(typed)
+    if (rootBusy(d, 0)
       || editing(d)
       || typeof w.onbeforeunload === 'function') return true;
     if (depth >= 5) return false;
@@ -1382,6 +1393,83 @@ mod tests {
         let script = gpui_cef::post_message_script(&script);
         assert!(script.starts_with("console.debug(\"gpui-cef:message:\""));
         assert!(script.contains("\"orbit-idle:\" + (() =>"));
+    }
+
+    #[test]
+    fn has_work_in_it_traverses_open_shadow_dom_and_checks_checked_state() {
+        assert!(HAS_WORK_IN_IT.contains("rootBusy(d, 0)"));
+        assert!(HAS_WORK_IN_IT.contains("el.shadowRoot"));
+        assert!(HAS_WORK_IN_IT.contains("shadowDepth >= 8"));
+        assert!(HAS_WORK_IN_IT.contains("f.checked !== f.defaultChecked"));
+
+        let driver = format!(
+            r#"
+const assert = require('node:assert/strict');
+function makeRoot({{ media = [], pip = null, fields = [], all = [] }} = {{}}) {{
+  return {{
+    pictureInPictureElement: pip,
+    querySelectorAll(sel) {{
+      if (sel === 'audio, video') return media;
+      if (sel === 'textarea, input') return fields;
+      if (sel === '*') return all;
+      return [];
+    }},
+  }};
+}}
+function evalWithDoc(doc) {{
+  globalThis.window = {{ document: doc, frames: [] }};
+  return ({expr});
+}}
+const cleanField = (type = 'text', value = 'a', defaultValue = 'a') => ({{
+  type, value, defaultValue, checked: false, defaultChecked: false,
+}});
+const dirtyField = (type = 'textarea', value = 'draft', defaultValue = '') => ({{
+  type, value, defaultValue, checked: false, defaultChecked: false,
+}});
+const dirtyCheck = (type = 'checkbox') => ({{
+  type, value: 'on', defaultValue: 'on', checked: true, defaultChecked: false,
+}});
+const dirtyRadio = () => dirtyCheck('radio');
+
+// clean open shadow DOM textarea -> false
+assert.equal(evalWithDoc(makeRoot({{
+  all: [{{ shadowRoot: makeRoot({{ fields: [cleanField('textarea', '', '')] }}) }}],
+}})), false);
+// dirty open shadow DOM textarea -> true
+assert.equal(evalWithDoc(makeRoot({{
+  all: [{{ shadowRoot: makeRoot({{ fields: [dirtyField()] }}) }}],
+}})), true);
+// dirty nested open shadow DOM textarea -> true
+assert.equal(evalWithDoc(makeRoot({{
+  all: [{{ shadowRoot: makeRoot({{
+    all: [{{ shadowRoot: makeRoot({{ fields: [dirtyField()] }}) }}],
+  }}) }}],
+}})), true);
+// dirty checkbox & radio in open shadow DOM -> true
+assert.equal(evalWithDoc(makeRoot({{
+  all: [{{ shadowRoot: makeRoot({{ fields: [dirtyCheck()] }}) }}],
+}})), true);
+assert.equal(evalWithDoc(makeRoot({{
+  all: [{{ shadowRoot: makeRoot({{ fields: [dirtyRadio()] }}) }}],
+}})), true);
+// dirty regular DOM textarea -> true
+assert.equal(evalWithDoc(makeRoot({{ fields: [dirtyField()] }})), true);
+"#,
+            expr = HAS_WORK_IN_IT
+        );
+
+        let Ok(output) = std::process::Command::new("node")
+            .args(["-e", &driver])
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "node HAS_WORK_IN_IT test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
