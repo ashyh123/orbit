@@ -91,7 +91,14 @@ pub(crate) struct PreparedAudit {
 }
 
 /// Resolves the active audit log path from the current agent socket path.
+///
+/// Always `None` in unit tests: there the socket path resolves to the real user
+/// profile, so tests that dispatch tool calls (such as the fast router's) would
+/// append to the user's audit log and push into the global recent-activity ring.
 pub(crate) fn log_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     super::socket_path()?
         .parent()
         .map(protocol::audit_log_for_profile)
@@ -693,6 +700,16 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// Serializes tests that touch the process-global `RECENT_ACTIVITY` ring.
+    ///
+    /// `record_entry*` always pushes into the ring, and libtest runs tests on
+    /// parallel threads. Any test that records an entry or reads or clears the
+    /// ring must hold this guard, or it can see another test's entries.
+    fn recent_activity_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static RECENT_ACTIVITY_TESTS: Mutex<()> = Mutex::new(());
+        lock_mutex(&RECENT_ACTIVITY_TESTS)
+    }
+
     struct TempDir {
         path: PathBuf,
     }
@@ -915,8 +932,7 @@ mod tests {
 
     #[test]
     fn recent_activity_filters_by_space_and_clears() {
-        static TEST_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = recent_activity_test_guard();
         clear_recent_activity();
 
         let seq_before = activity_seq();
@@ -995,6 +1011,7 @@ mod tests {
     fn peer_identity_fields_serialize_into_jsonl_cleanly() {
         let dir = TempDir::new("orbit-audit-peer-test");
         let log_path = dir.path.join("agent-audit.jsonl");
+        let _guard = recent_activity_test_guard();
 
         record_entry_with_peer(
             Some(log_path.clone()),
