@@ -17,12 +17,15 @@ use gpui::{
 
 use super::{Hub, MAX_PINNED};
 use crate::{
-    browser::{close_overlay, BrowserWindow, SIDEBAR_PAD_X},
+    browser::{
+        close_overlay, toolbar_popup_top, BrowserWindow, SIDEBAR_PAD_X, TOOLBAR_BUTTON_GAP,
+        TOOLBAR_BUTTON_SIZE, TOOLBAR_RIGHT_INSET,
+    },
     extensions,
     style::*,
 };
 
-const POPOVER_WIDTH: f32 = 280.;
+const POPOVER_WIDTH: f32 = 320.;
 const LIST_MAX_HEIGHT: f32 = 340.;
 const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(220);
 
@@ -161,8 +164,9 @@ impl ExtensionsPopover {
             .flex()
             .items_center()
             .gap(px(4.))
-            .h(px(32.))
-            .px(px(6.))
+            .h(px(36.))
+            .flex_shrink_0()
+            .px(px(8.))
             .rounded(px(8.))
             .hover(|s| s.bg(rgba(colors().glass_hover)))
             .child(
@@ -210,7 +214,7 @@ impl ExtensionsPopover {
                     ))
                     .role(Role::Button)
                     .aria_label(SharedString::from(pin_label))
-                    .size(px(24.))
+                    .size(px(28.))
                     .flex_shrink_0()
                     .rounded(px(6.))
                     .flex()
@@ -241,13 +245,17 @@ impl ExtensionsPopover {
 }
 
 impl Render for ExtensionsPopover {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let top = toolbar_popup_top(
+            crate::settings::current().tab_bar_layout == crate::settings::TabBarLayout::Top,
+        );
         let (pinned, unpinned) = partition_extension_menu_items(&self.items);
         let pinned_count = pinned.len();
         let show_headers = !pinned.is_empty() && !unpinned.is_empty();
 
         let mut list = div()
             .id("extensions-popover-list")
+            .min_h_0()
             .max_h(px(LIST_MAX_HEIGHT))
             .overflow_y_scroll()
             .p(px(6.))
@@ -289,22 +297,24 @@ impl Render for ExtensionsPopover {
             }
         }
 
-        let panel = floating_glass()
+        let panel = menu_surface()
+            .p_0()
             .absolute()
-            .top(px(crate::browser::top_tabs::toolbar_anchor_base_y() + 6.))
-            .right(px(SIDEBAR_PAD_X + 68.))
+            .top(px(top))
+            .right(px(
+                TOOLBAR_RIGHT_INSET + 2. * (TOOLBAR_BUTTON_SIZE + TOOLBAR_BUTTON_GAP)
+            ))
+            .max_h(window.viewport_size().height - px(top + 16.))
             .w(px(POPOVER_WIDTH))
-            .rounded(px(12.))
-            .flex()
-            .flex_col()
+            .rounded(px(16.))
             .overflow_hidden()
-            .text_color(rgba(colors().text))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_shrink_0()
                     .px_3()
                     .py(px(10.))
                     .border_b_1()
@@ -315,22 +325,24 @@ impl Render for ExtensionsPopover {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(crate::i18n::t("扩展程序", "Extensions")),
                     )
-                    .child(div().text_xs().text_color(rgba(colors().text_dim)).child(
-                        SharedString::from(crate::i18n::tf(
-                            || format!("已固定 {pinned_count}/{MAX_PINNED}"),
-                            || format!("{pinned_count}/{MAX_PINNED} pinned"),
-                        )),
-                    )),
+                    .when(!self.items.is_empty(), |row| {
+                        row.child(div().text_xs().text_color(rgba(colors().text_dim)).child(
+                            SharedString::from(crate::i18n::tf(
+                                || format!("已固定 {pinned_count}/{MAX_PINNED}"),
+                                || format!("{pinned_count}/{MAX_PINNED} pinned"),
+                            )),
+                        ))
+                    }),
             )
             .child(list)
-            .child(div().h(px(1.)).bg(rgba(colors().stroke)))
+            .child(div().h(px(1.)).flex_shrink_0().bg(rgba(colors().stroke)))
             .child(
-                div().p(px(6.)).child(
+                div().flex_shrink_0().p(px(6.)).child(
                     div()
                         .id("extensions-popover-manage")
                         .role(Role::Button)
                         .aria_label(crate::i18n::t("管理扩展程序", "Manage Extensions"))
-                        .h(px(30.))
+                        .h(px(36.))
                         .px(px(8.))
                         .rounded(px(8.))
                         .flex()

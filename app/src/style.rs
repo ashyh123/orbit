@@ -416,9 +416,13 @@ pub const TITLEBAR_HEIGHT: f32 = 44.;
 pub const TRAFFIC_LIGHTS_WIDTH: f32 = 76.;
 
 pub fn icon(name: &str, color: impl Into<Hsla>) -> impl IntoElement {
+    sized_icon(name, 16., color)
+}
+
+pub fn sized_icon(name: &str, size: f32, color: impl Into<Hsla>) -> impl IntoElement {
     svg()
         .path(SharedString::from(format!("icons/{name}.svg")))
-        .size(px(16.))
+        .size(px(size))
         .flex_shrink_0()
         .text_color(color)
 }

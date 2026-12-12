@@ -37,7 +37,7 @@ use base64::Engine as _;
 use gpui::{
     div, img, point, prelude::*, px, rgba, size, AnyElement, App, Bounds, Context, DisplayId,
     Entity, FocusHandle, Focusable, FontWeight, Global, Keystroke, MouseButton, Pixels,
-    RenderImage, Role, SharedString, Size, Subscription, Task, Window, WindowBackgroundAppearance,
+    RenderImage, SharedString, Size, Subscription, Task, Window, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
 };
 use gpui_cef::{Webview, WebviewEvent, WebviewOptions};
@@ -3579,27 +3579,7 @@ impl BrowserWindow {
                 cx.defer(move |cx| hub.update(cx, |hub, cx| hub.press(&id, anchor, cx)));
             })
         };
-        div()
-            .id(element_id)
-            .role(Role::Button)
-            .aria_label(name)
-            .relative()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded(px(7.))
-            .bg(rgba(colors().glass))
-            .border_1()
-            .border_color(rgba(colors().stroke))
-            .cursor_pointer()
-            .hover(|style| {
-                style
-                    .bg(rgba(colors().glass_hover))
-                    .border_color(rgba(ring_active()))
-            })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        Self::toolbar_button(element_id, name, false)
             .on_mouse_down(MouseButton::Right, {
                 let hub = hub_entity.clone();
                 move |_, _, cx| {
@@ -3614,7 +3594,7 @@ impl BrowserWindow {
 
     /// Top-right toolbar extensions cluster: directly shows pinned extensions
     /// (or automatically up to 5 installed extensions when none are pinned),
-    /// paired with an always-visible puzzle button that opens Manage Extensions.
+    /// paired with a puzzle button for the extension list (right-click to manage).
     pub(super) fn render_extensions_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.is_private() || self.is_agent() {
             return div().id("extensions-button");
@@ -3658,49 +3638,31 @@ impl BrowserWindow {
             }
         }
         let open = self.is_extensions_popover_open();
-        let puzzle_button = div()
-            .id("extensions-stand-in")
-            .role(Role::Button)
-            .aria_label(crate::i18n::t("扩展程序", "Extensions"))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded_full()
-            .bg(rgba(if open {
-                pill_active_bg()
-            } else {
-                colors().glass
-            }))
-            .border_1()
-            .border_color(rgba(if open { ring_active() } else { colors().stroke }))
-            .cursor_pointer()
-            .hover(|style| {
-                style
-                    .bg(rgba(colors().glass_hover))
-                    .border_color(rgba(ring_active()))
-            })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.manage_extensions(cx);
-                }),
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
+        let puzzle_button = Self::toolbar_button(
+            "extensions-stand-in",
+            crate::i18n::t("扩展程序", "Extensions"),
+            open,
+        )
+        .aria_expanded(open)
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                this.toggle_extensions_popover(window, cx);
-            }))
-            .child(icon("puzzle", rgba(colors().text_dim)));
+                this.manage_extensions(cx);
+            }),
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.toggle_extensions_popover(window, cx);
+        }))
+        .child(sized_icon("puzzle", 21., rgba(colors().text_dim)));
 
         div()
             .id("extensions-button")
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap(px(4.))
+            .gap(px(super::TOOLBAR_BUTTON_GAP))
             .on_click(|_, _, cx| cx.stop_propagation())
             .children(buttons)
             .child(puzzle_button)

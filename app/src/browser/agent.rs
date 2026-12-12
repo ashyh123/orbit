@@ -566,6 +566,25 @@ pub struct DeliverOptions {
     pub present: DeliverPresent,
 }
 
+/// Each attached Agent occupies one cell. Waiting spaces come first, as in
+/// the overview, so one request never masks other work.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ToolbarAgentIndicator {
+    pub count: usize,
+    pub waiting: usize,
+}
+
+fn summarize_toolbar_agent_indicator(
+    controlled: impl IntoIterator<Item = bool>,
+) -> ToolbarAgentIndicator {
+    let mut indicator = ToolbarAgentIndicator::default();
+    for waiting in controlled {
+        indicator.count += 1;
+        indicator.waiting += usize::from(waiting);
+    }
+    indicator
+}
+
 impl BrowserWindow {
     /// Whether this is a dedicated agent window (not a borrowed human window).
     pub(crate) fn is_agent(&self) -> bool {
@@ -784,27 +803,15 @@ impl BrowserWindow {
         self.active_space_agent().is_some()
     }
 
-    /// Subtle aurora (or amber if any controlled space needs user attention)
-    /// indicator color for the top toolbar's Spaces Overview button.
-    pub(super) fn toolbar_agent_indicator(&self) -> Option<u32> {
-        let mut any = false;
-        let mut needs_attention = false;
-        for space in &self.spaces {
-            if let Some(control) = space.control.as_ref() {
-                any = true;
-                if control.needs_attention() {
-                    needs_attention = true;
-                }
-            }
-        }
-        if !any {
-            return None;
-        }
-        Some(if needs_attention {
-            AGENT_WAIT
-        } else {
-            AGENT_AURORA_A
-        })
+    /// Recomputed on Space changes, including background handoffs and approvals.
+    pub(super) fn toolbar_agent_indicator(&self) -> ToolbarAgentIndicator {
+        summarize_toolbar_agent_indicator(
+            self.spaces
+                .iter()
+                .filter_map(|s| s.control.as_ref())
+                .filter(|c| c.mark.state != AgentState::Finished)
+                .map(SpaceControl::needs_attention),
+        )
     }
 
     /// Whether a space with `space_id` exists in this window and is currently
@@ -3938,13 +3945,38 @@ mod tests {
             allowed_domains: None,
         };
         assert!(!control.needs_attention());
+        control.mark.set_state(AgentState::TakenOver);
+        assert!(
+            !control.needs_attention(),
+            "manual pause must not signal a request"
+        );
+        control.mark.set_state(AgentState::Working);
 
         control.mark.pending_approval =
             Some(PendingApproval::new("Click Submit", "Confirm action", tx));
         assert!(control.needs_attention());
 
         control.mark.pending_approval = None;
+        assert!(!control.needs_attention());
         control.mark.needs_user = true;
         assert!(control.needs_attention());
+        control.mark.needs_user = false;
+        assert!(!control.needs_attention());
+    }
+
+    #[test]
+    fn toolbar_counts_every_request_without_double_counting_agents() {
+        for (agents, count, waiting) in [
+            (vec![], 0, 0),
+            (vec![false], 1, 0),
+            (vec![true], 1, 1),
+            (vec![false, true, false, true], 4, 2),
+            (vec![true; 10], 10, 10),
+        ] {
+            assert_eq!(
+                summarize_toolbar_agent_indicator(agents),
+                ToolbarAgentIndicator { count, waiting }
+            );
+        }
     }
 }

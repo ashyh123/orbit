@@ -57,6 +57,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "device-tv-filled",
     "dots",
     "download",
+    "ellipsis",
     "external-link",
     "eye-off",
     "flask",
@@ -71,6 +72,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "hourglass",
     "key",
     "layout-columns",
+    "layout-grid",
     "layout-sidebar-left-collapse",
     "layout-sidebar-left-expand",
     "loader",
@@ -108,6 +110,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "screen-share",
     "search",
     "settings",
+    "shield",
     "shopping-cart",
     "shopping-cart-filled",
     "star",
@@ -118,8 +121,10 @@ const ICONS: &[(&str, &[u8])] = icons![
     "video-off",
     "volume",
     "volume-3",
+    "window",
     "world",
     "x",
+    "zoom-in",
 ];
 
 /// Where space icons someone uploaded are kept, under the profile. They are
