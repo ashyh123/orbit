@@ -757,9 +757,9 @@ impl Shared {
         }
     }
 
-    pub(crate) fn set_corner_radius(&self, radius: f32) {
+    pub(crate) fn set_rounded_corners(&self, radius: f32, bottom_only: bool) {
         if let Some(view) = self.native_view.get() {
-            view.set_corner_radius(radius);
+            view.set_rounded_corners(radius, bottom_only);
         }
     }
 

@@ -404,6 +404,31 @@ mod macos {
         hole_blocker: *mut AnyObject,
     }
 
+    const CORNERS_ALL: usize = 0b1111;
+    const CORNERS_BOTTOM: usize = 0b0011;
+
+    /// Applies corner radius, bottom-only mask, and continuous macOS squircle curve
+    /// when supported on a non-flipped `NSView` backing layer.
+    unsafe fn apply_layer_corners(layer: &AnyObject, radius: f32, bottom_only: bool) {
+        let _: () = msg_send![layer, setCornerRadius: radius as f64];
+        let mask = if bottom_only {
+            CORNERS_BOTTOM
+        } else {
+            CORNERS_ALL
+        };
+        let _: () = msg_send![layer, setMaskedCorners: mask];
+        let has_curve: Bool = msg_send![layer, respondsToSelector: objc2::sel!(setCornerCurve:)];
+        if has_curve.as_bool() {
+            if let Some(cls) = AnyClass::get(c"NSString") {
+                let continuous: *mut AnyObject =
+                    msg_send![cls, stringWithUTF8String: c"continuous".as_ptr()];
+                if !continuous.is_null() {
+                    let _: () = msg_send![layer, setCornerCurve: continuous];
+                }
+            }
+        }
+    }
+
     impl NativeView {
         /// Moves CEF's view into a new clip view, rounded to `corner_radius`, in
         /// its place in gpui's view.
@@ -425,7 +450,7 @@ mod macos {
                 let _: () = msg_send![clip_ref, setWantsLayer: Bool::YES];
                 let layer: *mut AnyObject = msg_send![clip_ref, layer];
                 if let Some(layer) = layer.as_ref() {
-                    let _: () = msg_send![layer, setCornerRadius: corner_radius as f64];
+                    apply_layer_corners(layer, corner_radius, false);
                     let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
                 }
                 let _: () = msg_send![clip_ref, setAutoresizingMask: STRETCH_WITH_SUPERVIEW];
@@ -519,13 +544,13 @@ mod macos {
             self.track_mouse_for_gpui();
         }
 
-        pub(crate) fn set_corner_radius(&self, radius: f32) {
+        pub(crate) fn set_rounded_corners(&self, radius: f32, bottom_only: bool) {
             // SAFETY: as above. The clip's layer backs a view, so changing it does
             // not set off an implicit animation.
             unsafe {
                 let layer: *mut AnyObject = msg_send![self.clip(), layer];
                 if let Some(layer) = layer.as_ref() {
-                    let _: () = msg_send![layer, setCornerRadius: radius as f64];
+                    apply_layer_corners(layer, radius, bottom_only);
                 }
             }
         }
@@ -1100,7 +1125,7 @@ mod stub {
 
         pub(crate) fn move_to(&mut self, _host: *mut c_void) {}
 
-        pub(crate) fn set_corner_radius(&self, _radius: f32) {}
+        pub(crate) fn set_rounded_corners(&self, _radius: f32, _bottom_only: bool) {}
 
         pub(crate) fn set_frame(
             &self,

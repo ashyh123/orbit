@@ -821,6 +821,7 @@ pub struct Webview {
     browser: Option<Browser>,
     focus_handle: gpui::FocusHandle,
     corner_radius: Pixels,
+    bottom_corners_only: bool,
     /// Printable keys reach GPUI before AppKit asks the input client what text
     /// they produce. Hold one until `insertText` or `setMarkedText` decides
     /// whether this is ordinary text or IME composition.
@@ -1173,6 +1174,7 @@ impl Webview {
             browser,
             focus_handle,
             corner_radius: px(corner_radius),
+            bottom_corners_only: false,
             pending_printable_key: None,
             _pump: pump,
             media,
@@ -1935,12 +1937,23 @@ impl Webview {
         self.corner_radius
     }
 
+    pub fn bottom_corners_only(&self) -> bool {
+        self.bottom_corners_only
+    }
+
     /// Rounds the page's corners. Windowed pages round their native view;
     /// off-screen ones are drawn rounded.
     pub fn set_corner_radius(&mut self, radius: Pixels) {
-        if self.corner_radius != radius {
+        self.set_rounded_corners(radius, self.bottom_corners_only);
+    }
+
+    /// Rounds either all four corners or only the bottom two corners of the page.
+    pub fn set_rounded_corners(&mut self, radius: Pixels, bottom_only: bool) {
+        if self.corner_radius != radius || self.bottom_corners_only != bottom_only {
             self.corner_radius = radius;
-            self.shared.set_corner_radius(f32::from(radius));
+            self.bottom_corners_only = bottom_only;
+            self.shared
+                .set_rounded_corners(f32::from(radius), bottom_only);
         }
     }
 
@@ -2133,7 +2146,13 @@ impl Render for Webview {
             .when(!self.shared.is_windowed(), |this| {
                 this.bg(gpui::rgb(self.shared.backdrop()))
             })
-            .rounded(self.corner_radius)
+            .when(self.bottom_corners_only, |this| {
+                this.rounded_bl(self.corner_radius)
+                    .rounded_br(self.corner_radius)
+            })
+            .when(!self.bottom_corners_only, |this| {
+                this.rounded(self.corner_radius)
+            })
             .on_mouse_move(
                 cx.listener(|this, event: &MouseMoveEvent, _, _| this.send_mouse_move(event)),
             )
@@ -2169,6 +2188,7 @@ impl Render for Webview {
                 webview: cx.entity(),
                 focus_handle: self.focus_handle.clone(),
                 corner_radius: self.corner_radius,
+                bottom_corners_only: self.bottom_corners_only,
             })
     }
 }
@@ -2183,6 +2203,7 @@ struct WebviewSurface {
     webview: gpui::Entity<Webview>,
     focus_handle: gpui::FocusHandle,
     corner_radius: Pixels,
+    bottom_corners_only: bool,
 }
 
 impl WebviewSurface {
@@ -2209,6 +2230,7 @@ impl WebviewSurface {
         frame_element(
             frame,
             self.corner_radius,
+            self.bottom_corners_only,
             (!fits).then_some((width, height)),
         )
     }
@@ -2228,7 +2250,7 @@ impl WebviewSurface {
                     .top(rect.origin.y)
                     .w(rect.size.width)
                     .h(rect.size.height)
-                    .child(frame_element(frame, px(0.), None))
+                    .child(frame_element(frame, px(0.), false, None))
                     .into_any_element()
             })
         });
@@ -2249,19 +2271,27 @@ impl WebviewSurface {
 fn frame_element(
     frame: &Frame,
     corner_radius: Pixels,
+    bottom_corners_only: bool,
     pinned: Option<(Pixels, Pixels)>,
 ) -> AnyElement {
     fn style<E: gpui::Styled + IntoElement>(
         el: E,
         corner_radius: Pixels,
+        bottom_corners_only: bool,
         pinned: Option<(Pixels, Pixels)>,
     ) -> AnyElement {
         match pinned {
+            Some((w, h)) if bottom_corners_only => el.w(w).h(h).flex_shrink_0().into_any_element(),
             Some((w, h)) => el
                 .w(w)
                 .h(h)
                 .flex_shrink_0()
                 .rounded_tl(corner_radius)
+                .into_any_element(),
+            None if bottom_corners_only => el
+                .size_full()
+                .rounded_bl(corner_radius)
+                .rounded_br(corner_radius)
                 .into_any_element(),
             None => el.size_full().rounded(corner_radius).into_any_element(),
         }
@@ -2271,11 +2301,13 @@ fn frame_element(
         Frame::Accelerated(buffer) => style(
             surface(buffer.clone()).object_fit(ObjectFit::Fill),
             corner_radius,
+            bottom_corners_only,
             pinned,
         ),
         Frame::Cpu(image) => style(
             gpui::img(ImageSource::Render(image.clone())).object_fit(ObjectFit::Fill),
             corner_radius,
+            bottom_corners_only,
             pinned,
         ),
     }

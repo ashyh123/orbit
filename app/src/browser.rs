@@ -485,11 +485,56 @@ fn nudge(along: f32) -> f32 {
 const SIDEBAR_PAD_X: f32 = 10.;
 /// GPUI-owned divider strip between the docked sidebar and the page webview so
 /// native CEF views never swallow pointer hover/drag on the sidebar border.
-const SIDEBAR_DIVIDER_GAP: f32 = 3.;
+const SIDEBAR_DIVIDER_GAP: f32 = 6.;
+/// Outer margin around the inset main browser island.
+const MAIN_ISLAND_INSET: f32 = 6.;
+/// Corner radius of the inset main browser island.
+const MAIN_ISLAND_RADIUS: f32 = 14.;
+/// Horizontal padding inside the top toolbar of the main island so controls
+/// stay clear of the `MAIN_ISLAND_RADIUS` corner arcs.
+const MAIN_ISLAND_TOOLBAR_PAD_X: f32 = 12.;
+/// Corner radius of split panes inside the inset main island (`MAIN_ISLAND_RADIUS - PAGE_GAP`).
+pub(in crate::browser) const SPLIT_PANE_RADIUS: f32 = 8.;
 /// How far inside the sidebar's right padding the resize hit zone extends.
 const SIDEBAR_RESIZE_INSIDE: f32 = 7.;
 /// Space between split panes.
 const PAGE_GAP: f32 = 6.;
+
+/// Left offset of the right-hand main area (either the inset island or the
+/// flush edge in agent/onboarding/fullscreen modes).
+fn main_island_left(sidebar_width: f32, docked: f32, inset_island: bool) -> f32 {
+    let collapsed_left = if inset_island { MAIN_ISLAND_INSET } else { 0. };
+    collapsed_left + ((sidebar_width + SIDEBAR_DIVIDER_GAP) - collapsed_left) * docked
+}
+
+/// Desired macOS traffic light origin for the current sidebar/island state.
+fn effective_traffic_lights_origin(
+    inset_island: bool,
+    show_sidebar: bool,
+    fullscreen: bool,
+) -> (f32, f32) {
+    if inset_island && !show_sidebar && !fullscreen {
+        (
+            TRAFFIC_LIGHTS_ORIGIN.0 + MAIN_ISLAND_INSET,
+            TRAFFIC_LIGHTS_ORIGIN.1 + MAIN_ISLAND_INSET,
+        )
+    } else {
+        TRAFFIC_LIGHTS_ORIGIN
+    }
+}
+
+/// Returns `(corner_radius, bottom_corners_only)` for the active webview.
+fn webview_corner_spec(inset_island: bool, is_agent: bool, is_split: bool) -> (f32, bool) {
+    if is_agent {
+        (PAGE_RADIUS, false)
+    } else if inset_island && is_split {
+        (SPLIT_PANE_RADIUS, false)
+    } else if inset_island {
+        (MAIN_ISLAND_RADIUS - 1., true)
+    } else {
+        (0., false)
+    }
+}
 
 /// Horizontal hit span `(left, width)` for the sidebar resize handle.
 ///
@@ -981,6 +1026,8 @@ pub struct BrowserWindow {
     /// is too small to also give the page `PAGE_MIN_WIDTH`. Set each render.
     visible_sidebar_width: f32,
     traffic_lights_hidden: bool,
+    /// Last applied macOS traffic light origin `(x, y)`.
+    traffic_lights_origin: (f32, f32),
     /// How far the traffic lights are drawn off their place, riding with
     /// the sidebar, and how solid.
     traffic_lights_at: (f32, f32),
@@ -1158,6 +1205,7 @@ impl BrowserWindow {
             extension_panel_collapsed: false,
             dragging_tab: None,
             traffic_lights_hidden: false,
+            traffic_lights_origin: TRAFFIC_LIGHTS_ORIGIN,
             traffic_lights_at: (0., 1.),
             sidebar_slide: None,
             dock_slide: None,
@@ -3095,8 +3143,8 @@ impl BrowserWindow {
     /// its minimum width.
     fn sidebar_max_width(window: &Window) -> f32 {
         let window_width = f32::from(window.viewport_size().width);
-        // The page keeps a 10px margin from the window's right edge.
-        (window_width - PAGE_MIN_WIDTH - SIDEBAR_DIVIDER_GAP - 10.)
+        // The page keeps `MAIN_ISLAND_INSET` margin from the window's right edge.
+        (window_width - PAGE_MIN_WIDTH - SIDEBAR_DIVIDER_GAP - MAIN_ISLAND_INSET)
             .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
     }
 
@@ -3159,7 +3207,7 @@ impl BrowserWindow {
         let (left, width) =
             sidebar_resize_hit_span(card_left, self.visible_sidebar_width, floating);
         let dragging = self.sidebar_drag.is_some();
-        let line_width = if dragging { 2. } else { 1. };
+        let pill_left = SIDEBAR_RESIZE_INSIDE + (SIDEBAR_DIVIDER_GAP - 3.) / 2.;
         div()
             .id("sidebar-resize")
             .group("sidebar-resize-handle")
@@ -3191,19 +3239,22 @@ impl BrowserWindow {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .when(!floating, |line| line.left(px(SIDEBAR_RESIZE_INSIDE)))
-                    .when(floating, |line| line.right_0())
-                    .w(px(line_width))
-                    .bg(rgba(if dragging {
-                        ring_active()
-                    } else if floating {
-                        0
-                    } else {
-                        colors().stroke
-                    }))
-                    .group_hover("sidebar-resize-handle", |line| {
-                        line.w(px(2.)).bg(rgba(ring_active()))
-                    }),
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .absolute()
+                            .when(!floating, |pill| pill.left(px(pill_left)))
+                            .when(floating, |pill| pill.right(px(2.)))
+                            .w(px(3.))
+                            .h(px(36.))
+                            .rounded_full()
+                            .bg(rgba(ring_active()))
+                            .opacity(if dragging { 1. } else { 0. })
+                            .group_hover("sidebar-resize-handle", |pill| pill.opacity(1.)),
+                    ),
             )
     }
 
@@ -4312,14 +4363,18 @@ impl BrowserWindow {
             .items_center()
             .w_full()
             .h(px(TITLEBAR_HEIGHT))
-            .px(px(SIDEBAR_PAD_X))
+            .px(px(MAIN_ISLAND_TOOLBAR_PAD_X))
             .when(show_collapsed_toggle, |bar| {
-                bar.pl(px(sidebar_toggle_left(fullscreen)))
+                bar.pl(px(if fullscreen {
+                    MAIN_ISLAND_TOOLBAR_PAD_X
+                } else {
+                    TRAFFIC_LIGHTS_WIDTH
+                }))
             })
             .gap(px(8.))
             .bg(rgba(canvas_bg()))
             .border_b_1()
-            .border_color(rgba(colors().stroke))
+            .border_color(rgba(main_island_border()))
             .on_mouse_down(MouseButton::Left, window_drag_handle)
             .when(show_collapsed_toggle, |bar| {
                 bar.child(self.render_sidebar_toggle("toolbar-sidebar-toggle", cx))
@@ -5045,8 +5100,6 @@ impl BrowserWindow {
             .w(px(self.visible_sidebar_width))
             .h_full()
             .bg(rgba(rail_bg()))
-            .border_r_1()
-            .border_color(rgba(colors().stroke))
             .pl(px(SIDEBAR_PAD_X))
             .pr(px(SIDEBAR_PAD_X))
             .pb(px(10.))
@@ -5686,6 +5739,8 @@ impl BrowserWindow {
         &self,
         webview: Entity<Webview>,
         radius: f32,
+        bottom_only: bool,
+        suppress_shadow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         // The loading sweep is drawn over the page, so a windowed page (a
@@ -5700,11 +5755,16 @@ impl BrowserWindow {
             .size_full()
             .flex()
             .flex_col()
-            .rounded(px(radius))
+            .when(bottom_only, |page| {
+                page.rounded_bl(px(radius)).rounded_br(px(radius))
+            })
+            .when(!bottom_only, |page| page.rounded(px(radius)))
             .overflow_hidden()
             // Not a card when it is all of the window, as on a first run:
             // its shadow would fall on the strip above it.
-            .when(!self.onboarding, |page| page.shadow(page_card_shadow()))
+            .when(!self.onboarding && !suppress_shadow, |page| {
+                page.shadow(page_card_shadow())
+            })
             .child(
                 div()
                     .relative()
@@ -6140,7 +6200,13 @@ impl BrowserWindow {
                 } else {
                     shown
                 })
-                .when(floating, |card| card.shadow(floating_card_shadow()))
+                .when(floating, |card| {
+                    card.rounded_r(px(FLOATING_SIDEBAR_RADIUS))
+                        .border_r_1()
+                        .border_color(rgba(colors().stroke))
+                        .bg(rgba(rail_bg()))
+                        .shadow(floating_card_shadow())
+                })
                 // Its own background, in the space's color: a windowed page
                 // has a hole cut where the card is, and an off-screen one is
                 // drawn under the card and needs covering.
@@ -6158,7 +6224,7 @@ impl BrowserWindow {
                         &self.space().theme,
                         window.viewport_size(),
                         card_bounds,
-                        0.,
+                        FLOATING_SIDEBAR_RADIUS,
                     ))
                 })
                 .child(self.render_sidebar(
@@ -6170,8 +6236,13 @@ impl BrowserWindow {
                     cx,
                 ))
         });
-        let page_left = (sidebar_width + SIDEBAR_DIVIDER_GAP) * docked;
-        let overlay = floating.then_some((card, px(0.), FLOATING_SIDEBAR_PAGE_OPACITY));
+        let inset_island = chrome.show_toolbar;
+        let page_left = main_island_left(sidebar_width, docked, inset_island);
+        let overlay = floating.then_some((
+            card,
+            px(FLOATING_SIDEBAR_RADIUS),
+            FLOATING_SIDEBAR_PAGE_OPACITY,
+        ));
         if sliding {
             log::debug!(target: "input", "slide: out {shown:.2}, docked {docked:.2}, floating {floating}, windowed {windowed}");
         }
@@ -6180,25 +6251,31 @@ impl BrowserWindow {
         // fullscreen (where AppKit hosts them in its auto-hiding titlebar).
         // Hide them during frameless onboarding and non-native page fullscreen.
         let hide_traffic_lights = chrome.hide_traffic_lights;
-        if hide_traffic_lights != self.traffic_lights_hidden {
+        let hide_changed = hide_traffic_lights != self.traffic_lights_hidden;
+        if hide_changed {
             self.traffic_lights_hidden = hide_traffic_lights;
             crate::window_chrome::set_traffic_lights_hidden(window, hide_traffic_lights);
-            // Shown again, AppKit puts them back where it keeps them by
-            // default, so put them back where they belong.
+        }
+        let desired_lights_origin =
+            effective_traffic_lights_origin(inset_island, self.show_sidebar, fullscreen);
+        if !hide_traffic_lights
+            && (hide_changed || self.traffic_lights_origin != desired_lights_origin)
+        {
+            self.traffic_lights_origin = desired_lights_origin;
             #[cfg(target_os = "macos")]
-            if !hide_traffic_lights {
-                let (x, y) = TRAFFIC_LIGHTS_ORIGIN;
-                window.set_traffic_light_position(point(px(x), px(y)));
-            }
+            window.set_traffic_light_position(point(
+                px(desired_lights_origin.0),
+                px(desired_lights_origin.1),
+            ));
         }
         let lights = (0., 1.);
         if !hide_traffic_lights && self.traffic_lights_at != lights {
             self.traffic_lights_at = lights;
             crate::window_chrome::place_traffic_lights(window, lights.0, lights.1);
         }
-        // Flush page area under the top toolbar; only agent windows keep a card
-        // margin and corner radius.
-        let page_radius = if self.is_agent() { PAGE_RADIUS } else { 0. };
+        let is_split = self.active_pane_count() >= 2;
+        let (page_radius, bottom_corners_only) =
+            webview_corner_spec(inset_island, self.is_agent(), is_split);
         // The side of the page a dragged tab would take lights up, and the
         // cards wait under the page meanwhile: a hole of theirs across its
         // edge would cut into it.
@@ -6269,14 +6346,22 @@ impl BrowserWindow {
             (None, Some(webview)) => {
                 webview.read(cx).set_overlay(overlay);
                 webview.read(cx).set_overlay_spots(spots.clone());
-                if webview.read(cx).corner_radius() != px(page_radius) {
+                if webview.read(cx).corner_radius() != px(page_radius)
+                    || webview.read(cx).bottom_corners_only() != bottom_corners_only
+                {
                     webview.update(cx, |webview, cx| {
-                        webview.set_corner_radius(px(page_radius));
+                        webview.set_rounded_corners(px(page_radius), bottom_corners_only);
                         cx.notify();
                     });
                 }
                 let page = self
-                    .render_page(webview, page_radius, cx)
+                    .render_page(
+                        webview,
+                        page_radius,
+                        bottom_corners_only,
+                        inset_island && !is_split,
+                        cx,
+                    )
                     .into_any_element();
                 self.render_split(page, page_radius, overlay, spots, window, cx)
             }
@@ -6555,7 +6640,52 @@ impl BrowserWindow {
                 .child(self.render_spaces_overview(window, cx))
             })
             .when(!self.spaces_overview, |root| {
-                root.child(
+                let page_container = div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(page)
+                    .children(find_overlay)
+                    .children(toast)
+                    .children(self.render_notices(notices, &notice_holes, window))
+                    .into_any_element();
+                let main_area = if inset_island {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .relative()
+                        .pl(px(page_left))
+                        .pt(px(MAIN_ISLAND_INSET))
+                        .pr(px(MAIN_ISLAND_INSET))
+                        .pb(px(MAIN_ISLAND_INSET))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .rounded(px(MAIN_ISLAND_RADIUS))
+                                .overflow_hidden()
+                                .bg(rgba(canvas_bg()))
+                                .border_1()
+                                .border_color(rgba(main_island_border()))
+                                .shadow(main_island_shadow())
+                                .child(self.render_top_toolbar(fullscreen, cx))
+                                .children(find_strip)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .when(is_split, |area| area.p(px(PAGE_GAP)))
+                                        .child(page_container),
+                                ),
+                        )
+                } else {
                     div()
                         .flex()
                         .flex_col()
@@ -6580,10 +6710,6 @@ impl BrowserWindow {
                                     .on_mouse_down(MouseButton::Left, window_drag_handle),
                             )
                         })
-                        // Full-width 44px top toolbar above the page area.
-                        .when(chrome.show_toolbar, |area| {
-                            area.child(self.render_top_toolbar(fullscreen, cx))
-                        })
                         // Minimal draggable titlebar for dedicated agent windows only.
                         .children(self.render_agent_titlebar(cx))
                         .children(find_strip)
@@ -6592,26 +6718,10 @@ impl BrowserWindow {
                                 .flex()
                                 .flex_1()
                                 .min_h_0()
-                                .child(
-                                    self.render_agent_page_frame(
-                                        div()
-                                            .relative()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h_full()
-                                            .child(page)
-                                            .children(find_overlay)
-                                            .children(toast)
-                                            .children(self.render_notices(
-                                                notices,
-                                                &notice_holes,
-                                                window,
-                                            ))
-                                            .into_any_element(),
-                                    ),
-                                ),
-                        ),
-                )
+                                .child(self.render_agent_page_frame(page_container)),
+                        )
+                };
+                root.child(main_area)
                 .children(self.render_extension_panel(window, cx))
                 // After the page, so it is on top of it while floating.
                 .children(sidebar)
@@ -6840,6 +6950,43 @@ mod tests {
             sidebar_toggle_left(false)
         );
         assert_eq!(SIDEBAR_PAD_X, sidebar_toggle_left(true));
+    }
+
+    #[test]
+    fn inset_island_layout_and_corners() {
+        assert_eq!(main_island_left(216., 0., true), MAIN_ISLAND_INSET);
+        assert_eq!(main_island_left(216., 1., true), 216. + SIDEBAR_DIVIDER_GAP);
+        assert_eq!(main_island_left(216., 0., false), 0.);
+
+        assert_eq!(
+            effective_traffic_lights_origin(true, false, false),
+            (
+                TRAFFIC_LIGHTS_ORIGIN.0 + MAIN_ISLAND_INSET,
+                TRAFFIC_LIGHTS_ORIGIN.1 + MAIN_ISLAND_INSET
+            )
+        );
+        assert_eq!(
+            effective_traffic_lights_origin(true, true, false),
+            TRAFFIC_LIGHTS_ORIGIN
+        );
+        assert_eq!(
+            effective_traffic_lights_origin(true, false, true),
+            TRAFFIC_LIGHTS_ORIGIN
+        );
+
+        assert_eq!(
+            webview_corner_spec(true, false, false),
+            (MAIN_ISLAND_RADIUS - 1., true)
+        );
+        assert_eq!(
+            webview_corner_spec(true, false, true),
+            (SPLIT_PANE_RADIUS, false)
+        );
+        assert_eq!(
+            webview_corner_spec(false, true, false),
+            (PAGE_RADIUS, false)
+        );
+        assert_eq!(webview_corner_spec(false, false, false), (0., false));
     }
 
     #[test]
