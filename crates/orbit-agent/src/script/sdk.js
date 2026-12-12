@@ -905,7 +905,9 @@
         }
       }
       const mode = callOpts.mode ? { mode: callOpts.mode } : {};
+      const stopOnError = callOpts.stop_on_error !== false;
       const steps = [];
+      const stepMeta = [];
       const comboboxOps = [];
       const filled = [];
       // Fields already showing first, then each hidden panel's fields after a
@@ -921,9 +923,13 @@
       };
       const ordered = entries.map((e, i) => [e, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([e]) => e);
       let shown = null;
+      const pushStep = (step, meta) => {
+        steps.push(step);
+        stepMeta.push(meta);
+      };
       const reveal = (r) => {
         if (r && r !== shown) {
-          steps.push({ tool: "click", args: { tab: this.id, locator: r, ...mode } });
+          pushStep({ tool: "click", args: { tab: this.id, locator: r, ...mode } }, { key: null, isReveal: true });
           shown = r;
         }
       };
@@ -935,25 +941,67 @@
             comboboxOps.push({ key, val: Array.isArray(val) ? val[0] : val, hit });
             continue;
           }
-          filled.push(key);
-          if (hit.kind === "skip") continue;
+          if (hit.kind === "skip") {
+            filled.push(key);
+            continue;
+          }
           reveal(hit.reveal);
           const target = { locator: hit.locator };
           if (hit.kind === "select") {
-            steps.push({ tool: "select", args: { tab: this.id, ...target, values: (Array.isArray(val) ? val : [val]).map(String) } });
+            pushStep({ tool: "select", args: { tab: this.id, ...target, values: (Array.isArray(val) ? val : [val]).map(String) } }, { key, isReveal: false });
           } else if (hit.kind === "click") {
-            steps.push({ tool: "click", args: { tab: this.id, ...target, ...mode } });
+            pushStep({ tool: "click", args: { tab: this.id, ...target, ...mode } }, { key, isReveal: false });
           } else {
-            steps.push({ tool: "type", args: { tab: this.id, ...target, text: String(val), clear: true, ...mode } });
+            pushStep({ tool: "type", args: { tab: this.id, ...target, text: String(val), clear: true, ...mode } }, { key, isReveal: false });
           }
         } else if (Array.isArray(val)) {
-          filled.push(key);
-          steps.push({ tool: "select", args: { tab: this.id, ..._targetArg(key), values: val.map(String) } });
+          pushStep({ tool: "select", args: { tab: this.id, ..._targetArg(key), values: val.map(String) } }, { key, isReveal: false });
         } else {
-          filled.push(key);
-          steps.push({ tool: "type", args: { tab: this.id, ..._targetArg(key), text: String(val), clear: true, ...mode } });
+          pushStep({ tool: "type", args: { tab: this.id, ..._targetArg(key), text: String(val), clear: true, ...mode } }, { key, isReveal: false });
         }
       }
+      const recordBatchResults = (batchRes, meta) => {
+        let failed = false;
+        const errors = [];
+        const bSteps = batchRes && Array.isArray(batchRes.steps) ? batchRes.steps : null;
+        if (bSteps) {
+          for (let i = 0; i < meta.length; i++) {
+            const st = bSteps[i];
+            const m = meta[i];
+            if (st && st.ok === false) {
+              failed = true;
+              const err = st.error || st.text || "step failed";
+              errors.push(err);
+              if (m && !m.isReveal && m.key !== null) {
+                notFilled.push({ field: m.key, why: err });
+              }
+            } else if (st && st.ok !== false && m && !m.isReveal && m.key !== null) {
+              filled.push(m.key);
+            }
+          }
+          for (let i = meta.length; i < bSteps.length; i++) {
+            const st = bSteps[i];
+            if (st && st.ok === false) {
+              failed = true;
+              errors.push(st.error || st.text || "step failed");
+            }
+          }
+        } else if (batchRes && batchRes.ok === false) {
+          failed = true;
+          const err = batchRes.error || batchRes.text || "batch failed";
+          errors.push(err);
+          for (const m of meta) {
+            if (m && !m.isReveal && m.key !== null) {
+              notFilled.push({ field: m.key, why: err });
+            }
+          }
+        } else {
+          for (const m of meta) {
+            if (m && !m.isReveal && m.key !== null) filled.push(m.key);
+          }
+        }
+        return { failed, errors };
+      };
       let res = { ok: true, text: "" };
       let preBatchFailed = false;
       const preStepErrors = [];
@@ -963,63 +1011,66 @@
           ...(callOpts.stop_on_error !== undefined ? { stop_on_error: callOpts.stop_on_error } : {}),
           ...mode,
         });
-        if (res && Array.isArray(res.steps)) {
-          for (const st of res.steps) {
-            if (st && st.ok === false) {
-              preBatchFailed = true;
-              preStepErrors.push(st.error || st.text || "step failed");
-            }
-          }
-        }
+        const out = recordBatchResults(res, stepMeta);
+        preBatchFailed = out.failed;
+        preStepErrors.push(...out.errors);
         steps.length = 0;
+        stepMeta.length = 0;
       }
-      for (const op of comboboxOps) {
-        if (op.hit.reveal && op.hit.reveal !== shown) {
-          await _click(this, { locator: op.hit.reveal }, mode);
-          shown = op.hit.reveal;
-        }
-        if (op.hit.kind === "autocomplete") {
-          await _call("type", { tab: this.id, locator: op.hit.locator, text: String(op.val), clear: true, ...mode });
-          await sleep(80);
-          const optLoc = await this.eval(_resolveTextFilter, {
-            expr: "css:[role=option]",
-            filters: [{ text: String(op.val) }],
-            token: "loc" + (++_locSeq),
-          });
-          if (optLoc) {
-            await _click(this, { locator: optLoc }, mode);
-          }
-          filled.push(op.key);
-        } else {
-          await _click(this, { locator: op.hit.locator }, mode);
-          const optLoc = await this.eval(_resolveTextFilter, {
-            expr: "css:[role=option]",
-            filters: [{ text: String(op.val) }],
-            token: "loc" + (++_locSeq),
-          });
-          if (optLoc) {
-            await _click(this, { locator: optLoc }, mode);
-            filled.push(op.key);
-          } else {
-            notFilled.push({ field: op.key, why: `no option "${op.val}"` });
+      let comboboxFailed = false;
+      if (!(preBatchFailed && stopOnError)) {
+        for (const op of comboboxOps) {
+          try {
+            if (op.hit.reveal && op.hit.reveal !== shown) {
+              await _click(this, { locator: op.hit.reveal }, mode);
+              shown = op.hit.reveal;
+            }
+            if (op.hit.kind === "autocomplete") {
+              await _call("type", { tab: this.id, locator: op.hit.locator, text: String(op.val), clear: true, ...mode });
+              await sleep(80);
+            } else {
+              await _click(this, { locator: op.hit.locator }, mode);
+            }
+            const optRes = await this.eval(_resolveComboboxOption, {
+              triggerLocator: op.hit.locator,
+              value: String(op.val),
+              token: "loc" + (++_locSeq),
+            });
+            if (optRes && optRes.locator) {
+              await _click(this, { locator: optRes.locator }, mode);
+              filled.push(op.key);
+            } else {
+              comboboxFailed = true;
+              const why = (optRes && optRes.error) || `no option "${op.val}"`;
+              notFilled.push({ field: op.key, why });
+              preStepErrors.push(why);
+              if (stopOnError) break;
+            }
+          } catch (err) {
+            comboboxFailed = true;
+            const why = (err && err.message) ? String(err.message) : String(err);
+            notFilled.push({ field: op.key, why });
+            preStepErrors.push(why);
+            if (stopOnError) break;
           }
         }
       }
-      const keyOrder = entries.map(([key]) => key);
-      filled.sort((x, y) => keyOrder.indexOf(x) - keyOrder.indexOf(y));
-      // Submitting with a field left out only earns a validation error.
-      const submit = submitTarget !== undefined && submitTarget !== null && notFilled.length === 0;
+      // Submitting with a field left out or a prior failure only earns a validation error.
+      const submit = submitTarget !== undefined && submitTarget !== null && !preBatchFailed && !comboboxFailed && notFilled.length === 0;
       if (submit) {
         reveal(submitReveal);
-        steps.push({
+        pushStep({
           tool: "click",
           args: {
             tab: this.id,
             ...(typeof submitTarget === "string" && !byLabel(submitTarget) ? _targetArg(submitTarget) : { locator: String(submitTarget) }),
             ...(callOpts.submitMode || callOpts.mode ? { mode: callOpts.submitMode ?? callOpts.mode } : {}),
           },
-        });
+        }, { key: null, isReveal: false, isSubmit: true });
       }
+      let batchFailed = false;
+      let finalStepErrors = [];
+      let submitOk = false;
       if (steps.length) {
         res = await _call("batch", {
           steps,
@@ -1027,15 +1078,23 @@
           ...(callOpts.then_snapshot !== undefined ? { then_snapshot: callOpts.then_snapshot } : {}),
           ...mode,
         });
+        const out = recordBatchResults(res, stepMeta);
+        batchFailed = out.failed;
+        finalStepErrors = out.errors;
+        const submitIdx = stepMeta.findIndex((m) => m && m.isSubmit);
+        if (submitIdx >= 0) {
+          if (res && Array.isArray(res.steps)) {
+            submitOk = res.steps.length > submitIdx && res.steps[submitIdx]?.ok !== false;
+          } else {
+            submitOk = !res || res.ok !== false;
+          }
+        }
       }
       if (!res || typeof res !== "object") res = { value: res };
-      const batchFailed = Array.isArray(res.steps) && res.steps.some((st) => st && st.ok === false);
-      const failed = preBatchFailed || batchFailed;
-      const submitOk = submit && (!failed || (!preBatchFailed && res.steps.length === steps.length && res.steps[steps.length - 1]?.ok !== false));
-      const stepErrors = [
-        ...preStepErrors,
-        ...(batchFailed ? res.steps.filter((st) => st && st.ok === false).map((st) => st.error || st.text || "step failed") : []),
-      ];
+      const failed = preBatchFailed || comboboxFailed || batchFailed;
+      const stepErrors = [...preStepErrors, ...finalStepErrors];
+      const keyOrder = entries.map(([key]) => key);
+      filled.sort((x, y) => keyOrder.indexOf(x) - keyOrder.indexOf(y));
       res.ok = !failed && notFilled.length === 0;
       res.filled = filled;
       res.submitted = submitOk;
@@ -1061,7 +1120,15 @@
       const lines = [`Filled ${filled.length ? filled.join(", ") : "nothing"}.`];
       for (const miss of notFilled) lines.push(`Not filled: ${miss.field} (${miss.why}).`);
       if (submitTarget !== undefined && submitTarget !== null) {
-        lines.push(submitOk ? (!allErrors.length && !notFilled.length ? "Submitted cleanly (no errors)." : "Submitted.") : failed ? "Submit failed." : "Did not submit, because of the fields above.");
+        lines.push(
+          submitOk
+            ? (!allErrors.length && !notFilled.length ? "Submitted cleanly (no errors)." : "Submitted.")
+            : submit
+              ? "Submit failed."
+              : (notFilled.length && !preBatchFailed && !comboboxFailed)
+                ? "Did not submit, because of the fields above."
+                : "Did not submit, because of the errors above."
+        );
       }
       for (const err of res.errors || []) lines.push(`Page error: ${err}`);
       for (const msg of res.status || []) lines.push(`Page status: ${msg}`);
@@ -1425,11 +1492,20 @@
     return "css:" + e;
   }
 
-  // Runs in the page: the elements a locator names (css, text=, role:, href:).
-  function _locQuery(arg) {
+  let _locSeq = 0;
+
+  // Runs in the page (serialized by page.eval): evaluates a chain of locator
+  // segments [{ expr, filters, index }, ...] in DOM order.
+  // mode: "mark" tags list[0] with data-orbit-loc and returns its css selector (or null).
+  // mode: "read" reads from the full matched list without throwing on empty sets.
+  function _evalLocatorChain(arg) {
     const collapse = (t) => String(t == null ? "" : t).replace(/\s+/g, " ").trim();
     const low = (t) => collapse(t).toLowerCase();
-    const visible = (el) => el.isConnected && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+    const visible = (el) => {
+      if (!el || !el.isConnected || !el.getClientRects().length) return false;
+      const st = getComputedStyle(el);
+      return st.visibility !== "hidden" && st.display !== "none";
+    };
     const implicit = {
       button: "button, input[type=button], input[type=submit], input[type=reset]",
       link: "a[href]",
@@ -1440,35 +1516,76 @@
     const accName = (el) => collapse(el.getAttribute("aria-label")
       || (el.labels && el.labels[0] && el.labels[0].textContent)
       || el.getAttribute("alt") || el.getAttribute("title") || el.textContent || el.value || el.getAttribute("placeholder"));
-    const e = arg.expr;
-    let list = [];
-    if (e.startsWith("css:")) {
-      list = Array.from(document.querySelectorAll(e.slice(4)));
-    } else if (e.startsWith("text=")) {
-      let t = e.slice(5);
-      const q = t.match(/^"(.*)"$/);
-      if (q) t = q[1];
-      const want = low(t);
-      const hit = (el) => (q ? low(el.textContent) === want : low(el.textContent).includes(want));
-      list = Array.from(document.body.querySelectorAll("*")).filter((el) =>
-        !/^(SCRIPT|STYLE|HEAD|TITLE)$/.test(el.tagName) && hit(el) && !Array.from(el.children).some(hit));
-    } else if (e.startsWith("role:")) {
-      const m = e.slice(5).match(/^([a-z]+)(?:\[name=(["']?)(.*)\2\])?$/);
-      if (m) {
-        const sel = (implicit[m[1]] ? implicit[m[1]] + ", " : "") + `[role=${m[1]}]`;
-        list = Array.from(new Set(document.querySelectorAll(sel)));
-        if (m[3] !== undefined) list = list.filter((el) => low(accName(el)) === low(m[3]));
+    const matchesFilter = (el, f) => {
+      const raw = el.innerText || el.textContent || "";
+      if (f.source !== undefined) return new RegExp(f.source, f.flags || "").test(raw);
+      return low(raw).includes(low(f.text));
+    };
+    const queryIn = (root, expr) => {
+      const scope = root || document;
+      if (expr.startsWith("css:")) {
+        return Array.from(scope.querySelectorAll(expr.slice(4)));
       }
-    } else if (e.startsWith("href:")) {
-      const want = e.slice(5).toLowerCase();
-      list = Array.from(document.querySelectorAll("a[href]")).filter((a) => a.getAttribute("href").toLowerCase().includes(want));
+      if (expr.startsWith("text=")) {
+        let t = expr.slice(5);
+        const q = t.match(/^"(.*)"$/);
+        if (q) t = q[1];
+        const want = low(t);
+        const hit = (el) => (q ? low(el.textContent) === want : low(el.textContent).includes(want));
+        const base = scope === document && document.body ? document.body : scope;
+        return Array.from(base.querySelectorAll("*")).filter((el) =>
+          !/^(SCRIPT|STYLE|HEAD|TITLE)$/.test(el.tagName) && hit(el) && !Array.from(el.children).some(hit));
+      }
+      if (expr.startsWith("role:")) {
+        const m = expr.slice(5).match(/^([a-z]+)(?:\[name=(["']?)(.*)\2\])?$/);
+        if (!m) return [];
+        const sel = (implicit[m[1]] ? implicit[m[1]] + ", " : "") + `[role=${m[1]}]`;
+        let list = Array.from(new Set(scope.querySelectorAll(sel)));
+        if (m[3] !== undefined) list = list.filter((el) => low(accName(el)) === low(m[3]));
+        return list;
+      }
+      if (expr.startsWith("href:")) {
+        const want = expr.slice(5).toLowerCase();
+        return Array.from(scope.querySelectorAll("a[href]")).filter((a) => (a.getAttribute("href") || "").toLowerCase().includes(want));
+      }
+      return Array.from(scope.querySelectorAll(expr));
+    };
+    const segments = Array.isArray(arg.chain) && arg.chain.length
+      ? arg.chain
+      : [{ expr: arg.expr, filters: arg.filters || [], index: arg.nth }];
+    let list = [document];
+    for (const seg of segments) {
+      const next = [];
+      const seen = new Set();
+      for (const root of list) {
+        for (const el of queryIn(root, seg.expr)) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            next.push(el);
+          }
+        }
+      }
+      list = next;
+      const filters = Array.isArray(seg.filters) ? seg.filters : [];
+      if (filters.length > 0) {
+        list = list.filter(visible).filter((el) => filters.every((f) => matchesFilter(el, f)));
+      }
+      if (seg.index !== undefined && seg.index !== null) {
+        const idx = seg.index < 0 ? list.length + seg.index : seg.index;
+        list = list[idx] ? [list[idx]] : [];
+      }
+    }
+    if (arg.mode === "mark") {
+      const hit = list[0];
+      if (!hit) return null;
+      hit.setAttribute("data-orbit-loc", arg.token);
+      return `css:[data-orbit-loc="${arg.token}"]`;
     }
     if (arg.what === "count") return list.length;
     if (arg.what === "visibleCount") return list.filter(visible).length;
     if (arg.what === "allTextContents") return list.map((el) => el.textContent);
     if (arg.what === "allInnerTexts") return list.map((el) => el.innerText);
-    const i = arg.nth == null ? 0 : arg.nth < 0 ? list.length + arg.nth : arg.nth;
-    const el = list[i];
+    const el = list[0];
     if (arg.what === "isVisible") return !!el && visible(el);
     if (!el) return null;
     switch (arg.what) {
@@ -1482,88 +1599,162 @@
     }
   }
 
-  let _locSeq = 0;
-
-  // Runs in the page (serialized by page.eval): filters elements by text/RegExp,
-  // tags the nth visible match with a temporary data-orbit-loc attribute, and returns its css locator.
-  function _resolveTextFilter(arg) {
+  // Runs in the page (serialized by page.eval): resolves a combobox or
+  // autocomplete option, scoping to the trigger's associated listbox(es) when
+  // available and preferring exact match over partial match.
+  function _resolveComboboxOption(arg) {
     const collapse = (t) => String(t == null ? "" : t).replace(/\s+/g, " ").trim();
+    const low = (t) => collapse(t).toLowerCase();
     const visible = (el) => {
-      if (!el.isConnected || !el.getClientRects().length) return false;
+      if (!el || !el.isConnected || !el.getClientRects().length) return false;
       const st = getComputedStyle(el);
       return st.visibility !== "hidden" && st.display !== "none";
     };
-    const matches = (el, f) => {
-      const raw = el.innerText || el.textContent || "";
-      if (f.source !== undefined) return new RegExp(f.source, f.flags || "").test(raw);
-      return collapse(raw).toLowerCase().includes(collapse(f.text).toLowerCase());
+    const collectOptions = (root) => Array.from(root.querySelectorAll("[role=option]")).filter(visible);
+    const getIds = (el) => {
+      if (!el || !el.getAttribute) return [];
+      const out = [];
+      for (const attr of ["aria-controls", "aria-owns"]) {
+        const val = el.getAttribute(attr);
+        if (val) {
+          for (const id of val.split(/\s+/)) {
+            if (id && !out.includes(id)) out.push(id);
+          }
+        }
+      }
+      return out;
     };
-    const implicit = {
-      button: "button, input[type=button], input[type=submit], input[type=reset]",
-      link: "a[href]",
-      textbox: "input:not([type]), input[type=text], input[type=email], input[type=search], input[type=tel], input[type=url], input[type=password], input[type=number], textarea, [contenteditable=true]",
-      checkbox: "input[type=checkbox]", radio: "input[type=radio]", combobox: "select",
-      heading: "h1, h2, h3, h4, h5, h6", listitem: "li", row: "tr", cell: "td", img: "img", option: "option",
-    };
-    let list;
-    if (arg.expr.startsWith("css:")) {
-      list = Array.from(document.querySelectorAll(arg.expr.slice(4)));
-    } else if (arg.expr.startsWith("role:")) {
-      const m = arg.expr.slice(5).match(/^([a-z]+)/);
-      const sel = m ? ((implicit[m[1]] ? implicit[m[1]] + ", " : "") + `[role=${m[1]}]`) : "*";
-      list = Array.from(new Set(document.querySelectorAll(sel)));
-    } else {
-      list = Array.from(document.querySelectorAll(arg.expr));
+    let trigger = null;
+    if (arg && arg.triggerLocator) {
+      const sel = arg.triggerLocator.startsWith("css:") ? arg.triggerLocator.slice(4) : arg.triggerLocator;
+      try { trigger = document.querySelector(sel); } catch (_) { trigger = null; }
     }
-    const filtered = list.filter(visible).filter((el) => arg.filters.every((f) => matches(el, f)));
-    const idx = arg.nth == null ? 0 : arg.nth < 0 ? filtered.length + arg.nth : arg.nth;
-    const hit = filtered[idx];
-    if (!hit) return null;
-    hit.setAttribute("data-orbit-loc", arg.token);
-    return `css:[data-orbit-loc="${arg.token}"]`;
+    let options = [];
+    let hasScopedListbox = false;
+    if (trigger) {
+      const ids = getIds(trigger);
+      const comboAncestor = trigger.closest ? trigger.closest("[role=combobox]") : null;
+      if (comboAncestor && comboAncestor !== trigger) {
+        for (const id of getIds(comboAncestor)) {
+          if (!ids.includes(id)) ids.push(id);
+        }
+      }
+      const scoped = [];
+      const seen = new Set();
+      for (const id of ids) {
+        const lb = document.getElementById(id);
+        if (!lb) continue;
+        hasScopedListbox = true;
+        for (const opt of collectOptions(lb)) {
+          if (!seen.has(opt)) {
+            seen.add(opt);
+            scoped.push(opt);
+          }
+        }
+      }
+      options = scoped;
+    }
+    if (!hasScopedListbox) options = collectOptions(document);
+    const want = low(arg && arg.value);
+    const labelOf = (el) => collapse(el.innerText || el.textContent || "");
+    const describe = (list) => list.slice(0, 5).map((el) => JSON.stringify(labelOf(el))).join(", ");
+    const exact = options.filter((el) => low(labelOf(el)) === want);
+    if (exact.length === 1) {
+      exact[0].setAttribute("data-orbit-loc", arg.token);
+      return { locator: `css:[data-orbit-loc="${arg.token}"]` };
+    }
+    if (exact.length > 1) {
+      return { error: `ambiguous exact match for option "${arg.value}" (${exact.length} matches: ${describe(exact)})` };
+    }
+    const partial = options.filter((el) => low(labelOf(el)).includes(want));
+    if (partial.length === 1) {
+      partial[0].setAttribute("data-orbit-loc", arg.token);
+      return { locator: `css:[data-orbit-loc="${arg.token}"]` };
+    }
+    if (partial.length > 1) {
+      return { error: `ambiguous option "${arg.value}" (${partial.length} matches: ${describe(partial)})` };
+    }
+    return { error: `no option "${arg.value}"` };
+  }
+
+  function _applySegTextFilter(seg, filter) {
+    if (typeof filter === "string") {
+      if (seg.expr === "css:button") { seg.expr = `role:button[name=${JSON.stringify(filter)}]`; return; }
+      if (seg.expr === "css:a") { seg.expr = `role:link[name=${JSON.stringify(filter)}]`; return; }
+    }
+    seg.filters.push(filter);
+  }
+
+  function _buildSeg(expr, rawOpts, nth, filters = []) {
+    const seg = { expr, filters: Array.isArray(filters) ? [...filters] : [], index: nth };
+    if (seg.expr.startsWith("css:")) {
+      const tf = _parseTextFilter(seg.expr.slice(4));
+      if (tf) {
+        seg.expr = "css:" + tf.base;
+        seg.filters.push(tf.text);
+      }
+    }
+    const optFilter = rawOpts.hasText !== undefined ? rawOpts.hasText : rawOpts.name;
+    if (optFilter !== undefined) _applySegTextFilter(seg, optFilter);
+    return seg;
   }
 
   class Locator {
-    constructor(page, expr, opts = {}, nth, filters = []) {
+    constructor(page, exprOrChain, opts = {}, nth, filters = []) {
       this.page = page;
-      this.expr = expr;
       const rawOpts = opts && typeof opts === "object" ? opts : {};
       const { hasText, name, ...restOpts } = rawOpts;
       this.opts = restOpts;
-      this.index = nth;
-      this._filters = Array.isArray(filters) ? [...filters] : [];
-      if (this.expr.startsWith("css:")) {
-        const tf = _parseTextFilter(this.expr.slice(4));
-        if (tf) {
-          this.expr = "css:" + tf.base;
-          this._filters.push(tf.text);
-        }
+      if (Array.isArray(exprOrChain)) {
+        this._chain = exprOrChain.map((s) => ({ expr: s.expr, filters: [...s.filters], index: s.index }));
+      } else {
+        this._chain = [_buildSeg(exprOrChain, rawOpts, nth, filters)];
       }
-      const optFilter = hasText !== undefined ? hasText : name;
-      if (optFilter !== undefined) this._applyTextFilter(optFilter);
     }
+    get _last() { return this._chain[this._chain.length - 1]; }
+    get expr() { return this._last.expr; }
+    set expr(v) { this._last.expr = v; }
+    get index() { return this._last.index; }
+    set index(v) { this._last.index = v; }
+    get _filters() { return this._last.filters; }
+    set _filters(v) { this._last.filters = v; }
     _applyTextFilter(filter) {
-      if (typeof filter === "string") {
-        if (this.expr === "css:button") { this.expr = `role:button[name=${JSON.stringify(filter)}]`; return; }
-        if (this.expr === "css:a") { this.expr = `role:link[name=${JSON.stringify(filter)}]`; return; }
-      }
-      this._filters.push(filter);
+      _applySegTextFilter(this._last, filter);
     }
-    // What the click/type tools take: a label or text-filtered selector is found (and marked) in the page first.
+    _isSimple() {
+      return this._chain.length === 1 && this._chain[0].filters.length === 0;
+    }
+    _serializedChain() {
+      return this._chain.map((s) => ({
+        expr: s.expr,
+        filters: s.filters.map((f) => (f instanceof RegExp ? { source: f.source, flags: f.flags } : { text: String(f) })),
+        ...(s.index !== undefined && s.index !== null ? { index: s.index } : {}),
+      }));
+    }
+    _describeChain() {
+      return this._chain.map((s) => {
+        const fs = s.filters.map((f) => (f instanceof RegExp ? `/${f.source}/` : JSON.stringify(String(f))));
+        return fs.length ? `${s.expr} with text ${fs.join(", ")}` : s.expr;
+      }).join(" >> ");
+    }
+    _cloneChain() {
+      return this._chain.map((s) => ({ expr: s.expr, filters: [...s.filters], index: s.index }));
+    }
+    // What the click/type tools take: a label, chain or text-filtered selector is found (and marked) in the page first.
     async _target() {
-      if (this._filters.length) {
-        const filters = this._filters.map((f) => (f instanceof RegExp ? { source: f.source, flags: f.flags } : { text: String(f) }));
-        const locator = await this.page.eval(_resolveTextFilter, {
-          expr: this.expr,
-          filters,
-          nth: this.index,
+      if (!this._isSimple()) {
+        const chain = this._serializedChain();
+        const locator = await this.page.eval(_evalLocatorChain, {
+          chain,
+          mode: "mark",
           token: "loc" + (++_locSeq),
         });
-        if (!locator) throw new Error(`No visible element matching ${this.expr} with text ${filters.map((f) => f.source ? `/${f.source}/` : JSON.stringify(f.text)).join(", ")}`);
+        if (!locator) throw new Error(`No visible element matching ${this._describeChain()}`);
         return { locator };
       }
-      if (this.expr.startsWith("label=")) {
-        const label = this.expr.slice(6);
+      const expr = this.expr;
+      if (expr.startsWith("label=")) {
+        const label = expr.slice(6);
         const res = await this.page.eval(_resolveFormFields, {
           fields: [[label, true]], submit: null, token: "l" + Date.now().toString(36),
         });
@@ -1571,31 +1762,49 @@
         if (!hit) throw new Error(`No field labelled "${label}"`);
         return { locator: hit.locator };
       }
-      if (_isRef(this.expr)) return { ref: _normRef(this.expr) };
-      return { locator: this.expr, ...(this.index !== undefined ? { nth: this.index } : {}) };
+      if (_isRef(expr)) return { ref: _normRef(expr) };
+      return { locator: expr, ...(this.index !== undefined ? { nth: this.index } : {}) };
     }
     async _act(tool, extra = {}, callOpts = {}) {
       return _call(tool, { tab: this.page.id, ...this.opts, ...callOpts, ...(await this._target()), ...extra });
     }
     async _read(what, attr) {
-      const t = await this._target();
-      const expr = t.ref ? null : t.locator;
-      if (!expr) throw new Error("A ref cannot be read this way; use page.eval");
-      return this.page.eval(_locQuery, { expr, what, attr, nth: this._filters.length ? undefined : this.index });
+      if (!this._isSimple()) {
+        return this.page.eval(_evalLocatorChain, {
+          chain: this._serializedChain(),
+          mode: "read",
+          what,
+          attr,
+        });
+      }
+      const expr = this.expr;
+      if (_isRef(expr)) throw new Error("A ref cannot be read this way; use page.eval");
+      if (expr.startsWith("label=")) {
+        const t = await this._target();
+        return this.page.eval(_evalLocatorChain, { expr: t.locator, mode: "read", what, attr });
+      }
+      return this.page.eval(_evalLocatorChain, { expr, mode: "read", what, attr, nth: this.index });
     }
     locator(sub, opts = {}) {
-      const inner = _locExpr(sub);
-      if (this.expr.startsWith("css:") && inner.startsWith("css:")) return new Locator(this.page, `${this.expr} ${inner.slice(4)}`, { ...this.opts, ...opts });
-      return new Locator(this.page, inner, { ...this.opts, ...opts });
+      const rawOpts = opts && typeof opts === "object" ? opts : {};
+      const { hasText, name, ...restOpts } = rawOpts;
+      const chain = this._cloneChain();
+      chain.push(_buildSeg(_locExpr(sub), rawOpts, undefined, []));
+      return new Locator(this.page, chain, { ...this.opts, ...restOpts });
     }
     filter(opts = {}) {
       const raw = opts && typeof opts === "object" ? opts : {};
-      const next = new Locator(this.page, this.expr, this.opts, this.index, this._filters);
+      const chain = this._cloneChain();
+      const last = chain[chain.length - 1];
       const optFilter = raw.hasText !== undefined ? raw.hasText : raw.name;
-      if (optFilter !== undefined) next._applyTextFilter(optFilter);
-      return next;
+      if (optFilter !== undefined) _applySegTextFilter(last, optFilter);
+      return new Locator(this.page, chain, this.opts);
     }
-    nth(i) { return new Locator(this.page, this.expr, this.opts, i, this._filters); }
+    nth(i) {
+      const chain = this._cloneChain();
+      chain[chain.length - 1].index = i;
+      return new Locator(this.page, chain, this.opts);
+    }
     first() { return this.nth(0); }
     last() { return this.nth(-1); }
     async click(o = {}) {
@@ -1626,11 +1835,15 @@
     }
     async waitFor(o = {}) {
       const hidden = o.state === "hidden" || o.state === "detached";
+      if (!this._isSimple()) {
+        const probe = `(a) => (${_evalLocatorChain.toString()})(a) ${hidden ? "=== 0" : "> 0"}`;
+        return this.page.waitForFunction(probe, { chain: this._serializedChain(), mode: "read", what: "visibleCount" }, o.timeout ?? o.timeoutMs ?? o.timeout_ms);
+      }
       const t = await this._target();
       if (t.ref) return { ok: true };
       if (t.locator.startsWith("css:")) return this.page.waitForSelector(t.locator.slice(4), { ...this.opts, ...o });
-      const probe = `(a) => (${_locQuery.toString()})(a) ${hidden ? "=== 0" : "> 0"}`;
-      return this.page.waitForFunction(probe, { expr: t.locator, what: "visibleCount" }, o.timeout ?? o.timeoutMs ?? o.timeout_ms);
+      const probe = `(a) => (${_evalLocatorChain.toString()})(a) ${hidden ? "=== 0" : "> 0"}`;
+      return this.page.waitForFunction(probe, { expr: t.locator, mode: "read", what: "visibleCount" }, o.timeout ?? o.timeoutMs ?? o.timeout_ms);
     }
   }
   globalThis.Locator = Locator;
