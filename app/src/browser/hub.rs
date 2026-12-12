@@ -1816,7 +1816,10 @@ impl Render for BrowserHub {
             .iter()
             .any(|s| s.delivered_unread || s.needs_attention);
 
-        let max_h = hub_panel_max_height(f32::from(window.viewport_size().height));
+        let extra_y = crate::browser::top_tabs::top_tabs_extra_y(
+            crate::settings::current().tab_bar_layout == crate::settings::TabBarLayout::Top,
+        );
+        let max_h = hub_panel_max_height(f32::from(window.viewport_size().height) - extra_y);
 
         let body = match self.active_tab {
             HubTab::Overview => self
@@ -1832,7 +1835,7 @@ impl Render for BrowserHub {
 
         let panel = menu_surface()
             .absolute()
-            .top(px(TITLEBAR_HEIGHT + 6.))
+            .top(px(crate::browser::top_tabs::toolbar_anchor_base_y() + 6.))
             .right(px(SIDEBAR_PAD_X))
             .w(px(HUB_WIDTH))
             .max_h(px(max_h))

@@ -26,8 +26,6 @@ use crate::{
 };
 
 const WIDTH: f32 = 400.;
-/// How far below the window's top edge the panel hangs.
-const TOP: f32 = TITLEBAR_HEIGHT + 20.;
 const ICON: f32 = 52.;
 /// Roughly how tall the panel is, with a few abilities to list.
 const HEIGHT: f32 = 420.;
@@ -325,8 +323,9 @@ impl Render for InstallPrompt {
         let size = window.viewport_size();
         // About as tall as it comes out: only the gradient's far end and the
         // grain's reach go by this.
+        let top = crate::browser::top_tabs::toolbar_anchor_base_y() + 20.;
         let place = gpui::Bounds::new(
-            gpui::point((size.width - px(WIDTH)) / 2., px(TOP)),
+            gpui::point((size.width - px(WIDTH)) / 2., px(top)),
             gpui::size(px(WIDTH), px(HEIGHT)),
         );
         let panel = div()
@@ -341,7 +340,7 @@ impl Render for InstallPrompt {
             .border_color(rgba(palette.stroke))
             .shadow(floating_card_shadow())
             .w(px(WIDTH))
-            .mt(px(TOP))
+            .mt(px(top))
             .p_4()
             .rounded(px(FLOATING_SIDEBAR_RADIUS))
             .flex()
@@ -359,10 +358,10 @@ impl Render for InstallPrompt {
             .with_animation(
                 "install-prompt",
                 Animation::new(PEEK_SLIDE_IN).with_easing(ease_peek_in),
-                |panel, delta| {
+                move |panel, delta| {
                     panel
                         .opacity((delta * 3.).min(1.))
-                        .mt(px(TOP - 24. * (1. - delta)))
+                        .mt(px(top - 24. * (1. - delta)))
                 },
             );
 

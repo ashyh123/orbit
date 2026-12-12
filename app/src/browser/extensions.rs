@@ -2458,7 +2458,8 @@ impl Hub {
                             window,
                             cx,
                             bounds.origin.x + bounds.size.width - px(SIDEBAR_PAD_X),
-                            bounds.origin.y + px(TITLEBAR_HEIGHT + 4.),
+                            bounds.origin.y
+                                + px(crate::browser::top_tabs::toolbar_anchor_base_y() + 4.),
                             true,
                         )
                     })
@@ -3571,7 +3572,7 @@ impl BrowserWindow {
                     window,
                     cx,
                     bounds.origin.x + bounds.size.width - px(SIDEBAR_PAD_X),
-                    bounds.origin.y + px(TITLEBAR_HEIGHT + 4.),
+                    bounds.origin.y + px(crate::browser::top_tabs::toolbar_anchor_base_y() + 4.),
                     true,
                 );
                 let (hub, id) = (hub.clone(), id.clone());

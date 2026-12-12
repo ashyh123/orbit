@@ -291,7 +291,7 @@ impl Render for ExtensionsPopover {
 
         let panel = floating_glass()
             .absolute()
-            .top(px(TITLEBAR_HEIGHT + 6.))
+            .top(px(crate::browser::top_tabs::toolbar_anchor_base_y() + 6.))
             .right(px(SIDEBAR_PAD_X + 68.))
             .w(px(POPOVER_WIDTH))
             .rounded(px(12.))
@@ -434,64 +434,61 @@ impl BrowserWindow {
         match opened {
             Ok(handle) => {
                 let popover_entity = popover.clone();
-                let sub =
-                    cx.subscribe_in(
-                        &popover,
-                        window,
-                        move |this, _, event, window, cx| match event {
-                            ExtensionsPopoverEvent::Dismissed { deactivated } => {
-                                this.close_extensions_popover(cx);
-                                if *deactivated {
-                                    this.page_ui.extensions_popover_closed_at =
-                                        Some(Instant::now());
-                                } else {
-                                    window.activate_window();
-                                    this.focus_page(window, cx);
-                                }
-                                cx.notify();
-                            }
-                            ExtensionsPopoverEvent::Activate { id } => {
-                                this.close_extensions_popover(cx);
+                let sub = cx.subscribe_in(&popover, window, move |this, _, event, window, cx| {
+                    match event {
+                        ExtensionsPopoverEvent::Dismissed { deactivated } => {
+                            this.close_extensions_popover(cx);
+                            if *deactivated {
+                                this.page_ui.extensions_popover_closed_at = Some(Instant::now());
+                            } else {
                                 window.activate_window();
                                 this.focus_page(window, cx);
-                                let id = id.clone();
-                                let bounds = window.bounds();
-                                let anchor = super::PopupAnchor::for_window(
-                                    window,
-                                    cx,
-                                    bounds.origin.x + bounds.size.width - px(SIDEBAR_PAD_X),
-                                    bounds.origin.y + px(TITLEBAR_HEIGHT + 4.),
-                                    true,
-                                );
-                                if let Some(hub_entity) = this.space_hub(cx) {
-                                    cx.defer(move |cx| {
-                                        hub_entity.update(cx, |hub: &mut Hub, cx| {
-                                            hub.press(&id, anchor, cx);
-                                        });
-                                    });
-                                }
-                                cx.notify();
                             }
-                            ExtensionsPopoverEvent::TogglePin { key } => {
-                                let key = key.clone();
-                                if let Some(hub_entity) = this.space_hub(cx) {
+                            cx.notify();
+                        }
+                        ExtensionsPopoverEvent::Activate { id } => {
+                            this.close_extensions_popover(cx);
+                            window.activate_window();
+                            this.focus_page(window, cx);
+                            let id = id.clone();
+                            let bounds = window.bounds();
+                            let anchor = super::PopupAnchor::for_window(
+                                window,
+                                cx,
+                                bounds.origin.x + bounds.size.width - px(SIDEBAR_PAD_X),
+                                bounds.origin.y
+                                    + px(crate::browser::top_tabs::toolbar_anchor_base_y() + 4.),
+                                true,
+                            );
+                            if let Some(hub_entity) = this.space_hub(cx) {
+                                cx.defer(move |cx| {
                                     hub_entity.update(cx, |hub: &mut Hub, cx| {
-                                        hub.toggle_pin(&key, cx);
+                                        hub.press(&id, anchor, cx);
                                     });
-                                }
-                                let fresh = this.extension_menu_items(cx);
-                                popover_entity.update(cx, |p, cx| p.set_items(fresh, cx));
-                                cx.notify();
+                                });
                             }
-                            ExtensionsPopoverEvent::Manage => {
-                                this.close_extensions_popover(cx);
-                                window.activate_window();
-                                this.focus_page(window, cx);
-                                this.manage_extensions(cx);
-                                cx.notify();
+                            cx.notify();
+                        }
+                        ExtensionsPopoverEvent::TogglePin { key } => {
+                            let key = key.clone();
+                            if let Some(hub_entity) = this.space_hub(cx) {
+                                hub_entity.update(cx, |hub: &mut Hub, cx| {
+                                    hub.toggle_pin(&key, cx);
+                                });
                             }
-                        },
-                    );
+                            let fresh = this.extension_menu_items(cx);
+                            popover_entity.update(cx, |p, cx| p.set_items(fresh, cx));
+                            cx.notify();
+                        }
+                        ExtensionsPopoverEvent::Manage => {
+                            this.close_extensions_popover(cx);
+                            window.activate_window();
+                            this.focus_page(window, cx);
+                            this.manage_extensions(cx);
+                            cx.notify();
+                        }
+                    }
+                });
                 self.page_ui.extensions_popover = Some((handle, sub));
                 cx.notify();
             }
