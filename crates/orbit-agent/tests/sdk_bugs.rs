@@ -76,6 +76,20 @@ function makeEl(tag, attrs = {}, children = [], text = "") {
     hasAttribute(k) {
       return Object.prototype.hasOwnProperty.call(this._attrs, k);
     },
+    get dataset() {
+      const target = this;
+      return new Proxy({}, {
+        get(_, key) {
+          const attr = "data-" + String(key).replace(/([A-Z])/g, "-$1").toLowerCase();
+          return target.getAttribute(attr) ?? undefined;
+        },
+        set(_, key, value) {
+          const attr = "data-" + String(key).replace(/([A-Z])/g, "-$1").toLowerCase();
+          target.setAttribute(attr, value);
+          return true;
+        },
+      });
+    },
     getClientRects() {
       return this._hidden ? [] : [{ width: 10, height: 10 }];
     },

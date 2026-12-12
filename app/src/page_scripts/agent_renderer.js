@@ -2899,11 +2899,10 @@
     call(setAdd, seen, rootDoc);
     function visit(d, depth) {
       if (depth >= maxDepth) return;
-      const tags = ['iframe', 'frame'];
-      for (let t = 0; t < tags.length; t++) {
+      for (const tag of ['iframe', 'frame']) {
         let coll = null;
         try {
-          coll = call(docGetElementsByTagName, d, tags[t]);
+          coll = call(docGetElementsByTagName, d, tag);
         } catch (_) {
           continue;
         }
@@ -2965,9 +2964,8 @@
     if (kind === 'text') {
       if (typeof cond.text !== 'string') return false;
       if (bodyHasText(doc, cond.text)) return true;
-      const frameDocs = collectSameOriginFrameDocs(doc, 3);
-      for (let i = 0; i < frameDocs.length; i++) {
-        if (bodyHasText(frameDocs[i], cond.text)) return true;
+      for (const frameDoc of collectSameOriginFrameDocs(doc, 3)) {
+        if (bodyHasText(frameDoc, cond.text)) return true;
       }
       return false;
     }
@@ -3034,48 +3032,48 @@
     evaluateActiveWatches();
   }
 
+  function observeWatchDoc(targetDoc) {
+    if (call(setHas, observedWatchDocs, targetDoc)) return;
+    const targetRoot = (getDocElement ? call(getDocElement, targetDoc) : null) || targetDoc;
+    if (!targetRoot) return;
+    try {
+      call(moObserve, watchObserver, targetRoot, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true,
+      });
+      call(setAdd, observedWatchDocs, targetDoc);
+    } catch (_) {}
+  }
+
+  function attachWatchFrameListeners(targetDoc) {
+    if (!docGetElementsByTagName) return;
+    for (const tag of ['iframe', 'frame']) {
+      let coll = null;
+      try {
+        coll = call(docGetElementsByTagName, targetDoc, tag);
+      } catch (_) {
+        continue;
+      }
+      const len = collLength(coll);
+      for (let j = 0; j < len; j++) {
+        const frameEl = coll[j];
+        if (frameEl && !call(setHas, watchedIframes, frameEl)) {
+          safeCall(etAddEventListener, frameEl, undefined, 'load', onWatchMutationOrFrameLoad);
+          call(setAdd, watchedIframes, frameEl);
+        }
+      }
+    }
+  }
+
   function syncWatchFrameObservers() {
     if (!watchObserver) return;
-    const docs = [doc];
-    const frameDocs = collectSameOriginFrameDocs(doc, 3);
-    for (let i = 0; i < frameDocs.length; i++) {
-      docs[docs.length] = frameDocs[i];
-    }
-    for (let i = 0; i < docs.length; i++) {
-      const targetDoc = docs[i];
+    const docs = [doc, ...collectSameOriginFrameDocs(doc, 3)];
+    for (const targetDoc of docs) {
       if (!targetDoc) continue;
-      if (!call(setHas, observedWatchDocs, targetDoc)) {
-        const targetRoot = (getDocElement ? call(getDocElement, targetDoc) : null) || targetDoc;
-        if (targetRoot) {
-          try {
-            call(moObserve, watchObserver, targetRoot, {
-              childList: true,
-              subtree: true,
-              attributes: true,
-              characterData: true,
-            });
-            call(setAdd, observedWatchDocs, targetDoc);
-          } catch (_) {}
-        }
-      }
-      if (!docGetElementsByTagName) continue;
-      const tags = ['iframe', 'frame'];
-      for (let t = 0; t < tags.length; t++) {
-        let coll = null;
-        try {
-          coll = call(docGetElementsByTagName, targetDoc, tags[t]);
-        } catch (_) {
-          continue;
-        }
-        const len = collLength(coll);
-        for (let j = 0; j < len; j++) {
-          const frameEl = coll[j];
-          if (frameEl && !call(setHas, watchedIframes, frameEl)) {
-            safeCall(etAddEventListener, frameEl, undefined, 'load', onWatchMutationOrFrameLoad);
-            call(setAdd, watchedIframes, frameEl);
-          }
-        }
-      }
+      observeWatchDoc(targetDoc);
+      attachWatchFrameListeners(targetDoc);
     }
   }
 
