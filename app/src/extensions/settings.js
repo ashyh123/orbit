@@ -29,6 +29,8 @@ const I18N = {
   tabExperimental: ['实验性功能', 'Experimental'],
   uiLanguage: ['界面语言', 'Interface language'],
   uiLanguageNote: ['立即生效，无需重启。', 'Takes effect immediately, no restart needed.'],
+  tabBarLayout: ['标签栏位置', 'Tab bar layout'],
+  tabBarLayoutNote: ['选择使用左侧垂直侧边栏或顶部水平标签栏。两种布局都会保留右上角的扩展图标与菜单。', 'Choose between the vertical sidebar and the horizontal top tab bar. Extensions and toolbar menus stay in the top right in both layouts.'],
   defaultBrowser: ['默认浏览器', 'Default browser'],
   makeDefault: ['设为默认', 'Make Default'],
   openAtLogin: ['登录时打开 {{short_name}}', 'Open {{short_name}} when you log in'],
@@ -306,6 +308,15 @@ const showUiLanguages = (settings, choices) => {
   select.value = settings.ui_language || orbit.lang();
 };
 
+const showTabBarLayout = (settings) => {
+  const select = element('tab-bar-layout');
+  select.replaceChildren(
+    option('sidebar', orbit.t('侧边栏', 'Sidebar')),
+    option('top', orbit.t('顶部标签栏', 'Top tab bar')),
+  );
+  select.value = settings.tab_bar_layout || 'sidebar';
+};
+
 // The app's icon: one button for each, the chosen one marked.
 const showIcons = ({ app_icon: chosen }, icons) => {
   element('app-icons').replaceChildren(...icons.map(({ id, name, file }) => {
@@ -414,6 +425,7 @@ const renderSettings = (message) => {
   if (!settings) return;
   current = settings;
   showUiLanguages(settings, choices);
+  showTabBarLayout(settings);
   showEngines(settings, choices.engines, Boolean(error));
   showKeywords(settings);
   showAdblockAllowlist(settings);
@@ -484,6 +496,7 @@ element('ui-language').onchange = () => {
   set('ui_language', value);
   orbit.setLang(value);
 };
+element('tab-bar-layout').onchange = () => set('tab_bar_layout', element('tab-bar-layout').value);
 element('engine').onchange = () => set('search_engine', element('engine').value);
 element('custom-save').onclick = () => {
   const name = element('custom-name').value.trim();

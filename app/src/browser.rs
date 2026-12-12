@@ -83,6 +83,7 @@ mod space_preview;
 mod spaces_overview;
 mod split;
 mod tabdrag;
+mod top_tabs;
 mod unread;
 
 pub(crate) use agent::{DeliverOptions, DeliverPresent, FinishOutcome, Go, Keep};
@@ -531,6 +532,20 @@ fn effective_traffic_lights_origin(
         )
     } else {
         TRAFFIC_LIGHTS_ORIGIN
+    }
+}
+
+/// Desired macOS traffic light origin including `TabBarLayout::Top`.
+fn effective_traffic_lights_origin_for_layout(
+    inset_island: bool,
+    top_tabs: bool,
+    show_sidebar: bool,
+    fullscreen: bool,
+) -> (f32, f32) {
+    if inset_island && top_tabs && !fullscreen {
+        top_tabs::TOP_TRAFFIC_LIGHTS_ORIGIN
+    } else {
+        effective_traffic_lights_origin(inset_island, show_sidebar, fullscreen)
     }
 }
 
@@ -1018,6 +1033,7 @@ pub struct BrowserWindow {
     root_focus: FocusHandle,
     /// The tab whose right-click menu is open, and where it was clicked.
     tab_menu: Option<(u64, gpui::Point<Pixels>)>,
+    tab_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The tab row under the pointer.
     hovered_tab: Option<u64>,
     space_switch: Option<SpaceSwitch>,
@@ -1186,6 +1202,7 @@ impl BrowserWindow {
             spaces: Vec::new(),
             current: 0,
             tab_menu: None,
+            tab_menu_bounds: Rc::new(Cell::new(None)),
             hovered_tab: None,
             active: None,
             recent: Vec::new(),
@@ -1380,7 +1397,7 @@ impl BrowserWindow {
     /// a moment, so brushing past the edge does nothing and the sidebar does
     /// not flicker.
     fn peek_on_mouse_move(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.chrome_visibility(window.is_fullscreen()).allow_sidebar {
+        if self.is_top_tabs() || !self.chrome_visibility(window.is_fullscreen()).allow_sidebar {
             return;
         }
         if self.show_sidebar || self.sidebar_drag.is_some() || self.dragging_tab.is_some() {
@@ -1729,15 +1746,16 @@ impl BrowserWindow {
             return area;
         }
         let vp = window.viewport_size();
-        let sidebar = if self.show_sidebar {
+        let sidebar = if self.show_sidebar && !self.is_top_tabs() {
             self.visible_sidebar_width.max(SIDEBAR_MIN_WIDTH)
         } else {
             0.
         };
+        let top = TITLEBAR_HEIGHT + top_tabs::top_tabs_extra_y(self.is_top_tabs());
         let width = (f32::from(vp.width) - sidebar).max(320.);
-        let height = (f32::from(vp.height) - TITLEBAR_HEIGHT - 56.).max(240.);
+        let height = (f32::from(vp.height) - top - 56.).max(240.);
         Bounds {
-            origin: point(px(sidebar), px(TITLEBAR_HEIGHT)),
+            origin: point(px(sidebar), px(top)),
             size: size(px(width), px(height)),
         }
     }
@@ -3211,7 +3229,11 @@ impl BrowserWindow {
     }
 
     pub(in crate::browser) fn extension_panel_max_width(&self, window: &Window) -> f32 {
-        let docked_sidebar = if self.show_sidebar && !self.is_agent() && !window.is_fullscreen() {
+        let docked_sidebar = if self.show_sidebar
+            && !self.is_top_tabs()
+            && !self.is_agent()
+            && !window.is_fullscreen()
+        {
             self.visible_sidebar_width + SIDEBAR_DIVIDER_GAP
         } else {
             0.0
@@ -4150,11 +4172,13 @@ impl BrowserWindow {
             SidebarLayout::Fullscreen => strip
                 .child(self.render_sidebar_toggle("sidebar", cx))
                 .child(div().flex_1())
+                .child(self.render_layout_switch_button("switch-to-top-tabs", true, cx))
                 .child(filter_toggle),
             SidebarLayout::Window => strip
                 .pl(px(sidebar_toggle_left(false) - SIDEBAR_PAD_X))
                 .child(self.render_sidebar_toggle("sidebar", cx))
                 .child(div().flex_1())
+                .child(self.render_layout_switch_button("switch-to-top-tabs", true, cx))
                 .child(filter_toggle),
         }
     }
@@ -4345,8 +4369,13 @@ impl BrowserWindow {
 
     /// Full-width 44px top toolbar above the page area: navigation, full-width
     /// address pill, extensions, and Spaces Overview.
-    fn render_top_toolbar(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_collapsed_toggle = !self.show_sidebar;
+    fn render_top_toolbar(
+        &self,
+        fullscreen: bool,
+        top_tabs: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let show_collapsed_toggle = !self.show_sidebar && !top_tabs;
 
         let grid_dot = || div().size(px(4.)).rounded(px(1.)).bg(rgba(colors().text));
         let agent_indicator = self.toolbar_agent_indicator();
@@ -4885,7 +4914,7 @@ impl BrowserWindow {
 
     /// What a right-click on a tab offers. It floats where the tab was
     /// clicked, kept inside the sidebar: a windowed page would cover it.
-    fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_tab_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (id, position) = self.tab_menu?;
         let tab = self.all_tabs().find(|tab| tab.id == id)?;
         let favorite = self.favorite_index(id).is_some();
@@ -4893,10 +4922,16 @@ impl BrowserWindow {
         let split = self.links.splits.partner(id).is_some();
         let can_split = !favorite && !split && self.active.is_some_and(|active| active != id);
         let in_folder = tab.folder.is_some();
-        let left = position
-            .x
-            .min(px(self.visible_sidebar_width - TAB_MENU_WIDTH - 6.))
-            .max(px(6.));
+        let top_tabs = self.is_top_tabs();
+        let left = if top_tabs {
+            let max_left = (f32::from(window.viewport_size().width) - TAB_MENU_WIDTH - 6.).max(6.);
+            position.x.min(px(max_left)).max(px(6.))
+        } else {
+            position
+                .x
+                .min(px(self.visible_sidebar_width - TAB_MENU_WIDTH - 6.))
+                .max(px(6.))
+        };
         let action = |run: fn(&mut Self, u64, &mut Window, &mut Context<Self>)| {
             cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
                 this.tab_menu = None;
@@ -5121,6 +5156,24 @@ impl BrowserWindow {
                     this.remove_tab(id, window, cx)
                 })),
             );
+        let menu = if top_tabs {
+            let menu_bounds = self.tab_menu_bounds.clone();
+            menu.relative().child(
+                canvas(
+                    move |bounds, window, _| {
+                        if menu_bounds.get() != Some(bounds) {
+                            menu_bounds.set(Some(bounds));
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+        } else {
+            menu
+        };
         Some(gpui::deferred(
             gpui::anchored()
                 .position(point(left, position.y))
@@ -5129,7 +5182,12 @@ impl BrowserWindow {
         ))
     }
 
-    fn render_sidebar(&self, layout: SidebarLayout, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(
+        &self,
+        layout: SidebarLayout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let toast_line = self
             .toast
             .clone()
@@ -5171,7 +5229,7 @@ impl BrowserWindow {
             .children(self.render_media_controls(cx))
             .children(toast_line)
             .children(self.render_space_switcher_strip(cx))
-            .children(self.render_tab_menu(cx))
+            .children(self.render_tab_menu(window, cx))
             .children(self.render_folder_menu(cx))
     }
 
@@ -6288,12 +6346,19 @@ impl BrowserWindow {
                     } else {
                         SidebarLayout::Window
                     },
+                    window,
                     cx,
                 ))
         });
         let inset_island = chrome.show_toolbar;
-        let page_left = main_island_left(sidebar_width, docked, inset_island);
-        let overlay = floating.then_some((
+        let top_tabs = inset_island && self.is_top_tabs();
+        let sidebar = sidebar.filter(|_| !top_tabs);
+        let page_left = if top_tabs {
+            MAIN_ISLAND_INSET
+        } else {
+            main_island_left(sidebar_width, docked, inset_island)
+        };
+        let overlay = (!top_tabs && floating).then_some((
             card,
             px(FLOATING_SIDEBAR_RADIUS),
             FLOATING_SIDEBAR_PAGE_OPACITY,
@@ -6302,8 +6367,8 @@ impl BrowserWindow {
             log::debug!(target: "input", "slide: out {shown:.2}, docked {docked:.2}, floating {floating}, windowed {windowed}");
         }
         // Keep traffic lights visible in docked sidebar, collapsed sidebar
-        // (sitting in the top toolbar left), Spaces Overview, and native
-        // fullscreen (where AppKit hosts them in its auto-hiding titlebar).
+        // (sitting in the top toolbar left), top tab strip, Spaces Overview, and
+        // native fullscreen (where AppKit hosts them in its auto-hiding titlebar).
         // Hide them during frameless onboarding and non-native page fullscreen.
         let hide_traffic_lights = chrome.hide_traffic_lights;
         let hide_changed = hide_traffic_lights != self.traffic_lights_hidden;
@@ -6311,8 +6376,12 @@ impl BrowserWindow {
             self.traffic_lights_hidden = hide_traffic_lights;
             crate::window_chrome::set_traffic_lights_hidden(window, hide_traffic_lights);
         }
-        let desired_lights_origin =
-            effective_traffic_lights_origin(inset_island, self.show_sidebar, fullscreen);
+        let desired_lights_origin = effective_traffic_lights_origin_for_layout(
+            inset_island,
+            top_tabs,
+            self.show_sidebar,
+            fullscreen,
+        );
         if !hide_traffic_lights
             && (hide_changed || self.traffic_lights_origin != desired_lights_origin)
         {
@@ -6383,6 +6452,11 @@ impl BrowserWindow {
         spots.extend(in_hand);
         spots.extend(sidebar_hole);
         spots.extend(notice_holes.iter().map(|hole| (*hole, px(notice::RADIUS))));
+        if !top_tabs || self.tab_menu.is_none() {
+            self.tab_menu_bounds.set(None);
+        } else if let Some(bounds) = self.tab_menu_bounds.get() {
+            spots.push((bounds, px(10.)));
+        }
         // Keep page right-click "Move to Space" submenu targets in sync with
         // the window's spaces (empty in private/agent windows or single-space).
         let page_move_targets = if !self.is_private() && !self.is_agent() && self.spaces.len() > 1 {
@@ -6713,7 +6787,11 @@ impl BrowserWindow {
                         .min_w_0()
                         .relative()
                         .pl(px(page_left))
-                        .pt(px(MAIN_ISLAND_INSET))
+                        .pt(px(if top_tabs {
+                            top_tabs::TOP_TAB_ISLAND_GAP
+                        } else {
+                            MAIN_ISLAND_INSET
+                        }))
                         .pr(px(MAIN_ISLAND_INSET))
                         .pb(px(MAIN_ISLAND_INSET))
                         .child(
@@ -6729,7 +6807,7 @@ impl BrowserWindow {
                                 .border_1()
                                 .border_color(rgba(main_island_border()))
                                 .shadow(main_island_shadow())
-                                .child(self.render_top_toolbar(fullscreen, cx))
+                                .child(self.render_top_toolbar(fullscreen, top_tabs, cx))
                                 .children(find_strip)
                                 .child(
                                     div()
@@ -6776,29 +6854,45 @@ impl BrowserWindow {
                                 .child(self.render_agent_page_frame(page_container)),
                         )
                 };
-                root.child(main_area)
-                .children(self.render_extension_panel(window, cx))
-                // After the page, so it is on top of it while floating.
-                .children(sidebar)
-                // What the hole for a tab in hand shows around the tab: its own
-                // color, not the dark under the page. The tab is drawn where
-                // the pointer is now and the hole where it was a frame ago.
-                .children(in_hand.map(|(place, radius)| {
-                    // Only where the hole is: over the sidebar it would trail
-                    // the tab for all to see.
-                    let place = place.intersect(&self.page_area());
-                    div()
-                        .absolute()
-                        .left(place.origin.x)
-                        .top(place.origin.y)
-                        .w(place.size.width)
-                        .h(place.size.height)
-                        .rounded(radius)
-                        .bg(rgba(self.space().theme.tint().0 << 8 | 0xff))
-                }))
-                .children((docked >= 1. || (floating && shown >= 1.)).then(|| {
-                    self.render_sidebar_resize_handle(card, floating, cx)
-                }))
+                if top_tabs {
+                    root.flex_col()
+                        .child(self.render_top_tab_strip(fullscreen, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0()
+                                .child(main_area)
+                                .children(self.render_extension_panel(window, cx)),
+                        )
+                        .children(self.render_tab_menu(window, cx))
+                } else {
+                    root.child(main_area)
+                        .children(self.render_extension_panel(window, cx))
+                        // After the page, so it is on top of it while floating.
+                        .children(sidebar)
+                        // What the hole for a tab in hand shows around the tab: its own
+                        // color, not the dark under the page. The tab is drawn where
+                        // the pointer is now and the hole where it was a frame ago.
+                        .children(in_hand.map(|(place, radius)| {
+                            // Only where the hole is: over the sidebar it would trail
+                            // the tab for all to see.
+                            let place = place.intersect(&self.page_area());
+                            div()
+                                .absolute()
+                                .left(place.origin.x)
+                                .top(place.origin.y)
+                                .w(place.size.width)
+                                .h(place.size.height)
+                                .rounded(radius)
+                                .bg(rgba(self.space().theme.tint().0 << 8 | 0xff))
+                        }))
+                        .children((docked >= 1. || (floating && shown >= 1.)).then(|| {
+                            self.render_sidebar_resize_handle(card, floating, cx)
+                        }))
+                }
             })
     }
 }
@@ -7027,6 +7121,25 @@ mod tests {
         assert_eq!(
             effective_traffic_lights_origin(true, false, true),
             TRAFFIC_LIGHTS_ORIGIN
+        );
+        assert_eq!(
+            effective_traffic_lights_origin_for_layout(true, true, true, false),
+            top_tabs::TOP_TRAFFIC_LIGHTS_ORIGIN
+        );
+        assert_eq!(
+            effective_traffic_lights_origin_for_layout(true, true, false, false),
+            top_tabs::TOP_TRAFFIC_LIGHTS_ORIGIN
+        );
+        assert_eq!(
+            effective_traffic_lights_origin_for_layout(true, true, false, true),
+            TRAFFIC_LIGHTS_ORIGIN
+        );
+        assert_eq!(
+            effective_traffic_lights_origin_for_layout(true, false, false, false),
+            (
+                TRAFFIC_LIGHTS_ORIGIN.0 + MAIN_ISLAND_INSET,
+                TRAFFIC_LIGHTS_ORIGIN.1 + MAIN_ISLAND_INSET
+            )
         );
 
         assert_eq!(

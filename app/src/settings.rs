@@ -74,6 +74,25 @@ impl AgentSecurityMode {
     }
 }
 
+/// Where browser tabs live: vertical sidebar (default) or horizontal top strip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabBarLayout {
+    #[default]
+    Sidebar,
+    Top,
+}
+
+impl TabBarLayout {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "sidebar" => Some(Self::Sidebar),
+            "top" => Some(Self::Top),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Settings {
     /// A built-in engine's id, or `custom`.
@@ -133,6 +152,8 @@ pub struct Settings {
     pub app_icon: String,
     /// Interface language (`zh-CN` default, or `en`).
     pub ui_language: UiLanguage,
+    /// Tab bar placement: vertical sidebar (default) or horizontal top strip.
+    pub tab_bar_layout: TabBarLayout,
     /// Whether anonymous usage counts may be sent (see `telemetry`). `None`
     /// until the person has answered, and nothing is sent until then.
     pub usage_counts: Option<bool>,
@@ -171,6 +192,7 @@ impl Default for Settings {
             onboarded: false,
             app_icon: crate::app_icon::DEFAULT.into(),
             ui_language: UiLanguage::ZhCn,
+            tab_bar_layout: TabBarLayout::default(),
             usage_counts: None,
         }
     }
@@ -367,6 +389,12 @@ impl Settings {
         if let Some(lang) = value["ui_language"].as_str().and_then(UiLanguage::parse) {
             settings.ui_language = lang;
         }
+        if let Some(layout) = value["tab_bar_layout"]
+            .as_str()
+            .and_then(TabBarLayout::parse)
+        {
+            settings.tab_bar_layout = layout;
+        }
         settings.usage_counts = value["usage_counts"].as_bool();
         settings
     }
@@ -471,6 +499,12 @@ impl Settings {
                 next.ui_language = value
                     .as_str()
                     .and_then(UiLanguage::parse)
+                    .ok_or_else(invalid)?;
+            }
+            "tab_bar_layout" => {
+                next.tab_bar_layout = value
+                    .as_str()
+                    .and_then(TabBarLayout::parse)
                     .ok_or_else(invalid)?;
             }
             "link_routes" => {
@@ -675,6 +709,7 @@ mod tests {
             onboarded: true,
             app_icon: "cyber".into(),
             ui_language: UiLanguage::En,
+            tab_bar_layout: TabBarLayout::Top,
             usage_counts: Some(false),
         };
         write_to(&path, &settings).unwrap();
@@ -1150,5 +1185,32 @@ mod tests {
         assert!(defaults
             .with_change("agent_confirm_domains", &json!([123]))
             .is_err());
+    }
+
+    #[test]
+    fn tab_bar_layout_defaults_to_sidebar_and_round_trips() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.tab_bar_layout, TabBarLayout::Sidebar);
+        assert_eq!(
+            Settings::from_json(&json!({})).tab_bar_layout,
+            TabBarLayout::Sidebar
+        );
+        let top = defaults
+            .with_change("tab_bar_layout", &json!("top"))
+            .unwrap();
+        assert_eq!(top.tab_bar_layout, TabBarLayout::Top);
+        assert_eq!(top.to_json()["tab_bar_layout"], "top");
+        assert_eq!(
+            Settings::from_json(&top.to_json()).tab_bar_layout,
+            TabBarLayout::Top
+        );
+        assert_eq!(
+            Settings::from_json(&json!({ "tab_bar_layout": "bottom" })).tab_bar_layout,
+            TabBarLayout::Sidebar
+        );
+        assert!(defaults
+            .with_change("tab_bar_layout", &json!("bottom"))
+            .is_err());
+        assert!(defaults.with_change("tab_bar_layout", &json!(1)).is_err());
     }
 }
