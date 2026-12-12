@@ -51,8 +51,9 @@ Space with an unread badge. Press <kbd>Esc</kbd> at any moment to take over.
 - **Spaces and Splits.** Separate Spaces, each with its own color, pins and
   (optionally) its own profile and extensions. Panes split side by side, and a
   Spaces Overview grid shows them all.
-- **Command bar.** <kbd>⌘K</kbd> for tabs, commands, sums and your local skills.
-  <kbd>⌘⇧M</kbd> copies the page as clean Markdown.
+- **New tabs and command bar.** <kbd>⌘T</kbd> opens a new tab page, and
+  <kbd>⌘L</kbd> / <kbd>⌘K</kbd> opens the command bar for tabs, commands, sums
+  and your local skills. <kbd>⌘⇧M</kbd> copies the page as clean Markdown.
 - **Keyboard hints.** <kbd>⌘⇧F</kbd> labels every link and button on the page,
   so you can click by typing.
 - **Native ad blocking.** Brave's `adblock-rust` runs inside Chromium's network
@@ -165,7 +166,7 @@ await orbit.release({ summary: "Exported items", keep: [p.id], present: "notify"
 <summary><b>The full <code>sedna</code> CLI</b></summary>
 
 ```sh
-sedna mcp [--full | --micro]               # MCP server on stdio (Slim, 7-tool; --full: all 43 tools; --micro: 1-tool code mode)
+sedna mcp [--full | --micro]               # MCP server on stdio (Slim, 3-tool; --full: all 43 tools; --micro: 1-tool code mode)
 sedna run [-e <code> | <file>] [options]   # run a JavaScript workflow (--session, --reset, --timeout-ms, --json)
 sedna session <list | close <id>>          # manage persistent script sessions
 sedna call <tool> [json]                   # single tool call

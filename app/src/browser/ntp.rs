@@ -105,7 +105,7 @@ impl BrowserWindow {
         }
     }
 
-    fn ensure_ntp_search_input(&mut self, cx: &mut Context<Self>) -> Entity<TextInput> {
+    pub(super) fn ensure_ntp_search_input(&mut self, cx: &mut Context<Self>) -> Entity<TextInput> {
         if let Some(input) = &self.ntp.search_input {
             return input.clone();
         }
@@ -225,6 +225,12 @@ impl BrowserWindow {
         });
     }
 
+    fn open_from_ntp(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.navigate_active_new_tab(url.clone(), window, cx) {
+            self.open_tab(url, window, cx);
+        }
+    }
+
     fn submit_ntp_search(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         let engine = crate::settings::current().engine();
         let Some(url) = normalize_url(query, &engine) else {
@@ -235,7 +241,7 @@ impl BrowserWindow {
         if let Some(input) = &self.ntp.search_input {
             input.update(cx, |field, cx| field.set_text(String::new(), false, cx));
         }
-        self.open_tab(url, window, cx);
+        self.open_from_ntp(url, window, cx);
     }
 
     fn cached_favicon_for_site(&self, url: &str, host: &str) -> Option<Arc<RenderImage>> {
@@ -451,13 +457,13 @@ impl BrowserWindow {
             .gap(px(4.))
             .child(link_btn("ntp-link-gmail", "Gmail").on_click(cx.listener(
                 |this, _, window, cx| {
-                    this.open_tab("https://mail.google.com".to_string(), window, cx);
+                    this.open_from_ntp("https://mail.google.com".to_string(), window, cx);
                 },
             )))
             .child(
                 link_btn("ntp-link-images", t("图片", "Images")).on_click(cx.listener(
                     |this, _, window, cx| {
-                        this.open_tab("https://images.google.com".to_string(), window, cx);
+                        this.open_from_ntp("https://images.google.com".to_string(), window, cx);
                     },
                 )),
             )
@@ -647,7 +653,7 @@ impl BrowserWindow {
                                 .hover(|s| s.bg(rgba(colors().glass_hover)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.ntp.search_dropdown_open = false;
-                                    this.open_tab(url.clone(), window, cx);
+                                    this.open_from_ntp(url.clone(), window, cx);
                                 }))
                                 .child(icon_el)
                                 .child(
@@ -728,7 +734,7 @@ impl BrowserWindow {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(colors().glass_hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_tab(open_url.clone(), window, cx);
+                        this.open_from_ntp(open_url.clone(), window, cx);
                     }))
                     .child(
                         div()
@@ -941,7 +947,7 @@ impl BrowserWindow {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(colors().glass_hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_tab(open_url.clone(), window, cx);
+                        this.open_from_ntp(open_url.clone(), window, cx);
                     }))
                     .child(icon_el)
                     .child(

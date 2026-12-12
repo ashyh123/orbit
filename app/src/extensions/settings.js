@@ -129,7 +129,7 @@ const I18N = {
   importBookmarksNote: ['将作为折叠文件夹导入（或导入为 Arc 空间与个人收藏），自动跳过 Sedna 中已有的重复项。', 'Added as collapsed folders (or Arc Spaces & Favorites). Duplicates already in Sedna are skipped.'],
   importBookmarksAria: ['导入书签', 'Import bookmarks'],
   importHistory: ['浏览历史记录', 'Browsing history'],
-  importHistoryNote: ['导入后即可在命令栏（⌘T）中直接搜索。', 'Searchable right away in the Command Bar (⌘T).'],
+  importHistoryNote: ['导入后即可在命令栏（⌘L）中直接搜索。', 'Searchable right away in the Command Bar (⌘L).'],
   importHistoryAria: ['导入浏览历史记录', 'Import browsing history'],
   importExtensions: ['扩展', 'Extensions'],
   importExtensionsNote: ['自动安装对应的 Chrome 应用商店（MV3）扩展。', 'Installs matching Chrome Web Store (MV3) extensions.'],

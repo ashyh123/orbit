@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path};
 
-use orbit_agent::tools::TOOLS;
+use orbit_agent::tools::{SLIM_TOOL_NAMES, TOOLS};
 
 const DOCS: &[&str] = &["README.md", "AGENTS.md", "docs/agents.md"];
 
@@ -78,5 +78,29 @@ fn docs_reference_onboarding_commands() {
                 "{doc} does not mention onboarding command `{cmd}`"
             );
         }
+    }
+}
+
+#[test]
+fn docs_quote_real_slim_and_micro_tool_counts() {
+    let slim_label = format!("{}-tool", SLIM_TOOL_NAMES.len());
+    for doc in ["README.md", "docs/agents.md"] {
+        let text = read(doc);
+        assert!(
+            text.contains(&slim_label),
+            "{doc} should document Slim mode as {slim_label}"
+        );
+        assert!(
+            text.contains("1-tool"),
+            "{doc} should document Micro mode as 1-tool"
+        );
+    }
+    for doc in DOCS {
+        let text = read(doc);
+        assert!(
+            !text.contains("7-tool"),
+            "{doc} contains stale `7-tool` reference (Slim has {} tools)",
+            SLIM_TOOL_NAMES.len()
+        );
     }
 }
