@@ -10,9 +10,9 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px, rgb, rgba, AnyElement, App, Context, ElementId, Entity, FocusHandle,
+    div, prelude::*, px, rgb, rgba, AnyElement, App, Context, Div, ElementId, Entity, FocusHandle,
     FontWeight, ImageSource, InteractiveElement, KeyDownEvent, MouseButton, RenderImage, Role,
-    SharedString, Window,
+    SharedString, Stateful, Window,
 };
 
 use super::{browser_field, profile_key, BrowserWindow, FieldKey};
@@ -24,7 +24,7 @@ use crate::{
         NtpPrefsStore, NtpShortcut, NtpTheme, ResolvedShortcut, TopSite,
     },
     prefs::load_cached_favicon,
-    style::*,
+    style::{colors, icon, is_dark, pill_active_bg, ring_active},
     text_input::{self, TextInput},
     url::{display_host, normalize_url},
 };
@@ -762,24 +762,7 @@ impl BrowserWindow {
                             .opacity(0.)
                             .group_hover(group_name, |s| s.opacity(1.))
                             .child(
-                                div()
-                                    .id(ElementId::NamedInteger(
-                                        "ntp-shortcut-edit".into(),
-                                        idx as u64,
-                                    ))
-                                    .role(Role::Button)
-                                    .size(px(20.))
-                                    .rounded_full()
-                                    .bg(rgba(colors().menu))
-                                    .border_1()
-                                    .border_color(rgba(colors().stroke))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                                    )
+                                shortcut_action_button("ntp-shortcut-edit", idx, "pencil", cx)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.open_ntp_shortcut_modal(
@@ -789,33 +772,14 @@ impl BrowserWindow {
                                             window,
                                             cx,
                                         );
-                                    }))
-                                    .child(icon("pencil", rgba(colors().text_dim))),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id(ElementId::NamedInteger(
-                                        "ntp-shortcut-remove".into(),
-                                        idx as u64,
-                                    ))
-                                    .role(Role::Button)
-                                    .size(px(20.))
-                                    .rounded_full()
-                                    .bg(rgba(colors().menu))
-                                    .border_1()
-                                    .border_color(rgba(colors().stroke))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                                    )
+                                shortcut_action_button("ntp-shortcut-remove", idx, "x", cx)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.remove_ntp_shortcut(&remove_shortcut, cx);
-                                    }))
-                                    .child(icon("x", rgba(colors().text_dim))),
+                                    })),
                             ),
                     )
                     .into_any_element()
@@ -1190,23 +1154,27 @@ impl BrowserWindow {
                             .child(t("标志样式", "Logo")),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(
+                        div().flex().gap(px(8.)).children(
+                            [
+                                ("ntp-logo-google", "Google", NtpLogo::Google),
+                                ("ntp-logo-sedna", "Sedna", NtpLogo::Sedna),
+                            ]
+                            .into_iter()
+                            .map(|(id, label, logo)| {
+                                let active = current_logo == logo;
                                 div()
-                                    .id("ntp-logo-google")
+                                    .id(id)
                                     .role(Role::Button)
                                     .flex_1()
                                     .py(px(6.))
                                     .rounded(px(8.))
-                                    .bg(rgba(if current_logo == NtpLogo::Google {
+                                    .bg(rgba(if active {
                                         pill_active_bg()
                                     } else {
                                         colors().glass
                                     }))
                                     .border_1()
-                                    .border_color(rgba(if current_logo == NtpLogo::Google {
+                                    .border_color(rgba(if active {
                                         ring_active()
                                     } else {
                                         colors().stroke
@@ -1215,42 +1183,14 @@ impl BrowserWindow {
                                     .text_xs()
                                     .text_color(rgba(colors().text))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.update_ntp_prefs(cx, |prefs| {
-                                            prefs.logo = NtpLogo::Google;
+                                            prefs.logo = logo;
                                         });
                                     }))
-                                    .child("Google"),
-                            )
-                            .child(
-                                div()
-                                    .id("ntp-logo-sedna")
-                                    .role(Role::Button)
-                                    .flex_1()
-                                    .py(px(6.))
-                                    .rounded(px(8.))
-                                    .bg(rgba(if current_logo == NtpLogo::Sedna {
-                                        pill_active_bg()
-                                    } else {
-                                        colors().glass
-                                    }))
-                                    .border_1()
-                                    .border_color(rgba(if current_logo == NtpLogo::Sedna {
-                                        ring_active()
-                                    } else {
-                                        colors().stroke
-                                    }))
-                                    .text_center()
-                                    .text_xs()
-                                    .text_color(rgba(colors().text))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.update_ntp_prefs(cx, |prefs| {
-                                            prefs.logo = NtpLogo::Sedna;
-                                        });
-                                    }))
-                                    .child("Sedna"),
-                            ),
+                                    .child(label)
+                            }),
+                        ),
                     ),
             )
             .child(
@@ -1379,54 +1319,16 @@ impl BrowserWindow {
                             .text_color(rgba(colors().text))
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(colors().text_dim))
-                                    .child(t("名称", "Name")),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(8.))
-                                    .rounded(px(8.))
-                                    .bg(rgba(card_bg))
-                                    .border_1()
-                                    .border_color(rgba(colors().stroke))
-                                    .text_sm()
-                                    .text_color(rgba(colors().text))
-                                    .child(modal.name_input),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(colors().text_dim))
-                                    .child(t("网址", "URL")),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(8.))
-                                    .rounded(px(8.))
-                                    .bg(rgba(card_bg))
-                                    .border_1()
-                                    .border_color(rgba(colors().stroke))
-                                    .text_sm()
-                                    .text_color(rgba(colors().text))
-                                    .child(modal.url_input),
-                            ),
-                    )
+                    .child(modal_input_field(
+                        t("名称", "Name"),
+                        modal.name_input,
+                        card_bg,
+                    ))
+                    .child(modal_input_field(
+                        t("网址", "URL"),
+                        modal.url_input,
+                        card_bg,
+                    ))
                     .when_some(modal.error, |d, err| {
                         d.child(div().text_xs().text_color(rgba(colors().danger)).child(err))
                     })
@@ -1476,6 +1378,55 @@ impl BrowserWindow {
             )
             .into_any_element()
     }
+}
+
+fn shortcut_action_button(
+    id_prefix: &'static str,
+    idx: usize,
+    icon_name: &'static str,
+    cx: &mut Context<BrowserWindow>,
+) -> Stateful<Div> {
+    div()
+        .id(ElementId::NamedInteger(id_prefix.into(), idx as u64))
+        .role(Role::Button)
+        .size(px(20.))
+        .rounded_full()
+        .bg(rgba(colors().menu))
+        .border_1()
+        .border_color(rgba(colors().stroke))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(icon(icon_name, rgba(colors().text_dim)))
+}
+
+fn modal_input_field(label: &'static str, input: Entity<TextInput>, card_bg: u32) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgba(colors().text_dim))
+                .child(label),
+        )
+        .child(
+            div()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(rgba(card_bg))
+                .border_1()
+                .border_color(rgba(colors().stroke))
+                .text_sm()
+                .text_color(rgba(colors().text))
+                .child(input),
+        )
 }
 
 fn top_sites_from_history(entries: &[HistoryEntry]) -> Vec<TopSite> {

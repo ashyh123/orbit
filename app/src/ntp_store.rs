@@ -53,7 +53,7 @@ pub enum NtpTheme {
 }
 
 impl NtpTheme {
-    pub const ALL: &'static [Self] = &[
+    pub const ALL: &[Self] = &[
         Self::Charcoal,
         Self::Oled,
         Self::Indigo,
@@ -61,34 +61,28 @@ impl NtpTheme {
         Self::Rose,
     ];
 
-    pub fn canvas_bg(self, dark: bool) -> u32 {
+    /// `(canvas_bg, card_bg)` for `(self, dark)`.
+    fn surfaces(self, dark: bool) -> (u32, u32) {
         match (self, dark) {
-            (Self::Charcoal, true) => 0x1a1a1dff,
-            (Self::Charcoal, false) => 0xf4f4f6ff,
-            (Self::Oled, true) => 0x000000ff,
-            (Self::Oled, false) => 0xffffffff,
-            (Self::Indigo, true) => 0x151828ff,
-            (Self::Indigo, false) => 0xeeeffaff,
-            (Self::Forest, true) => 0x131d19ff,
-            (Self::Forest, false) => 0xecf5f0ff,
-            (Self::Rose, true) => 0x22151bff,
-            (Self::Rose, false) => 0xfbf0f4ff,
+            (Self::Charcoal, true) => (0x1a1a1dff, 0x252529ff),
+            (Self::Charcoal, false) => (0xf4f4f6ff, 0xffffffff),
+            (Self::Oled, true) => (0x000000ff, 0x121214ff),
+            (Self::Oled, false) => (0xffffffff, 0xf5f5f7ff),
+            (Self::Indigo, true) => (0x151828ff, 0x1f243aff),
+            (Self::Indigo, false) => (0xeeeffaff, 0xffffffff),
+            (Self::Forest, true) => (0x131d19ff, 0x1c2a24ff),
+            (Self::Forest, false) => (0xecf5f0ff, 0xffffffff),
+            (Self::Rose, true) => (0x22151bff, 0x2e1e26ff),
+            (Self::Rose, false) => (0xfbf0f4ff, 0xffffffff),
         }
     }
 
+    pub fn canvas_bg(self, dark: bool) -> u32 {
+        self.surfaces(dark).0
+    }
+
     pub fn card_bg(self, dark: bool) -> u32 {
-        match (self, dark) {
-            (Self::Charcoal, true) => 0x252529ff,
-            (Self::Charcoal, false) => 0xffffffff,
-            (Self::Oled, true) => 0x121214ff,
-            (Self::Oled, false) => 0xf5f5f7ff,
-            (Self::Indigo, true) => 0x1f243aff,
-            (Self::Indigo, false) => 0xffffffff,
-            (Self::Forest, true) => 0x1c2a24ff,
-            (Self::Forest, false) => 0xffffffff,
-            (Self::Rose, true) => 0x2e1e26ff,
-            (Self::Rose, false) => 0xffffffff,
-        }
+        self.surfaces(dark).1
     }
 
     pub fn swatch_bg(self) -> u32 {
