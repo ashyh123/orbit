@@ -108,6 +108,32 @@ pub fn space_names(cx: &App) -> Vec<(u64, String)> {
 }
 
 /// The page a new window or tab opens on: the chosen search engine's.
+pub(super) const NEW_TAB_URL: &str = "orbit://newtab";
+
+pub(super) fn is_new_tab_url(url: &str) -> bool {
+    url == NEW_TAB_URL
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToastPlacement {
+    None,
+    Floating,
+    Sidebar,
+    TopStrip,
+}
+
+pub(super) fn toast_placement(has_toast: bool, windowed: bool, top_tabs: bool) -> ToastPlacement {
+    if !has_toast {
+        ToastPlacement::None
+    } else if !windowed {
+        ToastPlacement::Floating
+    } else if top_tabs {
+        ToastPlacement::TopStrip
+    } else {
+        ToastPlacement::Sidebar
+    }
+}
+
 fn home_url() -> String {
     crate::dev::var("ORBIT_DEV_HOME")
         .unwrap_or_else(|_| crate::settings::current().engine().home_url().to_string())
@@ -210,6 +236,9 @@ impl Tab {
     }
 
     fn title(&self, cx: &App) -> String {
+        if self.webview.is_none() && is_new_tab_url(&self.url) {
+            return t("新标签页", "New Tab").to_string();
+        }
         let live = self
             .webview
             .as_ref()
@@ -1935,15 +1964,27 @@ impl BrowserWindow {
             }
         }
 
-        let Some(webview) = self.load_tab(id, false, window, cx) else {
-            return;
+        let is_unloaded_ntp = self
+            .tab_mut(id)
+            .is_some_and(|tab| tab.webview.is_none() && is_new_tab_url(&tab.url));
+        let focus_target = if is_unloaded_ntp {
+            if let Some(tab) = self.tab_mut(id) {
+                tab.last_used = crate::session::unix_now();
+            }
+            self.ensure_ntp_search_input(cx);
+            self.ntp.search_focus.clone()
+        } else {
+            let Some(webview) = self.load_tab(id, false, window, cx) else {
+                return;
+            };
+            // A dead page stays hidden behind the recovery card.
+            let crashed = self.tab_mut(id).is_some_and(|tab| {
+                tab.last_used = crate::session::unix_now();
+                tab.crashed.is_some()
+            });
+            webview.read(cx).set_hidden(crashed);
+            webview.focus_handle(cx)
         };
-        // A dead page stays hidden behind the recovery card.
-        let crashed = self.tab_mut(id).is_some_and(|tab| {
-            tab.last_used = crate::session::unix_now();
-            tab.crashed.is_some()
-        });
-        webview.read(cx).set_hidden(crashed);
         // What the person shows is not the agent's target: only the agent's
         // own calls move `control.active_tab`.
         self.active = Some(id);
@@ -1963,7 +2004,7 @@ impl BrowserWindow {
         self.recent.retain(|recent| *recent != id);
         self.recent.insert(0, id);
         if self.command_bar.is_none() {
-            window.focus(&webview.focus_handle(cx), cx);
+            window.focus(&focus_target, cx);
         }
         self.sync_current_takeover_overlay(window, cx);
         cx.notify();
@@ -1983,6 +2024,9 @@ impl BrowserWindow {
         }
         // A tab put to sleep picks up where it was.
         let url = tab.resume_url.take().unwrap_or_else(|| tab.url.clone());
+        if is_new_tab_url(&url) {
+            return None;
+        }
         let profile = tab.profile.clone();
         let webview = self.build_webview(id, &url, profile.as_deref(), hidden, window, cx);
         self.tab_mut(id)?.webview = Some(webview.clone());
@@ -1994,12 +2038,38 @@ impl BrowserWindow {
         self.activate(id, window, cx);
     }
 
-    /// Opens a fresh browser tab at the default engine home page (Google by
-    /// default), dismissing open overlays so the new page receives focus.
+    /// Opens a fresh New Tab Page tab, dismissing open overlays and focusing
+    /// the NTP search box.
     fn open_new_tab_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_command_bar(cx);
         self.close_spaces_overview(window, cx);
-        self.open_tab(home_url(), window, cx);
+        let id = self.add_tab(NEW_TAB_URL.to_string(), String::new(), "world", false);
+        self.activate(id, window, cx);
+    }
+
+    /// Navigates the active tab in place when it is an unloaded NTP tab,
+    /// returning `true` if handled.
+    pub(super) fn navigate_active_new_tab(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(active_id) = self.active else {
+            return false;
+        };
+        let is_ntp = self
+            .tab_mut(active_id)
+            .is_some_and(|tab| tab.webview.is_none() && is_new_tab_url(&tab.url));
+        if !is_ntp {
+            return false;
+        }
+        if let Some(tab) = self.tab_mut(active_id) {
+            tab.url = url;
+            tab.title.clear();
+        }
+        self.activate(active_id, window, cx);
+        true
     }
 
     /// Opens what a tab shows in a new Today tab right after it, or at the
@@ -3349,8 +3419,12 @@ impl BrowserWindow {
         let text = if new_tab {
             String::new()
         } else {
-            let url = self.active_tab().map(|tab| tab.url(cx));
-            crate::extensions::display_url(&url.unwrap_or_default())
+            let url = self.active_tab().map(|tab| tab.url(cx)).unwrap_or_default();
+            if is_new_tab_url(&url) {
+                String::new()
+            } else {
+                crate::extensions::display_url(&url)
+            }
         };
         // Most recently used first, then the rest in sidebar order.
         // Tabs in every space: picking one in another space switches to it.
@@ -3458,6 +3532,11 @@ impl BrowserWindow {
                         self.clear_active_crash(cx);
                         webview.read(cx).load_url(url);
                         self.focus_page(window, cx);
+                    }
+                    (None, false, None) => {
+                        if !self.navigate_active_new_tab(url.clone(), window, cx) {
+                            self.open_tab(url.clone(), window, cx);
+                        }
                     }
                     _ => self.open_tab(url.clone(), window, cx),
                 }
@@ -4276,8 +4355,12 @@ impl BrowserWindow {
     /// The address pill in the top toolbar: clean full-width pill showing the
     /// active host or prompt. Clicking it opens the command bar on the URL.
     fn render_address_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let url = self.active_tab().map(|tab| tab.url(cx)).unwrap_or_default();
-        let url = crate::extensions::display_url(&url);
+        let raw_url = self.active_tab().map(|tab| tab.url(cx)).unwrap_or_default();
+        let url = if is_new_tab_url(&raw_url) {
+            String::new()
+        } else {
+            crate::extensions::display_url(&raw_url)
+        };
         let empty = url.is_empty();
         let address_bounds = self.address_bar_bounds.clone();
         let locate = canvas(
@@ -5192,10 +5275,14 @@ impl BrowserWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let toast_line = self
-            .toast
-            .clone()
-            .filter(|_| self.page_is_windowed(cx))
+        let show_sidebar_toast = toast_placement(
+            self.toast.is_some(),
+            self.page_is_windowed(cx),
+            self.is_top_tabs(),
+        ) == ToastPlacement::Sidebar;
+        let toast_line = show_sidebar_toast
+            .then(|| self.toast.clone())
+            .flatten()
             .map(|toast| {
                 div()
                     .flex()
@@ -6315,11 +6402,11 @@ impl BrowserWindow {
         } else {
             (None, find_bar)
         };
-        // Over a windowed page, toasts show in the sidebar footer instead.
-        let toast = self
-            .toast
-            .clone()
-            .filter(|_| !windowed)
+        // Over a windowed page, toasts show in the sidebar footer or top tab strip.
+        let toast = (toast_placement(self.toast.is_some(), windowed, top_tabs)
+            == ToastPlacement::Floating)
+            .then(|| self.toast.clone())
+            .flatten()
             .map(|text| self.render_toast(text));
 
         div()
@@ -7198,6 +7285,37 @@ mod tests {
             10,
         );
         assert_eq!(normal_results.len(), 3);
+    }
+
+    #[test]
+    fn new_tab_url_matches_only_exact_sentinel() {
+        assert!(is_new_tab_url(NEW_TAB_URL));
+        assert!(!is_new_tab_url("orbit://newtab/"));
+        assert!(!is_new_tab_url("https://example.com"));
+        assert!(!is_new_tab_url(""));
+    }
+
+    #[test]
+    fn new_tab_title_and_label_hide_raw_sentinel() {
+        let tab = Tab::unloaded(1, NEW_TAB_URL.to_string(), String::new(), false);
+        assert!(tab.webview.is_none());
+        assert!(is_new_tab_url(&tab.url));
+        assert_eq!(tab.name, None);
+    }
+
+    #[test]
+    fn toast_placement_covers_all_layout_modes() {
+        assert_eq!(toast_placement(false, false, false), ToastPlacement::None);
+        assert_eq!(toast_placement(false, true, false), ToastPlacement::None);
+        assert_eq!(toast_placement(false, true, true), ToastPlacement::None);
+        assert_eq!(toast_placement(false, false, true), ToastPlacement::None);
+        assert_eq!(
+            toast_placement(true, false, false),
+            ToastPlacement::Floating
+        );
+        assert_eq!(toast_placement(true, false, true), ToastPlacement::Floating);
+        assert_eq!(toast_placement(true, true, false), ToastPlacement::Sidebar);
+        assert_eq!(toast_placement(true, true, true), ToastPlacement::TopStrip);
     }
 }
 

@@ -2632,7 +2632,7 @@ mod tests {
                     let value = { ok: true };
                     if (method === "eval") {
                         const code = args.expression || "";
-                        if (code.includes("_resolveTextFilter")) {
+                        if (code.includes("_evalLocatorChain")) {
                             if (code.includes("missing-card")) {
                                 value = { value: null };
                             } else {
@@ -2798,8 +2798,8 @@ mod tests {
                                     submitReveal: null,
                                 }
                             };
-                        } else if (code.includes("_resolveTextFilter")) {
-                            value = { value: "css:[data-orbit-loc=\"opt1\"]" };
+                        } else if (code.includes("_resolveComboboxOption")) {
+                            value = { value: { locator: "css:[data-orbit-loc=\"opt1\"]" } };
                         } else {
                             value = { value: { errors: [], status: ["Saved"] } };
                         }
@@ -2888,8 +2888,8 @@ mod tests {
                                     submitReveal: null,
                                 }
                             };
-                        } else if (code.includes("_resolveTextFilter")) {
-                            value = { value: "css:[data-orbit-loc=\"auto1\"]" };
+                        } else if (code.includes("_resolveComboboxOption")) {
+                            value = { value: { locator: "css:[data-orbit-loc=\"auto1\"]" } };
                         } else {
                             value = { value: { errors: [], status: ["Saved"] } };
                         }
@@ -2951,7 +2951,7 @@ mod tests {
             && c["args"]["expression"]
                 .as_str()
                 .unwrap_or("")
-                .contains("_resolveTextFilter")));
+                .contains("_resolveComboboxOption")));
         assert!(arr
             .iter()
             .any(|c| c["method"] == "click"

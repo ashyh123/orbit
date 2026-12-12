@@ -165,6 +165,28 @@ impl BrowserWindow {
                     this.open_new_tab_home(window, cx);
                 }),
             );
+        let toast_pill =
+            (super::toast_placement(self.toast.is_some(), self.page_is_windowed(cx), true)
+                == super::ToastPlacement::TopStrip)
+                .then(|| self.toast.clone())
+                .flatten()
+                .map(|toast| {
+                    div()
+                        .id("top-strip-toast")
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .h(px(24.))
+                        .max_w(px(260.))
+                        .px(px(10.))
+                        .rounded_full()
+                        .bg(rgba(canvas_bg()))
+                        .border_1()
+                        .border_color(rgba(main_island_border()))
+                        .text_xs()
+                        .text_color(rgba(colors().text))
+                        .child(div().truncate().child(toast))
+                });
 
         div()
             .flex()
@@ -201,6 +223,7 @@ impl BrowserWindow {
                     .children(regular_items)
                     .child(new_tab_button),
             )
+            .children(toast_pill)
             .child(self.render_layout_switch_button("switch-to-sidebar", false, cx))
     }
 
