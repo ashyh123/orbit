@@ -143,6 +143,9 @@ class Sources(unittest.TestCase):
         pump = self.source("crates/gpui-cef/src/platform/cef/pump.rs")
         self.assertIn('log::info!("shutting CEF down")', pump)
         self.assertIn('"could not start: {detail}"', self.source("app/src/crash.rs"))
+        main = self.source("app/src/main.rs")
+        self.assertIn('startup_mark("windows opened ahead")', main)
+        self.assertIn('"startup: {step} at', main)
 
 
 class CodecPackaging(unittest.TestCase):

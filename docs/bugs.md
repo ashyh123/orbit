@@ -57,6 +57,7 @@
 | [BUG-047](#bug-047) | 待修复 | [P2] 固定或收藏空白新标签后，首次导航会改写固定网址 | `app/src/browser.rs`、`app/src/browser/ntp.rs` | 2026-12-13 |
 | [BUG-048](#bug-048) | 待修复 | [P2] ⌘⇧T 恢复标签后按 ⌘Z，同一次关闭会再次恢复 | `app/src/browser.rs` | 2026-12-13 |
 | [BUG-049](#bug-049) | 待修复 | [P2] 清除恰好一个后台标签后撤销，会抢走当前页焦点 | `app/src/browser.rs` | 2026-12-13 |
+| [BUG-050](#bug-050) | 已修复 | [P0] 前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化） | `app/src/ntp_store.rs`、`app/src/browser/ntp.rs`、`app/src/main.rs`、`scripts/smoke_test.py` | 2026-12-13 |
 
 ---
 
@@ -662,3 +663,13 @@
 - **复现** 两个普通标签 A、B，B 活动。按 ⌘⇧K 清除后台的 A，再按 ⌘Z，窗口跳到 A。若同时清除两个后台标签，撤销后仍停在当前页。两组均通过 GPUI 按键复验。
 - **根因** `app/src/browser.rs:2698–2729` 只保存清除的项目。`2274–2281,2329–2331` 期望批量清除后在后台恢复，却用 `batch.len() == 1` 判断是否为单页关闭。
 - **建议与规避** 在撤销记录中保存操作种类，让清除操作无论恢复多少项都保留当前活动页。补测清除一项、两项以及单独关闭。暂在撤销后切回原页。
+
+---
+
+<a id="bug-050"></a>
+## BUG-050　前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化）
+
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/ntp_store.rs`、`app/src/browser/ntp.rs`、`app/src/main.rs`、`scripts/smoke_test.py`
+- **根因**：前台启动且没有别的实例在跑时，`launch` 先用 `open_ahead` 打开窗口，`BrowserWindow::bare` → `NtpState::new` 读取 `NtpPrefsStore` 全局状态；而 `NtpPrefsStore::init` 要到之后的 `finish_launch` 才执行，于是 panic `no state of type NtpPrefsStoreHandle exists`。smoke/verify 都带 `ORBIT_DEV_BACKGROUND=1` 启动，跳过了 `open_ahead`，所以没测出来。
+- **修复**：去掉启动时的 `NtpPrefsStore::init`，改为 `NtpPrefsStore::get_or_init`：第一个需要它的窗口从 profile 读文件创建，之后都复用同一个实例，不再依赖启动顺序。smoke 新增最后一项 `foreground-launch`：不带 `ORBIT_DEV_BACKGROUND` 重启，断言日志里出现 `startup: windows opened ahead` 且没有 panic。
+- **验证**：`just fmt-check && just clippy && just test`；`just smoke --only foreground-launch,crash-restore,quit-and-session-restore`（3 ok）；撤回修复后 `foreground-launch` 失败（exit 1）；全新 `HOME` 前台启动 20 秒存活、无 panic。

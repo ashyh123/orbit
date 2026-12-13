@@ -372,6 +372,9 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 <button id="same-iframe-btn" type="button" onclick="this.textContent='Same Iframe Clicked'">
                   Same Origin Iframe
                 </button>
+                <button id="frame-text-btn" type="button" onclick="this.textContent='Frame Text Clicked'">
+                  Frame Text Target
+                </button>
                 """,
             )
             self._send(body)

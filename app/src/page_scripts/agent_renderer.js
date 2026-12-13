@@ -2579,10 +2579,9 @@
       ok: true,
       node_id: nodeId,
       frame_id: chosen.frameId,
-      frame_offset: {
-        x: chosen.offsetX,
-        y: chosen.offsetY,
-      },
+      // What the browser adds to this renderer's points. aim, tx_click and
+      // the rest already include same-origin frame offsets, so nothing here.
+      frame_offset: { x: 0, y: 0 },
       rect: {
         x: r.left + chosen.offsetX,
         y: r.top + chosen.offsetY,
