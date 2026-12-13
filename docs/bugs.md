@@ -58,6 +58,7 @@
 | [BUG-048](#bug-048) | 待修复 | [P2] ⌘⇧T 恢复标签后按 ⌘Z，同一次关闭会再次恢复 | `app/src/browser.rs` | 2026-12-13 |
 | [BUG-049](#bug-049) | 待修复 | [P2] 清除恰好一个后台标签后撤销，会抢走当前页焦点 | `app/src/browser.rs` | 2026-12-13 |
 | [BUG-050](#bug-050) | 已修复 | [P0] 前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化） | `app/src/ntp_store.rs`、`app/src/browser/ntp.rs`、`app/src/main.rs`、`scripts/smoke_test.py` | 2026-12-13 |
+| [BUG-051](#bug-051) | 待修复 | [P2 UI/UX] 侧边栏与顶部标签栏混入一键布局切换按钮（且复用“收起侧边栏”图标），应收敛至外观设置 | `app/src/browser.rs`、`app/src/browser/top_tabs.rs` | 2026-12-13 |
 
 ---
 
@@ -662,3 +663,20 @@
 - **根因**：前台启动且没有别的实例在跑时，`launch` 先用 `open_ahead` 打开窗口，`BrowserWindow::bare` → `NtpState::new` 读取 `NtpPrefsStore` 全局状态；而 `NtpPrefsStore::init` 要到之后的 `finish_launch` 才执行，于是 panic `no state of type NtpPrefsStoreHandle exists`。smoke/verify 都带 `ORBIT_DEV_BACKGROUND=1` 启动，跳过了 `open_ahead`，所以没测出来。
 - **修复**：去掉启动时的 `NtpPrefsStore::init`，改为 `NtpPrefsStore::get_or_init`：第一个需要它的窗口从 profile 读文件创建，之后都复用同一个实例，不再依赖启动顺序。smoke 新增最后一项 `foreground-launch`：不带 `ORBIT_DEV_BACKGROUND` 重启，断言日志里出现 `startup: windows opened ahead` 且没有 panic。
 - **验证**：`just fmt-check && just clippy && just test`；`just smoke --only foreground-launch,crash-restore,quit-and-session-restore`（3 ok）；撤回修复后 `foreground-launch` 失败（exit 1）；全新 `HOME` 前台启动 20 秒存活、无 panic。
+
+---
+
+<a id="bug-051"></a>
+## BUG-051　侧边栏顶栏出现两个一模一样的“收起侧边栏”图标，且布局切换按钮缺少悬停提示
+
+- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/top_tabs.rs`
+- **现象** 在侧边栏模式下，窗口左上角侧边栏顶栏同时出现两个完全相同的“侧边栏收缩”图标（一个紧挨红黄绿交通灯右侧，一个在放大镜筛选按钮左侧），且右侧按钮鼠标悬停时没有提示文字。
+- **根因**（见 `origin/main` / `v0.3.9`）
+  1. `app/src/browser.rs:4335-4347`（`render_titlebar`）在侧边栏顶栏同时放了两个不同功能的按钮：左侧 `render_sidebar_toggle("sidebar", cx)`（隐藏/显示侧边栏 `⌘S`，`app/src/browser.rs:4150-4167`）和右侧 `render_layout_switch_button("switch-to-top-tabs", true, cx)`（将标签栏切换为顶部横向模式，`app/src/browser/top_tabs.rs:94-114`）。
+  2. 两个按钮复用了完全相同的图标 `layout-sidebar-left-collapse.svg`（`app/src/browser.rs:4154` 与 `app/src/browser/top_tabs.rs:102`），顶部标签栏右上角（`app/src/browser/top_tabs.rs:227`）也挂了对应的 `switch-to-sidebar` 按钮。
+  3. `top_strip_icon_button`（`app/src/browser/top_tabs.rs:50-71`）只设置了 `.aria_label(label)`，没有调用 `ui::labelled`（`app/src/ui.rs:69-71`），导致鼠标悬停无 tooltip 提示。
+- **修复方案（已确认）**
+  1. 彻底移除侧边栏顶栏的 `switch-to-top-tabs` 按钮（`app/src/browser.rs:4339, 4345`）与顶部标签栏右上角的 `switch-to-sidebar` 按钮（`app/src/browser/top_tabs.rs:227`），删除不再使用的 `render_layout_switch_button` 与 `toggle_tab_bar_layout`。
+  2. 侧边栏与顶部标签栏完全解耦，布局选择统一收敛到「设置 → 外观」（`app/src/extensions/settings.html:131-139` 已有「侧边栏 / 顶部标签栏」选项）。
+  3. 在设置变更回调切到 `TabBarLayout::Top` 时同步清理 `peeking`、`peek_task`、`sidebar_drag` 等仅属于侧边栏的临时状态，避免残留；补测验证切换布局时不残留侧边栏临时态。
+- **临时规避** 左边图标是隐藏/显示侧边栏（同 `⌘S`），右边图标是切换到顶部标签栏；也可直接在「设置 → 外观」中切换回侧边栏或顶部标签栏。
