@@ -354,6 +354,28 @@ class VerifyHarnessTests(unittest.TestCase):
                 verify.check_files_net_cdp(fake_ctx)
         self.assertIn("cleanup clear_rules boom", stderr_buf.getvalue())
 
+    def test_validate_iframe_reading_checks_wait_flags_and_read_markers(self) -> None:
+        good = {
+            "w1": True,
+            "w2": True,
+            "w3": True,
+            "iframeText": "Top\n\nIFRAME_L1_READY\n\nIFRAME_L2_READY\n\nIFRAME_REPLACED_READY",
+        }
+        verify._validate_iframe_reading(good)
+
+        with self.assertRaisesRegex(harness_client.CheckFailed, "IFRAME_L2_READY"):
+            verify._validate_iframe_reading({**good, "w2": False})
+
+        with self.assertRaisesRegex(harness_client.CheckFailed, "IFRAME_L2_READY"):
+            verify._validate_iframe_reading(
+                {**good, "iframeText": "IFRAME_L1_READY\n\nIFRAME_REPLACED_READY"}
+            )
+
+        with self.assertRaisesRegex(harness_client.CheckFailed, "IFRAME_INITIAL"):
+            verify._validate_iframe_reading(
+                {**good, "iframeText": good["iframeText"] + "\n\nIFRAME_INITIAL"}
+            )
+
 
 class SmokeTestHelpersTests(unittest.TestCase):
     def test_all_23_smoke_checks_registered(self) -> None:

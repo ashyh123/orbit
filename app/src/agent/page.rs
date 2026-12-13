@@ -64,6 +64,42 @@ const SCROLL_SAMPLE_JS: &str = r#"function () {
 }"#;
 /// The most text `read` gives back, in characters.
 const MAX_READ: usize = 60_000;
+const PAGE_READ_JS: &str = r#"(() => {
+  const parts = [];
+  const seen = new Set();
+  const visit = (d, depth) => {
+    if (!d || seen.has(d)) return;
+    seen.add(d);
+    const t = d.body && typeof d.body.innerText === 'string' ? d.body.innerText.trim() : '';
+    if (t) parts.push(t);
+    if (depth >= 3) return;
+    const frames = [
+      ...(d.getElementsByTagName ? Array.from(d.getElementsByTagName('iframe')) : []),
+      ...(d.getElementsByTagName ? Array.from(d.getElementsByTagName('frame')) : []),
+    ];
+    for (const f of frames) {
+      let c = null;
+      try { c = f.contentDocument; } catch (_) {}
+      if (c) visit(c, depth + 1);
+    }
+  };
+  visit(document, 0);
+  return { title: document.title, url: location.href, text: parts.join('\n\n') };
+})()"#;
+
+fn format_read_output(page: &Value) -> String {
+    let text = page["text"].as_str().unwrap_or_default().trim();
+    let mut shown: String = text.chars().take(MAX_READ).collect();
+    if shown.len() < text.len() {
+        shown.push_str("\n… (the page goes on; this is the first part of it)");
+    }
+    format!(
+        "{}\n{}\n\n{}",
+        page["title"].as_str().unwrap_or_default(),
+        page["url"].as_str().unwrap_or_default(),
+        shown
+    )
+}
 /// Maximum number of console or network log entries retained per tab.
 const MAX_LOGS: usize = 200;
 /// Maximum number of tracked inflight request metadata entries before pruning.
@@ -3630,21 +3666,8 @@ impl Page {
 
     /// The page's text, for reading, with its title and address.
     pub fn read(&self) -> Result<String, String> {
-        let page = self.ask(
-            "({ title: document.title, url: location.href, \
-               text: document.body ? document.body.innerText : '' })",
-        )?;
-        let text = page["text"].as_str().unwrap_or_default().trim();
-        let mut shown: String = text.chars().take(MAX_READ).collect();
-        if shown.len() < text.len() {
-            shown.push_str("\n… (the page goes on; this is the first part of it)");
-        }
-        Ok(format!(
-            "{}\n{}\n\n{}",
-            page["title"].as_str().unwrap_or_default(),
-            page["url"].as_str().unwrap_or_default(),
-            shown
-        ))
+        let page = self.ask(PAGE_READ_JS)?;
+        Ok(format_read_output(&page))
     }
 
     fn capture_screenshot_params(
@@ -7095,5 +7118,34 @@ mod tests {
             "attributes": ["autocomplete", "street-address"]
         });
         assert!(!is_secret_field(&plain_textarea));
+    }
+
+    #[test]
+    fn page_read_js_walks_same_origin_frames_and_truncates_output() {
+        assert!(PAGE_READ_JS.contains("new Set()"));
+        assert!(PAGE_READ_JS.contains("depth >= 3"));
+        assert!(PAGE_READ_JS.contains("getElementsByTagName('iframe')"));
+        assert!(PAGE_READ_JS.contains("getElementsByTagName('frame')"));
+        assert!(PAGE_READ_JS.contains("f.contentDocument"));
+        assert!(PAGE_READ_JS.contains("parts.join('\\n\\n')"));
+
+        let short = format_read_output(&json!({
+            "title": "Demo",
+            "url": "https://example.test",
+            "text": "  top\n\nchild  "
+        }));
+        assert_eq!(short, "Demo\nhttps://example.test\n\ntop\n\nchild");
+
+        let long_text = "a".repeat(MAX_READ + 25);
+        let truncated = format_read_output(&json!({
+            "title": "Long",
+            "url": "https://example.test/long",
+            "text": long_text
+        }));
+        assert!(truncated.contains("\n… (the page goes on; this is the first part of it)"));
+        assert!(truncated.starts_with("Long\nhttps://example.test/long\n\n"));
+        let body = truncated.split("\n\n").nth(1).unwrap();
+        let prefix = body.split('\n').next().unwrap();
+        assert_eq!(prefix.chars().count(), MAX_READ);
     }
 }

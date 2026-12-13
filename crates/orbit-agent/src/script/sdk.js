@@ -795,6 +795,28 @@
     return { failed, errors };
   }
 
+  async function _waitForComboboxOption(page, triggerLocator, value) {
+    const deadlineMs = 1500;
+    const pollMs = 50;
+    let elapsed = 0;
+    let lastErr = "";
+    while (true) {
+      const optRes = await page.eval(_resolveComboboxOption, {
+        triggerLocator,
+        value: String(value),
+        token: "loc" + (++_locSeq),
+      });
+      if (optRes?.locator) return optRes;
+      if (!optRes?.pending) return optRes;
+      lastErr = optRes.error || lastErr;
+      if (elapsed >= deadlineMs) {
+        return { error: lastErr || `no option "${value}"` };
+      }
+      await sleep(pollMs);
+      elapsed += pollMs;
+    }
+  }
+
   async function _runOneComboboxOp(page, op, shown, mode) {
     let nextShown = shown;
     if (op.hit.reveal && op.hit.reveal !== nextShown) {
@@ -803,15 +825,10 @@
     }
     if (op.hit.kind === "autocomplete") {
       await _call("type", { tab: page.id, locator: op.hit.locator, text: String(op.val), clear: true, ...mode });
-      await sleep(80);
     } else {
       await _click(page, { locator: op.hit.locator }, mode);
     }
-    const optRes = await page.eval(_resolveComboboxOption, {
-      triggerLocator: op.hit.locator,
-      value: String(op.val),
-      token: "loc" + (++_locSeq),
-    });
+    const optRes = await _waitForComboboxOption(page, op.hit.locator, op.val);
     if (!optRes?.locator) {
       return { ok: false, shown: nextShown, why: optRes?.error || `no option "${op.val}"` };
     }
@@ -1607,30 +1624,26 @@
     const collapse = (t) => String(t ?? "").replace(/\s+/g, " ").trim();
     const low = (t) => collapse(t).toLowerCase();
     const visible = (el) => {
-      if (!el?.isConnected || !el.getClientRects().length) return false;
-      const st = getComputedStyle(el);
-      return st.visibility !== "hidden" && st.display !== "none";
+      const st = el?.isConnected && el.getClientRects().length ? getComputedStyle(el) : null;
+      return Boolean(st && st.visibility !== "hidden" && st.display !== "none");
     };
     const collectOptions = (root) => Array.from(root.querySelectorAll("[role=option]")).filter(visible);
-    const getIds = (el) => {
-      if (!el?.getAttribute) return [];
-      return ["aria-controls", "aria-owns"].flatMap((attr) => (el.getAttribute(attr) || "").split(/\s+/).filter(Boolean));
-    };
-    const findTrigger = () => {
-      const raw = arg?.triggerLocator;
-      if (!raw) return null;
-      const sel = raw.startsWith("css:") ? raw.slice(4) : raw;
-      try { return document.querySelector(sel); } catch (_) { return null; }
-    };
-    const resolveOptions = () => {
-      const trigger = findTrigger();
-      if (!trigger) return collectOptions(document);
-      const comboAncestor = trigger.closest?.("[role=combobox]");
-      const ids = Array.from(new Set([...getIds(trigger), ...getIds(comboAncestor)]));
-      const listboxes = ids.map((id) => document.getElementById(id)).filter(Boolean);
-      return listboxes.length ? Array.from(new Set(listboxes.flatMap(collectOptions))) : collectOptions(document);
-    };
-    const options = resolveOptions();
+    const getIds = (el) => ["aria-controls", "aria-owns"].flatMap((a) => (el?.getAttribute?.(a) || "").split(/\s+/).filter(Boolean));
+    const raw = arg?.triggerLocator;
+    const sel = raw && raw.startsWith("css:") ? raw.slice(4) : raw;
+    let trigger = null;
+    if (sel) {
+      try { trigger = document.querySelector(sel); } catch (_) { trigger = null; }
+    }
+    const ids = trigger ? Array.from(new Set([...getIds(trigger), ...getIds(trigger.closest?.("[role=combobox]"))])) : [];
+    const listboxes = ids.map((id) => document.getElementById(id)).filter(Boolean);
+    if (ids.length > 0 && listboxes.length === 0) {
+      return { pending: true, error: "controlled listbox not mounted" };
+    }
+    const options = ids.length > 0 ? Array.from(new Set(listboxes.flatMap(collectOptions))) : collectOptions(document);
+    if (options.length === 0) {
+      return { pending: true, error: `no option "${arg?.value}"` };
+    }
     const want = low(arg?.value);
     const labelOf = (el) => collapse(el.innerText || el.textContent || "");
     const describe = (list) => list.slice(0, 5).map((el) => JSON.stringify(labelOf(el))).join(", ");
@@ -1639,10 +1652,7 @@
         matches[0].dataset.orbitLoc = arg.token;
         return { locator: `css:[data-orbit-loc="${arg.token}"]` };
       }
-      if (matches.length > 1) {
-        return { error: `ambiguous ${label} "${arg?.value}" (${matches.length} matches: ${describe(matches)})` };
-      }
-      return null;
+      return matches.length > 1 ? { error: `ambiguous ${label} "${arg?.value}" (${matches.length} matches: ${describe(matches)})` } : null;
     };
     const exact = options.filter((el) => low(labelOf(el)) === want);
     const partial = options.filter((el) => low(labelOf(el)).includes(want));
@@ -1694,7 +1704,11 @@
       _applySegTextFilter(this._last, filter);
     }
     _isSimple() {
-      return this._chain.length === 1 && this._chain[0].filters.length === 0;
+      return (
+        this._chain.length === 1 &&
+        this._chain[0].filters.length === 0 &&
+        (this._chain[0].index === undefined || this._chain[0].index === null)
+      );
     }
     _serializedChain() {
       return this._chain.map((s) => ({
@@ -1802,7 +1816,10 @@
     allTextContents() { return this._read("allTextContents"); }
     allInnerTexts() { return this._read("allInnerTexts"); }
     async all() {
+      const idx = this._chain.at(-1)?.index;
+      const indexed = idx !== undefined && idx !== null;
       const n = await this.count();
+      if (indexed) return n > 0 ? [this] : [];
       return Array.from({ length: n }, (_, i) => this.nth(i));
     }
     async waitFor(o = {}) {
