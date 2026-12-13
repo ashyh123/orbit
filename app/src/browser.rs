@@ -455,7 +455,6 @@ const SWIPE_DECIDE: f32 = 8.;
 /// tabs start.
 struct SpaceSwitch {
     start: Instant,
-    from_theme: SpaceTheme,
     from_offset: f32,
     from_space: u64,
     to_space: u64,
@@ -1573,11 +1572,9 @@ impl BrowserWindow {
     ) -> u64 {
         let id = self.next_tab_id();
         let space = &mut self.spaces[space];
-        let tab = Tab {
-            icon,
-            profile: profiles::for_page(&url, space.profile.as_deref()),
-            ..Tab::unloaded(id, url, title, pinned)
-        };
+        let mut tab = Tab::unloaded(id, url, title, pinned);
+        tab.icon = icon;
+        tab.profile = profiles::for_page(&tab.url, space.profile.as_deref());
         // Pinned tabs go at the end of the pinned group; new unpinned Today
         // tabs append at the bottom (directly above the `+` button).
         space.insert_tab(tab);
@@ -2043,7 +2040,9 @@ impl BrowserWindow {
         }
         let profile = tab.profile.clone();
         let webview = self.build_webview(id, &url, profile.as_deref(), hidden, window, cx);
-        self.tab_mut(id)?.webview = Some(webview.clone());
+        if let Some(tab) = self.tab_mut(id) {
+            tab.webview = Some(webview.clone());
+        }
         Some(webview)
     }
 
@@ -2097,12 +2096,10 @@ impl BrowserWindow {
         let (favicon, profile) = (tab.favicon.clone(), tab.profile.clone());
         let space = self.find_tab(id).map_or(self.current, |(space, _)| space);
         let new_id = self.next_tab_id();
-        let copy = Tab {
-            icon,
-            favicon,
-            profile,
-            ..Tab::unloaded(new_id, url, title, false)
-        };
+        let mut copy = Tab::unloaded(new_id, url, title, false);
+        copy.icon = icon;
+        copy.favicon = favicon;
+        copy.profile = profile;
         let tabs = &mut self.spaces[space].tabs;
         let at = tabs
             .iter()
@@ -2167,7 +2164,7 @@ impl BrowserWindow {
         } else {
             return;
         };
-        if let Some(webview) = &tab.webview {
+        if let Some(webview) = tab.webview.as_ref() {
             webview.read(cx).set_hidden(true);
         }
         let url = tab.url(cx);
@@ -2207,7 +2204,7 @@ impl BrowserWindow {
         self.recent.retain(|recent| *recent != id);
         self.floated.remove(&id);
         crate::agent::tools::evict_tab_lock(id);
-        if let Some(webview) = &tab.webview {
+        if let Some(webview) = tab.webview.as_ref() {
             if let Some(target) = webview.read(cx).target_id() {
                 crate::agent::page::Page::evict(&target);
             }
@@ -2850,7 +2847,6 @@ impl BrowserWindow {
         gpui_cef::perf::signpost_begin(switch_signpost_id, "space_switch");
         self.close_find(window, cx);
         self.close_space_editor(window, cx);
-        let from_theme = self.space().theme.clone();
         let direction = if index > self.current { 1. } else { -1. };
         self.spaces[self.current].last_active = self.active;
         self.float_videos_showing(cx);
@@ -2895,6 +2891,7 @@ impl BrowserWindow {
         // Starting a page that is asleep or was never opened holds the app up
         // for a few frames, right where the slide moves fastest. Such a page
         // has nothing to show yet anyway, so it waits for the slide to end.
+        // App Tabs are native GPUI panes and never create a CEF webview.
         let asleep = next.is_some_and(|id| {
             self.all_tabs()
                 .any(|tab| tab.id == id && tab.webview.is_none())
@@ -2926,7 +2923,6 @@ impl BrowserWindow {
         let activate_ms = activate_start.elapsed().as_secs_f64() * 1000.0;
         self.space_switch = Some(SpaceSwitch {
             start: enter_start,
-            from_theme,
             from_offset: direction * SPACE_SLIDE_DISTANCE,
             from_space: leaving_space_id,
             to_space: target_space_id,
@@ -3102,7 +3098,7 @@ impl BrowserWindow {
             return;
         };
         let mut tab = self.spaces[space].tabs.remove(index);
-        if let Some(webview) = &tab.webview {
+        if let Some(webview) = tab.webview.as_ref() {
             webview.read(cx).set_hidden(true);
         }
         tab.folder = None;
@@ -3140,9 +3136,9 @@ impl BrowserWindow {
         }
         let now = Instant::now();
         let space_id = self.spaces[self.current].id;
+        self.spaces[self.current].theme = theme;
         self.space_switch = Some(SpaceSwitch {
             start: now,
-            from_theme: std::mem::replace(&mut self.spaces[self.current].theme, theme),
             from_offset: 0.,
             from_space: space_id,
             to_space: space_id,
@@ -3155,25 +3151,6 @@ impl BrowserWindow {
         });
         self.save_spaces(cx);
         cx.notify();
-    }
-
-    /// The space switch in progress, and how far along it is.
-    fn space_switch_progress(&self) -> Option<(&SpaceSwitch, f32)> {
-        let switch = self.space_switch.as_ref()?;
-        Some((switch, eased_since(switch.start, SPACE_SWITCH)?))
-    }
-
-    /// The window's tint gradient, top and bottom, as RGB: the current
-    /// space's colors, blended from the last space's while switching.
-    fn tint(&self) -> (u32, u32) {
-        let (top, bottom) = self.space().theme.tint();
-        match self.space_switch_progress() {
-            Some((switch, t)) => {
-                let (from_top, from_bottom) = switch.from_theme.tint();
-                (mix_rgb(from_top, top, t), mix_rgb(from_bottom, bottom, t))
-            }
-            None => (top, bottom),
-        }
     }
 
     /// The window's background.
@@ -3442,12 +3419,15 @@ impl BrowserWindow {
         };
         // Most recently used first, then the rest in sidebar order.
         // Tabs in every space: picking one in another space switches to it.
-        let ordered = self
-            .recent
-            .iter()
-            .filter_map(|id| self.all_tabs().find(|tab| tab.id == *id))
-            .chain(self.all_tabs().filter(|tab| !self.recent.contains(&tab.id)));
+        let mut remaining: HashMap<_, _> = self.all_tabs().map(|tab| (tab.id, tab)).collect();
+        let mut ordered = Vec::with_capacity(remaining.len());
+        ordered.extend(self.recent.iter().filter_map(|id| remaining.remove(id)));
+        ordered.extend(
+            self.all_tabs()
+                .filter(|tab| remaining.contains_key(&tab.id)),
+        );
         let tabs = ordered
+            .into_iter()
             .map(|tab| TabEntry {
                 id: tab.id,
                 title: tab.label(cx),
@@ -4528,7 +4508,7 @@ impl BrowserWindow {
                 }))
             })
             .gap(px(8.))
-            .bg(rgba(canvas_bg()))
+            .bg(rgba(island_surface_bg()))
             .border_b_1()
             .border_color(rgba(main_island_border()))
             .on_mouse_down(MouseButton::Left, window_drag_handle)
@@ -4623,7 +4603,7 @@ impl BrowserWindow {
 
     /// The page's favicon, or the tab's Tabler icon until one has loaded.
     fn render_tab_icon(tab: &Tab, color: gpui::Hsla) -> AnyElement {
-        match &tab.favicon {
+        match tab.favicon.as_ref() {
             Some(favicon) => gpui::img(ImageSource::Render(favicon.clone()))
                 .size(px(16.))
                 .flex_shrink_0()
@@ -4907,7 +4887,7 @@ impl BrowserWindow {
     fn render_favorite(&self, tab: &Tab, cx: &mut Context<Self>) -> impl IntoElement {
         let id = tab.id;
         let selected = self.active == Some(id);
-        let shown_icon: AnyElement = match &tab.favicon {
+        let shown_icon: AnyElement = match tab.favicon.as_ref() {
             Some(favicon) => gpui::img(ImageSource::Render(favicon.clone()))
                 .size(px(20.))
                 .rounded(px(4.))
@@ -4989,11 +4969,6 @@ impl BrowserWindow {
     fn render_tab_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (id, position) = self.tab_menu?;
         let tab = self.all_tabs().find(|tab| tab.id == id)?;
-        let favorite = self.favorite_index(id).is_some();
-        let (loaded, pinned) = (tab.webview.is_some(), tab.pinned);
-        let split = self.links.splits.partner(id).is_some();
-        let can_split = !favorite && !split && self.active.is_some_and(|active| active != id);
-        let in_folder = tab.folder.is_some();
         let top_tabs = self.is_top_tabs();
         let left = if top_tabs {
             let max_left = (f32::from(window.viewport_size().width) - TAB_MENU_WIDTH - 6.).max(6.);
@@ -5004,6 +4979,11 @@ impl BrowserWindow {
                 .min(px(self.visible_sidebar_width - TAB_MENU_WIDTH - 6.))
                 .max(px(6.))
         };
+        let favorite = self.favorite_index(id).is_some();
+        let (loaded, pinned) = (tab.webview.is_some(), tab.pinned);
+        let split = self.links.splits.partner(id).is_some();
+        let can_split = !favorite && !split && self.active.is_some_and(|active| active != id);
+        let in_folder = tab.folder.is_some();
         let action = |run: fn(&mut Self, u64, &mut Window, &mut Context<Self>)| {
             cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
                 this.tab_menu = None;
@@ -5288,7 +5268,6 @@ impl BrowserWindow {
             .flex_shrink_0()
             .w(px(self.visible_sidebar_width))
             .h_full()
-            .bg(rgba(rail_bg()))
             .pl(px(SIDEBAR_PAD_X))
             .pr(px(SIDEBAR_PAD_X))
             .pb(px(10.))
@@ -5307,15 +5286,6 @@ impl BrowserWindow {
             .children(self.render_space_switcher_strip(cx))
             .children(self.render_tab_menu(window, cx))
             .children(self.render_folder_menu(cx))
-    }
-
-    /// Whether `tab` matches the active sidebar filter (or if no filter is set).
-    fn matches_sidebar_filter(&self, title: &str, url: &str) -> bool {
-        let query = self.sidebar_filter.trim().to_lowercase();
-        if query.is_empty() {
-            return true;
-        }
-        title.to_lowercase().contains(&query) || url.to_lowercase().contains(&query)
     }
 
     /// Collects deduplicated recent records (closed tabs, archived tabs, and
@@ -5508,7 +5478,13 @@ impl BrowserWindow {
         let today = &self.tabs()[self.pinned_count()..];
         let shown_pins = self.pin_rows();
         let offset = self.space_offset();
-        let filtering = !self.sidebar_filter.trim().is_empty();
+        let query = self.sidebar_filter.trim().to_lowercase();
+        let filtering = !query.is_empty();
+        let matches_filter = |tab: &Tab, cx: &App| {
+            !filtering
+                || tab.label(cx).to_lowercase().contains(&query)
+                || tab.url(cx).to_lowercase().contains(&query)
+        };
 
         let tabs = div()
             .id("space-tabs")
@@ -5534,9 +5510,7 @@ impl BrowserWindow {
             })
             .when(filtering, |this| {
                 this.children(self.tabs()[..self.pinned_count()].iter().filter_map(|tab| {
-                    if self.has_own_row(tab.id)
-                        && self.matches_sidebar_filter(&tab.label(cx), &tab.url(cx))
-                    {
+                    if self.has_own_row(tab.id) && matches_filter(tab, cx) {
                         Some(self.render_tab_row(tab, cx))
                     } else {
                         None
@@ -5584,9 +5558,7 @@ impl BrowserWindow {
                 },
             )
             .children(today.iter().filter_map(|tab| {
-                if self.has_own_row(tab.id)
-                    && self.matches_sidebar_filter(&tab.label(cx), &tab.url(cx))
-                {
+                if self.has_own_row(tab.id) && matches_filter(tab, cx) {
                     Some(self.render_tab_row(tab, cx))
                 } else {
                     None
@@ -6138,7 +6110,6 @@ impl BrowserWindow {
         if switching || releasing || self.swipe.is_some() {
             perf_frame(if switching { "switch" } else { "swipe" });
         }
-        let (tint_top, tint_bottom) = self.tint();
         if !switching && self.space_switch.is_some() {
             self.finish_space_switch(false);
         }
@@ -6169,7 +6140,6 @@ impl BrowserWindow {
             point(px(card_left), px(card_top)),
             size(px(card_width), px(card_height)),
         );
-        let card_bounds = card;
         let sidebar = (shown > 0.001).then(|| {
             div()
                 .absolute()
@@ -6194,28 +6164,8 @@ impl BrowserWindow {
                     card.rounded_r(px(FLOATING_SIDEBAR_RADIUS))
                         .border_r_1()
                         .border_color(rgba(colors().stroke))
-                        .bg(rgba(rail_bg()))
+                        .bg(rgba(floating_sidebar_bg()))
                         .shadow(floating_card_shadow())
-                })
-                // Its own background, in the space's color: a windowed page
-                // has a hole cut where the card is, and an off-screen one is
-                // drawn under the card and needs covering.
-                .when(floating, |card| {
-                    let alpha = ((1. - FLOATING_SIDEBAR_PAGE_OPACITY) * 255.) as u32;
-                    card.bg(linear_gradient(
-                        180.,
-                        linear_color_stop(rgba(tint_top << 8 | alpha), 0.),
-                        linear_color_stop(rgba(tint_bottom << 8 | alpha), 1.),
-                    ))
-                    // And over that the window's own backdrop where the card
-                    // is, so it is a piece of the space as the kept-open
-                    // sidebar is: its glow and grain too.
-                    .child(space_card_backdrop(
-                        &self.space().theme,
-                        window.viewport_size(),
-                        card_bounds,
-                        FLOATING_SIDEBAR_RADIUS,
-                    ))
                 })
                 .child(self.render_sidebar(
                     if fullscreen {
@@ -6641,6 +6591,18 @@ impl BrowserWindow {
                 root.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         this.close_spaces_overview(window, cx);
+                        this.focus_page(window, cx);
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "tab" {
+                        let modifiers = event.keystroke.modifiers;
+                        if !modifiers.control && !modifiers.platform && !modifiers.alt {
+                            if modifiers.shift {
+                                window.focus_prev(cx);
+                            } else {
+                                window.focus_next(cx);
+                            }
+                            cx.stop_propagation();
+                        }
                     }
                 }))
                 .child(self.render_spaces_overview(window, cx))
@@ -6680,7 +6642,7 @@ impl BrowserWindow {
                                 .w_full()
                                 .rounded(px(MAIN_ISLAND_RADIUS))
                                 .overflow_hidden()
-                                .bg(rgba(canvas_bg()))
+                                .bg(rgba(island_surface_bg()))
                                 .border_1()
                                 .border_color(rgba(main_island_border()))
                                 .shadow(main_island_shadow())
@@ -6836,7 +6798,7 @@ impl BrowserWindow {
         self.space_adblock.insert(space_id, enabled);
         if let Some(space) = self.spaces.iter().find(|space| space.id == space_id) {
             for tab in space.tabs.iter().chain(space.favorites.iter()) {
-                if let Some(webview) = &tab.webview {
+                if let Some(webview) = tab.webview.as_ref() {
                     webview.read(cx).set_adblock_enabled(enabled);
                 }
             }
@@ -6851,7 +6813,7 @@ impl BrowserWindow {
                 continue;
             }
             for tab in space.tabs.iter().chain(space.favorites.iter()) {
-                if let Some(webview) = &tab.webview {
+                if let Some(webview) = tab.webview.as_ref() {
                     webview.read(cx).set_adblock_enabled(global_enabled);
                 }
             }

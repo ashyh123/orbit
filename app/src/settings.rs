@@ -75,7 +75,7 @@ impl AgentSecurityMode {
 }
 
 /// Where browser tabs live: vertical sidebar (default) or horizontal top strip.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TabBarLayout {
     #[default]
@@ -84,6 +84,13 @@ pub enum TabBarLayout {
 }
 
 impl TabBarLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sidebar => "sidebar",
+            Self::Top => "top",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "sidebar" => Some(Self::Sidebar),
@@ -91,6 +98,120 @@ impl TabBarLayout {
             _ => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundMaterial {
+    #[default]
+    Solid,
+    Glass,
+}
+
+impl BackgroundMaterial {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Glass => "glass",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "solid" => Some(Self::Solid),
+            "glass" => Some(Self::Glass),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackgroundTintPreset {
+    pub id: &'static str,
+    pub name_zh: &'static str,
+    pub name_en: &'static str,
+    pub hue: f32,
+    pub saturation: f32,
+    pub swatch_dark: &'static str,
+    pub swatch_light: &'static str,
+    pub tip_zh: &'static str,
+    pub tip_en: &'static str,
+}
+
+pub const DEFAULT_BACKGROUND_TINT: &str = "graphite";
+pub const DEFAULT_BACKGROUND_TINT_STRENGTH: u8 = 45;
+
+pub const BACKGROUND_TINTS: &[BackgroundTintPreset] = &[
+    BackgroundTintPreset {
+        id: "graphite",
+        name_zh: "炭灰",
+        name_en: "Graphite",
+        hue: 232.0,
+        saturation: 0.06,
+        swatch_dark: "#26282e",
+        swatch_light: "#e5e7eb",
+        tip_zh: "中性零色偏，最百搭",
+        tip_en: "Neutral & versatile",
+    },
+    BackgroundTintPreset {
+        id: "espresso",
+        name_zh: "暖棕",
+        name_en: "Espresso",
+        hue: 28.0,
+        saturation: 0.36,
+        swatch_dark: "#3b2c22",
+        swatch_light: "#efe6de",
+        tip_zh: "搭配暖色桌面壁纸最柔和",
+        tip_en: "Pairs well with warm wallpapers",
+    },
+    BackgroundTintPreset {
+        id: "indigo",
+        name_zh: "暮靛",
+        name_en: "Indigo",
+        hue: 228.0,
+        saturation: 0.56,
+        swatch_dark: "#242c47",
+        swatch_light: "#e2e7f7",
+        tip_zh: "冷静专注，适合开发与阅读",
+        tip_en: "Calm focus for coding & reading",
+    },
+    BackgroundTintPreset {
+        id: "forest",
+        name_zh: "深苔",
+        name_en: "Forest",
+        hue: 146.0,
+        saturation: 0.42,
+        swatch_dark: "#1f3328",
+        swatch_light: "#e1efe6",
+        tip_zh: "低疲劳自然绿，柔和护眼",
+        tip_en: "Soft natural green, easy on eyes",
+    },
+    BackgroundTintPreset {
+        id: "violet",
+        name_zh: "柔紫",
+        name_en: "Violet",
+        hue: 268.0,
+        saturation: 0.48,
+        swatch_dark: "#312445",
+        swatch_light: "#ece4f7",
+        tip_zh: "轻氛围感，适合创意工作区",
+        tip_en: "Subtle creative atmosphere",
+    },
+    BackgroundTintPreset {
+        id: "rose",
+        name_zh: "微玫",
+        name_en: "Rose",
+        hue: 342.0,
+        saturation: 0.46,
+        swatch_dark: "#422430",
+        swatch_light: "#f6e4ea",
+        tip_zh: "温和暖粉，提亮沉闷桌面",
+        tip_en: "Gentle warm rose accent",
+    },
+];
+
+pub fn find_background_tint(id: &str) -> Option<&'static BackgroundTintPreset> {
+    BACKGROUND_TINTS.iter().find(|preset| preset.id == id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -157,6 +278,12 @@ pub struct Settings {
     /// Whether anonymous usage counts may be sent (see `telemetry`). `None`
     /// until the person has answered, and nothing is sent until then.
     pub usage_counts: Option<bool>,
+    /// Window backdrop material (`solid` or `glass`).
+    pub background_material: BackgroundMaterial,
+    /// Curated background tint preset id.
+    pub background_tint: String,
+    /// Tint strength percentage (`0..=100`).
+    pub background_tint_strength: u8,
 }
 
 impl Default for Settings {
@@ -194,6 +321,9 @@ impl Default for Settings {
             ui_language: UiLanguage::ZhCn,
             tab_bar_layout: TabBarLayout::default(),
             usage_counts: None,
+            background_material: BackgroundMaterial::Solid,
+            background_tint: DEFAULT_BACKGROUND_TINT.into(),
+            background_tint_strength: DEFAULT_BACKGROUND_TINT_STRENGTH,
         }
     }
 }
@@ -396,6 +526,24 @@ impl Settings {
             settings.tab_bar_layout = layout;
         }
         settings.usage_counts = value["usage_counts"].as_bool();
+        if let Some(material) = value["background_material"]
+            .as_str()
+            .and_then(BackgroundMaterial::parse)
+        {
+            settings.background_material = material;
+        }
+        if let Some(tint) = value["background_tint"]
+            .as_str()
+            .and_then(find_background_tint)
+        {
+            settings.background_tint = tint.id.to_string();
+        }
+        if let Some(strength) = value["background_tint_strength"]
+            .as_u64()
+            .filter(|&v| v <= 100)
+        {
+            settings.background_tint_strength = strength as u8;
+        }
         settings
     }
 
@@ -405,6 +553,8 @@ impl Settings {
             "suggestions": self.suggestions,
             "onboarded": self.onboarded,
             "ui_language": self.ui_language.code(),
+            "tab_bar_layout": self.tab_bar_layout.as_str(),
+            "background_material": self.background_material.as_str(),
             "link_routes": routes_json(&self.link_routes),
         });
         if let (Some(dst), Some(src)) = (obj.as_object_mut(), contract_fields.as_object()) {
@@ -512,6 +662,29 @@ impl Settings {
                     .ok_or("A site is an address like github.com or github.com/acme")?;
             }
             "route_in_app_links" => next.route_in_app_links = flag()?,
+            "background_material" => {
+                next.background_material = value
+                    .as_str()
+                    .and_then(BackgroundMaterial::parse)
+                    .ok_or_else(invalid)?;
+            }
+            "background_tint" => {
+                let preset = value
+                    .as_str()
+                    .and_then(find_background_tint)
+                    .ok_or_else(invalid)?;
+                next.background_tint = preset.id.to_string();
+            }
+            "background_tint_strength" => {
+                let strength = value.as_u64().filter(|&v| v <= 100).ok_or_else(invalid)?;
+                next.background_tint_strength = strength as u8;
+            }
+            "reset_appearance" => {
+                next.tab_bar_layout = TabBarLayout::Sidebar;
+                next.background_material = BackgroundMaterial::Solid;
+                next.background_tint = DEFAULT_BACKGROUND_TINT.into();
+                next.background_tint_strength = DEFAULT_BACKGROUND_TINT_STRENGTH;
+            }
             _ => return Err(format!("There is no setting called {key}")),
         }
         Ok(next)
@@ -551,6 +724,20 @@ pub fn choices() -> Value {
             })
         })
         .collect();
+    let background_tints: Vec<_> = BACKGROUND_TINTS
+        .iter()
+        .map(|preset| {
+            json!({
+                "id": preset.id,
+                "name_zh": preset.name_zh,
+                "name_en": preset.name_en,
+                "swatch_dark": preset.swatch_dark,
+                "swatch_light": preset.swatch_light,
+                "tip_zh": preset.tip_zh,
+                "tip_en": preset.tip_en,
+            })
+        })
+        .collect();
     json!({
         "engines": engines,
         "app_icons": icons,
@@ -561,6 +748,7 @@ pub fn choices() -> Value {
         "today_archive_hours": TODAY_ARCHIVE_CHOICES,
         "tab_sleep_minutes": TAB_SLEEP_CHOICES,
         "space_sleep_minutes": SPACE_SLEEP_CHOICES,
+        "background_tints": background_tints,
     })
 }
 
@@ -711,6 +899,9 @@ mod tests {
             ui_language: UiLanguage::En,
             tab_bar_layout: TabBarLayout::Top,
             usage_counts: Some(false),
+            background_material: BackgroundMaterial::Glass,
+            background_tint: "indigo".into(),
+            background_tint_strength: 65,
         };
         write_to(&path, &settings).unwrap();
         assert_eq!(read_from(&path), settings);
@@ -1185,6 +1376,117 @@ mod tests {
         assert!(defaults
             .with_change("agent_confirm_domains", &json!([123]))
             .is_err());
+    }
+
+    #[test]
+    fn appearance_defaults_and_backwards_compatible_missing_fields() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.tab_bar_layout, TabBarLayout::Sidebar);
+        assert_eq!(defaults.to_json()["tab_bar_layout"], json!("sidebar"));
+        assert_eq!(defaults.background_material, BackgroundMaterial::Solid);
+        assert_eq!(defaults.background_tint, "graphite");
+        assert_eq!(defaults.background_tint_strength, 45);
+        assert_eq!(defaults.to_json()["background_material"], json!("solid"));
+        assert_eq!(defaults.to_json()["background_tint"], json!("graphite"));
+        assert_eq!(defaults.to_json()["background_tint_strength"], json!(45));
+
+        let from_empty = Settings::from_json(&json!({}));
+        assert_eq!(from_empty.background_material, BackgroundMaterial::Solid);
+        assert_eq!(from_empty.background_tint, "graphite");
+        assert_eq!(from_empty.background_tint_strength, 45);
+
+        let updated = defaults
+            .with_change("background_material", &json!("glass"))
+            .unwrap()
+            .with_change("background_tint", &json!("indigo"))
+            .unwrap()
+            .with_change("background_tint_strength", &json!(80))
+            .unwrap();
+        let roundtrip = Settings::from_json(&updated.to_json());
+        let changed_layout = defaults
+            .with_change("tab_bar_layout", &json!("top"))
+            .unwrap();
+        assert_eq!(changed_layout.tab_bar_layout, TabBarLayout::Top);
+        assert_eq!(
+            Settings::from_json(&changed_layout.to_json()).tab_bar_layout,
+            TabBarLayout::Top
+        );
+        assert!(defaults
+            .with_change("tab_bar_layout", &json!("bottom"))
+            .is_err());
+        assert!(defaults.with_change("tab_bar_layout", &json!(123)).is_err());
+        let reset_layout = changed_layout
+            .with_change("reset_appearance", &json!(true))
+            .unwrap();
+        assert_eq!(reset_layout.tab_bar_layout, TabBarLayout::Sidebar);
+        assert_eq!(roundtrip.background_material, BackgroundMaterial::Glass);
+        assert_eq!(roundtrip.background_tint, "indigo");
+        assert_eq!(roundtrip.background_tint_strength, 80);
+    }
+
+    #[test]
+    fn appearance_rejects_invalid_values() {
+        let defaults = Settings::default();
+        assert!(defaults
+            .with_change("background_material", &json!("acrylic"))
+            .is_err());
+        assert!(defaults
+            .with_change("background_material", &json!(123))
+            .is_err());
+        assert!(defaults
+            .with_change("background_tint", &json!("neon"))
+            .is_err());
+        assert!(defaults
+            .with_change("background_tint", &json!(true))
+            .is_err());
+        assert!(defaults
+            .with_change("background_tint_strength", &json!(101))
+            .is_err());
+        assert!(defaults
+            .with_change("background_tint_strength", &json!(-1))
+            .is_err());
+        assert!(defaults
+            .with_change("background_tint_strength", &json!(45.5))
+            .is_err());
+        assert!(defaults
+            .with_change("background_tint_strength", &json!("45"))
+            .is_err());
+    }
+
+    #[test]
+    fn reset_appearance_restores_defaults() {
+        let customized = Settings::default()
+            .with_change("background_material", &json!("glass"))
+            .unwrap()
+            .with_change("background_tint", &json!("rose"))
+            .unwrap()
+            .with_change("background_tint_strength", &json!(90))
+            .unwrap();
+        let reset = customized
+            .with_change("reset_appearance", &json!(null))
+            .unwrap();
+        assert_eq!(reset.background_material, BackgroundMaterial::Solid);
+        assert_eq!(reset.background_tint, "graphite");
+        assert_eq!(reset.background_tint_strength, 45);
+    }
+
+    #[test]
+    fn choices_exposes_exact_background_tints() {
+        let c = choices();
+        let tints = c["background_tints"].as_array().unwrap();
+        let ids: Vec<&str> = tints.iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            vec!["graphite", "espresso", "indigo", "forest", "violet", "rose"]
+        );
+        for item in tints {
+            assert!(item["name_zh"].is_string());
+            assert!(item["name_en"].is_string());
+            assert!(item["swatch_dark"].is_string());
+            assert!(item["swatch_light"].is_string());
+            assert!(item["tip_zh"].is_string());
+            assert!(item["tip_en"].is_string());
+        }
     }
 
     #[test]

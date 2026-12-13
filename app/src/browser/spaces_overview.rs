@@ -212,7 +212,7 @@ impl BrowserWindow {
         self.clear_space_previews_in_memory(cx);
         if let Some(tab) = self.active_tab() {
             if tab.crashed.is_none() {
-                if let Some(webview) = tab.webview.as_ref() {
+                if let Some(webview) = &tab.webview {
                     webview.read(cx).set_hidden(false);
                 }
             }
@@ -284,6 +284,7 @@ impl BrowserWindow {
                     .id("spaces-overview-close")
                     .role(Role::Button)
                     .aria_label(crate::i18n::t("关闭空间概览", "Close Spaces Overview"))
+                    .tab_index(0)
                     .focus_visible(|style| style.shadow(focus_ring()))
                     .size(px(32.))
                     .flex_shrink_0()
@@ -297,6 +298,7 @@ impl BrowserWindow {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_spaces_overview(window, cx);
+                        this.focus_page(window, cx);
                     }))
                     .child(indicator.icon()),
             );
@@ -359,6 +361,7 @@ impl BrowserWindow {
 
         div()
             .id("spaces-overview-root")
+            .tab_group()
             .size_full()
             .flex()
             .flex_col()
@@ -420,9 +423,14 @@ impl BrowserWindow {
                 "space-overview-card".into(),
                 space.id,
             ))
-            .group(group_name.clone())
             .role(Role::Button)
             .aria_label(label)
+            .tab_index(0)
+            .focus(|style| {
+                style
+                    .border_2()
+                    .border_color(rgba(crate::style::ring_active()))
+            })
             .relative()
             .w(px(card_w))
             .h(px(card_h))
@@ -641,46 +649,60 @@ impl BrowserWindow {
                 .child(mini_content);
 
             thumbnail.child(mini_rail).child(mini_workspace)
-        }
-        .when(can_delete, |card| {
-            card.child(
-                div()
-                    .absolute()
-                    .top(px(6.))
-                    .right(px(6.))
-                    .invisible()
-                    .group_hover(group_name, |style| style.visible())
-                    .child(
-                        div()
-                            .id(ElementId::NamedInteger(
-                                "space-overview-delete".into(),
-                                space.id,
-                            ))
-                            .size(px(24.))
-                            .rounded_full()
-                            .bg(rgba(colors().menu))
-                            .border_1()
-                            .border_color(rgba(colors().stroke))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(colors().glass_active)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(index) =
-                                    this.spaces.iter().position(|s| s.id == space_id)
-                                {
-                                    this.confirm_delete_space(index, window, cx);
-                                }
-                            }))
-                            .child(icon("x", rgba(colors().text_dim))),
-                    ),
-            )
-        });
+        };
+        // Keep the delete action separate from the card in the accessibility
+        // tree, and reveal it on keyboard focus as well as pointer hover.
+        let thumbnail = div()
+            .relative()
+            .group(group_name.clone())
+            .w(px(card_w))
+            .h(px(card_h))
+            .child(thumbnail)
+            .when(can_delete, |card| {
+                card.child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(6.))
+                        .id(ElementId::NamedInteger(
+                            "space-overview-delete".into(),
+                            space.id,
+                        ))
+                        .role(Role::Button)
+                        .aria_label(crate::i18n::tf(
+                            || format!("删除空间“{space_name}”"),
+                            || format!("Delete space “{space_name}”"),
+                        ))
+                        .tab_index(0)
+                        .opacity(0.)
+                        .group_hover(group_name, |style| style.opacity(1.))
+                        .focus(|style| {
+                            style
+                                .opacity(1.)
+                                .border_color(rgba(crate::style::ring_active()))
+                        })
+                        .size(px(24.))
+                        .rounded_full()
+                        .bg(rgba(colors().menu))
+                        .border_1()
+                        .border_color(rgba(colors().stroke))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(colors().glass_active)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(index) = this.spaces.iter().position(|s| s.id == space_id) {
+                                this.confirm_delete_space(index, window, cx);
+                            }
+                        }))
+                        .child(icon("x", rgba(colors().text_dim))),
+                )
+            });
 
         let delivered_unread = space.delivered_unread;
         let caption = div()
@@ -770,6 +792,12 @@ impl BrowserWindow {
         div()
             .id("spaces-overview-add")
             .role(Role::Button)
+            .tab_index(0)
+            .focus(|style| {
+                style
+                    .border_2()
+                    .border_color(rgba(crate::style::ring_active()))
+            })
             .aria_label(crate::i18n::t("新建空间", "New Space"))
             .group(ADD_CARD_GROUP)
             .w(px(card_w))
