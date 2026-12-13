@@ -39,7 +39,7 @@
 | [BUG-029](#bug-029) | 已修复 | [P2] 对话框提示文案与断言不一致，阻断 just test | `app/src/agent/replies.rs` | 2026-12-12 |
 | [BUG-030](#bug-030) | 已修复 | [P3] README 中 Slim 工具数量前后不一致 | `README.md`、`crates/orbit-agent/tests/docs_tools.rs` | 2026-12-12 |
 | [BUG-031](#bug-031) | 已修复 | [P2] 顶部标签模式没有原生网页操作提示的显示位置 | `app/src/browser.rs`、`app/src/browser/top_tabs.rs` | 2026-12-12 |
-| [BUG-032](#bug-032) | 已修复 | [P0] 前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化） | `app/src/ntp_store.rs`、`app/src/browser/ntp.rs`、`app/src/main.rs`、`scripts/smoke_test.py` | 2026-12-13 |
+| [BUG-050](#bug-050) | 已修复 | [P0] 前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化） | `app/src/ntp_store.rs`、`app/src/browser/ntp.rs`、`app/src/main.rs`、`scripts/smoke_test.py` | 2026-12-13 |
 
 ---
 
@@ -429,8 +429,8 @@
 
 ---
 
-<a id="bug-032"></a>
-## BUG-032　前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化）
+<a id="bug-050"></a>
+## BUG-050　前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化）
 
 - **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/ntp_store.rs`、`app/src/browser/ntp.rs`、`app/src/main.rs`、`scripts/smoke_test.py`
 - **根因**：前台启动且没有别的实例在跑时，`launch` 先用 `open_ahead` 打开窗口，`BrowserWindow::bare` → `NtpState::new` 读取 `NtpPrefsStore` 全局状态；而 `NtpPrefsStore::init` 要到之后的 `finish_launch` 才执行，于是 panic `no state of type NtpPrefsStoreHandle exists`。smoke/verify 都带 `ORBIT_DEV_BACKGROUND=1` 启动，跳过了 `open_ahead`，所以没测出来。
