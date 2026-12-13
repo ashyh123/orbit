@@ -58,6 +58,11 @@ build:
 bundle:
     cargo run -p xtask
 
+# A local optimized preview with independent profile, app and helper IDs.
+[macos]
+preview:
+    scripts/stock-cargo.sh run -p xtask -- preview
+
 # Bundle and launch
 [macos]
 run: bundle

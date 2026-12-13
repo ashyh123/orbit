@@ -26,6 +26,7 @@ const SIGNED_BUILD_VAR: &str = "ORBIT_SIGNED_RELEASE";
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Profile {
     Dev,
+    Preview,
     Release,
 }
 
@@ -35,20 +36,21 @@ impl Profile {
             Profile::Dev => &[],
             // A release builds exactly what Cargo.lock says, so what was
             // checked and recorded is what ships.
-            Profile::Release => &["--release", "--locked"],
+            Profile::Preview | Profile::Release => &["--release", "--locked"],
         }
     }
 
     fn binaries(self, target: &Path) -> PathBuf {
         target.join(match self {
             Profile::Dev => "debug",
-            Profile::Release => "release",
+            Profile::Preview | Profile::Release => "release",
         })
     }
 
     fn bundle_dir(self, target: &Path) -> PathBuf {
         target.join(match self {
             Profile::Dev => "bundle",
+            Profile::Preview => "preview",
             Profile::Release => "release-bundle",
         })
     }
@@ -58,6 +60,7 @@ impl Profile {
     pub fn app_path(self, target: &Path) -> PathBuf {
         let name = match self {
             Profile::Dev => EXECUTABLE,
+            Profile::Preview => "Sedna Preview",
             Profile::Release => APP_NAME,
         };
         self.bundle_dir(target).join(format!("{name}.app"))
@@ -141,7 +144,6 @@ fn finish_layout(
 ) -> anyhow::Result<(PathBuf, cef_kind::CefKind)> {
     add_agent_cli(app, binaries)?;
     info_plist::apply(app, signed, embedded)?;
-    info_plist::name_helpers(app)?;
     let framework = app.join("Contents/Frameworks").join(CEF_FRAMEWORK);
     notices::write(
         app,
@@ -181,7 +183,7 @@ pub fn assemble(
     }
     let resources = match (icon::build(target), profile) {
         (Ok(resources), _) => Some(resources),
-        (Err(error), Profile::Release) => {
+        (Err(error), Profile::Preview | Profile::Release) => {
             return Err(error.context("a release needs its icon"));
         }
         (Err(error), Profile::Dev) => {
@@ -228,6 +230,7 @@ pub fn assemble(
             None,
             true,
         )?;
+        info_plist::name_helpers(&app, crate::IDENTIFIER)?;
         return Ok(app);
     }
 
@@ -250,6 +253,11 @@ pub fn assemble(
         sparkle_license.as_deref(),
         false,
     )?;
+    if profile == Profile::Preview {
+        info_plist::configure_preview(&app)?;
+    } else {
+        info_plist::name_helpers(&app, crate::IDENTIFIER)?;
+    }
     if profile == Profile::Dev {
         if let Some(stamp) = stamp {
             fs::write(app.join("Contents/.dev-bundle-stamp"), stamp)?;
@@ -378,6 +386,11 @@ fn build_binaries(profile: Profile, signed: bool, signing: &Signing) -> anyhow::
         .arg("build")
         .args(profile.cargo_args())
         .args(["--bin", EXECUTABLE, "--bin", HELPER, "--bin", AGENT_CLI]);
+    if profile == Profile::Preview {
+        command.env("ORBIT_LOCAL_PREVIEW", "1");
+    } else {
+        command.env_remove("ORBIT_LOCAL_PREVIEW");
+    }
     if signed {
         command.env(SIGNED_BUILD_VAR, "1");
     } else {
@@ -482,6 +495,10 @@ mod tests {
         assert_eq!(
             Profile::Release.app_path(target),
             Path::new("/t/release-bundle/Sedna.app")
+        );
+        assert_eq!(
+            Profile::Preview.app_path(target),
+            Path::new("/t/preview/Sedna Preview.app")
         );
         assert_eq!(Profile::Dev.binaries(target), Path::new("/t/debug"));
         assert_eq!(Profile::Release.binaries(target), Path::new("/t/release"));
