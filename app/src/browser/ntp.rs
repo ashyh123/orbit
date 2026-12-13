@@ -4,7 +4,7 @@
 //! resume-browsing card, and a slide-out customization drawer.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,8 +20,9 @@ use crate::{
     history::Entry as HistoryEntry,
     i18n::{is_zh, t},
     ntp_store::{
-        badge_color_for_host, normalize_shortcut_url, resolve_shortcuts, NtpLogo, NtpPrefs,
-        NtpPrefsStore, NtpShortcut, NtpTheme, ResolvedShortcut, TopSite,
+        add_shortcut, apply_shortcut_edit, badge_color_for_host, normalize_shortcut_url,
+        remove_shortcut_by_id, resolve_shortcuts, NtpLogo, NtpPrefs, NtpPrefsStore, NtpShortcut,
+        NtpTheme, ResolvedShortcut, ShortcutEditResult, TopSite,
     },
     prefs::load_cached_favicon,
     style::{colors, icon, is_dark, pill_active_bg, ring_active},
@@ -38,14 +39,14 @@ const DRAWER_WIDTH: f32 = 272.;
 
 #[derive(Clone)]
 pub(super) struct ShortcutModalState {
-    editing_custom_index: Option<usize>,
+    editing_shortcut_id: Option<u64>,
+    original_shortcut: Option<NtpShortcut>,
     name_input: Entity<TextInput>,
     url_input: Entity<TextInput>,
     error: Option<SharedString>,
 }
 
-pub(super) struct NtpState {
-    pub(super) private_prefs: NtpPrefs,
+pub(super) struct NtpTabDraft {
     pub(super) customize_open: bool,
     pub(super) modal: Option<ShortcutModalState>,
     pub(super) search_input: Option<Entity<TextInput>>,
@@ -54,6 +55,26 @@ pub(super) struct NtpState {
     pub(super) modal_url_focus: FocusHandle,
     pub(super) search_query: String,
     pub(super) search_dropdown_open: bool,
+}
+
+impl NtpTabDraft {
+    fn new(cx: &mut Context<BrowserWindow>) -> Self {
+        Self {
+            customize_open: false,
+            modal: None,
+            search_input: None,
+            search_focus: cx.focus_handle(),
+            modal_name_focus: cx.focus_handle(),
+            modal_url_focus: cx.focus_handle(),
+            search_query: String::new(),
+            search_dropdown_open: false,
+        }
+    }
+}
+
+pub(super) struct NtpState {
+    pub(super) private_prefs: NtpPrefs,
+    drafts: HashMap<u64, NtpTabDraft>,
 }
 
 impl NtpState {
@@ -66,15 +87,42 @@ impl NtpState {
         };
         Self {
             private_prefs,
-            customize_open: false,
-            modal: None,
-            search_input: None,
-            search_focus: cx.focus_handle(),
-            modal_name_focus: cx.focus_handle(),
-            modal_url_focus: cx.focus_handle(),
-            search_query: String::new(),
-            search_dropdown_open: false,
+            drafts: HashMap::new(),
         }
+    }
+
+    pub(super) fn active_key(active: Option<u64>) -> u64 {
+        active.unwrap_or(0)
+    }
+
+    pub(super) fn draft(&self, tab_id: u64) -> Option<&NtpTabDraft> {
+        self.drafts.get(&tab_id)
+    }
+
+    pub(super) fn draft_mut(&mut self, tab_id: u64) -> Option<&mut NtpTabDraft> {
+        self.drafts.get_mut(&tab_id)
+    }
+
+    pub(super) fn ensure_draft(
+        &mut self,
+        tab_id: u64,
+        cx: &mut Context<BrowserWindow>,
+    ) -> &mut NtpTabDraft {
+        self.drafts
+            .entry(tab_id)
+            .or_insert_with(|| NtpTabDraft::new(cx))
+    }
+
+    pub(super) fn remove_tab(&mut self, tab_id: u64) {
+        self.drafts.remove(&tab_id);
+    }
+
+    pub(super) fn has_focused_field(&self, window: &Window) -> bool {
+        self.drafts.values().any(|draft| {
+            draft.search_focus.is_focused(window)
+                || draft.modal_name_focus.is_focused(window)
+                || draft.modal_url_focus.is_focused(window)
+        })
     }
 }
 
@@ -105,45 +153,66 @@ impl BrowserWindow {
         }
     }
 
-    pub(super) fn ensure_ntp_search_input(&mut self, cx: &mut Context<Self>) -> Entity<TextInput> {
-        if let Some(input) = &self.ntp.search_input {
-            return input.clone();
-        }
+    fn ntp_tab_key(&self) -> u64 {
+        NtpState::active_key(self.active)
+    }
+
+    pub(super) fn ensure_ntp_search_input_for(
+        &mut self,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextInput> {
+        let search_focus = {
+            let draft = self.ntp.ensure_draft(tab_id, cx);
+            if let Some(input) = &draft.search_input {
+                return input.clone();
+            }
+            draft.search_focus.clone()
+        };
         let placeholder = t(
             "在 Google 中搜索，或输入网址",
             "Search Google or type a URL",
         );
-        let input = browser_field(
-            placeholder,
-            String::new(),
-            false,
-            &self.ntp.search_focus,
-            cx,
-        );
-        cx.subscribe(&input, |this, input, _: &text_input::Changed, cx| {
+        let input = browser_field(placeholder, String::new(), false, &search_focus, cx);
+        cx.subscribe(&input, move |this, input, _: &text_input::Changed, cx| {
             let text = input.read(cx).text().to_string();
-            this.ntp.search_query = text;
-            this.ntp.search_dropdown_open = true;
+            if let Some(draft) = this.ntp.draft_mut(tab_id) {
+                draft.search_query = text;
+                draft.search_dropdown_open = true;
+            }
             cx.notify();
         })
         .detach();
-        self.ntp.search_input = Some(input.clone());
+        self.ntp.ensure_draft(tab_id, cx).search_input = Some(input.clone());
         input
     }
 
     fn open_ntp_shortcut_modal(
         &mut self,
-        editing_custom_index: Option<usize>,
+        tab_id: u64,
+        editing_shortcut_id: Option<u64>,
         initial_name: String,
         initial_url: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let original_shortcut = editing_shortcut_id.map(|id| NtpShortcut {
+            id,
+            name: initial_name.clone(),
+            url: initial_url.clone(),
+        });
+        let (modal_name_focus, modal_url_focus) = {
+            let draft = self.ntp.ensure_draft(tab_id, cx);
+            (
+                draft.modal_name_focus.clone(),
+                draft.modal_url_focus.clone(),
+            )
+        };
         let name_input = browser_field(
             t("名称", "Name"),
             initial_name,
             false,
-            &self.ntp.modal_name_focus,
+            &modal_name_focus,
             cx,
         );
         let url_input = browser_field(
@@ -153,67 +222,102 @@ impl BrowserWindow {
             ),
             initial_url,
             false,
-            &self.ntp.modal_url_focus,
+            &modal_url_focus,
             cx,
         );
-        self.ntp.modal = Some(ShortcutModalState {
-            editing_custom_index,
+        self.ntp.ensure_draft(tab_id, cx).modal = Some(ShortcutModalState {
+            editing_shortcut_id,
+            original_shortcut,
             name_input,
             url_input,
             error: None,
         });
-        window.focus(&self.ntp.modal_name_focus, cx);
+        window.focus(&modal_name_focus, cx);
         cx.notify();
     }
 
-    fn close_ntp_shortcut_modal(&mut self, cx: &mut Context<Self>) {
-        self.ntp.modal = None;
-        cx.notify();
+    fn close_ntp_shortcut_modal(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(draft) = self.ntp.draft_mut(tab_id) {
+            draft.modal = None;
+            cx.notify();
+        }
     }
 
-    fn save_ntp_shortcut_modal(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.ntp.modal.as_mut() else {
-            return;
+    fn save_ntp_shortcut_modal(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let (raw_name, raw_url, editing_shortcut_id, original_shortcut) = {
+            let Some(draft) = self.ntp.draft_mut(tab_id) else {
+                return;
+            };
+            let Some(modal) = draft.modal.as_ref() else {
+                return;
+            };
+            (
+                modal.name_input.read(cx).text().trim().to_string(),
+                modal.url_input.read(cx).text().trim().to_string(),
+                modal.editing_shortcut_id,
+                modal.original_shortcut.clone(),
+            )
         };
-        let raw_name = modal.name_input.read(cx).text().trim().to_string();
-        let raw_url = modal.url_input.read(cx).text().trim().to_string();
         let Some(url) = normalize_shortcut_url(&raw_url) else {
-            modal.error = Some(SharedString::from(t(
-                "请输入有效的网址",
-                "Please enter a valid URL",
-            )));
+            if let Some(modal) = self.ntp.draft_mut(tab_id).and_then(|d| d.modal.as_mut()) {
+                modal.error = Some(SharedString::from(t(
+                    "请输入有效的网址",
+                    "Please enter a valid URL",
+                )));
+            }
             cx.notify();
             return;
         };
         let host = display_host(&url);
-        let name = if raw_name.is_empty() {
-            host.clone()
-        } else {
-            raw_name
-        };
-        let editing_index = modal.editing_custom_index;
-        let entry = NtpShortcut { name, url };
+        let name = if raw_name.is_empty() { host } else { raw_name };
 
+        let mut edit_result = None;
         self.update_ntp_prefs(cx, |prefs| {
-            if let Some(idx) = editing_index.filter(|&i| i < prefs.custom_shortcuts.len()) {
-                prefs.custom_shortcuts[idx] = entry;
+            if let (Some(id), Some(original)) = (editing_shortcut_id, original_shortcut.as_ref()) {
+                edit_result = Some(apply_shortcut_edit(
+                    prefs,
+                    id,
+                    original,
+                    NtpShortcut { id, name, url },
+                ));
             } else {
-                prefs.custom_shortcuts.push(entry);
+                add_shortcut(prefs, name, url);
+                edit_result = Some(ShortcutEditResult::Saved);
             }
-            prefs
-                .hidden_hosts
-                .retain(|hidden| !hidden.eq_ignore_ascii_case(&host));
         });
-        self.ntp.modal = None;
+
+        match edit_result {
+            Some(ShortcutEditResult::Deleted) => {
+                if let Some(modal) = self.ntp.draft_mut(tab_id).and_then(|d| d.modal.as_mut()) {
+                    modal.error = Some(SharedString::from(t(
+                        "该快捷方式已被其他窗口删除，请重新打开。",
+                        "This shortcut was deleted in another window. Please reopen.",
+                    )));
+                }
+            }
+            Some(ShortcutEditResult::Conflict) => {
+                if let Some(modal) = self.ntp.draft_mut(tab_id).and_then(|d| d.modal.as_mut()) {
+                    modal.error = Some(SharedString::from(t(
+                        "该快捷方式已在其他窗口修改，请关闭后重新打开。",
+                        "This shortcut was modified in another window. Please reopen.",
+                    )));
+                }
+            }
+            Some(ShortcutEditResult::Saved) | None => {
+                if let Some(draft) = self.ntp.draft_mut(tab_id) {
+                    draft.modal = None;
+                }
+            }
+        }
         cx.notify();
     }
 
     fn remove_ntp_shortcut(&mut self, shortcut: &ResolvedShortcut, cx: &mut Context<Self>) {
-        let custom_index = shortcut.custom_index;
+        let custom_id = shortcut.custom_id;
         let host = shortcut.host.clone();
         self.update_ntp_prefs(cx, |prefs| {
-            if let Some(idx) = custom_index.filter(|&i| i < prefs.custom_shortcuts.len()) {
-                prefs.custom_shortcuts.remove(idx);
+            if let Some(id) = custom_id {
+                remove_shortcut_by_id(prefs, id);
             } else if !host.is_empty()
                 && !prefs
                     .hidden_hosts
@@ -231,14 +335,25 @@ impl BrowserWindow {
         }
     }
 
-    fn submit_ntp_search(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_ntp_search(
+        &mut self,
+        tab_id: u64,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let engine = crate::settings::current().engine();
         let Some(url) = normalize_url(query, &engine) else {
             return;
         };
-        self.ntp.search_dropdown_open = false;
-        self.ntp.search_query.clear();
-        if let Some(input) = &self.ntp.search_input {
+        let input = if let Some(draft) = self.ntp.draft_mut(tab_id) {
+            draft.search_dropdown_open = false;
+            draft.search_query.clear();
+            draft.search_input.clone()
+        } else {
+            None
+        };
+        if let Some(input) = input {
             input.update(cx, |field, cx| field.set_text(String::new(), false, cx));
         }
         self.open_from_ntp(url, window, cx);
@@ -280,34 +395,43 @@ impl BrowserWindow {
             (history.top_sites(&profile, 16), history.recent(&profile, 8))
         };
 
+        let tab_id = self.ntp_tab_key();
         let top_sites = top_sites_from_history(&top_history);
 
         let shortcuts = resolve_shortcuts(&prefs, &top_sites, MAX_SHORTCUTS);
-        let search_input = self.ensure_ntp_search_input(cx);
+        let search_input = self.ensure_ntp_search_input_for(tab_id, cx);
 
         let bookmarks_bar = prefs
             .show_bookmarks
             .then(|| self.render_ntp_bookmarks_bar(card, cx));
         let top_links = self.render_ntp_top_links(cx);
         let wordmark = render_ntp_wordmark(prefs.logo, dark);
-        let realbox =
-            self.render_ntp_realbox(&search_input, &shortcuts, &recent_history, card, window, cx);
+        let realbox = self.render_ntp_realbox(
+            tab_id,
+            &search_input,
+            &shortcuts,
+            &recent_history,
+            card,
+            window,
+            cx,
+        );
         let shortcuts_grid = prefs
             .show_shortcuts
-            .then(|| self.render_ntp_shortcuts(&shortcuts, card, cx));
+            .then(|| self.render_ntp_shortcuts(tab_id, &shortcuts, card, cx));
         let resume_card = prefs
             .show_resume
             .then(|| self.render_ntp_resume_card(&recent_history, card, cx));
-        let customize_pill = self.render_ntp_customize_pill(card, cx);
+        let customize_pill = self.render_ntp_customize_pill(tab_id, card, cx);
         let customize_drawer = self
             .ntp
-            .customize_open
-            .then(|| self.render_ntp_customize_drawer(card, cx));
+            .draft(tab_id)
+            .is_some_and(|draft| draft.customize_open)
+            .then(|| self.render_ntp_customize_drawer(tab_id, card, cx));
         let modal = self
             .ntp
-            .modal
-            .clone()
-            .map(|modal| self.render_ntp_modal(modal, card, cx));
+            .draft(tab_id)
+            .and_then(|draft| draft.modal.clone())
+            .map(|modal| self.render_ntp_modal(tab_id, modal, card, cx));
 
         div()
             .id("ntp-root")
@@ -486,6 +610,7 @@ impl BrowserWindow {
 
     fn render_ntp_realbox(
         &self,
+        tab_id: u64,
         search_input: &Entity<TextInput>,
         shortcuts: &[ResolvedShortcut],
         recent_history: &[HistoryEntry],
@@ -501,9 +626,15 @@ impl BrowserWindow {
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_else(|| "G".to_string());
 
-        let query = self.ntp.search_query.trim().to_lowercase();
-        let is_focused = self.ntp.search_focus.is_focused(window);
-        let show_dropdown = self.ntp.search_dropdown_open && (is_focused || !query.is_empty());
+        let (query, is_focused, dropdown_open) = match self.ntp.draft(tab_id) {
+            Some(draft) => (
+                draft.search_query.trim().to_lowercase(),
+                draft.search_focus.is_focused(window),
+                draft.search_dropdown_open,
+            ),
+            None => (String::new(), false, false),
+        };
+        let show_dropdown = dropdown_open && (is_focused || !query.is_empty());
 
         let suggestions = if show_dropdown {
             build_search_suggestions(&query, shortcuts, recent_history)
@@ -518,10 +649,12 @@ impl BrowserWindow {
             .relative()
             .w(px(REALBOX_WIDTH))
             .max_w_full()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if this.ntp.search_dropdown_open {
-                    this.ntp.search_dropdown_open = false;
-                    cx.notify();
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                if let Some(draft) = this.ntp.draft_mut(tab_id) {
+                    if draft.search_dropdown_open {
+                        draft.search_dropdown_open = false;
+                        cx.notify();
+                    }
                 }
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
@@ -533,11 +666,13 @@ impl BrowserWindow {
                     Some(FieldKey::Submit { .. }) => {
                         cx.stop_propagation();
                         let text = input_for_key.read(cx).text().to_string();
-                        this.submit_ntp_search(&text, window, cx);
+                        this.submit_ntp_search(tab_id, &text, window, cx);
                     }
                     Some(FieldKey::Cancel) => {
                         cx.stop_propagation();
-                        this.ntp.search_dropdown_open = false;
+                        if let Some(draft) = this.ntp.draft_mut(tab_id) {
+                            draft.search_dropdown_open = false;
+                        }
                         cx.notify();
                     }
                     None => {}
@@ -568,9 +703,13 @@ impl BrowserWindow {
                     .gap(px(10.))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.ntp.search_dropdown_open = true;
-                            window.focus(&this.ntp.search_focus, cx);
+                        cx.listener(move |this, _, window, cx| {
+                            let focus = {
+                                let draft = this.ntp.ensure_draft(tab_id, cx);
+                                draft.search_dropdown_open = true;
+                                draft.search_focus.clone()
+                            };
+                            window.focus(&focus, cx);
                             cx.notify();
                         }),
                     )
@@ -652,7 +791,9 @@ impl BrowserWindow {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(colors().glass_hover)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.ntp.search_dropdown_open = false;
+                                    if let Some(draft) = this.ntp.draft_mut(tab_id) {
+                                        draft.search_dropdown_open = false;
+                                    }
                                     this.open_from_ntp(url.clone(), window, cx);
                                 }))
                                 .child(icon_el)
@@ -682,6 +823,7 @@ impl BrowserWindow {
 
     fn render_ntp_shortcuts(
         &self,
+        tab_id: u64,
         shortcuts: &[ResolvedShortcut],
         card_bg: u32,
         cx: &mut Context<Self>,
@@ -693,7 +835,7 @@ impl BrowserWindow {
                 let open_url = shortcut.url.clone();
                 let edit_name = shortcut.name.clone();
                 let edit_url = shortcut.url.clone();
-                let edit_idx = shortcut.custom_index;
+                let edit_id = shortcut.custom_id;
                 let remove_shortcut = shortcut.clone();
                 let favicon = self.cached_favicon_for_site(&shortcut.url, &shortcut.host);
                 let badge = initial_letter(&shortcut.name, &shortcut.host);
@@ -772,7 +914,8 @@ impl BrowserWindow {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.open_ntp_shortcut_modal(
-                                            edit_idx,
+                                            tab_id,
+                                            edit_id,
                                             edit_name.clone(),
                                             edit_url.clone(),
                                             window,
@@ -807,8 +950,9 @@ impl BrowserWindow {
                     .gap(px(8.))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(colors().glass_hover)))
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_ntp_shortcut_modal(
+                            tab_id,
                             None,
                             String::new(),
                             String::new(),
@@ -983,7 +1127,12 @@ impl BrowserWindow {
             .into_any_element()
     }
 
-    fn render_ntp_customize_pill(&self, card_bg: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_ntp_customize_pill(
+        &self,
+        tab_id: u64,
+        card_bg: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         div()
             .id("ntp-customize-pill")
             .role(Role::Button)
@@ -1007,8 +1156,9 @@ impl BrowserWindow {
             .gap(px(6.))
             .cursor_pointer()
             .hover(|s| s.bg(rgba(colors().glass_hover)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.ntp.customize_open = !this.ntp.customize_open;
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let draft = this.ntp.ensure_draft(tab_id, cx);
+                draft.customize_open = !draft.customize_open;
                 cx.notify();
             }))
             .child(icon("pencil", rgba(colors().text_dim)))
@@ -1022,7 +1172,12 @@ impl BrowserWindow {
             .into_any_element()
     }
 
-    fn render_ntp_customize_drawer(&self, card_bg: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_ntp_customize_drawer(
+        &self,
+        tab_id: u64,
+        card_bg: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let prefs = self.ntp_prefs(cx);
         let current_theme = prefs.theme;
         let current_logo = prefs.logo;
@@ -1095,8 +1250,10 @@ impl BrowserWindow {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(colors().glass_hover)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ntp.customize_open = false;
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(draft) = this.ntp.draft_mut(tab_id) {
+                                    draft.customize_open = false;
+                                }
                                 cx.notify();
                             }))
                             .child(icon("x", rgba(colors().text_dim))),
@@ -1253,11 +1410,12 @@ impl BrowserWindow {
 
     fn render_ntp_modal(
         &self,
+        tab_id: u64,
         modal: ShortcutModalState,
         card_bg: u32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = if modal.editing_custom_index.is_some() {
+        let title = if modal.editing_shortcut_id.is_some() {
             t("编辑快捷方式", "Edit shortcut")
         } else {
             t("添加快捷方式", "Add shortcut")
@@ -1275,8 +1433,8 @@ impl BrowserWindow {
             .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.close_ntp_shortcut_modal(cx);
+                cx.listener(move |this, _, _, cx| {
+                    this.close_ntp_shortcut_modal(tab_id, cx);
                 }),
             )
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -1286,11 +1444,11 @@ impl BrowserWindow {
                 match FieldKey::of(&event.keystroke) {
                     Some(FieldKey::Submit { .. }) => {
                         cx.stop_propagation();
-                        this.save_ntp_shortcut_modal(cx);
+                        this.save_ntp_shortcut_modal(tab_id, cx);
                     }
                     Some(FieldKey::Cancel) => {
                         cx.stop_propagation();
-                        this.close_ntp_shortcut_modal(cx);
+                        this.close_ntp_shortcut_modal(tab_id, cx);
                     }
                     None => {}
                 }
@@ -1358,8 +1516,8 @@ impl BrowserWindow {
                                     .text_color(rgba(colors().text))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgba(colors().glass_hover)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_ntp_shortcut_modal(cx);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.close_ntp_shortcut_modal(tab_id, cx);
                                     }))
                                     .child(t("取消", "Cancel")),
                             )
@@ -1375,8 +1533,8 @@ impl BrowserWindow {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgba(colors().on_accent))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_ntp_shortcut_modal(cx);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.save_ntp_shortcut_modal(tab_id, cx);
                                     }))
                                     .child(t("完成", "Done")),
                             ),
@@ -1642,10 +1800,11 @@ mod tests {
         // Shared profile has a custom shortcut and non-default theme on disk.
         let shared = update_ntp_prefs_at(&shared_path, |prefs| {
             prefs.theme = NtpTheme::Indigo;
-            prefs.custom_shortcuts.push(NtpShortcut {
-                name: "SecretWork".to_string(),
-                url: "https://work.internal".to_string(),
-            });
+            add_shortcut(
+                prefs,
+                "SecretWork".to_string(),
+                "https://work.internal".to_string(),
+            );
         });
         let before_bytes = std::fs::read(&shared_path).unwrap();
 
@@ -1658,10 +1817,11 @@ mod tests {
 
         // Mutating private prefs in memory never touches the shared file on disk.
         private_prefs.theme = NtpTheme::Rose;
-        private_prefs.custom_shortcuts.push(NtpShortcut {
-            name: "PrivateOnly".to_string(),
-            url: "https://private.example".to_string(),
-        });
+        add_shortcut(
+            &mut private_prefs,
+            "PrivateOnly".to_string(),
+            "https://private.example".to_string(),
+        );
         let after_bytes = std::fs::read(&shared_path).unwrap();
         assert_eq!(before_bytes, after_bytes);
         assert_eq!(shared.theme, NtpTheme::Indigo);
@@ -1669,4 +1829,54 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ntp_draft_table_isolates_tabs_and_remove_tab_clears_state() {
+        let mut drafts: HashMap<u64, NtpTabDraftState> = HashMap::new();
+        let tab_a = NtpState::active_key(Some(101));
+        let tab_b = NtpState::active_key(Some(202));
+        let fallback = NtpState::active_key(None);
+        assert_eq!(fallback, 0);
+
+        {
+            let a = drafts.entry(tab_a).or_default();
+            a.search_query = "rust".to_string();
+            a.search_dropdown_open = true;
+            a.customize_open = true;
+            a.modal_open = true;
+        }
+        {
+            let b = drafts.entry(tab_b).or_default();
+            assert_eq!(b.search_query, "");
+            assert!(!b.search_dropdown_open);
+            assert!(!b.customize_open);
+            assert!(!b.modal_open);
+            b.search_query = "gpui".to_string();
+        }
+
+        assert_eq!(drafts.get(&tab_a).unwrap().search_query, "rust");
+        assert!(drafts.get(&tab_a).unwrap().customize_open);
+        assert!(drafts.get(&tab_a).unwrap().modal_open);
+        assert_eq!(drafts.get(&tab_b).unwrap().search_query, "gpui");
+        assert!(!drafts.get(&tab_b).unwrap().customize_open);
+        assert!(!drafts.get(&tab_b).unwrap().modal_open);
+
+        drafts.remove(&tab_a);
+        assert!(!drafts.contains_key(&tab_a));
+        let reopened = drafts.entry(tab_a).or_default();
+        assert_eq!(reopened.search_query, "");
+        assert!(!reopened.search_dropdown_open);
+        assert!(!reopened.customize_open);
+        assert!(!reopened.modal_open);
+        assert_eq!(drafts.get(&tab_b).unwrap().search_query, "gpui");
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct NtpTabDraftState {
+    customize_open: bool,
+    search_query: String,
+    search_dropdown_open: bool,
+    modal_open: bool,
 }

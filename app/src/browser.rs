@@ -114,6 +114,19 @@ pub(super) fn is_new_tab_url(url: &str) -> bool {
     url == NEW_TAB_URL
 }
 
+fn apply_new_tab_navigation(tab: &mut Tab, url: String, is_favorite: bool) -> bool {
+    if tab.webview.is_some() || tab.resume_url.is_some() || !is_new_tab_url(&tab.url) {
+        return false;
+    }
+    if tab.pinned || is_favorite {
+        tab.resume_url = Some(url);
+    } else {
+        tab.url = url;
+        tab.title.clear();
+    }
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToastPlacement {
     None,
@@ -236,7 +249,7 @@ impl Tab {
     }
 
     fn title(&self, cx: &App) -> String {
-        if self.webview.is_none() && is_new_tab_url(&self.url) {
+        if self.webview.is_none() && self.resume_url.is_none() && is_new_tab_url(&self.url) {
             return t("新标签页", "New Tab").to_string();
         }
         let live = self
@@ -1975,15 +1988,15 @@ impl BrowserWindow {
             }
         }
 
-        let is_unloaded_ntp = self
-            .tab_mut(id)
-            .is_some_and(|tab| tab.webview.is_none() && is_new_tab_url(&tab.url));
+        let is_unloaded_ntp = self.tab_mut(id).is_some_and(|tab| {
+            tab.webview.is_none() && tab.resume_url.is_none() && is_new_tab_url(&tab.url)
+        });
         let focus_target = if is_unloaded_ntp {
             if let Some(tab) = self.tab_mut(id) {
                 tab.last_used = crate::session::unix_now();
             }
-            self.ensure_ntp_search_input(cx);
-            self.ntp.search_focus.clone()
+            self.ensure_ntp_search_input_for(id, cx);
+            self.ntp.ensure_draft(id, cx).search_focus.clone()
         } else {
             let Some(webview) = self.load_tab(id, self.spaces_overview, window, cx) else {
                 return;
@@ -2073,16 +2086,14 @@ impl BrowserWindow {
         let Some(active_id) = self.active else {
             return false;
         };
-        let is_ntp = self
+        let is_favorite = self.favorite_index(active_id).is_some();
+        let handled = self
             .tab_mut(active_id)
-            .is_some_and(|tab| tab.webview.is_none() && is_new_tab_url(&tab.url));
-        if !is_ntp {
+            .is_some_and(|tab| apply_new_tab_navigation(tab, url, is_favorite));
+        if !handled {
             return false;
         }
-        if let Some(tab) = self.tab_mut(active_id) {
-            tab.url = url;
-            tab.title.clear();
-        }
+        self.ntp.remove_tab(active_id);
         self.activate(active_id, window, cx);
         true
     }
@@ -2138,6 +2149,7 @@ impl BrowserWindow {
         }
         tab.resume_url = None;
         tab.crashed = None;
+        self.ntp.remove_tab(id);
         self.page_ui.requests.clear_closing(id);
         // Its other half would load it right back.
         if self.links.splits.has_tab(id) {
@@ -2160,6 +2172,7 @@ impl BrowserWindow {
     /// brings it back, as a Today tab.
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.page_ui.requests.clear_closing(id);
+        self.ntp.remove_tab(id);
         crate::agent::pinned_context::unpin(id, cx);
         if self.links.splits.has_tab(id) {
             self.remove_from_split(id, Some(window), cx);
@@ -2211,6 +2224,7 @@ impl BrowserWindow {
     /// tab's page is discarded outside the interactive `close_tab` flow.
     fn teardown_tab_page(&mut self, tab: &Tab, cx: &mut Context<Self>) {
         let id = tab.id;
+        self.ntp.remove_tab(id);
         crate::agent::pinned_context::unpin(id, cx);
         self.links.splits.leave(id);
         self.recent.retain(|recent| *recent != id);
@@ -7335,6 +7349,57 @@ mod tests {
         assert!(tab.webview.is_none());
         assert!(is_new_tab_url(&tab.url));
         assert_eq!(tab.name, None);
+    }
+
+    #[test]
+    fn navigate_new_tab_preserves_pinned_and_favorite_url() {
+        // Pinned blank NTP keeps tab.url == NEW_TAB_URL and stages target in resume_url.
+        let mut pinned = Tab::unloaded(1, NEW_TAB_URL.to_string(), String::new(), true);
+        assert!(apply_new_tab_navigation(
+            &mut pinned,
+            "https://example.com".to_string(),
+            false
+        ));
+        assert_eq!(pinned.url, NEW_TAB_URL);
+        assert_eq!(pinned.resume_url.as_deref(), Some("https://example.com"));
+        // Unloading clears resume_url and restores the blank NTP sentinel.
+        pinned.resume_url = None;
+        assert_eq!(pinned.url, NEW_TAB_URL);
+
+        // Favorite blank NTP behaves the same way even if tab.pinned is false.
+        let mut favorite = Tab::unloaded(2, NEW_TAB_URL.to_string(), String::new(), false);
+        assert!(apply_new_tab_navigation(
+            &mut favorite,
+            "https://rust-lang.org".to_string(),
+            true
+        ));
+        assert_eq!(favorite.url, NEW_TAB_URL);
+        assert_eq!(
+            favorite.resume_url.as_deref(),
+            Some("https://rust-lang.org")
+        );
+
+        // Already-navigated NTP tab is not overwritten.
+        assert!(!apply_new_tab_navigation(
+            &mut favorite,
+            "https://other.test".to_string(),
+            true
+        ));
+        assert_eq!(
+            favorite.resume_url.as_deref(),
+            Some("https://rust-lang.org")
+        );
+
+        // Unpinned Today blank NTP updates tab.url directly and clears title.
+        let mut today = Tab::unloaded(3, NEW_TAB_URL.to_string(), "Old".to_string(), false);
+        assert!(apply_new_tab_navigation(
+            &mut today,
+            "https://docs.rs".to_string(),
+            false
+        ));
+        assert_eq!(today.url, "https://docs.rs");
+        assert_eq!(today.title, "");
+        assert_eq!(today.resume_url, None);
     }
 
     #[test]
