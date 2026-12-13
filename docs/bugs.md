@@ -39,6 +39,7 @@
 | [BUG-029](#bug-029) | 已修复 | [P2] 对话框提示文案与断言不一致，阻断 just test | `app/src/agent/replies.rs` | 2026-12-12 |
 | [BUG-030](#bug-030) | 已修复 | [P3] README 中 Slim 工具数量前后不一致 | `README.md`、`crates/orbit-agent/tests/docs_tools.rs` | 2026-12-12 |
 | [BUG-031](#bug-031) | 已修复 | [P2] 顶部标签模式没有原生网页操作提示的显示位置 | `app/src/browser.rs`、`app/src/browser/top_tabs.rs` | 2026-12-12 |
+| [BUG-050](#bug-050) | 已修复 | [P0] 前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化） | `app/src/ntp_store.rs`、`app/src/browser/ntp.rs`、`app/src/main.rs`、`scripts/smoke_test.py` | 2026-12-13 |
 
 ---
 
@@ -425,3 +426,13 @@
 - **根因**：原生网页模式下 Toast 仅渲染在侧栏底部并关闭浮层；顶部标签模式隐藏侧栏后无任何显示槽位。
 - **修复**：新增纯函数 `ToastPlacement` / `toast_placement(has_toast, windowed, top_tabs)`，在顶部标签栏模式为原生网页渲染紧凑的 `top-strip-toast` 药丸，保证每种布局下恰好显示一次。
 - **验证**：`cargo test -p orbit-browser -- toast`、`just fmt-check && just clippy && just test`、`just smoke`（23 ok）。
+
+---
+
+<a id="bug-050"></a>
+## BUG-050　前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化）
+
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/ntp_store.rs`、`app/src/browser/ntp.rs`、`app/src/main.rs`、`scripts/smoke_test.py`
+- **根因**：前台启动且没有别的实例在跑时，`launch` 先用 `open_ahead` 打开窗口，`BrowserWindow::bare` → `NtpState::new` 读取 `NtpPrefsStore` 全局状态；而 `NtpPrefsStore::init` 要到之后的 `finish_launch` 才执行，于是 panic `no state of type NtpPrefsStoreHandle exists`。smoke/verify 都带 `ORBIT_DEV_BACKGROUND=1` 启动，跳过了 `open_ahead`，所以没测出来。
+- **修复**：去掉启动时的 `NtpPrefsStore::init`，改为 `NtpPrefsStore::get_or_init`：第一个需要它的窗口从 profile 读文件创建，之后都复用同一个实例，不再依赖启动顺序。smoke 新增最后一项 `foreground-launch`：不带 `ORBIT_DEV_BACKGROUND` 重启，断言日志里出现 `startup: windows opened ahead` 且没有 panic。
+- **验证**：`just fmt-check && just clippy && just test`；`just smoke --only foreground-launch,crash-restore,quit-and-session-restore`（3 ok）；撤回修复后 `foreground-launch` 失败（exit 1）；全新 `HOME` 前台启动 20 秒存活、无 panic。
