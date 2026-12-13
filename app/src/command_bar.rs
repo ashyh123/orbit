@@ -348,11 +348,9 @@ impl CommandBar {
         // Better results as they arrive, ranked again for what is typed now.
         let history = History::global(cx);
         let found = cx.observe(&history, |this, _, cx| {
-            this.update_suggestions_with(&this.query(cx), cx);
-            cx.notify();
+            this.refresh_suggestions(cx);
         });
         history.update(cx, |history, cx| history.refresh(&profile, cx));
-        let skills = orbit_agent::skills_store::list_skills().unwrap_or_default();
         let current_host = if !host.is_empty() {
             host
         } else {
@@ -364,7 +362,7 @@ impl CommandBar {
             input,
             new_tab,
             tabs,
-            skills,
+            skills: Vec::new(),
             current_host,
             suggestions: Vec::new(),
             selected: 0,
@@ -397,6 +395,22 @@ impl CommandBar {
     /// when that window stops being the active one (a click elsewhere).
     pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.input.focus_handle(cx), cx);
+        // Listing skills reads manifests from disk. Let the field take input
+        // immediately, and rank any results against the current query.
+        cx.spawn(async move |this, cx| {
+            let skills = cx
+                .background_executor()
+                .spawn(async { orbit_agent::skills_store::list_skills().unwrap_or_default() })
+                .await;
+            if !skills.is_empty() {
+                this.update(cx, |this, cx| {
+                    this.skills = skills;
+                    this.refresh_suggestions(cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.finish(CommandBarEvent::Dismissed, cx);
@@ -407,6 +421,16 @@ impl CommandBar {
 
     fn query(&self, cx: &App) -> String {
         self.input.read(cx).text().trim().to_string()
+    }
+
+    /// Late results must not change what Enter will choose while stepping
+    /// through the list, or replace an uncommitted IME candidate.
+    fn refresh_suggestions(&mut self, cx: &mut Context<Self>) {
+        if self.done || self.selected != 0 || self.input.read(cx).committed_text().is_none() {
+            return;
+        }
+        self.update_suggestions_with(&self.query(cx), cx);
+        cx.notify();
     }
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
@@ -584,9 +608,7 @@ impl CommandBar {
                 Ok(list) => {
                     this.update(cx, |this, cx| {
                         this.suggested = (query, list);
-                        let current = this.query(cx);
-                        this.update_suggestions_with(&current, cx);
-                        cx.notify();
+                        this.refresh_suggestions(cx);
                     })
                     .ok();
                 }
