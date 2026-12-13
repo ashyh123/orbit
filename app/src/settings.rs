@@ -141,73 +141,40 @@ pub struct BackgroundTintPreset {
 pub const DEFAULT_BACKGROUND_TINT: &str = "graphite";
 pub const DEFAULT_BACKGROUND_TINT_STRENGTH: u8 = 45;
 
+#[allow(clippy::too_many_arguments)]
+const fn tint(
+    id: &'static str,
+    name_zh: &'static str,
+    name_en: &'static str,
+    hue: f32,
+    saturation: f32,
+    swatch_dark: &'static str,
+    swatch_light: &'static str,
+    tip_zh: &'static str,
+    tip_en: &'static str,
+) -> BackgroundTintPreset {
+    BackgroundTintPreset {
+        id,
+        name_zh,
+        name_en,
+        hue,
+        saturation,
+        swatch_dark,
+        swatch_light,
+        tip_zh,
+        tip_en,
+    }
+}
+
+// One row per preset: id, names, hue, saturation, swatches, tips.
+#[rustfmt::skip]
 pub const BACKGROUND_TINTS: &[BackgroundTintPreset] = &[
-    BackgroundTintPreset {
-        id: "graphite",
-        name_zh: "炭灰",
-        name_en: "Graphite",
-        hue: 232.0,
-        saturation: 0.06,
-        swatch_dark: "#26282e",
-        swatch_light: "#e5e7eb",
-        tip_zh: "中性零色偏，最百搭",
-        tip_en: "Neutral & versatile",
-    },
-    BackgroundTintPreset {
-        id: "espresso",
-        name_zh: "暖棕",
-        name_en: "Espresso",
-        hue: 28.0,
-        saturation: 0.36,
-        swatch_dark: "#3b2c22",
-        swatch_light: "#efe6de",
-        tip_zh: "搭配暖色桌面壁纸最柔和",
-        tip_en: "Pairs well with warm wallpapers",
-    },
-    BackgroundTintPreset {
-        id: "indigo",
-        name_zh: "暮靛",
-        name_en: "Indigo",
-        hue: 228.0,
-        saturation: 0.56,
-        swatch_dark: "#242c47",
-        swatch_light: "#e2e7f7",
-        tip_zh: "冷静专注，适合开发与阅读",
-        tip_en: "Calm focus for coding & reading",
-    },
-    BackgroundTintPreset {
-        id: "forest",
-        name_zh: "深苔",
-        name_en: "Forest",
-        hue: 146.0,
-        saturation: 0.42,
-        swatch_dark: "#1f3328",
-        swatch_light: "#e1efe6",
-        tip_zh: "低疲劳自然绿，柔和护眼",
-        tip_en: "Soft natural green, easy on eyes",
-    },
-    BackgroundTintPreset {
-        id: "violet",
-        name_zh: "柔紫",
-        name_en: "Violet",
-        hue: 268.0,
-        saturation: 0.48,
-        swatch_dark: "#312445",
-        swatch_light: "#ece4f7",
-        tip_zh: "轻氛围感，适合创意工作区",
-        tip_en: "Subtle creative atmosphere",
-    },
-    BackgroundTintPreset {
-        id: "rose",
-        name_zh: "微玫",
-        name_en: "Rose",
-        hue: 342.0,
-        saturation: 0.46,
-        swatch_dark: "#422430",
-        swatch_light: "#f6e4ea",
-        tip_zh: "温和暖粉，提亮沉闷桌面",
-        tip_en: "Gentle warm rose accent",
-    },
+    tint("graphite", "炭灰", "Graphite", 232.0, 0.06, "#26282e", "#e5e7eb", "中性零色偏，最百搭", "Neutral & versatile"),
+    tint("espresso", "暖棕", "Espresso", 28.0, 0.36, "#3b2c22", "#efe6de", "搭配暖色桌面壁纸最柔和", "Pairs well with warm wallpapers"),
+    tint("indigo", "暮靛", "Indigo", 228.0, 0.56, "#242c47", "#e2e7f7", "冷静专注，适合开发与阅读", "Calm focus for coding & reading"),
+    tint("forest", "深苔", "Forest", 146.0, 0.42, "#1f3328", "#e1efe6", "低疲劳自然绿，柔和护眼", "Soft natural green, easy on eyes"),
+    tint("violet", "柔紫", "Violet", 268.0, 0.48, "#312445", "#ece4f7", "轻氛围感，适合创意工作区", "Subtle creative atmosphere"),
+    tint("rose", "微玫", "Rose", 342.0, 0.46, "#422430", "#f6e4ea", "温和暖粉，提亮沉闷桌面", "Gentle warm rose accent"),
 ];
 
 pub fn find_background_tint(id: &str) -> Option<&'static BackgroundTintPreset> {

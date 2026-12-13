@@ -350,63 +350,6 @@ const showIcons = ({ app_icon: chosen }, icons) => {
   }));
 };
 
-const DEFAULT_BACKGROUND_TINTS = [
-  {
-    id: 'graphite',
-    name_zh: '炭灰',
-    name_en: 'Graphite',
-    swatch_dark: '#26282e',
-    swatch_light: '#e5e7eb',
-    tip_zh: '中性零色偏，最百搭',
-    tip_en: 'Neutral & versatile',
-  },
-  {
-    id: 'espresso',
-    name_zh: '暖棕',
-    name_en: 'Espresso',
-    swatch_dark: '#3b2c22',
-    swatch_light: '#efe6de',
-    tip_zh: '搭配暖色桌面壁纸最柔和',
-    tip_en: 'Pairs well with warm wallpapers',
-  },
-  {
-    id: 'indigo',
-    name_zh: '暮靛',
-    name_en: 'Indigo',
-    swatch_dark: '#242c47',
-    swatch_light: '#e2e7f7',
-    tip_zh: '冷静专注，适合开发与阅读',
-    tip_en: 'Calm focus for coding & reading',
-  },
-  {
-    id: 'forest',
-    name_zh: '深苔',
-    name_en: 'Forest',
-    swatch_dark: '#1f3328',
-    swatch_light: '#e1efe6',
-    tip_zh: '低疲劳自然绿，柔和护眼',
-    tip_en: 'Soft natural green, easy on eyes',
-  },
-  {
-    id: 'violet',
-    name_zh: '柔紫',
-    name_en: 'Violet',
-    swatch_dark: '#312445',
-    swatch_light: '#ece4f7',
-    tip_zh: '轻氛围感，适合创意工作区',
-    tip_en: 'Subtle creative atmosphere',
-  },
-  {
-    id: 'rose',
-    name_zh: '微玫',
-    name_en: 'Rose',
-    swatch_dark: '#422430',
-    swatch_light: '#f6e4ea',
-    tip_zh: '温和暖粉，提亮沉闷桌面',
-    tip_en: 'Gentle warm rose accent',
-  },
-];
-
 const appearanceGuidanceText = (material, tint, strength) => {
   if (tint === 'graphite' || strength === 0) {
     return orbit.t(
@@ -442,9 +385,8 @@ const showAppearance = (settings, choices) => {
     card.setAttribute('aria-checked', String(card.dataset.material === material));
   }
 
-  const presets = choices?.background_tints?.length
-    ? choices.background_tints
-    : DEFAULT_BACKGROUND_TINTS;
+  // Rust owns the preset list (settings::BACKGROUND_TINTS) and sends it in choices.
+  const presets = choices?.background_tints ?? [];
   element('tint-presets').replaceChildren(...presets.map((preset) => {
     const button = orbit.node('button', 'tint-card');
     button.type = 'button';
