@@ -121,52 +121,60 @@
   </section>
 
   <section class="pane" id="pane-appearance" role="tabpanel" aria-labelledby="tab-appearance" hidden>
-  <h2 class="group" id="appearance-tab-bar-title" data-i18n="appearanceTabBarTitle">标签栏位置</h2>
+  <fieldset class="choice-group">
+  <legend><h2 class="group" id="appearance-tab-bar-title" data-i18n="appearanceTabBarTitle">标签栏位置</h2></legend>
   <section class="card">
     <div class="row">
-      <div class="material-grid" id="tab-bar-layout-options" role="radiogroup" aria-labelledby="appearance-tab-bar-title">
-        <button type="button" class="material-card" role="radio" data-tab-bar-layout="sidebar" aria-checked="true">
-          <div class="material-meta">
+      <div class="material-grid" id="tab-bar-layout-options">
+        <label class="material-card">
+          <span class="material-meta">
             <span class="material-title" data-i18n="tabBarSidebar">侧边栏</span>
             <span class="material-desc" data-i18n="tabBarSidebarNote">左侧竖排标签与空间</span>
-          </div>
-        </button>
-        <button type="button" class="material-card" role="radio" data-tab-bar-layout="top" aria-checked="false">
-          <div class="material-meta">
+          </span>
+          <input type="radio" class="choice-input" name="appearance-tab-bar" value="sidebar" checked>
+        </label>
+        <label class="material-card">
+          <span class="material-meta">
             <span class="material-title" data-i18n="tabBarTop">顶部标签栏</span>
             <span class="material-desc" data-i18n="tabBarTopNote">通用横向标签条，延续圆角主岛</span>
-          </div>
-        </button>
+          </span>
+          <input type="radio" class="choice-input" name="appearance-tab-bar" value="top">
+        </label>
       </div>
     </div>
   </section>
-  <h2 class="group" id="appearance-material-title" data-i18n="appearanceMaterialTitle">窗口材质</h2>
+  </fieldset>
+  <fieldset class="choice-group">
+  <legend><h2 class="group" id="appearance-material-title" data-i18n="appearanceMaterialTitle">窗口材质</h2></legend>
   <section class="card">
     <div class="row">
-      <div class="material-grid" id="material-options" role="radiogroup" aria-labelledby="appearance-material-title">
-        <button type="button" class="material-card" role="radio" data-material="solid" aria-checked="true">
-          <div class="material-preview material-preview-solid" aria-hidden="true">
+      <div class="material-grid" id="material-options">
+        <label class="material-card">
+          <span class="material-preview material-preview-solid" aria-hidden="true">
             <span class="preview-sidebar"></span>
             <span class="preview-island"></span>
-          </div>
-          <div class="material-meta">
+          </span>
+          <span class="material-meta">
             <span class="material-title" data-i18n="materialSolid">默认实色</span>
             <span class="material-desc" data-i18n="materialSolidNote">纯净不透明，对比清晰稳定</span>
-          </div>
-        </button>
-        <button type="button" class="material-card" role="radio" data-material="glass" aria-checked="false">
-          <div class="material-preview material-preview-glass" aria-hidden="true">
+          </span>
+          <input type="radio" class="choice-input" name="appearance-material" value="solid" checked>
+        </label>
+        <label class="material-card">
+          <span class="material-preview material-preview-glass" aria-hidden="true">
             <span class="preview-sidebar"></span>
             <span class="preview-island"></span>
-          </div>
-          <div class="material-meta">
+          </span>
+          <span class="material-meta">
             <span class="material-title" data-i18n="materialGlass">毛玻璃</span>
             <span class="material-desc" data-i18n="materialGlassNote">半透明磨砂，透出桌面壁纸光影</span>
-          </div>
-        </button>
+          </span>
+          <input type="radio" class="choice-input" name="appearance-material" value="glass">
+        </label>
       </div>
     </div>
   </section>
+  </fieldset>
 
   <h2 class="group" id="appearance-tint-heading" data-i18n="appearanceTintTitle">氛围色调</h2>
   <section class="card">
@@ -178,7 +186,10 @@
       <button type="button" id="appearance-reset" data-i18n="appearanceReset">恢复默认</button>
     </div>
     <div class="row">
-      <div class="tint-grid" id="tint-presets" role="radiogroup" aria-labelledby="appearance-tint-heading"></div>
+      <fieldset class="choice-group">
+        <legend class="visually-hidden" data-i18n="appearanceTintTitle">氛围色调</legend>
+        <div class="tint-grid" id="tint-presets"></div>
+      </fieldset>
     </div>
     <div class="row">
       <div class="tint-strength-bar">
@@ -187,15 +198,16 @@
           <span class="tint-strength-value" id="tint-strength-value">45%</span>
         </div>
         <input type="range" id="tint-strength" min="0" max="100" step="5" value="45" data-i18n-aria="tintStrengthLabel" aria-label="氛围浓度">
-        <div class="strength-chips" role="group" data-i18n-aria="tintStrengthLabel" aria-label="氛围浓度">
+        <fieldset class="strength-chips">
+          <legend class="visually-hidden" data-i18n="tintStrengthLabel">氛围浓度</legend>
           <button type="button" class="strength-chip" data-strength="20" aria-pressed="false" data-i18n="strengthSoft">极淡 20%</button>
           <button type="button" class="strength-chip" data-strength="45" aria-pressed="true" data-i18n="strengthBalanced">适中 45%</button>
           <button type="button" class="strength-chip" data-strength="75" aria-pressed="false" data-i18n="strengthRich">浓郁 75%</button>
-        </div>
+        </fieldset>
       </div>
     </div>
     <div class="row">
-      <div class="guidance-note" id="tint-guidance" role="status"></div>
+      <output class="guidance-note" id="tint-guidance"></output>
     </div>
   </section>
   </section>

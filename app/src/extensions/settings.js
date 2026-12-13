@@ -369,11 +369,46 @@ const appearanceGuidanceText = (material, tint, strength) => {
   );
 };
 
-const showAppearance = (settings, choices) => {
-  const tabBarLayout = settings?.tab_bar_layout === 'top' ? 'top' : 'sidebar';
-  for (const card of document.querySelectorAll('.material-card[data-tab-bar-layout]')) {
-    card.setAttribute('aria-checked', String(card.dataset.tabBarLayout === tabBarLayout));
+// Check the radio in a group whose value is `value`, leaving focus where it is.
+const checkRadio = (name, value) => {
+  for (const input of document.querySelectorAll(`input[type="radio"][name="${name}"]`)) {
+    input.checked = input.value === value;
   }
+};
+
+const tintPreset = (preset) => {
+  const card = orbit.node('label', 'tint-card');
+  const swatch = orbit.node('span', 'tint-swatch');
+  swatch.setAttribute('aria-hidden', 'true');
+  swatch.style.setProperty('--swatch-light', preset.swatch_light);
+  swatch.style.setProperty('--swatch-dark', preset.swatch_dark);
+  const meta = orbit.node('span', 'tint-meta');
+  meta.append(
+    orbit.node('span', 'tint-name', orbit.t(preset.name_zh, preset.name_en)),
+    orbit.node('span', 'tint-tip', orbit.t(preset.tip_zh, preset.tip_en)),
+  );
+  const input = orbit.node('input', 'choice-input');
+  input.type = 'radio';
+  input.name = 'appearance-tint';
+  input.value = preset.id;
+  input.onchange = () => set('background_tint', preset.id);
+  card.append(swatch, meta, input);
+  return card;
+};
+
+// Rebuilding the presets would drop keyboard focus from the checked radio, so
+// they are built again only when the list or the language changes.
+const showTintPresets = (presets) => {
+  if (!presets) return;
+  const list = element('tint-presets');
+  const key = `${orbit.lang()}:${presets.map(({ id }) => id).join(',')}`;
+  if (list.dataset.key === key) return;
+  list.dataset.key = key;
+  list.replaceChildren(...presets.map(tintPreset));
+};
+
+const showAppearance = (settings, choices) => {
+  checkRadio('appearance-tab-bar', settings?.tab_bar_layout === 'top' ? 'top' : 'sidebar');
   const material = settings?.background_material === 'glass' ? 'glass' : 'solid';
   const tint = settings?.background_tint || 'graphite';
   const rawStrength = settings?.background_tint_strength;
@@ -381,31 +416,11 @@ const showAppearance = (settings, choices) => {
     ? Math.max(0, Math.min(100, Math.round(rawStrength)))
     : 45;
 
-  for (const card of document.querySelectorAll('.material-card[data-material]')) {
-    card.setAttribute('aria-checked', String(card.dataset.material === material));
-  }
+  checkRadio('appearance-material', material);
 
   // Rust owns the preset list (settings::BACKGROUND_TINTS) and sends it in choices.
-  const presets = choices?.background_tints ?? [];
-  element('tint-presets').replaceChildren(...presets.map((preset) => {
-    const button = orbit.node('button', 'tint-card');
-    button.type = 'button';
-    button.dataset.tint = preset.id;
-    button.setAttribute('role', 'radio');
-    button.setAttribute('aria-checked', String(preset.id === tint));
-    const swatch = orbit.node('span', 'tint-swatch');
-    swatch.setAttribute('aria-hidden', 'true');
-    swatch.style.setProperty('--swatch-light', preset.swatch_light);
-    swatch.style.setProperty('--swatch-dark', preset.swatch_dark);
-    const meta = orbit.node('span', 'tint-meta');
-    meta.append(
-      orbit.node('span', 'tint-name', orbit.t(preset.name_zh, preset.name_en)),
-      orbit.node('span', 'tint-tip', orbit.t(preset.tip_zh, preset.tip_en)),
-    );
-    button.append(swatch, meta);
-    button.onclick = () => set('background_tint', preset.id);
-    return button;
-  }));
+  showTintPresets(choices?.background_tints);
+  checkRadio('appearance-tint', tint);
 
   const slider = element('tint-strength');
   fill(slider, String(strength));
@@ -585,11 +600,11 @@ element('ui-language').onchange = () => {
   if (!lastPayload && current) showAppearance(current, undefined);
 };
 
-for (const card of document.querySelectorAll('.material-card[data-tab-bar-layout]')) {
-  card.onclick = () => set('tab_bar_layout', card.dataset.tabBarLayout);
+for (const input of document.querySelectorAll('input[name="appearance-tab-bar"]')) {
+  input.onchange = () => set('tab_bar_layout', input.value);
 }
-for (const card of document.querySelectorAll('.material-card[data-material]')) {
-  card.onclick = () => set('background_material', card.dataset.material);
+for (const input of document.querySelectorAll('input[name="appearance-material"]')) {
+  input.onchange = () => set('background_material', input.value);
 }
 for (const chip of document.querySelectorAll('.strength-chip[data-strength]')) {
   chip.onclick = () => set('background_tint_strength', Number(chip.dataset.strength));
