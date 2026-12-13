@@ -419,14 +419,13 @@ impl BrowserWindow {
 
     fn tab_ref(&self, id: u64) -> Option<TabRef> {
         if let Some((space, index)) = self.find_favorite(id) {
-            let url = self.spaces[space].favorites[index].url.clone();
-            return Some(TabRef::Favorite(url));
+            return Some(favorite_tab_ref(&self.spaces[space].favorites, index));
         }
         let (space, index) = self.find_tab(id)?;
         let space = &self.spaces[space];
         let tab = &space.tabs[index];
         Some(if tab.pinned {
-            TabRef::Pin(tab.url.clone())
+            pin_tab_ref(&space.tabs, index)
         } else {
             TabRef::Today(index - space.pinned_count())
         })
@@ -534,16 +533,8 @@ impl BrowserWindow {
     /// Finds a saved reference among the tabs of space `space`, whose restored
     /// Today tabs start at `first_today`.
     fn find_restored(&self, saved: &TabRef, space: usize, first_today: usize) -> Option<u64> {
-        let tabs = &self.spaces[space].tabs;
-        match saved {
-            TabRef::Today(index) => tabs.get(first_today.checked_add(*index)?),
-            TabRef::Pin(url) => tabs.iter().find(|tab| tab.pinned && tab.url == *url),
-            TabRef::Favorite(url) => {
-                let favorites = &self.spaces[space].favorites;
-                favorites.iter().find(|tab| tab.url == *url)
-            }
-        }
-        .map(|tab| tab.id)
+        let space = &self.spaces[space];
+        find_restored_in_space(saved, &space.tabs, &space.favorites, first_today)
     }
 
     /// Puts back what a window had: its Today tabs and closed tabs, the space
@@ -941,6 +932,54 @@ impl BrowserWindow {
     }
 }
 
+fn favorite_tab_ref(favorites: &[Tab], index: usize) -> TabRef {
+    let url = favorites[index].url.clone();
+    let occurrence = favorites[..index]
+        .iter()
+        .filter(|tab| tab.url == url)
+        .count();
+    if occurrence == 0 {
+        TabRef::Favorite(url)
+    } else {
+        TabRef::FavoriteAt(url, occurrence)
+    }
+}
+
+fn pin_tab_ref(tabs: &[Tab], index: usize) -> TabRef {
+    let url = tabs[index].url.clone();
+    let occurrence = tabs[..index]
+        .iter()
+        .filter(|tab| tab.pinned && tab.url == url)
+        .count();
+    if occurrence == 0 {
+        TabRef::Pin(url)
+    } else {
+        TabRef::PinAt(url, occurrence)
+    }
+}
+
+fn find_restored_in_space(
+    saved: &TabRef,
+    tabs: &[Tab],
+    favorites: &[Tab],
+    first_today: usize,
+) -> Option<u64> {
+    match saved {
+        TabRef::Today(index) => tabs.get(first_today.checked_add(*index)?),
+        TabRef::Pin(url) => tabs.iter().find(|tab| tab.pinned && tab.url == *url),
+        TabRef::PinAt(url, occurrence) => tabs
+            .iter()
+            .filter(|tab| tab.pinned && tab.url == *url)
+            .nth(*occurrence),
+        TabRef::Favorite(url) => favorites.iter().find(|tab| tab.url == *url),
+        TabRef::FavoriteAt(url, occurrence) => favorites
+            .iter()
+            .filter(|tab| tab.url == *url)
+            .nth(*occurrence),
+    }
+    .map(|tab| tab.id)
+}
+
 /// A button in a strip or on a card, filled if it is the one to press.
 fn strip_button(id: &'static str, label: &'static str, primary: bool) -> gpui::Stateful<gpui::Div> {
     super::notice::button(id, label, primary)
@@ -974,5 +1013,126 @@ mod tests {
         assert_eq!(saved.display, Some(4));
         assert_eq!(saved.bounds.x, -100.);
         assert_eq!(saved.bounds.height, 700.);
+    }
+
+    #[test]
+    fn duplicate_pinned_urls_preserve_split_and_active_second_pin() {
+        let tabs = vec![
+            Tab::unloaded(10, "https://dup.test/".into(), "Pin 1".into(), true),
+            Tab::unloaded(11, "https://other.test/".into(), "Other".into(), true),
+            Tab::unloaded(12, "https://dup.test/".into(), "Pin 2".into(), true),
+        ];
+        let favorites = Vec::new();
+        let left_ref = pin_tab_ref(&tabs, 0);
+        let right_ref = pin_tab_ref(&tabs, 2);
+        let active_ref = pin_tab_ref(&tabs, 2);
+        assert_eq!(left_ref, TabRef::Pin("https://dup.test/".into()));
+        assert_eq!(right_ref, TabRef::PinAt("https://dup.test/".into(), 1));
+
+        let saved_split = SavedSplit {
+            left: left_ref,
+            right: right_ref,
+            share: 0.35,
+            row_is_right: true,
+            layout: None,
+            extra: Vec::new(),
+        };
+        let encoded_split = serde_json::to_value(&saved_split).unwrap();
+        let decoded_split: SavedSplit = serde_json::from_value(encoded_split).unwrap();
+        let encoded_active = serde_json::to_value(&active_ref).unwrap();
+        let decoded_active: TabRef = serde_json::from_value(encoded_active).unwrap();
+
+        // Simulate restore with fresh tab IDs.
+        let restored_tabs = vec![
+            Tab::unloaded(20, "https://dup.test/".into(), "Pin 1".into(), true),
+            Tab::unloaded(21, "https://other.test/".into(), "Other".into(), true),
+            Tab::unloaded(22, "https://dup.test/".into(), "Pin 2".into(), true),
+        ];
+        let left_id =
+            find_restored_in_space(&decoded_split.left, &restored_tabs, &favorites, 3).unwrap();
+        let right_id =
+            find_restored_in_space(&decoded_split.right, &restored_tabs, &favorites, 3).unwrap();
+        let active_id =
+            find_restored_in_space(&decoded_active, &restored_tabs, &favorites, 3).unwrap();
+
+        assert_eq!(left_id, 20);
+        assert_eq!(right_id, 22);
+        assert_eq!(active_id, 22);
+
+        let mut splits = super::super::split::Splits::default();
+        splits.restore(super::super::split::Pair {
+            share: decoded_split.share,
+            host: if decoded_split.row_is_right {
+                right_id
+            } else {
+                left_id
+            },
+            ..super::super::split::Pair::new(left_id, right_id)
+        });
+        let pair = splits.pair(active_id).expect("split must be preserved");
+        assert_eq!(pair.left, 20);
+        assert_eq!(pair.right, 22);
+        assert_eq!(pair.host, 22);
+        assert!((pair.share - 0.35).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn duplicate_favorite_urls_preserve_split_and_active_second_favorite() {
+        let tabs = Vec::new();
+        let favorites = vec![
+            Tab::unloaded(30, "https://fav.test/".into(), "Fav 1".into(), false),
+            Tab::unloaded(31, "https://other.test/".into(), "Other".into(), false),
+            Tab::unloaded(32, "https://fav.test/".into(), "Fav 2".into(), false),
+        ];
+        let left_ref = favorite_tab_ref(&favorites, 0);
+        let right_ref = favorite_tab_ref(&favorites, 2);
+        let active_ref = favorite_tab_ref(&favorites, 2);
+        assert_eq!(left_ref, TabRef::Favorite("https://fav.test/".into()));
+        assert_eq!(right_ref, TabRef::FavoriteAt("https://fav.test/".into(), 1));
+
+        let saved_split = SavedSplit {
+            left: left_ref,
+            right: right_ref,
+            share: 0.65,
+            row_is_right: false,
+            layout: None,
+            extra: Vec::new(),
+        };
+        let encoded_split = serde_json::to_value(&saved_split).unwrap();
+        let decoded_split: SavedSplit = serde_json::from_value(encoded_split).unwrap();
+        let encoded_active = serde_json::to_value(&active_ref).unwrap();
+        let decoded_active: TabRef = serde_json::from_value(encoded_active).unwrap();
+
+        let restored_favorites = vec![
+            Tab::unloaded(40, "https://fav.test/".into(), "Fav 1".into(), false),
+            Tab::unloaded(41, "https://other.test/".into(), "Other".into(), false),
+            Tab::unloaded(42, "https://fav.test/".into(), "Fav 2".into(), false),
+        ];
+        let left_id =
+            find_restored_in_space(&decoded_split.left, &tabs, &restored_favorites, 0).unwrap();
+        let right_id =
+            find_restored_in_space(&decoded_split.right, &tabs, &restored_favorites, 0).unwrap();
+        let active_id =
+            find_restored_in_space(&decoded_active, &tabs, &restored_favorites, 0).unwrap();
+
+        assert_eq!(left_id, 40);
+        assert_eq!(right_id, 42);
+        assert_eq!(active_id, 42);
+
+        let mut splits = super::super::split::Splits::default();
+        splits.restore(super::super::split::Pair {
+            share: decoded_split.share,
+            host: if decoded_split.row_is_right {
+                right_id
+            } else {
+                left_id
+            },
+            ..super::super::split::Pair::new(left_id, right_id)
+        });
+        let pair = splits.pair(active_id).expect("split must be preserved");
+        assert_eq!(pair.left, 40);
+        assert_eq!(pair.right, 42);
+        assert_eq!(pair.host, 40);
+        assert!((pair.share - 0.65).abs() < f32::EPSILON);
     }
 }
