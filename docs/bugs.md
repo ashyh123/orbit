@@ -39,6 +39,24 @@
 | [BUG-029](#bug-029) | 已修复 | [P2] 对话框提示文案与断言不一致，阻断 just test | `app/src/agent/replies.rs` | 2026-12-12 |
 | [BUG-030](#bug-030) | 已修复 | [P3] README 中 Slim 工具数量前后不一致 | `README.md`、`crates/orbit-agent/tests/docs_tools.rs` | 2026-12-12 |
 | [BUG-031](#bug-031) | 已修复 | [P2] 顶部标签模式没有原生网页操作提示的显示位置 | `app/src/browser.rs`、`app/src/browser/top_tabs.rs` | 2026-12-12 |
+| [BUG-032](#bug-032) | 待修复 | [P1] 切换/删除 Space 与空间概览竞态导致原生网页（NSView）穿透盖住 Spaces Overview | `app/src/browser.rs`, `app/src/browser/spaces_overview.rs`, `app/src/browser/space_preview.rs` | 2026-12-13 |
+| [BUG-033](#bug-033) | 待修复 | [P1] 组合框的关联列表尚未挂载时，误选其他列表中的同名项并提交 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
+| [BUG-034](#bug-034) | 待修复 | [P1] `last().all()` 将最后一项替换成第一项，导致点击错误 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
+| [BUG-035](#bug-035) | 待修复 | [P1] 仅修改原生下拉框时，标签休眠后丢失未提交的选择 | `app/src/browser/idle.rs` | 2026-12-13 |
+| [BUG-036](#bug-036) | 待修复 | [P1] 另一窗口删除前一项后，编辑快捷方式会覆盖下一项 | `app/src/browser/ntp.rs`、`app/src/ntp_store.rs` | 2026-12-13 |
+| [BUG-037](#bug-037) | 待修复 | [P2] `nth()` 等待忽略索引，不存在的第五项被判定可见 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
+| [BUG-038](#bug-038) | 待修复 | [P2] 同源 iframe 中的文字能等到，随后 `read()` 却读不到 | `app/src/agent/page.rs`、`app/src/page_scripts/agent_renderer.js`、`crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
+| [BUG-039](#bug-039) | 待修复 | [P2] `agent-page-reading` 在 iframe 等待超时时仍通过 | `scripts/agent_harness_pkg/verify.py` | 2026-12-13 |
+| [BUG-040](#bug-040) | 待修复 | [P2] 自动补全只等 80 ms，正常的延迟候选被报为不存在 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
+| [BUG-041](#bug-041) | 待修复 | [P1] 右键关闭、批量清除等操作跳过网页离开确认，未保存的输入丢失 | `app/src/browser.rs`、`app/src/browser/page_requests.rs` | 2026-12-13 |
+| [BUG-042](#bug-042) | 待修复 | [P1] 普通网页与空白新标签分屏后，浏览器空闲时仍逐帧尝试加载 | `app/src/browser.rs`、`app/src/browser/split.rs` | 2026-12-13 |
+| [BUG-043](#bug-043) | 待修复 | [P1] 删除只含收藏的空间时提示没有标签，删除后也无法通过 ⌘⇧T 恢复 | `app/src/browser.rs` | 2026-12-13 |
+| [BUG-044](#bug-044) | 待修复 | [P2] 同一网址固定两次后，恢复会话丢失分屏并选错活动标签 | `app/src/browser/session.rs`、`app/src/browser/split.rs` | 2026-12-13 |
+| [BUG-045](#bug-045) | 待修复 | [P2] 新标签页共用搜索草稿和快捷方式编辑框，切空间仍会带过去 | `app/src/browser.rs`、`app/src/browser/ntp.rs` | 2026-12-13 |
+| [BUG-046](#bug-046) | 待修复 | [P2] 在新标签页的搜索框里按 ⌘Z，会重新打开刚关闭的网页 | `app/src/browser.rs`、`app/src/text_input.rs` | 2026-12-13 |
+| [BUG-047](#bug-047) | 待修复 | [P2] 固定或收藏空白新标签后，首次导航会改写固定网址 | `app/src/browser.rs`、`app/src/browser/ntp.rs` | 2026-12-13 |
+| [BUG-048](#bug-048) | 待修复 | [P2] ⌘⇧T 恢复标签后按 ⌘Z，同一次关闭会再次恢复 | `app/src/browser.rs` | 2026-12-13 |
+| [BUG-049](#bug-049) | 待修复 | [P2] 清除恰好一个后台标签后撤销，会抢走当前页焦点 | `app/src/browser.rs` | 2026-12-13 |
 
 ---
 
@@ -425,3 +443,222 @@
 - **根因**：原生网页模式下 Toast 仅渲染在侧栏底部并关闭浮层；顶部标签模式隐藏侧栏后无任何显示槽位。
 - **修复**：新增纯函数 `ToastPlacement` / `toast_placement(has_toast, windowed, top_tabs)`，在顶部标签栏模式为原生网页渲染紧凑的 `top-strip-toast` 药丸，保证每种布局下恰好显示一次。
 - **验证**：`cargo test -p orbit-browser -- toast`、`just fmt-check && just clippy && just test`、`just smoke`（23 ok）。
+
+---
+
+<a id="bug-032"></a>
+## BUG-032　切换或删除 Space 与空间概览竞态导致原生网页穿透盖住 Spaces Overview
+
+- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/spaces_overview.rs`、`app/src/browser/space_preview.rs`
+- **现象与复现线索** 在 `v0.3.9` 中来回切换 Space 或打开「空间概览（Spaces Overview）」并切/删 Space 时，窗口已进入 Spaces Overview（顶栏显示「1 个空间」、左侧可见空间卡片缩略图），但网页的原生 CEF `NSView` 仍浮在最上层，直接盖住空间概览区域。
+- **根因与代码原理（基于 `v0.3.9` / `origin/main`）**
+  1. **核心不变量缺失（`app/src/browser.rs:1991-2001`）**：`spaces_overview == true` 时 GPUI 会隐藏主内容区并绘制全屏空间概览（`browser.rs:6640-6648`），但 windowed CEF 页面是独立浮在 GPUI 画布之上的 macOS 原生 `NSView`，只能靠 `webview.set_hidden(true)` 隐藏。而 `BrowserWindow::activate()` 始终以 `hidden = false` 调用 `self.load_tab(id, false, window, cx)` 并执行 `webview.read(cx).set_hidden(crashed)`，**完全未判断 `self.spaces_overview`**，且在概览态也会把焦点切给 `webview`。
+  2. **休眠标签异步延迟激活竞态（`app/src/browser.rs:2898-2919`）**：`enter_space()` 切到休眠/未加载标签的 Space 时，会挂起 `SPACE_SWITCH` 异步定时器，到期后只校验 `this.active.is_none() && this.space().id == space`（未检查 `this.spaces_overview`）就直接调用 `this.activate(id, window, cx)`；若用户在切换动画期间点开空间概览，定时器到期后原生 `NSView` 会直接冒出盖住概览。
+  3. **概览态下直接调用 `enter_space` 未同步退出概览或保持隐藏**：
+     - 在概览中删除当前 Space（`spaces_overview.rs:677` → `browser.rs:3042-3045` `delete_space`，或 Agent 结束当前 Space `finish_agent_space`）会调用 `self.enter_space(neighbor, None, window, cx)` → `activate()`，此时 `self.spaces_overview` 仍为 `true`，但邻居 Space 的原生 `NSView` 会立刻变为可见，直接盖住已更新为「1 个空间」的概览界面。
+     - 在概览中按快捷键切 Space（`browser.rs:6560` `enter_space_at`、`browser.rs:2953` `step_space`）同样直接走 `enter_space()` → `activate()`，仅清了 `overview_opening`（`browser.rs:2857`），未处理 `spaces_overview`。
+  4. **进入概览隐藏范围偏窄（`app/src/browser/spaces_overview.rs:195-198`）**：`enter_spaces_overview_now()` 仅隐藏 `self.active_webview()` 和当前 Space 的分屏视图，未兜底隐藏其他可能残留可见的 windowed webview。
+- **修复方案**
+  1. 在 `BrowserWindow::activate()` 守住单点不变量：`load_tab(id, self.spaces_overview, ...)`、`webview.read(cx).set_hidden(crashed || self.spaces_overview)`，并在 `self.spaces_overview` 为 `true` 时维持 `self.root_focus`（保证 `Esc` 始终可退出概览）。
+  2. 在 `enter_space()` 的休眠标签延迟回调中检查 `!this.spaces_overview`（若已进入概览则不唤醒/不显形，留待 `close_spaces_overview` 恢复）。
+  3. 在 `enter_spaces_overview_now()` 防御性隐藏所有已加载的 windowed webview（保持后台 Agent OSR webview 不受影响）；快捷键切 Space 时若处于概览态则先调用 `close_spaces_overview` 或仅切换当前选中态。
+  4. **建议回归测试**：补 Rust 状态机单测覆盖 `spaces_overview == true` 下 `activate` / `enter_space` / `delete_space` / 休眠延迟激活回调不触发 `set_hidden(false)`；在 `just verify` 补 Spaces Overview 打开后切/删 Space 无原生视图泄漏检查。
+- **临时规避与恢复方式** 遇到网页盖住概览时，按一下 **`Esc`** 或点右上角空间概览网格按钮退出概览（若首次未消，再开关一次概览）即可恢复；切换 Space 后稍等约 0.2s 动画结束再点开空间概览，并尽量避免在概览态按快捷键切 Space 或直接删除当前 Space。
+
+---
+
+<a id="recheck-2026-12-13"></a>
+## 2026-12-13 双版本复核
+
+本地工作树基于 `b266ab6`，含未提交改动，落后 `origin/main` 的 `d7b3085`（v0.3.9）28 个提交。BUG-019 至 BUG-031 的索引状态对应本地工作树。远端已针对这 13 项做了修复，另有 BUG-032 的触发路径仍在。以下区分实际操作与代码检查。
+
+| 编号 | 本地工作树或现有开发包 | v0.3.9 独立构建与复核 |
+|---|---|---|
+| 019–022 | 本地测试页复现误提交、点错行、计数错误和错选城市 | `e63caa2` 后，缺字段未提交、点中 Amy、筛选返回 2 项且空集为 0、精确选中 York。两轮均通过 |
+| 023 | 内存警告后 Shadow DOM 文本框草稿丢失 | `3494344` 后普通和开放式 Shadow DOM 文本框均保留草稿，另见 BUG-035 |
+| 024 | 同源二级 iframe 首次等待超时 | `1ae8ade` 后一至三级首次等待均命中，替换子帧后命中。逐项核对了 `happened`，另见 BUG-038、039 |
+| 025–026 | 运行 Rust 映射与存储逻辑，标题 Docs 成为 `https://Docs`，另一窗口改主题后快捷方式从 1 条变为 0 条 | `4b89b9f` 后标题、网址映射和跨窗口字段合并测试通过，另见 BUG-036 |
+| 027 | 静态检查仍见共用历史与配置读写 | `4b89b9f` 后私密窗口偏好、历史和最近记录隔离测试通过 |
+| 028、031 | 静态检查仍打开搜索引擎首页，顶部标签缺少原生页面提示区 | `eed8f03` 后 ⌘T 打开内置新标签页并聚焦搜索，顶部有提示位置。核对代码、新标签页与提示布局单测，未实按快捷键或目测原生窗口 |
+| 029 | 对话框断言已通过 | `702c860` 的提示与断言通过验证 |
+| 030 | `README.md:185` 仍写 Slim 为 7 个工具 | `eed8f03` 后修正为 3 个，工具数量契约测试通过 |
+| 032 | 静态检查仍见 `app/src/browser.rs:1949–1957,2839,2970` | `app/src/browser.rs:1991–1999,2912,3044` 的两条触发路径均在[后续浏览器复核](#native-2026-12-13)中复现 |
+
+两边的 `just test` 都通过。本地通过 1,729 项 Rust 测试和 107 项 Python 测试，v0.3.9 通过 1,731 项 Rust 测试和 95 项 Python 测试。浏览器用例逐个使用隔离的临时 HOME 与本地页面，表单阻止实际提交并记录事件。本地现有开发包的浏览器与 CLI 的 SHA-256 前 12 位为 `fa6b664ac49d` 和 `ab330b4a4395`，远端源码独立构建为 `395b2e3a7a65` 和 `5af1a67fc728`。以下 BUG-033 至 BUG-040 均在 v0.3.9 验证，行号对应 `d7b3085`。
+
+<a id="bug-033"></a>
+## BUG-033　组合框的关联列表尚未挂载时，误选其他列表中的同名项并提交
+
+- **状态** `待修复` · P1 · 2026-12-13 · `crates/orbit-agent/src/script/sdk.js`
+- **复现（CEF，2/2）** 页面上已有另一个列表，含 `York`。城市按钮声明 `aria-controls="cityMenu"`，点击 420 ms 后才创建自己的 `York`。执行 `p.fill({City:'York'}, {submit:'#save'})`，两个返回值 `ok`、`submitted` 都为真，点击记录却只有其他列表，提交计数为 1。同步创建城市列表时点对，预先放置空容器时能阻止提交。
+- **根因** `crates/orbit-agent/src/script/sdk.js:1614–1633` 把已声明但还找不到节点的列表 ID 过滤掉，随后在整个文档找选项。BUG-022 修正了匹配顺序，但此处唯一的精确匹配也可能来自别的控件。
+- **建议与规避** 只要声明了关联 ID，就限定在这些容器中等待并选择，超时报告失败且禁止提交。补测延迟挂载、空列表和同名无关项，断言实际点击对象和提交次数。暂时分步打开并在 `#cityMenu` 内点选，核对表单值后再保存。
+
+---
+
+<a id="bug-034"></a>
+## BUG-034　`last().all()` 将最后一项替换成第一项，导致点击错误
+
+- **状态** `待修复` · P1 · 2026-12-13 · `crates/orbit-agent/src/script/sdk.js`
+- **复现（CEF，2/2）** 依次放置 `First`、`Second` 两个按钮。`const x = p.locator('li button').last()` 后，`await x.innerText()` 为 `Second`。`await x.all()` 只返回一项，点击这一项却触发 `First`。使用 `locator('ul').locator('li').last().all()` 也会读到第一行。
+- **根因** `crates/orbit-agent/src/script/sdk.js:1775–1781,1804–1807` 按已有索引算出数量 1，再调用 `this.nth(0)` 构建结果。`nth` 覆盖末段原索引 `-1`，将目标改为第一项。
+- **建议与规避** 已指定索引时，命中则保留原定位器，未命中返回空数组。补测 `nth(1)`、`last()`、越界和父子链，逐项核对 `allInnerTexts()` 与实际点击。暂时直接 `await x.click()`，跳过 `all()`。
+
+---
+
+<a id="bug-035"></a>
+## BUG-035　仅修改原生下拉框时，标签休眠后丢失未提交的选择
+
+- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser/idle.rs`
+- **复现（CEF，2/2）** 在普通 Space 的 `/basic` 页把 `select#role` 从 `viewer` 改成 `editor`，确认值已改变，保留标签并释放控制。打开填充标签后向测试实例注入一次 `warning`，9 个加载中的标签剩 5 个。原下拉框所在标签被休眠，唤醒后读到 `viewer`。并排的普通和开放式 Shadow DOM 文本框仍保留 `keep-me`。
+- **根因** `app/src/browser/idle.rs:74–109` 的 `rootBusy` 只检查 `textarea, input` 的编辑状态。BUG-023 扩大了遍历范围，原生 `select` 仍然漏检。
+- **建议与规避** 比较单选、多选控件的当前选择与重置后的默认选择，覆盖无显式 `selected` 时默认选中首项的情况。对未改、修改和重置三组页面注入内存警告并唤醒核对。暂时先保存或记下选项，唤醒后重新核对。
+
+---
+
+<a id="bug-036"></a>
+## BUG-036　另一窗口删除前一项后，编辑快捷方式会覆盖下一项
+
+- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser/ntp.rs`、`app/src/ntp_store.rs`
+- **复现（Rust 存储与编辑逻辑）** 初始顺序为 A、B、C，窗口一打开 B 的编辑框，窗口二删除 A，窗口一只把 B 改名为 B′。直接运行生产代码中的删除、保存闭包和 `update_ntp_prefs_at`，得到 `[B, B′]`，两项都指向 B，C 消失。无并发删除时得到 `[A, B′, C]`。未用原生双窗口点按复验。
+- **根因** `app/src/browser/ntp.rs:134–165,194–206,211–217` 保存了打开弹窗时的下标 1。`app/src/ntp_store.rs:175–193` 更新前重读了最新列表，但此时下标 1 指向 C。BUG-026 修复了不同字段之间的覆盖，列表项的身份仍会变化。
+- **建议与规避** 用稳定 ID 找到原项，或保存时校验原值，已变更、删除或无法唯一识别时提示重新打开。补测删除前项、删除当前项和并发改名。其他窗口改动列表后，先取消旧弹窗再重新编辑。
+
+---
+
+<a id="bug-037"></a>
+## BUG-037　`nth()` 等待忽略索引，不存在的第五项被判定可见
+
+- **状态** `待修复` · P2 · 2026-12-13 · `crates/orbit-agent/src/script/sdk.js`
+- **复现（CEF，2/2）** 页面只有两行。`const x = p.locator('li').nth(4)` 的 `isVisible()` 为假，但 `waitFor({state:'visible',timeout:350})` 返回 `happened:true`，等待 `hidden` 反而超时。
+- **根因** `crates/orbit-agent/src/script/sdk.js:1696–1704,1738,1808–1818` 将带索引的单段定位器送进快捷分支，`_target()` 返回的 `nth` 没有传给后续等待。任一行可见就满足条件。
+- **建议与规避** 对带索引的定位器使用完整链求值。补测越界时可见与隐藏的相反结果，再动态插入第五项。暂用 `waitForFunction` 核对指定元素是否存在且可见。
+
+---
+
+<a id="bug-038"></a>
+## BUG-038　同源 iframe 中的文字能等到，随后 `read()` 却读不到
+
+- **状态** `待修复` · P2 · 2026-12-13 · `app/src/agent/page.rs`、`app/src/page_scripts/agent_renderer.js`、`crates/orbit-agent/src/script/sdk.js`
+- **复现（CEF，2/2）** 仅在同源一至三级 iframe 中延迟写入唯一文字，`waitForText` 每层均命中，紧接着 `p.read()` 每次都遗漏该文字，再次等待仍命中。现有 `/watch-iframe` 替换子帧后也只读到主文档标题和按钮。对照本地开发包，`read()` 可读到同一段文字。
+- **根因** `app/src/page_scripts/agent_renderer.js:2895–2922,2967,3072` 遍历同源子文档，而 `app/src/agent/page.rs:3631–3640` 仅取顶层 `document.body.innerText`。`crates/orbit-agent/src/script/sdk.js:899–916` 的加载占位符检查也假定 `read()` 包含同源子帧。BUG-024 的等待超时已修复。
+- **建议与规避** 读取、等待、占位符检测共用一致的同源范围与深度，并保留总长度限制。测试动态替换后能读到新文本且不含旧文本。暂在 `p.eval` 中通过目标同源 iframe 的 `contentDocument.body.innerText` 读取。
+
+---
+
+<a id="bug-039"></a>
+## BUG-039　`agent-page-reading` 在 iframe 等待超时时仍通过
+
+- **状态** `待修复` · P2 · 2026-12-13 · `scripts/agent_harness_pkg/verify.py`
+- **复现（负对照）** 在内存中运行原检查并额外记录三次 `happened`。正常页得到 `[true,true,true]`。仅将二级帧等待目标改为必不存在的文字后得到 `[true,false,true]`，原检查两次都通过。没有修改仓库内的测试或页面。
+- **根因** `scripts/agent_harness_pkg/verify.py:3109–3114,3129–3130` 丢弃三次等待的返回值，直接写入 `iframeWaitOk: true`。超时通过 `happened:false` 返回，无法触发这里的失败判断。
+- **建议与规避** 分别返回并断言三次 `happened`，报告失败阶段。补一个不存在目标的负对照，预期检查失败。修复前单独打印并核对三个返回值。
+
+---
+
+<a id="bug-040"></a>
+## BUG-040　自动补全只等 80 ms，正常的延迟候选被报为不存在
+
+- **状态** `待修复` · P2 · 2026-12-13 · `crates/orbit-agent/src/script/sdk.js`
+- **复现（CEF，2/2）** 为 `input[role=combobox][aria-autocomplete=list]` 预置关联的空列表。输入后延迟 340 ms 插入 `York`，`p.fill({City:'York'}, {submit:'#save'})` 报 `no option`，未点击、未提交。紧接着等待 `#cities [role=option]` 成功。延迟改成 0 时能选中并提交一次。此页没有其他列表。
+- **根因** `crates/orbit-agent/src/script/sdk.js:798–819` 输入后固定休眠 80 ms，只解析一次候选，未等待列表完成更新。这与 BUG-033 的跨列表误选可以独立复现。
+- **建议与规避** 在限定时间内等待所属列表出现可唯一匹配的候选，超时仍禁止提交。用同步、延迟、永久为空三个用例核对结果。暂把输入、等待候选、选择与提交拆开。
+
+---
+
+<a id="native-2026-12-13"></a>
+## 2026-12-13 浏览器功能复核
+
+以远端 `main` 的 `d7b3085`（v0.3.9）为准。以下行号对应原提交，可用 `git show d7b3085:app/src/browser.rs` 等命令查看。BUG-041 至 BUG-049 按触发原因合并登记。
+
+- **验证环境** 在独立源码副本上先构建原版，再为测试临时接入 GPUI 按键派发、窗口操作和只读状态采样。通过 `OrbitAppRunner` 启动真实 macOS GPUI + CEF 实例，每次使用独立临时 HOME、本地测试页和私有套接字。涉及菜单和确认框的操作调用相应处理函数，未逐一用鼠标点按。
+- **会话验证** 使用浏览器写出的 `session.json` 和 `ui-preferences.json` 启动新实例，只把会话的 `clean_exit` 设为真以模拟正常退出。未手工构造标签顺序或分屏关系。
+- **BUG-032 追加验证** 进入概览后网页隐藏。分别触发切换空间、确认删除当前空间，待切换动画结束后，两个用例均读到 `spaces_overview=true` 且目标网页的 CEF 隐藏标志为假。退出概览后页面正常显示。已验证状态矛盾，未做像素比对。
+
+<a id="bug-041"></a>
+## BUG-041　右键关闭、批量清除等操作跳过网页离开确认，未保存的输入丢失
+
+- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/page_requests.rs`
+- **复现** 在本地表单注册会要求确认的 `beforeunload`，激活页面并向输入框写入 `keep-me`。⌘W 会保留标签并产生离开提示。改用标签菜单的「关闭标签页」，或切到别页后按 ⌘⇧K 清除今日标签页，原页被直接移除，⌘⇧T 恢复后输入为空。移除固定项和确认删除空间后的处理也跳过页面询问。删除空间本身有一次浏览器级确认。
+- **根因** `app/src/browser.rs:2118–2124` 从 `close_tab` 进入 `app/src/browser/page_requests.rs:253–281` 等待页面答复。菜单 `app/src/browser.rs:5025–5031,5221–5229` 直接调用 `remove_tab`，批量清除和删除空间在 `2698–2729,3052–3066` 直接拆除页面。
+- **建议与规避** 将用户发起的关闭操作都接入离开确认，整批同意后再移除，取消时保留草稿和原来的标签位置。用同一份有未保存修改的表单覆盖同意、取消和多页部分拒绝。修复前先保存表单，单页优先用 ⌘W。
+
+---
+
+<a id="bug-042"></a>
+## BUG-042　普通网页与空白新标签分屏后，浏览器空闲时仍逐帧尝试加载
+
+- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/split.rs`
+- **复现** 仅有一个普通网页时按 ⌘T、⌘1、⌃⇧S。侧栏合并为一行，分屏记录有两个成员，空白页没有网页视图。停止操作后在两个相隔一秒的采样点，`load_tab` 的新标签页分支累计命中次数从 37 变成 97，按键复测从 37 变成 98。两张普通网页为 0 次，退出分屏后计数也停止增长。统计的是函数调用次数，未测 CPU 占用。
+- **根因** `app/src/browser/split.rs:1079–1091,1108–1117` 接受了内置新标签页。`app/src/browser.rs:2036–2043` 对 `orbit://newtab` 返回 `None`。`app/src/browser/split.rs:1210–1219,1245–1251,1292–1297` 每帧都认为缺少目标视图，再次加载并通知刷新。
+- **建议与规避** 让分屏识别原生新标签页，支持其独立渲染，或在创建分屏前明确排除这类候选。加入空闲窗口回归，断言渲染稳定后不再反复请求视图。暂先打开实际网页再分屏，已经触发时再次按 ⌃⇧S。
+
+---
+
+<a id="bug-043"></a>
+## BUG-043　删除只含收藏的空间时提示没有标签，删除后也无法通过 ⌘⇧T 恢复
+
+- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser.rs`
+- **复现** 新建空间，把其中唯一的页面加入收藏。此时普通标签为 0、收藏为 1。执行确认删除后的处理，再按 ⌘⇧T，最近关闭列表为空，页面未恢复。对照组把同一页面固定，删除空间后可恢复。确认框文案由代码核对。
+- **根因** `app/src/browser.rs:2990–3005` 仅按 `space.tabs.len()` 选择提示，没有计入 `space.favorites`。`3052–3066` 仅把普通和固定标签加入最近关闭记录，收藏直接被移除。
+- **建议与规避** 提示中分别列出标签和收藏的数量，明确恢复范围。让收藏网址也能恢复，或提供撤销删除整个空间的入口。回归覆盖仅收藏、混合和空空间。删除前把重要收藏移到保留的空间或另存网址。
+
+---
+
+<a id="bug-044"></a>
+## BUG-044　同一网址固定两次后，恢复会话丢失分屏并选错活动标签
+
+- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser/session.rs`、`app/src/browser/split.rs`
+- **复现** 在同一空间两次打开相同网址，各按 ⌘D 固定，保持第二项活动并按 ⌃⇧S 分屏。保存会话再启动独立实例，两项仍在，选中项却变成第一项，窗格从 2 个变成 1 个。只改变第二个网址时分屏和选中项都正确。同网址的收藏组合也能复现。
+- **根因** `app/src/browser/session.rs:420–432,523–524` 仅用类型和网址标识固定项或收藏。`536–546,595–602,623–624` 恢复左右两侧和活动项时都命中第一条。`app/src/browser/split.rs:560–567` 忽略左右 ID 相同的分屏。
+- **建议与规避** 为固定项和收藏持久化稳定标识，旧会话按同网址出现顺序兼容。回归检查重启后左右成员、活动项和比例。暂将同网址副本保留在今日标签页，或重启后手动重新分屏。
+
+---
+
+<a id="bug-045"></a>
+## BUG-045　新标签页共用搜索草稿和快捷方式编辑框，切空间仍会带过去
+
+- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/ntp.rs`
+- **复现** ⌘T 输入 `a`，再次 ⌘T，新页仍显示 `a`。改成 `b` 再回原页，原页也变成 `b`。关闭原页后再新建也会带出旧词。同一窗口中切换至另一个空间同样复现。打开添加快捷方式弹窗后创建新标签，弹窗状态仍在。
+- **根因** `app/src/browser.rs:1217,1332,1982–1989` 每个窗口只有一份 `NtpState`。`app/src/browser/ntp.rs:47–57,108–131,159–165,286–310` 为各页复用输入控件、查询与弹窗状态。
+- **建议与规避** 将查询、焦点和弹窗等临时状态按标签 ID 隔离，在关闭或导航后释放。继续共用主题等偏好。补测连续新建、跨空间、关闭后再新建。暂在切换前清空未提交文字并关闭弹窗。
+
+---
+
+<a id="bug-046"></a>
+## BUG-046　在新标签页的搜索框里按 ⌘Z，会重新打开刚关闭的网页
+
+- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`、`app/src/text_input.rs`
+- **复现** 先关闭一张普通页面，再按 ⌘T，输入 `a`，确认搜索框有焦点。按 ⌘Z 后刚关闭的网页被重新打开并抢走焦点，原搜索词仍为 `a`。没有关闭记录时不会切页。通过 GPUI 派发上述按键复验。
+- **根因** `app/src/browser.rs:3742–3747` 的 `in_a_field` 只覆盖查找、侧栏筛选和两种重命名输入框。`app/src/text_input.rs:1007–1030` 未消费撤销动作，`app/src/browser.rs:6614–6619,2257–2272` 误把它交给标签恢复逻辑。
+- **建议与规避** 编辑控件有焦点时优先处理文本撤销，至少阻止恢复标签。补测搜索框和快捷方式名称、网址两个输入框，确保关闭记录不被消费。暂用退格或全选后重输。
+
+---
+
+<a id="bug-047"></a>
+## BUG-047　固定或收藏空白新标签后，首次导航会改写固定网址
+
+- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/ntp.rs`
+- **复现** ⌘T、⌘D 后从新标签搜索框打开本地网址，⌘W 卸载并重新激活该固定项，显示的是刚访问的网址。再改动其他固定项并保存，`ui-preferences.json` 中原本的 `orbit://newtab` 也被替换。收藏同样复现。先固定普通网页再导航则能回到原网址。
+- **根因** `app/src/browser/ntp.rs:228–244` 调用 `app/src/browser.rs:2066–2086`，直接把目标写进 `tab.url`。对固定项和收藏，该字段也是卸载后的返回地址和 `2572–2582` 的持久化来源。
+- **建议与规避** 保存固定地址和实际浏览位置时使用不同字段，或明确禁止固定空白页。回归覆盖搜索、快捷方式、卸载重开和重启。暂通过 ⌘T 打开空白页，访问预期网站后再固定。
+
+---
+
+<a id="bug-048"></a>
+## BUG-048　⌘⇧T 恢复标签后按 ⌘Z，同一次关闭会再次恢复
+
+- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`
+- **复现** 打开 A，⌘W 关闭，⌘⇧T 恢复，未再输入内容时按 ⌘Z。侧栏出现两个 A，标签 ID 各不相同。只按 ⌘Z 时恢复一份。
+- **根因** `app/src/browser.rs:2174–2183,2233` 同时记录最近关闭和撤销批次。`1639–1646` 的 `reopen_closed` 只消耗前者，`2276–2332` 的 `undo_close` 仍能恢复同一项。
+- **建议与规避** 使用共享的关闭记录 ID，两种恢复操作同步消费。补测同网址多次关闭、历史菜单按序恢复和批量清除后部分恢复。暂对同一次关闭只选一种恢复方式。
+
+---
+
+<a id="bug-049"></a>
+## BUG-049　清除恰好一个后台标签后撤销，会抢走当前页焦点
+
+- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`
+- **复现** 两个普通标签 A、B，B 活动。按 ⌘⇧K 清除后台的 A，再按 ⌘Z，窗口跳到 A。若同时清除两个后台标签，撤销后仍停在当前页。两组均通过 GPUI 按键复验。
+- **根因** `app/src/browser.rs:2698–2729` 只保存清除的项目。`2274–2281,2329–2331` 期望批量清除后在后台恢复，却用 `batch.len() == 1` 判断是否为单页关闭。
+- **建议与规避** 在撤销记录中保存操作种类，让清除操作无论恢复多少项都保留当前活动页。补测清除一项、两项以及单独关闭。暂在撤销后切回原页。
