@@ -64,6 +64,28 @@ const SCROLL_SAMPLE_JS: &str = r#"function () {
 }"#;
 /// The most text `read` gives back, in characters.
 const MAX_READ: usize = 60_000;
+
+/// The page's text for `read`, with the text of same-origin frames after it
+/// (a frame's content is not in its parent's innerText), each headed with
+/// the frame's title or address.
+const READ_PAGE_JS: &str = "(() => { \
+  const frames = []; \
+  const walk = (doc, depth) => { \
+    const list = [...doc.getElementsByTagName('iframe'), ...doc.getElementsByTagName('frame')]; \
+    for (const f of list) { \
+      let d = null; try { d = f.contentDocument; } catch (e) {} \
+      if (!d || !d.body) continue; \
+      const t = (d.body.innerText || '').trim(); \
+      if (t) frames.push('[frame: ' + (f.title || f.src || '') + ']\\n' + t); \
+      if (depth < 3) walk(d, depth + 1); \
+    } \
+  }; \
+  try { walk(document, 0); } catch (e) {} \
+  const main = document.body ? document.body.innerText : ''; \
+  return { title: document.title, url: location.href, \
+           text: frames.length ? main + '\\n\\n' + frames.join('\\n\\n') : main }; \
+})()";
+
 /// Maximum number of console or network log entries retained per tab.
 const MAX_LOGS: usize = 200;
 /// Maximum number of tracked inflight request metadata entries before pruning.
@@ -77,6 +99,31 @@ const CLICK_EFFECTS: Duration = Duration::from_millis(250);
 const PENDING_NAV_GRACE: Duration = Duration::from_secs(1);
 /// How long `Wait::NetworkIdle` requires zero inflight requests.
 const NETWORK_IDLE_QUIET: Duration = Duration::from_millis(300);
+/// A request answered this long ago counts as done for `Wait::NetworkIdle`,
+/// even with no `loadingFinished`: Chromium sends none while the page leaves
+/// a `fetch` body unread.
+const NETWORK_IDLE_ANSWERED: Duration = Duration::from_millis(500);
+/// A request still unanswered after this long when a wait starts is a
+/// long-lived connection (long poll, stream) the wait does not hold for.
+const NETWORK_IDLE_BACKGROUND: Duration = Duration::from_secs(1);
+
+/// A request between `requestWillBeSent` and `loadingFinished`/`loadingFailed`.
+#[derive(Clone, Copy, Debug)]
+struct Inflight {
+    since: Instant,
+    answered: Option<Instant>,
+}
+
+impl Inflight {
+    /// From when this request no longer holds up a network-idle wait that
+    /// started at `wait_started`, or None while it still does at `now`.
+    fn idle_from(&self, wait_started: Instant, now: Instant) -> Option<Instant> {
+        match self.answered {
+            Some(at) => Some(at + NETWORK_IDLE_ANSWERED).filter(|from| *from <= now),
+            None => Some(self.since + NETWORK_IDLE_BACKGROUND).filter(|from| *from <= wait_started),
+        }
+    }
+}
 
 /// Why something did not happen, in a way an agent can act on.
 #[derive(Debug, PartialEq)]
@@ -192,9 +239,10 @@ struct TabState {
     /// Set when the main frame asked to navigate (form submit, script,
     /// link) and that navigation has not committed or stopped yet.
     pending_nav: Option<String>,
-    inflight: HashSet<String>,
+    inflight: HashMap<String, Inflight>,
     inflight_meta: HashMap<String, InflightMeta>,
-    last_inflight_empty: Instant,
+    /// When the last tracked request finished or failed.
+    last_request_done: Instant,
     console_logs: VecDeque<Value>,
     network_logs: VecDeque<Value>,
     api_index: super::api_index::ApiIndex,
@@ -213,6 +261,17 @@ struct TabState {
 }
 
 impl TabState {
+    /// From when the network has been quiet for a wait that started at
+    /// `wait_started`, or None while a request still holds it up.
+    fn network_idle_from(&self, wait_started: Instant) -> Option<Instant> {
+        let now = Instant::now();
+        let mut from = self.last_request_done;
+        for req in self.inflight.values() {
+            from = from.max(req.idle_from(wait_started, now)?);
+        }
+        Some(from)
+    }
+
     fn new() -> Self {
         Self {
             dead: false,
@@ -224,9 +283,9 @@ impl TabState {
             main_frame_id: None,
             main_url: None,
             pending_nav: None,
-            inflight: HashSet::new(),
+            inflight: HashMap::new(),
             inflight_meta: HashMap::new(),
-            last_inflight_empty: Instant::now(),
+            last_request_done: Instant::now(),
             console_logs: VecDeque::with_capacity(MAX_LOGS),
             network_logs: VecDeque::with_capacity(MAX_LOGS),
             api_index: super::api_index::ApiIndex::new(),
@@ -246,6 +305,11 @@ impl TabState {
     /// as not main, so subframe activity never reads as the page moving.
     fn is_main_frame(&self, frame_id: Option<&str>) -> bool {
         matches!((frame_id, self.main_frame_id.as_deref()), (Some(f), Some(m)) if f == m)
+    }
+
+    /// A frame known not to be the main one.
+    fn is_other_frame(&self, frame_id: Option<&str>) -> bool {
+        matches!((frame_id, self.main_frame_id.as_deref()), (Some(f), Some(m)) if f != m)
     }
 
     /// Records that the main frame started a navigation that has not
@@ -324,6 +388,12 @@ impl TabState {
     /// the condition variable should be notified.
     fn apply_event(&mut self, event: &Event) -> bool {
         match event.method.as_str() {
+            "Page.frameStartedLoading" | "Page.frameStoppedLoading"
+                if self.is_other_frame(event.params.get("frameId").and_then(Value::as_str)) =>
+            {
+                // An iframe starting or stopping says nothing of the page's load.
+                false
+            }
             "Page.frameStartedLoading" => {
                 self.loading = true;
                 true
@@ -428,7 +498,12 @@ impl TabState {
                         .or_else(|| event.params.get("timestamp").and_then(Value::as_f64))
                         .unwrap_or(0.0);
                     if !url.ends_with("/favicon.ico") {
-                        self.inflight.insert(req_id.to_string());
+                        // A redirect reuses the id: the request is still going.
+                        let entry = self.inflight.entry(req_id.to_string()).or_insert(Inflight {
+                            since: Instant::now(),
+                            answered: None,
+                        });
+                        entry.answered = None;
                     }
                     if self.inflight_meta.len() >= MAX_INFLIGHT_META {
                         self.inflight_meta.clear();
@@ -450,6 +525,9 @@ impl TabState {
             }
             "Network.responseReceived" => {
                 if let Some(req_id) = event.params["requestId"].as_str() {
+                    if let Some(req) = self.inflight.get_mut(req_id) {
+                        req.answered = Some(Instant::now());
+                    }
                     let resp = &event.params["response"];
                     let meta = self.inflight_meta.get(req_id).cloned();
                     let method = meta
@@ -526,18 +604,19 @@ impl TabState {
             }
             "Network.loadingFinished" => {
                 if let Some(req_id) = event.params["requestId"].as_str() {
-                    self.inflight.remove(req_id);
-                    self.inflight_meta.remove(req_id);
-                    if self.inflight.is_empty() {
-                        self.last_inflight_empty = Instant::now();
+                    if self.inflight.remove(req_id).is_some() {
+                        self.last_request_done = Instant::now();
                     }
+                    self.inflight_meta.remove(req_id);
                     return true;
                 }
                 false
             }
             "Network.loadingFailed" => {
                 if let Some(req_id) = event.params["requestId"].as_str() {
-                    self.inflight.remove(req_id);
+                    if self.inflight.remove(req_id).is_some() {
+                        self.last_request_done = Instant::now();
+                    }
                     let meta = self.inflight_meta.remove(req_id);
                     let method = meta
                         .as_ref()
@@ -567,9 +646,6 @@ impl TabState {
                         .filter(|t| *t > 0.0)
                         .or_else(|| event.params.get("timestamp").and_then(Value::as_f64))
                         .unwrap_or(0.0);
-                    if self.inflight.is_empty() {
-                        self.last_inflight_empty = Instant::now();
-                    }
                     let error = event.params["errorText"]
                         .as_str()
                         .unwrap_or("request failed");
@@ -1958,8 +2034,8 @@ impl Page {
         self.quads_middle_in(child_session, node)
     }
 
-    /// Waits for a single animation frame, strictly capped at 18ms so static
-    /// elements stay fast even when rAF is throttled in background OSR tabs.
+    /// Races one animation frame against an 18ms timer. The CDP deadline
+    /// bounds the wait when a background OSR tab throttles both callbacks.
     fn wait_one_frame(&self, child_session: Option<&str>) {
         let _ = self.call_on_timeout(
             child_session,
@@ -2833,9 +2909,8 @@ impl Page {
         }
     }
 
-    /// Renderer-backed fast click: queries fresh geometry + occlusion in the
-    /// renderer (~1-2ms, 0ms sleep), dispatches click at `at + frame_offset`,
-    /// and settles via events.
+    /// Checks geometry and occlusion in the renderer before dispatching input.
+    /// A new document can expose DOM nodes before its first frame.
     #[allow(clippy::too_many_arguments)]
     pub fn click_renderer_node(
         &self,
@@ -2885,8 +2960,18 @@ impl Page {
             return Ok((x, y, went));
         }
 
-        let (payload, resp, at) =
-            renderer_aim_xy(bridge, frame_id, node_id, frame_offset, force, watch)?;
+        let aim = || renderer_aim_xy(bridge, frame_id, node_id, frame_offset, force, watch);
+        let mut target = aim()?;
+        if target.1["needs_frame"].as_bool() == Some(true) {
+            self.wait_one_frame(None);
+            // The frame can move or replace the target. Recheck before sending
+            // any input, and never replay an acknowledged click.
+            target = aim()?;
+            if self.cached_loader_id().as_deref() != Some(before_loader.as_str()) {
+                return Err(Trouble::Gone);
+            }
+        }
+        let (payload, resp, at) = target;
         let (x, y) = at;
         let aim_watched = resp["watched"].as_bool() == Some(true);
         let before_nav_hint = bridge.nav_hint_epoch();
@@ -3305,7 +3390,27 @@ impl Page {
         {
             return Ok(true);
         }
-        let arrived = self.wait_state_until(until, cancel, is_arrived)?;
+        let mut arrived = self.wait_state_until(until, cancel, is_arrived)?;
+        // The tab can read as stopped while its document is still being
+        // parsed (an early stop from the blank page it opened on): a read then
+        // sees only the top of the page. Wait for the whole document.
+        while arrived
+            && self
+                .ask("document.readyState")
+                .ok()
+                .as_ref()
+                .and_then(Value::as_str)
+                == Some("loading")
+        {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".into());
+            }
+            if remaining_before(until).is_none() {
+                arrived = false;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         if !arrived {
             let (loading, load_seq, nav_seq, has_url) = {
                 let st = self.lock_state();
@@ -3497,18 +3602,18 @@ impl Page {
         until: Instant,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<bool, String> {
-        self.wait_state_loop(until, cancel, |st| {
-            if st.inflight.is_empty() {
-                let elapsed = st.last_inflight_empty.elapsed();
+        let started = Instant::now();
+        self.wait_state_loop(until, cancel, |st| match st.network_idle_from(started) {
+            Some(from) => {
+                let elapsed = from.elapsed();
                 if elapsed >= NETWORK_IDLE_QUIET {
                     return std::ops::ControlFlow::Break(true);
                 }
                 std::ops::ControlFlow::Continue(
                     (NETWORK_IDLE_QUIET - elapsed).min(Duration::from_millis(50)),
                 )
-            } else {
-                std::ops::ControlFlow::Continue(Duration::from_millis(50))
             }
+            None => std::ops::ControlFlow::Continue(Duration::from_millis(50)),
         })
     }
 
@@ -3630,10 +3735,7 @@ impl Page {
 
     /// The page's text, for reading, with its title and address.
     pub fn read(&self) -> Result<String, String> {
-        let page = self.ask(
-            "({ title: document.title, url: location.href, \
-               text: document.body ? document.body.innerText : '' })",
-        )?;
+        let page = self.ask(READ_PAGE_JS)?;
         let text = page["text"].as_str().unwrap_or_default().trim();
         let mut shown: String = text.chars().take(MAX_READ).collect();
         if shown.len() < text.len() {
@@ -5297,7 +5399,9 @@ fn selector_state_wait_js(selector_json: &str, state: SelectorState, chunk_ms: u
             return true;
         }};"
     );
-    let check = format!("try {{ const el = document.querySelector(sel); return {predicate}; }} catch (_) {{ return false; }}");
+    let check = format!(
+        "try {{ const el = document.querySelector(sel); return {predicate}; }} catch (_) {{ return false; }}"
+    );
     mutation_wait_js(&setup, &check, true, chunk_ms)
 }
 
@@ -5772,7 +5876,13 @@ fn dom_wait_expression(what: Wait, needle: &str, chunk_ms: u64) -> String {
     match what {
         Wait::Text => mutation_wait_js(
             &format!("const needle = {needle};"),
-            "return !!(document.body && document.body.innerText.includes(needle));",
+            // The page and its same-origin frames, as `read` gives them.
+            "const has = (d, n) => { if (!d || !d.body) return false; \
+             if ((d.body.innerText || '').includes(needle)) return true; if (n > 3) return false; \
+             for (const tag of ['iframe', 'frame']) for (const f of d.getElementsByTagName(tag)) { \
+             let c = null; try { c = f.contentDocument; } catch (e) {} if (has(c, n + 1)) return true; } \
+             return false; }; \
+             try { return has(document, 0); } catch (e) { return !!(document.body && document.body.innerText.includes(needle)); }",
             false,
             chunk_ms,
         ),
@@ -6067,6 +6177,77 @@ mod tests {
     }
 
     #[test]
+    fn an_iframe_stopping_does_not_end_the_page_load() {
+        let mut st = TabState::new();
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+        st.main_frame_id = Some("main".into());
+        st.apply_event(&ev(
+            "Page.frameStartedLoading",
+            json!({ "frameId": "main" }),
+        ));
+        assert!(st.loading);
+        st.apply_event(&ev("Page.frameStoppedLoading", json!({ "frameId": "ad" })));
+        assert!(st.loading, "an iframe stopping is not the page stopping");
+        st.apply_event(&ev(
+            "Page.frameStoppedLoading",
+            json!({ "frameId": "main" }),
+        ));
+        assert!(!st.loading);
+    }
+
+    #[test]
+    fn network_idle_skips_unread_answers_and_long_lived_requests() {
+        let mut st = TabState::new();
+        let ev = |method: &str, params: Value| Event {
+            method: method.to_string(),
+            params,
+        };
+        let ago = |ms: u64| Instant::now() - Duration::from_millis(ms);
+        let start = Instant::now();
+
+        // A fetch answered whose body the page never reads: no loadingFinished.
+        st.apply_event(&ev(
+            "Network.requestWillBeSent",
+            json!({ "requestId": "r1", "request": { "url": "https://a.test/consent", "method": "POST" } }),
+        ));
+        st.apply_event(&ev(
+            "Network.responseReceived",
+            json!({ "requestId": "r1", "response": { "url": "https://a.test/consent", "status": 200 } }),
+        ));
+        assert!(st.network_idle_from(start).is_none(), "just answered");
+        st.inflight.get_mut("r1").unwrap().answered = Some(ago(600));
+        assert!(
+            st.network_idle_from(start).is_some(),
+            "answered a while ago"
+        );
+
+        // A long poll from before the wait, never answered.
+        st.inflight.insert(
+            "poll".into(),
+            Inflight {
+                since: ago(5_000),
+                answered: None,
+            },
+        );
+        assert!(st.network_idle_from(start).is_some());
+        // The same request started just now still holds the wait.
+        st.inflight.get_mut("poll").unwrap().since = Instant::now();
+        assert!(st.network_idle_from(start).is_none());
+        st.apply_event(&ev(
+            "Network.loadingFinished",
+            json!({ "requestId": "poll" }),
+        ));
+        let from = st.network_idle_from(start).unwrap();
+        assert!(
+            from.elapsed() < Duration::from_millis(100),
+            "quiet counts from the last finish"
+        );
+    }
+
+    #[test]
     fn tab_state_tracks_events_and_caps_logs() {
         let mut st = TabState::new();
         let ev = |method: &str, params: Value| Event {
@@ -6112,7 +6293,7 @@ mod tests {
             "Network.requestWillBeSent",
             json!({ "requestId": "r1", "request": { "url": "https://a.test/api", "method": "POST" } }),
         ));
-        assert!(st.inflight.contains("r1"));
+        assert!(st.inflight.contains_key("r1"));
 
         st.apply_event(&ev(
             "Network.responseReceived",
