@@ -1,5 +1,7 @@
 # 浏览器 / Web Agent 基准调研：任务来源与评测方法
 
+[文档索引](../README.md) · [任务评测命令与结果](README.md#open-ended-agent-tasks-just-bench-agent-tasks) · [当前计划](../current-plan.md)
+
 > 用途：为 Sedna（`sedna mcp`）与 EgoLite（`ego-browser` CLI）设计一套**开放式 agent 任务基准**。两者由同一个 LLM agent（如 Claude Code headless）和同一份 prompt 驱动，所有任务跑在**本地确定性 fixture 页面**上，由程序化 checker 判定成败。
 > 评测维度：任务成功率、驱动 agent 消耗的总 token、墙钟完成时间、每个**成功**任务的 token 与时间。
 > 调研日期：2026-12-11。只用一手来源（arXiv 论文、官方 GitHub 仓库与任务文件、官方站点）。每条事实都附 URL；无法追溯到一手来源的内容标注「未核实」。

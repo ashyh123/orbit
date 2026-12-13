@@ -1,37 +1,41 @@
-# Sedna Agent & Browser Roadmap
+# Sedna 产品路线图
 
-> **定位与核心原则（"Sedna has no AI in it"）**：Sedna 是原生 macOS BYO-Agent（Bring Your Own Agent）浏览器。不内置模型或订阅绑定，而是基于 **0.13ms CEF SHM (`RendererBridge`) + `dirty_epoch` + QuickJS-NG + OSR `IOSurface` + GPUI + CEF 158** 技术栈，为外部 Agent（Claude Code、Cursor、Antigravity、Codex、Gemini CLI、本地模型）提供极致低延迟、高隐蔽、可控安全的人机协同浏览基础设施。
+[文档索引](README.md) · [当前计划与验收标准](current-plan.md) · [Agent 接口](agents.md) · [性能与任务基准](benchmarks/README.md)
 
----
+Sedna 是一款以 macOS 为主的原生浏览器。用户自选外部 Agent，通过本地 MCP 或 CLI 操作浏览器。Sedna 不内置模型、聊天界面或模型订阅，不要求模型 API 密钥，也不调用外部 AI 服务。
 
-## 已完成（Phases 0–10 主体，v0.3.0–v0.3.5）
+## 优先解决的问题
 
-> 开发中以“v0.4.0”命名的那批工作（如 `e2b3982`）已随 `v0.3.5` 发布；尚未发布过 0.4.0。
+| 方向 | 用户应当能做到什么 | 取舍 |
+| --- | --- | --- |
+| 后台任务 | 用户继续在前台输入和切换标签。Agent 能确认每次操作生效，在需要人处理时交还控制权 | 优先处理漏点、重复提交、旧截图和任务清理，再缩短等待 |
+| 日用浏览 | 在命令栏输入、切换 Space、唤醒标签时保留焦点和页面状态 | 用实际按键、可见内容和可操作时间验收。单个函数的耗时只用于定位 |
+| 脚本和 MCP | 用少量调用完成多步任务，出错时知道哪一步生效 | 保持 Slim 为默认工具列表。先改进现有脚本接口、回执和示例，控制工具数量 |
+| 分发和维护 | 在 Mac 上安装、升级和恢复浏览器 | 先验证构建身份和发布流程。Windows、Linux 继续维护构建与测试基础，目前仅正式发布 macOS 版 |
 
-各阶段细节见 [docs/agents.md](agents.md)（工具与架构）、[docs/benchmarks/README.md](benchmarks/README.md)（性能数据）与 git 历史（`git log -- docs/agent-roadmap.md`）。
-
-- **Phase 0 — 验证与可观测性**：三层验证工作流、Space 切换帧率基准、`os_signpost` 埋点、pump 卡顿看门狗。
-- **Phase 1–4 — 快照与截图性能**：视口快照与 `batch`；`RendererBridge` SHM 快照（p50 `0.13ms`）；`dirty_epoch` 缓存与 `snapshot(diff=true)`；OSR `IOSurface` 零拷贝截图与 Per-Tab `DevToolsFfi`。
-- **Phase 5 — QuickJS-NG 脚本引擎**：MCP `script` 与 `sedna run` / `--session`。
-- **Phase 6 — Stealth 与接管**：`/stealth` 9/9、原生 `NSView` `take_over`、细粒度 `sedna import`；对标结果见 [`phase6-vs-egolite.json`](benchmarks/agent/phase6-vs-egolite.json)。
-- **Phase 7 — Agent 能力补齐**：文件上传、下载跟踪、OSR 弹窗 `window.opener`、动作回执、坐标鼠标与拖拽、语义定位器、受控 CDP、Cookies/PDF/Network 增强、跨轮次 TaskSpace 与 `release({ keep })`、`wait` 状态、取消传播与 Per-Tab 锁。
-- **Phase 8 — 接入 DX**：`install-cli`、`setup-mcp`、内置 `SKILL.md`、`doctor` / `status`、`take_over` 幽灵光标 HUD。
-- **Phase 9 — 原生超能力**：`sedna record`、本地 QuickJS Skills、`page.watch`、API 自动发现与 `fetchAll`、WebMCP 桥接。
-- **Phase 10 — 日用浏览器**：Agent PiP、侧边栏 Space 徽标、`Cmd+K` Markdown 与 `sedna://context/pinned`、原生 `adblock-rust`（含 v2 白名单与元素隐藏）、键盘 Hint-Mode、站内 URL 路由与 Space 休眠、扩展固定与侧边栏调宽。
-- **v0.3.x 横切项**：`allowed_domains` / `read_only` 护栏、`snapshot` 压缩、JSONL 审计日志、`mcp --slim`、后台冷启动、销毁/交付语义、Memory Diet、100x 控制引擎。
-
----
+具体排期和验证进度只在[当前计划](current-plan.md)维护。下列候选项没有绑定发布版本。
 
 ## 未完成
 
-- [ ] **Zero-Copy Time-Travel Agent Replay & Diff Scrubber**（Phase 9）：调用控制台升级为 GPUI 时间轴回放器，每步记录 `IOSurface` 关键帧、`snapshot(diff=true)` 增量与延迟；支持从第 N 步 Fork/导出 QuickJS 脚本与 JSONL 审计导出。
-- [ ] **Live Swarm-of-Tabs Mosaic（"Agent Wall"）**（Phase 10）：`Promise.all` 扇出 4–9 个后台标签时平铺为 GPUI Metal 实时缩略网格，点击放大或接管。
-- [ ] **Local Site Boosts**（Phase 10）：按域名持久化本地 CSS/JS 增强。
-- [ ] **Windows/Linux 移植**（Phase 0 进行中）：已落地 Windows/Linux bundle（`xtask/src/bundle_{windows,linux}.rs`）、Windows 命名管道 `CliClient` 与跨平台 E2E harness；macOS 仍是唯一正式发布平台。
-- [ ] **外部依赖项**（原计划 v0.4.0，尚未完成）：H.264/AAC/HEVC CEF 构建，Apple Developer ID 签名/公证与 Sparkle 自动更新。
+- **操作回放（Replay）**。先让开发者按步骤查到动作、等待、结果和失败原因。再评估是否需要 GPUI 时间轴、`IOSurface` 关键帧、快照差异和从指定步骤导出 QuickJS 脚本。
+- **多标签实时预览（Agent Wall）**。原设想是让用户同时查看 4 到 9 个后台标签，点选后放大或接管。先验证并发截图是否及时、缩略图能否释放，以及前台输入是否受影响。
+- **站点自定义（Local Site Boosts）**。按域名保存本地 CSS 和 JavaScript，作为独立候选功能保留。
+- **扩展侧边栏稳定性**。[BUG-002](bugs.md#bug-002) 的应用层修复已完成。CEF 158 的 `OffscreenDocument` 超时仍需在升级或打补丁时复验。
+- **跨平台运行验证**。Windows 和 Linux 已有打包路径，Windows 已接入命名管道。构建通过后仍需验证各平台的窗口、输入、会话和资源清理。见[平台与 CI 范围](development.md#ci-and-release-checks)。
+- **macOS 发行**。仓库有[自编译媒体编解码器的流程](codecs.md)。正式发行仍需核对所用 CEF 包，并完成 [Developer ID 签名、公证和 Sparkle 更新验证](release.md)。Passkeys 的授权条件见[发布说明](release.md#passkeys)。
 
----
+## 已发布的里程碑
 
-## 明确反目标（不做）
+| 版本或阶段 | 已有能力 |
+| --- | --- |
+| 阶段 0 至 4 | 本地验证、Space 切换基准、`os_signpost`、消息泵卡顿记录。通过 `RendererBridge` 共享内存、`dirty_epoch` 和差异快照减少重复读取，通过 OSR 和 `IOSurface` 截图 |
+| 阶段 5 至 8 | QuickJS-NG 脚本和命名会话、`batch`、原生页面接管、导入、文件传输、弹窗、动作回执、TaskSpace、取消和逐标签锁。CLI 支持安装、配置与诊断 |
+| 阶段 9 至 10 的主体 | 本地录制与脚本、`page.watch`、`fetchAll`、WebMCP、Agent 画中画、Space 徽标、固定上下文、广告过滤、键盘提示、站点路由和休眠 |
+| v0.3.6 | 修复浏览器、扩展和 Agent 的多项问题，增加标签与 Space 休眠检查。见 [Bug 台账](bugs.md) |
+| v0.3.7 | 改进脚本与页面读取，减少多步任务中的调用，增加[真实 Agent 任务评测](benchmarks/README.md) |
 
-不内置任何 AI 模型/聊天/订阅；不继续平铺膨胀 MCP 工具；不做云账号同步服务端；不卷无头云爬虫赛道。
+开发历史中曾以 v0.4.0 称呼的一批改动（含 `e2b3982`）已随 v0.3.5 发布。早期对照数据见 [Phase 6 报告](benchmarks/agent/phase6-vs-egolite.json)。可用 `git log -- docs/agent-roadmap.md` 查阅各阶段的原始规划。
+
+## 范围边界
+
+浏览器保持本地 BYO-Agent 模式。外部模型仅用于用户自选的客户端或独立评测。云账号同步服务端和无头云爬虫服务不在产品范围内。

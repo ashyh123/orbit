@@ -1,21 +1,24 @@
 # Developing Sedna
 
-How to build Sedna, how it is put together, and how it is tested. The project
-overview is in the [README](../README.md); agent internals are in
-[agents.md](agents.md); releases in [release.md](release.md).
+[Documentation index](README.md) · [Project overview](../README.md) ·
+[Agent internals](agents.md) · [Releases](release.md)
 
 ## Build and run
+
+Start in the repository root on macOS with Command Line Tools and rustup.
+[rust-toolchain.toml](../rust-toolchain.toml) pins Rust, rustfmt and Clippy.
 
 ```sh
 brew install cmake ninja just
 just doctor       # checks the prerequisites
+bash scripts/vendor-gpui.sh  # once per fresh checkout, if vendor/zed is absent
 just run          # builds, assembles target/bundle/orbit-browser.app, opens it
 ```
 
 | | Why | How |
 |---|---|---|
 | cmake, ninja | building `libcef_dll_wrapper` | `brew install cmake ninja` |
-| gpui | a patched copy of Zed in `vendor/`, not in git | `scripts/vendor-gpui.sh` |
+| GPUI | a pinned copy of Zed in `vendor/zed` | [vendoring script](../scripts/vendor-gpui.sh) and [patches](../patches/) |
 | CEF binaries (~500MB) | downloaded into `$CEF_PATH` by `cef-dll-sys` on the first build | automatic |
 
 **Xcode.app is not required to build.** gpui's `runtime_shaders` feature hands
@@ -26,6 +29,11 @@ On macOS you **must go through the bundle**. CEF locates
 `Contents/Frameworks/Chromium Embedded Framework.framework` and
 `Contents/Frameworks/<name> Helper.app` through the bundle layout, so a bare
 executable from `cargo run` cannot start.
+
+`just run` shares the regular Sedna profile. For an optimized build with a
+separate profile and sockets, use the [local preview](#local-preview).
+Read [The Keychain](release.md#the-keychain) before switching an existing
+profile between a development build and a Developer ID build.
 
 If building `libcef_dll_wrapper` fails with `fatal error: 'atomic' file not found`,
 a stale libc++ in `/Library/Developer/CommandLineTools/usr/include/c++/v1` is
@@ -179,34 +187,99 @@ taking focus. Pointing `HOME` at a scratch folder gives a throwaway profile.
 
 ## Testing and typechecking
 
+Run these from the repository root. The [justfile](../justfile) defines the
+commands. When writing a test, fixture, benchmark or workflow, follow the
+[testing and harness rules](../.agents/rules/testing-and-harness.md).
+
+### Fast local checks
+
 ```sh
-just fmt-check && just clippy && just test  # Rust workspace tests + focused Python contract tests
-just bundle && just smoke                  # builds the app and runs 23 browser smoke E2E checks (local macOS gate)
-just verify                                # runs the 16 default Agent/Space/OSR E2E checks
-just verify --leak                         # adds the 17th, cycle-leak-probe (--only, --live also supported)
-just verify --sleep                        # adds tab-sleep-policy and space-sleep-policy (~10 min, isolated only)
+just check                           # cargo check --workspace while editing
+just fmt-check && just clippy && just test   # before pushing
 ```
 
-The unit tests cover the pure logic: input translation, URL handling, profile
-and settings parsing, and what xtask decides about a bundle. Away from a Mac
-they run against the stub backend in `platform/unsupported.rs`:
+`just fmt-check` leaves the vendored Zed workspace alone. Avoid `cargo fmt --all`.
+Clippy checks all workspace targets with warnings as errors. `just test` runs
+the Rust workspace tests and discovers Python contract tests under `scripts/`.
+To narrow a failure, run the relevant command directly.
 
 ```sh
-cargo test -p orbit-browser -p gpui-cef --lib --bins
+cargo test -p orbit-agent --test docs_tools
 cargo test -p xtask
+python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
-To typecheck the macOS build on Linux, `cef/dox` skips CEF's native build. The
-`ring` crate needs a copy with its native build stubbed out too, which is not in
-this repository:
+### Browser and agent checks on macOS
+
+Rebuild after changing the app or CLI. Keep the screen unlocked and run the
+suites one at a time. Concurrent instances can interfere with fullscreen,
+external links and frame capture. By default the harnesses start the dev
+bundle with a temporary home and local fixtures. Developer ID releases
+ignore the hooks these tests need.
 
 ```sh
-cargo --config 'patch.crates-io.ring.path="/path/to/ring"' check \
-  --target aarch64-apple-darwin -p orbit-browser --features cef/dox --bins
+just bundle && just smoke            # CDP, browser commands and saved state
+just verify --out target/verify.json # MCP, CLI, Spaces and OSR pixels
+just verify --leak                    # also sample process-tree RSS and orphan hosts
+just verify --sleep                   # also test tab and Space sleep, about 10 minutes
 ```
 
-That proves types only. `cargo run -p xtask` does nothing away from a Mac, and
-its macOS code is checked the same way with `-p xtask`.
+Use `--list` for the current check IDs. Smoke takes comma-separated IDs.
+Verify takes one ID per flag. The same convention applies to `--skip`.
+Check that the report lists every requested check as run. An unknown
+`verify --only` name can select zero tests and still exit successfully.
+
+```sh
+just smoke --list
+just smoke --only target-blank,cmd-click
+just verify --list
+just verify --only osr-screenshot --only agent-trusted-click-pipeline
+just verify --only quiet-space-handoff --only tab-freeze-usability
+just verify --only cycle-leak-probe
+```
+
+`just verify --live` uses a running browser and can change its tabs.
+Some checks need an isolated instance and will skip in live mode. Keep the
+default isolated run for regression testing. If a socket path exceeds the
+macOS limit, use a short temporary root, e.g. `TMPDIR=/private/tmp just verify`.
+
+### Local preview
+
+`just preview` builds an optimized, ad-hoc signed app with separate app
+and helper IDs. It uses `~/Library/Application Support/Sedna Preview` for
+the profile and sockets. Downloads and user-level skills can still be shared.
+Open the app from `target/preview/` for manual testing. Quit it before running
+the automated suites against that same bundle.
+
+```sh
+just preview
+p="target/preview/Sedna Preview.app"
+"$p/Contents/MacOS/sedna" doctor --json
+just smoke --bundle "$p" --out target/preview/smoke
+just verify --bundle "$p" --out target/preview/verify.json
+```
+
+For performance work, use `just bench-agent --list` to select scenarios and
+`just perf-space` for Space switching. Both accept `--bundle "$p"` and
+`--out <file.json>`. Keep the build, workload and machine conditions with
+the results. [Benchmarks](benchmarks/README.md) also covers the separate
+external-agent task benchmark, which can incur API charges.
+
+### CI and release checks
+
+[CI](../.github/workflows/ci.yml) selects jobs by changed paths on pull
+requests. Markdown and docs-only changes normally skip the test jobs.
+Python scripts trigger the Python suite. For code changes, draft PRs run
+formatting, Python tests and the Linux `orbit-agent` checks. Ready PRs add
+workspace Clippy, tests and bundle builds on macOS, Linux and Windows,
+plus rustdoc with warnings as errors on macOS. Pushes to `main` and manual
+runs select the full set. [Nightly](../.github/workflows/nightly.yml)
+builds the ad-hoc macOS release with `--skip-preflight`.
+
+Neither workflow launches the browser. Before a release or tag, run
+[`just preflight`](release.md#preflight) locally on the clean commit.
+It runs smoke and a subset of verify. Run the full agent suite separately
+when changing agent, Space or rendering behavior.
 
 ### The smoke test
 
@@ -224,32 +297,30 @@ tabs, new and private windows, Sedna's own pages, reader mode, zoom, Picture in
 Picture, a second launch, links from other apps and the space they are routed to.
 The last checks kill the app, quit it and start it again, to see tabs come back.
 
-```sh
-python3 scripts/smoke_test.py                       # the dev bundle
-python3 scripts/smoke_test.py --bundle "target/release-bundle/Sedna.app"
-python3 scripts/smoke_test.py --list
-```
-
 It prints a table and exits non-zero on a regression. Checks listed in
 `EXPECTED_FAILURES` show as `xfail`, never as a pass, and one that starts passing
-shows as `FIXED` until it is taken off the list. Results and logs go to
-`target/smoke`.
+shows as `FIXED` until it is taken off the list. A skipped check does not fail
+the run. See `target/smoke/results.json` and the logs beside it, or pass
+`--out <directory>` to keep a separate run.
 
-It cannot see Sedna's own chrome. gpui is not a CDP target, so a prompt is only
-noticed by the page getting shorter, and a toast or a panel window is invisible.
+### Native UI checks
+
+GPUI is outside the CDP page tree. Smoke can infer a prompt from the page
+getting shorter, but cannot inspect a toast or a panel window.
 Each command run is in the app's log as `command: <name>`, and with
 `RUST_LOG=debug` each toast as `toast: <text>`.
 Chromium can treat a covered window as hidden, so on a Mac in use keep it in view.
 
+For changes to the address bar, sidebar, overview or split panes, exercise
+keyboard focus, text composition, Esc and pointer targets in a real window.
+Record what you checked separately from CDP and OSR results. See the
+[macOS accessibility guide](native-ui-access.zh-CN.md) for the preview,
+Accessibility Inspector and host permissions.
+
 ## Releasing
 
-```sh
-just release            # target/release-bundle/Sedna.app, ad-hoc signed
-just install            # copies it to /Applications
-```
-
-`just release-signed` and `just notarize` need an Apple Developer account. What to
-set up, and what to do about your cookies first, is in [docs/release.md](release.md).
+See [release preflight](release.md#preflight), [local ad-hoc builds](release.md#the-ad-hoc-path)
+and [Developer ID setup](release.md#what-you-have-to-do-once).
 
 ## Current limits
 
@@ -258,19 +329,14 @@ set up, and what to do about your cookies first, is in [docs/release.md](release
   Disney+ and so on, `app/src/browser/engines.rs`) open in WebKit instead, the
   engine macOS has, where their video plays with FairPlay. Such a tab has its
   own sign-ins and no extensions.
-- **Unsigned so far.** Until a Developer ID exists, builds stay on the mock Keychain,
-  with cookies under a fixed key, and have no updater.
+- **Development and ad-hoc builds** use the mock Keychain with a fixed key
+  and have no updater. Use test accounts and a throwaway profile.
 - **Passkeys** need an entitlement from Apple, see [docs/release.md](release.md#passkeys).
 - **Alloy-style pages.** Windowed pages on macOS are forced to CEF's Alloy style, so
   there is no Chrome UI to fall back on, and `chrome://history`, `settings` and
   friends are refused.
 - **macOS is the only shipped platform.** A Windows/Linux port is in progress
   (Phase 0: bundling, named-pipe CLI transport, portable E2E harnesses).
-- **Partly unproven.** The smoke test, the release bundle, signing, notarizing and
-  the updater were written away from a Mac: they are typechecked and their logic
-  is tested. CI's macOS job runs the smoke test on dev and ad-hoc release bundles
-  only, so Developer ID signing, notarizing and the updater first meet reality in
-  the first signed release run by hand.
 
 ## Implementation notes (the mines that were stepped on)
 
@@ -290,16 +356,16 @@ app/                    the browser
   src/main.rs           startup: CEF around gpui, the Engine global
   src/browser.rs        the window
   src/browser/          the window's features, as further impl blocks (splits, spaces overview, agent window, …)
-  src/agent/            agent socket server, snapshot/page engine, 43 tool handlers
+  src/agent/            agent socket server, snapshot/page engine, MCP tool handlers
   src/browser_import/   multi-browser & cookie importers (Chrome, Arc, Dia, Edge, Brave, Firefox, Zen, Safari)
-  src/cli.rs            local cli.sock control server for `sedna import`
+  src/cli.rs            cli.sock for `sedna import` and gated development checks
   src/extensions/       the orbit-core extension and the extension bridge
   src/updates.rs        Sparkle
   src/bin/helper.rs     CEF's child process (including agent_renderer.js SHM bridge)
 crates/orbit-agent/     the `sedna` CLI, MCP server, socket protocol, and QuickJS-NG (`rquickjs`) script runtime
 crates/gpui-cef/        the engine layer
   src/page.rs           public types
-  src/platform/cef/     macOS: the CEF backend
+  src/platform/cef/     the CEF backend, with macOS integration below
     capture.rs          zero-copy OSR IOSurface screenshot capture
     devtools_ffi.rs     per-tab in-process DevTools FFI transport
     renderer_bridge.rs  browser-to-renderer SHM IPC bridge
@@ -309,7 +375,6 @@ crates/gpui-cef/        the engine layer
     native.rs           the page's NSView
     nsapp.rs            retrofit CefAppProtocol onto NSApp
     pump.rs             drive CEF from a CFRunLoopTimer
-  src/platform/unsupported.rs   the stub backend other platforms build against
 xtask/                  bundling, release, signing, notarizing, installing
   entitlements/         one file per kind of process
   updates.json          the update feed and public key
