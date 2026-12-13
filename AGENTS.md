@@ -34,6 +34,16 @@ Core product rule: **Sedna has no AI in it.** No model, no chat UI, no API key, 
 - **Unrestricted Agent & Quiet Space model**: All Spaces (including private windows) are open to agents by default without `No access` or `Ask` gates (`agent_security_mode` defaults to `unrestricted`; `balanced` and `strict` are opt-in in Settings), and `agents_quiet: true` runs background work without stealing focus or switching the user's Space. On macOS, `sedna` silently cold-starts Sedna in the background (`--background`; opt-out `SEDNA_NO_AUTO_LAUNCH=1`) if `agent.sock` is unreachable, and zero-window launches fall back to a background normal `BrowserWindow` (`WindowStart::quiet_home()`). `open` uses the user's Main profile by default (or `profile: "ephemeral"` / `"isolated"` for a clean session); `release` disposes temporary TaskSpaces with zero residue when `keep` is omitted/`[]`, or delivers a persistent `user` Space via `keep: [tabIds] | "all"`, optional `name`, and `present: "notify" | "switch" | "silent"` (default `"notify"` sets a sidebar unread indicator without stealing focus, and delivered Spaces sleep when idle rather than auto-destroying). `take_over` and `switch_space` auto-detach any prior workspace without closing user tabs, `close_tab` can close any tab in the active Space, and `open`/`navigate` URL schemes, write paths, `press` key combos, and `cdp` `Domain.method` calls are unrestricted.
 - **Single source of truth for MCP tools**: `crates/orbit-agent/src/tools.rs` is authoritative. Whenever tools change, update `docs/agents.md`, `README.md`, and harness expectations together; `crates/orbit-agent/tests/docs_tools.rs` fails if a doc's tool count or tool list drifts.
 
+## Branches & Worktrees
+
+Never edit or commit on `main` in the primary checkout. Start each task
+with `just wt-new <branch>` (a worktree from a fresh `origin/main`), keep
+it under two days, merge it through a PR, then `just wt-prune --yes`. Give
+hot files such as `app/src/browser.rs` to one branch at a time. Check
+`just wt-status` before starting and before a release. Run `just hooks`
+once per clone to block commits on `main`. Details:
+[branch and worktree rules](.agents/rules/git-worktrees.md).
+
 ## Standard Commands & Verification Gates
 
 Run `just doctor` once on a fresh macOS setup. If `vendor/zed` is absent,
