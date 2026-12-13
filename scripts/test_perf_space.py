@@ -18,6 +18,18 @@ import perf_space  # noqa: E402
 
 
 class PerfSpaceParsingAndAggregationTests(unittest.TestCase):
+    def test_zero_frames_fail_even_if_p95_hides_one_stall(self) -> None:
+        events = {"space_switch": [
+            {"frame_count": 0, "interrupted": True},
+            {"frame_count": 0, "interrupted": False},
+            {"frame_count": 5},
+        ]}
+        report = perf_space.aggregate_perf_report(events)
+        self.assertEqual(report["counts"]["space_switch_zero_frames"], 1)
+        passed, failures, _ = perf_space.check_thresholds(report)
+        self.assertFalse(passed)
+        self.assertIn("zero frames", failures[0])
+
     def test_parse_perf_jsonl_ignores_blank_and_malformed_lines(self) -> None:
         raw = "\n".join(
             [

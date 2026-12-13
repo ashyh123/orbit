@@ -23,6 +23,22 @@ python := if os() == "windows" { "python" } else { "python3" }
 export CEF_PATH := env_var_or_default("CEF_PATH", default_cef)
 export CXXFLAGS := if sdk != "" { "-nostdinc++ -isystem " + sdk + "/usr/include/c++/v1" } else { env_var_or_default("CXXFLAGS", "") }
 
+# Refuse commits on main in the primary checkout (see .agents/rules/git-worktrees.md)
+hooks:
+    git config core.hooksPath scripts/git-hooks
+
+# New worktree on branch NAME from a freshly fetched origin/main
+wt-new NAME:
+    {{python}} scripts/worktrees.py new {{NAME}}
+
+# Every worktree: behind/ahead of origin/main, uncommitted files, merged or not
+wt-status:
+    {{python}} scripts/worktrees.py status
+
+# Remove clean worktrees that origin/main already has (dry run without --yes)
+wt-prune *ARGS:
+    {{python}} scripts/worktrees.py prune {{ARGS}}
+
 # Check that the prerequisites are in place
 [unix]
 doctor:
@@ -57,6 +73,11 @@ build:
 # locally when debugging macOS GUI/CEF/Agent changes).
 bundle:
     cargo run -p xtask
+
+# A local optimized preview with independent profile, app and helper IDs.
+[macos]
+preview:
+    scripts/stock-cargo.sh run -p xtask -- preview
 
 # Bundle and launch
 [macos]

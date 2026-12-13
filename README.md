@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.3.3" src="https://img.shields.io/badge/version-0.3.3-1f2328">
+  <img alt="Version 0.3.7" src="https://img.shields.io/badge/version-0.3.7-1f2328">
   <img alt="macOS" src="https://img.shields.io/badge/platform-macOS-1f2328?logo=apple">
   <img alt="Chromium 158 via CEF" src="https://img.shields.io/badge/engine-Chromium%20158%20(CEF)-1f2328">
   <img alt="Rust" src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-1f2328?logo=rust">
@@ -22,15 +22,16 @@
   <a href="#for-agents">For agents</a> ·
   <a href="#by-the-numbers">Benchmarks</a> ·
   <a href="docs/agents.md">Agent docs</a> ·
-  <a href="docs/development.md">Develop</a>
+  <a href="docs/development.md">Develop</a> ·
+  <a href="docs/README.md">All docs</a>
 </p>
 
 ---
 
 ## Why Sedna
 
-**Fast and native.** Sedna's window is on screen in **0.21 s**, about half of
-Chrome's 0.43 s in our launch benchmark. The sidebar, Spaces and command bar are
+**Fast and native.** In our [warm launch benchmark](#by-the-numbers), Sedna's
+window appeared in **0.21 s**, compared with 0.43 s for Chrome. The sidebar, Spaces and command bar are
 drawn by [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui),
 Zed's GPU-accelerated UI framework. Every page is Chromium's own native view,
 so scrolling, input and rendering behave as they do in Chrome.
@@ -40,9 +41,10 @@ subscription. You bring Claude Code, Codex, Cursor, Gemini CLI or a local model.
 Sedna gives it a local MCP server, a scripting runtime and your real signed-in
 sessions, over a socket that only your user account can open.
 
-**Agents work in the background.** They work in background Spaces, never steal
-focus and never switch your tab. When they finish, they hand the result back as a
-Space with an unread badge. Press <kbd>Esc</kbd> at any moment to take over.
+**Agents work in the background.** By default, agents work in a background Space
+and leave your active tab in place. They can hand back selected tabs in a Space
+with an unread badge. Sedna discards temporary Spaces on release by default.
+Press <kbd>Esc</kbd> in an active agent Space to take over.
 
 ## Features
 
@@ -98,13 +100,17 @@ Space with an unread badge. Press <kbd>Esc</kbd> at any moment to take over.
 
 ## By the numbers
 
-**Launch time** (median time to a window on screen, warm start, M3 Pro):
+**Launch time.** The November 2026 [warm-start test](docs/benchmarks/README.md#how)
+used an M3 Pro and a build after 0.1.1. It measured the median time until
+a window appeared. The page could still be loading.
 
 | Sedna | Chrome | Brave | Safari | Zen | Dia | Arc |
 |---|---|---|---|---|---|---|
 | **0.21 s** | 0.43 s | 0.43 s | 0.84 s | 0.98 s | 1.26 s | 2.55 s |
 
-**Agent operations** (p50), compared with EgoLite, a Chromium-based agent browser. Each step was timed in that browser's own script runtime:
+**Agent operations.** These medians come from the [December 9 comparison](docs/benchmarks/agent/2026-12-09-vs-egolite.json)
+of Sedna 0.3.3 and EgoLite. Each runtime timed its own steps. The CLI test
+also included process startup.
 
 | Step | Sedna | EgoLite |
 |---|---|---|
@@ -114,26 +120,33 @@ Space with an unread badge. Press <kbd>Esc</kbd> at any moment to take over.
 | 4 snapshots in parallel | **0.43 ms** | 39 ms |
 | CLI cold start (`-e 1+1`) | **4.2 ms** | 106 ms |
 
-Sedna does not win everywhere. Brave and Safari use less memory at rest, and in
-the EgoLite comparison Sedna lost on screenshot freshness and on one SPA wait. The
-[benchmark notes](docs/benchmarks/README.md) list every reading, how it was
-taken, and where the comparison is not like for like.
+In those tests, Brave and Safari used less memory at rest, and Sedna missed
+some page changes in screenshots and after an SPA wait. The
+[benchmark notes](docs/benchmarks/README.md) cover the later 0.3.7 comparison,
+the workloads and the limits of each measurement.
 
 ## Quick start
 
-There is no signed download yet. Build Sedna from source on a Mac (Xcode.app is
-not required):
+Build from the repository root on a Mac with Command Line Tools and rustup.
+See [Build and run](docs/development.md#build-and-run) for prerequisites.
 
 ```sh
 brew install cmake ninja just
-just doctor        # check prerequisites
-just run           # build the dev bundle and open it
+just doctor
+test -d vendor/zed || bash scripts/vendor-gpui.sh
+just run           # build and open the dev bundle with the regular profile
 ```
 
-For an optimized build in `/Applications`:
+To try an [optimized local build](docs/development.md#local-preview) alongside Sedna, run `just preview` on macOS
+and open `target/preview/Sedna Preview.app`. It has a separate browser profile
+and sockets. Use `"target/preview/Sedna Preview.app/Contents/MacOS/sedna"`
+for its CLI and MCP server. The preview is ad-hoc signed and has no updater.
+
+To install an optimized build in `/Applications`, quit Sedna and run
+[preflight](docs/release.md#preflight) on a clean checkout with the screen unlocked.
 
 ```sh
-just release && just install
+just preflight && just release && just install
 ```
 
 The first build downloads the CEF binaries (about 500 MB). See
@@ -141,29 +154,33 @@ The first build downloads the CEF binaries (about 500 MB). See
 
 ## For agents
 
-Four commands connect an agent:
+With the installed app, run the following commands to connect an agent.
 
 ```sh
-sedna install-cli      # put `sedna` on your PATH
+/Applications/Sedna.app/Contents/MacOS/sedna install-cli
 sedna setup-mcp        # configure Claude Code, Cursor, Codex, Gemini CLI, Antigravity, Windsurf…
 sedna install-skill    # teach your agent how to use Sedna (SKILL.md)
 sedna doctor           # check that everything is connected
 ```
 
-If Sedna isn't running, the first agent call starts it in the background. A
-whole workflow fits in one script:
+If Sedna isn't running, the first agent call starts it in the background.
+Try the [example that reads a page](docs/agents.md#trying-it-in-a-dev-build)
+with the CLI from your bundle. For a form workflow, adapt the URL, selectors
+and API paths below to your site.
 
 ```js
 // sedna run workflow.js
 const p = await orbit.open("https://example.com/login");
 await p.fill({ "css:#email": "ada@example.com" }, { submit: "css:#submit" });
-await p.waitForSelector(".dashboard", { state: "visible" });
+const ready = await p.waitForSelector(".dashboard", { state: "visible" });
+if (!ready.happened) throw new Error("Dashboard did not appear");
 const pages = await p.fetchAll([{ url: "/api/items?page=1" }, { url: "/api/items?page=2" }]);
 await orbit.release({ summary: "Exported items", keep: [p.id], present: "notify" });
+return pages.results;
 ```
 
 <details>
-<summary><b>The full <code>sedna</code> CLI</b></summary>
+<summary><b>Command reference</b></summary>
 
 ```sh
 sedna mcp [--full | --micro]               # MCP server on stdio (Slim, 3-tool; --full: all 43 tools; --micro: 1-tool code mode)
@@ -190,10 +207,10 @@ Tools, socket security and the Space model are covered in
 
 ## Status
 
-Sedna is young and moving fast: version 0.3.3, macOS only for now, with a
-Windows/Linux port in progress. The current limits:
+Sedna ships on macOS. Windows and Linux ports are in progress.
+The [workspace manifest](Cargo.toml) defines the version.
 
-- **Unsigned builds**: no auto-update yet, and cookies use a fixed-key keychain.
+- **Development and ad-hoc builds** use a [fixed key](docs/release.md#the-keychain) for cookies and have no updater.
 - **Video codecs**: stock CEF has no H.264, AAC or HEVC
   ([build your own](docs/codecs.md)). Netflix-style streaming sites open in
   WebKit with FairPlay.
@@ -203,13 +220,11 @@ Windows/Linux port in progress. The current limits:
 
 ## Documentation
 
-| | |
-|---|---|
-| [docs/agents.md](docs/agents.md) | MCP server, all 43 tools, QuickJS runtime, security model |
-| [docs/benchmarks/README.md](docs/benchmarks/README.md) | Browser and agent benchmarks, with methodology |
-| [docs/development.md](docs/development.md) | Building, architecture, extensions, calls, testing, project layout |
-| [docs/release.md](docs/release.md) | Release builds, signing, notarization, updates, passkeys |
-| [docs/codecs.md](docs/codecs.md) | Building CEF with H.264, AAC and HEVC |
+The [documentation index](docs/README.md) links to the agent reference, build
+and release guides, and benchmarks. For work in progress, see the
+[current plan](docs/current-plan.md) and [product roadmap](docs/agent-roadmap.md).
+Contributors can start with the [repository map](AGENTS.md) and
+[verification guide](docs/development.md#testing-and-typechecking).
 
 ## Credits and license
 

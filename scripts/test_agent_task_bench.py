@@ -15,14 +15,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from agent_task_bench import parse_stream, summarize  # noqa: E402
+from agent_task_bench import parse_stream, phases, summarize  # noqa: E402
 from agent_task_fixtures import (  # noqa: E402
+    SETTINGS_EXPECTED,
     SIGNUP_EXPECTED,
     TaskFixtureServer,
     build_data,
     check,
     extract_answer,
     normalize_answer,
+    select_tasks,
 )
 
 
@@ -138,6 +140,82 @@ class ServerOracleTest(unittest.TestCase):
         self.assertFalse(check(spec, "requested", self.fx.state("returns"))[0])
 
 
+class HeldOutTaskTest(unittest.TestCase):
+    """The held-out and live tasks: solvable, checked right, and the core instances untouched."""
+
+    def setUp(self) -> None:
+        self.fx = TaskFixtureServer(seed=7).start()
+        self.addCleanup(self.fx.stop)
+
+    def test_groups_select_tasks_and_core_is_the_default(self) -> None:
+        specs = self.fx.specs
+        core = ["orders", "shop", "signup", "thread", "news", "compare", "returns"]
+        self.assertEqual(select_tasks(specs, ""), core)
+        self.assertEqual(select_tasks(specs, "heldout"), ["catalog", "settings", "booking", "help"])
+        self.assertEqual(select_tasks(specs, "web"), ["ghrelease", "ghpr", "ghdocs"])
+        self.assertEqual(select_tasks(specs, "news,heldout,news"), ["news", "catalog", "settings", "booking", "help"])
+        self.assertTrue(all(self.fx.url(specs[n].path).startswith("https://github.com/") for n in select_tasks(specs, "web")))
+
+    def test_held_out_data_leaves_the_core_answers_as_they_were(self) -> None:
+        d = self.fx.data
+        self.assertEqual(d.compare_answer, "Brightbuy")
+        self.assertEqual(d.returns_expected["order"], d.history[17]["number"])
+        self.assertEqual(len(d.products), 800)
+
+    def test_catalog_leader_is_deep_in_the_results_and_clear(self) -> None:
+        d, spec = self.fx.data, self.fx.specs["catalog"]
+        first = json.loads(get(self.fx.url("/t/catalog/api?q=walnut&page=1")))
+        self.assertGreaterEqual(first["pages"], 3)
+        hits = []
+        for p in range(1, first["pages"] + 1):
+            hits += json.loads(get(self.fx.url(f"/t/catalog/api?q=walnut&page={p}")))["items"]
+        self.assertEqual(len(hits), first["total"])
+        ranked = sorted(hits, key=lambda c: -c["stock"])
+        self.assertEqual(ranked[0]["item"], d.catalog_answer)
+        self.assertGreaterEqual(ranked[0]["stock"] - ranked[1]["stock"], 15)
+        self.assertGreaterEqual([c["item"] for c in hits].index(d.catalog_answer), 20)
+        self.assertNotIn(d.catalog_answer, get(self.fx.url("/t/catalog")))  # only the script shows results
+        self.assertTrue(check(spec, d.catalog_answer, {})[0])
+        self.assertFalse(check(spec, ranked[1]["item"], {})[0])
+
+    def test_settings_saves_only_a_listed_time_zone(self) -> None:
+        spec = self.fx.specs["settings"]
+        bad = post(self.fx.url("/t/settings/save"), dict(SETTINGS_EXPECTED, timezone="Lisbon"))
+        self.assertFalse(bad["ok"])
+        self.assertFalse(check(spec, "saved", self.fx.state("settings"))[0])
+        post(self.fx.url("/t/settings/save"), dict(SETTINGS_EXPECTED, push=False))
+        self.assertFalse(check(spec, "saved", self.fx.state("settings"))[0])
+        post(self.fx.url("/t/settings/save"), SETTINGS_EXPECTED)
+        ok, why = check(spec, "saved", self.fx.state("settings"))
+        self.assertTrue(ok, why)
+        page = get(self.fx.url("/t/settings"))
+        self.assertIn('"language": "de"', page)  # a reload shows what was saved
+        self.assertIn('value="Europe/Lisbon"', page)
+        self.assertIn('role="switch"', page)
+        self.assertNotIn("<select", page)
+
+    def test_booking_needs_the_right_day_slot_and_name(self) -> None:
+        spec = self.fx.specs["booking"]
+        self.assertFalse(post(self.fx.url("/t/booking/submit"), {"date": "2027-04-14", "time": "14:30", "name": "Sam Lee"})["ok"])
+        post(self.fx.url("/t/booking/submit"), {"date": "2027-03-13", "time": "14:30", "name": "Sam Lee"})
+        self.assertFalse(check(spec, "booked", self.fx.state("booking"))[0])
+        post(self.fx.url("/t/booking/submit"), {"date": "2027-04-13", "time": "14:30", "name": "Sam Lee"})
+        ok, why = check(spec, "booked", self.fx.state("booking"))
+        self.assertTrue(ok, why)
+        self.assertIn("confirm(", get(self.fx.url("/t/booking")))
+
+    def test_help_answer_is_only_in_the_frame(self) -> None:
+        d, spec = self.fx.data, self.fx.specs["help"]
+        self.assertNotIn(d.help_answer, get(self.fx.url("/t/help")))
+        frame = get(self.fx.url("/t/help/frame"))
+        block = frame[frame.index("T-4821"):]
+        block = block[:block.index("</details>")]
+        self.assertIn(d.help_answer, block)
+        self.assertGreater(frame.count("Refund reference"), 5)
+        self.assertTrue(check(spec, d.help_answer, {})[0])
+        self.assertTrue(check(self.fx.specs["ghpr"], "#7", {})[0])
+
+
 class OutPathTest(unittest.TestCase):
     def test_out_stays_in_the_checkout(self) -> None:
         import argparse
@@ -166,6 +244,16 @@ class CliWrapperTest(unittest.TestCase):
         self.assertIsNone(handle(fake, {"jsonrpc": "2.0", "method": "notifications/initialized"}))
         listed = handle(fake, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         self.assertEqual([t["name"] for t in listed["result"]["tools"]], ["run"])
+
+
+class PhasesTest(unittest.TestCase):
+    def test_splits_the_run_by_when_lines_arrived(self):
+        lines = [json.dumps({"type": t}) for t in ("system", "assistant", "user", "assistant", "result")]
+        got = phases(lines, [1.5, 3.0, 3.25, 4.75, 4.75], 5.0)
+        self.assertEqual(got, {"start": 1.5, "model": 3.0, "tool": 0.25, "end": 0.25})
+
+    def test_no_line_is_all_start(self):
+        self.assertEqual(phases([], [], 2.0), {"start": 2.0, "model": 0.0, "tool": 0.0, "end": 0.0})
 
 
 class ParseTest(unittest.TestCase):

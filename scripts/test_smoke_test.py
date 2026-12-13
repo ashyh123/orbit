@@ -6,6 +6,7 @@
 import json
 import os
 import pathlib
+import plistlib
 import re
 import subprocess
 import sys
@@ -29,6 +30,22 @@ class Sources(unittest.TestCase):
 
     def source(self, path):
         return (smoke.ROOT / path).read_text()
+
+    @unittest.mock.patch.object(sys, "platform", "darwin")
+    def test_profile_follows_the_bundle_identity_when_renamed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "Renamed.app/Contents"
+            root.mkdir(parents=True)
+            exe = root / "MacOS/orbit-browser"
+            default = pathlib.Path("Library/Application Support/Sedna")
+            for suffix, name in [("", "Sedna"), (".preview", "Sedna Preview")]:
+                (root / "Info.plist").write_bytes(plistlib.dumps({
+                    "CFBundleIdentifier": "io.github.ashyh123.sedna" + suffix,
+                }))
+                profile = _harness_common.support_dir_for(exe, default)
+                self.assertEqual(profile, default.with_name(name))
+                smoke.write_test_extension(pathlib.Path(tmp) / profile)
+                self.assertTrue((pathlib.Path(tmp) / profile / smoke.EXTENSIONS_DIR / "smoke/manifest.json").is_file())
 
     def test_every_command_a_check_runs_is_in_the_table(self):
         table = self.source("app/src/actions.rs").split("commands![", 1)[1]
@@ -58,7 +75,10 @@ class Sources(unittest.TestCase):
         self.assertIn('\n        "Sedna"\n', brand)
         if sys.platform == "darwin":
             self.assertEqual(smoke.SUPPORT_DIR, "Library/Application Support/Sedna")
-            self.assertIn('join("Application Support").join(NAME)', brand)
+            self.assertIn("orbit_agent::protocol::profile_in(home)", brand)
+            protocol = self.source("crates/orbit-agent/src/protocol.rs")
+            self.assertIn('join("Application Support")', protocol)
+            self.assertIn(".join(PROFILE_FOLDER)", protocol)
         elif sys.platform == "win32":
             self.assertEqual(smoke.SUPPORT_DIR, "AppData/Local/Sedna")
             self.assertIn('join("AppData").join("Local").join(NAME)', brand)

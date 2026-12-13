@@ -84,6 +84,7 @@ usage: cargo run -p xtask -- [task]
 
   bundle [--no-build]  build the dev profile into target/bundle (the default);
                        --no-build assembles from already-built binaries
+  preview              build a local ad-hoc macOS preview with its own profile
   preflight            on a clean tree: fmt, clippy, tests, bundle, smoke
                        test and agent checks, then mark HEAD as passed
   release [--signed] [--allow-stock-cef] [--skip-preflight]
@@ -109,6 +110,7 @@ APP defaults to the release bundle. See docs/release.md.";
 
 #[derive(Debug, PartialEq)]
 enum Task {
+    Preview,
     Bundle {
         no_build: bool,
     },
@@ -161,6 +163,11 @@ fn parse(args: &[String]) -> anyhow::Result<Task> {
         }
     };
     match task {
+        "preview" => {
+            allow_flags(&[])?;
+            no_path()?;
+            Ok(Task::Preview)
+        }
         "bundle" => {
             allow_flags(&["--no-build"])?;
             no_path()?;
@@ -310,6 +317,11 @@ fn main() -> anyhow::Result<()> {
                 let app = bundle::assemble(Profile::Dev, false, false, no_build, &target)?;
                 println!("{}", app.display());
             }
+            Task::Preview => {
+                let app = bundle::assemble(Profile::Preview, false, false, false, &target)?;
+                sign_bundle(&app, &Signer::AdHoc, None)?;
+                println!("{}", app.display());
+            }
             Task::Preflight => preflight::run(&workspace_root(), &target)?,
             Task::Release {
                 signed,
@@ -378,7 +390,8 @@ fn main() -> anyhow::Result<()> {
                 let out = bundle_linux::assemble(true, false, &target)?;
                 println!("{}", out.display());
             }
-            Task::Preflight
+            Task::Preview
+            | Task::Preflight
             | Task::Tag { .. }
             | Task::Sign { .. }
             | Task::Notarize { .. }
@@ -405,7 +418,8 @@ fn main() -> anyhow::Result<()> {
                 let out = bundle_windows::assemble(true, false, &target)?;
                 println!("{}", out.display());
             }
-            Task::Preflight
+            Task::Preview
+            | Task::Preflight
             | Task::Tag { .. }
             | Task::Sign { .. }
             | Task::Notarize { .. }
@@ -440,6 +454,13 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn preview_is_local_only() {
+        assert_eq!(parse(&args(&["preview"])).unwrap(), Task::Preview);
+        assert!(parse(&args(&["preview", "--signed"])).is_err());
+        assert!(parse(&args(&["preview", "Other.app"])).is_err());
     }
 
     #[test]

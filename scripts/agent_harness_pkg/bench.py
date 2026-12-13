@@ -44,7 +44,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from _harness_common import screen_is_locked  # noqa: E402
+from _harness_common import is_preview_bundle, screen_is_locked  # noqa: E402
 
 from .client import (
     ROOT,
@@ -97,7 +97,13 @@ class Ctx:
     # Iterations whose result check failed: the call returned, but the page did not show the work.
     bad: dict[str, int] = dataclasses.field(default_factory=dict)
 
-    def mark_bad(self, why: str) -> None:
+    # A missed click can also time out. Count the iteration once and keep both observations.
+    bad_reasons: dict[str, dict[str, int]] = dataclasses.field(default_factory=dict)
+
+    def mark_bad(self, why: str, *reasons: str) -> None:
+        for reason in reasons:
+            counts = self.bad_reasons.setdefault(self.scenario, {})
+            counts[reason] = counts.get(reason, 0) + 1
         self.bad[self.scenario] = self.bad.get(self.scenario, 0) + 1
         if self.bad[self.scenario] <= 3:
             print(f"  [BAD ] {self.scenario}: {why}", file=sys.stderr)
@@ -220,6 +226,36 @@ def _snapshot_heavy_dom(ctx: Ctx) -> Iteration:
     return it
 
 
+SPA_STATE_JS = """({
+    clicks: window.spaClicks || [],
+    ready: location.pathname + location.search === "/spa?step=2" &&
+        document.querySelectorAll("#spa-area #delayed-btn").length === 1 &&
+        document.getElementById("delayed-btn").textContent === "Ready Now"
+})"""
+
+
+def _check_spa(ctx: Ctx, tab: str, happened: bool, snapshot: bool, *, diff: bool) -> None:
+    """Inspect the final document outside the measurement, even after a wait timeout."""
+    text, _, _ = ctx.call("eval", {"tab": tab, "expression": SPA_STATE_JS})
+    state = json.loads(text)
+    clicks = state["clicks"]
+    reasons = []
+    if not happened:
+        reasons.append("wait_timeout")
+    if not clicks:
+        reasons.append("missed_click")
+    elif len(clicks) > 1:
+        reasons.append("duplicate_click")
+    elif clicks[0] is not True:
+        reasons.append("untrusted_click")
+    elif not state["ready"]:
+        reasons.append("missing_result")
+    elif happened and not snapshot:
+        reasons.append("missing_diff" if diff else "missing_snapshot")
+    if reasons:
+        ctx.mark_bad(", ".join(reasons), *reasons)
+
+
 def _snapshot_diff(ctx: Ctx) -> Iteration:
     tab = ctx.open_tab("/spa")
 
@@ -227,10 +263,9 @@ def _snapshot_diff(ctx: Ctx) -> Iteration:
         ctx.call("navigate", {"tab": tab, "url": ctx.srv.url("/spa")})
         snap, _, _ = ctx.call("snapshot", {"tab": tab, "scope": "full"})
         ctx.call("click", {"tab": tab, "ref": find_ref(snap, "Load Async")})
-        ctx.call("wait", {"tab": tab, "for": "text", "value": "Ready Now", "timeout_ms": 5000})
+        wait, _, _ = ctx.call("wait", {"tab": tab, "for": "text", "value": "Ready Now", "timeout_ms": 5000})
         txt, ms, raw = ctx.call("snapshot", {"tab": tab, "scope": "full", "diff": True})
-        if "Ready Now" not in txt:
-            raise CheckFailed(f"snapshot diff missed the change: {txt[:200]!r}")
+        _check_spa(ctx, tab, wait.strip() == "It happened.", "Ready Now" in txt, diff=True)
         return Sample(ms, raw)
 
     return it
@@ -434,14 +469,16 @@ const page = orbit.page({json.dumps(tab)});
 await page.goto({json.dumps(ctx.srv.url('/spa'))});
 const s1 = await page.snapshot();
 await page.click(findRef(s1, "Load Async"));
-await page.waitForText("Ready Now", 5000);
-await page.snapshot();
+const wait = await page.waitForText("Ready Now", 5000);
+const after = await page.snapshot();
+return {{ happened: wait.happened === true, snapshot: after.includes("Ready Now") }};
 """
 
     def it() -> Sample:
-        s = _timed(ctx, "script", {"code": code})
-        _expect_eval(ctx, tab, "location.search", "step=2", "spa_async_flow_script")
-        return s
+        text, ms, raw = ctx.call("script", {"code": code})
+        result = json.loads(text)
+        _check_spa(ctx, tab, result["happened"], result["snapshot"], diff=False)
+        return Sample(ms, raw)
 
     return it
 
@@ -543,6 +580,8 @@ def run_scenarios(
             m["load_timeouts"] = ctx.load_timeouts[sc.name]
         if ctx.bad.get(sc.name):
             m["bad"] = ctx.bad[sc.name]  # over warmup and measured iterations
+        if ctx.bad_reasons.get(sc.name):
+            m["bad_reasons"] = ctx.bad_reasons[sc.name]
         metrics[sc.name] = m
     for name, n in ctx.bad.items():
         if name not in errors:
@@ -662,13 +701,14 @@ def _sh(cmd: list[str]) -> str:
 def collect_meta(args: argparse.Namespace, app_cli: pathlib.Path | None) -> tuple[dict[str, Any], list[str]]:
     """Record what the numbers depend on, and warn about conditions that skew them."""
     warnings: list[str] = []
+    preview = app_cli is not None and is_preview_bundle(app_cli)
     meta: dict[str, Any] = {
         "schema": SCHEMA,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "git_sha": _sh(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"]),
         "git_dirty": bool(_sh(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"])),
         "bundle": str(args.bundle),
-        "build_profile": "release" if "release" in str(args.bundle) else "dev",
+        "build_profile": "release" if preview or "release" in str(args.bundle) else "dev",
         "cli_version": _sh([str(app_cli), "--version"]) if app_cli else "",
         "os": f"{platform.system()} {platform.mac_ver()[0] or platform.release()}",
         "arch": platform.machine(),

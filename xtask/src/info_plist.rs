@@ -202,22 +202,36 @@ pub fn check_signature_kind(app: &Path, developer_id: bool) -> anyhow::Result<()
     }
 }
 
-fn helper_identifier(bundle_stem: &str) -> Option<String> {
+/// Preview builds opt out of being handlers for documents and web links.
+pub fn configure_preview(app: &Path) -> anyhow::Result<()> {
+    let identifier = format!("{IDENTIFIER}.preview");
+    edit(&app.join("Contents/Info.plist"), |dictionary| {
+        dictionary.insert("CFBundleIdentifier".into(), identifier.clone().into());
+        for key in ["CFBundleName", "CFBundleDisplayName"] {
+            dictionary.insert(key.into(), "Sedna Preview".into());
+        }
+        dictionary.remove("CFBundleURLTypes");
+        dictionary.remove("CFBundleDocumentTypes");
+    })?;
+    name_helpers(app, &identifier)
+}
+
+fn helper_identifier(bundle_stem: &str, parent: &str) -> Option<String> {
     let (_, suffix) = HELPER_IDENTIFIERS
         .iter()
         .find(|(name, _)| bundle_stem.ends_with(name))?;
-    Some(format!("{IDENTIFIER}.{suffix}"))
+    Some(format!("{parent}.{suffix}"))
 }
 
 /// Gives every helper bundle its own identifier.
-pub fn name_helpers(app: &Path) -> anyhow::Result<()> {
+pub fn name_helpers(app: &Path, parent: &str) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(app.join("Contents/Frameworks"))? {
         let path = entry?.path();
         if path.extension().is_none_or(|extension| extension != "app") {
             continue;
         }
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let Some(identifier) = helper_identifier(&stem) else {
+        let Some(identifier) = helper_identifier(&stem, parent) else {
             continue;
         };
         edit(&path.join("Contents/Info.plist"), |dictionary| {
@@ -335,6 +349,33 @@ mod tests {
     }
 
     #[test]
+    fn preview_has_separate_identities_and_no_default_handlers() {
+        let app = crate::test_dir("preview-identity");
+        let main = app.join("Contents/Info.plist");
+        let helper = app.join("Contents/Frameworks/orbit-browser Helper.app/Contents/Info.plist");
+        write_plist(&main, IDENTIFIER);
+        write_plist(&helper, IDENTIFIER);
+        apply(&app, false, None).unwrap();
+        configure_preview(&app).unwrap();
+        let info = read(&main);
+        assert_eq!(
+            info["CFBundleIdentifier"].as_string(),
+            Some("io.github.ashyh123.sedna.preview")
+        );
+        assert_eq!(
+            info["CFBundleDisplayName"].as_string(),
+            Some("Sedna Preview")
+        );
+        assert!(!info.contains_key("CFBundleURLTypes"));
+        assert!(!info.contains_key("CFBundleDocumentTypes"));
+        assert_eq!(
+            read(&helper)["CFBundleIdentifier"].as_string(),
+            Some("io.github.ashyh123.sedna.preview.helper")
+        );
+        fs::remove_dir_all(app).unwrap();
+    }
+
+    #[test]
     fn every_helper_kind_gets_its_own_identifier() {
         let names = [
             "orbit-browser Helper",
@@ -345,7 +386,7 @@ mod tests {
         ];
         let mut identifiers: Vec<String> = names
             .iter()
-            .map(|name| helper_identifier(name).unwrap())
+            .map(|name| helper_identifier(name, IDENTIFIER).unwrap())
             .collect();
         assert_eq!(identifiers[0], "io.github.ashyh123.sedna.helper");
         assert_eq!(identifiers[1], "io.github.ashyh123.sedna.helper.gpu");
@@ -362,7 +403,7 @@ mod tests {
         let framework = dir.join("Contents/Frameworks/Sparkle.framework");
         fs::create_dir_all(&framework).unwrap();
 
-        name_helpers(&dir).unwrap();
+        name_helpers(&dir, IDENTIFIER).unwrap();
 
         assert_eq!(
             read(&helper.join("Contents/Info.plist"))["CFBundleIdentifier"].as_string(),

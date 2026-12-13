@@ -32,10 +32,14 @@ description: "在 Sedna 仓库中编写、修改、重构或运行单元测试�
 - **结构化产物**：E2E Harness 应输出机器可读结果（JSON，并逐步补齐 JUnit XML 以接入 CI 趋势/抖动追踪）。
 - **清理过期 xfail**：`EXPECTED_FAILURES` 命中 `FIXED` 时应显式告警或支持严格模式失败，避免过时豁免长期堆积。
 
-## 5. 三层验证工作流：本地快速门禁 vs. CI 确定性门禁 / 本地 E2E
-- **Tier 1 — 本地开发与 Coding Agent 默认门禁**：`just fmt-check && just clippy && just test`（Rust workspace 测试 + `scripts/` 精简 Python 契约测试）。
-- **CI 确定性门禁（仅编译、单测、文档与打包，不跑 E2E）**：Draft PR 仅运行快速 Linux 检查（`fmt`、`python-tests`、`orbit-agent-linux`），待 Ready for Review 后再触发 macOS 检查（`clippy`、`cargo test --workspace`、`cargo doc --workspace --no-deps`、统一 `--workspace --bins` + `xtask bundle --no-build` 打包）。
-- **Tier 2 & Tier 3 — 本地 E2E、Release 构建与性能基准**：浏览器 Smoke E2E（`just bundle && just smoke`，24 项检查）、Agent/Space/OSR E2E（`just verify`，覆盖 `AGENTS.md` 与 `scripts/agent_harness_pkg/verify.py` 中的 12 项核心检查，支持 `--only`、`--leak` 循环泄漏探测、`--sleep` 标签/空间休眠策略检查（约 10 分钟，各自启动独立 Sedna）与 `--live` 连接运行中的 Sedna）、真实负载 Space 切换帧率与卡顿基准（`just perf-space` / `scripts/perf_space.py`）以及 wall-clock 性能基准（`bench.py`、Agent 端 `just bench-agent` / `scripts/agent_bench.py`）均在本地 macOS 机器上运行；Release Thin-LTO 打包验证在 `nightly.yml` 中运行，避免每次 `main` push 触发双倍 macOS runner 竞争。
+## 5. 选择验证层级
+
+命令、筛选参数和 CI 范围见[开发验证指南](../../docs/development.md#testing-and-typechecking)。检查清单由 `just smoke --list` 和 `just verify --list` 输出。
+
+- 提交前运行 `just fmt-check && just clippy && just test`。修改 MCP 文档时可单独运行 `cargo test -p orbit-agent --test docs_tools`，纯文档 PR 可能跳过该检查。
+- 需要真实浏览器时，在已解锁的 Mac 上先运行 `just bundle && just smoke`，再运行 `just verify`。检查报告中实际执行和跳过的用例。泄漏和休眠检查分别使用 `--leak` 和 `--sleep`。
+- [CI](../../.github/workflows/ci.yml) 按变更路径和 PR 状态选择检查。[Nightly](../../.github/workflows/nightly.yml) 验证 macOS 发布包构建。两者均不启动浏览器。发布或打标签前按[发布预检](../../docs/release.md#preflight)执行本地验证。
+- [性能与任务基准](../../docs/benchmarks/README.md)单独运行。外部模型和真实网站仅用于专项评测，PR 回归继续使用本地确定性用例。
 
 ## 6. GitHub Actions CI 规范
 - 所有 Workflow / Job 必须显式声明最小 `permissions:` 与 `timeout-minutes:`。

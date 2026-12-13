@@ -74,6 +74,7 @@ from _harness_common import (  # noqa: E402
     isolated_home_env,
     new_session_kwargs,
     screen_is_locked,
+    support_dir_for,
 )
 
 FORCE_KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
@@ -455,10 +456,10 @@ EXTENSION_APIS = ["history", "bookmarks", "downloads", "sessions", "topSites"]
 EXTENSION_WORKER = "orbit-smoke-worker.js"
 
 
-def write_test_extension(home):
+def write_test_extension(profile):
     """Leaves an extension where Orbit looks for installed ones, in the fake
     HOME, asking for the APIs the audit tried from a real one."""
-    folder = home / SUPPORT_DIR / EXTENSIONS_DIR / "smoke"
+    folder = profile / EXTENSIONS_DIR / "smoke"
     folder.mkdir(parents=True)
     manifest = {
         "manifest_version": 3,
@@ -2205,9 +2206,9 @@ class App:
         self.downloads.mkdir()
         home = scratch / "home"
         home.mkdir()
-        write_test_extension(home)
+        self.profile = home / support_dir_for(self.executable, SUPPORT_DIR)
+        write_test_extension(self.profile)
         # The welcome page would take the front and hide the tab under test.
-        self.profile = home / SUPPORT_DIR
         self.profile.mkdir(parents=True, exist_ok=True)
         (self.profile / SETTINGS_FILE).write_text('{"onboarded": true}')
         base_env = clean_proxy_env()
@@ -2222,7 +2223,9 @@ class App:
             # Chromium asks macOS for Downloads, which ignores a fake HOME.
             ORBIT_DOWNLOAD_DIR=str(self.downloads),
             GPUI_CEF_LOG=str(out / "cef.log"),
-            RUST_LOG=os.environ.get("RUST_LOG", "info"),
+            # Chromium 158 can block CDP during an auth challenge. Keep the
+            # host's content-free signal even when the shell defaults to warn.
+            RUST_LOG=f"{os.environ.get('RUST_LOG') or 'info'},gpui_cef::platform::imp::page=info",
             RUST_BACKTRACE="1",
         )
         self.log = open(out / "app.log", "wb")
