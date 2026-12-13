@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
 import unittest
+from unittest.mock import Mock, patch
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from agent_harness_pkg.bench import SCENARIOS, select_scenarios  # noqa: E402
+from agent_harness_pkg.bench import SCENARIOS, Ctx, run_scenarios, select_scenarios  # noqa: E402
 from agent_harness_pkg.client import HarnessError  # noqa: E402
 from agent_harness_pkg.stats import (  # noqa: E402
     bootstrap_median_ci,
@@ -107,6 +109,53 @@ class SelectionTest(unittest.TestCase):
     def test_unknown_name_is_rejected(self) -> None:
         with self.assertRaises(HarnessError):
             select_scenarios(["snapshot_typo"], [])
+
+
+class SpaBenchTest(unittest.TestCase):
+    def run_spa(self, name, *, happened=True, snapshot=True, clicks=(True,), ready=True):
+        def call(tool, args, **kwargs):
+            if tool == "open":
+                text = "Opened t1"
+            elif tool == "wait":
+                text = "It happened." if happened else "It did not happen in time."
+            elif tool == "snapshot":
+                text = "Load Async ref=e1"
+                if args.get("diff") and snapshot:
+                    text += "\nReady Now ref=e2"
+            elif tool == "script":
+                text = json.dumps({"happened": happened, "snapshot": snapshot})
+            elif tool == "eval":
+                text = json.dumps({"clicks": clicks, "ready": ready})
+            else:
+                text = "OK"
+            return {"content": [{"type": "text", "text": text}]}, 12.0, 42
+
+        ctx = Ctx(mcp=Mock(), srv=Mock(), app=Mock())
+        ctx.mcp.call_tool.side_effect = call
+        ctx.srv.url.return_value = "http://127.0.0.1/spa"
+        with patch("sys.stderr"):
+            metrics, errors = run_scenarios(ctx, select_scenarios([name], []), 1, 2, 0, 0, False)
+        self.assertIn(name, metrics, errors)
+        self.assertEqual(metrics[name]["runs"], 2)
+        failed = not (happened and snapshot and clicks == (True,) and ready)
+        self.assertEqual(name in errors, failed)
+        self.assertEqual(metrics[name].get("bad", 0), 2 if failed else 0)
+        return metrics[name].get("bad_reasons", {})
+
+    def test_wait_result_and_delivery_are_checked_independently(self):
+        for name in ("snapshot_diff", "spa_async_flow_script"):
+            with self.subTest(name=name):
+                self.assertEqual(self.run_spa(name), {})
+                self.assertEqual(self.run_spa(name, happened=False), {"wait_timeout": 2})
+                self.assertEqual(self.run_spa(name, clicks=(False,)), {"untrusted_click": 2})
+                self.assertEqual(self.run_spa(name, clicks=(True, True)), {"duplicate_click": 2})
+                self.assertEqual(self.run_spa(name, ready=False), {"missing_result": 2})
+                missed = self.run_spa(name, clicks=(), ready=False, happened=False, snapshot=False)
+                self.assertEqual(missed, {"wait_timeout": 2, "missed_click": 2})
+
+    def test_missing_diff_is_counted_only_after_a_real_change(self):
+        self.assertEqual(self.run_spa("snapshot_diff", snapshot=False), {"missing_diff": 2})
+        self.assertEqual(self.run_spa("spa_async_flow_script", snapshot=False), {"missing_snapshot": 2})
 
 
 class VsEgoliteScriptTest(unittest.TestCase):

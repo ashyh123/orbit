@@ -9,12 +9,31 @@ from __future__ import annotations
 
 import os
 import pathlib
+import plistlib
+import pathlib
 import re
 import signal
 import subprocess
 import sys
 import time
 from typing import Any, Callable, Mapping, TypeVar
+
+
+def is_preview_bundle(executable: pathlib.Path) -> bool:
+    """Identify a local preview even when its app directory was renamed."""
+    plist = executable.parent.parent / "Info.plist"
+    if sys.platform != "darwin" or not plist.is_file():
+        return False
+    with plist.open("rb") as f:
+        return plistlib.load(f).get("CFBundleIdentifier") == "io.github.ashyh123.sedna.preview"
+
+
+def support_dir_for(executable: pathlib.Path, default: str | pathlib.Path) -> pathlib.Path:
+    """Seed the profile used by this bundle."""
+    if is_preview_bundle(executable):
+        return pathlib.Path("Library/Application Support/Sedna Preview")
+    return pathlib.Path(default)
+
 
 T = TypeVar("T")
 

@@ -245,6 +245,7 @@ const HITCH_8MS_THRESHOLD_MS: f64 = 12.0;
 
 /// Tracks frame timestamps to detect 8ms (120Hz) and 16ms (60Hz) pacing
 /// hitches without allocating.
+#[derive(Clone)]
 pub struct FramePacingTracker {
     start: Instant,
     last_frame: Option<Instant>,
@@ -271,6 +272,12 @@ impl FramePacingTracker {
 
     /// Records a frame arrival at `now` and updates gap and hitch counters.
     pub fn on_frame(&mut self, now: Instant) {
+        self.record_gap(now);
+        self.last_frame = Some(now);
+        self.frame_count += 1;
+    }
+
+    fn record_gap(&mut self, now: Instant) {
         let prev = self.last_frame.unwrap_or(self.start);
         let gap_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
         if gap_ms > self.max_frame_gap_ms {
@@ -283,19 +290,21 @@ impl FramePacingTracker {
             self.hitch_16ms += 1;
             self.total_hitch_16ms += gap_ms - FRAME_BUDGET_60HZ_MS;
         }
-        self.last_frame = Some(now);
-        self.frame_count += 1;
     }
 
     /// Returns the accumulated frame-pacing summary up to `end`.
     pub fn summary(&self, end: Instant) -> FramePacingSummary {
+        // The render that ends a switch is outside the animation loop. Count
+        // that interval without inventing a callback or mutating the tracker.
+        let mut total = self.clone();
+        total.record_gap(end);
         FramePacingSummary {
             duration_ms: end.saturating_duration_since(self.start).as_secs_f64() * 1000.0,
             frame_count: self.frame_count,
-            max_frame_gap_ms: self.max_frame_gap_ms,
-            hitch_16ms: self.hitch_16ms,
-            hitch_8ms: self.hitch_8ms,
-            total_hitch_16ms: self.total_hitch_16ms,
+            max_frame_gap_ms: total.max_frame_gap_ms,
+            hitch_16ms: total.hitch_16ms,
+            hitch_8ms: total.hitch_8ms,
+            total_hitch_16ms: total.total_hitch_16ms,
         }
     }
 }
@@ -318,11 +327,24 @@ mod tests {
         let tracker = FramePacingTracker::new(t0);
         let summary = tracker.summary(t0 + Duration::from_millis(100));
         assert_eq!(summary.frame_count, 0);
-        assert_eq!(summary.max_frame_gap_ms, 0.0);
-        assert_eq!(summary.hitch_16ms, 0);
-        assert_eq!(summary.hitch_8ms, 0);
-        assert_eq!(summary.total_hitch_16ms, 0.0);
+        assert_eq!(summary.max_frame_gap_ms, 100.0);
+        assert_eq!(summary.hitch_16ms, 1);
+        assert_eq!(summary.hitch_8ms, 1);
+        assert!(summary.total_hitch_16ms > 83.);
         assert!((summary.duration_ms - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tail_gap_counts_once_without_a_synthetic_frame() {
+        let start = Instant::now();
+        let mut tracker = FramePacingTracker::new(start);
+        tracker.on_frame(start + Duration::from_millis(10));
+        for _ in 0..2 {
+            let result = tracker.summary(start + Duration::from_millis(55));
+            assert_eq!(result.max_frame_gap_ms, 45.);
+            assert_eq!(result.frame_count, 1);
+            assert_eq!(result.hitch_16ms, 1);
+        }
     }
 
     #[test]

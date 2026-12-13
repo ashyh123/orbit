@@ -25,6 +25,7 @@ from _harness_common import (  # noqa: E402
     isolated_home_env,
     new_session_kwargs,
     poll_until,
+    support_dir_for,
 )
 
 ROOT = SCRIPTS_DIR.parent
@@ -360,7 +361,7 @@ class OrbitAppRunner:
                 raise HarnessError(f"{label} path too long (>103 bytes): {path}")
 
         self.home = self.scratch / "h"
-        self.profile = self.home / SUPPORT_DIR
+        self.profile = self.home / support_dir_for(self.executable, SUPPORT_DIR)
         self.profile.mkdir(parents=True, exist_ok=True)
         (self.profile / "settings.json").write_text(
             json.dumps({"onboarded": True, "agents": True, "agent_security_mode": "unrestricted"}),

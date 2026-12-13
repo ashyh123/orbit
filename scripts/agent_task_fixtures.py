@@ -17,6 +17,25 @@ Tasks (adapted from public benchmarks, see docs/benchmarks/agent-task-sources.md
            two filling the price in late; cheapest with shipping       (Mind2Web / WebVoyager, cross-site compare)
   returns  find an order in a 120-order history, then file a return
            for it on another page                                      (WorkArena / WebArena, multi-page workflow)
+
+Held out (group "heldout"): written after six rounds of tuning on the tasks
+above and never used to tune Sedna, to see whether its gains carry over.
+
+  catalog  a search box whose results render by script, 10 a page
+           behind a "Next" button; most stocked walnut item             (search + JS pagination)
+  settings switches, a listbox and a time-zone combobox that are not
+           native controls; change four, save                           (custom widgets)
+  booking  a calendar widget two months out, a time slot, and a
+           native confirm() before the booking is sent                  (date picker + JS dialog)
+  help     tickets in a same-origin iframe, each folded in <details>;
+           the refund reference of one ticket                           (iframe + collapsed content)
+
+Live (group "web"): pages of this project's public GitHub repository, read
+only, so answers stay put and no model knows them from training.
+
+  ghrelease  a checksum in the notes of an older release
+  ghpr       which merged pull request fixed a given launch failure
+  ghdocs     an environment variable named in docs/release.md
 """
 
 from __future__ import annotations
@@ -61,6 +80,22 @@ COUNTRIES = [
     "Switzerland", "Turkey", "United Kingdom", "United States",
 ]
 
+MATERIALS = ["Walnut", "Oak", "Maple", "Birch", "Ash", "Pine", "Teak", "Cherry"]
+FURNITURE = ["Side Table", "Shelf", "Stool", "Desk Organizer", "Picture Frame", "Cutting Board", "Bench",
+             "Lamp Base", "Bookend", "Tray"]
+HELP_SUBJECTS = ["Parcel arrived late", "Charged twice", "Wrong size", "Cannot sign in", "Item missing",
+                 "Change delivery address", "Discount code not applied", "Damaged on arrival"]
+LANGUAGES = [("en", "English"), ("de", "Deutsch"), ("es", "Español"), ("fr", "Français"), ("ja", "日本語"),
+             ("pt", "Português")]
+TIMEZONES = ["UTC", "Europe/London", "Europe/Lisbon", "Europe/Madrid", "Europe/Paris", "Europe/Berlin",
+             "Atlantic/Madeira", "Atlantic/Azores", "America/New_York",
+             "America/Chicago", "America/Los_Angeles", "America/Sao_Paulo", "Asia/Tokyo", "Asia/Shanghai",
+             "Asia/Singapore", "Australia/Sydney", "Africa/Lagos"]
+SETTINGS_INITIAL = {"email": True, "push": True, "digest": False, "language": "en", "timezone": "UTC"}
+SETTINGS_EXPECTED = {"email": False, "push": True, "digest": True, "language": "de", "timezone": "Europe/Lisbon"}
+BOOKING_EXPECTED = {"date": "2027-04-13", "time": "14:30", "name": "sam lee"}
+BOOKING_SLOTS = ["09:00", "10:30", "12:00", "14:30", "16:00"]
+
 SIGNUP_EXPECTED = {
     "username": "rivera.m",
     "email": "m.rivera@example.test",
@@ -76,12 +111,13 @@ SIGNUP_EXPECTED = {
 @dataclass
 class TaskSpec:
     name: str
-    path: str
+    path: str  # under the fixture server, or an absolute https:// address (group "web")
     goal: str
     # "answer": compare the agent's ANSWER line with `expected`.
     # "state": compare server state (see `check`).
     kind: str
     expected: Any = None
+    group: str = "core"
 
 
 @dataclass
@@ -98,6 +134,10 @@ class TaskData:
     compare_answer: str = ""
     history: list[dict[str, Any]] = field(default_factory=list)
     returns_expected: dict[str, str] = field(default_factory=dict)
+    catalog: list[dict[str, Any]] = field(default_factory=list)
+    catalog_answer: str = ""
+    tickets: list[dict[str, Any]] = field(default_factory=list)
+    help_answer: str = ""
 
 
 def build_data(seed: int) -> TaskData:
@@ -197,6 +237,34 @@ def build_data(seed: int) -> TaskData:
     d.history = history
     d.returns_expected = {"order": history[17]["number"], "reason": "damaged", "refund": "credit",
                           "comment": "box was crushed"}
+
+    # Held-out tasks draw after every core task, so the core instances stay as they were.
+    # catalog: 320 items; the walnut item with the most stock sits on page 3 or later of the
+    # results (sorted by name) and leads the next walnut item by at least 15 units.
+    catalog = []
+    for i in range(320):
+        mat = rng.choice(MATERIALS)
+        catalog.append({"item": f"CT-{rng.randint(1000, 9999)}{i:03d}",
+                        "name": f"{mat} {rng.choice(FURNITURE)} {rng.choice(['No.', 'Mk ', 'Series '])}{rng.randint(1, 30)}",
+                        "stock": rng.randint(0, 150), "price": round(rng.uniform(12, 480), 2)})
+    walnut = sorted((c for c in catalog if c["name"].startswith("Walnut")), key=lambda c: c["name"])
+    lead = rng.choice(walnut[20:])
+    lead["stock"] = max(c["stock"] for c in walnut) + 15 + rng.randint(0, 20)
+    d.catalog = catalog
+    d.catalog_answer = lead["item"]
+
+    # help: 40 tickets; T-4821 is the one asked about, and several others carry a refund reference too.
+    numbers = rng.sample(range(1000, 9999), 39)
+    numbers = [n for n in numbers if n != 4821][:39]
+    numbers.insert(27, 4821)
+    tickets = []
+    for n in numbers:
+        refund = f"RF-{rng.randint(100000, 999999)}" if (n == 4821 or rng.random() < 0.4) else ""
+        tickets.append({"id": f"T-{n}", "subject": rng.choice(HELP_SUBJECTS),
+                        "status": rng.choice(["Open", "Waiting on you", "Resolved"]), "refund": refund,
+                        "agent": rng.choice(["Ana", "Bo", "Chen", "Dee", "Eli"])})
+    d.tickets = tickets
+    d.help_answer = next(t["refund"] for t in tickets if t["id"] == "T-4821")
     return d
 
 
@@ -240,12 +308,64 @@ def task_specs(d: TaskData) -> dict[str, TaskSpec]:
             "Backpack: reason 'Arrived damaged', refund as store credit, comment 'Box was crushed'. The "
             "return form is linked from this page. Answer with: requested.",
             "state", d.returns_expected),
+        "catalog": TaskSpec(
+            "catalog", "/t/catalog",
+            "Search this store's catalog for walnut items. Which walnut item has the most units in stock? "
+            "Answer with its item number.",
+            "answer", d.catalog_answer, "heldout"),
+        "settings": TaskSpec(
+            "settings", "/t/settings",
+            "On this settings page, turn off email notifications, turn on the weekly digest, set the "
+            "language to Deutsch and the time zone to Europe/Lisbon. Leave everything else as it is and "
+            "save. Answer with: saved.",
+            "state", SETTINGS_EXPECTED, "heldout"),
+        "booking": TaskSpec(
+            "booking", "/t/booking",
+            "Book an appointment for Sam Lee on 13 April 2027 at 14:30 on this page, and make sure the "
+            "booking goes through. Answer with: booked.",
+            "state", BOOKING_EXPECTED, "heldout"),
+        "help": TaskSpec(
+            "help", "/t/help",
+            "This is your support inbox. What refund reference was given on ticket T-4821? Answer with "
+            "the reference.",
+            "answer", d.help_answer, "heldout"),
+        "ghrelease": TaskSpec(
+            "ghrelease", "https://github.com/ashyh123/orbit/releases",
+            "These are the releases of a project. What SHA-256 checksum do the notes of the Sedna v0.3.5 "
+            "release give for its zip file? Answer with the checksum.",
+            "answer", "04a12328785045504789b45b3d6384c9216db371fe19a90be89bdd3f7a033481", "web"),
+        "ghpr": TaskSpec(
+            "ghpr", "https://github.com/ashyh123/orbit/pulls",
+            "These are a project's pull requests. One merged pull request fixed a launch failure caused "
+            "by sweeping leftover clone profile folders before the browser engine had started. Answer "
+            "with that pull request's number.",
+            "answer", "7", "web"),
+        "ghdocs": TaskSpec(
+            "ghdocs", "https://github.com/ashyh123/orbit",
+            "This is a project's repository; its release guide is in the docs folder. According to that "
+            "guide, which environment variable moves the releases folder somewhere else? Answer with the "
+            "variable's name.",
+            "answer", "ORBIT_RELEASES_DIR", "web"),
     }
+
+
+TASK_GROUPS = ("core", "heldout", "web")
+
+
+def select_tasks(specs: dict[str, TaskSpec], wanted: str) -> list[str]:
+    """`--tasks`: names or group names, comma-separated; empty means the core group."""
+    names: list[str] = []
+    for item in [t for t in (wanted or "core").split(",") if t]:
+        if item in TASK_GROUPS:
+            names += [n for n, s in specs.items() if s.group == item]
+        else:
+            names.append(item)
+    return list(dict.fromkeys(names))
 
 
 def normalize_answer(text: str) -> str:
     # Markdown and closing punctuation around the value, in any order: `X`. **X** "X."
-    text = text.strip().strip("`*\"'. ").strip()
+    text = text.strip().strip("`*\"'. ").strip().lstrip("#")
     return re.sub(r"\s+", " ", text).casefold()
 
 
@@ -279,6 +399,15 @@ def check(spec: TaskSpec, answer: str | None, state: dict[str, Any]) -> tuple[bo
             return False, "no return filed"
         got = {k: str(filed.get(k, "")).strip().casefold().rstrip(".") for k in spec.expected}
         diff = {k: (got[k], v) for k, v in spec.expected.items() if got[k] != str(v).casefold()}
+        return (not diff), ("" if not diff else f"wrong fields: {diff}")
+    if spec.name in ("settings", "booking"):
+        saved = state.get("saved")
+        if not saved:
+            return False, f"nothing {'saved' if spec.name == 'settings' else 'booked'} ({len(state.get('attempts', []))} attempts)"
+        got = {k: (str(saved.get(k)).strip().casefold() if isinstance(v, str) else saved.get(k))
+               for k, v in spec.expected.items()}
+        want = {k: (v.casefold() if isinstance(v, str) else v) for k, v in spec.expected.items()}
+        diff = {k: (got[k], want[k]) for k in want if got[k] != want[k]}
         return (not diff), ("" if not diff else f"wrong fields: {diff}")
     if answer is None:
         return False, "no ANSWER line"
@@ -508,6 +637,176 @@ document.getElementById('submit').onclick = async () => {
 </script>""")
 
 
+def catalog_search(d: TaskData, q: str, page: int) -> dict[str, Any]:
+    hits = sorted((c for c in d.catalog if q and q.casefold() in c["name"].casefold()), key=lambda c: c["name"])
+    pages = max(1, -(-len(hits) // 10))
+    page = min(max(page, 1), pages)
+    return {"total": len(hits), "page": page, "pages": pages, "items": hits[(page - 1) * 10: page * 10]}
+
+
+def catalog_page() -> bytes:
+    return _page("Catalog — Woodshop", """
+<h1>Woodshop catalog</h1>
+<form id="s" role="search" onsubmit="go(1); return false">
+  <input id="q" type="search" placeholder="Search the catalog" aria-label="Search the catalog">
+  <button>Search</button>
+</form>
+<p id="count"></p><div id="results"></div>
+<div id="pager" class="hidden"><button type="button" id="prev">‹ Prev</button> <span id="at"></span>
+  <button type="button" id="next">Next ›</button></div>
+<script>
+let page = 1, pages = 1;
+async function go(p) {
+  const q = document.getElementById('q').value;
+  document.getElementById('results').textContent = 'Searching…';
+  const r = await (await fetch('/t/catalog/api?q=' + encodeURIComponent(q) + '&page=' + p)).json();
+  page = r.page; pages = r.pages;
+  setTimeout(() => {
+    document.getElementById('count').textContent = r.total + ' results for “' + q + '”';
+    document.getElementById('results').innerHTML = r.items.map(c =>
+      `<article class="card"><h3>${c.name}</h3><div>Item no. ${c.item}</div><div>$${c.price.toFixed(2)}</div>` +
+      `<div class="stock">${c.stock ? c.stock + ' in stock' : 'Out of stock'}</div></article>`).join('');
+    document.getElementById('at').textContent = 'Page ' + page + ' of ' + pages;
+    document.getElementById('pager').classList.toggle('hidden', pages < 2);
+    document.getElementById('prev').disabled = page <= 1;
+    document.getElementById('next').disabled = page >= pages;
+  }, 300);
+}
+document.getElementById('prev').onclick = () => go(page - 1);
+document.getElementById('next').onclick = () => go(page + 1);
+</script>""")
+
+
+def settings_page(current: dict[str, Any] | None = None) -> bytes:
+    """The page as the user's last good save left it (the defaults before any)."""
+    cur = dict(SETTINGS_INITIAL, **(current or {}))
+    langs = "".join(f"<li role='option' data-v='{v}' aria-selected='{str(v == cur['language']).lower()}'>{html.escape(n)}</li>"
+                    for v, n in LANGUAGES)
+    return _page("Settings", f"""
+<style>
+ .sw {{ display:inline-block; width:36px; height:20px; border-radius:10px; background:#bbb; cursor:pointer; vertical-align:middle; }}
+ .sw[aria-checked=true] {{ background:#2a7; }}
+ .row {{ margin:10px 0; }} [role=listbox] {{ border:1px solid #999; list-style:none; padding:0; margin:0; position:absolute; background:#fff; z-index:10; }}
+ [role=option] {{ padding:4px 10px; cursor:pointer; }} [role=option]:hover {{ background:#def; }}
+</style>
+<h1>Settings</h1>
+<div class="row"><span id="l-email">Email notifications</span> <div class="sw" role="switch" tabindex="0" aria-labelledby="l-email" data-k="email"></div></div>
+<div class="row"><span id="l-push">Push notifications</span> <div class="sw" role="switch" tabindex="0" aria-labelledby="l-push" data-k="push"></div></div>
+<div class="row"><span id="l-digest">Weekly digest</span> <div class="sw" role="switch" tabindex="0" aria-labelledby="l-digest" data-k="digest"></div></div>
+<div class="row" style="position:relative"><span id="l-lang">Language</span>
+  <div id="lang" role="button" tabindex="0" aria-haspopup="listbox" aria-labelledby="l-lang lang" style="display:inline-block;border:1px solid #999;padding:4px 10px;cursor:pointer">{html.escape(dict(LANGUAGES)[cur['language']])} ▾</div>
+  <ul id="langs" role="listbox" aria-labelledby="l-lang" class="hidden">{langs}</ul></div>
+<div class="row" style="position:relative"><span id="l-tz">Time zone</span>
+  <input id="tz" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="tzs" aria-labelledby="l-tz" autocomplete="off" value="{html.escape(cur['timezone'])}">
+  <ul id="tzs" role="listbox" class="hidden"></ul></div>
+<button type="button" id="save">Save changes</button>
+<p id="err" role="alert" style="color:#b00"></p><p id="ok" role="status" style="color:#070"></p>
+<script>
+const state = {json.dumps(cur)}; const zones = {json.dumps(TIMEZONES)};
+const langNames = {json.dumps(dict(LANGUAGES), ensure_ascii=False)};
+document.querySelectorAll('.sw').forEach(sw => {{
+  const k = sw.dataset.k; sw.setAttribute('aria-checked', String(state[k]));
+  const flip = () => {{ state[k] = !state[k]; sw.setAttribute('aria-checked', String(state[k])); }};
+  sw.addEventListener('click', flip);
+  sw.addEventListener('keydown', e => {{ if (e.key === ' ' || e.key === 'Enter') {{ e.preventDefault(); flip(); }} }});
+}});
+const lang = document.getElementById('lang'), langs = document.getElementById('langs');
+lang.addEventListener('click', () => langs.classList.toggle('hidden'));
+langs.querySelectorAll('[role=option]').forEach(o => o.addEventListener('click', () => {{
+  state.language = o.dataset.v; lang.textContent = langNames[o.dataset.v] + ' ▾';
+  langs.querySelectorAll('[role=option]').forEach(x => x.setAttribute('aria-selected', String(x === o)));
+  langs.classList.add('hidden');
+}}));
+const tz = document.getElementById('tz'), tzs = document.getElementById('tzs');
+let tzChosen = state.timezone;
+tz.addEventListener('input', () => {{
+  tzChosen = '';
+  const q = tz.value.toLowerCase();
+  const hits = zones.filter(z => q && z.toLowerCase().includes(q)).slice(0, 6);
+  tzs.innerHTML = hits.map(z => `<li role="option">${{z}}</li>`).join('');
+  tzs.classList.toggle('hidden', !hits.length); tz.setAttribute('aria-expanded', String(!!hits.length));
+  tzs.querySelectorAll('li').forEach(li => li.addEventListener('mousedown', e => {{
+    e.preventDefault(); tz.value = li.textContent; tzChosen = li.textContent; tzs.classList.add('hidden');
+  }}));
+}});
+document.getElementById('save').onclick = async () => {{
+  const typed = zones.find(z => z.toLowerCase() === tz.value.trim().toLowerCase());
+  const timezone = tzChosen || typed || '';
+  const r = await (await fetch('/t/settings/save', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify(Object.assign({{}}, state, {{timezone}}))}})).json();
+  document.getElementById('err').textContent = r.ok ? '' : r.error;
+  document.getElementById('ok').textContent = r.ok ? 'Settings saved.' : '';
+}};
+</script>""")
+
+
+def booking_page() -> bytes:
+    return _page("Book an appointment", f"""
+<style> .cal button {{ width:40px; margin:2px; }} .cal button.sel, .slots button.sel {{ background:#2a7; color:#fff; }} </style>
+<h1>Book an appointment</h1>
+<div class="cal"><button type="button" id="prevm" aria-label="Previous month">‹</button>
+  <strong id="month"></strong><button type="button" id="nextm" aria-label="Next month">›</button><div id="days"></div></div>
+<h2>Times</h2><div class="slots" id="slots"><p>Choose a day first.</p></div>
+<label>Your name <input id="name"></label><br>
+<button type="button" id="book">Book</button>
+<p id="err" role="alert" style="color:#b00"></p><p id="ok" role="status" style="color:#070"></p>
+<script>
+const SLOTS = {json.dumps(BOOKING_SLOTS)};
+let y = 2027, m = 2, day = null, time = null;   // opens on March 2027
+const pad = n => String(n).padStart(2, '0');
+function iso(d) {{ return y + '-' + pad(m + 1) + '-' + pad(d); }}
+function full(dateIso, slot) {{ return (dateIso.endsWith('-13') && slot === '12:00') || (dateIso.endsWith('-14') && slot === '14:30'); }}
+function render() {{
+  document.getElementById('month').textContent = new Date(y, m, 1).toLocaleDateString('en-GB', {{month: 'long', year: 'numeric'}});
+  const n = new Date(y, m + 1, 0).getDate();
+  let h = '';
+  for (let d = 1; d <= n; d++) {{
+    const dt = new Date(y, m, d), wk = dt.getDay() === 0 || dt.getDay() === 6;
+    const label = dt.toLocaleDateString('en-GB', {{weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'}});
+    h += `<button type="button" data-d="${{d}}" aria-label="${{label}}" ${{wk ? 'disabled' : ''}} class="${{day === iso(d) ? 'sel' : ''}}">${{d}}</button>`;
+  }}
+  document.getElementById('days').innerHTML = h;
+  document.querySelectorAll('#days button').forEach(b => b.onclick = () => {{ day = iso(+b.dataset.d); time = null; render(); slots(); }});
+}}
+function slots() {{
+  document.getElementById('slots').innerHTML = SLOTS.map(s =>
+    `<button type="button" data-t="${{s}}" ${{full(day, s) ? 'disabled' : ''}} class="${{time === s ? 'sel' : ''}}">${{s}}${{full(day, s) ? ' (full)' : ''}}</button>`).join(' ');
+  document.querySelectorAll('#slots button').forEach(b => b.onclick = () => {{ time = b.dataset.t; slots(); }});
+}}
+document.getElementById('prevm').onclick = () => {{ if (--m < 0) {{ m = 11; y--; }} render(); }};
+document.getElementById('nextm').onclick = () => {{ if (++m > 11) {{ m = 0; y++; }} render(); }};
+document.getElementById('book').onclick = async () => {{
+  const name = document.getElementById('name').value.trim();
+  const err = !day ? 'Choose a day.' : !time ? 'Choose a time.' : !name ? 'Enter your name.' : '';
+  document.getElementById('err').textContent = err;
+  if (err) return;
+  if (!confirm('Book ' + day + ' at ' + time + ' for ' + name + '?')) return;
+  const r = await (await fetch('/t/booking/submit', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{date: day, time, name}})}})).json();
+  document.getElementById('err').textContent = r.ok ? '' : r.error;
+  document.getElementById('ok').textContent = r.ok ? 'Booked for ' + day + ' at ' + time + '.' : '';
+}};
+render();
+</script>""")
+
+
+def help_page() -> bytes:
+    return _page("Support inbox", """
+<header><h1>Support</h1><nav><a href="#">Inbox</a> · <a href="#">New ticket</a> · <a href="#">Account</a></nav></header>
+<p>Your tickets are listed below. Open a ticket to see the conversation.</p>
+<iframe src="/t/help/frame" title="Your tickets" style="width:100%;height:420px;border:1px solid #ccc"></iframe>""")
+
+
+def help_frame(d: TaskData) -> bytes:
+    items = []
+    for t in d.tickets:
+        refund = (f"<p>We have refunded the charge. Refund reference: <b>{t['refund']}</b>.</p>" if t["refund"]
+                  else "<p>We are looking into this and will reply soon.</p>")
+        items.append(f"<details><summary>{t['id']} · {html.escape(t['subject'])} · {t['status']}</summary>"
+                     f"<p>{t['agent']} (support) wrote:</p>{refund}</details>")
+    return _page("Tickets", "<h2>Your tickets</h2>" + "".join(items))
+
+
 class TaskFixtureServer:
     """Serves every task on one ephemeral port and records what agents did."""
 
@@ -525,12 +824,16 @@ class TaskFixtureServer:
             self._state = {name: {} for name in self.specs}
             self._state["signup"] = {"attempts": [], "accepted": None}
             self._state["returns"] = {"attempts": [], "filed": None}
+            self._state["settings"] = {"attempts": [], "saved": None}
+            self._state["booking"] = {"attempts": [], "saved": None}
 
     def state(self, task: str) -> dict[str, Any]:
         with self._lock:
             return json.loads(json.dumps(self._state[task]))
 
     def url(self, path: str) -> str:
+        if path.startswith("https://"):
+            return path
         assert self._httpd is not None, "server not started"
         return f"http://127.0.0.1:{self._httpd.server_address[1]}{path}"
 
@@ -592,6 +895,22 @@ class TaskFixtureServer:
                     return self._send(history_page(d))
                 if u.path == "/t/returns":
                     return self._send(returns_page())
+                if u.path == "/t/catalog":
+                    return self._send(catalog_page())
+                if u.path == "/t/catalog/api":
+                    try:
+                        page = int(q.get("page", ["1"])[0])
+                    except ValueError:
+                        page = 1
+                    return self._json(catalog_search(d, q.get("q", [""])[0], page))
+                if u.path == "/t/settings":
+                    return self._send(settings_page(server.state("settings").get("saved")))
+                if u.path == "/t/booking":
+                    return self._send(booking_page())
+                if u.path == "/t/help":
+                    return self._send(help_page())
+                if u.path == "/t/help/frame":
+                    return self._send(help_frame(d))
                 if u.path == "/t/news/code":
                     with server._lock:
                         server._state["news"]["code_shown"] = True
@@ -624,6 +943,16 @@ class TaskFixtureServer:
                         if not error and st["filed"] is None:
                             st["filed"] = data
                     return self._json({"ok": not error, "error": error})
+                if u.path in ("/t/settings/save", "/t/booking/submit"):
+                    task = "settings" if "settings" in u.path else "booking"
+                    data = self._body()
+                    error = settings_error(data) if task == "settings" else booking_error(data)
+                    with server._lock:
+                        st = server._state[task]
+                        st["attempts"].append({"data": data, "error": error})
+                        if not error:
+                            st["saved"] = data  # the last good save is what the user ends up with
+                    return self._json({"ok": not error, "error": error})
                 if u.path == "/t/news/consent":
                     choice = str(self._body().get("choice", ""))
                     with server._lock:
@@ -650,6 +979,25 @@ class TaskFixtureServer:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.stop()
+
+
+def settings_error(data: dict[str, Any]) -> str:
+    if data.get("timezone") not in TIMEZONES:
+        return "Choose a time zone from the list."
+    if data.get("language") not in dict(LANGUAGES):
+        return "Choose a language."
+    return ""
+
+
+def booking_error(data: dict[str, Any]) -> str:
+    date, slot = str(data.get("date", "")), str(data.get("time", ""))
+    if slot not in BOOKING_SLOTS or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        return "Choose a day and a time."
+    if (date.endswith("-13") and slot == "12:00") or (date.endswith("-14") and slot == "14:30"):
+        return "That time is full."
+    if not str(data.get("name", "")).strip():
+        return "Enter your name."
+    return ""
 
 
 def signup_error(data: dict[str, str]) -> str:
