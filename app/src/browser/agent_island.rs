@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, rgba, size, Animation, AnimationExt, AnyElement, App, Bounds, Context,
-    FontWeight, MouseButton, Role, SharedString, Subscription, Task, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    Div, FontWeight, MouseButton, Role, SharedString, Stateful, Subscription, Task, WeakEntity,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
 use super::{
@@ -14,23 +14,22 @@ use super::{
     BrowserWindow,
 };
 use crate::{
-    i18n::t,
-    style::is_dark,
-    ui::Labelled,
+    i18n::{is_zh, t},
+    style::{colors, is_dark},
+    ui::{flex_center, status_dot, tooltip, Labelled},
     window_chrome::{
         capture_parent_window, configure_liquid_glass_island, detach_floating_island,
         sync_floating_island, ParentWindowRef,
     },
 };
 
-pub(super) const ISLAND_HEIGHT: f64 = 42.0;
-pub(super) const ISLAND_CORNER_RADIUS: f64 = 21.0;
+pub(super) const ISLAND_HEIGHT: f64 = 36.0;
+pub(super) const ISLAND_CORNER_RADIUS: f64 = ISLAND_HEIGHT / 2.;
 pub(super) const ISLAND_TOP_OFFSET: f64 = 12.0;
 const ISLAND_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const NUDGE_DURATION: Duration = Duration::from_millis(380);
-/// Extra width the island takes when it shows the agent's line, so a short
-/// reason ("Please sign in") reads whole instead of cut to a word.
-const ISLAND_DOING_EXTRA_WIDTH: f64 = 96.0;
+/// Suppress transient labels for calls that finish between glances.
+const ACTIVITY_DELAY: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AgentIslandMode {
@@ -52,38 +51,31 @@ impl AgentIslandMode {
         }
     }
 
-    pub(super) const fn width(self) -> f64 {
-        match self {
-            Self::Working => 268.0,
-            Self::TakenOver => 220.0,
-            Self::NeedsUser => 236.0,
-            Self::Finished => 252.0,
-            Self::Confirming => 340.0,
+    /// Keep Take Over in one place across tool calls. Only an explicit
+    /// handoff needs extra room for a free-form message.
+    fn width_for(self, doing: &str) -> f64 {
+        let (zh, en) = match self {
+            Self::Working => (198., 276.),
+            Self::TakenOver => (162., 216.),
+            Self::NeedsUser if !doing.trim().is_empty() => (268., 322.),
+            Self::NeedsUser => (182., 210.),
+            Self::Finished => (184., 174.),
+            Self::Confirming => (368., 404.),
+        };
+        if is_zh() {
+            zh
+        } else {
+            en
         }
     }
 
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Working => t("Agent 正在控制", "Agent Controlling"),
+            Self::Working => t("Agent 正在控制", "Agent in control"),
             Self::TakenOver => t("已接管", "Taken Over"),
             Self::NeedsUser => t("需要你操作", "Your Turn"),
             Self::Finished => t("已完成", "Done"),
             Self::Confirming => t("需要确认", "Confirm Action"),
-        }
-    }
-
-    /// Whether the agent's own line (what it is doing, or why it needs the
-    /// person) belongs under the title. A manual take-over's line is stale.
-    pub(super) const fn shows_doing(self) -> bool {
-        matches!(self, Self::Working | Self::NeedsUser)
-    }
-
-    /// The island's width, with room for the agent's line when it has one.
-    pub(super) fn width_for(self, doing: &str) -> f64 {
-        if self.shows_doing() && !doing.trim().is_empty() {
-            self.width() + ISLAND_DOING_EXTRA_WIDTH
-        } else {
-            self.width()
         }
     }
 
@@ -94,6 +86,30 @@ impl AgentIslandMode {
             Self::Finished => t("在我的窗口打开", "Open Here"),
             Self::Confirming => t("允许本次", "Allow Once"),
         }
+    }
+}
+
+#[derive(Default)]
+enum ActivityLine {
+    #[default]
+    Hidden,
+    Pending(Instant),
+    Visible,
+}
+
+impl ActivityLine {
+    fn show(&mut self, mode: AgentIslandMode, doing: &str, now: Instant) -> bool {
+        let has_detail = !doing.trim().is_empty();
+        if mode != AgentIslandMode::Working || !has_detail {
+            *self = Self::Hidden;
+            return mode == AgentIslandMode::NeedsUser && has_detail;
+        }
+        match self {
+            Self::Hidden => *self = Self::Pending(now + ACTIVITY_DELAY),
+            Self::Pending(deadline) if now >= *deadline => *self = Self::Visible,
+            _ => {}
+        }
+        matches!(self, Self::Visible)
     }
 }
 
@@ -124,12 +140,13 @@ fn island_mode_for_browser(browser: &BrowserWindow) -> Option<(AgentIslandMode, 
         return None;
     }
     let agent = browser.active_space_agent()?;
-    let mode = if agent.pending_approval.is_some() {
-        AgentIslandMode::Confirming
-    } else {
-        AgentIslandMode::from_state(agent.state, agent.needs_user)
-    };
-    Some((mode, agent.doing().clone()))
+    if let Some(pending) = &agent.pending_approval {
+        return Some((AgentIslandMode::Confirming, pending.summary.clone()));
+    }
+    Some((
+        AgentIslandMode::from_state(agent.state, agent.needs_user),
+        agent.doing().clone(),
+    ))
 }
 
 fn should_configure_glass(configured_dark: Option<bool>, dark: bool) -> bool {
@@ -146,7 +163,7 @@ pub(super) struct AgentIslandWindow {
     /// browser frame that changes none of them moves nothing.
     last_synced: Option<(bool, Option<AgentIslandMode>, f64, [f32; 4])>,
     nudge_until: Option<Instant>,
-    nudge_seq: u64,
+    activity: ActivityLine,
     _observe: Subscription,
     _observe_release: Subscription,
     _poll: Option<Task<()>>,
@@ -179,7 +196,7 @@ impl AgentIslandWindow {
             visible: false,
             last_synced: None,
             nudge_until: None,
-            nudge_seq: 0,
+            activity: ActivityLine::default(),
             _observe: observe,
             _observe_release: observe_release,
             _poll: None,
@@ -215,8 +232,9 @@ impl AgentIslandWindow {
         } else {
             self._poll = None;
             self.nudge_until = None;
+            self.activity = ActivityLine::Hidden;
             if changed {
-                // Render one inert frame so any repeating wave animations stop.
+                // Render one inert frame so any repeating animation stops.
                 cx.notify();
             }
         }
@@ -228,7 +246,6 @@ impl AgentIslandWindow {
             return;
         }
         self.nudge_until = Some(Instant::now() + NUDGE_DURATION);
-        self.nudge_seq = self.nudge_seq.wrapping_add(1);
         cx.notify();
     }
 
@@ -267,6 +284,9 @@ impl AgentIslandWindow {
             });
         }
 
+        if matches!(self.activity, ActivityLine::Pending(deadline) if Instant::now() >= deadline) {
+            cx.notify();
+        }
         if let Some(until) = self.nudge_until {
             if Instant::now() >= until {
                 self.nudge_until = None;
@@ -280,337 +300,171 @@ impl AgentIslandWindow {
         let browser = self.browser.upgrade()?;
         island_mode_for_browser(browser.read(cx))
     }
+}
 
-    fn pending_summary(&self, cx: &gpui::App) -> Option<SharedString> {
-        let browser = self.browser.upgrade()?;
-        let guard = browser.read(cx);
-        guard
-            .active_space_agent()
-            .and_then(|agent| agent.pending_approval.as_ref())
-            .map(|pending| pending.summary.clone())
+fn status_mark(mode: AgentIslandMode, active: bool) -> AnyElement {
+    let color = match mode {
+        AgentIslandMode::Working => colors().accent,
+        AgentIslandMode::TakenOver => colors().text_dim,
+        AgentIslandMode::NeedsUser | AgentIslandMode::Confirming => AGENT_WAIT,
+        AgentIslandMode::Finished => 0x20b27aff,
+    };
+    let dot = status_dot(6., color);
+    if active || mode == AgentIslandMode::Confirming {
+        dot.with_animation(
+            "island-activity",
+            Animation::new(Duration::from_millis(1800))
+                .repeat()
+                .with_easing(gpui::bounce(gpui::ease_in_out))
+                .with_max_fps(super::PULSE_FPS),
+            |dot, delta| dot.opacity(1. - 0.45 * delta),
+        )
+        .into_any_element()
+    } else {
+        dot.into_any_element()
+    }
+}
+
+fn island_button(id: &'static str, label: &'static str, escape: bool) -> Stateful<Div> {
+    let accent = colors().accent;
+    flex_center()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .when(escape, |button| {
+            button.tooltip(tooltip(format!("{label} (Esc)")))
+        })
+        .flex_none()
+        .h(px(28.))
+        .px(px(10.))
+        .rounded_full()
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgba(with_alpha(accent, 0x16))))
+        .active(move |s| s.bg(rgba(with_alpha(accent, 0x28))))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgba(accent))
+        .whitespace_nowrap()
+        .child(label)
+}
+
+impl AgentIslandWindow {
+    fn controls(&self, mode: AgentIslandMode, cx: &mut Context<Self>) -> AnyElement {
+        let browser_window = self.browser_window;
+        if mode == AgentIslandMode::Confirming {
+            let resolve = |allow| {
+                cx.listener(move |_: &mut Self, _: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let _ = browser_window.update(cx, |browser, window, cx| {
+                        browser.agent_resolve_approval(allow, cx);
+                        browser.sync_agent_island(window, cx);
+                    });
+                })
+            };
+            return flex_center()
+                .flex_none()
+                .gap(px(2.))
+                .child(
+                    island_button("agent-island-allow", mode.button_label(), false)
+                        .on_mouse_down(MouseButton::Left, resolve(true)),
+                )
+                .child(
+                    island_button("agent-island-deny", t("拒绝", "Deny"), true)
+                        .text_color(rgba(colors().text))
+                        .on_mouse_down(MouseButton::Left, resolve(false)),
+                )
+                .into_any_element();
+        }
+
+        island_button(
+            "agent-island-action",
+            mode.button_label(),
+            mode == AgentIslandMode::Working,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                let _ = browser_window.update(cx, |browser, _, cx| match mode {
+                    AgentIslandMode::Working => browser.agent_stop(cx),
+                    AgentIslandMode::TakenOver | AgentIslandMode::NeedsUser => {
+                        browser.agent_resume(cx)
+                    }
+                    AgentIslandMode::Finished => browser.agent_page_to_person(cx),
+                    AgentIslandMode::Confirming => unreachable!(),
+                });
+            }),
+        )
+        .into_any_element()
     }
 }
 
 impl gpui::Render for AgentIslandWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div().id("agent-liquid-glass-island");
         if !self.visible {
-            return div().id("agent-liquid-glass-island");
+            return root;
         }
+        let Some((mode, line)) = self.current_mode(cx) else {
+            return root;
+        };
         let dark = is_dark();
         self.ensure_glass_configured(window, dark);
 
-        let (mode, doing) = self
-            .current_mode(cx)
-            .unwrap_or((AgentIslandMode::Working, SharedString::default()));
-        let doing = Some(SharedString::from(doing.trim().to_string()))
-            .filter(|doing| mode.shows_doing() && !doing.is_empty());
-        let nudging = self.is_nudging();
-
-        let text_color = if dark { 0xF8FAFCFF } else { 0x0F172AF0 };
-        let muted_color = if dark { 0xCBD5E1A6 } else { 0x334155A6 };
-        let outer_tint = if dark { 0xFFFFFF18 } else { 0xFFFFFF4D };
-        let outer_border = if nudging {
-            with_alpha(AGENT_AURORA_A, 0xCC)
-        } else if dark {
-            0xFFFFFF4A
-        } else {
-            0xFFFFFFCC
-        };
-        let inner_btn_bg = if dark { 0xFFFFFF24 } else { 0x0F172A14 };
-        let inner_btn_hover = if dark { 0xFFFFFF38 } else { 0x0F172A22 };
-        let inner_btn_border = if dark { 0xFFFFFF38 } else { 0xFFFFFF99 };
-
-        let leading: AnyElement = match mode {
-            AgentIslandMode::Working => div()
-                .flex_none()
-                .size(px(24.))
-                .rounded_full()
-                .bg(rgba(if dark { 0x38BDF82E } else { 0x0EA5E924 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(2.5))
-                .child(wave_bar(
-                    "island-wave-1",
-                    10.0,
-                    if dark { 0x38BDF8FF } else { 0x0284C7FF },
-                    0.0,
-                ))
-                .child(wave_bar(
-                    "island-wave-2",
-                    14.0,
-                    if dark { 0x818CF8FF } else { 0x4F46E5FF },
-                    0.35,
-                ))
-                .child(wave_bar(
-                    "island-wave-3",
-                    8.5,
-                    if dark { 0x67E8F9FF } else { 0x0891B2FF },
-                    0.65,
-                ))
-                .into_any_element(),
-            AgentIslandMode::TakenOver | AgentIslandMode::NeedsUser => div()
-                .flex_none()
-                .size(px(24.))
-                .rounded_full()
-                .bg(rgba(with_alpha(AGENT_WAIT, 0x2E)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().size(px(8.)).rounded_full().bg(rgba(AGENT_WAIT)))
-                .into_any_element(),
-            AgentIslandMode::Finished => div()
-                .flex_none()
-                .size(px(24.))
-                .rounded_full()
-                .bg(rgba(0x34D3992E))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().size(px(8.)).rounded_full().bg(rgba(0x34D399FF)))
-                .into_any_element(),
-            AgentIslandMode::Confirming => div()
-                .flex_none()
-                .size(px(24.))
-                .rounded_full()
-                .bg(rgba(with_alpha(AGENT_WAIT, 0x2E)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .id("island-confirm-pulse")
-                        .size(px(8.))
-                        .rounded_full()
-                        .bg(rgba(AGENT_WAIT))
-                        .with_animation(
-                            "island-confirm-pulse",
-                            Animation::new(Duration::from_millis(1200))
-                                .repeat()
-                                .with_easing(gpui::ease_in_out)
-                                .with_max_fps(super::PULSE_FPS),
-                            |dot, delta| {
-                                let pulse = 1. - (2. * delta - 1.).abs();
-                                dot.opacity(0.45 + 0.55 * pulse)
-                            },
-                        ),
-                )
-                .into_any_element(),
-        };
-
-        let browser_window = self.browser_window;
-        let title: SharedString = if mode == AgentIslandMode::Confirming {
-            self.pending_summary(cx)
-                .filter(|summary| !summary.trim().is_empty())
-                .unwrap_or_else(|| mode.title().into())
+        let detail = self.activity.show(mode, &line, Instant::now());
+        let working = mode == AgentIslandMode::Working && detail;
+        let summary = mode == AgentIslandMode::Confirming && !line.trim().is_empty();
+        let title: SharedString = if working {
+            if is_zh() {
+                format!("Agent {line}").into()
+            } else {
+                format!("Agent · {line}").into()
+            }
+        } else if detail {
+            format!("{} · {line}", mode.title()).into()
+        } else if summary {
+            line.clone()
         } else {
             mode.title().into()
         };
+        let text = div()
+            .id("agent-island-text")
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(rgba(colors().text))
+            .when(detail || summary, |text| text.labelled(title.clone()))
+            .child(title);
 
-        let trailing: AnyElement = if mode == AgentIslandMode::Confirming {
-            let allow_label = t("允许本次", "Allow Once");
-            let deny_label = t("拒绝", "Deny");
-            let allow_bg = if dark { 0xF59E0B38 } else { 0xF59E0B2E };
-            let allow_hover = if dark { 0xF59E0B52 } else { 0xF59E0B44 };
-            let allow_border = if dark { 0xFBBF2466 } else { 0xD9770666 };
-
-            let allow_btn = div()
-                .id("agent-island-allow")
-                .role(Role::Button)
-                .aria_label(allow_label)
-                .flex_none()
-                .h(px(28.))
-                .px(px(10.))
-                .rounded_full()
-                .bg(rgba(allow_bg))
-                .border_1()
-                .border_color(rgba(allow_border))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .hover(move |btn| btn.bg(rgba(allow_hover)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        let _ = browser_window.update(cx, |browser, window, cx| {
-                            browser.agent_resolve_approval(true, cx);
-                            browser.sync_agent_island(window, cx);
-                        });
-                    }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(text_color))
-                        .child(allow_label),
-                );
-
-            let deny_btn = div()
-                .id("agent-island-deny")
-                .role(Role::Button)
-                .aria_label(deny_label)
-                .flex_none()
-                .h(px(28.))
-                .px(px(10.))
-                .rounded_full()
-                .bg(rgba(inner_btn_bg))
-                .border_1()
-                .border_color(rgba(inner_btn_border))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .cursor_pointer()
-                .hover(move |btn| btn.bg(rgba(inner_btn_hover)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        let _ = browser_window.update(cx, |browser, window, cx| {
-                            browser.agent_resolve_approval(false, cx);
-                            browser.sync_agent_island(window, cx);
-                        });
-                    }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(text_color))
-                        .child(deny_label),
-                )
-                .child(div().text_xs().text_color(rgba(muted_color)).child("ESC"));
-
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(allow_btn)
-                .child(deny_btn)
-                .into_any_element()
+        // AppKit supplies the blur, edge highlights and the window shadow.
+        let (wash, divider) = if dark {
+            (0x12131678, 0xffffff35)
         } else {
-            let button_label = mode.button_label();
-
-            div()
-                .id("agent-island-action")
-                .role(Role::Button)
-                .aria_label(button_label)
-                .flex_none()
-                .h(px(30.))
-                .px(px(12.))
-                .rounded_full()
-                .bg(rgba(inner_btn_bg))
-                .border_1()
-                .border_color(rgba(inner_btn_border))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .cursor_pointer()
-                .hover(move |btn| btn.bg(rgba(inner_btn_hover)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        let _ = browser_window.update(cx, |browser, _, cx| match mode {
-                            AgentIslandMode::Working => browser.agent_stop(cx),
-                            AgentIslandMode::TakenOver | AgentIslandMode::NeedsUser => {
-                                browser.agent_resume(cx)
-                            }
-                            AgentIslandMode::Finished => browser.agent_page_to_person(cx),
-                            AgentIslandMode::Confirming => browser.agent_resolve_approval(true, cx),
-                        });
-                    }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(text_color))
-                        .child(button_label),
-                )
-                .when(mode == AgentIslandMode::Working, |btn| {
-                    btn.child(div().text_xs().text_color(rgba(muted_color)).child("ESC"))
-                })
-                .into_any_element()
+            (0xffffff52, 0x15182126)
         };
-
-        div()
-            .id("agent-liquid-glass-island")
-            .w_full()
-            .h(px(ISLAND_HEIGHT as f32))
+        root.size_full()
             .rounded_full()
-            .bg(rgba(outer_tint))
+            .bg(rgba(wash))
             .border_1()
-            .border_color(rgba(outer_border))
-            .pl(px(9.))
-            .pr(px(6.))
-            .py(px(6.))
+            .border_color(rgba(if self.is_nudging() { AGENT_AURORA_A } else { 0 }))
+            .pl(px(13.))
+            .pr(px(3.))
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(8.))
+            .child(status_mark(mode, working))
+            .child(text.ml(px(8.)))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(leading)
-                    .child(
-                        div()
-                            .id("agent-island-text")
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(if doing.is_some() { 12. } else { 13. }))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgba(text_color))
-                                    .child(title),
-                            )
-                            .when_some(doing, |text, doing| {
-                                text.labelled(doing.clone()).child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .line_height(px(13.))
-                                        .text_color(rgba(muted_color))
-                                        .child(doing),
-                                )
-                            }),
-                    ),
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(12.))
+                    .mr(px(3.))
+                    .bg(rgba(divider)),
             )
-            .child(trailing)
+            .child(self.controls(mode, cx))
     }
-}
-
-fn wave_bar(id: &'static str, max_height: f32, color: u32, phase_offset: f32) -> AnyElement {
-    div()
-        .id(id)
-        .w(px(2.))
-        .h(px(max_height))
-        .rounded_full()
-        .bg(rgba(color))
-        .with_animation(
-            id,
-            Animation::new(Duration::from_millis(1150))
-                .repeat()
-                .with_easing(gpui::ease_in_out)
-                .with_max_fps(super::MOTION_FPS),
-            move |bar, delta| {
-                let shifted = (delta + phase_offset).fract();
-                let pulse = 1. - (2. * shifted - 1.).abs();
-                bar.h(px(4.0 + (max_height - 4.0) * pulse))
-                    .opacity(0.68 + 0.32 * pulse)
-            },
-        )
-        .into_any_element()
 }
 
 impl BrowserWindow {
@@ -651,7 +505,7 @@ impl BrowserWindow {
                             island_window,
                             &parent_ref,
                             area,
-                            AgentIslandMode::Working.width(),
+                            AgentIslandMode::Working.width_for(""),
                             ISLAND_HEIGHT,
                             ISLAND_TOP_OFFSET,
                             false,
@@ -780,7 +634,7 @@ mod tests {
     use crate::i18n::{with_language, UiLanguage};
 
     #[test]
-    fn island_mode_maps_states_and_compact_widths() {
+    fn island_mode_maps_states() {
         assert_eq!(
             AgentIslandMode::from_state(AgentState::Working, false),
             AgentIslandMode::Working
@@ -797,8 +651,6 @@ mod tests {
             AgentIslandMode::from_state(AgentState::Finished, false),
             AgentIslandMode::Finished
         );
-        assert_eq!(AgentIslandMode::Working.width(), 268.0);
-        assert!(AgentIslandMode::TakenOver.width() < AgentIslandMode::Working.width());
     }
 
     #[test]
@@ -810,7 +662,7 @@ mod tests {
             assert_eq!(AgentIslandMode::TakenOver.button_label(), "交回 Agent");
         });
         with_language(UiLanguage::En, || {
-            assert_eq!(AgentIslandMode::Working.title(), "Agent Controlling");
+            assert_eq!(AgentIslandMode::Working.title(), "Agent in control");
             assert_eq!(AgentIslandMode::Working.button_label(), "Take Over");
             assert_eq!(AgentIslandMode::TakenOver.title(), "Taken Over");
             assert_eq!(AgentIslandMode::TakenOver.button_label(), "Resume Agent");
@@ -828,9 +680,34 @@ mod tests {
     }
 
     #[test]
-    fn confirming_is_the_widest_island() {
-        assert_eq!(AgentIslandMode::Confirming.width(), 340.0);
-        assert!(!AgentIslandMode::Confirming.shows_doing());
+    fn take_over_stays_put_across_calls_and_handoffs_have_room_for_a_reason() {
+        use AgentIslandMode::*;
+        for lang in [UiLanguage::ZhCn, UiLanguage::En] {
+            with_language(lang, || {
+                let width = Working.width_for("");
+                assert_eq!(width, Working.width_for("Reading the page"));
+                assert!(TakenOver.width_for("") < width);
+                let handoff = NeedsUser.width_for("Please sign in");
+                assert!(handoff > NeedsUser.width_for("  "));
+                assert!(Confirming.width_for("") > handoff);
+            });
+        }
+    }
+
+    #[test]
+    fn activity_waits_out_fast_calls_but_handoff_reasons_show_immediately() {
+        use AgentIslandMode::*;
+        let mut line = ActivityLine::default();
+        let start = Instant::now();
+        let later = start + ACTIVITY_DELAY;
+        assert!(!line.show(Working, "Reading", start));
+        assert!(!line.show(Working, "", start));
+        assert!(!line.show(Working, "Opening", later));
+        assert!(line.show(Working, "Opening", later + ACTIVITY_DELAY));
+        assert!(!line.show(TakenOver, "Opening", later + ACTIVITY_DELAY));
+        assert!(line.show(NeedsUser, "Please sign in", later + ACTIVITY_DELAY));
+        assert!(!line.show(NeedsUser, "  ", later + ACTIVITY_DELAY));
+        assert!(!line.show(Confirming, "Click Submit", later + ACTIVITY_DELAY));
     }
 
     #[test]

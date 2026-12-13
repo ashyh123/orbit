@@ -228,7 +228,7 @@ pub fn start(
             cx.global_mut::<Agents>()
                 .in_flight
                 .remove(&(connection, request.id));
-            says(connection, "Idle", cx);
+            says(connection, "", cx);
             note_call(connection, cx);
             let outcome = outcome.map(|value| tell_woken(connection, value, cx));
             let audit_rec = super::audit::prepare(
@@ -653,56 +653,58 @@ fn refuse_if_stopped_or_closed(
 }
 
 fn tool_label(method: &str) -> Option<&'static str> {
+    use crate::i18n::t;
+
     Some(match method {
-        "open" | "navigate" => "Opening a page",
-        "tabs" => "Looking at its tabs",
-        "close_tab" => "Closing a tab",
-        "snapshot" | "read" => "Reading the page",
-        "click" => "Clicking",
-        "type" => "Typing",
-        "press" => "Pressing a key",
-        "scroll" => "Scrolling",
-        "select" => "Choosing an option",
-        "hover" => "Pointing",
-        "wait" => "Waiting for the page",
-        "screenshot" => "Taking a picture of the page",
-        "batch" => "Running steps",
-        "eval" => "Running JavaScript",
-        "fetch" => "Fetching a URL",
-        "console" => "Reading console logs",
-        "network" => "Reading network logs",
-        "dialog" => "Handling a dialog",
-        "switch_space" => "Changing space",
-        "take_over" => "Taking over window",
-        "paste" => "Pasting text",
-        "upload" => "Uploading files",
-        "downloads" => "Managing downloads",
-        "wait_for_download" => "Waiting for a download",
-        "mouse" => "Moving the mouse",
-        "drag_and_drop" => "Dragging and dropping",
-        "hand_off" => "Handing off to you",
-        "wait_for_control" => "Waiting for you",
-        "cdp" => "Running CDP command",
-        "cookies" => "Managing cookies",
-        "pdf" => "Saving PDF",
-        "set_audio_muted" => "Toggling tab audio",
-        "task" => "Managing tasks",
-        "release" => "Releasing workspace",
-        "space" => "Managing spaces",
-        "split" => "Managing split view",
-        "pins" => "Managing pins",
-        "history" => "Browsing history",
-        "extensions" => "Managing extensions",
+        "open" | "navigate" => t("正在打开页面", "Opening a page"),
+        "tabs" => t("正在查看标签页", "Checking tabs"),
+        "close_tab" => t("正在关闭标签页", "Closing a tab"),
+        "snapshot" | "read" => t("正在读取页面", "Reading the page"),
+        "click" => t("正在点击", "Clicking"),
+        "type" => t("正在输入", "Typing"),
+        "press" => t("正在按键", "Pressing a key"),
+        "scroll" => t("正在滚动", "Scrolling"),
+        "select" => t("正在选择选项", "Choosing an option"),
+        "hover" => t("正在指向元素", "Pointing"),
+        "wait" => t("正在等待页面", "Waiting for the page"),
+        "screenshot" => t("正在截取页面", "Taking a screenshot"),
+        "batch" => t("正在执行步骤", "Running steps"),
+        "eval" => t("正在运行脚本", "Running JavaScript"),
+        "fetch" => t("正在获取网页", "Fetching a URL"),
+        "console" => t("正在查看控制台", "Reading console"),
+        "network" => t("正在查看网络", "Reading network log"),
+        "dialog" => t("正在处理对话框", "Handling a dialog"),
+        "switch_space" => t("正在切换空间", "Changing space"),
+        "take_over" => t("正在接管窗口", "Taking over window"),
+        "paste" => t("正在粘贴", "Pasting text"),
+        "upload" => t("正在上传文件", "Uploading files"),
+        "downloads" => t("正在管理下载", "Managing downloads"),
+        "wait_for_download" => t("正在等待下载", "Awaiting download"),
+        "mouse" => t("正在移动鼠标", "Moving the mouse"),
+        "drag_and_drop" => t("正在拖放", "Dragging an item"),
+        "hand_off" => t("正在交给你操作", "Handing over"),
+        "wait_for_control" => t("正在等待你操作", "Waiting for you"),
+        "cdp" => t("正在执行 CDP", "Running CDP"),
+        "cookies" => t("正在管理 Cookie", "Managing cookies"),
+        "pdf" => t("正在保存 PDF", "Saving PDF"),
+        "set_audio_muted" => t("正在切换静音", "Toggling tab audio"),
+        "task" => t("正在管理任务", "Managing tasks"),
+        "release" => t("正在释放工作区", "Releasing workspace"),
+        "space" => t("正在管理空间", "Managing spaces"),
+        "split" => t("正在调整分屏", "Managing split view"),
+        "pins" => t("正在管理置顶", "Managing pins"),
+        "history" => t("正在查看历史", "Browsing history"),
+        "extensions" => t("正在管理扩展", "Managing extensions"),
         _ => return None,
     })
 }
 
-/// What the strip says while a tool runs.
+/// The activity shown in the control pill during a longer call.
 fn doing(method: &str) -> &'static str {
     tool_label(method).unwrap_or("Working")
 }
 
-/// Says in the strip of an agent's workspace what the agent is doing.
+/// Clear the activity with an empty string to restore the control status.
 fn says(connection: u64, doing: impl Into<gpui::SharedString>, cx: &mut App) {
     let Some(agent) = cx.global::<Agents>().agents.get(&connection) else {
         return;
@@ -8538,7 +8540,12 @@ mod tests {
     #[test]
     fn take_over_is_registered_and_validates_params() {
         assert!(does("take_over"));
-        assert_eq!(doing("take_over"), "Taking over window");
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(doing("take_over"), "Taking over window");
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            assert_eq!(doing("take_over"), "正在接管窗口");
+        });
 
         assert_eq!(
             parse_take_over_params(&json!({})).unwrap_err().code,
