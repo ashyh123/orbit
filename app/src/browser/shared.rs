@@ -342,6 +342,7 @@ impl BrowserWindow {
             self.ephemeral_space_preview_jpegs.remove(&space_id);
             self.preview_captured_at.remove(&space_id);
             self.space_adblock.remove(&space_id);
+            self.ntp.remove_space(space_id);
         }
         if !stale_previews.is_empty() {
             cx.defer(move |cx| {

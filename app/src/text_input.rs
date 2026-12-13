@@ -100,6 +100,12 @@ pub fn bind_keys(cx: &mut App) {
 /// The text changed, by typing, pasting, or IME.
 pub struct Changed;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UndoSnapshot {
+    content: SharedString,
+    selected_range: Range<usize>,
+}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -107,6 +113,7 @@ pub struct TextInput {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
+    composition_undo: Option<UndoSnapshot>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     /// Horizontal scroll offset in pixels so long text keeps the caret in view.
@@ -247,6 +254,53 @@ fn apply_redo(
     true
 }
 
+fn capture_composition_undo(
+    composition_undo: &mut Option<UndoSnapshot>,
+    marked_range: Option<&Range<usize>>,
+    content: &SharedString,
+    selected_range: &Range<usize>,
+) {
+    if marked_range.is_none() && composition_undo.is_none() {
+        *composition_undo = Some(UndoSnapshot {
+            content: content.clone(),
+            selected_range: selected_range.clone(),
+        });
+    }
+}
+
+fn commit_composition_undo(
+    composition_undo: &mut Option<UndoSnapshot>,
+    undo_stack: &mut Vec<(String, Range<usize>)>,
+    redo_stack: &mut Vec<(String, Range<usize>)>,
+    content: &str,
+) {
+    if let Some(base) = composition_undo.take() {
+        if content != base.content.as_ref() {
+            push_undo_snapshot(undo_stack, redo_stack, &base.content, &base.selected_range);
+        }
+    }
+}
+
+fn finalize_composition_undo(
+    composition_undo: &mut Option<UndoSnapshot>,
+    undo_stack: &mut Vec<(String, Range<usize>)>,
+    redo_stack: &mut Vec<(String, Range<usize>)>,
+    next_content: &str,
+    fallback_content: &str,
+    fallback_selected_range: &Range<usize>,
+) {
+    if composition_undo.is_some() {
+        commit_composition_undo(composition_undo, undo_stack, redo_stack, next_content);
+    } else if next_content != fallback_content {
+        push_undo_snapshot(
+            undo_stack,
+            redo_stack,
+            fallback_content,
+            fallback_selected_range,
+        );
+    }
+}
+
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
@@ -256,6 +310,7 @@ impl TextInput {
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
+            composition_undo: None,
             last_layout: None,
             last_bounds: None,
             scroll_offset_x: px(0.),
@@ -340,6 +395,7 @@ impl TextInput {
     ) {
         self.content = text.into();
         self.marked_range = None;
+        self.composition_undo = None;
         self.completion = None;
         self.selection_reversed = false;
         self.scroll_offset_x = px(0.);
@@ -382,6 +438,7 @@ impl TextInput {
         );
         self.content = format!("{}{completion}", self.content).into();
         self.marked_range = None;
+        self.composition_undo = None;
         self.selection_reversed = false;
         self.scroll_offset_x = px(0.);
         self.selected_range = self.content.len()..self.content.len();
@@ -551,6 +608,7 @@ impl TextInput {
         ) {
             self.selection_reversed = false;
             self.marked_range = None;
+            self.composition_undo = None;
             self.completion = None;
             cx.emit(Changed);
             cx.notify();
@@ -566,6 +624,7 @@ impl TextInput {
         ) {
             self.selection_reversed = false;
             self.marked_range = None;
+            self.composition_undo = None;
             self.completion = None;
             cx.emit(Changed);
             cx.notify();
@@ -749,6 +808,12 @@ impl EntityInputHandler for TextInput {
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         // What was being composed is kept as typed: the text is now settled.
         if self.marked_range.take().is_some() {
+            commit_composition_undo(
+                &mut self.composition_undo,
+                &mut self.undo_stack,
+                &mut self.redo_stack,
+                &self.content,
+            );
             cx.emit(Changed);
             cx.notify();
         }
@@ -769,14 +834,14 @@ impl EntityInputHandler for TextInput {
 
         let next_content =
             self.content[0..range.start].to_owned() + new_text + &self.content[range.end..];
-        if next_content != self.content.as_ref() {
-            push_undo_snapshot(
-                &mut self.undo_stack,
-                &mut self.redo_stack,
-                &self.content,
-                &self.selected_range,
-            );
-        }
+        finalize_composition_undo(
+            &mut self.composition_undo,
+            &mut self.undo_stack,
+            &mut self.redo_stack,
+            &next_content,
+            &self.content,
+            &self.selected_range,
+        );
         self.content = next_content.into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
@@ -794,6 +859,12 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        capture_composition_undo(
+            &mut self.composition_undo,
+            self.marked_range.as_ref(),
+            &self.content,
+            &self.selected_range,
+        );
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -805,6 +876,14 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.marked_range =
             (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+        if new_text.is_empty() {
+            commit_composition_undo(
+                &mut self.composition_undo,
+                &mut self.undo_stack,
+                &mut self.redo_stack,
+                &self.content,
+            );
+        }
         self.completion = None;
         self.selection_reversed = false;
         self.selected_range = new_selected_range_utf16
@@ -1380,5 +1459,181 @@ mod tests {
             undo_stack.last().unwrap().0,
             format!("v{}", UNDO_STACK_CAP + 9)
         );
+    }
+
+    #[derive(Default)]
+    struct ImeHarness {
+        content: SharedString,
+        selected_range: Range<usize>,
+        marked_range: Option<Range<usize>>,
+        composition_undo: Option<UndoSnapshot>,
+        undo_stack: Vec<(String, Range<usize>)>,
+        redo_stack: Vec<(String, Range<usize>)>,
+    }
+
+    impl ImeHarness {
+        fn new(text: &str, selected_range: Range<usize>) -> Self {
+            Self {
+                content: SharedString::from(text.to_owned()),
+                selected_range,
+                ..Self::default()
+            }
+        }
+
+        fn replace_and_mark(&mut self, new_text: &str) {
+            capture_composition_undo(
+                &mut self.composition_undo,
+                self.marked_range.as_ref(),
+                &self.content,
+                &self.selected_range,
+            );
+            let range = self
+                .marked_range
+                .clone()
+                .unwrap_or_else(|| self.selected_range.clone());
+            self.content =
+                (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
+                    .into();
+            self.marked_range =
+                (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+            if new_text.is_empty() {
+                commit_composition_undo(
+                    &mut self.composition_undo,
+                    &mut self.undo_stack,
+                    &mut self.redo_stack,
+                    &self.content,
+                );
+            }
+            self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        }
+
+        fn replace_text(&mut self, new_text: &str) {
+            let range = self
+                .marked_range
+                .clone()
+                .unwrap_or_else(|| self.selected_range.clone());
+            let next_content =
+                self.content[0..range.start].to_owned() + new_text + &self.content[range.end..];
+            finalize_composition_undo(
+                &mut self.composition_undo,
+                &mut self.undo_stack,
+                &mut self.redo_stack,
+                &next_content,
+                &self.content,
+                &self.selected_range,
+            );
+            self.content = next_content.into();
+            self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+            self.marked_range = None;
+        }
+
+        fn unmark(&mut self) {
+            if self.marked_range.take().is_some() {
+                commit_composition_undo(
+                    &mut self.composition_undo,
+                    &mut self.undo_stack,
+                    &mut self.redo_stack,
+                    &self.content,
+                );
+            }
+        }
+
+        fn undo(&mut self) -> bool {
+            let ok = apply_undo(
+                &mut self.undo_stack,
+                &mut self.redo_stack,
+                &mut self.content,
+                &mut self.selected_range,
+            );
+            if ok {
+                self.marked_range = None;
+                self.composition_undo = None;
+            }
+            ok
+        }
+
+        fn redo(&mut self) -> bool {
+            let ok = apply_redo(
+                &mut self.undo_stack,
+                &mut self.redo_stack,
+                &mut self.content,
+                &mut self.selected_range,
+            );
+            if ok {
+                self.marked_range = None;
+                self.composition_undo = None;
+            }
+            ok
+        }
+    }
+
+    #[test]
+    fn ime_pinyin_commit_undoes_to_pre_composition_text() {
+        let mut h = ImeHarness::new("a", 1..1);
+        h.replace_and_mark("n");
+        assert!(h.undo_stack.is_empty());
+        h.replace_and_mark("ni");
+        assert!(h.undo_stack.is_empty());
+        h.replace_text("你");
+        assert_eq!(h.content.as_ref(), "a你");
+        assert_eq!(h.undo_stack.len(), 1);
+        assert!(h.composition_undo.is_none());
+
+        assert!(h.undo());
+        assert_eq!(h.content.as_ref(), "a");
+        assert_eq!(h.selected_range, 1..1);
+
+        assert!(h.redo());
+        assert_eq!(h.content.as_ref(), "a你");
+        assert_eq!(h.selected_range, 4..4);
+    }
+
+    #[test]
+    fn ime_unmark_text_commit_undoes_and_redoes_cleanly() {
+        let mut h = ImeHarness::new("a", 1..1);
+        h.replace_and_mark("你");
+        assert!(h.undo_stack.is_empty());
+        h.unmark();
+        assert_eq!(h.content.as_ref(), "a你");
+        assert_eq!(h.undo_stack.len(), 1);
+        assert!(h.composition_undo.is_none());
+
+        assert!(h.undo());
+        assert_eq!(h.content.as_ref(), "a");
+        assert!(h.redo());
+        assert_eq!(h.content.as_ref(), "a你");
+    }
+
+    #[test]
+    fn ime_cancelled_composition_adds_no_extra_undo_step() {
+        let mut h = ImeHarness::new("", 0..0);
+        h.replace_text("a");
+        assert_eq!(h.content.as_ref(), "a");
+        assert_eq!(h.undo_stack.len(), 1);
+
+        h.replace_and_mark("n");
+        h.replace_and_mark("ni");
+        h.replace_and_mark("");
+        assert_eq!(h.content.as_ref(), "a");
+        assert!(h.marked_range.is_none());
+        assert!(h.composition_undo.is_none());
+        assert_eq!(h.undo_stack.len(), 1);
+
+        assert!(h.undo());
+        assert_eq!(h.content.as_ref(), "");
+    }
+
+    #[test]
+    fn ime_selection_replacement_restores_original_text_and_selection() {
+        let mut h = ImeHarness::new("hello world", 6..11);
+        h.replace_and_mark("shi");
+        assert!(h.undo_stack.is_empty());
+        h.replace_text("世界");
+        assert_eq!(h.content.as_ref(), "hello 世界");
+        assert_eq!(h.undo_stack.len(), 1);
+
+        assert!(h.undo());
+        assert_eq!(h.content.as_ref(), "hello world");
+        assert_eq!(h.selected_range, 6..11);
     }
 }

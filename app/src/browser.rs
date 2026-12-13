@@ -2065,8 +2065,11 @@ impl BrowserWindow {
             if let Some(tab) = self.tab_mut(id) {
                 tab.last_used = crate::session::unix_now();
             }
-            self.ensure_ntp_search_input_for(id, cx);
-            self.ntp.ensure_draft(id, cx).search_focus.clone()
+            self.ensure_ntp_search_input_for(ntp::NtpDraftKey::Tab(id), cx);
+            self.ntp
+                .ensure_draft(ntp::NtpDraftKey::Tab(id), cx)
+                .search_focus
+                .clone()
         } else {
             let Some(webview) = self.load_tab(id, self.spaces_overview, window, cx) else {
                 return;
@@ -2800,6 +2803,7 @@ impl BrowserWindow {
     /// Closes the unpinned tabs of this space, all but the one showing.
     fn clear_unpinned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space = self.spaces[self.current].id;
+        let origin_active = self.active;
         let mut candidate_ids = Vec::new();
         let mut pages = Vec::new();
         for tab in &self.spaces[self.current].tabs {
@@ -2818,13 +2822,19 @@ impl BrowserWindow {
         }
         match self.ask_batch_pages_to_leave(pages, window, cx) {
             leaving::BatchLeave::Immediate => {
-                self.clear_unpinned_now(space, &candidate_ids, cx);
+                self.clear_unpinned_now(space, &candidate_ids, origin_active, window, cx);
             }
             leaving::BatchLeave::Wait(rx) => {
                 cx.spawn_in(window, async move |this, cx| {
                     if rx.await == Ok(true) {
-                        this.update_in(cx, |this, _, cx| {
-                            this.clear_unpinned_now(space, &candidate_ids, cx);
+                        this.update_in(cx, |this, window, cx| {
+                            this.clear_unpinned_now(
+                                space,
+                                &candidate_ids,
+                                origin_active,
+                                window,
+                                cx,
+                            );
                         })
                         .ok();
                     }
@@ -2835,21 +2845,40 @@ impl BrowserWindow {
         }
     }
 
-    fn clear_unpinned_now(&mut self, space: u64, candidate_ids: &[u64], cx: &mut Context<Self>) {
+    fn clear_unpinned_now(
+        &mut self,
+        space: u64,
+        candidate_ids: &[u64],
+        origin_active: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(space_idx) = self.spaces.iter().position(|s| s.id == space) else {
             return;
         };
         let mut cleared = 0;
         let mut index = 0;
+        let mut removed_active = false;
         let mut undo = Vec::new();
         while index < self.spaces[space_idx].tabs.len() {
             let (pinned, id) = {
                 let tab = &self.spaces[space_idx].tabs[index];
                 (tab.pinned, tab.id)
             };
-            if pinned || self.shows_tab(id) || !candidate_ids.contains(&id) {
+            if pinned || !candidate_ids.contains(&id) {
                 index += 1;
                 continue;
+            }
+            if self.active == Some(id) {
+                removed_active = true;
+                self.active = None;
+            }
+            if self.links.splits.has_tab(id) {
+                self.remove_from_split(id, Some(window), cx);
+            }
+            self.recent.retain(|&r| r != id);
+            if self.spaces[space_idx].last_active == Some(id) {
+                self.spaces[space_idx].last_active = None;
             }
             let tab = self.spaces[space_idx].tabs.remove(index);
             let url = tab.url(cx);
@@ -2870,6 +2899,17 @@ impl BrowserWindow {
             cleared += 1;
         }
         self.remember_closed(UndoBatchKind::ClearUnpinned, undo, cx);
+        if removed_active && self.spaces.get(self.current).map(|s| s.id) == Some(space) {
+            let remaining_ids: Vec<u64> = self.spaces[space_idx]
+                .favorites
+                .iter()
+                .chain(&self.spaces[space_idx].tabs)
+                .map(|tab| tab.id)
+                .collect();
+            if let Some(target) = resolve_clear_unpinned_focus(origin_active, &remaining_ids) {
+                self.activate(target, window, cx);
+            }
+        }
         if cleared > 0 {
             self.show_toast(
                 tf(
@@ -3160,9 +3200,30 @@ impl BrowserWindow {
         cx.notify();
     }
 
+    /// Returns live (non-crashed) webviews for a space's favorites and tabs.
+    fn space_live_pages(&self, index: usize) -> Vec<(u64, Entity<Webview>)> {
+        self.spaces[index]
+            .favorites
+            .iter()
+            .chain(&self.spaces[index].tabs)
+            .filter(|tab| tab.crashed.is_none())
+            .filter_map(|tab| Some((tab.id, tab.webview.clone()?)))
+            .collect()
+    }
+
     /// Deletes a space and its tabs, which can be reopened like any closed
     /// tab. Deleting the space showing moves to its neighbor first.
     fn delete_space(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_space_after_asking(id, HashSet::new(), window, cx);
+    }
+
+    fn delete_space_after_asking(
+        &mut self,
+        id: u64,
+        approved: HashSet<(u64, gpui::EntityId)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(index) = self.spaces.iter().position(|space| space.id == id) else {
             return;
         };
@@ -3173,14 +3234,26 @@ impl BrowserWindow {
         if self.spaces.iter().filter(|s| s.should_persist()).count() <= 1 {
             return;
         }
-        let pages: Vec<(u64, Entity<Webview>)> = self.spaces[index]
-            .favorites
+        let pages = self.space_live_pages(index);
+        let keys: Vec<(u64, gpui::EntityId)> = pages
             .iter()
-            .chain(&self.spaces[index].tabs)
-            .filter(|tab| tab.crashed.is_none())
-            .filter_map(|tab| Some((tab.id, tab.webview.clone()?)))
+            .map(|(tab_id, webview)| (*tab_id, webview.entity_id()))
             .collect();
-        match self.ask_batch_pages_to_leave(pages, window, cx) {
+        let needed: HashSet<(u64, gpui::EntityId)> =
+            unapproved_page_keys(&keys, &approved).into_iter().collect();
+        let unapproved: Vec<(u64, Entity<Webview>)> = pages
+            .into_iter()
+            .filter(|(tab_id, webview)| needed.contains(&(*tab_id, webview.entity_id())))
+            .collect();
+        if unapproved.is_empty() {
+            self.delete_space_now(id, window, cx);
+            return;
+        }
+        let mut next_approved = approved;
+        for (tab_id, webview) in &unapproved {
+            next_approved.insert((*tab_id, webview.entity_id()));
+        }
+        match self.ask_batch_pages_to_leave(unapproved, window, cx) {
             leaving::BatchLeave::Immediate => {
                 self.delete_space_now(id, window, cx);
             }
@@ -3188,7 +3261,7 @@ impl BrowserWindow {
                 cx.spawn_in(window, async move |this, cx| {
                     if rx.await == Ok(true) {
                         this.update_in(cx, |this, window, cx| {
-                            this.delete_space_now(id, window, cx);
+                            this.delete_space_after_asking(id, next_approved, window, cx);
                         })
                         .ok();
                     }
@@ -3223,6 +3296,7 @@ impl BrowserWindow {
         let mut removed = self.spaces.remove(index);
         self.remove_space_preview(removed.id, cx);
         self.space_adblock.remove(&removed.id);
+        self.ntp.remove_space(removed.id);
         if self.current > index {
             self.current -= 1;
         }
@@ -7720,6 +7794,62 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn unapproved_page_keys_filters_only_already_approved_pairs() {
+        let mut approved = HashSet::new();
+        approved.insert((1, 100));
+        approved.insert((2, 200));
+
+        // All approved -> empty.
+        assert!(unapproved_page_keys(&[(1, 100), (2, 200)], &approved).is_empty());
+
+        // Newly moved tab (regular/pinned/favorite) is included.
+        assert_eq!(
+            unapproved_page_keys(&[(1, 100), (2, 200), (3, 300)], &approved),
+            vec![(3, 300)]
+        );
+
+        // Replaced webview entity on same tab_id is re-asked.
+        assert_eq!(
+            unapproved_page_keys(&[(1, 100), (2, 201), (3, 300)], &approved),
+            vec![(2, 201), (3, 300)]
+        );
+    }
+
+    #[test]
+    fn resolve_clear_unpinned_focus_restores_origin_or_falls_back() {
+        // Prompt-activated A is removed; focus returns to original active B.
+        assert_eq!(resolve_clear_unpinned_focus(Some(2), &[1, 2, 3]), Some(2));
+
+        // Multiple prompted tabs removed; original active B still wins.
+        assert_eq!(resolve_clear_unpinned_focus(Some(5), &[5]), Some(5));
+
+        // Missing origin_active falls back to first remaining tab/favorite.
+        assert_eq!(resolve_clear_unpinned_focus(Some(9), &[10, 11]), Some(10));
+        assert_eq!(resolve_clear_unpinned_focus(None, &[10, 11]), Some(10));
+        assert_eq!(resolve_clear_unpinned_focus(None, &[]), None);
+    }
+}
+
+fn unapproved_page_keys<K: std::marker::Copy + Eq + std::hash::Hash>(
+    pages: &[(u64, K)],
+    approved: &HashSet<(u64, K)>,
+) -> Vec<(u64, K)> {
+    pages
+        .iter()
+        .copied()
+        .filter(|key| !approved.contains(key))
+        .collect()
+}
+
+fn resolve_clear_unpinned_focus(origin_active: Option<u64>, remaining_ids: &[u64]) -> Option<u64> {
+    if let Some(origin) = origin_active {
+        if remaining_ids.contains(&origin) {
+            return Some(origin);
+        }
+    }
+    remaining_ids.first().copied()
 }
 
 fn webview_should_be_hidden(crashed: bool, spaces_overview: bool) -> bool {

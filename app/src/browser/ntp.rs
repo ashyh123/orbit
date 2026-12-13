@@ -72,9 +72,24 @@ impl NtpTabDraft {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum NtpDraftKey {
+    Tab(u64),
+    EmptySpace(u64),
+}
+
+impl NtpDraftKey {
+    fn id_suffix(self) -> String {
+        match self {
+            Self::Tab(id) => format!("tab-{id}"),
+            Self::EmptySpace(id) => format!("space-{id}"),
+        }
+    }
+}
+
 pub(super) struct NtpState {
     pub(super) private_prefs: NtpPrefs,
-    drafts: HashMap<u64, NtpTabDraft>,
+    drafts: HashMap<NtpDraftKey, NtpTabDraft>,
 }
 
 impl NtpState {
@@ -91,30 +106,37 @@ impl NtpState {
         }
     }
 
-    pub(super) fn active_key(active: Option<u64>) -> u64 {
-        active.unwrap_or(0)
+    pub(super) fn draft_key(active: Option<u64>, space_id: u64) -> NtpDraftKey {
+        match active {
+            Some(id) => NtpDraftKey::Tab(id),
+            None => NtpDraftKey::EmptySpace(space_id),
+        }
     }
 
-    pub(super) fn draft(&self, tab_id: u64) -> Option<&NtpTabDraft> {
-        self.drafts.get(&tab_id)
+    pub(super) fn draft(&self, key: NtpDraftKey) -> Option<&NtpTabDraft> {
+        self.drafts.get(&key)
     }
 
-    pub(super) fn draft_mut(&mut self, tab_id: u64) -> Option<&mut NtpTabDraft> {
-        self.drafts.get_mut(&tab_id)
+    pub(super) fn draft_mut(&mut self, key: NtpDraftKey) -> Option<&mut NtpTabDraft> {
+        self.drafts.get_mut(&key)
     }
 
     pub(super) fn ensure_draft(
         &mut self,
-        tab_id: u64,
+        key: NtpDraftKey,
         cx: &mut Context<BrowserWindow>,
     ) -> &mut NtpTabDraft {
         self.drafts
-            .entry(tab_id)
+            .entry(key)
             .or_insert_with(|| NtpTabDraft::new(cx))
     }
 
     pub(super) fn remove_tab(&mut self, tab_id: u64) {
-        self.drafts.remove(&tab_id);
+        self.drafts.remove(&NtpDraftKey::Tab(tab_id));
+    }
+
+    pub(super) fn remove_space(&mut self, space_id: u64) {
+        self.drafts.remove(&NtpDraftKey::EmptySpace(space_id));
     }
 
     pub(super) fn has_focused_field(&self, window: &Window) -> bool {
@@ -153,13 +175,13 @@ impl BrowserWindow {
         }
     }
 
-    fn ntp_tab_key(&self) -> u64 {
-        NtpState::active_key(self.active)
+    fn ntp_tab_key(&self) -> NtpDraftKey {
+        NtpState::draft_key(self.active, self.space().id)
     }
 
     pub(super) fn ensure_ntp_search_input_for(
         &mut self,
-        tab_id: u64,
+        tab_id: NtpDraftKey,
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
         let search_focus = {
@@ -189,7 +211,7 @@ impl BrowserWindow {
 
     fn open_ntp_shortcut_modal(
         &mut self,
-        tab_id: u64,
+        tab_id: NtpDraftKey,
         editing_shortcut_id: Option<u64>,
         initial_name: String,
         initial_url: String,
@@ -236,14 +258,14 @@ impl BrowserWindow {
         cx.notify();
     }
 
-    fn close_ntp_shortcut_modal(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+    fn close_ntp_shortcut_modal(&mut self, tab_id: NtpDraftKey, cx: &mut Context<Self>) {
         if let Some(draft) = self.ntp.draft_mut(tab_id) {
             draft.modal = None;
             cx.notify();
         }
     }
 
-    fn save_ntp_shortcut_modal(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+    fn save_ntp_shortcut_modal(&mut self, tab_id: NtpDraftKey, cx: &mut Context<Self>) {
         let (raw_name, raw_url, editing_shortcut_id, original_shortcut) = {
             let Some(draft) = self.ntp.draft_mut(tab_id) else {
                 return;
@@ -337,7 +359,7 @@ impl BrowserWindow {
 
     fn submit_ntp_search(
         &mut self,
-        tab_id: u64,
+        tab_id: NtpDraftKey,
         query: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -396,6 +418,7 @@ impl BrowserWindow {
         };
 
         let tab_id = self.ntp_tab_key();
+        let id_suffix = tab_id.id_suffix();
         let top_sites = top_sites_from_history(&top_history);
 
         let shortcuts = resolve_shortcuts(&prefs, &top_sites, MAX_SHORTCUTS);
@@ -434,7 +457,7 @@ impl BrowserWindow {
             .map(|modal| self.render_ntp_modal(tab_id, modal, card, cx));
 
         div()
-            .id("ntp-root")
+            .id(ElementId::Name(format!("ntp-root-{id_suffix}").into()))
             .relative()
             .size_full()
             .bg(rgba(canvas))
@@ -451,7 +474,9 @@ impl BrowserWindow {
                     .child(top_links)
                     .child(
                         div()
-                            .id("ntp-scroll-body")
+                            .id(ElementId::Name(
+                                format!("ntp-scroll-body-{id_suffix}").into(),
+                            ))
                             .flex_1()
                             .w_full()
                             .overflow_y_scroll()
@@ -611,7 +636,7 @@ impl BrowserWindow {
     #[allow(clippy::too_many_arguments)]
     fn render_ntp_realbox(
         &self,
-        tab_id: u64,
+        tab_id: NtpDraftKey,
         search_input: &Entity<TextInput>,
         shortcuts: &[ResolvedShortcut],
         recent_history: &[HistoryEntry],
@@ -644,9 +669,12 @@ impl BrowserWindow {
         };
 
         let input_for_key = search_input.clone();
+        let id_suffix = tab_id.id_suffix();
 
         div()
-            .id("ntp-realbox-wrap")
+            .id(ElementId::Name(
+                format!("ntp-realbox-wrap-{id_suffix}").into(),
+            ))
             .relative()
             .w(px(REALBOX_WIDTH))
             .max_w_full()
@@ -681,7 +709,7 @@ impl BrowserWindow {
             }))
             .child(
                 div()
-                    .id("ntp-realbox")
+                    .id(ElementId::Name(format!("ntp-realbox-{id_suffix}").into()))
                     .w_full()
                     .h(px(46.))
                     .px(px(14.))
@@ -740,7 +768,9 @@ impl BrowserWindow {
             .when(!suggestions.is_empty(), |wrap| {
                 wrap.child(
                     div()
-                        .id("ntp-realbox-dropdown")
+                        .id(ElementId::Name(
+                            format!("ntp-realbox-dropdown-{id_suffix}").into(),
+                        ))
                         .w_full()
                         .mt(px(6.))
                         .py(px(6.))
@@ -824,7 +854,7 @@ impl BrowserWindow {
 
     fn render_ntp_shortcuts(
         &self,
-        tab_id: u64,
+        tab_id: NtpDraftKey,
         shortcuts: &[ResolvedShortcut],
         card_bg: u32,
         cx: &mut Context<Self>,
@@ -937,9 +967,12 @@ impl BrowserWindow {
             .collect();
 
         if tiles.len() < 10 {
+            let id_suffix = tab_id.id_suffix();
             tiles.push(
                 div()
-                    .id("ntp-shortcut-add")
+                    .id(ElementId::Name(
+                        format!("ntp-shortcut-add-{id_suffix}").into(),
+                    ))
                     .role(Role::Button)
                     .w(px(104.))
                     .py(px(10.))
@@ -987,7 +1020,9 @@ impl BrowserWindow {
         }
 
         div()
-            .id("ntp-shortcuts-grid")
+            .id(ElementId::Name(
+                format!("ntp-shortcuts-grid-{}", tab_id.id_suffix()).into(),
+            ))
             .w(px(REALBOX_WIDTH))
             .max_w_full()
             .flex()
@@ -1130,12 +1165,14 @@ impl BrowserWindow {
 
     fn render_ntp_customize_pill(
         &self,
-        tab_id: u64,
+        tab_id: NtpDraftKey,
         card_bg: u32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
-            .id("ntp-customize-pill")
+            .id(ElementId::Name(
+                format!("ntp-customize-pill-{}", tab_id.id_suffix()).into(),
+            ))
             .role(Role::Button)
             .absolute()
             .bottom(px(20.))
@@ -1175,7 +1212,7 @@ impl BrowserWindow {
 
     fn render_ntp_customize_drawer(
         &self,
-        tab_id: u64,
+        tab_id: NtpDraftKey,
         card_bg: u32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1216,8 +1253,11 @@ impl BrowserWindow {
                 )
         };
 
+        let id_suffix = tab_id.id_suffix();
         div()
-            .id("ntp-customize-drawer")
+            .id(ElementId::Name(
+                format!("ntp-customize-drawer-{id_suffix}").into(),
+            ))
             .w(px(DRAWER_WIDTH))
             .h_full()
             .flex_shrink_0()
@@ -1242,7 +1282,9 @@ impl BrowserWindow {
                     )
                     .child(
                         div()
-                            .id("ntp-customize-close")
+                            .id(ElementId::Name(
+                                format!("ntp-customize-close-{id_suffix}").into(),
+                            ))
                             .role(Role::Button)
                             .size(px(24.))
                             .rounded_full()
@@ -1411,7 +1453,7 @@ impl BrowserWindow {
 
     fn render_ntp_modal(
         &self,
-        tab_id: u64,
+        tab_id: NtpDraftKey,
         modal: ShortcutModalState,
         card_bg: u32,
         cx: &mut Context<Self>,
@@ -1423,9 +1465,12 @@ impl BrowserWindow {
         };
         let name_input = modal.name_input.clone();
         let url_input = modal.url_input.clone();
+        let id_suffix = tab_id.id_suffix();
 
         div()
-            .id("ntp-shortcut-modal-backdrop")
+            .id(ElementId::Name(
+                format!("ntp-shortcut-modal-backdrop-{id_suffix}").into(),
+            ))
             .absolute()
             .inset_0()
             .bg(rgba(0x00000066))
@@ -1456,7 +1501,9 @@ impl BrowserWindow {
             }))
             .child(
                 div()
-                    .id("ntp-shortcut-modal")
+                    .id(ElementId::Name(
+                        format!("ntp-shortcut-modal-{id_suffix}").into(),
+                    ))
                     .w(px(380.))
                     .max_w_full()
                     .p(px(20.))
@@ -1505,7 +1552,9 @@ impl BrowserWindow {
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .id("ntp-modal-cancel")
+                                    .id(ElementId::Name(
+                                        format!("ntp-modal-cancel-{id_suffix}").into(),
+                                    ))
                                     .role(Role::Button)
                                     .px(px(14.))
                                     .py(px(6.))
@@ -1524,7 +1573,9 @@ impl BrowserWindow {
                             )
                             .child(
                                 div()
-                                    .id("ntp-modal-done")
+                                    .id(ElementId::Name(
+                                        format!("ntp-modal-done-{id_suffix}").into(),
+                                    ))
                                     .role(Role::Button)
                                     .px(px(14.))
                                     .py(px(6.))
@@ -1833,11 +1884,20 @@ mod tests {
 
     #[test]
     fn ntp_draft_table_isolates_tabs_and_remove_tab_clears_state() {
-        let mut drafts: HashMap<u64, NtpTabDraftState> = HashMap::new();
-        let tab_a = NtpState::active_key(Some(101));
-        let tab_b = NtpState::active_key(Some(202));
-        let fallback = NtpState::active_key(None);
-        assert_eq!(fallback, 0);
+        let mut drafts: HashMap<NtpDraftKey, NtpTabDraftState> = HashMap::new();
+        let tab_a = NtpState::draft_key(Some(101), 1);
+        let tab_b = NtpState::draft_key(Some(202), 1);
+        let empty_space_1 = NtpState::draft_key(None, 1);
+        let empty_space_2 = NtpState::draft_key(None, 2);
+        let tab_same_id_as_space = NtpState::draft_key(Some(1), 1);
+
+        assert_eq!(tab_a, NtpDraftKey::Tab(101));
+        assert_eq!(empty_space_1, NtpDraftKey::EmptySpace(1));
+        assert_eq!(empty_space_2, NtpDraftKey::EmptySpace(2));
+        assert_ne!(empty_space_1, empty_space_2);
+        assert_ne!(empty_space_1, tab_same_id_as_space);
+        assert_ne!(empty_space_1.id_suffix(), empty_space_2.id_suffix());
+        assert_ne!(empty_space_1.id_suffix(), tab_same_id_as_space.id_suffix());
 
         {
             let a = drafts.entry(tab_a).or_default();
@@ -1854,6 +1914,9 @@ mod tests {
             assert!(!b.modal_open);
             b.search_query = "gpui".to_string();
         }
+        drafts.entry(empty_space_1).or_default().search_query = "space1".to_string();
+        drafts.entry(empty_space_2).or_default().search_query = "space2".to_string();
+        drafts.entry(tab_same_id_as_space).or_default().search_query = "tab1".to_string();
 
         assert_eq!(drafts.get(&tab_a).unwrap().search_query, "rust");
         assert!(drafts.get(&tab_a).unwrap().customize_open);
@@ -1861,8 +1924,15 @@ mod tests {
         assert_eq!(drafts.get(&tab_b).unwrap().search_query, "gpui");
         assert!(!drafts.get(&tab_b).unwrap().customize_open);
         assert!(!drafts.get(&tab_b).unwrap().modal_open);
+        assert_eq!(drafts.get(&empty_space_1).unwrap().search_query, "space1");
+        assert_eq!(drafts.get(&empty_space_2).unwrap().search_query, "space2");
+        assert_eq!(
+            drafts.get(&tab_same_id_as_space).unwrap().search_query,
+            "tab1"
+        );
 
-        drafts.remove(&tab_a);
+        // Removing tab 101 leaves tab 202 and empty spaces untouched.
+        drafts.remove(&NtpDraftKey::Tab(101));
         assert!(!drafts.contains_key(&tab_a));
         let reopened = drafts.entry(tab_a).or_default();
         assert_eq!(reopened.search_query, "");
@@ -1870,6 +1940,20 @@ mod tests {
         assert!(!reopened.customize_open);
         assert!(!reopened.modal_open);
         assert_eq!(drafts.get(&tab_b).unwrap().search_query, "gpui");
+
+        // Removing empty space 1 leaves tab 1 and empty space 2 untouched.
+        drafts.remove(&NtpDraftKey::EmptySpace(1));
+        assert!(!drafts.contains_key(&empty_space_1));
+        assert_eq!(drafts.get(&empty_space_2).unwrap().search_query, "space2");
+        assert_eq!(
+            drafts.get(&tab_same_id_as_space).unwrap().search_query,
+            "tab1"
+        );
+
+        // Removing tab 1 leaves empty space 2 untouched.
+        drafts.remove(&NtpDraftKey::Tab(1));
+        assert!(!drafts.contains_key(&tab_same_id_as_space));
+        assert_eq!(drafts.get(&empty_space_2).unwrap().search_query, "space2");
     }
 }
 
