@@ -3906,9 +3906,7 @@ impl BrowserWindow {
             || self.sidebar_filter_focus.is_focused(window)
             || self.folder_edit_focus.is_focused(window)
             || self.tab_edit_focus.is_focused(window)
-            || self.ntp.search_focus.is_focused(window)
-            || self.ntp.modal_name_focus.is_focused(window)
-            || self.ntp.modal_url_focus.is_focused(window)
+            || self.ntp.has_focused_field(window)
     }
 
     /// Copy, paste and friends go to the page. In the browser's own fields

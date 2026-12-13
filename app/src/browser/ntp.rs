@@ -608,6 +608,7 @@ impl BrowserWindow {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_ntp_realbox(
         &self,
         tab_id: u64,
