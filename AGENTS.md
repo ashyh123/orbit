@@ -38,7 +38,7 @@ Run `just doctor` once on a fresh macOS setup.
 1. **Fast local gates (default before pushing)**:
    - `just fmt-check && just clippy && just test` — Rust formatting (`cargo fmt --check`, excluding `vendor/zed`), Clippy, Rust workspace tests, and focused Python contract tests under `scripts/`. (Do not run `cargo fmt --all`, which would touch `vendor/zed`.)
 2. **Browser smoke E2E (local macOS; CI runs check, unit tests, doc, and bundle build only)**:
-   - `just bundle && just smoke` — builds `orbit-browser.app` and runs the 23-check CDP smoke suite.
+   - `just bundle && just smoke` — builds `orbit-browser.app` and runs the 24-check CDP smoke suite.
 3. **Agent/Space/OSR E2E (local macOS; requires bundle)**:
    - `just verify` — runs the 16 default Agent/Space/OSR E2E checks; the 17th, `cycle-leak-probe`, is opt-in (`just verify --leak`, or `--only cycle-leak-probe`), and so are the minutes-long `tab-sleep-policy` and `space-sleep-policy` (`just verify --sleep`, ~10 min; each runs its own Sedna). Also `--only`, `--skip`, `--list`, `--live`.
 

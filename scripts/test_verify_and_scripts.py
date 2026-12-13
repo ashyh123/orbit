@@ -356,8 +356,11 @@ class VerifyHarnessTests(unittest.TestCase):
 
 
 class SmokeTestHelpersTests(unittest.TestCase):
-    def test_all_23_smoke_checks_registered(self) -> None:
-        self.assertEqual(len(smoke.CHECKS), 23)
+    def test_all_24_smoke_checks_registered(self) -> None:
+        self.assertEqual(len(smoke.CHECKS), 24)
+
+    def test_the_check_that_takes_the_front_runs_last(self) -> None:
+        self.assertEqual(smoke.CHECKS[-1][0], "foreground-launch")
 
     def test_find_crash_reports_matches_sedna_and_orbit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
