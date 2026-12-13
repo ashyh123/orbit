@@ -876,6 +876,11 @@ def check_dom_edge_safety(ctx: VerifyContext) -> None:
     for clicked in ("Same Iframe Clicked", "OOPIF Clicked"):
         if clicked not in after_frame_snap:
             raise CheckFailed(f"Missing {clicked!r} after iframe/OOPIF click")
+    # A locator resolves inside the frame. Its point must be counted once,
+    # or the click lands below the button (BUG: frame offset added twice).
+    ctx.ok("click", {"locator": "text=Frame Text Target"}, "locator click inside same-origin iframe")
+    if "Frame Text Clicked" not in ctx.ok("snapshot", {"interactive": False}, "snapshot after locator click"):
+        raise CheckFailed("A locator click inside a same-origin iframe missed its button")
 
     # 2. Secret fields must never leak into snapshots
     ensure_tab(ctx.mcp, ctx.srv.url("/secrets"))
