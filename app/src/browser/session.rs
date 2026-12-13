@@ -483,9 +483,9 @@ impl BrowserWindow {
             closed: self
                 .closed
                 .iter()
-                .map(|(url, title)| ClosedTab {
-                    url: url.clone(),
-                    title: title.clone(),
+                .map(|entry| ClosedTab {
+                    url: entry.url.clone(),
+                    title: entry.title.clone(),
                 })
                 .collect(),
         }
@@ -556,7 +556,15 @@ impl BrowserWindow {
         self.closed = saved
             .closed
             .iter()
-            .map(|tab| (tab.url.clone(), tab.title.clone()))
+            .map(|tab| {
+                let close_id = self.next_close_id;
+                self.next_close_id += 1;
+                super::ClosedEntry {
+                    close_id,
+                    url: tab.url.clone(),
+                    title: tab.title.clone(),
+                }
+            })
             .collect();
         if !saved.has_tabs() {
             return false;

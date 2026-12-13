@@ -249,6 +249,14 @@ fn apply_global_adblock(cx: &App) {
     }
 }
 
+fn apply_tab_bar_layout_change(cx: &mut App) {
+    for window in cx.windows() {
+        if let Some(handle) = window.downcast::<crate::browser::BrowserWindow>() {
+            let _ = handle.update(cx, |this, _, cx| this.apply_tab_bar_layout_change(cx));
+        }
+    }
+}
+
 /// The hidden page is up: what had to wait for it can go ahead.
 fn on_core_ready(cx: &mut App) {
     apply_privacy(cx);
@@ -659,6 +667,10 @@ fn change_setting(request: &Value, cx: &mut App) {
             }
             if key == "adblock" {
                 apply_global_adblock(cx);
+            }
+            if matches!(key, "tab_bar_layout" | "reset_appearance") {
+                apply_tab_bar_layout_change(cx);
+                cx.refresh_windows();
             }
             if matches!(
                 key,

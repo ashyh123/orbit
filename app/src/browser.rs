@@ -768,9 +768,29 @@ enum SidebarLayout {
     Fullscreen,
 }
 
+/// One entry in a window's recently-closed list, linked to `ClosedTab` by `close_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClosedEntry {
+    close_id: u64,
+    url: String,
+    title: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UndoBatchKind {
+    CloseTab,
+    ClearUnpinned,
+}
+
+struct UndoBatch {
+    kind: UndoBatchKind,
+    tabs: Vec<ClosedTab>,
+}
+
 /// A tab that was taken out of the sidebar, and where it was, so that Cmd-Z
 /// can put it back there.
 struct ClosedTab {
+    close_id: u64,
     /// The tab without its page. Its id is not used again.
     tab: Tab,
     /// The id of the space it was in.
@@ -796,11 +816,49 @@ pub(super) fn drop_image_deferred(image: Arc<RenderImage>, cx: &mut App) {
 }
 
 /// Drops the oldest closed-tab entries when `closed` exceeds `cap`.
-fn cap_closed(closed: &mut Vec<(String, String)>, cap: usize) {
+fn cap_closed(closed: &mut Vec<ClosedEntry>, cap: usize) {
     let over = closed.len().saturating_sub(cap);
     if over > 0 {
         closed.drain(..over);
     }
+}
+
+fn take_closed_tab_by_id(undo_closed: &mut Vec<UndoBatch>, close_id: u64) -> Option<ClosedTab> {
+    let mut removed = None;
+    for batch in &mut *undo_closed {
+        if let Some(pos) = batch.tabs.iter().position(|tab| tab.close_id == close_id) {
+            removed = Some(batch.tabs.remove(pos));
+            break;
+        }
+    }
+    if removed.is_some() {
+        undo_closed.retain(|batch| !batch.tabs.is_empty());
+    }
+    removed
+}
+
+fn remove_closed_ids(closed: &mut Vec<ClosedEntry>, close_ids: &[u64]) {
+    closed.retain(|entry| !close_ids.contains(&entry.close_id));
+}
+
+fn should_focus_restored_batch(kind: UndoBatchKind, len: usize) -> bool {
+    kind == UndoBatchKind::CloseTab && len == 1
+}
+
+fn clear_sidebar_transient_for_layout<T, D>(
+    layout: crate::settings::TabBarLayout,
+    peeking: &mut bool,
+    peek_task: &mut Option<T>,
+    sidebar_drag: &mut Option<D>,
+) -> bool {
+    if layout != crate::settings::TabBarLayout::Top {
+        return false;
+    }
+    let changed = *peeking || peek_task.is_some() || sidebar_drag.is_some();
+    *peeking = false;
+    *peek_task = None;
+    *sidebar_drag = None;
+    changed
 }
 
 /// FIFO-bounded URL set with O(1) membership lookups.
@@ -1070,11 +1128,12 @@ pub struct BrowserWindow {
     /// Tab ids, most recently used first. Ctrl-Tab flips between the first two.
     recent: Vec<u64>,
     /// Closed tabs, most recent last, for Cmd-Shift-T.
-    closed: Vec<(String, String)>,
+    closed: Vec<ClosedEntry>,
     /// What Cmd-Z puts back, the last thing closed last. Each is what one
     /// act took out of the sidebar: a tab, or all the tabs a Clear did.
-    undo_closed: Vec<Vec<ClosedTab>>,
+    undo_closed: Vec<UndoBatch>,
     next_id: u64,
+    next_close_id: u64,
 
     /// The command bar's window, while it is open.
     command_bar: Option<(WindowHandle<CommandBar>, Subscription)>,
@@ -1267,6 +1326,7 @@ impl BrowserWindow {
             closed: Vec::new(),
             undo_closed: Vec::new(),
             next_id: 0,
+            next_close_id: 0,
             command_bar: None,
             leaving_command_bar: None,
             address_hidden: false,
@@ -1633,8 +1693,12 @@ impl BrowserWindow {
             .rev()
             .take(crate::actions::RECENTLY_CLOSED);
         closed
-            .map(|(url, title)| {
-                let name = if title.trim().is_empty() { url } else { title };
+            .map(|entry| {
+                let name = if entry.title.trim().is_empty() {
+                    &entry.url
+                } else {
+                    &entry.title
+                };
                 // A menu as wide as a long title pushes off the screen.
                 let mut short: String = name.chars().take(60).collect();
                 if name.chars().count() > 60 {
@@ -1650,8 +1714,14 @@ impl BrowserWindow {
         let Some(at) = self.closed.len().checked_sub(back + 1) else {
             return;
         };
-        let (url, _) = self.closed.remove(at);
-        self.open_tab(url, window, cx);
+        let entry = self.closed.remove(at);
+        if let Some(removed) = take_closed_tab_by_id(&mut self.undo_closed, entry.close_id) {
+            if let Some(old) = removed.tab.favicon {
+                drop_image_deferred(old, cx);
+            }
+            self.hold_undo_key(cx);
+        }
+        self.open_tab(entry.url, window, cx);
         cx.notify();
     }
 
@@ -2193,16 +2263,17 @@ impl BrowserWindow {
             webview.read(cx).set_hidden(true);
         }
         let url = tab.url(cx);
-        self.push_closed(url, tab.title(cx));
+        let close_id = self.push_closed(url, tab.title(cx));
         self.leave_tab(id, window, cx);
         let pinned = tab.pinned;
         let closed = ClosedTab {
+            close_id,
             tab: tab.without_its_page(cx),
             space: self.spaces[space].id,
             favorite,
             index,
         };
-        self.remember_closed(vec![closed], cx);
+        self.remember_closed(UndoBatchKind::CloseTab, vec![closed], cx);
         if pinned {
             self.save_spaces(cx);
             self.show_toast(
@@ -2213,10 +2284,17 @@ impl BrowserWindow {
         self.sync_current_takeover_overlay(window, cx);
     }
 
-    fn push_closed(&mut self, url: String, title: String) {
+    fn push_closed(&mut self, url: String, title: String) -> u64 {
+        let close_id = self.next_close_id;
+        self.next_close_id += 1;
         self.recent_cleared_urls.remove(&url);
-        self.closed.push((url, title));
+        self.closed.push(ClosedEntry {
+            close_id,
+            url,
+            title,
+        });
         cap_closed(&mut self.closed, CLOSED_KEPT);
+        close_id
     }
 
     /// Cleans up per-tab runtime state (pinned agent context, splits, MRU,
@@ -2249,14 +2327,19 @@ impl BrowserWindow {
     /// Keeps what one act closed, for Cmd-Z, and takes Cmd-Z from the pages
     /// for it: until the user types into one, where it is theirs to undo
     /// what they wrote.
-    fn remember_closed(&mut self, closed: Vec<ClosedTab>, cx: &mut Context<Self>) {
-        if closed.is_empty() {
+    fn remember_closed(
+        &mut self,
+        kind: UndoBatchKind,
+        tabs: Vec<ClosedTab>,
+        cx: &mut Context<Self>,
+    ) {
+        if tabs.is_empty() {
             return;
         }
-        self.undo_closed.push(closed);
+        self.undo_closed.push(UndoBatch { kind, tabs });
         let over = self.undo_closed.len().saturating_sub(UNDO_CLOSED_KEPT);
         for batch in self.undo_closed.drain(..over) {
-            Self::drop_closed_batch_favicons(batch, cx);
+            Self::drop_closed_batch_favicons(batch.tabs, cx);
         }
         self.hold_undo_key(cx);
     }
@@ -2288,7 +2371,7 @@ impl BrowserWindow {
             }
             // Typed in a page since: those closes are behind the user now.
             for batch in self.undo_closed.drain(..) {
-                Self::drop_closed_batch_favicons(batch, cx);
+                Self::drop_closed_batch_favicons(batch.tabs, cx);
             }
         }
         self.edit(EditCommand::Undo, window, cx);
@@ -2300,10 +2383,11 @@ impl BrowserWindow {
         let Some(batch) = self.undo_closed.pop() else {
             return;
         };
-        let alone = batch.len() == 1;
+        let focus_restored = should_focus_restored_batch(batch.kind, batch.tabs.len());
+        let close_ids: Vec<u64> = batch.tabs.iter().map(|tab| tab.close_id).collect();
         let mut back = None;
         let mut saved = false;
-        for closed in batch {
+        for closed in batch.tabs {
             // Its space may have been deleted since.
             let Some(space) = self
                 .spaces
@@ -2317,7 +2401,6 @@ impl BrowserWindow {
             };
             let id = self.next_tab_id();
             let mut tab = Tab { id, ..closed.tab };
-            let url = tab.resume_url.clone().unwrap_or_else(|| tab.url.clone());
             let space = &mut self.spaces[space];
             if tab
                 .folder
@@ -2339,17 +2422,14 @@ impl BrowserWindow {
                 };
                 space.tabs.insert(at, tab);
             }
-            // Back in the sidebar, so not also in the list of closed tabs.
-            if let Some(at) = self.closed.iter().rposition(|(closed, _)| *closed == url) {
-                self.closed.remove(at);
-            }
             back = Some(id);
         }
+        remove_closed_ids(&mut self.closed, &close_ids);
         self.hold_undo_key(cx);
         if saved {
             self.save_spaces(cx);
         }
-        if let (true, Some(id)) = (alone, back) {
+        if let (true, Some(id)) = (focus_restored, back) {
             self.activate(id, window, cx);
         }
         cx.notify();
@@ -2774,12 +2854,13 @@ impl BrowserWindow {
             let tab = self.spaces[space_idx].tabs.remove(index);
             let url = tab.url(cx);
             let title = tab.title(cx);
-            self.push_closed(url, title);
+            let close_id = self.push_closed(url, title);
             self.teardown_tab_page(&tab, cx);
             if let Some(favicon) = tab.favicon.clone() {
                 drop_image_deferred(favicon, cx);
             }
             undo.push(ClosedTab {
+                close_id,
                 tab: tab.without_its_page(cx),
                 space,
                 favorite: false,
@@ -2788,7 +2869,7 @@ impl BrowserWindow {
             });
             cleared += 1;
         }
-        self.remember_closed(undo, cx);
+        self.remember_closed(UndoBatchKind::ClearUnpinned, undo, cx);
         if cleared > 0 {
             self.show_toast(
                 tf(
@@ -3825,6 +3906,9 @@ impl BrowserWindow {
             || self.sidebar_filter_focus.is_focused(window)
             || self.folder_edit_focus.is_focused(window)
             || self.tab_edit_focus.is_focused(window)
+            || self.ntp.search_focus.is_focused(window)
+            || self.ntp.modal_name_focus.is_focused(window)
+            || self.ntp.modal_url_focus.is_focused(window)
     }
 
     /// Copy, paste and friends go to the page. In the browser's own fields
@@ -4350,15 +4434,23 @@ impl BrowserWindow {
             SidebarLayout::Fullscreen => strip
                 .child(self.render_sidebar_toggle("sidebar", cx))
                 .child(div().flex_1())
-                .child(self.render_layout_switch_button("switch-to-top-tabs", true, cx))
                 .child(filter_toggle),
             SidebarLayout::Window => strip
                 .pl(px(sidebar_toggle_left(false) - SIDEBAR_PAD_X))
                 .child(self.render_sidebar_toggle("sidebar", cx))
                 .child(div().flex_1())
-                .child(self.render_layout_switch_button("switch-to-top-tabs", true, cx))
                 .child(filter_toggle),
         }
+    }
+
+    pub(super) fn apply_tab_bar_layout_change(&mut self, cx: &mut Context<Self>) {
+        clear_sidebar_transient_for_layout(
+            crate::settings::current().tab_bar_layout,
+            &mut self.peeking,
+            &mut self.peek_task,
+            &mut self.sidebar_drag,
+        );
+        cx.notify();
     }
 
     fn open_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7203,13 +7295,164 @@ mod tests {
 
     #[test]
     fn cap_closed_retains_most_recent_entries() {
-        let mut closed: Vec<(String, String)> = (0..120)
-            .map(|i| (format!("https://example.com/{i}"), format!("Tab {i}")))
+        let mut closed: Vec<ClosedEntry> = (0..120)
+            .map(|i| ClosedEntry {
+                close_id: i as u64,
+                url: format!("https://example.com/{i}"),
+                title: format!("Tab {i}"),
+            })
             .collect();
         cap_closed(&mut closed, CLOSED_KEPT);
         assert_eq!(closed.len(), CLOSED_KEPT);
-        assert_eq!(closed.first().unwrap().0, "https://example.com/20");
-        assert_eq!(closed.last().unwrap().0, "https://example.com/119");
+        assert_eq!(closed.first().unwrap().url, "https://example.com/20");
+        assert_eq!(closed.last().unwrap().url, "https://example.com/119");
+    }
+
+    fn make_closed_tab(close_id: u64, url: &str) -> ClosedTab {
+        ClosedTab {
+            close_id,
+            tab: Tab::unloaded(close_id, url.to_string(), url.to_string(), false),
+            space: 1,
+            favorite: false,
+            index: 0,
+        }
+    }
+
+    #[test]
+    fn reopen_closed_strips_matching_undo_entry_so_undo_does_not_duplicate() {
+        let mut closed = vec![ClosedEntry {
+            close_id: 1,
+            url: "https://example.com/a".into(),
+            title: "A".into(),
+        }];
+        let mut undo_closed = vec![UndoBatch {
+            kind: UndoBatchKind::CloseTab,
+            tabs: vec![make_closed_tab(1, "https://example.com/a")],
+        }];
+
+        let entry = closed.pop().unwrap();
+        assert!(take_closed_tab_by_id(&mut undo_closed, entry.close_id).is_some());
+        assert!(undo_closed.is_empty());
+    }
+
+    #[test]
+    fn duplicate_url_close_ids_reopen_newest_and_undo_restores_older() {
+        let mut closed = vec![
+            ClosedEntry {
+                close_id: 10,
+                url: "https://example.com/same".into(),
+                title: "Same 1".into(),
+            },
+            ClosedEntry {
+                close_id: 11,
+                url: "https://example.com/same".into(),
+                title: "Same 2".into(),
+            },
+        ];
+        let mut undo_closed = vec![
+            UndoBatch {
+                kind: UndoBatchKind::CloseTab,
+                tabs: vec![make_closed_tab(10, "https://example.com/same")],
+            },
+            UndoBatch {
+                kind: UndoBatchKind::CloseTab,
+                tabs: vec![make_closed_tab(11, "https://example.com/same")],
+            },
+        ];
+
+        // reopen_closed(0) pops newest (close_id 11).
+        let reopened = closed.pop().unwrap();
+        assert_eq!(reopened.close_id, 11);
+        let removed = take_closed_tab_by_id(&mut undo_closed, reopened.close_id).unwrap();
+        assert_eq!(removed.close_id, 11);
+
+        // undo_close pops remaining batch (close_id 10) and removes it from closed.
+        let batch = undo_closed.pop().unwrap();
+        assert_eq!(batch.tabs.len(), 1);
+        assert_eq!(batch.tabs[0].close_id, 10);
+        let ids: Vec<u64> = batch.tabs.iter().map(|t| t.close_id).collect();
+        remove_closed_ids(&mut closed, &ids);
+        assert!(closed.is_empty());
+    }
+
+    #[test]
+    fn clear_batch_reopen_one_leaves_only_remaining_for_undo() {
+        let mut closed = vec![
+            ClosedEntry {
+                close_id: 20,
+                url: "https://example.com/one".into(),
+                title: "One".into(),
+            },
+            ClosedEntry {
+                close_id: 21,
+                url: "https://example.com/two".into(),
+                title: "Two".into(),
+            },
+        ];
+        let mut undo_closed = vec![UndoBatch {
+            kind: UndoBatchKind::ClearUnpinned,
+            tabs: vec![
+                make_closed_tab(20, "https://example.com/one"),
+                make_closed_tab(21, "https://example.com/two"),
+            ],
+        }];
+
+        // reopen_closed(0) pops close_id 21.
+        let reopened = closed.pop().unwrap();
+        assert_eq!(reopened.close_id, 21);
+        assert!(take_closed_tab_by_id(&mut undo_closed, reopened.close_id).is_some());
+
+        // undo_close restores only close_id 20.
+        let batch = undo_closed.pop().unwrap();
+        assert_eq!(batch.kind, UndoBatchKind::ClearUnpinned);
+        assert_eq!(batch.tabs.len(), 1);
+        assert_eq!(batch.tabs[0].close_id, 20);
+        let ids: Vec<u64> = batch.tabs.iter().map(|t| t.close_id).collect();
+        remove_closed_ids(&mut closed, &ids);
+        assert!(closed.is_empty());
+    }
+
+    #[test]
+    fn undo_close_focus_policy_distinguishes_clear_from_single_close() {
+        assert!(should_focus_restored_batch(UndoBatchKind::CloseTab, 1));
+        assert!(!should_focus_restored_batch(UndoBatchKind::CloseTab, 2));
+        assert!(!should_focus_restored_batch(
+            UndoBatchKind::ClearUnpinned,
+            1
+        ));
+        assert!(!should_focus_restored_batch(
+            UndoBatchKind::ClearUnpinned,
+            2
+        ));
+    }
+
+    #[test]
+    fn switching_to_top_tabs_clears_sidebar_transient_state() {
+        let mut peeking = true;
+        let mut peek_task = Some(());
+        let mut sidebar_drag = Some(());
+
+        // Staying in Sidebar leaves transient state untouched.
+        assert!(!clear_sidebar_transient_for_layout(
+            crate::settings::TabBarLayout::Sidebar,
+            &mut peeking,
+            &mut peek_task,
+            &mut sidebar_drag,
+        ));
+        assert!(peeking);
+        assert!(peek_task.is_some());
+        assert!(sidebar_drag.is_some());
+
+        // Switching to Top clears peeking, peek_task, and sidebar_drag.
+        assert!(clear_sidebar_transient_for_layout(
+            crate::settings::TabBarLayout::Top,
+            &mut peeking,
+            &mut peek_task,
+            &mut sidebar_drag,
+        ));
+        assert!(!peeking);
+        assert!(peek_task.is_none());
+        assert!(sidebar_drag.is_none());
     }
 
     #[test]
@@ -7289,10 +7532,11 @@ mod tests {
 
     #[test]
     fn private_recent_candidates_excludes_archive_and_history() {
-        let closed = vec![(
-            "https://private-session.test/page".to_string(),
-            "Private Tab".to_string(),
-        )];
+        let closed = vec![ClosedEntry {
+            close_id: 0,
+            url: "https://private-session.test/page".to_string(),
+            title: "Private Tab".to_string(),
+        }];
         let archived = vec![(
             "https://archived.test/item".to_string(),
             "Archived Item".to_string(),
@@ -7527,7 +7771,7 @@ fn delete_space_confirm_detail(tabs: usize, favorites: usize) -> String {
 #[allow(clippy::too_many_arguments)]
 fn collect_recent_candidates_from_sources(
     is_private: bool,
-    closed: &[(String, String)],
+    closed: &[ClosedEntry],
     archived: Vec<(String, String)>,
     history: Vec<(String, String)>,
     seen_urls: &mut HashSet<String>,
@@ -7559,8 +7803,8 @@ fn collect_recent_candidates_from_sources(
         }
     };
 
-    for (url, title) in closed.iter().rev() {
-        push_record(url.clone(), title.clone());
+    for entry in closed.iter().rev() {
+        push_record(entry.url.clone(), entry.title.clone());
     }
     if !is_private {
         for (url, title) in archived {
