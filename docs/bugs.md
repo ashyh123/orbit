@@ -59,6 +59,12 @@
 | [BUG-049](#bug-049) | 已修复 | [P2] 清除恰好一个后台标签后撤销，会抢走当前页焦点 | `app/src/browser.rs` | 2026-12-13 |
 | [BUG-050](#bug-050) | 已修复 | [P0] 前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化） | `app/src/ntp_store.rs`、`app/src/browser/ntp.rs`、`app/src/main.rs`、`scripts/smoke_test.py` | 2026-12-13 |
 | [BUG-051](#bug-051) | 已修复 | [P2 UI/UX] 侧边栏与顶部标签栏混入一键布局切换按钮（且复用“收起侧边栏”图标），应收敛至外观设置 | `app/src/browser.rs`、`app/src/browser/top_tabs.rs`、`app/src/browser/pages.rs` | 2026-12-13 |
+| [BUG-052](#bug-052) | 已修复 | [P1] 清除标签等待确认时退出，未参与清除的页面会跳过离开确认 | `app/src/browser/leaving.rs` | 2026-12-14 |
+| [BUG-053](#bug-053) | 已修复 | [P1] 删除空间等待确认时移入的标签会被一并关闭，未询问其中的草稿 | `app/src/browser.rs` | 2026-12-14 |
+| [BUG-054](#bug-054) | 已修复 | [P2] 清除后台标签时点了离开，触发提示的页面却留下并抢走焦点 | `app/src/browser.rs` | 2026-12-14 |
+| [BUG-055](#bug-055) | 已修复 | [P2] 固定的新标签访问网页并休眠后，分屏仍把它当空白页 | `app/src/browser/split.rs` | 2026-12-14 |
+| [BUG-056](#bug-056) | 已修复 | [P2] 两个没有标签的空间仍会共用新标签页搜索草稿 | `app/src/browser/ntp.rs`、`app/src/browser.rs` | 2026-12-14 |
+| [BUG-057](#bug-057) | 已修复 | [P2] 中文输入提交后撤销，会把未提交的拼音写回搜索框 | `app/src/text_input.rs` | 2026-12-14 |
 
 ---
 
@@ -673,3 +679,63 @@
 - **根因**：`render_titlebar` 同时放了 `sidebar` 与复用了相同图标且无 tooltip 的 `switch-to-top-tabs`，顶部标签栏右上角也挂了 `switch-to-sidebar`。
 - **修复**：移除 `switch-to-top-tabs` 与 `switch-to-sidebar` 按钮，删除 `render_layout_switch_button` 与 `toggle_tab_bar_layout`，布局切换统一收敛至「设置 → 外观」；新增 `apply_tab_bar_layout_change` 并在 `pages.rs::change_setting`（`tab_bar_layout` / `reset_appearance`）切至 `Top` 时清理 `peeking`、`peek_task`、`sidebar_drag`。
 - **验证**：`cargo test -p orbit-browser` 及全量检查；完整排查记录见 `git show 4e28be3:docs/bugs.md`。
+
+---
+
+<a id="bug-052"></a>
+## BUG-052　清除标签等待确认时退出，未参与清除的页面会跳过离开确认
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/browser/leaving.rs`
+- **根因**：`ask_pages_to_leave` 在已有检查进行时直接把退出请求追加到同一 `waiters`，未区分 `clear_unpinned`/`delete_space` 启动的子集检查与整窗退出检查，导致未参与子集的活动页跳过 `beforeunload`。
+- **修复**：在 `Leaving` 中新增 `LeaveScope { Window, Subset }`、`active_pages: Vec<(u64, EntityId)>` 和 `cancel_epoch`；退出请求遇到运行中的 `Subset` 时先等待子集结束，若子集通过且未被取消，再经 `ask_pages_to_leave_excluding` 补问所有未包含的页面；`stop_asking_pages_to_leave` 递增 `cancel_epoch` 并中止两阶段检查。
+- **验证**：`cargo test -p orbit-browser -- leaving` 及全量门禁。
+
+---
+
+<a id="bug-053"></a>
+## BUG-053　删除空间等待确认时移入的标签会被一并关闭，未询问其中的草稿
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/browser.rs`
+- **根因**：`delete_space` 仅询问发起时的页面，`delete_space_now` 按空间 ID 删除全部当前成员，等待期间移入或重载的新页面未经确认即被关闭。
+- **修复**：提取 `space_live_pages` 与 `unapproved_page_keys` 并新增 `delete_space_after_asking(id, approved, ...)`；确认返回后重新核对所有未批准的 `(tab_id, entity_id)` 活页，有新增或更换实例则继续补问，全部批准后才执行 `delete_space_now`。
+- **验证**：`unapproved_page_keys_filters_only_already_approved_pairs` 及全量门禁。
+
+---
+
+<a id="bug-054"></a>
+## BUG-054　清除后台标签时点了离开，触发提示的页面却留下并抢走焦点
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/browser.rs`
+- **根因**：`watch_page_requests` 为显示 `beforeunload` 提示会激活候选页，`clear_unpinned_now` 却再次用 `self.shows_tab(id)` 跳过该候选，导致点了“离开”仍被保留且抢走焦点。
+- **修复**：`clear_unpinned` 记录发起时的 `origin_active`；`clear_unpinned_now` 不再以当前 `shows_tab(id)` 排除原候选，并在移除活动候选前清理分屏/`recent`/`last_active`/NTP 草稿，完成后经 `resolve_clear_unpinned_focus` 恢复至原活动页（或首个剩余标签）。
+- **验证**：`resolve_clear_unpinned_focus_restores_origin_or_falls_back` 及全量门禁。
+
+---
+
+<a id="bug-055"></a>
+## BUG-055　固定的新标签访问网页并休眠后，分屏仍把它当空白页
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/browser/split.rs`
+- **根因**：固定新标签保留 `tab.url = "orbit://newtab"`，休眠时实际网址存入 `tab.resume_url`；`is_unloaded_ntp_tab` 只检查 `tab.url`，误将可唤醒的已访问固定页当成空白页拒绝分屏。
+- **修复**：`is_unloaded_ntp_tab` 改为优先检查 `tab.resume_url.as_deref().unwrap_or(&tab.url)`，同时保留空白新标签页的分屏保护。
+- **验证**：`unloaded_ntp_tab_is_detected_and_skipped_by_split_sync_loader` 及全量门禁。
+
+---
+
+<a id="bug-056"></a>
+## BUG-056　两个没有标签的空间仍会共用新标签页搜索草稿
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/browser/ntp.rs`、`app/src/browser.rs`
+- **根因**：`NtpState::active_key` 把所有 `active = None` 映射为同一个键 `0`，导致多个空空间共用一份 `NtpTabDraft` 与输入控件。
+- **修复**：引入 `NtpDraftKey { Tab(u64), EmptySpace(u64) }`（含 `id_suffix` 隔离元素 ID）和 `remove_space`，按 `space.id` 隔离空空间草稿，并在 `delete_space_now` 删除空间时释放。
+- **验证**：`ntp_draft_table_isolates_tabs_and_remove_tab_clears_state` 及全量门禁。
+
+---
+
+<a id="bug-057"></a>
+## BUG-057　中文输入提交后撤销，会把未提交的拼音写回搜索框
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/text_input.rs`
+- **根因**：组字过程中直接写入拼音，提交时以含拼音的 `content` 压入撤销栈，`unmark_text` 结束组字又未压栈，导致撤销把未提交拼音写回正文。
+- **修复**：在 `TextInput` 中增加 `composition_undo: Option<UndoSnapshot>`，首次进入组字时保存组字前原文与选区，在 `replace_text_in_range` / `unmark_text` / 空标记结束时原子提交（未变化则不入栈），并在 `undo` / `redo` / `set_text` / `accept_completion` 时清理。
+- **验证**：`text_input` 四项 IME 回归单测及全量门禁。
