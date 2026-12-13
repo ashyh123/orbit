@@ -134,24 +134,29 @@ def rows(cwd: pathlib.Path) -> list[Row]:
     return out
 
 
+def row_notes(r: Row) -> list[str]:
+    notes = []
+    if r.tree.primary:
+        notes.append("primary")
+        if r.dirty > 0:
+            notes.append("UNCOMMITTED IN PRIMARY")
+        if r.behind:
+            notes.append("pull --ff-only")
+    if r.dirty == -1:
+        notes.append("missing folder: git worktree prune")
+    if r.prunable:
+        notes.append("merged, can prune")
+    elif not r.tree.primary and r.behind > 50:
+        notes.append("stale base: rebase onto origin/main")
+    return notes
+
+
 def status(cwd: pathlib.Path) -> int:
     problems = 0
     for r in rows(cwd):
         name = r.tree.branch or f"(detached {r.tree.head[:7]})"
-        notes = []
-        if r.tree.primary:
-            notes.append("primary")
-            if r.dirty > 0:
-                notes.append("UNCOMMITTED IN PRIMARY")
-                problems += 1
-            if r.behind:
-                notes.append("pull --ff-only")
-        if r.dirty == -1:
-            notes.append("missing folder: git worktree prune")
-        if r.prunable:
-            notes.append("merged, can prune")
-        elif not r.tree.primary and r.behind > 50:
-            notes.append("stale base: rebase onto origin/main")
+        notes = row_notes(r)
+        problems += "UNCOMMITTED IN PRIMARY" in notes
         print(f"{name:42} -{r.behind:<4} +{r.ahead:<4} dirty={max(r.dirty, 0):<4} "
               f"{' · '.join(notes):40} {r.tree.path}")
     return 1 if problems else 0

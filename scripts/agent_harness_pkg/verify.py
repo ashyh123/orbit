@@ -3128,8 +3128,11 @@ try {{
         raise CheckFailed(f"fetch reply is not Response-like: {out!r}")
     if not out.get("iframeWaitOk"):
         raise CheckFailed(f"iframe waitForText did not succeed: {out!r}")
+    _check_frame_reading(ctx)
 
-    # A frame's text, a click by the text it shows, a "Searching…" line, setTimeout.
+
+def _check_frame_reading(ctx: VerifyContext) -> None:
+    """A frame's text, a click by the text it shows, a "Searching…" line, setTimeout."""
     code = f"""
 const p = await orbit.open({json.dumps(ctx.srv.url("/framed"))}, {{ new_tab: true }});
 try {{
