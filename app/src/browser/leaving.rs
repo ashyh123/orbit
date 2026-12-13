@@ -46,17 +46,32 @@ enum Step {
     Asked,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum LeaveScope {
+    #[default]
+    Window,
+    Subset,
+}
+
 /// One window's pages being asked whether the window may go.
 #[derive(Default)]
 pub(super) struct Leaving {
     /// A check is under way.
     active: bool,
+    /// Whether the active check covers the whole window or only a subset.
+    scope: LeaveScope,
+    /// The `(tab_id, webview.entity_id())` pairs started for the active check.
+    active_pages: Vec<(u64, gpui::EntityId)>,
     /// The pages not done yet.
     tabs: HashMap<u64, Step>,
     /// The user chose to stay on one of them.
     stayed: bool,
     /// Counts the checks, so a timer left from one does not act on the next.
     round: u64,
+    /// Monotonic counter bumped by `stop_asking_pages_to_leave`, so a Quit
+    /// waiting on a `Subset` check does not start stage 2 if cancelled during
+    /// the handoff.
+    cancel_epoch: u64,
     /// Pages asked by a check that ended before they answered. Their
     /// agreement may still come, and must not close their tab.
     late: HashSet<u64>,
@@ -77,11 +92,26 @@ impl Leaving {
         self.active
     }
 
-    fn start(&mut self, ids: impl IntoIterator<Item = u64>) {
+    fn start(&mut self, pages: impl IntoIterator<Item = (u64, gpui::EntityId)>, scope: LeaveScope) {
         self.round += 1;
         self.active = true;
+        self.scope = scope;
         self.stayed = false;
-        self.tabs = ids.into_iter().map(|id| (id, Step::Probing)).collect();
+        self.active_pages = pages.into_iter().collect();
+        self.tabs = self
+            .active_pages
+            .iter()
+            .map(|(id, _)| (*id, Step::Probing))
+            .collect();
+    }
+
+    fn already_asked_with(
+        &self,
+        exclude: &HashSet<(u64, gpui::EntityId)>,
+    ) -> HashSet<(u64, gpui::EntityId)> {
+        let mut already_asked = exclude.clone();
+        already_asked.extend(self.active_pages.iter().copied());
+        already_asked
     }
 
     fn is_asked(&self, id: u64) -> bool {
@@ -150,6 +180,8 @@ impl Leaving {
         }
         let may_go = !self.stayed;
         self.active = false;
+        self.scope = LeaveScope::default();
+        self.active_pages.clear();
         self.stayed = false;
         let mut still_asked: Vec<u64> = self
             .tabs
@@ -180,11 +212,15 @@ impl BrowserWindow {
     fn start_leaving_for_pages(
         &mut self,
         pages: Vec<(u64, gpui::Entity<Webview>)>,
+        scope: LeaveScope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let leaving = &mut self.page_ui.requests.leaving;
-        leaving.start(pages.iter().map(|(id, _)| *id));
+        leaving.start(
+            pages.iter().map(|(id, page)| (*id, page.entity_id())),
+            scope,
+        );
         let round = leaving.round;
         let question =
             gpui_cef::post_message_script(&format!("{ANSWER_PREFIX:?} + {HAS_BEEN_USED}"));
@@ -225,38 +261,91 @@ impl BrowserWindow {
         if pages.is_empty() {
             return BatchLeave::Immediate;
         }
-        self.start_leaving_for_pages(pages, window, cx);
+        self.start_leaving_for_pages(pages, LeaveScope::Subset, window, cx);
         let (answer, waiting) = oneshot::channel();
         self.page_ui.requests.leaving.waiters.push(answer);
         BatchLeave::Wait(waiting)
     }
 
+    fn window_leave_pages(
+        &self,
+        exclude: &HashSet<(u64, gpui::EntityId)>,
+    ) -> Vec<(u64, gpui::Entity<Webview>)> {
+        self.spaces
+            .iter()
+            .filter(|space| !space.is_agent_controlled())
+            .flat_map(|space| space.favorites.iter().chain(&space.tabs))
+            .filter(|tab| tab.crashed.is_none())
+            .filter_map(|tab| {
+                let webview = tab.webview.clone()?;
+                let key = (tab.id, webview.entity_id());
+                (!exclude.contains(&key)).then_some((tab.id, webview))
+            })
+            .collect()
+    }
+
     /// Asks this window's pages whether it may go, for Quit or for closing
     /// it. `None` when there is no page to ask; otherwise the answer comes,
-    /// `true` when the window may go. Asking again while a check is under
-    /// way waits for that one.
+    /// `true` when the window may go. Asking again while a window check is
+    /// under way waits for that one; if a `Subset` batch check is under way,
+    /// waits for it and then asks the remaining window pages.
     pub(crate) fn ask_pages_to_leave(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<oneshot::Receiver<bool>> {
+        self.ask_pages_to_leave_excluding(&HashSet::new(), window, cx)
+    }
+
+    fn ask_pages_to_leave_excluding(
+        &mut self,
+        exclude: &HashSet<(u64, gpui::EntityId)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<oneshot::Receiver<bool>> {
         if !self.page_ui.requests.leaving.is_running() {
-            let pages: Vec<(u64, gpui::Entity<Webview>)> = self
-                .spaces
-                .iter()
-                .filter(|space| !space.is_agent_controlled())
-                .flat_map(|space| space.favorites.iter().chain(&space.tabs))
-                .filter(|tab| tab.crashed.is_none())
-                .filter_map(|tab| Some((tab.id, tab.webview.clone()?)))
-                .collect();
+            let pages = self.window_leave_pages(exclude);
             if pages.is_empty() {
                 return None;
             }
-            self.start_leaving_for_pages(pages, window, cx);
+            self.start_leaving_for_pages(pages, LeaveScope::Window, window, cx);
+            let (answer, waiting) = oneshot::channel();
+            self.page_ui.requests.leaving.waiters.push(answer);
+            return Some(waiting);
         }
-        let (answer, waiting) = oneshot::channel();
-        self.page_ui.requests.leaving.waiters.push(answer);
-        Some(waiting)
+
+        if self.page_ui.requests.leaving.scope == LeaveScope::Window {
+            let (answer, waiting) = oneshot::channel();
+            self.page_ui.requests.leaving.waiters.push(answer);
+            return Some(waiting);
+        }
+
+        let leaving = &mut self.page_ui.requests.leaving;
+        let already_asked = leaving.already_asked_with(exclude);
+        let cancel_epoch = leaving.cancel_epoch;
+        let (sub_tx, sub_rx) = oneshot::channel();
+        leaving.waiters.push(sub_tx);
+        let (quit_tx, quit_rx) = oneshot::channel();
+        cx.spawn_in(window, async move |this, cx| {
+            if sub_rx.await != Ok(true) {
+                quit_tx.send(false).ok();
+                return;
+            }
+            let next = this.update_in(cx, |this, window, cx| {
+                if this.page_ui.requests.leaving.cancel_epoch != cancel_epoch {
+                    return None;
+                }
+                Some(this.ask_pages_to_leave_excluding(&already_asked, window, cx))
+            });
+            let may_go = match next {
+                Ok(Some(Some(next_rx))) => next_rx.await == Ok(true),
+                Ok(Some(None)) => true,
+                Ok(None) | Err(_) => false,
+            };
+            quit_tx.send(may_go).ok();
+        })
+        .detach();
+        Some(quit_rx)
     }
 
     /// Whether this window's pages are being asked whether it may go.
@@ -267,6 +356,7 @@ impl BrowserWindow {
     /// Stops asking, as if the user had stayed: another window's page kept
     /// Quit from going through.
     pub(crate) fn stop_asking_pages_to_leave(&mut self, cx: &mut Context<Self>) {
+        self.page_ui.requests.leaving.cancel_epoch += 1;
         self.page_ui.requests.leaving.give_up();
         self.settle_leaving(cx);
     }
@@ -385,10 +475,18 @@ impl BrowserWindow {
 mod tests {
     use super::*;
 
+    fn page(id: u64) -> (u64, gpui::EntityId) {
+        (id, gpui::EntityId::from(id + 1000))
+    }
+
+    fn pages<const N: usize>(ids: [u64; N]) -> [(u64, gpui::EntityId); N] {
+        ids.map(page)
+    }
+
     #[test]
     fn a_window_goes_once_every_page_agrees() {
         let mut leaving = Leaving::default();
-        leaving.start([1, 2, 3]);
+        leaving.start(pages([1, 2, 3]), LeaveScope::Window);
         // 1 was never used: nothing to ask it.
         assert!(!leaving.probed(1, false));
         assert!(leaving.probed(2, true));
@@ -410,7 +508,7 @@ mod tests {
     #[test]
     fn staying_on_one_page_keeps_the_window_and_ends_the_check() {
         let mut leaving = Leaving::default();
-        leaving.start([1, 2, 3]);
+        leaving.start(pages([1, 2, 3]), LeaveScope::Window);
         assert!(leaving.probed(1, true));
         assert!(leaving.probed(2, true));
         assert!(!leaving.probed(3, false));
@@ -434,7 +532,7 @@ mod tests {
     #[test]
     fn a_page_whose_prompt_was_taken_away_is_not_waited_for() {
         let mut leaving = Leaving::default();
-        leaving.start([1, 2]);
+        leaving.start(pages([1, 2]), LeaveScope::Window);
         assert!(leaving.probed(1, true));
         assert!(leaving.probed(2, true));
         leaving.stay(1);
@@ -447,7 +545,7 @@ mod tests {
     #[test]
     fn staying_on_a_page_outside_the_check_changes_nothing() {
         let mut leaving = Leaving::default();
-        leaving.start([1]);
+        leaving.start(pages([1]), LeaveScope::Window);
         leaving.stay(9);
         assert_eq!(leaving.finish(), None);
         // Nor does a tab's own close, outside any check, count as an answer.
@@ -457,7 +555,7 @@ mod tests {
     #[test]
     fn a_late_probe_answer_is_ignored() {
         let mut leaving = Leaving::default();
-        leaving.start([1]);
+        leaving.start(pages([1]), LeaveScope::Window);
         assert_eq!(leaving.probe_timed_out(), [1]);
         // Asked already, after the probe ran out of time.
         assert!(!leaving.probed(1, true));
@@ -470,7 +568,7 @@ mod tests {
         // With no check under way there is nothing to give up.
         leaving.give_up();
         assert_eq!(leaving.finish(), None);
-        leaving.start([1, 2]);
+        leaving.start(pages([1, 2]), LeaveScope::Window);
         leaving.give_up();
         assert_eq!(leaving.finish().map(|o| o.may_go), Some(false));
     }
@@ -478,19 +576,20 @@ mod tests {
     #[test]
     fn a_new_check_starts_a_new_round() {
         let mut leaving = Leaving::default();
-        leaving.start([1]);
+        leaving.start(pages([1]), LeaveScope::Window);
         let first = leaving.round;
         leaving.give_up();
         leaving.finish();
-        leaving.start([1]);
+        leaving.start(pages([1]), LeaveScope::Window);
         assert_ne!(leaving.round, first);
     }
 
     #[test]
     fn stay_cancels_batch_and_reports_remaining_asked_pages() {
         let mut leaving = Leaving::default();
-        leaving.start([10, 20]);
+        leaving.start(pages([10, 20]), LeaveScope::Subset);
         assert!(leaving.is_running());
+        assert_eq!(leaving.scope, LeaveScope::Subset);
         assert!(leaving.probed(10, true));
         assert!(leaving.probed(20, true));
         leaving.stay(10);
@@ -502,5 +601,88 @@ mod tests {
             })
         );
         assert!(!leaving.is_running());
+        assert_eq!(leaving.scope, LeaveScope::Window);
+        assert!(leaving.active_pages.is_empty());
+    }
+
+    #[test]
+    fn subset_scope_tracks_active_pages_and_extends_exclusions_by_tab_and_entity() {
+        let mut leaving = Leaving::default();
+        let tab_a = (1, gpui::EntityId::from(101));
+        let tab_b = (2, gpui::EntityId::from(202));
+        let tab_a_reloaded = (1, gpui::EntityId::from(199));
+
+        leaving.start([tab_a], LeaveScope::Subset);
+        assert_eq!(leaving.scope, LeaveScope::Subset);
+        assert_eq!(leaving.active_pages, vec![tab_a]);
+
+        let exclude = HashSet::from([tab_b]);
+        let already_asked = leaving.already_asked_with(&exclude);
+        assert!(already_asked.contains(&tab_a));
+        assert!(already_asked.contains(&tab_b));
+        // Same tab id with a different webview entity must still be checked.
+        assert!(!already_asked.contains(&tab_a_reloaded));
+    }
+
+    #[test]
+    fn scope_transitions_subset_to_window_and_resets_after_finish() {
+        let mut leaving = Leaving::default();
+        assert_eq!(leaving.scope, LeaveScope::Window);
+
+        let tab_a = page(1);
+        let tab_b = page(2);
+        leaving.start([tab_a], LeaveScope::Subset);
+        assert_eq!(leaving.scope, LeaveScope::Subset);
+        let already_asked = leaving.already_asked_with(&HashSet::new());
+        assert_eq!(already_asked, HashSet::from([tab_a]));
+
+        assert!(leaving.probed(tab_a.0, true));
+        assert!(leaving.agreed(tab_a.0));
+        assert_eq!(
+            leaving.finish(),
+            Some(Outcome {
+                may_go: true,
+                still_asked: vec![],
+            })
+        );
+        assert_eq!(leaving.scope, LeaveScope::Window);
+        assert!(leaving.active_pages.is_empty());
+
+        leaving.start([tab_b], LeaveScope::Window);
+        assert_eq!(leaving.scope, LeaveScope::Window);
+        assert_eq!(leaving.active_pages, vec![tab_b]);
+        assert!(leaving.probed(tab_b.0, true));
+        leaving.stay(tab_b.0);
+        assert_eq!(
+            leaving.finish(),
+            Some(Outcome {
+                may_go: false,
+                still_asked: vec![],
+            })
+        );
+        assert_eq!(leaving.scope, LeaveScope::Window);
+        assert!(leaving.active_pages.is_empty());
+    }
+
+    #[test]
+    fn default_scope_is_window_and_give_up_cancels_subset() {
+        let mut leaving = Leaving::default();
+        assert_eq!(leaving.scope, LeaveScope::Window);
+        assert!(leaving.active_pages.is_empty());
+
+        leaving.start(pages([1, 2]), LeaveScope::Subset);
+        assert_eq!(leaving.scope, LeaveScope::Subset);
+        assert!(leaving.probed(1, true));
+        leaving.give_up();
+        assert_eq!(
+            leaving.finish(),
+            Some(Outcome {
+                may_go: false,
+                still_asked: vec![1],
+            })
+        );
+        assert!(!leaving.is_running());
+        assert_eq!(leaving.scope, LeaveScope::Window);
+        assert!(leaving.active_pages.is_empty());
     }
 }

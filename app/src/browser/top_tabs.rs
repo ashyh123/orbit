@@ -4,8 +4,7 @@
 //!
 //! Deliberately minimal in v1: traffic lights on the left, compact pinned /
 //! favorite icon pills, horizontally scrollable tabs (with inline audio mute
-//! button only when audible/muted and a compact close button), `+` new tab,
-//! and a one-click button to switch back to the vertical sidebar.
+//! button only when audible/muted and a compact close button), and `+` new tab.
 
 use gpui::{
     div, prelude::*, px, rgba, AnyElement, Context, ElementId, InteractiveElement, MouseButton,
@@ -72,46 +71,6 @@ fn top_strip_icon_button(
 impl BrowserWindow {
     pub(super) fn is_top_tabs(&self) -> bool {
         crate::settings::current().tab_bar_layout == TabBarLayout::Top
-    }
-
-    /// Flips between vertical sidebar and horizontal top tab bar and saves it.
-    pub(super) fn toggle_tab_bar_layout(&mut self, cx: &mut Context<Self>) {
-        let mut next = (*crate::settings::current()).clone();
-        next.tab_bar_layout = match next.tab_bar_layout {
-            TabBarLayout::Sidebar => TabBarLayout::Top,
-            TabBarLayout::Top => TabBarLayout::Sidebar,
-        };
-        if next.tab_bar_layout == TabBarLayout::Top {
-            self.peeking = false;
-            self.peek_task = None;
-            self.sidebar_drag = None;
-        }
-        crate::settings::set(next);
-        cx.notify();
-    }
-
-    /// Minimal one-click icon button to flip between Sidebar and Top Tabs.
-    pub(super) fn render_layout_switch_button(
-        &self,
-        id: &'static str,
-        to_top: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (icon_name, label) = if to_top {
-            (
-                "layout-sidebar-left-collapse",
-                t("切换到顶部标签栏", "Switch to Top Tabs"),
-            )
-        } else {
-            (
-                "layout-sidebar-left-expand",
-                t("切换到侧边栏", "Switch to Sidebar"),
-            )
-        };
-        top_strip_icon_button(id, icon_name, label).on_click(cx.listener(|this, _, _, cx| {
-            cx.stop_propagation();
-            this.toggle_tab_bar_layout(cx);
-        }))
     }
 
     /// Renders the universal horizontal top tab strip on the window shell.
@@ -224,7 +183,6 @@ impl BrowserWindow {
                     .child(new_tab_button),
             )
             .children(toast_pill)
-            .child(self.render_layout_switch_button("switch-to-sidebar", false, cx))
     }
 
     fn top_tab_shell(

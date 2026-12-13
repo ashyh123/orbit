@@ -43,7 +43,7 @@
 | [BUG-033](#bug-033) | 已修复 | [P1] 组合框的关联列表尚未挂载时，误选其他列表中的同名项并提交 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
 | [BUG-034](#bug-034) | 已修复 | [P1] `last().all()` 将最后一项替换成第一项，导致点击错误 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
 | [BUG-035](#bug-035) | 已修复 | [P1] 仅修改原生下拉框时，标签休眠后丢失未提交的选择 | `app/src/browser/idle.rs` | 2026-12-13 |
-| [BUG-036](#bug-036) | 待修复 | [P1] 另一窗口删除前一项后，编辑快捷方式会覆盖下一项 | `app/src/browser/ntp.rs`、`app/src/ntp_store.rs` | 2026-12-13 |
+| [BUG-036](#bug-036) | 已修复 | [P1] 另一窗口删除前一项后，编辑快捷方式会覆盖下一项 | `app/src/browser/ntp.rs`、`app/src/ntp_store.rs` | 2026-12-13 |
 | [BUG-037](#bug-037) | 已修复 | [P2] `nth()` 等待忽略索引，不存在的第五项被判定可见 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
 | [BUG-038](#bug-038) | 已修复 | [P2] 同源 iframe 中的文字能等到，随后 `read()` 却读不到 | `app/src/agent/page.rs` | 2026-12-13 |
 | [BUG-039](#bug-039) | 已修复 | [P2] `agent-page-reading` 在 iframe 等待超时时仍通过 | `scripts/agent_harness_pkg/verify.py` | 2026-12-13 |
@@ -51,14 +51,20 @@
 | [BUG-041](#bug-041) | 已修复 | [P1] 右键关闭、批量清除等操作跳过网页离开确认，未保存的输入丢失 | `app/src/browser.rs`, `app/src/browser/page_requests.rs`, `app/src/browser/leaving.rs`, `app/src/browser/page_events.rs` | 2026-12-13 |
 | [BUG-042](#bug-042) | 已修复 | [P1] 普通网页与空白新标签分屏后，浏览器空闲时仍逐帧尝试加载 | `app/src/browser/split.rs` | 2026-12-13 |
 | [BUG-043](#bug-043) | 已修复 | [P1] 删除只含收藏的空间时提示没有标签，删除后也无法通过 ⌘⇧T 恢复 | `app/src/browser.rs` | 2026-12-13 |
-| [BUG-044](#bug-044) | 待修复 | [P2] 同一网址固定两次后，恢复会话丢失分屏并选错活动标签 | `app/src/browser/session.rs`、`app/src/browser/split.rs` | 2026-12-13 |
-| [BUG-045](#bug-045) | 待修复 | [P2] 新标签页共用搜索草稿和快捷方式编辑框，切空间仍会带过去 | `app/src/browser.rs`、`app/src/browser/ntp.rs` | 2026-12-13 |
-| [BUG-046](#bug-046) | 待修复 | [P2] 在新标签页的搜索框里按 ⌘Z，会重新打开刚关闭的网页 | `app/src/browser.rs`、`app/src/text_input.rs` | 2026-12-13 |
-| [BUG-047](#bug-047) | 待修复 | [P2] 固定或收藏空白新标签后，首次导航会改写固定网址 | `app/src/browser.rs`、`app/src/browser/ntp.rs` | 2026-12-13 |
-| [BUG-048](#bug-048) | 待修复 | [P2] ⌘⇧T 恢复标签后按 ⌘Z，同一次关闭会再次恢复 | `app/src/browser.rs` | 2026-12-13 |
-| [BUG-049](#bug-049) | 待修复 | [P2] 清除恰好一个后台标签后撤销，会抢走当前页焦点 | `app/src/browser.rs` | 2026-12-13 |
+| [BUG-044](#bug-044) | 已修复 | [P2] 同一网址固定两次后，恢复会话丢失分屏并选错活动标签 | `app/src/browser/session.rs`、`app/src/session.rs` | 2026-12-13 |
+| [BUG-045](#bug-045) | 已修复 | [P2] 新标签页共用搜索草稿和快捷方式编辑框，切空间仍会带过去 | `app/src/browser.rs`、`app/src/browser/ntp.rs` | 2026-12-13 |
+| [BUG-046](#bug-046) | 已修复 | [P2] 在新标签页的搜索框里按 ⌘Z，会重新打开刚关闭的网页 | `app/src/browser.rs`、`app/src/text_input.rs` | 2026-12-13 |
+| [BUG-047](#bug-047) | 已修复 | [P2] 固定或收藏空白新标签后，首次导航会改写固定网址 | `app/src/browser.rs`、`app/src/browser/ntp.rs` | 2026-12-13 |
+| [BUG-048](#bug-048) | 已修复 | [P2] ⌘⇧T 恢复标签后按 ⌘Z，同一次关闭会再次恢复 | `app/src/browser.rs`、`app/src/browser/session.rs` | 2026-12-13 |
+| [BUG-049](#bug-049) | 已修复 | [P2] 清除恰好一个后台标签后撤销，会抢走当前页焦点 | `app/src/browser.rs` | 2026-12-13 |
 | [BUG-050](#bug-050) | 已修复 | [P0] 前台启动在提前打开的窗口里 panic（`NtpPrefsStore` 尚未初始化） | `app/src/ntp_store.rs`、`app/src/browser/ntp.rs`、`app/src/main.rs`、`scripts/smoke_test.py` | 2026-12-13 |
-| [BUG-051](#bug-051) | 待修复 | [P2 UI/UX] 侧边栏与顶部标签栏混入一键布局切换按钮（且复用“收起侧边栏”图标），应收敛至外观设置 | `app/src/browser.rs`、`app/src/browser/top_tabs.rs` | 2026-12-13 |
+| [BUG-051](#bug-051) | 已修复 | [P2 UI/UX] 侧边栏与顶部标签栏混入一键布局切换按钮（且复用“收起侧边栏”图标），应收敛至外观设置 | `app/src/browser.rs`、`app/src/browser/top_tabs.rs`、`app/src/browser/pages.rs` | 2026-12-13 |
+| [BUG-052](#bug-052) | 已修复 | [P1] 清除标签等待确认时退出，未参与清除的页面会跳过离开确认 | `app/src/browser/leaving.rs` | 2026-12-14 |
+| [BUG-053](#bug-053) | 已修复 | [P1] 删除空间等待确认时移入的标签会被一并关闭，未询问其中的草稿 | `app/src/browser.rs` | 2026-12-14 |
+| [BUG-054](#bug-054) | 已修复 | [P2] 清除后台标签时点了离开，触发提示的页面却留下并抢走焦点 | `app/src/browser.rs` | 2026-12-14 |
+| [BUG-055](#bug-055) | 已修复 | [P2] 固定的新标签访问网页并休眠后，分屏仍把它当空白页 | `app/src/browser/split.rs` | 2026-12-14 |
+| [BUG-056](#bug-056) | 已修复 | [P2] 两个没有标签的空间仍会共用新标签页搜索草稿 | `app/src/browser/ntp.rs`、`app/src/browser.rs` | 2026-12-14 |
+| [BUG-057](#bug-057) | 已修复 | [P2] 中文输入提交后撤销，会把未提交的拼音写回搜索框 | `app/src/text_input.rs` | 2026-12-14 |
 
 ---
 
@@ -510,10 +516,10 @@
 <a id="bug-036"></a>
 ## BUG-036　另一窗口删除前一项后，编辑快捷方式会覆盖下一项
 
-- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser/ntp.rs`、`app/src/ntp_store.rs`
-- **复现（Rust 存储与编辑逻辑）** 初始顺序为 A、B、C，窗口一打开 B 的编辑框，窗口二删除 A，窗口一只把 B 改名为 B′。直接运行生产代码中的删除、保存闭包和 `update_ntp_prefs_at`，得到 `[B, B′]`，两项都指向 B，C 消失。无并发删除时得到 `[A, B′, C]`。未用原生双窗口点按复验。
-- **根因** `app/src/browser/ntp.rs:134–165,194–206,211–217` 保存了打开弹窗时的下标 1。`app/src/ntp_store.rs:175–193` 更新前重读了最新列表，但此时下标 1 指向 C。BUG-026 修复了不同字段之间的覆盖，列表项的身份仍会变化。
-- **建议与规避** 用稳定 ID 找到原项，或保存时校验原值，已变更、删除或无法唯一识别时提示重新打开。补测删除前项、删除当前项和并发改名。其他窗口改动列表后，先取消旧弹窗再重新编辑。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser/ntp.rs`、`app/src/ntp_store.rs`
+- **根因**：`ShortcutModalState` 保存了打开弹窗时的数组下标 `editing_custom_index`，并发删除前项后下标漂移指向下一项。
+- **修复**：为 `NtpShortcut` 增加稳定非零 `id`（加载与变更时通过 `ensure_shortcut_ids` 自动迁移旧数据），弹窗改存 `editing_shortcut_id` + `original_shortcut`；抽离 `apply_shortcut_edit` 按 ID 更新并在目标已删除或被修改时返回 `Deleted`/`Conflict`、保留弹窗提示重新打开；删除快捷方式也改为按 `custom_id` 移除。
+- **验证**：`cargo test -p orbit-browser -- ntp` 及全量检查；完整排查记录见 `git show 4e28be3:docs/bugs.md`。
 
 ---
 
@@ -599,60 +605,60 @@
 <a id="bug-044"></a>
 ## BUG-044　同一网址固定两次后，恢复会话丢失分屏并选错活动标签
 
-- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser/session.rs`、`app/src/browser/split.rs`
-- **复现** 在同一空间两次打开相同网址，各按 ⌘D 固定，保持第二项活动并按 ⌃⇧S 分屏。保存会话再启动独立实例，两项仍在，选中项却变成第一项，窗格从 2 个变成 1 个。只改变第二个网址时分屏和选中项都正确。同网址的收藏组合也能复现。
-- **根因** `app/src/browser/session.rs:420–432,523–524` 仅用类型和网址标识固定项或收藏。`536–546,595–602,623–624` 恢复左右两侧和活动项时都命中第一条。`app/src/browser/split.rs:560–567` 忽略左右 ID 相同的分屏。
-- **建议与规避** 为固定项和收藏持久化稳定标识，旧会话按同网址出现顺序兼容。回归检查重启后左右成员、活动项和比例。暂将同网址副本保留在今日标签页，或重启后手动重新分屏。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/session.rs`、`app/src/browser/session.rs`
+- **根因**：`TabRef::Pin`/`Favorite` 仅保存网址，同网址出现两次时保存与恢复都命中第一条，导致左右窗格合并为同一 ID 被分屏忽略且活动页选错。
+- **修复**：新增向后兼容的 `TabRef::PinAt(String, usize)` 与 `TabRef::FavoriteAt(String, usize)`（序号 0 仍序列化为 `Pin`/`Favorite` 兼容旧会话）；`browser/session.rs` 新增 `pin_tab_ref`/`favorite_tab_ref`/`find_restored_in_space` 按同空间同网址出现序号保存与还原。
+- **验证**：`cargo test -p orbit-browser -- session split`（54 passed）及全量检查；完整排查记录见 `git show 4e28be3:docs/bugs.md`。
 
 ---
 
 <a id="bug-045"></a>
 ## BUG-045　新标签页共用搜索草稿和快捷方式编辑框，切空间仍会带过去
 
-- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/ntp.rs`
-- **复现** ⌘T 输入 `a`，再次 ⌘T，新页仍显示 `a`。改成 `b` 再回原页，原页也变成 `b`。关闭原页后再新建也会带出旧词。同一窗口中切换至另一个空间同样复现。打开添加快捷方式弹窗后创建新标签，弹窗状态仍在。
-- **根因** `app/src/browser.rs:1217,1332,1982–1989` 每个窗口只有一份 `NtpState`。`app/src/browser/ntp.rs:47–57,108–131,159–165,286–310` 为各页复用输入控件、查询与弹窗状态。
-- **建议与规避** 将查询、焦点和弹窗等临时状态按标签 ID 隔离，在关闭或导航后释放。继续共用主题等偏好。补测连续新建、跨空间、关闭后再新建。暂在切换前清空未提交文字并关闭弹窗。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser.rs`、`app/src/browser/ntp.rs`
+- **根因**：每个窗口仅维护一份 `NtpState`，导致不同标签与空间的搜索词、下拉框、弹窗和抽屉互相串用。
+- **修复**：将瞬态 UI 状态迁入按 `tab_id` 索引的 `NtpState::drafts: HashMap<u64, NtpTabDraft>`（保留偏好共享），暴露 `has_focused_field` 供 `in_a_field` 检查，并在导航离开、卸载、关闭、清除和删空间时调用 `remove_tab` 释放旧草稿。
+- **验证**：`cargo test -p orbit-browser -- ntp` 及全量检查；完整排查记录见 `git show 4e28be3:docs/bugs.md`。
 
 ---
 
 <a id="bug-046"></a>
 ## BUG-046　在新标签页的搜索框里按 ⌘Z，会重新打开刚关闭的网页
 
-- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`、`app/src/text_input.rs`
-- **复现** 先关闭一张普通页面，再按 ⌘T，输入 `a`，确认搜索框有焦点。按 ⌘Z 后刚关闭的网页被重新打开并抢走焦点，原搜索词仍为 `a`。没有关闭记录时不会切页。通过 GPUI 派发上述按键复验。
-- **根因** `app/src/browser.rs:3742–3747` 的 `in_a_field` 只覆盖查找、侧栏筛选和两种重命名输入框。`app/src/text_input.rs:1007–1030` 未消费撤销动作，`app/src/browser.rs:6614–6619,2257–2272` 误把它交给标签恢复逻辑。
-- **建议与规避** 编辑控件有焦点时优先处理文本撤销，至少阻止恢复标签。补测搜索框和快捷方式名称、网址两个输入框，确保关闭记录不被消费。暂用退格或全选后重输。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser.rs`、`app/src/text_input.rs`
+- **根因**：`TextInput` 未处理 `Undo`/`Redo` 动作且 `in_a_field` 未覆盖 NTP 输入框，导致 `⌘Z` 冒泡到 `BrowserWindow::undo_close`。
+- **修复**：为 `TextInput` 补齐 `undo_stack`/`redo_stack` 并绑定 `Undo`/`Redo`（栈空时也消费事件防止冒泡），同时在 `BrowserWindow::in_a_field` 中接入 `self.ntp.has_focused_field(window)`。
+- **验证**：`cargo test -p orbit-browser` 及全量检查；完整排查记录见 `git show 4e28be3:docs/bugs.md`。
 
 ---
 
 <a id="bug-047"></a>
 ## BUG-047　固定或收藏空白新标签后，首次导航会改写固定网址
 
-- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/ntp.rs`
-- **复现** ⌘T、⌘D 后从新标签搜索框打开本地网址，⌘W 卸载并重新激活该固定项，显示的是刚访问的网址。再改动其他固定项并保存，`ui-preferences.json` 中原本的 `orbit://newtab` 也被替换。收藏同样复现。先固定普通网页再导航则能回到原网址。
-- **根因** `app/src/browser/ntp.rs:228–244` 调用 `app/src/browser.rs:2066–2086`，直接把目标写进 `tab.url`。对固定项和收藏，该字段也是卸载后的返回地址和 `2572–2582` 的持久化来源。
-- **建议与规避** 保存固定地址和实际浏览位置时使用不同字段，或明确禁止固定空白页。回归覆盖搜索、快捷方式、卸载重开和重启。暂通过 ⌘T 打开空白页，访问预期网站后再固定。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser.rs`、`app/src/browser/ntp.rs`
+- **根因**：`navigate_active_new_tab` 直接覆写 `tab.url`，破坏了固定项/收藏的原始返回地址与持久化来源。
+- **修复**：抽离 `apply_new_tab_navigation(tab, url, is_favorite)`：固定项/收藏保留 `tab.url == "orbit://newtab"`，将目标写入 `tab.resume_url`；普通今日标签仍更新 `tab.url`；同步更新 `activate`/`Tab::title` 检查 `resume_url.is_none()`。
+- **验证**：`cargo test -p orbit-browser -- new_tab`（5 passed）及全量检查；完整排查记录见 `git show 4e28be3:docs/bugs.md`。
 
 ---
 
 <a id="bug-048"></a>
 ## BUG-048　⌘⇧T 恢复标签后按 ⌘Z，同一次关闭会再次恢复
 
-- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`
-- **复现** 打开 A，⌘W 关闭，⌘⇧T 恢复，未再输入内容时按 ⌘Z。侧栏出现两个 A，标签 ID 各不相同。只按 ⌘Z 时恢复一份。
-- **根因** `app/src/browser.rs:2174–2183,2233` 同时记录最近关闭和撤销批次。`1639–1646` 的 `reopen_closed` 只消耗前者，`2276–2332` 的 `undo_close` 仍能恢复同一项。
-- **建议与规避** 使用共享的关闭记录 ID，两种恢复操作同步消费。补测同网址多次关闭、历史菜单按序恢复和批量清除后部分恢复。暂对同一次关闭只选一种恢复方式。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser.rs`、`app/src/browser/session.rs`
+- **根因**：`self.closed` 与 `self.undo_closed` 独立记录，两种恢复操作互不同步消费。
+- **修复**：引入 `next_close_id`，以 `ClosedEntry { close_id, url, title }` 与 `ClosedTab.close_id` 共享同一关闭标识；`reopen_closed` 同步移除 `undo_closed` 中对应项并清理空批次与延迟图标，`undo_close` 同步从 `closed` 中移除已恢复批次的 ID。
+- **验证**：`cargo test -p orbit-browser` 及全量检查；完整排查记录见 `git show 4e28be3:docs/bugs.md`。
 
 ---
 
 <a id="bug-049"></a>
 ## BUG-049　清除恰好一个后台标签后撤销，会抢走当前页焦点
 
-- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`
-- **复现** 两个普通标签 A、B，B 活动。按 ⌘⇧K 清除后台的 A，再按 ⌘Z，窗口跳到 A。若同时清除两个后台标签，撤销后仍停在当前页。两组均通过 GPUI 按键复验。
-- **根因** `app/src/browser.rs:2698–2729` 只保存清除的项目。`2274–2281,2329–2331` 期望批量清除后在后台恢复，却用 `batch.len() == 1` 判断是否为单页关闭。
-- **建议与规避** 在撤销记录中保存操作种类，让清除操作无论恢复多少项都保留当前活动页。补测清除一项、两项以及单独关闭。暂在撤销后切回原页。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser.rs`
+- **根因**：`undo_close` 用 `batch.len() == 1` 区分单关与批量清除，误把清除 1 个后台标签当成单页关闭并抢走焦点。
+- **修复**：定义 `UndoBatchKind { CloseTab, ClearUnpinned }` 与 `UndoBatch { kind, tabs }`；仅当 `kind == CloseTab && tabs.len() == 1` 时聚焦恢复页，撤销 `ClearUnpinned` 无论项数均在后台恢复。
+- **验证**：`cargo test -p orbit-browser` 及全量检查；完整排查记录见 `git show 4e28be3:docs/bugs.md`。
 
 ---
 
@@ -669,14 +675,67 @@
 <a id="bug-051"></a>
 ## BUG-051　侧边栏顶栏出现两个一模一样的“收起侧边栏”图标，且布局切换按钮缺少悬停提示
 
-- **状态** `待修复` · P2 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/top_tabs.rs`
-- **现象** 在侧边栏模式下，窗口左上角侧边栏顶栏同时出现两个完全相同的“侧边栏收缩”图标（一个紧挨红黄绿交通灯右侧，一个在放大镜筛选按钮左侧），且右侧按钮鼠标悬停时没有提示文字。
-- **根因**（见 `origin/main` / `v0.3.9`）
-  1. `app/src/browser.rs:4335-4347`（`render_titlebar`）在侧边栏顶栏同时放了两个不同功能的按钮：左侧 `render_sidebar_toggle("sidebar", cx)`（隐藏/显示侧边栏 `⌘S`，`app/src/browser.rs:4150-4167`）和右侧 `render_layout_switch_button("switch-to-top-tabs", true, cx)`（将标签栏切换为顶部横向模式，`app/src/browser/top_tabs.rs:94-114`）。
-  2. 两个按钮复用了完全相同的图标 `layout-sidebar-left-collapse.svg`（`app/src/browser.rs:4154` 与 `app/src/browser/top_tabs.rs:102`），顶部标签栏右上角（`app/src/browser/top_tabs.rs:227`）也挂了对应的 `switch-to-sidebar` 按钮。
-  3. `top_strip_icon_button`（`app/src/browser/top_tabs.rs:50-71`）只设置了 `.aria_label(label)`，没有调用 `ui::labelled`（`app/src/ui.rs:69-71`），导致鼠标悬停无 tooltip 提示。
-- **修复方案（已确认）**
-  1. 彻底移除侧边栏顶栏的 `switch-to-top-tabs` 按钮（`app/src/browser.rs:4339, 4345`）与顶部标签栏右上角的 `switch-to-sidebar` 按钮（`app/src/browser/top_tabs.rs:227`），删除不再使用的 `render_layout_switch_button` 与 `toggle_tab_bar_layout`。
-  2. 侧边栏与顶部标签栏完全解耦，布局选择统一收敛到「设置 → 外观」（`app/src/extensions/settings.html:131-139` 已有「侧边栏 / 顶部标签栏」选项）。
-  3. 在设置变更回调切到 `TabBarLayout::Top` 时同步清理 `peeking`、`peek_task`、`sidebar_drag` 等仅属于侧边栏的临时状态，避免残留；补测验证切换布局时不残留侧边栏临时态。
-- **临时规避** 左边图标是隐藏/显示侧边栏（同 `⌘S`），右边图标是切换到顶部标签栏；也可直接在「设置 → 外观」中切换回侧边栏或顶部标签栏。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser.rs`、`app/src/browser/top_tabs.rs`、`app/src/browser/pages.rs`
+- **根因**：`render_titlebar` 同时放了 `sidebar` 与复用了相同图标且无 tooltip 的 `switch-to-top-tabs`，顶部标签栏右上角也挂了 `switch-to-sidebar`。
+- **修复**：移除 `switch-to-top-tabs` 与 `switch-to-sidebar` 按钮，删除 `render_layout_switch_button` 与 `toggle_tab_bar_layout`，布局切换统一收敛至「设置 → 外观」；新增 `apply_tab_bar_layout_change` 并在 `pages.rs::change_setting`（`tab_bar_layout` / `reset_appearance`）切至 `Top` 时清理 `peeking`、`peek_task`、`sidebar_drag`。
+- **验证**：`cargo test -p orbit-browser` 及全量检查；完整排查记录见 `git show 4e28be3:docs/bugs.md`。
+
+---
+
+<a id="bug-052"></a>
+## BUG-052　清除标签等待确认时退出，未参与清除的页面会跳过离开确认
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/browser/leaving.rs`
+- **根因**：`ask_pages_to_leave` 在已有检查进行时直接把退出请求追加到同一 `waiters`，未区分 `clear_unpinned`/`delete_space` 启动的子集检查与整窗退出检查，导致未参与子集的活动页跳过 `beforeunload`。
+- **修复**：在 `Leaving` 中新增 `LeaveScope { Window, Subset }`、`active_pages: Vec<(u64, EntityId)>` 和 `cancel_epoch`；退出请求遇到运行中的 `Subset` 时先等待子集结束，若子集通过且未被取消，再经 `ask_pages_to_leave_excluding` 补问所有未包含的页面；`stop_asking_pages_to_leave` 递增 `cancel_epoch` 并中止两阶段检查。
+- **验证**：`cargo test -p orbit-browser -- leaving` 及全量门禁。
+
+---
+
+<a id="bug-053"></a>
+## BUG-053　删除空间等待确认时移入的标签会被一并关闭，未询问其中的草稿
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/browser.rs`
+- **根因**：`delete_space` 仅询问发起时的页面，`delete_space_now` 按空间 ID 删除全部当前成员，等待期间移入或重载的新页面未经确认即被关闭。
+- **修复**：提取 `space_live_pages` 与 `unapproved_page_keys` 并新增 `delete_space_after_asking(id, approved, ...)`；确认返回后重新核对所有未批准的 `(tab_id, entity_id)` 活页，有新增或更换实例则继续补问，全部批准后才执行 `delete_space_now`。
+- **验证**：`unapproved_page_keys_filters_only_already_approved_pairs` 及全量门禁。
+
+---
+
+<a id="bug-054"></a>
+## BUG-054　清除后台标签时点了离开，触发提示的页面却留下并抢走焦点
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/browser.rs`
+- **根因**：`watch_page_requests` 为显示 `beforeunload` 提示会激活候选页，`clear_unpinned_now` 却再次用 `self.shows_tab(id)` 跳过该候选，导致点了“离开”仍被保留且抢走焦点。
+- **修复**：`clear_unpinned` 记录发起时的 `origin_active`；`clear_unpinned_now` 不再以当前 `shows_tab(id)` 排除原候选，并在移除活动候选前清理分屏/`recent`/`last_active`/NTP 草稿，完成后经 `resolve_clear_unpinned_focus` 恢复至原活动页（或首个剩余标签）。
+- **验证**：`resolve_clear_unpinned_focus_restores_origin_or_falls_back` 及全量门禁。
+
+---
+
+<a id="bug-055"></a>
+## BUG-055　固定的新标签访问网页并休眠后，分屏仍把它当空白页
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/browser/split.rs`
+- **根因**：固定新标签保留 `tab.url = "orbit://newtab"`，休眠时实际网址存入 `tab.resume_url`；`is_unloaded_ntp_tab` 只检查 `tab.url`，误将可唤醒的已访问固定页当成空白页拒绝分屏。
+- **修复**：`is_unloaded_ntp_tab` 改为优先检查 `tab.resume_url.as_deref().unwrap_or(&tab.url)`，同时保留空白新标签页的分屏保护。
+- **验证**：`unloaded_ntp_tab_is_detected_and_skipped_by_split_sync_loader` 及全量门禁。
+
+---
+
+<a id="bug-056"></a>
+## BUG-056　两个没有标签的空间仍会共用新标签页搜索草稿
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/browser/ntp.rs`、`app/src/browser.rs`
+- **根因**：`NtpState::active_key` 把所有 `active = None` 映射为同一个键 `0`，导致多个空空间共用一份 `NtpTabDraft` 与输入控件。
+- **修复**：引入 `NtpDraftKey { Tab(u64), EmptySpace(u64) }`（含 `id_suffix` 隔离元素 ID）和 `remove_space`，按 `space.id` 隔离空空间草稿，并在 `delete_space_now` 删除空间时释放。
+- **验证**：`ntp_draft_table_isolates_tabs_and_remove_tab_clears_state` 及全量门禁。
+
+---
+
+<a id="bug-057"></a>
+## BUG-057　中文输入提交后撤销，会把未提交的拼音写回搜索框
+
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `app/src/text_input.rs`
+- **根因**：组字过程中直接写入拼音，提交时以含拼音的 `content` 压入撤销栈，`unmark_text` 结束组字又未压栈，导致撤销把未提交拼音写回正文。
+- **修复**：在 `TextInput` 中增加 `composition_undo: Option<UndoSnapshot>`，首次进入组字时保存组字前原文与选区，在 `replace_text_in_range` / `unmark_text` / 空标记结束时原子提交（未变化则不入栈），并在 `undo` / `redo` / `set_text` / `accept_completion` 时清理。
+- **验证**：`text_input` 四项 IME 回归单测及全量门禁。

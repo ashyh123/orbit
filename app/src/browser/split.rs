@@ -651,7 +651,7 @@ impl Splits {
 /// Whether `tab` is an unloaded new-tab page that should not enter a split or
 /// trigger a lazy `load_tab` loop during `sync_split`.
 fn is_unloaded_ntp_tab(tab: &Tab) -> bool {
-    tab.webview.is_none() && super::is_new_tab_url(&tab.url)
+    tab.webview.is_none() && super::is_new_tab_url(tab.resume_url.as_deref().unwrap_or(&tab.url))
 }
 
 /// Whether `tab` is missing a webview and can safely be lazy-loaded for a split.
@@ -3255,9 +3255,28 @@ mod tests {
             "Example".to_string(),
             false,
         );
+        let mut pinned_navigated_slept = Tab::unloaded(
+            3,
+            super::super::NEW_TAB_URL.to_string(),
+            "Example".to_string(),
+            true,
+        );
+        pinned_navigated_slept.resume_url = Some("https://example.com".to_string());
+        let mut unloaded_resume_ntp = Tab::unloaded(
+            4,
+            "https://example.com".to_string(),
+            "New Tab".to_string(),
+            false,
+        );
+        unloaded_resume_ntp.resume_url = Some(super::super::NEW_TAB_URL.to_string());
+
         assert!(is_unloaded_ntp_tab(&unloaded_ntp));
         assert!(!should_load_split_tab(&unloaded_ntp));
         assert!(!is_unloaded_ntp_tab(&unloaded_page));
         assert!(should_load_split_tab(&unloaded_page));
+        assert!(!is_unloaded_ntp_tab(&pinned_navigated_slept));
+        assert!(should_load_split_tab(&pinned_navigated_slept));
+        assert!(is_unloaded_ntp_tab(&unloaded_resume_ntp));
+        assert!(!should_load_split_tab(&unloaded_resume_ntp));
     }
 }

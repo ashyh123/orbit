@@ -1299,6 +1299,7 @@ impl BrowserWindow {
                 }
             }
             self.remove_space_preview(space_id, cx);
+            self.ntp.remove_space(space_id);
             if notify_agent_closed {
                 cx.defer(move |cx| crate::agent::on_agent_space_closed(connection, space_id, cx));
             }

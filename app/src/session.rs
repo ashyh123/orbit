@@ -121,6 +121,16 @@ pub enum TabRef {
     Today(usize),
     Pin(#[serde(deserialize_with = "deserialize_current_url")] String),
     Favorite(#[serde(deserialize_with = "deserialize_current_url")] String),
+    #[serde(rename = "pin_at")]
+    PinAt(
+        #[serde(deserialize_with = "deserialize_current_url")] String,
+        usize,
+    ),
+    #[serde(rename = "favorite_at")]
+    FavoriteAt(
+        #[serde(deserialize_with = "deserialize_current_url")] String,
+        usize,
+    ),
 }
 
 impl Serialize for TabRef {
@@ -129,6 +139,12 @@ impl Serialize for TabRef {
             Self::Today(index) => json!({ "today": index }).serialize(serializer),
             Self::Pin(url) => json!({ "pin": url }).serialize(serializer),
             Self::Favorite(url) => json!({ "favorite": url }).serialize(serializer),
+            Self::PinAt(url, occurrence) => {
+                json!({ "pin_at": [url, occurrence] }).serialize(serializer)
+            }
+            Self::FavoriteAt(url, occurrence) => {
+                json!({ "favorite_at": [url, occurrence] }).serialize(serializer)
+            }
         }
     }
 }
@@ -607,6 +623,31 @@ mod tests {
         assert!(legacy_decoded.extra.is_empty());
         assert_eq!(legacy_decoded.share, 0.4);
         assert!(legacy_decoded.row_is_right);
+    }
+
+    #[test]
+    fn duplicate_pin_and_favorite_refs_round_trip_and_keep_legacy_json() {
+        let legacy_pin: TabRef =
+            serde_json::from_value(json!({ "pin": "https://a.test" })).unwrap();
+        let legacy_fav: TabRef =
+            serde_json::from_value(json!({ "favorite": "https://a.test" })).unwrap();
+        assert_eq!(legacy_pin, TabRef::Pin("https://a.test".into()));
+        assert_eq!(legacy_fav, TabRef::Favorite("https://a.test".into()));
+
+        for tab_ref in [
+            TabRef::Pin("https://a.test".into()),
+            TabRef::PinAt("https://a.test".into(), 1),
+            TabRef::Favorite("https://a.test".into()),
+            TabRef::FavoriteAt("https://a.test".into(), 2),
+        ] {
+            let encoded = serde_json::to_value(&tab_ref).unwrap();
+            let decoded: TabRef = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, tab_ref);
+        }
+
+        // Empty URLs are rejected for occurrence-aware variants too.
+        assert!(serde_json::from_value::<TabRef>(json!({ "pin_at": ["", 1] })).is_err());
+        assert!(serde_json::from_value::<TabRef>(json!({ "favorite_at": ["", 1] })).is_err());
     }
 
     #[test]

@@ -37,8 +37,17 @@ const BADGE_PALETTE: &[u32] = &[
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NtpShortcut {
+    #[serde(default)]
+    pub id: u64,
     pub name: String,
     pub url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutEditResult {
+    Saved,
+    Deleted,
+    Conflict,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +150,7 @@ pub struct ResolvedShortcut {
     pub name: String,
     pub url: String,
     pub host: String,
-    pub custom_index: Option<usize>,
+    pub custom_id: Option<u64>,
     pub badge_color: u32,
 }
 
@@ -184,10 +193,93 @@ impl NtpPrefsStore {
         if let Some(path) = self.path.as_deref() {
             self.prefs = update_ntp_prefs_at(path, f);
         } else {
+            ensure_shortcut_ids(&mut self.prefs);
             f(&mut self.prefs);
+            ensure_shortcut_ids(&mut self.prefs);
         }
         cx.notify();
     }
+}
+
+/// Returns the next unused non-zero shortcut ID for `prefs`.
+pub fn next_shortcut_id(prefs: &NtpPrefs) -> u64 {
+    prefs
+        .custom_shortcuts
+        .iter()
+        .map(|s| s.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1)
+}
+
+/// Ensures every custom shortcut has a stable, unique, non-zero ID.
+/// Returns `true` if any ID was assigned or deduplicated.
+pub fn ensure_shortcut_ids(prefs: &mut NtpPrefs) -> bool {
+    let mut seen = HashSet::with_capacity(prefs.custom_shortcuts.len());
+    let mut next = next_shortcut_id(prefs);
+    let mut changed = false;
+    for shortcut in &mut prefs.custom_shortcuts {
+        if shortcut.id == 0 || !seen.insert(shortcut.id) {
+            while seen.contains(&next) || next == 0 {
+                next = next.saturating_add(1);
+            }
+            shortcut.id = next;
+            seen.insert(next);
+            next = next.saturating_add(1);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Appends a new custom shortcut with a fresh stable ID and unhides its host.
+pub fn add_shortcut(prefs: &mut NtpPrefs, name: String, url: String) -> u64 {
+    ensure_shortcut_ids(prefs);
+    let id = next_shortcut_id(prefs);
+    let host = display_host(&url);
+    prefs.custom_shortcuts.push(NtpShortcut { id, name, url });
+    prefs
+        .hidden_hosts
+        .retain(|hidden| !hidden.eq_ignore_ascii_case(&host));
+    id
+}
+
+/// Applies an edit to the custom shortcut identified by `editing_id`.
+///
+/// Refuses to overwrite if the shortcut was deleted or modified by another
+/// window since the edit modal opened.
+pub fn apply_shortcut_edit(
+    prefs: &mut NtpPrefs,
+    editing_id: u64,
+    original: &NtpShortcut,
+    updated: NtpShortcut,
+) -> ShortcutEditResult {
+    ensure_shortcut_ids(prefs);
+    let Some(current) = prefs
+        .custom_shortcuts
+        .iter_mut()
+        .find(|s| s.id == editing_id)
+    else {
+        return ShortcutEditResult::Deleted;
+    };
+    if current.name != original.name || current.url != original.url {
+        return ShortcutEditResult::Conflict;
+    }
+    current.name = updated.name;
+    current.url = updated.url;
+    let host = display_host(&current.url);
+    prefs
+        .hidden_hosts
+        .retain(|hidden| !hidden.eq_ignore_ascii_case(&host));
+    ShortcutEditResult::Saved
+}
+
+/// Removes the custom shortcut with the given stable ID, returning `true` if removed.
+pub fn remove_shortcut_by_id(prefs: &mut NtpPrefs, id: u64) -> bool {
+    let before = prefs.custom_shortcuts.len();
+    prefs.custom_shortcuts.retain(|s| s.id != id);
+    prefs.custom_shortcuts.len() != before
 }
 
 /// Reads the latest prefs from `path`, applies a field mutation, and writes
@@ -195,6 +287,7 @@ impl NtpPrefsStore {
 pub fn update_ntp_prefs_at(path: &Path, f: impl FnOnce(&mut NtpPrefs)) -> NtpPrefs {
     let mut prefs = load_ntp_prefs_from(path);
     f(&mut prefs);
+    ensure_shortcut_ids(&mut prefs);
     save_ntp_prefs_to(path, &prefs);
     prefs
 }
@@ -203,7 +296,9 @@ fn load_ntp_prefs_from(path: &Path) -> NtpPrefs {
     let Ok(bytes) = std::fs::read(path) else {
         return NtpPrefs::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    let mut prefs: NtpPrefs = serde_json::from_slice(&bytes).unwrap_or_default();
+    ensure_shortcut_ids(&mut prefs);
+    prefs
 }
 
 fn save_ntp_prefs_to(path: &Path, prefs: &NtpPrefs) {
@@ -254,7 +349,7 @@ fn push_shortcut(
     seen_hosts: &mut HashSet<String>,
     name: &str,
     raw_url: &str,
-    custom_index: Option<usize>,
+    custom_id: Option<u64>,
     hidden_hosts: Option<&HashSet<String>>,
 ) {
     let Some(url) = normalize_shortcut_url(raw_url) else {
@@ -282,7 +377,7 @@ fn push_shortcut(
         name: display_name,
         url,
         host,
-        custom_index,
+        custom_id,
         badge_color,
     });
 }
@@ -298,7 +393,7 @@ pub fn resolve_shortcuts(
     let mut out = Vec::with_capacity(max_slots.min(16));
     let mut seen_hosts = HashSet::new();
 
-    for (idx, shortcut) in prefs.custom_shortcuts.iter().enumerate() {
+    for shortcut in &prefs.custom_shortcuts {
         if out.len() >= max_slots {
             break;
         }
@@ -307,7 +402,7 @@ pub fn resolve_shortcuts(
             &mut seen_hosts,
             &shortcut.name,
             &shortcut.url,
-            Some(idx),
+            Some(shortcut.id),
             None,
         );
     }
@@ -369,6 +464,7 @@ mod tests {
             show_resume: false,
             show_bookmarks: true,
             custom_shortcuts: vec![NtpShortcut {
+                id: 1,
                 name: "Rust".to_string(),
                 url: "https://www.rust-lang.org".to_string(),
             }],
@@ -413,14 +509,17 @@ mod tests {
         let prefs = NtpPrefs {
             custom_shortcuts: vec![
                 NtpShortcut {
+                    id: 10,
                     name: "My GitHub".to_string(),
                     url: "github.com".to_string(),
                 },
                 NtpShortcut {
+                    id: 11,
                     name: "Dup GitHub".to_string(),
                     url: "https://www.github.com/trending".to_string(),
                 },
                 NtpShortcut {
+                    id: 12,
                     name: "Bad".to_string(),
                     url: "not valid".to_string(),
                 },
@@ -446,10 +545,10 @@ mod tests {
         let resolved = resolve_shortcuts(&prefs, &top_sites, 8);
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0].name, "My GitHub");
-        assert_eq!(resolved[0].custom_index, Some(0));
+        assert_eq!(resolved[0].custom_id, Some(10));
         assert_eq!(resolved[0].host, "github.com");
         assert_eq!(resolved[1].name, "Docs.rs");
-        assert_eq!(resolved[1].custom_index, None);
+        assert_eq!(resolved[1].custom_id, None);
         assert_eq!(resolved[1].host, "docs.rs");
     }
 
@@ -498,10 +597,11 @@ mod tests {
 
         // Window A adds a shortcut.
         update_ntp_prefs_at(&path, |prefs| {
-            prefs.custom_shortcuts.push(NtpShortcut {
-                name: "Rust".to_string(),
-                url: "https://www.rust-lang.org".to_string(),
-            });
+            add_shortcut(
+                prefs,
+                "Rust".to_string(),
+                "https://www.rust-lang.org".to_string(),
+            );
         });
 
         // Window B changes theme without clobbering Window A's shortcut.
@@ -511,16 +611,14 @@ mod tests {
         assert_eq!(after_b.theme, NtpTheme::Forest);
         assert_eq!(after_b.custom_shortcuts.len(), 1);
         assert_eq!(after_b.custom_shortcuts[0].name, "Rust");
+        assert_eq!(after_b.custom_shortcuts[0].id, 1);
 
         // Reload and verify opposite order: Window B toggles logo, Window A adds another shortcut.
         update_ntp_prefs_at(&path, |prefs| {
             prefs.logo = NtpLogo::Sedna;
         });
         update_ntp_prefs_at(&path, |prefs| {
-            prefs.custom_shortcuts.push(NtpShortcut {
-                name: "Docs".to_string(),
-                url: "https://docs.rs".to_string(),
-            });
+            add_shortcut(prefs, "Docs".to_string(), "https://docs.rs".to_string());
         });
 
         let reloaded = load_ntp_prefs_from(&path);
@@ -528,7 +626,9 @@ mod tests {
         assert_eq!(reloaded.logo, NtpLogo::Sedna);
         assert_eq!(reloaded.custom_shortcuts.len(), 2);
         assert_eq!(reloaded.custom_shortcuts[0].name, "Rust");
+        assert_eq!(reloaded.custom_shortcuts[0].id, 1);
         assert_eq!(reloaded.custom_shortcuts[1].name, "Docs");
+        assert_eq!(reloaded.custom_shortcuts[1].id, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -542,6 +642,120 @@ mod tests {
         let resolved = resolve_shortcuts(&prefs, &[], 8);
         let hosts: Vec<&str> = resolved.iter().map(|s| s.host.as_str()).collect();
         assert_eq!(hosts, vec!["github.com", "docs.rs", "mail.google.com"]);
-        assert!(resolved.iter().all(|s| s.custom_index.is_none()));
+        assert!(resolved.iter().all(|s| s.custom_id.is_none()));
+    }
+
+    #[test]
+    fn edit_shortcut_by_stable_id_survives_earlier_deletion() {
+        let mut prefs = NtpPrefs::default();
+        let id_a = add_shortcut(&mut prefs, "A".to_string(), "https://a.test".to_string());
+        let id_b = add_shortcut(&mut prefs, "B".to_string(), "https://b.test".to_string());
+        let id_c = add_shortcut(&mut prefs, "C".to_string(), "https://c.test".to_string());
+
+        let original_b = prefs.custom_shortcuts[1].clone();
+        // Another window deletes A before editing B is saved.
+        assert!(remove_shortcut_by_id(&mut prefs, id_a));
+
+        let result = apply_shortcut_edit(
+            &mut prefs,
+            id_b,
+            &original_b,
+            NtpShortcut {
+                id: id_b,
+                name: "B'".to_string(),
+                url: "https://b-prime.test".to_string(),
+            },
+        );
+        assert_eq!(result, ShortcutEditResult::Saved);
+        assert_eq!(prefs.custom_shortcuts.len(), 2);
+        assert_eq!(prefs.custom_shortcuts[0].id, id_b);
+        assert_eq!(prefs.custom_shortcuts[0].name, "B'");
+        assert_eq!(prefs.custom_shortcuts[0].url, "https://b-prime.test");
+        assert_eq!(prefs.custom_shortcuts[1].id, id_c);
+        assert_eq!(prefs.custom_shortcuts[1].name, "C");
+    }
+
+    #[test]
+    fn edit_shortcut_rejects_deleted_target_without_overwriting() {
+        let mut prefs = NtpPrefs::default();
+        let id_a = add_shortcut(&mut prefs, "A".to_string(), "https://a.test".to_string());
+        let id_b = add_shortcut(&mut prefs, "B".to_string(), "https://b.test".to_string());
+        let id_c = add_shortcut(&mut prefs, "C".to_string(), "https://c.test".to_string());
+        let original_b = prefs.custom_shortcuts[1].clone();
+
+        // Another window deletes B.
+        assert!(remove_shortcut_by_id(&mut prefs, id_b));
+
+        let result = apply_shortcut_edit(
+            &mut prefs,
+            id_b,
+            &original_b,
+            NtpShortcut {
+                id: id_b,
+                name: "B'".to_string(),
+                url: "https://b-prime.test".to_string(),
+            },
+        );
+        assert_eq!(result, ShortcutEditResult::Deleted);
+        assert_eq!(prefs.custom_shortcuts.len(), 2);
+        assert_eq!(prefs.custom_shortcuts[0].id, id_a);
+        assert_eq!(prefs.custom_shortcuts[1].id, id_c);
+    }
+
+    #[test]
+    fn edit_shortcut_rejects_concurrent_modification_conflict() {
+        let mut prefs = NtpPrefs::default();
+        let id_b = add_shortcut(&mut prefs, "B".to_string(), "https://b.test".to_string());
+        let original_b = prefs.custom_shortcuts[0].clone();
+
+        // Another window renames B before this modal saves.
+        prefs.custom_shortcuts[0].name = "B-remote".to_string();
+
+        let result = apply_shortcut_edit(
+            &mut prefs,
+            id_b,
+            &original_b,
+            NtpShortcut {
+                id: id_b,
+                name: "B-local".to_string(),
+                url: "https://b-local.test".to_string(),
+            },
+        );
+        assert_eq!(result, ShortcutEditResult::Conflict);
+        assert_eq!(prefs.custom_shortcuts[0].name, "B-remote");
+        assert_eq!(prefs.custom_shortcuts[0].url, "https://b.test");
+    }
+
+    #[test]
+    fn legacy_json_without_shortcut_ids_assigns_stable_nonzero_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit-ntp-legacy-ids-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(PREFS_FILE);
+        std::fs::write(
+            &path,
+            r#"{
+                "theme": "charcoal",
+                "custom_shortcuts": [
+                    { "name": "One", "url": "https://one.test" },
+                    { "name": "Two", "url": "https://two.test" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let first = load_ntp_prefs_from(&path);
+        let second = load_ntp_prefs_from(&path);
+        assert_eq!(first.custom_shortcuts[0].id, 1);
+        assert_eq!(first.custom_shortcuts[1].id, 2);
+        assert_eq!(first.custom_shortcuts, second.custom_shortcuts);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
