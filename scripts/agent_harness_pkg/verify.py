@@ -3100,6 +3100,22 @@ try {{
 # ---------------------------------------------------------------------------
 
 
+def _validate_iframe_reading(out: dict[str, object]) -> None:
+    for key, label in (
+        ("w1", "IFRAME_L1_READY"),
+        ("w2", "IFRAME_L2_READY"),
+        ("w3", "IFRAME_REPLACED_READY"),
+    ):
+        if not out.get(key):
+            raise CheckFailed(f"iframe waitForText({label!r}) did not succeed ({key}={out.get(key)!r})")
+    iframe_text = str(out.get("iframeText") or "")
+    for marker in ("IFRAME_L1_READY", "IFRAME_L2_READY", "IFRAME_REPLACED_READY"):
+        if marker not in iframe_text:
+            raise CheckFailed(f"read() after iframe replacement missing {marker!r}: {iframe_text!r}")
+    if "IFRAME_INITIAL" in iframe_text:
+        raise CheckFailed(f"read() after iframe replacement still contains 'IFRAME_INITIAL': {iframe_text!r}")
+
+
 def check_agent_page_reading(ctx: VerifyContext) -> None:
     code = f"""
 const p = await orbit.open({json.dumps(ctx.srv.url("/page2"))}, {{ new_tab: true }});
@@ -3112,11 +3128,24 @@ try {{
   const raw = await r.text();
   const asString = r.text.slice(0, 1) + `${{r.text}}`.slice(0, 1) + r.text.length;
   await p.goto({json.dumps(ctx.srv.url("/watch-iframe"))});
-  await p.waitForText("IFRAME_L1_READY", 3000);
-  await p.waitForText("IFRAME_L2_READY", 3000);
+  const w1 = await p.waitForText("IFRAME_L1_READY", 3000);
+  const w2 = await p.waitForText("IFRAME_L2_READY", 3000);
   await p.click("css:#replace-iframe");
-  await p.waitForText("IFRAME_REPLACED_READY", 3000);
-  return {{ snap, text, items: Array.isArray(body.items) ? body.items.length : -1, raw: raw.slice(0, 1), summary: typeof r.summary, asString, rawLen: raw.length, iframeWaitOk: true }};
+  const w3 = await p.waitForText("IFRAME_REPLACED_READY", 3000);
+  const iframeText = await p.read();
+  return {{
+    snap,
+    text,
+    items: Array.isArray(body.items) ? body.items.length : -1,
+    raw: raw.slice(0, 1),
+    summary: typeof r.summary,
+    asString,
+    rawLen: raw.length,
+    w1: Boolean(w1?.happened),
+    w2: Boolean(w2?.happened),
+    w3: Boolean(w3?.happened),
+    iframeText,
+  }};
 }} finally {{
   await p.close().catch(() => null);
 }}
@@ -3131,8 +3160,7 @@ try {{
         raise CheckFailed(f"r.text does not also read as the body string: {out!r}")
     if out.get("items", -1) <= 0 or out.get("raw") != "{" or out.get("summary") != "string":
         raise CheckFailed(f"fetch reply is not Response-like: {out!r}")
-    if not out.get("iframeWaitOk"):
-        raise CheckFailed(f"iframe waitForText did not succeed: {out!r}")
+    _validate_iframe_reading(out)
     _check_frame_reading(ctx)
 
 

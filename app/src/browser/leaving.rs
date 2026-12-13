@@ -166,7 +166,71 @@ impl Leaving {
     }
 }
 
+/// Outcome of starting a batch leave check (`clear_unpinned`, `delete_space`).
+pub(super) enum BatchLeave {
+    /// No loaded non-crashed pages needed checking.
+    Immediate,
+    /// Pages are being asked; `true` means all agreed or timed out without Stay.
+    Wait(oneshot::Receiver<bool>),
+    /// Another leave check (Quit, window close, or another batch) is already active.
+    Busy,
+}
+
 impl BrowserWindow {
+    fn start_leaving_for_pages(
+        &mut self,
+        pages: Vec<(u64, gpui::Entity<Webview>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let leaving = &mut self.page_ui.requests.leaving;
+        leaving.start(pages.iter().map(|(id, _)| *id));
+        let round = leaving.round;
+        let question =
+            gpui_cef::post_message_script(&format!("{ANSWER_PREFIX:?} + {HAS_BEEN_USED}"));
+        for (_, page) in &pages {
+            // Also wakes a frozen page, so it can answer what comes next.
+            page.read(cx).eval(&question);
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(PROBE_TIMEOUT).await;
+            let asking = this.update(cx, |this, cx| this.leave_probe_timed_out(round, cx));
+            if !matches!(asking, Ok(true)) {
+                return;
+            }
+            loop {
+                cx.background_executor()
+                    .timer(super::page_requests::CLOSE_TIMEOUT)
+                    .await;
+                let asking = this.update(cx, |this, cx| this.leave_timed_out(round, cx));
+                if !matches!(asking, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Asks a specific subset of pages whether they may be removed in a batch.
+    /// Does not clobber or join an already-running check (returns `Busy`).
+    pub(super) fn ask_batch_pages_to_leave(
+        &mut self,
+        pages: Vec<(u64, gpui::Entity<Webview>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BatchLeave {
+        if self.page_ui.requests.leaving.is_running() {
+            return BatchLeave::Busy;
+        }
+        if pages.is_empty() {
+            return BatchLeave::Immediate;
+        }
+        self.start_leaving_for_pages(pages, window, cx);
+        let (answer, waiting) = oneshot::channel();
+        self.page_ui.requests.leaving.waiters.push(answer);
+        BatchLeave::Wait(waiting)
+    }
+
     /// Asks this window's pages whether it may go, for Quit or for closing
     /// it. `None` when there is no page to ask; otherwise the answer comes,
     /// `true` when the window may go. Asking again while a check is under
@@ -188,32 +252,7 @@ impl BrowserWindow {
             if pages.is_empty() {
                 return None;
             }
-            let leaving = &mut self.page_ui.requests.leaving;
-            leaving.start(pages.iter().map(|(id, _)| *id));
-            let round = leaving.round;
-            let question =
-                gpui_cef::post_message_script(&format!("{ANSWER_PREFIX:?} + {HAS_BEEN_USED}"));
-            for (_, page) in &pages {
-                // Also wakes a frozen page, so it can answer what comes next.
-                page.read(cx).eval(&question);
-            }
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(PROBE_TIMEOUT).await;
-                let asking = this.update(cx, |this, cx| this.leave_probe_timed_out(round, cx));
-                if !matches!(asking, Ok(true)) {
-                    return;
-                }
-                loop {
-                    cx.background_executor()
-                        .timer(super::page_requests::CLOSE_TIMEOUT)
-                        .await;
-                    let asking = this.update(cx, |this, cx| this.leave_timed_out(round, cx));
-                    if !matches!(asking, Ok(true)) {
-                        break;
-                    }
-                }
-            })
-            .detach();
+            self.start_leaving_for_pages(pages, window, cx);
         }
         let (answer, waiting) = oneshot::channel();
         self.page_ui.requests.leaving.waiters.push(answer);
@@ -445,5 +484,23 @@ mod tests {
         leaving.finish();
         leaving.start([1]);
         assert_ne!(leaving.round, first);
+    }
+
+    #[test]
+    fn stay_cancels_batch_and_reports_remaining_asked_pages() {
+        let mut leaving = Leaving::default();
+        leaving.start([10, 20]);
+        assert!(leaving.is_running());
+        assert!(leaving.probed(10, true));
+        assert!(leaving.probed(20, true));
+        leaving.stay(10);
+        assert_eq!(
+            leaving.finish(),
+            Some(Outcome {
+                may_go: false,
+                still_asked: vec![20],
+            })
+        );
+        assert!(!leaving.is_running());
     }
 }

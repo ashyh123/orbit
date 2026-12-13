@@ -531,3 +531,285 @@ fn bug_022_combobox_prefers_exact_match_and_scopes_to_listbox() {
         .unwrap_or("")
         .contains("New Jersey"));
 }
+
+#[test]
+fn bug_033_combobox_never_falls_back_to_decoy_listbox_when_aria_controls_unmounted() {
+    let setup = format!(
+        r#"
+        {MOCK_DOM_JS}
+        globalThis.__orbit_start = function(id, method, argsJson) {{
+            const args = JSON.parse(argsJson);
+            __calls.push({{ method, args }});
+            let value = {{ ok: true }};
+            if (method === "eval") {{
+                const code = args.expression || "";
+                if (code.includes("_resolveFormFields")) {{
+                    value = {{
+                        value: {{
+                            fields: {{ "City": {{ kind: "combobox", locator: "css:#city" }} }},
+                            missing: [],
+                            submit: "css:#save",
+                            submitReveal: null,
+                        }}
+                    }};
+                }} else {{
+                    if (globalThis.__evalHook) globalThis.__evalHook(code);
+                    value = {{ value: (0, eval)(code) }};
+                }}
+            }}
+            __orbit_resolve(id, JSON.stringify(value));
+        }};
+        "#
+    );
+    let test = r#"
+    (async () => {
+        const p = orbit.page("t1");
+
+        // Case 1: aria-controls="cityMenu" is never mounted; decoy listbox has "York".
+        installDoc([
+            makeEl("input", { id: "city", role: "combobox", "aria-controls": "cityMenu" }),
+            makeEl("div", { id: "decoy", role: "listbox" }, [
+                makeEl("div", { id: "decoy-york", role: "option" }, [], "York"),
+            ]),
+        ]);
+        globalThis.__evalHook = null;
+        const failRes = await p.fill({ "City": "York" }, { submit: "Save" });
+
+        // Case 2: #cityMenu mounts asynchronously on 3rd poll and must pick #real-york, not #decoy-york.
+        installDoc([
+            makeEl("input", { id: "city", role: "combobox", "aria-controls": "cityMenu" }),
+            makeEl("div", { id: "decoy", role: "listbox" }, [
+                makeEl("div", { id: "decoy-york", role: "option" }, [], "York"),
+            ]),
+        ]);
+        let polls = 0;
+        globalThis.__evalHook = (code) => {
+            if (!code.includes("_resolveComboboxOption")) return;
+            polls += 1;
+            if (polls === 3) {
+                const menu = makeEl("div", { id: "cityMenu", role: "listbox" }, [
+                    makeEl("div", { id: "real-york", role: "option" }, [], "York"),
+                ]);
+                menu.parentElement = document.body;
+                document.body.children.push(menu);
+            }
+        };
+        const okRes = await p.fill({ "City": "York" }, { submit: "Save" });
+        const realMarked = document.getElementById("real-york")?.getAttribute("data-orbit-loc");
+        const decoyMarked = document.getElementById("decoy-york")?.getAttribute("data-orbit-loc");
+
+        globalThis.__res = { failRes, okRes, realMarked, decoyMarked };
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (res, _) = run_sdk_script(&setup, test);
+    assert_eq!(res["failRes"]["ok"], false);
+    assert_eq!(res["failRes"]["submitted"], false);
+    assert_eq!(
+        res["failRes"]["not_filled"][0]["why"],
+        "controlled listbox not mounted"
+    );
+    assert_eq!(res["okRes"]["ok"], true);
+    assert_eq!(res["okRes"]["submitted"], true);
+    assert!(res["realMarked"].is_string());
+    assert!(res["decoyMarked"].is_null());
+}
+
+#[test]
+fn bug_040_combobox_polls_pre_mounted_empty_listbox_until_populated_or_timeout() {
+    let setup = format!(
+        r#"
+        {MOCK_DOM_JS}
+        globalThis.__orbit_start = function(id, method, argsJson) {{
+            const args = JSON.parse(argsJson);
+            __calls.push({{ method, args }});
+            let value = {{ ok: true }};
+            if (method === "eval") {{
+                const code = args.expression || "";
+                if (code.includes("_resolveFormFields")) {{
+                    value = {{
+                        value: {{
+                            fields: {{ "City": {{ kind: "autocomplete", locator: "css:#city" }} }},
+                            missing: [],
+                            submit: "css:#save",
+                            submitReveal: null,
+                        }}
+                    }};
+                }} else {{
+                    if (globalThis.__evalHook) globalThis.__evalHook(code);
+                    value = {{ value: (0, eval)(code) }};
+                }}
+            }}
+            __orbit_resolve(id, JSON.stringify(value));
+        }};
+        "#
+    );
+    let test = r#"
+    (async () => {
+        const p = orbit.page("t1");
+
+        // Case 1: Empty listbox populates asynchronously on poll 3 -> succeeds & submits.
+        installDoc([
+            makeEl("input", { id: "city", role: "combobox", "aria-controls": "cityMenu" }),
+            makeEl("div", { id: "cityMenu", role: "listbox" }, []),
+        ]);
+        let polls = 0;
+        globalThis.__evalHook = (code) => {
+            if (!code.includes("_resolveComboboxOption")) return;
+            polls += 1;
+            if (polls === 3) {
+                const menu = document.getElementById("cityMenu");
+                const opt = makeEl("div", { id: "opt-boston", role: "option" }, [], "Boston");
+                opt.parentElement = menu;
+                menu.children.push(opt);
+            }
+        };
+        const okRes = await p.fill({ "City": "Boston" }, { submit: "Save" });
+        const marked = document.getElementById("opt-boston")?.getAttribute("data-orbit-loc");
+
+        // Case 2: Permanently empty listbox -> times out, fails, blocks submit.
+        installDoc([
+            makeEl("input", { id: "city", role: "combobox", "aria-controls": "cityMenu" }),
+            makeEl("div", { id: "cityMenu", role: "listbox" }, []),
+        ]);
+        globalThis.__evalHook = null;
+        const failRes = await p.fill({ "City": "Boston" }, { submit: "Save" });
+
+        globalThis.__res = { okRes, marked, failRes };
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (res, _) = run_sdk_script(&setup, test);
+    assert_eq!(res["okRes"]["ok"], true);
+    assert_eq!(res["okRes"]["submitted"], true);
+    assert!(res["marked"].is_string());
+    assert_eq!(res["failRes"]["ok"], false);
+    assert_eq!(res["failRes"]["submitted"], false);
+    assert_eq!(
+        res["failRes"]["not_filled"][0]["why"],
+        "no option \"Boston\""
+    );
+}
+
+#[test]
+fn bug_034_indexed_locator_all_preserves_index_and_bounds() {
+    let setup = format!(
+        r#"
+        {MOCK_DOM_JS}
+        globalThis.__orbit_start = function(id, method, argsJson) {{
+            const args = JSON.parse(argsJson);
+            __calls.push({{ method, args }});
+            let value = {{ ok: true }};
+            if (method === "eval") {{
+                value = {{ value: (0, eval)(args.expression) }};
+            }}
+            __orbit_resolve(id, JSON.stringify(value));
+        }};
+        "#
+    );
+    let test = r#"
+    (async () => {
+        const p = orbit.page("t1");
+        installDoc([
+            makeEl("ul", {}, [
+                makeEl("li", {}, [], "A"),
+                makeEl("li", {}, [], "B"),
+                makeEl("li", {}, [], "C"),
+            ]),
+        ]);
+
+        const lastAll = await p.locator("li").last().all();
+        const nthAll = await p.locator("li").nth(1).all();
+        const chainedLastAll = await p.locator("ul").locator("li").last().all();
+        const oobAll = await p.locator("li").nth(99).all();
+        const plainAll = await p.locator("li").all();
+
+        globalThis.__res = {
+            lastLen: lastAll.length,
+            lastText: await lastAll[0].textContent(),
+            nthLen: nthAll.length,
+            nthText: await nthAll[0].textContent(),
+            chainedLen: chainedLastAll.length,
+            chainedText: await chainedLastAll[0].textContent(),
+            oobLen: oobAll.length,
+            plainTexts: await Promise.all(plainAll.map((l) => l.textContent())),
+        };
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (res, _) = run_sdk_script(&setup, test);
+    assert_eq!(res["lastLen"], 1);
+    assert_eq!(res["lastText"], "C");
+    assert_eq!(res["nthLen"], 1);
+    assert_eq!(res["nthText"], "B");
+    assert_eq!(res["chainedLen"], 1);
+    assert_eq!(res["chainedText"], "C");
+    assert_eq!(res["oobLen"], 0);
+    assert_eq!(res["plainTexts"], json!(["A", "B", "C"]));
+}
+
+#[test]
+fn bug_037_indexed_single_segment_waitfor_respects_nth() {
+    let setup = format!(
+        r#"
+        {MOCK_DOM_JS}
+        globalThis.__orbit_start = function(id, method, argsJson) {{
+            const args = JSON.parse(argsJson);
+            __calls.push({{ method, args }});
+            let value = {{ ok: true }};
+            if (method === "eval") {{
+                value = {{ value: (0, eval)(args.expression) }};
+            }} else if (method === "wait" && args.for === "function") {{
+                const fn = (0, eval)("(" + args.value + ")");
+                let ok = false;
+                for (let i = 0; i < 6; i++) {{
+                    if (globalThis.__waitHook) globalThis.__waitHook(i);
+                    if (fn(args.arg)) {{
+                        ok = true;
+                        break;
+                    }}
+                }}
+                value = ok ? {{ ok: true, happened: true }} : {{ ok: false, happened: false }};
+            }}
+            __orbit_resolve(id, JSON.stringify(value));
+        }};
+        "#
+    );
+    let test = r#"
+    (async () => {
+        const p = orbit.page("t1");
+        installDoc([
+            makeEl("li", {}, [], "Item 0"),
+            makeEl("li", {}, [], "Item 1"),
+        ]);
+        globalThis.__waitHook = null;
+        const missingVisible = await p.locator("li").nth(4).waitFor({ state: "visible" });
+        const missingHidden = await p.locator("li").nth(4).waitFor({ state: "hidden" });
+
+        globalThis.__waitHook = (step) => {
+            if (step === 2) {
+                while (document.body.children.length < 5) {
+                    const el = makeEl("li", {}, [], "Item " + document.body.children.length);
+                    el.parentElement = document.body;
+                    document.body.children.push(el);
+                }
+            }
+        };
+        const appearedVisible = await p.locator("li").nth(4).waitFor({ state: "visible" });
+
+        globalThis.__res = { missingVisible, missingHidden, appearedVisible };
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (res, calls) = run_sdk_script(&setup, test);
+    assert_eq!(res["missingVisible"]["happened"], false);
+    assert_eq!(res["missingHidden"]["happened"], true);
+    assert_eq!(res["appearedVisible"]["happened"], true);
+    let wait_calls: Vec<&Value> = calls
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["method"] == "wait")
+        .collect();
+    assert_eq!(wait_calls.len(), 3);
+    for wc in wait_calls {
+        assert_eq!(wc["args"]["for"], "function");
+        assert_eq!(wc["args"]["arg"]["chain"][0]["index"], 4);
+    }
+}

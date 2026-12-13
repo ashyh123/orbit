@@ -192,8 +192,12 @@ impl BrowserWindow {
         self.overview_opening = false;
         self.spaces_overview = true;
         self.load_saved_space_previews(cx);
-        if let Some(webview) = self.active_webview() {
-            webview.read(cx).set_hidden(true);
+        for tab in self.all_tabs() {
+            if let Some(webview) = &tab.webview {
+                if webview.read(cx).is_windowed() {
+                    webview.read(cx).set_hidden(true);
+                }
+            }
         }
         self.hide_all_split_webviews(cx);
         self.sync_agent_island(window, cx);
@@ -210,7 +214,16 @@ impl BrowserWindow {
         }
         self.spaces_overview = false;
         self.clear_space_previews_in_memory(cx);
-        if let Some(tab) = self.active_tab() {
+        if self.active.is_none() {
+            let next = self
+                .space()
+                .last_active
+                .filter(|id| self.in_view(*id))
+                .or_else(|| self.most_recent_tab_in_view());
+            if let Some(id) = next {
+                self.activate(id, window, cx);
+            }
+        } else if let Some(tab) = self.active_tab() {
             if tab.crashed.is_none() {
                 if let Some(webview) = &tab.webview {
                     webview.read(cx).set_hidden(false);

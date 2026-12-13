@@ -39,18 +39,18 @@
 | [BUG-029](#bug-029) | 已修复 | [P2] 对话框提示文案与断言不一致，阻断 just test | `app/src/agent/replies.rs` | 2026-12-12 |
 | [BUG-030](#bug-030) | 已修复 | [P3] README 中 Slim 工具数量前后不一致 | `README.md`、`crates/orbit-agent/tests/docs_tools.rs` | 2026-12-12 |
 | [BUG-031](#bug-031) | 已修复 | [P2] 顶部标签模式没有原生网页操作提示的显示位置 | `app/src/browser.rs`、`app/src/browser/top_tabs.rs` | 2026-12-12 |
-| [BUG-032](#bug-032) | 待修复 | [P1] 切换/删除 Space 与空间概览竞态导致原生网页（NSView）穿透盖住 Spaces Overview | `app/src/browser.rs`, `app/src/browser/spaces_overview.rs`, `app/src/browser/space_preview.rs` | 2026-12-13 |
-| [BUG-033](#bug-033) | 待修复 | [P1] 组合框的关联列表尚未挂载时，误选其他列表中的同名项并提交 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
-| [BUG-034](#bug-034) | 待修复 | [P1] `last().all()` 将最后一项替换成第一项，导致点击错误 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
-| [BUG-035](#bug-035) | 待修复 | [P1] 仅修改原生下拉框时，标签休眠后丢失未提交的选择 | `app/src/browser/idle.rs` | 2026-12-13 |
+| [BUG-032](#bug-032) | 已修复 | [P1] 切换/删除 Space 与空间概览竞态导致原生网页（NSView）穿透盖住 Spaces Overview | `app/src/browser.rs`, `app/src/browser/spaces_overview.rs` | 2026-12-13 |
+| [BUG-033](#bug-033) | 已修复 | [P1] 组合框的关联列表尚未挂载时，误选其他列表中的同名项并提交 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
+| [BUG-034](#bug-034) | 已修复 | [P1] `last().all()` 将最后一项替换成第一项，导致点击错误 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
+| [BUG-035](#bug-035) | 已修复 | [P1] 仅修改原生下拉框时，标签休眠后丢失未提交的选择 | `app/src/browser/idle.rs` | 2026-12-13 |
 | [BUG-036](#bug-036) | 待修复 | [P1] 另一窗口删除前一项后，编辑快捷方式会覆盖下一项 | `app/src/browser/ntp.rs`、`app/src/ntp_store.rs` | 2026-12-13 |
-| [BUG-037](#bug-037) | 待修复 | [P2] `nth()` 等待忽略索引，不存在的第五项被判定可见 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
-| [BUG-038](#bug-038) | 待修复 | [P2] 同源 iframe 中的文字能等到，随后 `read()` 却读不到 | `app/src/agent/page.rs`、`app/src/page_scripts/agent_renderer.js`、`crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
-| [BUG-039](#bug-039) | 待修复 | [P2] `agent-page-reading` 在 iframe 等待超时时仍通过 | `scripts/agent_harness_pkg/verify.py` | 2026-12-13 |
-| [BUG-040](#bug-040) | 待修复 | [P2] 自动补全只等 80 ms，正常的延迟候选被报为不存在 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
-| [BUG-041](#bug-041) | 待修复 | [P1] 右键关闭、批量清除等操作跳过网页离开确认，未保存的输入丢失 | `app/src/browser.rs`、`app/src/browser/page_requests.rs` | 2026-12-13 |
-| [BUG-042](#bug-042) | 待修复 | [P1] 普通网页与空白新标签分屏后，浏览器空闲时仍逐帧尝试加载 | `app/src/browser.rs`、`app/src/browser/split.rs` | 2026-12-13 |
-| [BUG-043](#bug-043) | 待修复 | [P1] 删除只含收藏的空间时提示没有标签，删除后也无法通过 ⌘⇧T 恢复 | `app/src/browser.rs` | 2026-12-13 |
+| [BUG-037](#bug-037) | 已修复 | [P2] `nth()` 等待忽略索引，不存在的第五项被判定可见 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
+| [BUG-038](#bug-038) | 已修复 | [P2] 同源 iframe 中的文字能等到，随后 `read()` 却读不到 | `app/src/agent/page.rs` | 2026-12-13 |
+| [BUG-039](#bug-039) | 已修复 | [P2] `agent-page-reading` 在 iframe 等待超时时仍通过 | `scripts/agent_harness_pkg/verify.py` | 2026-12-13 |
+| [BUG-040](#bug-040) | 已修复 | [P2] 自动补全只等 80 ms，正常的延迟候选被报为不存在 | `crates/orbit-agent/src/script/sdk.js` | 2026-12-13 |
+| [BUG-041](#bug-041) | 已修复 | [P1] 右键关闭、批量清除等操作跳过网页离开确认，未保存的输入丢失 | `app/src/browser.rs`, `app/src/browser/page_requests.rs`, `app/src/browser/leaving.rs`, `app/src/browser/page_events.rs` | 2026-12-13 |
+| [BUG-042](#bug-042) | 已修复 | [P1] 普通网页与空白新标签分屏后，浏览器空闲时仍逐帧尝试加载 | `app/src/browser/split.rs` | 2026-12-13 |
+| [BUG-043](#bug-043) | 已修复 | [P1] 删除只含收藏的空间时提示没有标签，删除后也无法通过 ⌘⇧T 恢复 | `app/src/browser.rs` | 2026-12-13 |
 | [BUG-044](#bug-044) | 待修复 | [P2] 同一网址固定两次后，恢复会话丢失分屏并选错活动标签 | `app/src/browser/session.rs`、`app/src/browser/split.rs` | 2026-12-13 |
 | [BUG-045](#bug-045) | 待修复 | [P2] 新标签页共用搜索草稿和快捷方式编辑框，切空间仍会带过去 | `app/src/browser.rs`、`app/src/browser/ntp.rs` | 2026-12-13 |
 | [BUG-046](#bug-046) | 待修复 | [P2] 在新标签页的搜索框里按 ⌘Z，会重新打开刚关闭的网页 | `app/src/browser.rs`、`app/src/text_input.rs` | 2026-12-13 |
@@ -450,21 +450,10 @@
 <a id="bug-032"></a>
 ## BUG-032　切换或删除 Space 与空间概览竞态导致原生网页穿透盖住 Spaces Overview
 
-- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/spaces_overview.rs`、`app/src/browser/space_preview.rs`
-- **现象与复现线索** 在 `v0.3.9` 中来回切换 Space 或打开「空间概览（Spaces Overview）」并切/删 Space 时，窗口已进入 Spaces Overview（顶栏显示「1 个空间」、左侧可见空间卡片缩略图），但网页的原生 CEF `NSView` 仍浮在最上层，直接盖住空间概览区域。
-- **根因与代码原理（基于 `v0.3.9` / `origin/main`）**
-  1. **核心不变量缺失（`app/src/browser.rs:1991-2001`）**：`spaces_overview == true` 时 GPUI 会隐藏主内容区并绘制全屏空间概览（`browser.rs:6640-6648`），但 windowed CEF 页面是独立浮在 GPUI 画布之上的 macOS 原生 `NSView`，只能靠 `webview.set_hidden(true)` 隐藏。而 `BrowserWindow::activate()` 始终以 `hidden = false` 调用 `self.load_tab(id, false, window, cx)` 并执行 `webview.read(cx).set_hidden(crashed)`，**完全未判断 `self.spaces_overview`**，且在概览态也会把焦点切给 `webview`。
-  2. **休眠标签异步延迟激活竞态（`app/src/browser.rs:2898-2919`）**：`enter_space()` 切到休眠/未加载标签的 Space 时，会挂起 `SPACE_SWITCH` 异步定时器，到期后只校验 `this.active.is_none() && this.space().id == space`（未检查 `this.spaces_overview`）就直接调用 `this.activate(id, window, cx)`；若用户在切换动画期间点开空间概览，定时器到期后原生 `NSView` 会直接冒出盖住概览。
-  3. **概览态下直接调用 `enter_space` 未同步退出概览或保持隐藏**：
-     - 在概览中删除当前 Space（`spaces_overview.rs:677` → `browser.rs:3042-3045` `delete_space`，或 Agent 结束当前 Space `finish_agent_space`）会调用 `self.enter_space(neighbor, None, window, cx)` → `activate()`，此时 `self.spaces_overview` 仍为 `true`，但邻居 Space 的原生 `NSView` 会立刻变为可见，直接盖住已更新为「1 个空间」的概览界面。
-     - 在概览中按快捷键切 Space（`browser.rs:6560` `enter_space_at`、`browser.rs:2953` `step_space`）同样直接走 `enter_space()` → `activate()`，仅清了 `overview_opening`（`browser.rs:2857`），未处理 `spaces_overview`。
-  4. **进入概览隐藏范围偏窄（`app/src/browser/spaces_overview.rs:195-198`）**：`enter_spaces_overview_now()` 仅隐藏 `self.active_webview()` 和当前 Space 的分屏视图，未兜底隐藏其他可能残留可见的 windowed webview。
-- **修复方案**
-  1. 在 `BrowserWindow::activate()` 守住单点不变量：`load_tab(id, self.spaces_overview, ...)`、`webview.read(cx).set_hidden(crashed || self.spaces_overview)`，并在 `self.spaces_overview` 为 `true` 时维持 `self.root_focus`（保证 `Esc` 始终可退出概览）。
-  2. 在 `enter_space()` 的休眠标签延迟回调中检查 `!this.spaces_overview`（若已进入概览则不唤醒/不显形，留待 `close_spaces_overview` 恢复）。
-  3. 在 `enter_spaces_overview_now()` 防御性隐藏所有已加载的 windowed webview（保持后台 Agent OSR webview 不受影响）；快捷键切 Space 时若处于概览态则先调用 `close_spaces_overview` 或仅切换当前选中态。
-  4. **建议回归测试**：补 Rust 状态机单测覆盖 `spaces_overview == true` 下 `activate` / `enter_space` / `delete_space` / 休眠延迟激活回调不触发 `set_hidden(false)`；在 `just verify` 补 Spaces Overview 打开后切/删 Space 无原生视图泄漏检查。
-- **临时规避与恢复方式** 遇到网页盖住概览时，按一下 **`Esc`** 或点右上角空间概览网格按钮退出概览（若首次未消，再开关一次概览）即可恢复；切换 Space 后稍等约 0.2s 动画结束再点开空间概览，并尽量避免在概览态按快捷键切 Space 或直接删除当前 Space。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser.rs`、`app/src/browser/spaces_overview.rs`
+- **根因**：`activate()` 未检查 `self.spaces_overview`，休眠标签延迟激活定时器和删/切 Space 会直接 `set_hidden(false)` 并抢走 `Esc` 焦点；进入概览时也未兜底隐藏全部已加载的原生网页视图。
+- **修复**：新增 `webview_should_be_hidden(crashed, spaces_overview)` 并在 `activate()` 强守隐藏与焦点不变量；延迟激活回调补 `!this.spaces_overview` 检查；`enter_space_at`/`step_space` 在概览态先关闭概览；`enter_spaces_overview_now` 兜底隐藏所有已加载 windowed webview（保留后台 OSR）；`close_spaces_overview` 在 `active.is_none()` 时补唤醒活动标签。
+- **验证**：`cargo test -p orbit-browser -- webview_should_be_hidden` 及全量检查。
 
 ---
 
@@ -490,30 +479,30 @@
 <a id="bug-033"></a>
 ## BUG-033　组合框的关联列表尚未挂载时，误选其他列表中的同名项并提交
 
-- **状态** `待修复` · P1 · 2026-12-13 · `crates/orbit-agent/src/script/sdk.js`
-- **复现（CEF，2/2）** 页面上已有另一个列表，含 `York`。城市按钮声明 `aria-controls="cityMenu"`，点击 420 ms 后才创建自己的 `York`。执行 `p.fill({City:'York'}, {submit:'#save'})`，两个返回值 `ok`、`submitted` 都为真，点击记录却只有其他列表，提交计数为 1。同步创建城市列表时点对，预先放置空容器时能阻止提交。
-- **根因** `crates/orbit-agent/src/script/sdk.js:1614–1633` 把已声明但还找不到节点的列表 ID 过滤掉，随后在整个文档找选项。BUG-022 修正了匹配顺序，但此处唯一的精确匹配也可能来自别的控件。
-- **建议与规避** 只要声明了关联 ID，就限定在这些容器中等待并选择，超时报告失败且禁止提交。补测延迟挂载、空列表和同名无关项，断言实际点击对象和提交次数。暂时分步打开并在 `#cityMenu` 内点选，核对表单值后再保存。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `crates/orbit-agent/src/script/sdk.js`
+- **根因**：`_resolveComboboxOption` 把声明了 `aria-controls`/`aria-owns` 但尚未挂载的 ID 过滤掉后退回全文档查找，误点其他列表中的同名项并触发提交。
+- **修复**：只要声明了关联 ID 就严禁退回全文档查找；容器未挂载或选项为空时返回 `{ pending: true }`，交由 `_waitForComboboxOption` 有限轮询，超时报错且禁止提交。
+- **验证**：`cargo test -p orbit-agent --test sdk_bugs`（9 passed）。
 
 ---
 
 <a id="bug-034"></a>
 ## BUG-034　`last().all()` 将最后一项替换成第一项，导致点击错误
 
-- **状态** `待修复` · P1 · 2026-12-13 · `crates/orbit-agent/src/script/sdk.js`
-- **复现（CEF，2/2）** 依次放置 `First`、`Second` 两个按钮。`const x = p.locator('li button').last()` 后，`await x.innerText()` 为 `Second`。`await x.all()` 只返回一项，点击这一项却触发 `First`。使用 `locator('ul').locator('li').last().all()` 也会读到第一行。
-- **根因** `crates/orbit-agent/src/script/sdk.js:1775–1781,1804–1807` 按已有索引算出数量 1，再调用 `this.nth(0)` 构建结果。`nth` 覆盖末段原索引 `-1`，将目标改为第一项。
-- **建议与规避** 已指定索引时，命中则保留原定位器，未命中返回空数组。补测 `nth(1)`、`last()`、越界和父子链，逐项核对 `allInnerTexts()` 与实际点击。暂时直接 `await x.click()`，跳过 `all()`。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `crates/orbit-agent/src/script/sdk.js`
+- **根因**：`Locator.prototype.all()` 计算出长度 1 后调用 `this.nth(0)`，覆盖了末段原有的 `-1`/指定索引。
+- **修复**：末段已含显式索引时，命中直接返回 `[this]`，未命中返回 `[]`。
+- **验证**：`cargo test -p orbit-agent --test sdk_bugs`（9 passed）。
 
 ---
 
 <a id="bug-035"></a>
 ## BUG-035　仅修改原生下拉框时，标签休眠后丢失未提交的选择
 
-- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser/idle.rs`
-- **复现（CEF，2/2）** 在普通 Space 的 `/basic` 页把 `select#role` 从 `viewer` 改成 `editor`，确认值已改变，保留标签并释放控制。打开填充标签后向测试实例注入一次 `warning`，9 个加载中的标签剩 5 个。原下拉框所在标签被休眠，唤醒后读到 `viewer`。并排的普通和开放式 Shadow DOM 文本框仍保留 `keep-me`。
-- **根因** `app/src/browser/idle.rs:74–109` 的 `rootBusy` 只检查 `textarea, input` 的编辑状态。BUG-023 扩大了遍历范围，原生 `select` 仍然漏检。
-- **建议与规避** 比较单选、多选控件的当前选择与重置后的默认选择，覆盖无显式 `selected` 时默认选中首项的情况。对未改、修改和重置三组页面注入内存警告并唤醒核对。暂时先保存或记下选项，唤醒后重新核对。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser/idle.rs`
+- **根因**：`HAS_WORK_IN_IT` 的 `rootBusy` 仅检查 `textarea, input`，漏检原生 `<select>`。
+- **修复**：新增 `selectChanged`（覆盖 `disabled`、`multiple`、显式 `defaultSelected` 与无默认属性时首个非禁用项），并纳入 `rootBusy`（同步覆盖开放式 Shadow DOM）。
+- **验证**：`cargo test -p orbit-browser -- has_work_in_it` 及 `just verify --only tab-freeze-usability`。
 
 ---
 
@@ -530,40 +519,40 @@
 <a id="bug-037"></a>
 ## BUG-037　`nth()` 等待忽略索引，不存在的第五项被判定可见
 
-- **状态** `待修复` · P2 · 2026-12-13 · `crates/orbit-agent/src/script/sdk.js`
-- **复现（CEF，2/2）** 页面只有两行。`const x = p.locator('li').nth(4)` 的 `isVisible()` 为假，但 `waitFor({state:'visible',timeout:350})` 返回 `happened:true`，等待 `hidden` 反而超时。
-- **根因** `crates/orbit-agent/src/script/sdk.js:1696–1704,1738,1808–1818` 将带索引的单段定位器送进快捷分支，`_target()` 返回的 `nth` 没有传给后续等待。任一行可见就满足条件。
-- **建议与规避** 对带索引的定位器使用完整链求值。补测越界时可见与隐藏的相反结果，再动态插入第五项。暂用 `waitForFunction` 核对指定元素是否存在且可见。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `crates/orbit-agent/src/script/sdk.js`
+- **根因**：`Locator._isSimple()` 未排除带 `index` 的单段定位器，导致 `waitFor()` 走快捷分支丢掉了 `nth`。
+- **修复**：在 `_isSimple()` 中要求 `index` 为空，使带索引定位器统一走 `_evalLocatorChain` 完整链式求值。
+- **验证**：`cargo test -p orbit-agent --test sdk_bugs`（9 passed）。
 
 ---
 
 <a id="bug-038"></a>
 ## BUG-038　同源 iframe 中的文字能等到，随后 `read()` 却读不到
 
-- **状态** `待修复` · P2 · 2026-12-13 · `app/src/agent/page.rs`、`app/src/page_scripts/agent_renderer.js`、`crates/orbit-agent/src/script/sdk.js`
-- **复现（CEF，2/2）** 仅在同源一至三级 iframe 中延迟写入唯一文字，`waitForText` 每层均命中，紧接着 `p.read()` 每次都遗漏该文字，再次等待仍命中。现有 `/watch-iframe` 替换子帧后也只读到主文档标题和按钮。对照本地开发包，`read()` 可读到同一段文字。
-- **根因** `app/src/page_scripts/agent_renderer.js:2895–2922,2967,3072` 遍历同源子文档，而 `app/src/agent/page.rs:3631–3640` 仅取顶层 `document.body.innerText`。`crates/orbit-agent/src/script/sdk.js:899–916` 的加载占位符检查也假定 `read()` 包含同源子帧。BUG-024 的等待超时已修复。
-- **建议与规避** 读取、等待、占位符检测共用一致的同源范围与深度，并保留总长度限制。测试动态替换后能读到新文本且不含旧文本。暂在 `p.eval` 中通过目标同源 iframe 的 `contentDocument.body.innerText` 读取。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/agent/page.rs`
+- **根因**：`Page::read()` 仅读取顶层 `document.body.innerText`，与 `waitForText` / `sdk.js` 的同源子帧范围不一致。
+- **修复**：抽离 `PAGE_READ_JS` 递归读取顶层及同源 `iframe`/`frame`（深度 3、`Set` 防环、捕获跨域异常、`\n\n` 拼接），并在 `format_read_output` 保留 `MAX_READ` 截断。
+- **验证**：`cargo test -p orbit-browser -- page_read_js` 及 `just verify --only agent-page-reading`。
 
 ---
 
 <a id="bug-039"></a>
 ## BUG-039　`agent-page-reading` 在 iframe 等待超时时仍通过
 
-- **状态** `待修复` · P2 · 2026-12-13 · `scripts/agent_harness_pkg/verify.py`
-- **复现（负对照）** 在内存中运行原检查并额外记录三次 `happened`。正常页得到 `[true,true,true]`。仅将二级帧等待目标改为必不存在的文字后得到 `[true,false,true]`，原检查两次都通过。没有修改仓库内的测试或页面。
-- **根因** `scripts/agent_harness_pkg/verify.py:3109–3114,3129–3130` 丢弃三次等待的返回值，直接写入 `iframeWaitOk: true`。超时通过 `happened:false` 返回，无法触发这里的失败判断。
-- **建议与规避** 分别返回并断言三次 `happened`，报告失败阶段。补一个不存在目标的负对照，预期检查失败。修复前单独打印并核对三个返回值。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `scripts/agent_harness_pkg/verify.py`、`scripts/test_verify_and_scripts.py`
+- **根因**：`check_agent_page_reading` 丢弃三次 `waitForText` 返回值并硬编码 `iframeWaitOk: true`。
+- **修复**：逐项返回 `w1`/`w2`/`w3` 与替换后 `iframeText = await p.read()`，由纯函数 `_validate_iframe_reading(out)` 严格校验三个等待标记及预期/旧文本。
+- **验证**：`python3 -m unittest scripts/test_verify_and_scripts.py`（17 passed）及 `just verify --only agent-page-reading`。
 
 ---
 
 <a id="bug-040"></a>
 ## BUG-040　自动补全只等 80 ms，正常的延迟候选被报为不存在
 
-- **状态** `待修复` · P2 · 2026-12-13 · `crates/orbit-agent/src/script/sdk.js`
-- **复现（CEF，2/2）** 为 `input[role=combobox][aria-autocomplete=list]` 预置关联的空列表。输入后延迟 340 ms 插入 `York`，`p.fill({City:'York'}, {submit:'#save'})` 报 `no option`，未点击、未提交。紧接着等待 `#cities [role=option]` 成功。延迟改成 0 时能选中并提交一次。此页没有其他列表。
-- **根因** `crates/orbit-agent/src/script/sdk.js:798–819` 输入后固定休眠 80 ms，只解析一次候选，未等待列表完成更新。这与 BUG-033 的跨列表误选可以独立复现。
-- **建议与规避** 在限定时间内等待所属列表出现可唯一匹配的候选，超时仍禁止提交。用同步、延迟、永久为空三个用例核对结果。暂把输入、等待候选、选择与提交拆开。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `crates/orbit-agent/src/script/sdk.js`
+- **根因**：`_runOneComboboxOp` 对自动补全仅固定休眠 80 ms 后解析一次。
+- **修复**：抽离 `_waitForComboboxOption`，对自动补全与组合框统一执行有界轮询（最长 1500 ms、间隔 50 ms），遇非 `pending` 错误立即终止，超时仍禁止提交。
+- **验证**：`cargo test -p orbit-agent --test sdk_bugs`（9 passed）。
 
 ---
 
@@ -579,30 +568,30 @@
 <a id="bug-041"></a>
 ## BUG-041　右键关闭、批量清除等操作跳过网页离开确认，未保存的输入丢失
 
-- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/page_requests.rs`
-- **复现** 在本地表单注册会要求确认的 `beforeunload`，激活页面并向输入框写入 `keep-me`。⌘W 会保留标签并产生离开提示。改用标签菜单的「关闭标签页」，或切到别页后按 ⌘⇧K 清除今日标签页，原页被直接移除，⌘⇧T 恢复后输入为空。移除固定项和确认删除空间后的处理也跳过页面询问。删除空间本身有一次浏览器级确认。
-- **根因** `app/src/browser.rs:2118–2124` 从 `close_tab` 进入 `app/src/browser/page_requests.rs:253–281` 等待页面答复。菜单 `app/src/browser.rs:5025–5031,5221–5229` 直接调用 `remove_tab`，批量清除和删除空间在 `2698–2729,3052–3066` 直接拆除页面。
-- **建议与规避** 将用户发起的关闭操作都接入离开确认，整批同意后再移除，取消时保留草稿和原来的标签位置。用同一份有未保存修改的表单覆盖同意、取消和多页部分拒绝。修复前先保存表单，单页优先用 ⌘W。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser.rs`、`app/src/browser/page_requests.rs`、`app/src/browser/leaving.rs`、`app/src/browser/page_events.rs`
+- **根因**：右键菜单/悬停移除直接调 `remove_tab`，批量清除和删空间直接拆页面，绕过了 `beforeunload` 离开确认。
+- **修复**：新增 `CloseKind::{Close, Remove}` 与 `remove_tab_asking` 接入悬停移除与右键菜单；在 `leaving.rs` 抽离 `start_leaving_for_pages` 与 `BatchLeave` / `ask_batch_pages_to_leave` 接入 `clear_unpinned` 与 `delete_space`（若处于空间概览则先关闭概览以显示离开提示）。
+- **验证**：`cargo test -p orbit-browser -- close_kind` / `leaving` 及全量检查。
 
 ---
 
 <a id="bug-042"></a>
 ## BUG-042　普通网页与空白新标签分屏后，浏览器空闲时仍逐帧尝试加载
 
-- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser.rs`、`app/src/browser/split.rs`
-- **复现** 仅有一个普通网页时按 ⌘T、⌘1、⌃⇧S。侧栏合并为一行，分屏记录有两个成员，空白页没有网页视图。停止操作后在两个相隔一秒的采样点，`load_tab` 的新标签页分支累计命中次数从 37 变成 97，按键复测从 37 变成 98。两张普通网页为 0 次，退出分屏后计数也停止增长。统计的是函数调用次数，未测 CPU 占用。
-- **根因** `app/src/browser/split.rs:1079–1091,1108–1117` 接受了内置新标签页。`app/src/browser.rs:2036–2043` 对 `orbit://newtab` 返回 `None`。`app/src/browser/split.rs:1210–1219,1245–1251,1292–1297` 每帧都认为缺少目标视图，再次加载并通知刷新。
-- **建议与规避** 让分屏识别原生新标签页，支持其独立渲染，或在创建分屏前明确排除这类候选。加入空闲窗口回归，断言渲染稳定后不再反复请求视图。暂先打开实际网页再分屏，已经触发时再次按 ⌃⇧S。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser/split.rs`
+- **根因**：分屏接受了无 `webview` 的空白新标签 `orbit://newtab`，`sync_split` 每帧判定缺视图并重复调用 `load_tab` + `cx.notify()`。
+- **修复**：新增 `is_unloaded_ntp_tab` / `should_load_split_tab` 拦截全部新分屏入口（`split_with`、`toggle_split`、`set_layout_kind`、`add_to_split`、拖拽分屏、Agent 分屏），并在 `sync_split` 内对已存在的未加载新标签短路跳过。
+- **验证**：`cargo test -p orbit-browser -- unloaded_ntp_tab` 及全量检查。
 
 ---
 
 <a id="bug-043"></a>
 ## BUG-043　删除只含收藏的空间时提示没有标签，删除后也无法通过 ⌘⇧T 恢复
 
-- **状态** `待修复` · P1 · 2026-12-13 · `app/src/browser.rs`
-- **复现** 新建空间，把其中唯一的页面加入收藏。此时普通标签为 0、收藏为 1。执行确认删除后的处理，再按 ⌘⇧T，最近关闭列表为空，页面未恢复。对照组把同一页面固定，删除空间后可恢复。确认框文案由代码核对。
-- **根因** `app/src/browser.rs:2990–3005` 仅按 `space.tabs.len()` 选择提示，没有计入 `space.favorites`。`3052–3066` 仅把普通和固定标签加入最近关闭记录，收藏直接被移除。
-- **建议与规避** 提示中分别列出标签和收藏的数量，明确恢复范围。让收藏网址也能恢复，或提供撤销删除整个空间的入口。回归覆盖仅收藏、混合和空空间。删除前把重要收藏移到保留的空间或另存网址。
+- **状态**：`已修复`；修复日期 2026-12-13；涉及 `app/src/browser.rs`
+- **根因**：`confirm_delete_space` 仅统计 `space.tabs.len()`，`delete_space_now` 清理 `removed.favorites` 时未写入 `push_closed`。
+- **修复**：抽离 `delete_space_confirm_detail(tabs, favorites)` 同时列出标签与收藏数量及 `⌘⇧T` 恢复提示；在 `delete_space_now` 销毁收藏前同样调用 `self.push_closed(...)`。
+- **验证**：`cargo test -p orbit-browser -- delete_space_confirm_detail` 及全量检查。
 
 ---
 
