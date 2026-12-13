@@ -876,6 +876,11 @@ def check_dom_edge_safety(ctx: VerifyContext) -> None:
     for clicked in ("Same Iframe Clicked", "OOPIF Clicked"):
         if clicked not in after_frame_snap:
             raise CheckFailed(f"Missing {clicked!r} after iframe/OOPIF click")
+    # A locator resolves inside the frame. Its point must be counted once,
+    # or the click lands below the button (BUG: frame offset added twice).
+    ctx.ok("click", {"locator": "text=Frame Text Target"}, "locator click inside same-origin iframe")
+    if "Frame Text Clicked" not in ctx.ok("snapshot", {"interactive": False}, "snapshot after locator click"):
+        raise CheckFailed("A locator click inside a same-origin iframe missed its button")
 
     # 2. Secret fields must never leak into snapshots
     ensure_tab(ctx.mcp, ctx.srv.url("/secrets"))
@@ -3156,6 +3161,49 @@ try {{
     if out.get("items", -1) <= 0 or out.get("raw") != "{" or out.get("summary") != "string":
         raise CheckFailed(f"fetch reply is not Response-like: {out!r}")
     _validate_iframe_reading(out)
+    _check_frame_reading(ctx)
+
+
+def _check_frame_reading(ctx: VerifyContext) -> None:
+    """A frame's text, a click by the text it shows, a "Searching…" line, setTimeout."""
+    code = f"""
+const p = await orbit.open({json.dumps(ctx.srv.url("/framed"))}, {{ new_tab: true }});
+try {{
+  const w0 = Date.now();
+  await p.waitForText("T-77", 5000);
+  const waited = Date.now() - w0;
+  const before = await p.read();
+  const how = await p.click("T-77");
+  const opened = await p.read();
+  await p.click("Search tickets");
+  const searched = await p.read();
+  const t0 = Date.now();
+  await new Promise((r) => setTimeout(r, 50));
+  const slept = Date.now() - t0;
+  let asked = "";
+  p.once("dialog", async (d) => {{ asked = d.message(); await d.accept(); }});
+  const del = await p.click("Delete draft");
+  const deleted = await p.read();
+  return {{ waited, before, how, opened, searched, slept, asked, answered: del.dialog && del.dialog.answered, deleted }};
+}} finally {{
+  await p.close().catch(() => null);
+}}
+"""
+    out = json.loads(ctx.ok("script", {"code": code}, "frame reading", timeout=60.0))
+    if out.get("waited", 0) > 2000:
+        raise CheckFailed(f"waitForText did not see the frame's text: waited {out.get('waited')} ms")
+    before = out.get("before", "")
+    if "[frame: Tickets]" not in before or "T-77 · Lost parcel" not in before or "RF-1234" in before:
+        raise CheckFailed(f"read() does not show the frame's text as the user sees it: {before!r}")
+    if "RF-1234" not in out.get("opened", ""):
+        raise CheckFailed(f"click by text did not open the folded ticket in the frame: {out.get('how')!r} {out.get('opened')!r}")
+    searched = out.get("searched", "")
+    if "3 results" not in searched or "Searching…" in searched:
+        raise CheckFailed(f"read() answered while the frame was still searching: {searched!r}")
+    if out.get("slept", 0) < 45:
+        raise CheckFailed(f"setTimeout did not wait: {out!r}")
+    if out.get("asked") != "Delete the draft?" or not out.get("answered") or "Draft deleted" not in out.get("deleted", ""):
+        raise CheckFailed(f"page.on('dialog') did not answer the confirm the click opened: {out!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -3178,7 +3226,7 @@ def check_agent_open_reuse(ctx: VerifyContext) -> None:
             raise CheckFailed(f"second open made {again} instead of answering with {first}: {text!r}")
         if "You reached Page 2." not in text:
             raise CheckFailed(f"then_read did not attach the page's text: {text!r}")
-        if "To click or type in:" not in text or "url=/basic" not in text:
+        if "To click or type in" not in text or "url=/basic" not in text:
             raise CheckFailed(f"then_read did not list what can be acted on: {text!r}")
 
         res, _, _ = ctx.mcp.call_tool("open", {"url": url, "new_tab": True})

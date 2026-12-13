@@ -2204,7 +2204,7 @@ impl BrowserWindow {
                     self.enter_space(index, None, window, cx);
                 }
             }
-            HubAction::EditCurrentSpace => self.open_space_dialog(true, true, window, cx),
+            HubAction::EditCurrentSpace => self.open_space_editor(window, cx),
             HubAction::NewSpace => self.new_space(window, cx),
             HubAction::OpenSpacesOverview => self.toggle_spaces_overview(window, cx),
             HubAction::ZoomIn => self.with_page(cx, |page| page.zoom(Zoom::In)),

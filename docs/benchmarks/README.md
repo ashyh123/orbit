@@ -1,10 +1,21 @@
 # Benchmarks
 
-The numbers under "How it performs" on the website, and how they were made.
-`scripts/bench.py` runs them. Each file here is what one run wrote, every
-reading and not only the medians.
+[Documentation](../README.md) · [Current plan](../current-plan.md) · [Verification](../development.md#testing-and-typechecking)
+
+Run the commands below from the repository root. The dated reports describe
+the builds tested at the time.
+
+| Question | Where to look |
+| --- | --- |
+| How quickly does a window appear and how much memory does it use? | [Launch and memory](#what-is-on-the-website) |
+| How much time does a tool call or scripted flow take? | [Agent latency and concurrency](#agent-performance-bench-just-bench-agent) and [EgoLite comparison](#sedna-vs-egolite-just-bench-agent---vs-egolite) |
+| Can an external agent finish a task, and at what cost? | [Task benchmark](#open-ended-agent-tasks-just-bench-agent-tasks) and [task sources](agent-task-sources.md) |
+| Does switching Spaces stall the UI? | [Frame pacing](#space-switch--frame-pacing-benchmarks) and [preview measurements](../reports/performance-preview-2026-12-12.zh-CN.md#浏览器与原生交互) |
 
 ## What is on the website
+
+`scripts/bench.py` measured launch and memory for "How it performs". Each
+report includes the individual readings behind the medians.
 
 | Median | Sedna | Chrome | Brave | Safari | Zen | Dia | Arc |
 |---|---|---|---|---|---|---|---|
@@ -17,8 +28,8 @@ takes half as much at rest, and Safari less both at rest and with the ten
 sites.
 
 Measured on 24 and 25 November 2026 on a MacBook Pro (M3 Pro, 18 GB, macOS
-26.6.2): Sedna 0.1.1, Chrome 158, Brave 158, Safari 26.6.2, Zen 1.23.4b, Arc
-1.174.3 and Dia 1.58.2.
+26.6.2): Sedna 0.1.1 for memory, the [next build for launch](#what-is-not-like-for-like),
+Chrome 158, Brave 158, Safari 26.6.2, Zen 1.23.4b, Arc 1.174.3 and Dia 1.58.2.
 
 ## How
 
@@ -93,32 +104,32 @@ open, energy at rest, and page speed.
 
 ## Agent Benchmarks (`docs/benchmarks/agent/`)
 
-`scripts/agent_harness.py` exercises Sedna's MCP server and `sedna` CLI against
-a real bundled app using a local test server and a throwaway `HOME`.
+Use [`just verify`](../development.md#browser-and-agent-checks-on-macos) to
+check behavior first. Both this suite and `just bench-agent` run without a
+model. To compare the timing metrics from two verification runs, save the
+first report and pass it to the second run.
 
 ```sh
-just verify                                                        # 16 default Agent/Space/OSR E2E checks (--only, --skip, --list)
-just verify --leak                                                 # add the 17th, cycle-leak-probe
-just verify --live                                                 # non-destructive verification against a running Sedna
-just verify --compare docs/benchmarks/agent/baseline-570a0ca.json  # diff against a baseline (default --regression-pct 20)
+just verify --out target/verify.json          # default Agent, Space and OSR checks
+just verify --compare target/verify.json      # compare a later run (default --regression-pct 20)
 ```
 
-Useful flags forwarded by `just verify`: `--bundle <path>`, `--leak`, `--live`,
-`--list`, `--only <name>`, `--skip <name>`, `--max-rss-growth-mb <mb>` (default `150.0`),
-`--out <report.json>`, `--compare <baseline.json>`, and `--regression-pct <pct>`.
+Check which tests ran and which metrics appear in both reports.
+An empty comparison can still exit successfully.
+The leak probe allows up to 150 MB of RSS growth by default
+(`--max-rss-growth-mb`).
 
 ### Agent performance bench (`just bench-agent`)
 
-`scripts/agent_bench.py` times what an agent waits for, as an MCP client sees
-it (`sedna mcp` -> `agent.sock` -> Sedna), against the same local fixtures and
-throwaway `HOME` as `just verify`. `just verify` checks that tools work;
-this measures how long they take.
+`scripts/agent_bench.py` measures latency from the MCP client's perspective
+(`sedna mcp` -> `agent.sock` -> Sedna) using the same local fixtures and
+throwaway `HOME` as `just verify`.
 
 ```sh
-just bench-agent --list                                   # scenarios and tiers
-just bench-agent --out docs/benchmarks/agent/<name>.json  # full run, every sample kept
-just bench-agent --compare docs/benchmarks/agent/<baseline>.json
-just bench-agent --only flow --no-load                    # one tier
+just bench-agent --list                                # scenarios and tiers
+just bench-agent --out target/agent-baseline.json      # full run, every sample kept
+just bench-agent --compare target/agent-baseline.json  # compare a later run
+just bench-agent --only flow --no-load                 # one tier
 ```
 
 - **op**: one tool call each. `tabs_floor` (no page) and `eval_floor` (one
@@ -144,7 +155,7 @@ Replies that came back only because the 15 s load wait ran out ("It is still
 loading") are counted in a `Timeouts` column and warned about. The run records
 git SHA, bundle profile, CLI version, chip, power source and Low Power Mode, and
 warns when any of them make the numbers unfit to keep (dev bundle, battery, a
-busy machine). Use a release bundle (`--bundle target/release-bundle/...`)
+busy machine). Use a release bundle (`--bundle target/release-bundle/Sedna.app`)
 for numbers you publish.
 
 ### Sedna vs EgoLite (`just bench-agent --vs-egolite`)
@@ -160,7 +171,7 @@ changed before each snapshot) and screenshot pixels are checked, and misses are
 counted in `Bad O/E`. Run it on a release bundle:
 
 ```sh
-just bench-agent --vs-egolite --bundle target/release-bundle/Sedna.app --rounds 4 --runs 25 --out <file>
+just bench-agent --vs-egolite --bundle target/release-bundle/Sedna.app --rounds 4 --runs 25 --out target/vs-egolite.json
 ```
 
 `2026-12-09-vs-egolite.json`: Sedna 0.3.3 release (ad-hoc signed, uncommitted
@@ -220,29 +231,43 @@ its runs lacked the last cards.
 
 ### Open-ended agent tasks (`just bench-agent-tasks`)
 
-The benches above time tool calls and scripted flows. This one gives a real
-agent a goal and a start URL, never the steps, and records what the task cost
-it. `scripts/agent_task_bench.py` runs `claude -p --bare` (no user settings,
-hooks, plugins or CLAUDE.md; `ANTHROPIC_API_KEY` only) with the same model,
-prompt, `--max-turns` and timeout for each browser:
+This optional experiment uses an external model, even for local pages.
+It can incur API charges. For deterministic checks, `just test` runs
+[`test_agent_task_bench.py`](../../scripts/test_agent_task_bench.py) against
+local fixtures and checks the scoring logic without a browser or model.
 
-- **Sedna** (`sedna`): `sedna mcp` as its only tools, against a fresh Sedna on a
-  throwaway `HOME` for each run.
-- **Sedna CLI** (`sedna-cli`): one tool that runs `sedna run [--session <id>]`
-  on a script, through the same wrapper as EgoLite, with the guide
-  `sedna skill` prints appended to the system prompt.
-- **EgoLite**: one tool that runs `ego-browser nodejs` on a script
-  (`scripts/agent_task_cli_mcp.py`), with the guide `ego-browser skill` prints
-  appended to the system prompt, in the user's running ego-browser. Not
-  `Bash`: headless Claude Code refuses some `ego-browser nodejs` heredocs on
-  their shape alone (one with `{ label: "…" }` was), where a user would allow
-  them, and each refusal would cost EgoLite a turn.
+[`agent_task_bench.py`](../../scripts/agent_task_bench.py) runs `claude -p --bare`
+with the same goal, start URL, model, turn limit and timeout for each browser.
+The default comparison is `sedna,egolite`. Use `--browsers` to select any of
+the following.
 
-The model can be any Anthropic-compatible endpoint: set `ANTHROPIC_BASE_URL`
-and pass `--model`; the report records the endpoint's host.
+- **Sedna** (`sedna`) exposes `sedna mcp`. Choose the tool set with
+  `--sedna-mode slim` (default), `full` or `micro` (`script` only).
+- **Sedna CLI** (`sedna-cli`) runs scripts through `sedna run [--session <id>]`.
+  Both Sedna variants start a fresh app with a throwaway `HOME` for each run.
+- **EgoLite** (`egolite`) runs `ego-browser nodejs` in the user's running browser.
+  Both script variants use [one MCP wrapper](../../scripts/agent_task_cli_mcp.py)
+  to avoid shell permission prompts and append their CLI's usage guide to
+  the system prompt.
 
-Five local tasks (`scripts/agent_task_fixtures.py`, adapted from the
-benchmarks in `agent-task-sources.md`), each checked by code:
+Set `ANTHROPIC_API_KEY` in the environment. For a compatible endpoint, set
+`ANTHROPIC_BASE_URL` and pass `--model`. The report records the endpoint's host.
+Sedna uses `target/release-bundle/Sedna.app` unless you pass `--bundle`.
+Choose a fresh `--out` path inside the checkout for each experiment. The
+runner replaces the JSON report and appends each run to a sibling
+`.runs.jsonl` file.
+
+```sh
+just bench-agent-tasks --browsers sedna --out target/tasks-pilot.json
+just bench-agent-tasks --trials 5 --tasks core,heldout --out target/tasks-local.json
+just bench-agent-tasks --browsers sedna,sedna-cli --tasks shop,thread --keep-scratch
+just bench-agent-tasks --browsers sedna --tasks web --out target/tasks-web.json
+```
+
+`--tasks` accepts comma-separated names and groups from
+[`agent_task_fixtures.py`](../../scripts/agent_task_fixtures.py).
+The default group, `core`, uses local pages adapted from these
+[benchmark sources](agent-task-sources.md).
 
 | Task | What the agent has to do | What it stresses |
 |---|---|---|
@@ -251,26 +276,35 @@ benchmarks in `agent-task-sources.md`), each checked by code:
 | `signup` | create an account through a 3-tab form whose server rejects a local phone number | hidden fields, validation, recovery |
 | `thread` | count comments with more down- than upvotes, two thirds behind a slow "Load more" | async content |
 | `news` | reject cookies, get past a delayed modal whose close button does nothing, read a code | popups, consent |
+| `compare` | find the lowest price including shipping across six stores | different layouts and delayed prices |
+| `returns` | request a return for the most recent matching order | selecting the right order and submitting a form |
 
-Per run it keeps success, tokens (input, cache creation, cache read and
-output, apart), turns, tool calls and the bytes the browser returned, wall
-time and model time, from the agent's own stream-json log. A no-tool baseline
-run a side shows each browser's fixed cost (system prompt and tool
-definitions). Overall, tokens and seconds per success divide everything spent,
-failed runs included, by the tasks done.
+`heldout` selects four local tasks introduced after round six. Their logs
+guided later fixes, so reruns measure performance on known tasks. They cover
+`catalog` (delayed, paginated search), `settings` (custom controls),
+`booking` (calendar and confirmation) and `help` (folded tickets in an iframe).
 
-```sh
-ANTHROPIC_API_KEY=... just bench-agent-tasks --out docs/benchmarks/agent/<name>.json   # pilot: one run a side, ~10 min
-just bench-agent-tasks --trials 5 --out ...                                            # numbers to keep
-just bench-agent-tasks --browsers sedna --tasks shop,thread --keep-scratch             # one side, kept logs
-```
+`web` is for exploration only. Its read-only tasks use live GitHub pages
+to look up the v0.3.5 zip checksum (`ghrelease`), a merged pull request
+number (`ghpr`) and an environment variable in `docs/release.md` (`ghdocs`).
+Keep these network-dependent runs out of regression gates.
 
-`scripts/test_agent_task_bench.py` solves every task over HTTP and checks
-that the checker passes it and fails near misses, without a model.
+**Reading the results.** A run counts toward “Done” when the checker
+accepts its answer or server state (`success: true`). The `news` task
+requires both. A timeout fails the run. A saved action can still pass if
+the agent hits its turn limit or submits twice. Check `subtype` and
+`is_error` for agent completion. A zero exit status from the benchmark
+can include failed tasks.
 
-`--sedna-mode` picks the `sedna mcp` surface: `slim` (7 tools, the default,
-and what `sedna setup` installs), `full` (all 43) or `micro` (one `script`
-tool).
+Each run records input, cache creation, cache read and output tokens, turns,
+tool calls, response bytes, wall time and model time. The no-tool baseline
+estimates the cost of the prompt and tool definitions. Tokens and seconds
+per success include failed runs and exclude the baseline.
+
+`phases_s` estimates `start`, `model`, `tool` and `end` from gaps between
+stream-json events. With `--keep-scratch`, the two script variants leave
+`cli-times.jsonl` with each CLI run's duration. Sedna's `agent-audit.jsonl`
+beside its socket gives each operation's time inside the app.
 
 **Pilot, 2026-12-11** (`agent/2026-12-11-tasks-pilot-deepseek-flash-sedna-*.json`):
 `deepseek-flash` through DeepSeek's Anthropic-compatible endpoint, Claude
@@ -491,6 +525,84 @@ both `r.text()` and, for code that takes it for one, the body string.
   (6), `shop` (7 against 8), `signup` (15.5 against 16) and `thread` (7
   against 8).
 
+**Before and after tuning** (2026-12-11, five runs a side, `heldout` and
+`web`, seven tasks, checkout at b266ab6). First as released
+(`agent/2026-12-11-tasks-deepseek-flash-heldout-5trials.json`), then with the
+changes its logs called for
+(`agent/2026-12-11-tasks-deepseek-flash-heldout-after-5trials.json`):
+`setTimeout` and `clearTimeout` in scripts; `page.wait({ timeout_ms })` with
+nothing to wait for sleeps; `read` includes same-origin frames' text under
+`[frame: <title>]` and, in a script, waits out a lone "Loading…" or
+"Searching…" line for up to 2.5 s; `page.click("T-4821")` clicks by visible
+text; `page.on("dialog", d => d.accept())` answers a dialog the click opens;
+and a locator found inside a same-origin iframe is clicked where it is (the
+iframe's offset was added twice).
+
+| Arm | Done | Tokens a round | Wall s a round | Turns a round |
+|---|---|---|---|---|
+| `sedna` (MCP Slim), before | 35/35 | 469k | 138 | 75 |
+| `sedna` (MCP Slim), after | 35/35 | 405k (363k-446k) | 118 (104-123) | 66 (63-70) |
+| `sedna-cli`, after | 35/35 | **290k** (231k-494k) | 118 (84-137) | 57 (51-77) |
+| `egolite`, after | 35/35 | 544k (469k-583k) | **105** (90-142) | **56** (48-56) |
+
+- In the rerun, MCP Slim used 26% fewer tokens than EgoLite (p = 0.01)
+  and the CLI used 47% fewer (p = 0.04). The wall time differences were
+  inconclusive (p = 0.40 and 1.0).
+- MCP Slim fell from 75 to 66 turns a round
+  (p = 0.01), most of it on `help` (69 to 36 turns over five runs, p = 0.02),
+  but takes more than EgoLite's 56 (p = 0.01); the CLI's 57 does not differ
+  (p = 0.06). The gap left is `settings` (76 MCP and 67 CLI turns over five
+  runs against EgoLite's 51) and `booking` (65 and 62 against 57).
+- Core tasks after the change
+  (`agent/2026-12-11-tasks-deepseek-flash-core-after-5trials.json`, five runs
+  a side): MCP Slim 392k tokens, 104 s and 58 turns a round, the CLI 281k,
+  111 s and 54, EgoLite 497k, 114 s and 58. Against round six, turns (p = 0.42)
+  and tokens (p = 0.16) do not differ; every arm's model time rose that day
+  (EgoLite's wall 102 to 114 s), and `read()` on the core pages answers in
+  0-1 ms, so the placeholder wait does not fire there.
+
+**Where the time goes** (2026-12-12, all 14 tasks, two runs a side, three
+rounds: `agent/2026-12-11-tasks-deepseek-flash-timing-2trials.json`,
+`-timing-after-2trials.json`, `-timing-nosleep-2trials.json`). Model requests
+are 70-75% of the wall time, about 1.2-1.7 s a turn whatever the context's
+size (85% of it is a cache read): the tokens Sedna saves cost money, not
+time, so time follows turns. The rest is tool time; claude's own start and
+exit are under 1 s a run on every arm.
+
+| Round | Tool s a call, MCP · CLI · EgoLite | Wall s, MCP · CLI · EgoLite | Sleeps the agent wrote, s |
+|---|---|---|---|
+| as built | 0.56 · 0.66 · 0.73 | 537 · 527 · 534 | 41 · 68 · 41 |
+| waits fixed | 0.37 · 0.42 · 0.64 | 405 · 376 · 417 | 55 · 44 · 36 |
+| and the guide says not to sleep | **0.32** · 0.34 · 0.69 | **381** · 429 · 448 | **0** · 21 · 41 |
+
+- As built, 74 s of MCP's 99 s inside Sedna was `wait`. A `fetch` whose body
+  the page never reads gets no `loadingFinished`, so network idle never came
+  after `news`'s consent POST and each later wait (the one after every click
+  included) ran its 3 s; GitHub's long-lived requests did the same. Network
+  idle now counts a request answered 500 ms ago as done and does not wait for
+  one already pending for 1 s when the wait starts.
+- `{ timeout: 8000 }`, as Playwright passes it, was not read as a timeout, so
+  those waits ran Sedna's 10 s default; a bare "Loading" line on GitHub's
+  releases (folded assets, never filled in) held `read()` for 2.5 s; and
+  `waitForText` did not see a same-origin frame's text that `read` shows.
+- Agents sleep after `open`, `click` and `fill` out of habit (300-1500 ms),
+  though both already wait. A line in the `script` description and the skill
+  took MCP's sleeps from 78 to none; the CLI's fell from 47 to 33.
+- Model speed moved between rounds (EgoLite 1.66, 1.36 and 1.36 s a turn), so
+  compare wall times within a round: with every fix, MCP Slim took 15% less
+  time than EgoLite and the CLI 4% less, two runs a side.
+- The turns MCP took over EgoLite were mostly on GitHub (`ghrelease` 7.5
+  against 4, `ghdocs` 9 against 5.5 a run): `open` answered while the page
+  was still being parsed (`readyState` "loading", 29 of 270 KB), so its text
+  was one line, "Skip to content", and the agent read, snapshotted and
+  scripted again. An iframe's (or the first blank page's)
+  `frameStoppedLoading` had ended the page's load. Now only the main frame's
+  events count, and `open` waits until the document is parsed. On the three
+  GitHub tasks after that
+  (`agent/2026-12-12-tasks-deepseek-flash-web-arrival-3trials.json`, three
+  runs a side), MCP Slim took 38 turns, 262k tokens and 84 s; the CLI 43,
+  222k and 101 s; EgoLite 44, 453k and 96 s.
+
 ### 0.3.6 against 0.3.7 (2026-12-11)
 
 Both built with `just release --skip-preflight`, from v0.3.6 and from main at
@@ -532,9 +644,9 @@ Spaces, drives `Next Space` / `Previous Space` switches, and aggregates
 `native_apply`).
 
 ```sh
-just perf-space                                                    # 4 Spaces × 5 heavy tabs, 24 switches
-just perf-space --compare baseline.json --max-p95-frame-gap-ms 33  # regression & frame-gap gate
-just perf-space --xctrace                                          # record Time Profiler trace via xcrun xctrace
+just perf-space --out target/space.json                                # 4 Spaces × 5 heavy tabs, 24 switches
+just perf-space --compare target/space.json --max-p95-frame-gap-ms 33  # regression and frame-gap checks
+just perf-space --xctrace                                              # record a Time Profiler trace
 ```
 
 Useful flags forwarded by `just perf-space`: `--bundle <path>`, `--spaces <n>`,

@@ -46,13 +46,15 @@ fn library(home: &Path) -> PathBuf {
 /// browser's own files.
 #[cfg(any(target_os = "macos", test))]
 fn profile_dir_in(home: &Path) -> PathBuf {
-    library(home).join("Application Support").join(NAME)
+    orbit_agent::protocol::profile_in(home)
 }
 
 /// Where crash logs go under `home` on macOS.
 #[cfg(any(target_os = "macos", test))]
 fn logs_dir_in(home: &Path) -> PathBuf {
-    library(home).join("Logs").join(NAME)
+    library(home)
+        .join("Logs")
+        .join(orbit_agent::protocol::PROFILE_FOLDER)
 }
 
 #[cfg(any(not(target_os = "macos"), test))]

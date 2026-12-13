@@ -58,7 +58,7 @@ pub(super) struct NtpState {
 
 impl NtpState {
     pub(super) fn new(cx: &mut Context<BrowserWindow>) -> Self {
-        let store = NtpPrefsStore::global(cx);
+        let store = NtpPrefsStore::get_or_init(cx);
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         let private_prefs = NtpPrefs {
             show_resume: false,

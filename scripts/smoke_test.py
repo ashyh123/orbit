@@ -74,6 +74,7 @@ from _harness_common import (  # noqa: E402
     isolated_home_env,
     new_session_kwargs,
     screen_is_locked,
+    support_dir_for,
 )
 
 FORCE_KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
@@ -455,10 +456,10 @@ EXTENSION_APIS = ["history", "bookmarks", "downloads", "sessions", "topSites"]
 EXTENSION_WORKER = "orbit-smoke-worker.js"
 
 
-def write_test_extension(home):
+def write_test_extension(profile):
     """Leaves an extension where Orbit looks for installed ones, in the fake
     HOME, asking for the APIs the audit tried from a real one."""
-    folder = home / SUPPORT_DIR / EXTENSIONS_DIR / "smoke"
+    folder = profile / EXTENSIONS_DIR / "smoke"
     folder.mkdir(parents=True)
     manifest = {
         "manifest_version": 3,
@@ -895,16 +896,17 @@ class Context:
             )
         return f", and {SESSION_FILE} lists it as a tab"
 
-    def relaunch(self, first_run=False, asleep=False):
+    def relaunch(self, first_run=False, asleep=False, in_front=False):
         """Starts the stopped app again in the same HOME. A first run has no
         tab to wait for: its one page is the welcome page, which the check
         looks for itself. Nor has a start after the app was killed: its tabs
         come back asleep (app/src/restore.rs), so it is up once Orbit's own
-        extension is."""
+        extension is. `in_front` starts it the way a user does (see
+        `App.launch`)."""
         self.finish_check()
         self.avoid = set()
         self.core_id = None
-        self.app.launch(free_port())
+        self.app.launch(free_port(), in_front=in_front)
         self.port, self.process = self.app.port, self.app.process
         if first_run:
             return
@@ -1923,7 +1925,7 @@ def quit_and_relaunch(ctx):
     return seen
 
 
-# Last.
+# Second to last: the one after it starts the app in front.
 @check("quit-and-session-restore", "Quitting saves the session, shuts CEF down, and restores windows and tabs")
 def check_quit_and_session_restore(ctx):
     seen = quit_and_relaunch(ctx)
@@ -1991,6 +1993,34 @@ def check_quit_and_session_restore(ctx):
         f"quit via {seen['how']} in {seen['seconds']:.1f}s (clean_exit, lock gone, CEF shut down) "
         f"and restored both tabs and all {windows} windows"
     )
+
+
+# Last: it takes the front, which nothing after it should have to share.
+@check("foreground-launch", "Started in front, it opens its windows ahead of the engine and comes up")
+def check_foreground_launch(ctx):
+    """Every other check runs the app behind (ORBIT_DEV_BACKGROUND), which
+    skips opening windows before the engine has started. A window opened
+    then reads app state that `finish_launch` has not set up yet, and a
+    panic there is a start that never comes up (app/src/main.rs, `launch`)."""
+    if not ctx.app:
+        raise Unavailable("an attached browser cannot be killed and started again")
+    ctx.finish_check()
+    mark = len(ctx.app_log())
+    ctx.app.kill()
+    # Killed, its tabs come back asleep, and it is up once Orbit's own page is.
+    ctx.relaunch(asleep=True, in_front=True)
+    log = ctx.app_log()[mark:]
+    if "panicked" in log:
+        said = [line for line in log.splitlines() if "panicked" in line]
+        raise Failed(f"started in front, it panicked: {said[:1]}")
+    if "startup: windows opened ahead" not in log:
+        raise Failed(
+            "started in front, it never opened its windows ahead of the engine, "
+            "so this check no longer covers that start"
+        )
+    if not ctx.app_alive():
+        raise Failed(f"started in front, it exited with {ctx.process.poll()}")
+    return "started in front, it opened its windows ahead of the engine and came up"
 
 
 # Results.
@@ -2176,9 +2206,9 @@ class App:
         self.downloads.mkdir()
         home = scratch / "home"
         home.mkdir()
-        write_test_extension(home)
+        self.profile = home / support_dir_for(self.executable, SUPPORT_DIR)
+        write_test_extension(self.profile)
         # The welcome page would take the front and hide the tab under test.
-        self.profile = home / SUPPORT_DIR
         self.profile.mkdir(parents=True, exist_ok=True)
         (self.profile / SETTINGS_FILE).write_text('{"onboarded": true}')
         base_env = clean_proxy_env()
@@ -2193,7 +2223,9 @@ class App:
             # Chromium asks macOS for Downloads, which ignores a fake HOME.
             ORBIT_DOWNLOAD_DIR=str(self.downloads),
             GPUI_CEF_LOG=str(out / "cef.log"),
-            RUST_LOG=os.environ.get("RUST_LOG", "info"),
+            # Chromium 158 can block CDP during an auth challenge. Keep the
+            # host's content-free signal even when the shell defaults to warn.
+            RUST_LOG=f"{os.environ.get('RUST_LOG') or 'info'},gpui_cef::platform::imp::page=info",
             RUST_BACKTRACE="1",
         )
         self.log = open(out / "app.log", "wb")
@@ -2207,8 +2239,16 @@ class App:
                 pass
             raise
 
-    def launch(self, port):
-        """Starts the app, the first time or again in the same HOME."""
+    def launch(self, port, in_front=False):
+        """Starts the app, the first time or again in the same HOME. Behind
+        whatever is in front, unless `in_front`: then without
+        ORBIT_DEV_BACKGROUND, so it opens its windows ahead of the engine
+        (`open_ahead` in app/src/main.rs), and with the startup marks logged
+        that say it did."""
+        environment = dict(self.environment, ORBIT_DEBUG_PORT=str(port))
+        if in_front:
+            environment.pop("ORBIT_DEV_BACKGROUND", None)
+            environment["RUST_LOG"] = f"{environment['RUST_LOG']},perf=debug"
         self.port = port
         self.launches += 1
         if self.launches > 1:
@@ -2219,7 +2259,7 @@ class App:
                 str(self.executable),
                 "--no-proxy-server",
             ],
-            env=dict(self.environment, ORBIT_DEBUG_PORT=str(port)),
+            env=environment,
             stdout=self.log,
             stderr=subprocess.STDOUT,
             **new_session_kwargs(),

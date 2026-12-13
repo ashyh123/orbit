@@ -1,5 +1,7 @@
 # H.264, AAC and HEVC
 
+[Documentation index](README.md) · [Build Sedna](development.md#build-and-run) · [Bump CEF](release.md#bumping-cef)
+
 The CEF binaries that `cef-dll-sys` downloads are built without proprietary codecs.
 H.264, AAC and HEVC report as unsupported, and sites that only serve MP4 fail. The
 fix is to build CEF yourself, with Chrome-branded FFmpeg.
@@ -111,9 +113,12 @@ Otherwise point `CEF_PATH` at the output folder, not the version inside it. `cef
 reruns when it changes and rebuilds its wrapper against the new CEF. The `justfile`
 keeps a `CEF_PATH` you set.
 
+For a local release, run [preflight](release.md#preflight) on a clean checkout
+with the same CEF build you plan to ship.
+
 ```sh
 export CEF_PATH="$HOME/.local/share/cef-codecs"
-just release
+just preflight && just release
 ```
 
 Every bundle prints which CEF went in:

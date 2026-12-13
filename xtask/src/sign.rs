@@ -389,6 +389,11 @@ pub fn sign(app: &Path, signer: &Signer, app_entitlements: Option<&Path>) -> any
             result?;
         }
     }
+    verify_bundle(app)
+}
+
+/// Check the final bundle on disk, including its nested code and resources.
+pub fn verify_bundle(app: &Path) -> anyhow::Result<()> {
     cmd::run(
         Command::new("codesign")
             .args(["--verify", "--deep", "--strict", "--verbose=2"])

@@ -145,6 +145,119 @@ pub fn canvas_bg() -> u32 {
     }
 }
 
+fn tinted_rgb_for(dark: bool, tint: &str) -> Option<u32> {
+    if tint == crate::settings::DEFAULT_BACKGROUND_TINT {
+        return None;
+    }
+    let preset = crate::settings::find_background_tint(tint)?;
+    let sat = preset.saturation * if dark { 0.85 } else { 0.72 };
+    let light = if dark { 0.135 } else { 0.915 };
+    Some(hsl(preset.hue, sat, light))
+}
+
+fn shell_rgb_for(dark: bool, tint: &str, strength: u8) -> u32 {
+    let neutral = if dark { 0x171717 } else { 0xf1f2f4 };
+    if strength == 0 {
+        return neutral;
+    }
+    match tinted_rgb_for(dark, tint) {
+        Some(tinted) => mix_rgb(neutral, tinted, (strength as f32 / 100.).clamp(0., 1.)),
+        None => neutral,
+    }
+}
+
+fn shell_alpha_for(dark: bool, material: crate::settings::BackgroundMaterial) -> u32 {
+    match material {
+        crate::settings::BackgroundMaterial::Solid => 0xff,
+        crate::settings::BackgroundMaterial::Glass => {
+            if dark {
+                0xbe
+            } else {
+                0xc8
+            }
+        }
+    }
+}
+
+pub fn shell_bg_for(
+    dark: bool,
+    material: crate::settings::BackgroundMaterial,
+    tint: &str,
+    strength: u8,
+) -> u32 {
+    let rgb = shell_rgb_for(dark, tint, strength);
+    let alpha = shell_alpha_for(dark, material);
+    (rgb << 8) | alpha
+}
+
+pub fn shell_bg() -> u32 {
+    let s = crate::settings::current();
+    shell_bg_for(
+        is_dark(),
+        s.background_material,
+        &s.background_tint,
+        s.background_tint_strength,
+    )
+}
+
+pub fn floating_sidebar_bg_for(dark: bool, tint: &str, strength: u8) -> u32 {
+    let rgb = shell_rgb_for(dark, tint, strength);
+    let alpha = if dark { 0xf2 } else { 0xf6 };
+    (rgb << 8) | alpha
+}
+
+pub fn floating_sidebar_bg() -> u32 {
+    let s = crate::settings::current();
+    floating_sidebar_bg_for(is_dark(), &s.background_tint, s.background_tint_strength)
+}
+
+pub fn island_surface_bg_for(
+    dark: bool,
+    material: crate::settings::BackgroundMaterial,
+    tint: &str,
+    strength: u8,
+) -> u32 {
+    let base = if dark { 0x1f1f1f } else { 0xffffff };
+    let rgb = if strength > 0 {
+        if let Some(tinted) = tinted_rgb_for(dark, tint) {
+            let factor = match material {
+                crate::settings::BackgroundMaterial::Solid => 0.08,
+                crate::settings::BackgroundMaterial::Glass => 0.10,
+            };
+            mix_rgb(
+                base,
+                tinted,
+                factor * (strength as f32 / 100.).clamp(0., 1.),
+            )
+        } else {
+            base
+        }
+    } else {
+        base
+    };
+    let alpha = match material {
+        crate::settings::BackgroundMaterial::Solid => 0xff,
+        crate::settings::BackgroundMaterial::Glass => {
+            if dark {
+                0xd8
+            } else {
+                0xe8
+            }
+        }
+    };
+    (rgb << 8) | alpha
+}
+
+pub fn island_surface_bg() -> u32 {
+    let s = crate::settings::current();
+    island_surface_bg_for(
+        is_dark(),
+        s.background_material,
+        &s.background_tint,
+        s.background_tint_strength,
+    )
+}
+
 pub fn pill_active_bg() -> u32 {
     if is_dark() {
         0x2a2a2aff
@@ -330,13 +443,30 @@ fn backdrop_glow(theme: &SpaceTheme, width: f32, height: f32) -> (u32, u32, f32,
 }
 
 /// The window's background for a space.
-pub fn space_backdrop(_theme: &SpaceTheme, _size: gpui::Size<gpui::Pixels>) -> Div {
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .bg(rgba(rail_bg()))
+pub fn space_backdrop(_theme: &SpaceTheme, size: gpui::Size<gpui::Pixels>) -> Div {
+    let dark = is_dark();
+    let s = crate::settings::current();
+    let base_rgba = shell_bg();
+    let has_tint =
+        s.background_tint_strength > 0 && tinted_rgb_for(dark, &s.background_tint).is_some();
+    let root = div().absolute().top_0().left_0().size_full();
+    if !has_tint {
+        return root.bg(rgba(base_rgba));
+    }
+    let rgb = base_rgba >> 8;
+    let alpha = base_rgba & 0xff;
+    let top_rgb = mix_rgb(rgb, 0xffffff, if dark { 0.03 } else { 0.08 });
+    let bottom_rgb = mix_rgb(rgb, 0x000000, if dark { 0.10 } else { 0.04 });
+    let gradient = root.bg(gpui::linear_gradient(
+        150.,
+        gpui::linear_color_stop(rgba((top_rgb << 8) | alpha), 0.),
+        gpui::linear_color_stop(rgba((bottom_rgb << 8) | alpha), 1.),
+    ));
+    if s.background_material == crate::settings::BackgroundMaterial::Solid {
+        gradient.child(grain(size, DITHER))
+    } else {
+        gradient
+    }
 }
 
 /// How strong the grain is when it only breaks up the bands of a gradient.
@@ -603,13 +733,20 @@ pub fn page_card_shadow() -> Vec<BoxShadow> {
     ]
 }
 
-/// Subtle rim border for the inset main browser island.
-pub fn main_island_border() -> u32 {
-    if is_dark() {
-        0xffffff12
+pub fn main_island_border_for(dark: bool, material: crate::settings::BackgroundMaterial) -> u32 {
+    if dark {
+        match material {
+            crate::settings::BackgroundMaterial::Glass => 0xffffff18,
+            crate::settings::BackgroundMaterial::Solid => 0xffffff12,
+        }
     } else {
         0x00000014
     }
+}
+
+/// Subtle rim border for the inset main browser island.
+pub fn main_island_border() -> u32 {
+    main_island_border_for(is_dark(), crate::settings::current().background_material)
 }
 
 /// Soft ambient elevation + top specular edge highlight for the inset main
@@ -752,5 +889,66 @@ mod tests {
         assert!(luminance(DARK.glass_active) > luminance(DARK.glass_hover));
         assert_ne!(LIGHT.glass_hover, LIGHT.glass);
         assert_ne!(LIGHT.glass_active, LIGHT.glass_hover);
+    }
+
+    #[test]
+    fn solid_graphite_matches_neutral_rail_and_canvas() {
+        use crate::settings::BackgroundMaterial;
+        assert_eq!(
+            shell_bg_for(true, BackgroundMaterial::Solid, "graphite", 45),
+            0x171717ff
+        );
+        assert_eq!(
+            shell_bg_for(false, BackgroundMaterial::Solid, "graphite", 45),
+            0xf1f2f4ff
+        );
+        assert_eq!(
+            island_surface_bg_for(true, BackgroundMaterial::Solid, "graphite", 45),
+            0x1f1f1fff
+        );
+        assert_eq!(
+            island_surface_bg_for(false, BackgroundMaterial::Solid, "graphite", 45),
+            0xffffffff
+        );
+    }
+
+    #[test]
+    fn glass_material_uses_translucent_alpha_and_floating_sidebar_stays_opaque_enough() {
+        use crate::settings::BackgroundMaterial;
+        for dark in [true, false] {
+            let shell = shell_bg_for(dark, BackgroundMaterial::Glass, "indigo", 45);
+            let island = island_surface_bg_for(dark, BackgroundMaterial::Glass, "indigo", 45);
+            let floating = floating_sidebar_bg_for(dark, "indigo", 45);
+            assert!((shell & 0xff) < 0xff);
+            assert!((island & 0xff) < 0xff);
+            assert!((floating & 0xff) >= 0xf0);
+        }
+        assert_eq!(
+            main_island_border_for(true, BackgroundMaterial::Glass),
+            0xffffff18
+        );
+        assert_eq!(
+            main_island_border_for(true, BackgroundMaterial::Solid),
+            0xffffff12
+        );
+        assert_eq!(
+            main_island_border_for(false, BackgroundMaterial::Glass),
+            0x00000014
+        );
+    }
+
+    #[test]
+    fn non_graphite_tints_shift_rgb_smoothly_with_strength() {
+        use crate::settings::BackgroundMaterial;
+        let zero = shell_bg_for(true, BackgroundMaterial::Solid, "indigo", 0) >> 8;
+        let mid = shell_bg_for(true, BackgroundMaterial::Solid, "indigo", 45) >> 8;
+        let full = shell_bg_for(true, BackgroundMaterial::Solid, "indigo", 100) >> 8;
+        assert_eq!(zero, 0x171717);
+        assert_ne!(mid, zero);
+        assert_ne!(full, mid);
+        let blue = |rgb: u32| (rgb & 0xff) as i32;
+        let red = |rgb: u32| ((rgb >> 16) & 0xff) as i32;
+        assert!(blue(mid) > red(mid));
+        assert!(blue(full) >= blue(mid));
     }
 }

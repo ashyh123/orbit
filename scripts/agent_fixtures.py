@@ -204,6 +204,40 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/framed":
+            # Content in a same-origin iframe, folded in <details>, and a search
+            # that shows "Searching…" before its results.
+            body = _html_page(
+                "Orbit Framed",
+                """
+                <h1>Inbox</h1>
+                <iframe src="/framed-inner" title="Tickets" style="width:600px;height:300px"></iframe>
+                """,
+            )
+            self._send(body)
+            return
+
+        if path == "/framed-inner":
+            body = _html_page(
+                "Orbit Framed Inner",
+                """
+                <details><summary>T-77 · Lost parcel</summary><p>Refund reference RF-1234.</p></details>
+                <button type="button" id="s">Search tickets</button><p id="out"></p>
+                <button type="button" id="del">Delete draft</button>
+                <script>
+                  document.getElementById("del").onclick = () => {
+                    if (confirm("Delete the draft?")) document.getElementById("out").textContent = "Draft deleted";
+                  };
+                  document.getElementById("s").onclick = () => {
+                    document.getElementById("out").textContent = "Searching…";
+                    setTimeout(() => { document.getElementById("out").textContent = "3 results"; }, 700);
+                  };
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
         if path == "/form-labels":
             # page.fill by label: wrapping <label>, for=, aria-label, placeholder,
             # "Name" next to "Username", a select, a radio group, a checkbox, a
@@ -279,7 +313,9 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 <button id="load-async" type="button">Load Async</button>
                 <div id="spa-area"></div>
                 <script>
-                  document.getElementById('load-async').addEventListener('click', () => {
+                  window.spaClicks = [];
+                  document.getElementById('load-async').addEventListener('click', event => {
+                    window.spaClicks.push(event.isTrusted);
                     setTimeout(() => {
                       const btn = document.createElement('button');
                       btn.id = 'delayed-btn';
@@ -335,6 +371,9 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 """
                 <button id="same-iframe-btn" type="button" onclick="this.textContent='Same Iframe Clicked'">
                   Same Origin Iframe
+                </button>
+                <button id="frame-text-btn" type="button" onclick="this.textContent='Frame Text Clicked'">
+                  Frame Text Target
                 </button>
                 """,
             )

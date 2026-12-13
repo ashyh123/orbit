@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 TIMEOUT_S = 120
 
@@ -72,6 +73,7 @@ def handle(p: dict, req: dict) -> dict | None:
         cmd = list(p["cmd"])
         if p["session_flag"] and args.get("session"):
             cmd += [p["session_flag"], str(args["session"])]
+        started = time.perf_counter()
         try:
             done = subprocess.run(cmd, input=args.get("script", ""), capture_output=True, text=True,
                                   timeout=TIMEOUT_S)
@@ -79,6 +81,10 @@ def handle(p: dict, req: dict) -> dict | None:
             is_error = done.returncode != 0
         except subprocess.TimeoutExpired:
             text, is_error = f"{' '.join(p['cmd'])} timed out after {TIMEOUT_S}s", True
+        if os.environ.get("CLI_MCP_TIMES"):
+            # How long the CLI itself took, for the bench to set against the tool's turn.
+            with open(os.environ["CLI_MCP_TIMES"], "a", encoding="utf-8") as f:
+                f.write(json.dumps({"s": round(time.perf_counter() - started, 3)}) + "\n")
         result = {"content": [{"type": "text", "text": text.strip() or "(no output)"}], "isError": is_error}
     elif method == "ping":
         result = {}

@@ -580,7 +580,6 @@ fn finish_launch(
     cli::init(cx);
     downloads::Downloads::init(cx);
     history::History::init(cx);
-    ntp_store::NtpPrefsStore::init(cx);
 
     actions::bind_keys(cx);
     text_input::bind_keys(cx);

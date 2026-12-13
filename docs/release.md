@@ -1,24 +1,28 @@
 # Releasing Sedna
 
-> **Note:** Sedna is an independent project. It has no signing, update or telemetry
-> configuration yet: `xtask/updates.json` and `xtask/telemetry.json` are empty, so
-> builds ship without the updater. Fill in your own Apple Team ID, Sparkle feed
-> URL/key, and optional telemetry config before publishing signed releases.
+[Documentation index](README.md) · [Build and run](development.md#build-and-run) ·
+[Local checks and CI](development.md#testing-and-typechecking)
 
-Everything here runs on a Mac. Signing, notarization, the disk image, the feed
-and a delta update were proven upstream (Orbit Browser 0.1.0 and 0.1.1, 27 November
-2026) before Sedna split off; Sedna has not published a signed release itself. What has not met a real run yet says so where it is
-described. Read the output of each step.
+These steps run on macOS. For a local optimized build with its own profile,
+use the [preview](development.md#local-preview). To install the standard
+bundle on this Mac, follow [the ad-hoc path](#the-ad-hoc-path).
+
+Sedna ships with empty values in [updates.json](../xtask/updates.json) and
+[telemetry.json](../xtask/telemetry.json). Publishing requires a Developer ID,
+notary credentials, a [CEF build with codecs](codecs.md) and a configured
+[Sparkle feed](#updates). Telemetry is optional. The upstream project tested
+signing, notarization, disk images, the feed and a delta update with Orbit
+Browser 0.1.0 and 0.1.1 in November 2026.
 
 | Task | What it does |
 |---|---|
 | `cargo run -p xtask` | Dev profile into `target/bundle/orbit-browser.app`. Not sealed, the linker's ad-hoc signature only. |
 | `xtask release` | Release profile into `target/release-bundle/Sedna.app`, ad-hoc signed. Runs on this Mac only. |
-| `xtask release --signed` | The same, built for the real Keychain and with the updater, signed with your Developer ID. |
+| `xtask release --signed` | The same, built for the real Keychain and signed with your Developer ID. The updater depends on [configuration and team](#official-keys). |
 | `xtask sign [--ad-hoc] [APP]` | Signs a bundle that already exists, if it was built for that kind of signature. |
 | `xtask notarize [APP]` | Sends it to Apple, staples the ticket, zips the result into `target/updates/`, and makes a signed, notarized and stapled disk image beside it. |
 | `xtask publish [--skip-smoke] [--offline]` | The whole release, from a committed tree to files ready to upload. See [Publishing](#publishing). |
-| `xtask install [APP]` | Copies it to `/Applications/Sedna.app`. Sedna has to be quit. |
+| `xtask install [APP]` | Verifies the standard bundle and its staged copy before replacing `/Applications/Sedna.app`. Quit Sedna first. |
 | `xtask sparkle` | Fetches the pinned Sparkle and prints where its tools are. |
 
 `xtask` here means `cargo run -p xtask --`, and the `justfile` has `preflight`,
@@ -36,8 +40,8 @@ keeps a copy per version, see [Crash reports](#crash-reports).
 
 ## What you have to do once
 
-This needs an Apple Developer Program membership, which is the part that cannot
-be done for you.
+These steps are for Developer ID signing and notarization. Local development,
+preview and ad-hoc builds need no Apple Developer account.
 
 1. Enroll at <https://developer.apple.com/programs/>. See [Passkeys](#passkeys)
    before choosing individual or organization.
@@ -75,9 +79,12 @@ unsigned file that looks signed.
 
 ## Publishing
 
-Read [the Keychain section](#the-keychain) before the first signed build, and
-fill in `xtask/updates.json` ([Updates](#updates)) before the first release.
-Then, for every release, bump `version` in `[workspace.package]`, commit, and:
+Read [the Keychain section](#the-keychain) before the first signed build.
+Complete [Developer ID setup](#what-you-have-to-do-once), configure
+[Updates](#updates) and select the [codec build](codecs.md#using-it).
+For each release, bump `version` in `[workspace.package]`, run `just check`
+to refresh `Cargo.lock`, then commit the changes. Run the following on that
+clean commit.
 
 ```sh
 just preflight
@@ -87,56 +94,54 @@ just publish
 
 ### Preflight
 
-The continuous checks never start the app, so a change that only breaks at run
-time can reach a tag: 0.3.4 shipped a panic that way. `just preflight` (`xtask
-preflight`) runs, on a clean tree and in this order: `cargo fmt --check`,
-clippy with `-D warnings`, the Rust and Python tests, `cargo doc` with
-`-D warnings` (as CI runs it), a dev bundle, the smoke
-test, and the agent checks `tools-and-core`, `quiet-space-handoff`,
-`isolation-guardrails` and `cycle-leak-probe` (`AGENT_CHECKS` in
-`xtask/src/preflight.rs`). If all of it passes and HEAD has not moved, it writes
-`target/preflight/<commit>.ok`, with the logs beside it in
-`target/preflight/<commit>/`.
+CI builds the app without launching it. A startup panic shipped in 0.3.4
+that way. Run `just preflight` on an unlocked Mac, with no other browser
+test suite running. [The preflight code](../xtask/src/preflight.rs) checks
+the tree is clean, runs formatting, Clippy, Rust tests, rustdoc with warnings
+as errors and Python tests, then builds a dev bundle and runs smoke. It
+selects `tools-and-core`, `quiet-space-handoff`, `isolation-guardrails` and
+`cycle-leak-probe` from verify. For full coverage of the default suite,
+including OSR screenshots, [run verify separately](development.md#testing-and-typechecking).
+
+If all commands exit successfully, the tree is still clean and HEAD has
+not moved, preflight writes `target/preflight/<commit>.ok`. Review the
+smoke results in `target/preflight/<commit>/smoke/results.json` and the
+agent report in `target/preflight/<commit>/verify` for any skipped checks.
 
 `release`, `release --signed`, `tag` and `publish` refuse a HEAD without that
 mark. A new commit, even one that only bumps the version, needs preflight again.
-`--skip-preflight` goes on without it and says so on stderr; use it only where
-the app cannot run, and say why in the release notes.
+The mark records only the commit ID. `tag` and `publish` recheck the working
+tree. Standalone `release` and `release --signed` can still build uncommitted
+changes under an existing mark. Keep the checkout and CEF build unchanged
+between checks and packaging. `--skip-preflight` bypasses the mark with a
+warning. Reserve it for machines where the app cannot run and record why.
 
 `just tag` makes an annotated `vX.Y.Z` tag for the workspace version on HEAD and
 pushes nothing.
 
-0.1.0 and 0.1.1 went out this way. Each step stops the run if it fails, and says
-what it was doing. The checks marked *new* below were added after 0.1.1 and have
-not met a real run yet.
+### What publish checks and produces
 
-1. Checks, in seconds, before the long build:
-   - the git tree is clean (untracked files count);
-   - *new:* `vendor/zed`, which git ignores, is at the `ZED_REV` that
-     `scripts/vendor-gpui.sh` pins, has every `patches/gpui-*.patch` applied
-     and nothing else changed. If not, delete it and run the script;
-   - *new:* `Cargo.lock` needs no change for this build (`cargo fetch --locked`);
-   - the version is newer than the last release in the releases folder (its
-     records and its feed), and, *new*, newer than every version the live feed
-     offers, which is what users have. `--offline` skips the live feed, for when
-     it cannot be reached; without it a failed fetch stops the run;
-   - *new:* the signing identity is in the Keychain exactly once. A renewal
-     leaves two certificates of the same name, and codesign then refuses to
-     sign: delete the old one, or set `ORBIT_SIGN_IDENTITY` to the SHA-1 hash
-     `security find-identity -v -p codesigning` shows for the new one;
-   - *new:* Apple accepts the notary credentials (`notarytool history`);
-   - *new:* the Sparkle key in the login Keychain (`generate_keys -p`) is the
-     `public_key` in `xtask/updates.json`. Otherwise `generate_appcast` only
-     warns and leaves the update unsigned, and every copy of the app refuses
-     the feed;
-   - the update feed, the Sparkle download and any provisioning profile are in
-     place.
+[`xtask publish`](../xtask/src/publish.rs) stops at the first failed step.
+
+1. Checks the tree, version and setup before starting the long build.
+   - The Git tree must be clean, including untracked files.
+   - `vendor/zed` must match the revision pinned in `scripts/vendor-gpui.sh`
+     with exactly the changes in `patches/gpui-*.patch`.
+   - `cargo fetch --locked` checks the lockfile for the target Mac.
+   - The version must be newer than the latest local release and every
+     version offered on the live feed. `--offline` skips only the live feed
+     comparison. By default a failed fetch stops the run.
+   - The signing identity must be unique in the Keychain and match the
+     configured update team. After renewal, use the SHA-1 hash shown by
+     `security find-identity -v -p codesigning` to disambiguate certificates.
+   - `notarytool history` checks the notary credentials. Sparkle's
+     `generate_keys -p` must return the public key in `xtask/updates.json`.
 2. Builds an ad-hoc `release` of the same commit and CEF and runs
    `scripts/smoke_test.py` on it. A signed build ignores the debugging port and
    dev hooks the test drives the app through, so the test cannot run on it.
    `--skip-smoke` leaves this out, for when it has just passed on the same commit.
-3. Builds and signs `release --signed`. Check that one by hand once. *New:*
-   fails if the build changed `Cargo.lock`, or if any Mach-O file in the bundle
+3. Builds and signs `release --signed` with `--locked`. Check that one by hand.
+   The run fails if any Mach-O file in the bundle
    needs a newer macOS (`minos`, as `vtool -show-build` reads it) than
    `MINIMUM_SYSTEM_VERSION` in `xtask/src/info_plist.rs` promises.
 4. Notarizes and staples the app and zips it, for Sparkle.
@@ -146,13 +151,13 @@ not met a real run yet.
 6. Keeps the dSYMs and their UUIDs.
 7. Runs Sparkle's `generate_appcast` over the releases folder's `updates/`,
    which signs the feed and makes delta updates from the older zips there, and
-   embeds the release notes (`--embed-release-notes`, see below). *New:* then
-   reads the feed back and fails unless this version's archive and every delta
-   have a `sparkle:edSignature`, and the feed ends with its own signature
-   (Sparkle 2.9's `<!-- sparkle-signatures: ... -->` comment) over exactly the
-   text before it.
+   embeds the release notes (`--embed-release-notes`, see below).
+   [The feed check](../xtask/src/sparkle.rs) requires a nonempty
+   `sparkle:edSignature` for this version's archive and each delta. It also
+   checks that the feed has a signature and its declared byte count matches
+   the preceding text. Sparkle handles cryptographic verification at update time.
 8. Writes `release.json`, which marks the version as released, and prints what
-   to upload where, the feed last. *New:* the record also names the Zed
+   to upload where, the feed last. The record also names the Zed
    revision, the `cef` crate from `Cargo.lock`, and the CEF build's
    `orbit-cef-build.json` (null for stock CEF).
 
@@ -172,8 +177,9 @@ because publish passes `--embed-release-notes` (Sparkle 2.10.1's
 signature, so there is no separate file to upload or sign. Without the file the
 item has no notes.
 
-It never uploads anything. Upload in the order it prints: a feed that is live
-before its archives offers users an update that fails.
+`just publish` sends the app and disk image to Apple for notarization. You
+still need to upload the release files to your own hosting provider in the
+order it prints. A live feed with missing archives offers an update that fails.
 
 ### Where the files are served from
 
@@ -216,17 +222,19 @@ would reuse them although they were made against another build.
 
 ## A signed release by hand
 
-The same steps one at a time, for when one needs repeating or for a build to
-try out before publishing. These write to `target/updates/`, keep no dSYMs and
-make no feed:
+To try a Developer ID build before publishing, first check
+[the Keychain migration steps](#the-keychain), [signing credentials](#what-you-have-to-do-once)
+and [the CEF build](codecs.md#using-it). The manual steps leave the app in
+`target/release-bundle/` and the notarized archives in `target/updates/`.
+They do not archive dSYMs by version or generate a feed.
 
 ```sh
 just preflight
 just release
-python3 scripts/smoke_test.py --bundle "target/release-bundle/Sedna.app"
+just smoke --bundle "target/release-bundle/Sedna.app"
 just release-signed
 just notarize
-just install
+just install    # after quitting Sedna and backing up the profile
 ```
 
 The smoke test runs on the ad-hoc build of the same source: it drives the app
@@ -254,15 +262,15 @@ least once for the first published release too.
 
 ## What signing does
 
-`xtask sign` walks the bundle and signs inside-out: the Mach-O files in each
-framework, then the framework, each helper, and the app last, then verifies the
-whole thing. It never uses `codesign --deep`, which cannot give processes
-different entitlements. A release also moves CEF's flat framework to the versioned
+`xtask sign` signs the bundle inside out. It signs the Mach-O files in each
+framework, then the framework, each helper and finally the app. It uses
+`--deep` only for verification so each process gets its own entitlements.
+A release also moves CEF's flat framework to the versioned
 layout, which Xcode 26 and later require and CEF's CMake macro does for its own
 apps. The framework stays flat in a dev bundle.
 
-Every process runs under the hardened runtime, with the files in
-`xtask/entitlements/`:
+Developer ID builds use the hardened runtime with the files in
+[`xtask/entitlements/`](../xtask/entitlements/).
 
 | Process | File | Grants |
 |---|---|---|
@@ -287,10 +295,20 @@ ignored there; macOS's crash report in Console names the process.
 
 ## The ad-hoc path
 
-No Apple account is needed for `cargo run -p xtask`, `xtask release` or
-`xtask sign --ad-hoc`. Those builds run on this Mac, stay on the mock Keychain and
-have no updater. macOS may ask for camera or microphone permission again after a
-rebuild, because it has no stable identity to remember.
+For a standard local install without an Apple Developer account, start
+from a clean checkout and follow [preflight](#preflight). Keep ad-hoc
+builds away from a profile used by a Developer ID build.
+
+```sh
+just preflight
+just release    # target/release-bundle/Sedna.app
+just install    # optional, replaces /Applications/Sedna.app
+```
+
+Quit Sedna before installation. The installer checks the standard bundle ID
+and verifies both the source and the staged copy. It rejects the preview.
+Ad-hoc builds use the mock Keychain and have no updater. macOS may ask for camera or
+microphone permission again after a rebuild.
 
 ## The Keychain
 
@@ -338,10 +356,15 @@ To go back, quit Sedna, restore the backup, and run the old build.
 
 **After the switch, keep dev builds off your profile.** They share
 `~/Library/Application Support/Sedna` with the signed build and would read
-it with the fixed key. Run them with a throwaway home:
+it with the fixed key. Use the [local preview](development.md#local-preview)
+or run the dev bundle with a throwaway home.
 
 ```sh
-HOME="$(mktemp -d)" target/bundle/orbit-browser.app/Contents/MacOS/orbit-browser
+(
+  scratch="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$scratch"' EXIT
+  HOME="$scratch" target/bundle/orbit-browser.app/Contents/MacOS/orbit-browser
+)
 ```
 
 Do not try to keep the old sessions by putting the fixed key in the Keychain
@@ -428,24 +451,17 @@ Sparkle's documentation on key rotation before relying on it.
 
 ## Official keys
 
-`xtask/telemetry.json` (the PostHog project key that usage counts and crash
-reports go to) and `xtask/updates.json` (the feed and the EdDSA public key) each
-name a `team_id`, the Apple team whose releases they are for: `Q2DQ63L368` for
-the official ones. xtask compiles them into a release only when it is signed and
-the signing identity's team is that one. The team is the bracketed part at the end
-of `ORBIT_SIGN_IDENTITY`; for an identity given as a SHA-1 it is the name
-`security find-identity -v -p codesigning` lists for that hash. Any other
-signature, or one whose team cannot be read, gets a build without usage counts,
-crash reports or the updater, and the build prints which and why:
+`xtask/telemetry.json` holds the optional PostHog project configuration for
+usage counts and crash reports. `xtask/updates.json` holds the Sparkle feed
+and EdDSA public key. Each configuration has its own `team_id`. Both are
+empty in this checkout.
 
-```text
-Usage counts: off, this release is signed by team ABCDE12345, and it is for team Q2DQ63L368's
-Updates: off, this release is signed by team ABCDE12345, and it is for team Q2DQ63L368's
-```
-
-So a fork that signs with its own Developer ID neither reports into our PostHog
-project nor takes updates signed with our key. To ship its own, it puts its own
-key, feed and `team_id` in the two files.
+For each configured feature, xtask checks that the Developer ID signing
+team matches. It reads the team from the parentheses at the end of
+`ORBIT_SIGN_IDENTITY`. Given a SHA-1 hash, it looks up the identity with
+`security find-identity -v -p codesigning`. An unreadable or mismatched signing team
+leaves that feature out of standalone builds. Publishing requires the
+update team to match. Forks should use their own feed, keys and team ID.
 
 ## Third-party notices
 
@@ -465,8 +481,7 @@ it; a signed release fails without it. The About page opens both.
 from the report and looks it up in every `uuids.txt` in the releases folder, so
 a report from any published release gets function names without picking the
 build by hand. `xtask publish` refuses a dSYM whose UUIDs differ from the binary
-in the bundle. The dSYMs of 0.1.0 and 0.1.1 were kept this way; reading a real
-crash report with them has not been tried yet.
+in the bundle. Upstream releases 0.1.0 and 0.1.1 kept their dSYMs this way.
 
 ## Bumping CEF
 
@@ -476,7 +491,7 @@ CEF's stable builds for Apple Silicon, the cef crate or Chrome's Mac stable is
 newer than what `Cargo.lock` and `scripts/build-cef-codecs.sh` pin, it opens an
 issue labelled `cef-update`, or updates and comments on the open one. A source
 that is down is noted and skipped. `python3 scripts/cef_watch.py --dry-run`
-prints the same report locally. The workflow has not run on GitHub yet.
+prints the same report locally.
 
 Back up first: an engine upgrade can damage a profile.
 
@@ -486,31 +501,38 @@ Back up first: an engine upgrade can damage a profile.
 3. Make it build. `crates/gpui-cef/src/platform/cef/` is where the API changes
    land, and a new major can change the handlers' signatures. Typecheck, then
    `cargo test --workspace`.
-4. Change the CEF version in the cache key in `.github/workflows/ci.yml`.
+4. Review the resolved `cef` version in `Cargo.lock`. Both
+   [CI](../.github/workflows/ci.yml) and [nightly](../.github/workflows/nightly.yml)
+   derive the CEF cache key from it automatically.
 5. For a new major, compare `xtask/entitlements/` with Chromium's files at that
    revision, and `MINIMUM_SYSTEM_VERSION` in `xtask/src/info_plist.rs` with the
    branch's row in CEF's `branches_and_building.md`. Compare the macOS section of
    CEF's `code_signing.md` too.
 6. Rebuild CEF with codecs, see [codecs.md](codecs.md). The script's three pins
    have to change first, and the Cargo.lock check stops it until they do.
-7. Build a release and run the smoke test on it:
+7. Commit the bump, including `Cargo.lock` and the updated pins. Run
+   [preflight](#preflight), then test the optimized ad-hoc bundle.
 
    ```sh
    export CEF_PATH="$HOME/.local/share/cef-codecs"
+   just preflight
    just release
-   python3 scripts/smoke_test.py --bundle "target/release-bundle/Sedna.app"
+   p="target/release-bundle/Sedna.app"
+   just smoke --bundle "$p"
+   just verify --bundle "$p"
+   python3 scripts/codec_check.py --bundle "$p"
    ```
 
-   It is the guard for this routine: anything that newly fails is a regression
-   from the bump.
-8. Try your real profile on a copy, then bump the version and release as above.
+   Investigate new failures against the previous bundle before releasing.
+8. Try a copy of the profile with the appropriate Keychain build. Follow
+   [Publishing](#publishing) for the version bump and preflight the final commit.
 
 Sparkle is bumped the same way: change `VERSION` and `SHA256` in
 `xtask/src/sparkle.rs`, and take the checksum from the release's page on GitHub.
 
 ## Passkeys
 
-Blocked, and not by code. Touch ID and iCloud passkeys need the entitlement
+Touch ID and iCloud passkeys need the entitlement
 `com.apple.developer.web-browser.public-key-credential`, which is what lets an app
 make passkey requests for any site.
 
@@ -537,11 +559,10 @@ main app, only, with `app.entitlements` plus three keys whose values come from
 the profile: `com.apple.application-identifier` (`TEAMID.io.github.ashyh123.sedna`),
 `com.apple.developer.team-identifier`, and
 `com.apple.developer.web-browser.public-key-credential`. Without the variable
-nothing changes. Unproven: no such profile exists yet, so none of this has met a
-real one.
-- `NSWebBrowserPublicKeyCredentialUsageDescription` is already in the Info.plist.
-- Nobody has checked that the entitlement is enough for CEF's Alloy-style pages.
-  Chromium's platform authenticator may need more wiring there. A password
-  manager extension's passkeys may well get there first.
+nothing changes. `NSWebBrowserPublicKeyCredentialUsageDescription` is already
+in the Info.plist.
 
-The smoke test's `passkey` check turns from xfail to FIXED when this works.
+The provisioning path and Alloy page behavior still need verification on
+a Mac with the capability. The browser smoke suite has no passkey check.
+See [the WebAuthn investigation](passkeys.md) for the Chromium and CEF
+integration work and the paths that need testing.

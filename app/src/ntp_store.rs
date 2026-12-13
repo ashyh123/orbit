@@ -157,13 +157,21 @@ pub struct NtpPrefsStore {
 }
 
 impl NtpPrefsStore {
-    pub fn init(cx: &mut App) {
+    /// The store, made from the profile's file by the first window that asks.
+    /// Made here and not at launch: a window opened ahead of the engine
+    /// (`open_ahead` in main.rs) asks before the rest of the app is set up.
+    pub fn get_or_init(cx: &mut App) -> Entity<Self> {
+        if let Some(handle) = cx.try_global::<NtpPrefsStoreHandle>() {
+            return handle.0.clone();
+        }
         let path = profile_dir().map(|dir| dir.join(PREFS_FILE));
         let prefs = path.as_deref().map(load_ntp_prefs_from).unwrap_or_default();
         let store = cx.new(|_| Self { prefs, path });
-        cx.set_global(NtpPrefsStoreHandle(store));
+        cx.set_global(NtpPrefsStoreHandle(store.clone()));
+        store
     }
 
+    /// The store, once a window has made it with [`Self::get_or_init`].
     pub fn global(cx: &App) -> Entity<Self> {
         cx.global::<NtpPrefsStoreHandle>().0.clone()
     }

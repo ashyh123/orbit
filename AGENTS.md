@@ -3,6 +3,12 @@
 Sedna is a **macOS-first** desktop browser (Windows/Linux port in progress; macOS is the only shipped platform) built on **Rust + GPUI (vendored Zed) + CEF 158**.
 Core product rule: **Sedna has no AI in it.** No model, no chat UI, no API key, and no external AI service calls. It exposes a local BYO-Agent interface (`sedna mcp` / `sedna run` / `agent.sock`), enabled by default (`agents: true`) under Settings › Experimental › Let agents use Sedna.
 
+## Where to start
+
+- [Current plan](docs/current-plan.md) tracks open work, acceptance criteria, and the scope of preview results. The [roadmap](docs/agent-roadmap.md) covers longer-term choices.
+- [Development and verification](docs/development.md#testing-and-typechecking) explains how to select checks. [Release preflight](docs/release.md#preflight) covers the release gate.
+- [Documentation index](docs/README.md) links to the [agent reference](docs/agents.md), [benchmarks](docs/benchmarks/README.md), and [bug register](docs/bugs.md).
+
 ## Repository Map
 
 - `app/` (`orbit-browser`) — Main macOS app: startup (`src/main.rs`), window & spaces (`src/browser.rs`, `src/browser/`), agent server & 43 tool handlers (`src/agent/`), multi-browser importer (`src/browser_import/`), extensions (`src/extensions/`), `cli.sock` handler (`src/cli.rs`), dev env gates (`src/dev.rs`).
@@ -10,9 +16,8 @@ Core product rule: **Sedna has no AI in it.** No model, no chat UI, no API key, 
 - `crates/orbit-agent/` — `sedna` CLI binary & MCP stdio server (tool list in `src/tools.rs`, QuickJS-NG script runtime in `src/script/`, Unix socket security in `src/socket.rs`).
 - `crates/ztracing-stub/` — No-op replacement for Zed's `ztracing` crate.
 - `xtask/` — macOS `.app` bundling, code signing, notarization, DMG, Sparkle release pipeline.
-- `scripts/` — E2E smoke harness (`smoke_test.py`), media codec verifier (`codec_check.py`), Agent E2E/verify harness (`agent_harness.py`), launch/memory bench (`bench.py`), agent latency/concurrency bench (`agent_bench.py`), CEF watcher (`cef_watch.py`), GPUI vendoring (`vendor-gpui.sh`).
+- `scripts/` — Browser smoke (`smoke_test.py`), codecs (`codec_check.py`), agent verification (`agent_harness.py`, `agent_harness_pkg/`), startup and memory (`bench.py`), Space switching (`perf_space.py`), agent latency and concurrency (`agent_bench.py`), optional external-model experiments (`agent_task_bench.py`), CEF watcher (`cef_watch.py`), GPUI vendoring (`vendor-gpui.sh`).
 - `vendor/zed/` — Excluded from Cargo workspace, recreated by `bash scripts/vendor-gpui.sh` from a pinned Zed commit + `patches/gpui-*.patch`. Never edit `vendor/zed/` directly without updating `patches/`.
-- Deeper docs: [README.md](README.md), [docs/agents.md](docs/agents.md), [docs/agent-roadmap.md](docs/agent-roadmap.md), [docs/release.md](docs/release.md), [docs/codecs.md](docs/codecs.md), [docs/benchmarks/README.md](docs/benchmarks/README.md).
 
 ## Non-Negotiable Architecture Invariants
 
@@ -29,20 +34,38 @@ Core product rule: **Sedna has no AI in it.** No model, no chat UI, no API key, 
 - **Unrestricted Agent & Quiet Space model**: All Spaces (including private windows) are open to agents by default without `No access` or `Ask` gates (`agent_security_mode` defaults to `unrestricted`; `balanced` and `strict` are opt-in in Settings), and `agents_quiet: true` runs background work without stealing focus or switching the user's Space. On macOS, `sedna` silently cold-starts Sedna in the background (`--background`; opt-out `SEDNA_NO_AUTO_LAUNCH=1`) if `agent.sock` is unreachable, and zero-window launches fall back to a background normal `BrowserWindow` (`WindowStart::quiet_home()`). `open` uses the user's Main profile by default (or `profile: "ephemeral"` / `"isolated"` for a clean session); `release` disposes temporary TaskSpaces with zero residue when `keep` is omitted/`[]`, or delivers a persistent `user` Space via `keep: [tabIds] | "all"`, optional `name`, and `present: "notify" | "switch" | "silent"` (default `"notify"` sets a sidebar unread indicator without stealing focus, and delivered Spaces sleep when idle rather than auto-destroying). `take_over` and `switch_space` auto-detach any prior workspace without closing user tabs, `close_tab` can close any tab in the active Space, and `open`/`navigate` URL schemes, write paths, `press` key combos, and `cdp` `Domain.method` calls are unrestricted.
 - **Single source of truth for MCP tools**: `crates/orbit-agent/src/tools.rs` is authoritative. Whenever tools change, update `docs/agents.md`, `README.md`, and harness expectations together; `crates/orbit-agent/tests/docs_tools.rs` fails if a doc's tool count or tool list drifts.
 
+## Branches & Worktrees
+
+Never edit or commit on `main` in the primary checkout. Start each task
+with `just wt-new <branch>` (a worktree from a fresh `origin/main`), keep
+it under two days, merge it through a PR, then `just wt-prune --yes`. Give
+hot files such as `app/src/browser.rs` to one branch at a time. Check
+`just wt-status` before starting and before a release. Run `just hooks`
+once per clone to block commits on `main`. Details:
+[branch and worktree rules](.agents/rules/git-worktrees.md).
+
 ## Standard Commands & Verification Gates
 
-Run `just doctor` once on a fresh macOS setup.
+Run `just doctor` once on a fresh macOS setup. If `vendor/zed` is absent,
+run `bash scripts/vendor-gpui.sh` before Cargo reads the workspace.
 
 ### 3-Tier Verification Workflow
 
-1. **Fast local gates (default before pushing)**:
-   - `just fmt-check && just clippy && just test` — Rust formatting (`cargo fmt --check`, excluding `vendor/zed`), Clippy, Rust workspace tests, and focused Python contract tests under `scripts/`. (Do not run `cargo fmt --all`, which would touch `vendor/zed`.)
-2. **Browser smoke E2E (local macOS; CI runs check, unit tests, doc, and bundle build only)**:
-   - `just bundle && just smoke` — builds `orbit-browser.app` and runs the 23-check CDP smoke suite.
-3. **Agent/Space/OSR E2E (local macOS; requires bundle)**:
-   - `just verify` — runs the 16 default Agent/Space/OSR E2E checks; the 17th, `cycle-leak-probe`, is opt-in (`just verify --leak`, or `--only cycle-leak-probe`), and so are the minutes-long `tab-sleep-policy` and `space-sleep-policy` (`just verify --sleep`, ~10 min; each runs its own Sedna). Also `--only`, `--skip`, `--list`, `--live`.
+1. Run `just fmt-check && just clippy && just test` before pushing. This covers the Rust workspace and Python contract tests. Do not run `cargo fmt --all`, which would touch `vendor/zed`.
+2. Run `just bundle && just smoke` for the browser CDP suite on macOS. Use `just smoke --list` for the current checks.
+3. Run `just verify` against the bundle for agents, Spaces, and OSR. Use `just verify --list` for check IDs and optional groups. `--leak` adds `cycle-leak-probe`. `--sleep` adds the longer tab and Space sleep checks.
 
-4. **Release preflight (local macOS; before any release or tag)**:
-   - `just preflight` — runs tiers 1–2 plus the `tools-and-core`, `quiet-space-handoff`, `isolation-guardrails` and `cycle-leak-probe` agent checks on a clean tree, then marks HEAD in `target/preflight/`. `xtask release`/`tag`/`publish` refuse an unmarked HEAD (`--skip-preflight` overrides with a warning). See `docs/release.md#preflight`.
+Run the browser suites one at a time on an unlocked Mac. CI does not launch
+Sedna. For selectors, `--live`, and isolated builds, see the
+[verification guide](docs/development.md#testing-and-typechecking).
 
-- **Testing & harness authoring rules**: Follow `.agents/rules/testing-and-harness.md` whenever adding or modifying tests, harnesses, fixtures, benchmarks, or CI workflows.
+### Release preflight
+
+Before a release or tag, run [`just preflight`](docs/release.md#preflight)
+on a clean checkout. It runs the fast checks, rustdoc, smoke, and the
+[selected agent checks](xtask/src/preflight.rs) and marks HEAD in
+`target/preflight/`. The mark applies to that commit. Use `just preview`
+to try local changes in a separate optimized app.
+
+Follow the [testing and harness rules](.agents/rules/testing-and-harness.md)
+whenever adding or modifying tests, harnesses, fixtures, benchmarks, or CI workflows.

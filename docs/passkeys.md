@@ -1,5 +1,11 @@
 # Passkeys and security keys
 
+[Documentation index](README.md) · [Current release requirements](release.md#passkeys)
+
+This design note describes CEF 156 as of November 2026. Its proposed checks
+and draft patches belong to that investigation. See the
+[verification guide](development.md#testing-and-typechecking) for the current test suite.
+
 How WebAuthn (`navigator.credentials.create/get` with `publicKey`) can work in our
 Alloy-style CEF 156 pages, and what has to change. It was researched from source
 on Linux, on 2026-11-22: Chromium `refs/tags/156.0.8078.80`, the tag that CEF

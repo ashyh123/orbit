@@ -19,6 +19,7 @@ let lastPayload;
 const I18N = {
   title: ['设置', 'Settings'],
   tabGeneral: ['常规', 'General'],
+  tabAppearance: ['外观', 'Appearance'],
   tabSearch: ['搜索', 'Search'],
   tabTabs: ['标签页', 'Tabs'],
   tabLinks: ['链接', 'Links'],
@@ -48,6 +49,23 @@ const I18N = {
   getImmersive: ['获取沉浸式翻译', 'Get Immersive Translate'],
   appIconTitle: ['应用图标', 'App icon'],
   appIconNote: ['{{short_name}} 运行期间在程序坞中显示所选图标；“访达”中以及退出后的程序坞仍显示第一个图标。', 'On the Dock while {{short_name}} is open. Finder, and the Dock once you quit, show the first one.'],
+  appearanceTabBarTitle: ['标签栏位置', 'Tab bar layout'],
+  tabBarSidebar: ['侧边栏', 'Sidebar'],
+  tabBarSidebarNote: ['左侧竖排标签与空间', 'Vertical tabs and spaces on the left'],
+  tabBarTop: ['顶部标签栏', 'Top tabs'],
+  tabBarTopNote: ['通用横向标签条，延续圆角主岛', 'Clean horizontal tab strip above the rounded island'],
+  appearanceMaterialTitle: ['窗口材质', 'Window material'],
+  materialSolid: ['默认实色', 'Solid'],
+  materialSolidNote: ['纯净不透明，对比清晰稳定', 'Clean opaque surface with crisp contrast'],
+  materialGlass: ['毛玻璃', 'Frosted Glass'],
+  materialGlassNote: ['半透明磨砂，透出桌面壁纸光影', 'Translucent frosted surface that lets wallpaper shine through'],
+  appearanceTintTitle: ['氛围色调', 'Color tint'],
+  appearanceTintNote: ['为侧边栏与窗口框架染上柔和色调，保留内容区纯净阅读感。', 'Tints the sidebar and window frame while keeping web content clean.'],
+  appearanceReset: ['恢复默认', 'Reset'],
+  tintStrengthLabel: ['氛围浓度', 'Tint strength'],
+  strengthSoft: ['极淡 20%', 'Soft 20%'],
+  strengthBalanced: ['适中 45%', 'Balanced 45%'],
+  strengthRich: ['浓郁 75%', 'Rich 75%'],
   searchEngine: ['搜索引擎', 'Search engine'],
   customEngine: ['自定义引擎', 'Custom engine'],
   customEngineNote: ['输入搜索网址，并用 %s 代替搜索词。', 'Its address, with %s where the search goes.'],
@@ -332,6 +350,89 @@ const showIcons = ({ app_icon: chosen }, icons) => {
   }));
 };
 
+const appearanceGuidanceText = (material, tint, strength) => {
+  if (tint === 'graphite' || strength === 0) {
+    return orbit.t(
+      '当前为中性炭灰，切换任意推荐色板后可调节氛围浓度',
+      'Neutral Graphite active — pick any color preset below to add a subtle mood tint.',
+    );
+  }
+  if (material === 'glass') {
+    return orbit.t(
+      '毛玻璃模式下建议 20%–45%，既能染上温柔氛围又不遮挡桌面壁纸透色',
+      '20%–45% works best for Frosted Glass so your desktop wallpaper still shines through.',
+    );
+  }
+  return orbit.t(
+    '实色模式下建议 45%–75%，能更清晰地区分侧边栏与主内容区',
+    '45%–75% works best for Solid mode to subtly separate the sidebar from the main island.',
+  );
+};
+
+// Check the radio in a group whose value is `value`, leaving focus where it is.
+const checkRadio = (name, value) => {
+  for (const input of document.querySelectorAll(`input[type="radio"][name="${name}"]`)) {
+    input.checked = input.value === value;
+  }
+};
+
+const tintPreset = (preset) => {
+  const card = orbit.node('label', 'tint-card');
+  const swatch = orbit.node('span', 'tint-swatch');
+  swatch.setAttribute('aria-hidden', 'true');
+  swatch.style.setProperty('--swatch-light', preset.swatch_light);
+  swatch.style.setProperty('--swatch-dark', preset.swatch_dark);
+  const meta = orbit.node('span', 'tint-meta');
+  meta.append(
+    orbit.node('span', 'tint-name', orbit.t(preset.name_zh, preset.name_en)),
+    orbit.node('span', 'tint-tip', orbit.t(preset.tip_zh, preset.tip_en)),
+  );
+  const input = orbit.node('input', 'choice-input');
+  input.type = 'radio';
+  input.name = 'appearance-tint';
+  input.value = preset.id;
+  input.onchange = () => set('background_tint', preset.id);
+  card.append(swatch, meta, input);
+  return card;
+};
+
+// Rebuilding the presets would drop keyboard focus from the checked radio, so
+// they are built again only when the list or the language changes.
+const showTintPresets = (presets) => {
+  if (!presets) return;
+  const list = element('tint-presets');
+  const key = `${orbit.lang()}:${presets.map(({ id }) => id).join(',')}`;
+  if (list.dataset.key === key) return;
+  list.dataset.key = key;
+  list.replaceChildren(...presets.map(tintPreset));
+};
+
+const showAppearance = (settings, choices) => {
+  checkRadio('appearance-tab-bar', settings?.tab_bar_layout === 'top' ? 'top' : 'sidebar');
+  const material = settings?.background_material === 'glass' ? 'glass' : 'solid';
+  const tint = settings?.background_tint || 'graphite';
+  const rawStrength = settings?.background_tint_strength;
+  const strength = Number.isFinite(rawStrength)
+    ? Math.max(0, Math.min(100, Math.round(rawStrength)))
+    : 45;
+
+  checkRadio('appearance-material', material);
+
+  // Rust owns the preset list (settings::BACKGROUND_TINTS) and sends it in choices.
+  showTintPresets(choices?.background_tints);
+  checkRadio('appearance-tint', tint);
+
+  const slider = element('tint-strength');
+  fill(slider, String(strength));
+  if (document.activeElement !== slider) {
+    element('tint-strength-value').textContent = `${strength}%`;
+  }
+  for (const chip of document.querySelectorAll('.strength-chip[data-strength]')) {
+    chip.setAttribute('aria-pressed', String(Number(chip.dataset.strength) === strength));
+  }
+  element('tint-guidance').textContent = appearanceGuidanceText(material, tint, strength);
+};
+
 const showSites = (sites) => {
   element('sites-section').hidden = sites.length === 0;
   element('sites').replaceChildren(...sites.map(({ host, kind, permission, allowed }) => {
@@ -432,6 +533,7 @@ const renderSettings = (message) => {
   showRoutes(settings, spaces ?? []);
   updateImportSpaces(spaces ?? []);
   showChoices(settings, choices);
+  showAppearance(settings, choices);
   showIcons(settings, choices.app_icons);
   showSites(sites ?? []);
   showAgents(settings, agentSpaces ?? [], tool, agentCli);
@@ -495,7 +597,41 @@ element('ui-language').onchange = () => {
   const value = element('ui-language').value;
   set('ui_language', value);
   orbit.setLang(value);
+  if (!lastPayload && current) showAppearance(current, undefined);
 };
+
+for (const input of document.querySelectorAll('input[name="appearance-tab-bar"]')) {
+  input.onchange = () => set('tab_bar_layout', input.value);
+}
+for (const input of document.querySelectorAll('input[name="appearance-material"]')) {
+  input.onchange = () => set('background_material', input.value);
+}
+for (const chip of document.querySelectorAll('.strength-chip[data-strength]')) {
+  chip.onclick = () => set('background_tint_strength', Number(chip.dataset.strength));
+}
+let tintStrengthTimer = null;
+const sendTintStrength = (val) => {
+  clearTimeout(tintStrengthTimer);
+  tintStrengthTimer = setTimeout(() => {
+    set('background_tint_strength', Number(val));
+  }, 60);
+};
+element('tint-strength').oninput = (event) => {
+  const val = Number(event.target.value);
+  element('tint-strength-value').textContent = `${val}%`;
+  for (const chip of document.querySelectorAll('.strength-chip[data-strength]')) {
+    chip.setAttribute('aria-pressed', String(Number(chip.dataset.strength) === val));
+  }
+  const material = current?.background_material === 'glass' ? 'glass' : 'solid';
+  const tint = current?.background_tint || 'graphite';
+  element('tint-guidance').textContent = appearanceGuidanceText(material, tint, val);
+  sendTintStrength(val);
+};
+element('tint-strength').onchange = (event) => {
+  clearTimeout(tintStrengthTimer);
+  set('background_tint_strength', Number(event.target.value));
+};
+element('appearance-reset').onclick = () => set('reset_appearance', true);
 element('tab-bar-layout').onchange = () => set('tab_bar_layout', element('tab-bar-layout').value);
 element('engine').onchange = () => set('search_engine', element('engine').value);
 element('custom-save').onclick = () => {

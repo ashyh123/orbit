@@ -660,6 +660,15 @@ fn change_setting(request: &Value, cx: &mut App) {
             if key == "adblock" {
                 apply_global_adblock(cx);
             }
+            if matches!(
+                key,
+                "background_material"
+                    | "background_tint"
+                    | "background_tint_strength"
+                    | "reset_appearance"
+            ) {
+                cx.refresh_windows();
+            }
             if key == "ui_language" {
                 let closed = front_window(cx)
                     .and_then(|window| window.read(cx).ok())

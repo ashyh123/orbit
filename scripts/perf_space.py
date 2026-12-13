@@ -139,6 +139,10 @@ def aggregate_perf_report(
 
     counts = {
         "space_switch": len(space_switches),
+        "space_switch_zero_frames": sum(
+            1 for r in space_switches
+            if r.get("frame_count") == 0 and not r.get("interrupted")
+        ),
         "space_switch_interrupted": sum(
             1 for r in space_switches if r.get("interrupted") is True
         ),
@@ -191,6 +195,11 @@ def check_thresholds(
     passed = True
     failures: list[str] = []
     compare_rows: list[dict[str, Any]] = []
+
+    zero_frames = report.get("counts", {}).get("space_switch_zero_frames", 0)
+    if zero_frames:
+        passed = False
+        failures.append(f"{zero_frames} completed space switches had zero frames")
 
     if max_p95_frame_gap_ms is not None:
         gap_metric = report.get("metrics", {}).get("space_switch.max_frame_gap_ms", {})
@@ -246,6 +255,7 @@ def format_summary_table(report: dict[str, Any]) -> str:
         "Events: "
         f"space_switch={counts.get('space_switch', 0)} "
         f"(interrupted={counts.get('space_switch_interrupted', 0)}, "
+        f"zero_frames={counts.get('space_switch_zero_frames', 0)}, "
         f"asleep={counts.get('space_switch_target_asleep', 0)}, "
         f"hitch_16ms={counts.get('space_switch_hitch_16ms', 0)}, "
         f"hitch_8ms={counts.get('space_switch_hitch_8ms', 0)}), "
@@ -446,9 +456,8 @@ def _run_harness(args: argparse.Namespace) -> int:
         downloads = scratch / "Downloads"
         home.mkdir(parents=True)
         downloads.mkdir(parents=True)
-        smoke.write_test_extension(home)
-
-        profile = home / smoke.SUPPORT_DIR
+        profile = home / smoke.support_dir_for(executable, smoke.SUPPORT_DIR)
+        smoke.write_test_extension(profile)
         profile.mkdir(parents=True, exist_ok=True)
         (profile / smoke.SETTINGS_FILE).write_text('{"onboarded": true}', encoding="utf-8")
         prefs_path = profile / smoke.PREFS_FILE

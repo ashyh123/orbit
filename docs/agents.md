@@ -1,7 +1,10 @@
 # Agents: Sedna as an MCP server
 
-How an external agent — such as Claude Code, Codex, or Cursor — drives Sedna
-over MCP or the `sedna` CLI, and how the implementation is structured.
+[Documentation index](README.md) · [CLI setup](../README.md#for-agents) ·
+[MCP tools](#the-43-mcp-tools) · [Verification](development.md#testing-and-typechecking)
+
+External agents such as Claude Code, Codex and Cursor can drive Sedna over
+MCP or the `sedna` CLI.
 
 The rule it follows: **Sedna has no AI in it.** No model, no chat, no API key,
 nothing that calls an AI service. It offers a local interface, and shows plainly
@@ -27,8 +30,10 @@ and can be toggled off in Settings).
     not given. A run that returns and logs nothing, or that opened a tab
     without a session and without `release`, ends with a note on stderr
     saying so;
-  - `sedna session <list | close <id>>`: manages persistent script sessions
-    (with `0600` stderr logging to `<session-socket>.log`);
+  - `sedna session <list | close <id>>` manages persistent script sessions.
+    The CLI host and QuickJS session both default to 15 minutes of idle time.
+    A successful close lets you reuse the name immediately. Stderr goes to
+    `<session-socket>.log` with mode `0600`.
   - `sedna call <tool> [json]` and `sedna tools`: single-shot tool calls and
     tool listing;
   - `sedna install-cli [--path <dest>] [--uninstall] [--json]`: symlinks
@@ -72,9 +77,10 @@ and can be toggled off in Settings).
     `strict` also asks before every action that changes a page. Every call is still written to
     `agent-audit.jsonl`, now with the caller's PID and executable;
   - unified **Space model** (`SpaceOwnership`, `TabOrigin`) and persistent
-    **TaskSpaces** (`task`): one Space type shared by the user and agents. On
-    the first `open` or `switch_space`, Sedna creates a normal Space inside the
-    existing `BrowserWindow` (using the user's Main profile by default, or
+    **TaskSpaces** (`task`): one Space type shared by the user and agents.
+    `switch_space` and `open({ space })` attach to an existing Space. A first
+    `open` without a target creates a Space inside the existing `BrowserWindow`
+    (using the user's Main profile by default, or
     per-session isolated profiles via `profile: "ephemeral"` / `"isolated"` /
     `profile_mode: "ephemeral" | "persistent" | "clone_space"`, with an optional
     human-readable `name` that defaults to the first page's host) using
@@ -110,13 +116,13 @@ and can be toggled off in Settings).
     Space and non-closing `release` detach;
   - `hand_off` (blocking or `non_blocking: true`) and `wait_for_control` for
     login, 2FA, and CAPTCHA flows.
-  - Space hibernation (`app/src/browser/idle.rs`): an agent's Space (the
-    person's own Spaces never sleep as a whole) that no window shows,
-    whose newest tab has gone unused for **Settings › Tabs › Put an agent's
-    Space to sleep after** (`space_sleep_minutes`, 5/10/15/30/60, default 10, `null` =
-    off), and whose agent is gone (`Finished`) or connected but without a
-    tool call for 5 minutes, has its loaded tabs put to sleep. A Space the
-    person has taken over, or with a call under way, stays awake, as does any
+  - [Space hibernation](../app/src/browser/idle.rs) applies only to background
+    TaskSpaces. Set **Settings › Tabs › Put an agent's Space to sleep after**
+    (`space_sleep_minutes`, 5/10/15/30/60, default 10, `null` = off).
+    The most recently viewed tab must have been idle for that interval.
+    A connected, working agent must also have been quiet for the full interval.
+    User Spaces, including delivered results, use per-tab sleep timers.
+    A Space the person has taken over, or with a call under way, stays awake, as does any
     tab whose call holds its action lock or whose DevTools session holds state
     a reload would lose (`network` `mock`/`block` rules, a pending file chooser
     or JavaScript dialog, or state set via raw `cdp` such as `Fetch.enable`,
@@ -131,24 +137,26 @@ and can be toggled off in Settings).
   - zero-copy OSR `IOSurface` screenshot capture (`capture.rs`), with automatic
     CDP `Page.captureScreenshot` fallback for native `NSView` windows.
 
-Not yet built: the sidebar badge on the user's own windows showing which spaces
-an agent is active in.
-
 ### Trying it in a dev build
 
-1. Ensure **Settings › Experimental › Let agents use Sedna** is on (`"agents": true`
-   by default in `~/Library/Application Support/Sedna/settings.json`).
-2. Start Sedna (`just run`).
-3. Run `target/bundle/orbit-browser.app/Contents/MacOS/sedna call spaces` — it
-   lists the `Agents` space.
-4. Run `sedna call open '{"url": "https://example.com"}'` or run a workflow via
-   `sedna run -e 'const p = await orbit.open("https://example.com"); return await p.snapshot();'`.
-   For multi-step MCP sessions, connect a client to `sedna mcp`.
-5. Run the automated Agent/Space/OSR E2E suite with `just verify`
-   (16 checks by default; `--leak` adds the 17th, `cycle-leak-probe`;
-   `--sleep` adds `tab-sleep-policy` and `space-sleep-policy`, ~10 min; also
-   `--only`, `--skip`, `--list`, `--live` — see
-   [docs/benchmarks/README.md](benchmarks/README.md)).
+Follow [Build and run](development.md#build-and-run) to start Sedna with
+`just run`. Check **Settings › Experimental › Let agents use Sedna**.
+From the repository root in another terminal, use the CLI in that bundle
+to list Spaces, read a page and release the temporary Space.
+
+```sh
+cli="target/bundle/orbit-browser.app/Contents/MacOS/sedna"
+"$cli" call spaces
+"$cli" run -e '
+  const page = await orbit.open("https://example.com")
+  try { return await page.snapshot() } finally { await orbit.release() }
+'
+```
+
+For MCP, configure the client to run this same executable with the `mcp`
+argument. Use `just verify --list` to see the available checks. See
+[Browser and agent checks](development.md#browser-and-agent-checks-on-macos)
+for isolated tests, selectors and optional leak and sleep checks.
 
 ## What the person sees
 
@@ -168,7 +176,7 @@ an agent is active in.
   starts the app behind the current frontmost window without stealing focus.
 - **Unified Spaces (`SpaceOwnership` & `TabOrigin`).** Sedna has one Space
   model shared by you and agents — there is no separate "Agent Space" type:
-  - When an agent calls `open`, Sedna creates a normal Space in your existing
+  - On the first `open` without a target, Sedna creates a Space in your existing
     Sedna window, named from the optional `name` argument (or the first page's
     host). By default it uses your **Main** profile so the agent can work with
     your existing sessions, or the agent can pass `profile: "ephemeral"` or
@@ -234,13 +242,14 @@ CLI Import (`sedna import`)                                               └─
   `sockaddr_un` limit, via `protocol::socket_for_profile`). Active while
   **Settings › Experimental › Let agents use Sedna** is enabled (`true` by default).
   Enforces owner-only directory checks, `0600` socket permissions, `flock`
-  single-instance lock, and `getpeereid` same-UID peer verification. One
-  connection corresponds to one agent session and one Space (`SpaceOwnership`).
+  single-instance lock, and `getpeereid` same-UID peer verification.
+  A session can switch its active Space.
 - **`cli.sock`** (`app/src/cli.rs`, `protocol::cli_socket_for_profile`):
-  A separate local control socket that runs unconditionally whenever Sedna is
-  open — it does **not** require enabling Agents. It uses the same same-UID
-  `Listener` checks and serves `hello`, `status`, `import_list`, and
-  `import_run` for `sedna import` / `sedna status`, never exposed to MCP clients.
+  This local control socket stays available when Agents is off. It uses the
+  same `Listener` checks and serves `hello`, `status`, `import_list` and
+  `import_run` for `sedna import` and `sedna status`. Development verification
+  commands require a separate opt-in. MCP clients have no access to this socket
+  through the tool interface.
 
 ### Fast-path page access & transport
 
@@ -284,6 +293,12 @@ CLI Import (`sedna import`)                                               └─
   Exposes top-level `await`, `orbit.*` tool bindings, `Page` handles, `findRef`,
   `sleep`, and `fs`, with optional persistent named sessions (`SessionManager`
   in `runtime.rs` and background `session_host.rs` for CLI sessions).
+  After a normal click, concurrent `read`, `snapshot` and `eval` calls share
+  the pending wait for that tab, including calls through different Page handles
+  in the same script session. Other tabs can run independently. If an action
+  has a known result, wait for that specific text or selector and check
+  `happened` before reading. `settle: false` and fast clicks skip automatic
+  waiting. A shared wait does not freeze subsequent DOM updates.
   The `script` tool's description is built from `script/sdk.d.ts`, a compact
   TypeScript declaration of that API; a unit test in `tools.rs` fails when it
   and `sdk.js` drift apart. Each run is evaluated under its own file name and
@@ -393,7 +408,7 @@ configures it) can scope itself by passing either option to `open`:
 ## The 43 MCP tools
 
 MCP clients expose these as `mcp__sedna__<name>`. `tab` is optional on most
-tools and defaults to the active tab in the agent window (tab ids look like
+tools and defaults to the active tab in the agent's Space (tab ids look like
 `t14`, as `open` and `tabs` return them). `then_snapshot` (default `false`) is supported on `click`, `type`,
 `press`, `scroll`, `select`, `upload`, `mouse`, `drag_and_drop`, and `batch`
 to return a fresh snapshot in the same round trip. `click`, `type`, `select`,
@@ -454,16 +469,26 @@ switching, `take_over`, `hand_off` / `wait_for_control`, and `paused` / `stopped
 
 ## Decisions
 
-Settled:
-
-- All user Spaces (including private windows) are open to agents by default
-  when Agents is enabled; whose sign-ins an agent uses follows from the active
-  space (or `profile: "ephemeral"` / `"isolated"` for a clean session).
-- At most one agent per window; each agent gets its own window and cursor color.
-- It must always be obvious when an agent is working.
-- `cli.sock` (`sedna import`) stays strictly separated from `agent.sock` (MCP).
+- With Agents enabled, the default policy allows access to all user Spaces,
+  including private windows. The Space's profile determines which sign-ins
+  are available. Use `profile: "ephemeral"` or `"isolated"` for a clean session.
+- Agents can work in different Spaces in one window. An agent cannot claim
+  a Space another agent already controls.
+- Keep agent activity visible and let the user take over at any time.
+- Keep [the two local sockets](#socket-boundary-agentsock-vs-clisock) separate.
 
 ## MCP Resources & Agent Activity Drawer
 
-- **Live Pinned Context (`sedna://context/pinned`)**: `sedna mcp` (Full, Slim, and Micro modes) advertises MCP `resources` (`resources/list`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`). Users can press `Cmd+Shift+M` (`Copy Page as Markdown`) or use `Cmd+K` (`Pin Page for Agents (MCP)`) / the Hub Overview toggle / tab context menu to pin tabs for agents. Reads are cached by `dirty_epoch` + `url` and refresh silently on page changes without stealing focus.
-- **UI Agent Activity Drawer**: Browser Hub includes an `Agents` tab (`Cmd+K` → `Agent Activity`, or the `Activity` pill in the Agent Dock) backed by an in-memory 200-entry ring buffer unified across main-thread and `FastRouter` tool calls, with `All` / `Errors` / `This Space` filters and inline Pause/Resume/Stop controls.
+**Pin a page.** Open the command bar with ⌘T or ⌘L and choose **Pin Page for
+Agents (MCP)**. The Hub Overview toggle and tab context menu also pin tabs.
+⌘⇧M copies the page as Markdown to the clipboard.
+
+**Read pinned context.** Full, Slim and Micro modes expose
+`sedna://context/pinned` via `resources/list`, `resources/read`,
+`resources/subscribe` and `resources/unsubscribe`. Reads use a cache keyed
+by `dirty_epoch` and URL. Page changes refresh the context in the background.
+
+**Inspect activity.** Choose **Agent Activity** in the command bar or
+**Activity** in the Agent Dock. The **Agents** tab in Browser Hub keeps the
+latest 200 main-thread and `FastRouter` calls in memory. Filter by **All**,
+**Errors** or **This Space**, or pause, resume or stop the agent there.
