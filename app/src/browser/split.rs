@@ -648,7 +648,37 @@ impl Splits {
     }
 }
 
+/// Whether `tab` is an unloaded new-tab page that should not enter a split or
+/// trigger a lazy `load_tab` loop during `sync_split`.
+fn is_unloaded_ntp_tab(tab: &Tab) -> bool {
+    tab.webview.is_none() && super::is_new_tab_url(&tab.url)
+}
+
+/// Whether `tab` is missing a webview and can safely be lazy-loaded for a split.
+fn should_load_split_tab(tab: &Tab) -> bool {
+    tab.webview.is_none() && !is_unloaded_ntp_tab(tab)
+}
+
 impl BrowserWindow {
+    fn is_tab_unloaded_ntp(&self, id: u64) -> bool {
+        self.all_tabs()
+            .find(|tab| tab.id == id)
+            .is_some_and(is_unloaded_ntp_tab)
+    }
+
+    fn is_tab_loadable_for_split(&self, id: u64) -> bool {
+        self.all_tabs()
+            .find(|tab| tab.id == id)
+            .is_some_and(should_load_split_tab)
+    }
+
+    fn show_ntp_split_toast(&mut self, cx: &mut Context<Self>) {
+        self.show_toast(
+            t("请先打开网页再分屏", "Open a webpage before splitting"),
+            cx,
+        );
+    }
+
     fn tab_space_id(&self, id: u64) -> Option<u64> {
         self.find_tab(id)
             .or_else(|| self.find_favorite(id))
@@ -765,7 +795,7 @@ impl BrowserWindow {
             .copied()
             .chain(self.tabs().iter().map(|tab| tab.id))
             .chain(self.space().favorites.iter().map(|tab| tab.id))
-            .find(|id| self.in_view(*id) && !exclude.contains(id))
+            .find(|id| self.in_view(*id) && !exclude.contains(id) && !self.is_tab_unloaded_ntp(*id))
     }
 
     /// Switches the page area to `kind`, auto-filling or trimming panes cleanly.
@@ -788,6 +818,13 @@ impl BrowserWindow {
                 cx.notify();
             }
             LayoutKind::Columns2 => {
+                if self
+                    .active
+                    .is_some_and(|active| self.is_tab_unloaded_ntp(active))
+                {
+                    self.show_ntp_split_toast(cx);
+                    return;
+                }
                 self.links
                     .splits
                     .restore_layout_for(space_id, LayoutKind::Columns2, Vec::new());
@@ -803,13 +840,20 @@ impl BrowserWindow {
             }
             LayoutKind::Columns3 | LayoutKind::MainAndStack | LayoutKind::Grid2x2 => {
                 let target_slots = kind.slots();
-                self.links.splits.space_layout_mut(space_id).layout = kind;
-                self.links.splits.motion = None;
-                self.links.splits.arriving = None;
                 let Some(active) = self.active else {
+                    self.links.splits.space_layout_mut(space_id).layout = kind;
+                    self.links.splits.motion = None;
+                    self.links.splits.arriving = None;
                     cx.notify();
                     return;
                 };
+                if self.is_tab_unloaded_ntp(active) {
+                    self.show_ntp_split_toast(cx);
+                    return;
+                }
+                self.links.splits.space_layout_mut(space_id).layout = kind;
+                self.links.splits.motion = None;
+                self.links.splits.arriving = None;
                 if self.base_pair_in_view().is_none() {
                     if let Some(other) = self.next_split_candidate(&[active]) {
                         self.links.splits.join(active, other);
@@ -831,7 +875,11 @@ impl BrowserWindow {
                     if kept.len() >= max_extra {
                         break;
                     }
-                    if self.in_view(id) && !used.contains(&id) && !kept.contains(&id) {
+                    if self.in_view(id)
+                        && !used.contains(&id)
+                        && !kept.contains(&id)
+                        && !self.is_tab_unloaded_ntp(id)
+                    {
                         kept.push(id);
                     }
                 }
@@ -863,6 +911,14 @@ impl BrowserWindow {
         }
         if self.active.is_none() {
             self.activate(id, window, cx);
+            return;
+        }
+        if self.is_tab_unloaded_ntp(id)
+            || self
+                .active
+                .is_some_and(|active| self.is_tab_unloaded_ntp(active))
+        {
+            self.show_ntp_split_toast(cx);
             return;
         }
         let space_id = self.space().id;
@@ -1083,6 +1139,10 @@ impl BrowserWindow {
         if !self.in_view(id) {
             return;
         }
+        if self.is_tab_unloaded_ntp(active) || self.is_tab_unloaded_ntp(id) {
+            self.show_ntp_split_toast(cx);
+            return;
+        }
         self.links.splits.join(active, id);
         self.note_arrival(id);
         self.slide_split_open(id);
@@ -1107,11 +1167,15 @@ impl BrowserWindow {
             self.end_split(active, cx);
             return;
         }
+        if self.is_tab_unloaded_ntp(active) {
+            self.show_ntp_split_toast(cx);
+            return;
+        }
         let other = self
             .recent
             .iter()
             .copied()
-            .find(|id| *id != active && self.in_view(*id));
+            .find(|id| *id != active && self.in_view(*id) && !self.is_tab_unloaded_ntp(*id));
         match other {
             Some(other) => self.split_with(other, window, cx),
             None => self.show_toast(t("请先打开另一个标签页", "Open another tab first"), cx),
@@ -1230,20 +1294,24 @@ impl BrowserWindow {
         let mut extra_pages: Vec<(u64, Entity<Webview>)> = Vec::with_capacity(wanted_extra.len());
         let mut extra_unloaded: Vec<u64> = Vec::new();
         for id in &wanted_extra {
-            if let Some(webview) = self
-                .all_tabs()
-                .find(|tab| tab.id == *id)
-                .and_then(|tab| tab.webview.clone())
-            {
-                extra_pages.push((*id, webview));
-            } else {
-                extra_unloaded.push(*id);
+            if let Some(tab) = self.all_tabs().find(|tab| tab.id == *id) {
+                if let Some(webview) = tab.webview.clone() {
+                    extra_pages.push((*id, webview));
+                } else if should_load_split_tab(tab) {
+                    extra_unloaded.push(*id);
+                }
             }
         }
 
-        // Its tab can stay while its page is replaced.
-        let shown_unchanged = wanted == self.links.splits.shown.as_ref().map(|(id, _)| *id)
-            && page == self.links.splits.shown;
+        // Its tab can stay while its page is replaced. Unloaded NTP tabs are
+        // never lazy-loaded here, so leaving `shown` as `None` avoids a loop.
+        let wanted_unloaded_ntp = wanted.is_some_and(|id| self.is_tab_unloaded_ntp(id));
+        let shown_unchanged = if page.is_none() && wanted_unloaded_ntp {
+            self.links.splits.shown.is_none()
+        } else {
+            wanted == self.links.splits.shown.as_ref().map(|(id, _)| *id)
+                && page == self.links.splits.shown
+        };
         let extra_unchanged =
             extra_pages == self.links.splits.shown_extra && extra_unloaded.is_empty();
         if shown_unchanged && extra_unchanged {
@@ -1291,7 +1359,9 @@ impl BrowserWindow {
                 // Never opened: the next render shows it.
                 None => {
                     if let Some(id) = wanted {
-                        if this.profile_ready_for(id, window, cx) {
+                        if this.is_tab_loadable_for_split(id)
+                            && this.profile_ready_for(id, window, cx)
+                        {
                             this.load_tab(id, false, window, cx);
                             cx.notify();
                         }
@@ -1305,7 +1375,7 @@ impl BrowserWindow {
             }
             let mut loaded_any = false;
             for id in extra_unloaded {
-                if this.profile_ready_for(id, window, cx) {
+                if this.is_tab_loadable_for_split(id) && this.profile_ready_for(id, window, cx) {
                     this.load_tab(id, false, window, cx);
                     loaded_any = true;
                 }
@@ -1356,7 +1426,11 @@ impl BrowserWindow {
     /// What would happen if `dragged` were let go on `side` of the page.
     fn resolve_page_drop(&self, dragged: u64, side: Side) -> Option<PageDropAction> {
         let active = self.active?;
-        if !self.in_view(dragged) || self.is_page_fullscreen() {
+        if !self.in_view(dragged)
+            || self.is_page_fullscreen()
+            || self.is_tab_unloaded_ntp(active)
+            || self.is_tab_unloaded_ntp(dragged)
+        {
             return None;
         }
         let visible = self.visible_pane_ids();
@@ -1593,6 +1667,8 @@ impl BrowserWindow {
         let can_split = dragged != target
             && self.in_view(dragged)
             && self.in_view(target)
+            && !self.is_tab_unloaded_ntp(dragged)
+            && !self.is_tab_unloaded_ntp(target)
             && self.links.splits.partner(dragged) != Some(target);
         // A tab from another list, or one with nothing to split with here,
         // just takes the place.
@@ -1705,7 +1781,12 @@ impl BrowserWindow {
         };
         cx.notify();
         let (dragged, target) = (over.dragged, over.target);
-        if !over.settled || !self.in_view(dragged) || !self.in_view(target) {
+        if !over.settled
+            || !self.in_view(dragged)
+            || !self.in_view(target)
+            || self.is_tab_unloaded_ntp(dragged)
+            || self.is_tab_unloaded_ntp(target)
+        {
             return false;
         }
         let (left, right) = match over.side {
@@ -2768,6 +2849,9 @@ impl BrowserWindow {
         if !self.in_view(tab_b) {
             return Err(format!("Tab t{tab_b} is not in the active space."));
         }
+        if self.is_tab_unloaded_ntp(tab_a) || self.is_tab_unloaded_ntp(tab_b) {
+            return Err("Open a webpage before splitting.".to_string());
+        }
         let space_id = self.space().id;
         let (left, right) = match side {
             Some("left") => (tab_b, tab_a),
@@ -2794,6 +2878,13 @@ impl BrowserWindow {
     ) -> Result<serde_json::Value, String> {
         if !self.in_view(tab_id) {
             return Err(format!("Tab t{tab_id} is not in the active space."));
+        }
+        if self.is_tab_unloaded_ntp(tab_id)
+            || self
+                .active
+                .is_some_and(|active| self.is_tab_unloaded_ntp(active))
+        {
+            return Err("Open a webpage before splitting.".to_string());
         }
         self.add_to_split(tab_id, window, cx);
         Ok(self.agent_split_status())
@@ -3148,5 +3239,25 @@ mod tests {
             page_drop_action(&[1, 2, 3], Some(pair), 1, 3, Side::Right),
             None
         );
+    }
+
+    #[test]
+    fn unloaded_ntp_tab_is_detected_and_skipped_by_split_sync_loader() {
+        let unloaded_ntp = Tab::unloaded(
+            1,
+            super::super::NEW_TAB_URL.to_string(),
+            "New Tab".to_string(),
+            false,
+        );
+        let unloaded_page = Tab::unloaded(
+            2,
+            "https://example.com".to_string(),
+            "Example".to_string(),
+            false,
+        );
+        assert!(is_unloaded_ntp_tab(&unloaded_ntp));
+        assert!(!should_load_split_tab(&unloaded_ntp));
+        assert!(!is_unloaded_ntp_tab(&unloaded_page));
+        assert!(should_load_split_tab(&unloaded_page));
     }
 }

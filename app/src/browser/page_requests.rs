@@ -34,14 +34,45 @@ const MAX_MESSAGE: usize = 300;
 #[derive(Default)]
 pub(super) struct PageRequests {
     /// Tabs on their way out, waiting for their pages.
-    closing: HashMap<u64, Closing>,
+    closing: HashMap<u64, (Closing, CloseKind)>,
     /// The strip showing, while it has a field or the keyboard to look after.
     shown: Option<ShownRequest>,
     /// The pages being asked whether the window may go (`super::leaving`).
     pub(super) leaving: super::leaving::Leaving,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl PageRequests {
+    fn closing_state(&self, id: u64) -> Option<Closing> {
+        self.closing.get(&id).map(|(state, _)| *state)
+    }
+
+    fn pending_close_kind(&self, id: u64) -> CloseKind {
+        self.closing
+            .get(&id)
+            .map_or(CloseKind::Close, |(_, kind)| *kind)
+    }
+
+    fn mark_asked(&mut self, id: u64, kind: CloseKind) {
+        self.closing.insert(id, (Closing::Asked, kind));
+    }
+
+    fn mark_agreed(&mut self, id: u64) {
+        let kind = self.pending_close_kind(id);
+        self.closing.insert(id, (Closing::Agreed, kind));
+    }
+
+    pub(super) fn clear_closing(&mut self, id: u64) {
+        self.closing.remove(&id);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseKind {
+    Close,
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Closing {
     /// The page has been asked, and has not answered.
     Asked,
@@ -226,13 +257,16 @@ impl BrowserWindow {
             // with it, as the user is waiting on its answer.
             let leaving = this.is_asked_to_leave(tab_id);
             let closing =
-                leaving || this.page_ui.requests.closing.get(&tab_id) == Some(&Closing::Asked);
+                leaving || this.page_ui.requests.closing_state(tab_id) == Some(Closing::Asked);
             // Never over a first run's welcome page: the tab stays, asking,
             // for once the browser is open.
             if closing
                 && !this.is_onboarding()
                 && webview.read(cx).page_requests().iter().any(is_leave_prompt)
             {
+                if this.spaces_overview {
+                    this.close_spaces_overview(window, cx);
+                }
                 if this.active != Some(tab_id) {
                     this.activate(tab_id, window, cx);
                 }
@@ -256,17 +290,29 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.ask_page_to_close_with(id, CloseKind::Close, window, cx)
+    }
+
+    /// Whether `id` has to wait for its page before `kind` completes, which
+    /// this starts.
+    pub(super) fn ask_page_to_close_with(
+        &mut self,
+        id: u64,
+        kind: CloseKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let page = self.page_of(id);
-        let closing = self.page_ui.requests.closing.get(&id).copied();
+        let closing = self.page_ui.requests.closing_state(id);
         let step = next_close_step(closing, page.is_some());
         if step == CloseStep::Wait {
             return true;
         }
         let Some(page) = page.filter(|_| step == CloseStep::AskPage) else {
-            self.page_ui.requests.closing.remove(&id);
+            self.page_ui.requests.clear_closing(id);
             return false;
         };
-        self.page_ui.requests.closing.insert(id, Closing::Asked);
+        self.page_ui.requests.mark_asked(id, kind);
         page.read(cx).close_gracefully();
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(CLOSE_TIMEOUT).await;
@@ -280,9 +326,14 @@ impl BrowserWindow {
         true
     }
 
-    /// The page has agreed to close: the next `close_tab` goes through.
+    /// Whether a pending close on `id` is a close/unload or a permanent remove.
+    pub(super) fn pending_close_kind(&self, id: u64) -> CloseKind {
+        self.page_ui.requests.pending_close_kind(id)
+    }
+
+    /// The page has agreed to close: the next `close_tab` or `remove_tab` goes through.
     pub(super) fn page_may_close(&mut self, id: u64) {
-        self.page_ui.requests.closing.insert(id, Closing::Agreed);
+        self.page_ui.requests.mark_agreed(id);
     }
 
     /// Time is up for a page asked to close. Says whether to keep waiting,
@@ -298,8 +349,12 @@ impl BrowserWindow {
         if asking_user {
             return true;
         }
+        let kind = self.pending_close_kind(id);
         self.page_may_close(id);
-        self.close_tab(id, window, cx);
+        match kind {
+            CloseKind::Close => self.close_tab(id, window, cx),
+            CloseKind::Remove => self.remove_tab(id, window, cx),
+        }
         false
     }
 
@@ -834,5 +889,32 @@ mod tests {
         };
         assert!(is_leave_prompt(&leaving));
         assert!(!is_leave_prompt(&PageRequest::Unresponsive { id: 1 }));
+    }
+
+    #[test]
+    fn close_kind_survives_agreement_and_clears_on_stay() {
+        let mut requests = PageRequests::default();
+        assert_eq!(requests.pending_close_kind(7), CloseKind::Close);
+        assert_eq!(requests.closing_state(7), None);
+
+        requests.mark_asked(7, CloseKind::Remove);
+        assert_eq!(requests.pending_close_kind(7), CloseKind::Remove);
+        assert_eq!(requests.closing_state(7), Some(Closing::Asked));
+
+        requests.mark_agreed(7);
+        assert_eq!(requests.pending_close_kind(7), CloseKind::Remove);
+        assert_eq!(requests.closing_state(7), Some(Closing::Agreed));
+
+        requests.clear_closing(7);
+        assert_eq!(requests.pending_close_kind(7), CloseKind::Close);
+        assert_eq!(requests.closing_state(7), None);
+    }
+
+    #[test]
+    fn page_may_close_without_prior_ask_defaults_to_close_kind() {
+        let mut requests = PageRequests::default();
+        requests.mark_agreed(42);
+        assert_eq!(requests.pending_close_kind(42), CloseKind::Close);
+        assert_eq!(requests.closing_state(42), Some(Closing::Agreed));
     }
 }

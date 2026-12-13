@@ -83,10 +83,25 @@ const HAS_WORK_IN_IT: &str = r#"(() => {
     while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
     return Boolean(el && el.isContentEditable);
   };
+  const selectChanged = s => {
+    if (s.disabled) return false;
+    const opts = [...s.options];
+    if (s.multiple) return opts.some(o => o.selected !== o.defaultSelected);
+    let def = -1;
+    for (let i = opts.length - 1; i >= 0; i--) {
+      if (opts[i].defaultSelected) { def = i; break; }
+    }
+    if (def === -1) {
+      def = opts.findIndex(o => !o.disabled
+        && !(o.parentElement && o.parentElement.tagName === 'OPTGROUP' && o.parentElement.disabled));
+    }
+    return s.selectedIndex !== def;
+  };
   const rootBusy = (root, shadowDepth) => {
     if ([...root.querySelectorAll('audio, video')].some(playing)
       || Boolean(root.pictureInPictureElement)
-      || [...root.querySelectorAll('textarea, input')].some(typed)) return true;
+      || [...root.querySelectorAll('textarea, input')].some(typed)
+      || [...root.querySelectorAll('select')].some(selectChanged)) return true;
     if (shadowDepth >= 8) return false;
     for (const el of root.querySelectorAll('*')) {
       if (el.shadowRoot && rootBusy(el.shadowRoot, shadowDepth + 1)) return true;
@@ -1467,6 +1482,117 @@ assert.equal(evalWithDoc(makeRoot({{ fields: [dirtyField()] }})), true);
         assert!(
             output.status.success(),
             "node HAS_WORK_IN_IT test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn has_work_in_it_detects_modified_select_elements() {
+        assert!(HAS_WORK_IN_IT.contains("selectChanged"));
+        assert!(HAS_WORK_IN_IT.contains("querySelectorAll('select')"));
+        assert!(HAS_WORK_IN_IT.contains("o.selected !== o.defaultSelected"));
+        assert!(HAS_WORK_IN_IT.contains("OPTGROUP"));
+
+        let driver = format!(
+            r#"
+const assert = require('node:assert/strict');
+function makeRoot({{ media = [], pip = null, fields = [], selects = [], all = [] }} = {{}}) {{
+  return {{
+    pictureInPictureElement: pip,
+    querySelectorAll(sel) {{
+      if (sel === 'audio, video') return media;
+      if (sel === 'textarea, input') return fields;
+      if (sel === 'select') return selects;
+      if (sel === '*') return all;
+      return [];
+    }},
+  }};
+}}
+function evalWithDoc(doc) {{
+  globalThis.window = {{ document: doc, frames: [] }};
+  return ({expr});
+}}
+const opt = (selected, defaultSelected = false, disabled = false, parentElement = null) => ({{
+  selected, defaultSelected, disabled, parentElement,
+}});
+const disabledGroup = {{ tagName: 'OPTGROUP', disabled: true }};
+const enabledGroup = {{ tagName: 'OPTGROUP', disabled: false }};
+const makeSelect = (options, selectedIndex, {{ multiple = false, disabled = false }} = {{}}) => ({{
+  options, selectedIndex, multiple, disabled,
+}});
+
+// disabled select is ignored even if selectedIndex differs
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([opt(false, true), opt(true, false)], 1, {{ disabled: true }})],
+}})), false);
+
+// single-select with explicit defaultSelected: unchanged vs changed
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([opt(false, false), opt(true, true)], 1)],
+}})), false);
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([opt(true, false), opt(false, true)], 0)],
+}})), true);
+
+// single-select with multiple defaultSelected: last defaultSelected wins
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([opt(false, true), opt(true, true)], 1)],
+}})), false);
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([opt(true, true), opt(false, true)], 0)],
+}})), true);
+
+// single-select with no defaultSelected: first non-disabled option wins
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([
+    opt(false, false, true),
+    opt(false, false, false, disabledGroup),
+    opt(true, false, false, enabledGroup),
+    opt(false, false),
+  ], 2)],
+}})), false);
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([
+    opt(false, false, true),
+    opt(false, false, false, disabledGroup),
+    opt(false, false, false, enabledGroup),
+    opt(true, false),
+  ], 3)],
+}})), true);
+
+// single-select where all options are disabled -> def = -1, selectedIndex = -1 -> false
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([opt(false, false, true), opt(false, false, false, disabledGroup)], -1)],
+}})), false);
+
+// multi-select: unchanged vs changed
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([opt(true, true), opt(false, false)], 0, {{ multiple: true }})],
+}})), false);
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([opt(true, true), opt(true, false)], 0, {{ multiple: true }})],
+}})), true);
+
+// modified select inside open shadow DOM -> true
+assert.equal(evalWithDoc(makeRoot({{
+  all: [{{ shadowRoot: makeRoot({{
+    selects: [makeSelect([opt(false, true), opt(true, false)], 1)],
+  }}) }}],
+}})), true);
+"#,
+            expr = HAS_WORK_IN_IT
+        );
+
+        let Ok(output) = std::process::Command::new("node")
+            .args(["-e", &driver])
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "node HAS_WORK_IN_IT select test failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );

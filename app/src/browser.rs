@@ -1988,7 +1988,7 @@ impl BrowserWindow {
             self.ensure_ntp_search_input(cx);
             self.ntp.search_focus.clone()
         } else {
-            let Some(webview) = self.load_tab(id, false, window, cx) else {
+            let Some(webview) = self.load_tab(id, self.spaces_overview, window, cx) else {
                 return;
             };
             // A dead page stays hidden behind the recovery card.
@@ -1996,7 +1996,9 @@ impl BrowserWindow {
                 tab.last_used = crate::session::unix_now();
                 tab.crashed.is_some()
             });
-            webview.read(cx).set_hidden(crashed);
+            webview
+                .read(cx)
+                .set_hidden(webview_should_be_hidden(crashed, self.spaces_overview));
             webview.focus_handle(cx)
         };
         // What the person shows is not the agent's target: only the agent's
@@ -2017,7 +2019,7 @@ impl BrowserWindow {
         self.page_ui.audio.tab_shown(id);
         self.recent.retain(|recent| *recent != id);
         self.recent.insert(0, id);
-        if self.command_bar.is_none() {
+        if self.command_bar.is_none() && !self.spaces_overview {
             window.focus(&focus_target, cx);
         }
         self.sync_current_takeover_overlay(window, cx);
@@ -2139,6 +2141,7 @@ impl BrowserWindow {
         }
         tab.resume_url = None;
         tab.crashed = None;
+        self.page_ui.requests.clear_closing(id);
         // Its other half would load it right back.
         if self.links.splits.has_tab(id) {
             self.remove_from_split(id, Some(window), cx);
@@ -2148,9 +2151,18 @@ impl BrowserWindow {
         self.leave_tab(id, window, cx);
     }
 
+    /// Removes a tab after asking its page's `beforeunload` handler first.
+    fn remove_tab_asking(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask_page_to_close_with(id, page_requests::CloseKind::Remove, window, cx) {
+            return;
+        }
+        self.remove_tab(id, window, cx);
+    }
+
     /// Takes a tab out of the sidebar for good, pinned or not. Cmd-Shift-T
     /// brings it back, as a Today tab.
     fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.page_ui.requests.clear_closing(id);
         crate::agent::pinned_context::unpin(id, cx);
         if self.links.splits.has_tab(id) {
             self.remove_from_split(id, Some(window), cx);
@@ -2695,21 +2707,60 @@ impl BrowserWindow {
     }
 
     /// Closes the unpinned tabs of this space, all but the one showing.
-    fn clear_unpinned(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn clear_unpinned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let space = self.spaces[self.current].id;
+        let mut candidate_ids = Vec::new();
+        let mut pages = Vec::new();
+        for tab in &self.spaces[self.current].tabs {
+            if tab.pinned || self.shows_tab(tab.id) {
+                continue;
+            }
+            candidate_ids.push(tab.id);
+            if tab.crashed.is_none() {
+                if let Some(webview) = tab.webview.clone() {
+                    pages.push((tab.id, webview));
+                }
+            }
+        }
+        if candidate_ids.is_empty() {
+            return;
+        }
+        match self.ask_batch_pages_to_leave(pages, window, cx) {
+            leaving::BatchLeave::Immediate => {
+                self.clear_unpinned_now(space, &candidate_ids, cx);
+            }
+            leaving::BatchLeave::Wait(rx) => {
+                cx.spawn_in(window, async move |this, cx| {
+                    if rx.await == Ok(true) {
+                        this.update_in(cx, |this, _, cx| {
+                            this.clear_unpinned_now(space, &candidate_ids, cx);
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
+            }
+            leaving::BatchLeave::Busy => {}
+        }
+    }
+
+    fn clear_unpinned_now(&mut self, space: u64, candidate_ids: &[u64], cx: &mut Context<Self>) {
+        let Some(space_idx) = self.spaces.iter().position(|s| s.id == space) else {
+            return;
+        };
         let mut cleared = 0;
         let mut index = 0;
         let mut undo = Vec::new();
-        let space = self.spaces[self.current].id;
-        while index < self.spaces[self.current].tabs.len() {
+        while index < self.spaces[space_idx].tabs.len() {
             let (pinned, id) = {
-                let tab = &self.spaces[self.current].tabs[index];
+                let tab = &self.spaces[space_idx].tabs[index];
                 (tab.pinned, tab.id)
             };
-            if pinned || self.shows_tab(id) {
+            if pinned || self.shows_tab(id) || !candidate_ids.contains(&id) {
                 index += 1;
                 continue;
             }
-            let tab = self.spaces[self.current].tabs.remove(index);
+            let tab = self.spaces[space_idx].tabs.remove(index);
             let url = tab.url(cx);
             let title = tab.title(cx);
             self.push_closed(url, title);
@@ -2820,6 +2871,9 @@ impl BrowserWindow {
     /// The window's color blends into the new space's and its tabs slide in
     /// from the side it is on.
     fn enter_space_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spaces_overview {
+            self.close_spaces_overview(window, cx);
+        }
         self.enter_space(index, None, window, cx);
     }
 
@@ -2908,8 +2962,11 @@ impl BrowserWindow {
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor().timer(SPACE_SWITCH).await;
                     this.update_in(cx, |this, window, cx| {
-                        // Unless something else was opened, or the space left.
-                        if this.active.is_none() && this.space().id == space {
+                        // Unless something else was opened, the space left, or overview opened.
+                        if this.active.is_none()
+                            && this.space().id == space
+                            && !this.spaces_overview
+                        {
                             this.activate(id, window, cx);
                         }
                     })
@@ -2952,7 +3009,10 @@ impl BrowserWindow {
     /// Cmd-Opt-Right and Cmd-Opt-Left. Like Arc, it stops at either end.
     fn step_space(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.current as isize + step;
-        if next >= 0 {
+        if next >= 0 && (next as usize) < self.spaces.len() {
+            if self.spaces_overview {
+                self.close_spaces_overview(window, cx);
+            }
             self.enter_space(next as usize, None, window, cx);
         }
     }
@@ -2991,18 +3051,7 @@ impl BrowserWindow {
             || format!("确定要删除“{}”吗？", space.name),
             || format!("Delete “{}”?", space.name),
         );
-        let detail = match space.tabs.len() {
-            0 => t("其中没有标签页。", "It has no tabs.").to_string(),
-            1 => t(
-                "其中的标签页将被关闭。按 ⌘⇧T 可重新打开。",
-                "Its tab will be closed. ⌘⇧T reopens it.",
-            )
-            .to_string(),
-            count => tf(
-                || format!("其中的 {count} 个标签页将被关闭。按 ⌘⇧T 可重新打开。"),
-                || format!("Its {count} tabs will be closed. ⌘⇧T reopens them."),
-            ),
-        };
+        let detail = delete_space_confirm_detail(space.tabs.len(), space.favorites.len());
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             &message,
@@ -3023,6 +3072,43 @@ impl BrowserWindow {
     /// Deletes a space and its tabs, which can be reopened like any closed
     /// tab. Deleting the space showing moves to its neighbor first.
     fn delete_space(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.spaces.iter().position(|space| space.id == id) else {
+            return;
+        };
+        if !self.spaces[index].should_persist() {
+            self.finish_agent_space(id, agent::Keep::None, true, window, cx);
+            return;
+        }
+        if self.spaces.iter().filter(|s| s.should_persist()).count() <= 1 {
+            return;
+        }
+        let pages: Vec<(u64, Entity<Webview>)> = self.spaces[index]
+            .favorites
+            .iter()
+            .chain(&self.spaces[index].tabs)
+            .filter(|tab| tab.crashed.is_none())
+            .filter_map(|tab| Some((tab.id, tab.webview.clone()?)))
+            .collect();
+        match self.ask_batch_pages_to_leave(pages, window, cx) {
+            leaving::BatchLeave::Immediate => {
+                self.delete_space_now(id, window, cx);
+            }
+            leaving::BatchLeave::Wait(rx) => {
+                cx.spawn_in(window, async move |this, cx| {
+                    if rx.await == Ok(true) {
+                        this.update_in(cx, |this, window, cx| {
+                            this.delete_space_now(id, window, cx);
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
+            }
+            leaving::BatchLeave::Busy => {}
+        }
+    }
+
+    fn delete_space_now(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.spaces.iter().position(|space| space.id == id) else {
             return;
         };
@@ -3059,6 +3145,7 @@ impl BrowserWindow {
             }
         }
         for tab in removed.favorites.drain(..) {
+            self.push_closed(tab.url(cx), tab.title(cx));
             self.teardown_tab_page(&tab, cx);
             if let Some(old) = tab.favicon {
                 drop_image_deferred(old, cx);
@@ -4830,7 +4917,7 @@ impl BrowserWindow {
                                     ElementId::NamedInteger("remove-pin".into(), id),
                                     "x",
                                     cx,
-                                    move |this, window, cx| this.remove_tab(id, window, cx),
+                                    move |this, window, cx| this.remove_tab_asking(id, window, cx),
                                 )
                                 .labelled(t("取消固定", "Remove Pin")),
                             ),
@@ -5225,7 +5312,7 @@ impl BrowserWindow {
                     remove_danger,
                 )
                 .on_click(action(|this, id, window, cx| {
-                    this.remove_tab(id, window, cx)
+                    this.remove_tab_asking(id, window, cx)
                 })),
             );
         let menu = if top_tabs {
@@ -7301,6 +7388,112 @@ mod tests {
         assert_eq!(toast_placement(true, false, true), ToastPlacement::Floating);
         assert_eq!(toast_placement(true, true, false), ToastPlacement::Sidebar);
         assert_eq!(toast_placement(true, true, true), ToastPlacement::TopStrip);
+    }
+
+    #[test]
+    fn webview_hides_when_crashed_or_in_spaces_overview() {
+        assert!(!webview_should_be_hidden(false, false));
+        assert!(webview_should_be_hidden(true, false));
+        assert!(webview_should_be_hidden(false, true));
+        assert!(webview_should_be_hidden(true, true));
+    }
+
+    #[test]
+    fn delete_space_confirm_detail_covers_tabs_and_favorites() {
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(delete_space_confirm_detail(0, 0), "It has no tabs.");
+            assert_eq!(
+                delete_space_confirm_detail(1, 0),
+                "Its tab will be closed. ⌘⇧T reopens it."
+            );
+            assert_eq!(
+                delete_space_confirm_detail(3, 0),
+                "Its 3 tabs will be closed. ⌘⇧T reopens them."
+            );
+            assert_eq!(
+                delete_space_confirm_detail(0, 1),
+                "Its favorite tab will be closed. ⌘⇧T reopens it."
+            );
+            assert_eq!(
+                delete_space_confirm_detail(0, 2),
+                "Its 2 favorite tabs will be closed. ⌘⇧T reopens them."
+            );
+            assert_eq!(
+                delete_space_confirm_detail(2, 1),
+                "Its 2 tabs and 1 favorite tab will be closed. ⌘⇧T reopens them."
+            );
+            assert_eq!(
+                delete_space_confirm_detail(1, 3),
+                "Its 1 tab and 3 favorite tabs will be closed. ⌘⇧T reopens them."
+            );
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            assert_eq!(delete_space_confirm_detail(0, 0), "其中没有标签页。");
+            assert_eq!(
+                delete_space_confirm_detail(1, 0),
+                "其中的标签页将被关闭。按 ⌘⇧T 可重新打开。"
+            );
+            assert_eq!(
+                delete_space_confirm_detail(2, 0),
+                "其中的 2 个标签页将被关闭。按 ⌘⇧T 可重新打开。"
+            );
+            assert_eq!(
+                delete_space_confirm_detail(0, 1),
+                "其中的收藏夹标签页将被关闭。按 ⌘⇧T 可重新打开。"
+            );
+            assert_eq!(
+                delete_space_confirm_detail(0, 2),
+                "其中的 2 个收藏夹标签页将被关闭。按 ⌘⇧T 可重新打开。"
+            );
+            assert_eq!(
+                delete_space_confirm_detail(2, 3),
+                "其中的 2 个标签页和 3 个收藏夹标签页将被关闭。按 ⌘⇧T 可重新打开。"
+            );
+        });
+    }
+}
+
+fn webview_should_be_hidden(crashed: bool, spaces_overview: bool) -> bool {
+    crashed || spaces_overview
+}
+
+fn delete_space_confirm_detail(tabs: usize, favorites: usize) -> String {
+    match (tabs, favorites) {
+        (0, 0) => t("其中没有标签页。", "It has no tabs.").to_string(),
+        (1, 0) => t(
+            "其中的标签页将被关闭。按 ⌘⇧T 可重新打开。",
+            "Its tab will be closed. ⌘⇧T reopens it.",
+        )
+        .to_string(),
+        (tab_count, 0) => tf(
+            || format!("其中的 {tab_count} 个标签页将被关闭。按 ⌘⇧T 可重新打开。"),
+            || format!("Its {tab_count} tabs will be closed. ⌘⇧T reopens them."),
+        ),
+        (0, 1) => t(
+            "其中的收藏夹标签页将被关闭。按 ⌘⇧T 可重新打开。",
+            "Its favorite tab will be closed. ⌘⇧T reopens it.",
+        )
+        .to_string(),
+        (0, fav_count) => tf(
+            || format!("其中的 {fav_count} 个收藏夹标签页将被关闭。按 ⌘⇧T 可重新打开。"),
+            || format!("Its {fav_count} favorite tabs will be closed. ⌘⇧T reopens them."),
+        ),
+        (tab_count, fav_count) => {
+            let tab_noun = if tab_count == 1 { "tab" } else { "tabs" };
+            let fav_noun = if fav_count == 1 {
+                "favorite tab"
+            } else {
+                "favorite tabs"
+            };
+            tf(
+                || {
+                    format!("其中的 {tab_count} 个标签页和 {fav_count} 个收藏夹标签页将被关闭。按 ⌘⇧T 可重新打开。")
+                },
+                || {
+                    format!("Its {tab_count} {tab_noun} and {fav_count} {fav_noun} will be closed. ⌘⇧T reopens them.")
+                },
+            )
+        }
     }
 }
 

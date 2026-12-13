@@ -222,8 +222,13 @@ impl BrowserWindow {
             // Agreeing to let its window go closes nothing by itself.
             WebviewEvent::CloseRequested if self.page_agreed_to_leave(tab_id, cx) => {}
             WebviewEvent::CloseRequested => {
+                let kind = self.pending_close_kind(tab_id);
                 self.page_may_close(tab_id);
-                self.on_page_close_requested(tab_id, window, cx)
+                if kind == super::page_requests::CloseKind::Remove {
+                    self.remove_tab(tab_id, window, cx);
+                } else {
+                    self.on_page_close_requested(tab_id, window, cx);
+                }
             }
             WebviewEvent::StatusText(text) => self.on_status_text(tab_id, text, cx),
             WebviewEvent::PdfSaved { path, ok } => {
