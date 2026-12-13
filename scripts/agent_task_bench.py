@@ -38,6 +38,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from typing import Any
@@ -47,7 +48,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 from _harness_common import end_process_group, new_session_kwargs, screen_is_locked  # noqa: E402
 from agent_harness_pkg.client import ROOT, HarnessError, OrbitAppRunner  # noqa: E402
-from agent_task_fixtures import TaskFixtureServer, TaskSpec, check, extract_answer  # noqa: E402
+from agent_task_fixtures import TaskFixtureServer, TaskSpec, check, extract_answer, select_tasks  # noqa: E402
 
 BROWSERS = ("sedna", "egolite")
 KNOWN_BROWSERS = ("sedna", "sedna-cli", "egolite")
@@ -66,6 +67,35 @@ BASELINE_PROMPT = "Do not use any tools. Reply with exactly one line: ANSWER: ok
 
 
 # ---------------------------------------------------------------- the agent's log
+
+
+def phases(lines: list[str], arrived: list[float], wall: float) -> dict[str, float]:
+    """Where a run's wall time went, from when each stream-json line arrived.
+
+    start   launch until claude's first line (its own start, MCP servers included)
+    model   a turn's request: from the line before an assistant message to it
+    tool    from the assistant message asking for a tool to the result's line
+    end     the last line until the process exited
+    """
+    out = {"start": 0.0, "model": 0.0, "tool": 0.0, "end": 0.0}
+    if not arrived:
+        out["start"] = round(wall, 2)
+        return out
+    kinds = []
+    for raw in lines[: len(arrived)]:
+        try:
+            kinds.append(json.loads(raw).get("type"))
+        except (json.JSONDecodeError, AttributeError):
+            kinds.append(None)
+    out["start"] = arrived[0]
+    for i in range(1, len(arrived)):
+        gap = arrived[i] - arrived[i - 1]
+        if kinds[i] == "user":
+            out["tool"] += gap
+        else:
+            out["model"] += gap
+    out["end"] = max(wall - arrived[-1], 0.0)
+    return {k: round(v, 2) for k, v in out.items()}
 
 
 def parse_stream(lines: list[str]) -> dict[str, Any]:
@@ -196,11 +226,12 @@ class Arm:
             cfg.write_text(json.dumps({"mcpServers": server}), encoding="utf-8")
             return ["--mcp-config", str(cfg), "--tools", "", "--allowedTools", "mcp__sedna"]
         wrapper = str(SCRIPTS_DIR / "agent_task_cli_mcp.py")
+        times = {"CLI_MCP_TIMES": str(run_dir / "cli-times.jsonl")}
         if self.name == "sedna-cli":
             server = {"sedna-cli": {"command": sys.executable, "args": [wrapper, "sedna"],
-                                    "env": dict(self.app.cli_env(), SEDNA_CLI=str(self.app.cli))}}
+                                    "env": dict(self.app.cli_env(), SEDNA_CLI=str(self.app.cli), **times)}}
         else:
-            server = {"ego-browser": {"command": sys.executable, "args": [wrapper, "ego"]}}
+            server = {"ego-browser": {"command": sys.executable, "args": [wrapper, "ego"], "env": times}}
         cfg.write_text(json.dumps({"mcpServers": server}), encoding="utf-8")
         (name,) = server
         return ["--mcp-config", str(cfg), "--tools", "", "--allowedTools", f"mcp__{name}",
@@ -228,17 +259,30 @@ def run_agent(arm: Arm, prompt: str, run_dir: pathlib.Path, args: argparse.Names
         log_path = run_dir / "stream.jsonl"
         t0 = time.perf_counter()
         timed_out = False
+        arrived: list[float] = []
         with open(log_path, "w", encoding="utf-8") as log, open(run_dir / "stderr.txt", "w") as err:
             # stdin closed: `claude -p` otherwise waits 3 s for piped input, inside the timed run.
-            proc = subprocess.Popen(cmd, cwd=work, stdin=subprocess.DEVNULL, stdout=log, stderr=err, text=True,
-                                    **new_session_kwargs())
+            proc = subprocess.Popen(cmd, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                                    text=True, **new_session_kwargs())
+
+            def copy() -> None:
+                # Each line's arrival time splits the run into model, tool and claude's own time.
+                for line in proc.stdout:
+                    arrived.append(time.perf_counter() - t0)
+                    log.write(line)
+
+            reader = threading.Thread(target=copy, daemon=True)
+            reader.start()
             try:
                 proc.wait(timeout=args.timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 end_process_group(proc)
+            reader.join(timeout=5)
         wall = time.perf_counter() - t0
-        stats = parse_stream(log_path.read_text(encoding="utf-8", errors="replace").splitlines())
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        stats = parse_stream(lines)
+        stats["phases_s"] = phases(lines, arrived, wall)
         stats["wall_s"] = round(wall, 2)
         stats["timed_out"] = timed_out
         stats["exit_code"] = proc.returncode
@@ -292,7 +336,7 @@ def run(args: argparse.Namespace) -> int:
     try:
         arms = {b: Arm(b, args, scratch) for b in browsers}
         with TaskFixtureServer(seed=args.seed) as fx:
-            names = [t for t in (args.tasks.split(",") if args.tasks else fx.specs) if t]
+            names = select_tasks(fx.specs, args.tasks)
             unknown = [t for t in names if t not in fx.specs]
             if unknown:
                 print(f"unknown task(s): {', '.join(unknown)}; known: {', '.join(fx.specs)}", file=sys.stderr)
@@ -462,7 +506,8 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--bundle", type=pathlib.Path, default=DEFAULT_BUNDLE, help="Sedna .app (a release bundle)")
     p.add_argument("--browsers", default=",".join(BROWSERS), help="any of sedna, sedna-cli, egolite")
-    p.add_argument("--tasks", default="", help="comma-separated; default all (orders,shop,signup,thread,news,compare,returns)")
+    p.add_argument("--tasks", default="", help="comma-separated task or group names; default core (orders,shop,signup,thread,news,compare,returns); "
+                   "groups: core, heldout (catalog,settings,booking,help), web (ghrelease,ghpr,ghdocs: live GitHub pages)")
     p.add_argument("--trials", type=int, default=1, help="runs a side per task; 5+ for numbers to keep")
     p.add_argument("--sedna-mode", choices=("slim", "full", "micro"), default="slim",
                    help="`sedna mcp` surface: slim (3 tools, what `sedna setup` installs), full (43), micro (1)")
