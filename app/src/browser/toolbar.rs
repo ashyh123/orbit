@@ -567,6 +567,15 @@ impl BrowserWindow {
         label: impl Into<SharedString>,
         open: bool,
     ) -> Stateful<Div> {
+        Self::toolbar_button_with_hover(id, label, open, colors().glass_hover)
+    }
+
+    fn toolbar_button_with_hover(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        open: bool,
+        hover_bg: u32,
+    ) -> Stateful<Div> {
         div()
             .id(id.into())
             .role(Role::Button)
@@ -580,7 +589,7 @@ impl BrowserWindow {
             .rounded(px(9.))
             .cursor_pointer()
             .when(open, |btn| btn.bg(rgba(pill_active_bg())))
-            .when(!open, |btn| btn.hover(|s| s.bg(rgba(colors().glass_hover))))
+            .when(!open, |btn| btn.hover(move |s| s.bg(rgba(hover_bg))))
             .active(|s| s.bg(rgba(colors().glass_active)))
             .focus_visible(|s| s.shadow(focus_ring()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -610,10 +619,12 @@ impl BrowserWindow {
             } else {
                 agent::AGENT_AURORA_A
             };
-            Self::toolbar_button(
+            let hover_bg = agent::with_alpha(tone, if is_waiting { 0x3a } else { 0x28 });
+            Self::toolbar_button_with_hover(
                 "spaces-overview-button",
                 agent_indicator.label(),
                 self.previews.overview_opening,
+                hover_bg,
             )
             .w_auto()
             .min_w(px(TOOLBAR_BUTTON_SIZE))
@@ -628,12 +639,6 @@ impl BrowserWindow {
                 tone,
                 if is_waiting { 0xaa } else { 0x55 },
             )))
-            .hover(move |s| {
-                s.bg(rgba(agent::with_alpha(
-                    tone,
-                    if is_waiting { 0x3a } else { 0x28 },
-                )))
-            })
             .child(agent_indicator.capsule())
         }
         .on_click(cx.listener(|this, _, window, cx| {
