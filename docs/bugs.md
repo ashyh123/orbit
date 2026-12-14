@@ -65,6 +65,8 @@
 | [BUG-055](#bug-055) | 已修复 | [P2] 固定的新标签访问网页并休眠后，分屏仍把它当空白页 | `app/src/browser/split.rs` | 2026-12-14 |
 | [BUG-056](#bug-056) | 已修复 | [P2] 两个没有标签的空间仍会共用新标签页搜索草稿 | `app/src/browser/ntp.rs`、`app/src/browser.rs` | 2026-12-14 |
 | [BUG-057](#bug-057) | 已修复 | [P2] 中文输入提交后撤销，会把未提交的拼音写回搜索框 | `app/src/text_input.rs` | 2026-12-14 |
+| [BUG-058](#bug-058) | 待修复 | [P1 渲染/生命周期] 切到别的 App 或台前调度后台一段时间后切回，当前网页彻底卡死无响应，需刷新或重进 | `xtask/src/info_plist.rs`、`crates/gpui-cef/src/platform/cef/{mod,native,pump,handlers}.rs`、`app/src/browser.rs` | 2026-12-14 |
+| [BUG-059](#bug-059) | 待修复 | [P1 功能/阅读模式] 阅读模式（`sedna://reader`）仅截取文章尾部部分段落，丢失前半段正文、配图、小标题及站点/作者信息 | `app/src/page_scripts/reader.js`、`app/src/reader.rs` | 2026-12-14 |
 
 ---
 
@@ -739,3 +741,66 @@
 - **根因**：组字过程中直接写入拼音，提交时以含拼音的 `content` 压入撤销栈，`unmark_text` 结束组字又未压栈，导致撤销把未提交拼音写回正文。
 - **修复**：在 `TextInput` 中增加 `composition_undo: Option<UndoSnapshot>`，首次进入组字时保存组字前原文与选区，在 `replace_text_in_range` / `unmark_text` / 空标记结束时原子提交（未变化则不入栈），并在 `undo` / `redo` / `set_text` / `accept_completion` 时清理。
 - **验证**：`text_input` 四项 IME 回归单测及全量门禁。
+
+---
+
+<a id="bug-058"></a>
+## BUG-058　切到别的 App 或台前调度后台一段时间后切回，当前网页彻底卡死无响应，需刷新或重进
+
+- **状态**：`待修复` · P1 · 发现日期 2026-12-14
+- **涉及模块**：`xtask/src/info_plist.rs`、`crates/gpui-cef/src/platform/cef/{mod,native,pump,handlers}.rs`、`app/src/browser.rs`
+- **现象与复现线索**
+  - 在 Sedna 当前网页停留后，切到其他 App（或进入 macOS 台前调度后台）呆一段时间（如 10–15 分钟），再切回 Sedna 时，当前正在显示的网页彻底卡死（滚动不动、点击任何元素均无反应），但浏览器顶栏与切换标签页仍可用。
+  - 仅切走再切回标签页无法恢复，必须按 `⌘R` 刷新或关闭后重新打开该网址才恢复正常。
+  - 实时日志佐证（`v0.3.11`，macOS 27.0.1 / Apple M5，2026-12-14 `01:18–01:34`）：
+    - `01:19–01:34` 处于后台约 15 分钟后切回，`chrome_debug.log` 于 `01:34:22` 记录 GPU 进程报错：`SharedImageManager::ProduceSkia: Trying to Produce a Skia representation from a non-existent mailbox.`；
+    - 随后 `01:34:34–01:34:39` 用户重新加载后旧渲染进程退出、新渲染进程拉起才恢复。
+- **根因与代码原理**
+  1. **缺少 macOS App Nap 防护**：`xtask/src/info_plist.rs:143-161` 生成的主应用 `Info.plist` 未设置 `NSAppSleepDisabled = true`（进程也未申请 `NSProcessInfo` 防休眠活动）。窗口在后台/台前调度被遮挡后，macOS App Nap 会压制主线程驱动 CEF 的 `CFRunLoopTimer`（`crates/gpui-cef/src/platform/cef/pump.rs:395-469`），导致 CEF 主进程与 GPU/渲染进程帧同步与心跳停摆。
+  2. **窗口从遮挡/后台恢复时未唤醒内嵌 CEF 视图**：`vendor/zed/crates/gpui_macos/src/window.rs:2712-2727` 的 `window_did_change_occlusion_state` 仅重启 GPUI 自身的 `CVDisplayLink`；`app/src/browser.rs:1437` 的 `observe_window_activation` 仅同步历史菜单，既未将 `pump::schedule(0.)` 拉回满速，也未通知当前可见的 CEF Alloy 窗口模式 `NSView` 恢复帧管线。
+  3. **CEF Alloy 窗口模式 + macOS 遮挡表面驱逐竞态**：在 macOS 遮挡（尤其台前调度）下，Chromium 158 的 `WebContentsOcclusion` / `SkiaGraphite` 会驱逐被遮挡窗口的 GPU `DelegatedFrameHost` / `SharedImage` mailbox；恢复可见时由于主泵受 App Nap 抑制且宿主未触发重绘/重同步，GPU 重新映射 mailbox 失败（`ProduceSkia` 报错），网页合成与输入卡死直至重新加载。
+  4. **关联隐患（窗口模式解冻顺序）**：`crates/gpui-cef/src/platform/cef/mod.rs:1743-1778` 的 `set_hidden(false)` 在窗口模式下先发 `Page.setWebLifecycleState("active")`（且未检查 `execute_dev_tools_method` 返回值），而 `host.was_hidden(0)` 在窗口模式下为空操作，真正的 `[NSView setHidden:NO]` 被延迟到下一帧 pump（`request_native_hidden`），后台冻结页切回也存在解冻竞态风险。
+- **修复方案**
+  1. **P0 — 禁用主进程 App Nap**：在 `xtask/src/info_plist.rs` 写入 `NSAppSleepDisabled = true`（或启动时通过 `NSProcessInfo` 保持非 App Nap 活动），保证后台/台前调度期间 CEF `CFRunLoopTimer` 泵不被系统挂起。
+  2. **P0 — 窗口激活与解除遮挡时唤醒当前 CEF 视图**：监听窗口激活与 macOS `NSWindowDidChangeOcclusionStateNotification`（occluded → visible），立即调用 `pump::schedule(0.)`，并对当前可见的 windowed `Webview` 触发恢复序列（确保 `unfreeze()`、同步 `notify_screen_info_changed` / `was_resized` / 原生视图重绘与焦点），强制重建有效合成帧。
+  3. **P1 — 排查并按需收敛 Chromium 遮挡/后台冻结特性**：在 `crates/gpui-cef/src/platform/cef/handlers.rs` 中对照实测验证 `CalculateNativeWinOcclusion` / `MacWebContentsOcclusion` / 后台节流开关对台前调度遮挡恢复的影响（优先保留 `SkiaGraphite` 以维持 HEVC/H.264 硬解）。
+  4. **P2 — 修正窗口模式解冻顺序**：`crates/gpui-cef/src/platform/cef/mod.rs:1743-1778` 改为在 `[NSView setHidden:NO]` 执行后再发 `Page.setWebLifecycleState("active")`，并校验 `execute_dev_tools_method` 返回值。
+  - **建议回归验证**：在 macOS 上模拟窗口遮挡/失焦恢复后验证页面滚轮、点击与 JS `requestAnimationFrame` 持续响应，以及单测覆盖 `Info.plist` `NSAppSleepDisabled` 与窗口模式 `set_hidden(false)` 解冻顺序。
+- **临时规避**
+  - 卡死后按 `⌘R` 刷新当前页即可恢复；
+  - 也可先在终端运行 `defaults write io.github.ashyh123.sedna NSAppSleepDisabled -bool YES` 并重启 Sedna，观察台前调度后台切回后是否明显缓解。
+
+---
+
+<a id="bug-059"></a>
+## BUG-059　阅读模式（`sedna://reader`）仅截取文章尾部部分段落，丢失前半段正文、配图、小标题及站点/作者信息
+
+- **状态**：`待修复` · P1 · 发现日期 2026-12-14
+- **涉及模块**：`app/src/page_scripts/reader.js`、`app/src/reader.rs`
+- **现象与复现线索**
+  - 在多区块结构的现代新闻/内容页（如用户截图中的 BBC News 文章 *Burnham will call out Putin if he joins G20 via video*）开启阅读模式进入 `sedna://reader` 后，页面仅渲染出文章最末尾的 8 个段落，前半段导语与核心正文全部丢失（首段突兀地从 “The Financial Times reported on Saturday...” / “When asked about this idea...” 切入，正文里甚至没有出现标题提到的 “via video” 相关内容）。
+  - 同时文章内所有配图与小标题均未出现，标题上方站点名（`<p id="site">`）和作者信息（`<p id="byline">`）也为空白。
+- **根因与代码原理**
+  1. **`findArticle()` 容器评分偏置导致仅选中单个内部段落块而非整篇 `<article>`**（`app/src/page_scripts/reader.js:17-21, 39-64`）：
+     - `label(node)` 仅读取 `node.id` 与 `node.className`，完全忽略 `<article>`、`<main>`、`role="main"` 等语义标签，语义正文容器没有加分。
+     - 段落得分仅向父级累加 3 层（`1x` / `1/2` / `1/3`），随后乘以 `1 - linkDensity(node)`。在 BBC News、Substack、Next.js/React 等组件化页面中，`<article>` 由多个 `<div data-component="text-block">`（内部常再包一层样式 `div`）与 `image-block`、`subheadline-block`、`links-block` 交错构成：`<article>` 因层级更深被稀释（超过 3 层甚至得分为 0），又因包含文内/相关链接被 `linkDensity` 惩罚，最终仅段落最密集的单个尾部文本块胜出成为 `best`。
+  2. **同级合并阈值 `SIBLING_SHARE = 0.2` 无法找回其余正文、配图与小标题**（`app/src/page_scripts/reader.js:12, 66-72`）：
+     - 若 `best` 是单个 `text-block` 内的样式包裹层，`best.parentElement.children` 里根本不存在其他 `text-block` 兄弟节点，整篇其余内容直接丢失。
+     - 即使 `best` 是 `<article>` 的直接子块，合并条件 `(scores.get(sibling) ?? 0) >= bestScore * 0.2` 也会直接丢弃：① 不含 `<p>`、得分为 `0` 的配图块（`image-block`/`figure`）与小标题块（`subheadline-block`/`h2`）；② 仅含 1–2 个短段的导语块（如尾部块有 8 段时，1 段块得分远低于 `20%`）。
+  3. **`blocks()` 对含图注的 `<figure>` 静默丢图**（`app/src/page_scripts/reader.js:107-108, 129-135`）：
+     - `hasBlocks()` 未包含 `figure`、`picture`、`figcaption`；当 `<figure>` 内含 `<picture><img .../></picture><figcaption>...</figcaption>` 时，`hasBlocks(figure)` 为 `false`，随即命中 `else if (child.textContent.trim())` 分支，整个 `<figure>` 被当成纯文本 `<p>` 提取，内部 `<img>` 被直接忽略（不会走到最后的 `querySelector('img')` 分支）。
+  4. **次要抽取缺口**（`app/src/page_scripts/reader.js:49, 140-145`）：
+     - `text.split(',').length` 仅按英文逗号计分，忽略中文 `，`、`、` 等标点，中文段落得分偏低；
+     - `site` / `byline` 仅查 `meta[property="og:site_name"]` 与 `meta[name="author"]`，未回退 `article:author`、JSON-LD、`[rel="author"]` 或 `location.hostname`。
+- **修复方案**
+  1. **P0 — 改进正文主容器识别与多块合并**（`app/src/page_scripts/reader.js`）：
+     - 给 `<article>`、`[role="main"]`、`<main>` 赋予明确的语义加权，并将段落得分向上传播至更深祖先（或在存在唯一有效 `<article>` 主体且包含 `best` 时，以 `<article>` 为根并在块遍历阶段过滤噪声块如 `related`/`links-block`/`share`/`ad`）；
+     - 若走兄弟合并分支，向上对齐到真正包含多个内容块的父容器，并放宽同级内容块的保留规则：保留位于首尾正文块之间的 `h2–h6`、`figure`/`picture`/`img`、`blockquote` 及非噪声短段落块（同时继续过滤高 `linkDensity` 的相关推荐/导航块）。
+  2. **P1 — 修复 `<figure>` / `<picture>` 配图抽取**：
+     - 在 `blocks()` 中显式处理 `FIGURE` / `PICTURE`（或将其纳入递归并单独提取内部 `<img>` 与 `<figcaption>`），避免有图注时吞掉图片，同时支持常见的 `srcset` / 懒加载属性兜底。
+  3. **P2 — 中文标点计分与元数据回退**：
+     - `findArticle()` 逗号计分同时匹配 `[,，、]`；
+     - `site` 回退 `meta[name="application-name"]` / `location.hostname`，`byline` 回退 `article:author` / JSON-LD `author` / `[rel="author"]`。
+  - **建议回归验证**：在 JS/Rust 单测或 `scripts/smoke_test.py` 中增加组件化多 `text-block` + `image-block` + `subheadline-block` + `<figure><picture><img><figcaption>` + 中文长文的 HTML 夹具测试，验证首尾段落、小标题、配图与站点/作者信息完整提取且不混入 `related`/`nav` 噪声。
+- **临时规避**
+  - 点击阅读模式页面底部的「查看原文」切回原网页阅读。
