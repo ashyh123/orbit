@@ -4204,6 +4204,7 @@ dependencies = [
  "futures",
  "log",
  "orbit-agent",
+ "orbit-core",
  "ring",
  "serde",
  "serde_json",

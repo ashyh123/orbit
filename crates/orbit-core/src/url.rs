@@ -24,6 +24,38 @@ pub fn display_host(url: &str) -> String {
     host.to_string()
 }
 
+fn strip_authority_host(after_scheme: &str) -> Option<&str> {
+    let authority = after_scheme.split(['/', '?', '#', '\\']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map_or(host_port, |end| &host_port[..=end])
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split(':').next().unwrap_or(host_port)
+    } else {
+        host_port
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+/// Normalizes a URL or bare host into a canonical lowercase host without
+/// scheme, userinfo, port, or leading `www.`.
+pub fn normalize_adblock_host(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let host = strip_authority_host(after_scheme)?;
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let normalized = lower.strip_prefix("www.").unwrap_or(&lower);
+    if normalized.is_empty() || normalized.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(normalized.to_string())
+}
+
 /// Two-label endings under which each name is a site of its own: country
 /// domains like `co.uk`, and hosts that give every customer a name. Not all
 /// of the Public Suffix List, only the ones people meet most.

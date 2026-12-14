@@ -9,49 +9,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Security posture controlling what browser agents are permitted to do.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentSecurityMode {
-    /// Confirms risky actions on sensitive sites and refuses blocked ones.
-    Balanced,
-    Strict,
-    /// The default: agents may do whatever the person can, as `AGENTS.md`
-    /// says. The person can choose a tighter mode in Settings.
-    #[default]
-    Unrestricted,
-}
-
-impl AgentSecurityMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Balanced => "balanced",
-            Self::Strict => "strict",
-            Self::Unrestricted => "unrestricted",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "balanced" => Some(Self::Balanced),
-            "strict" => Some(Self::Strict),
-            "unrestricted" => Some(Self::Unrestricted),
-            _ => None,
-        }
-    }
-}
-
-/// Minimal policy configuration extracted from browser settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PolicyConfig {
-    pub mode: AgentSecurityMode,
-    pub allow_private_windows: bool,
-    pub blocked_domains: Vec<String>,
-    pub confirm_domains: Vec<String>,
-}
+pub use orbit_core::settings::{AgentSecurityMode, PolicyConfig};
 
 /// Result of evaluating an agent action or path against the security policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
