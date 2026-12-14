@@ -897,6 +897,8 @@ fn run_session_cli(_args: SessionArgs) -> ExitCode {
 
 #[cfg(feature = "script")]
 fn run_session_host(id: &str) -> ExitCode {
+    #[cfg(unix)]
+    session_host::close_inherited_fds();
     let socket = match socket() {
         Ok(socket) => socket,
         Err(code) => return code,

@@ -154,6 +154,31 @@ pub fn run_in_session(
     }
 }
 
+/// Closes every descriptor this process inherited beyond stdin, stdout and
+/// stderr. Call it first thing in the `__session-host` process, while it is
+/// still single-threaded.
+///
+/// The host outlives the `sedna run` that spawned it. On macOS a parent that
+/// spawns several children at once can leak one child's pipe into another,
+/// because `pipe()` and `FD_CLOEXEC` are two steps there; `sedna run` then
+/// passes that pipe on to the host, and the parent waiting for its other
+/// child's output to end waits as long as the host lives.
+#[cfg(unix)]
+pub fn close_inherited_fds() {
+    let Ok(entries) = fs::read_dir("/dev/fd") else {
+        return;
+    };
+    let fds: Vec<libc::c_int> = entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    for fd in fds.into_iter().filter(|&fd| fd > 2) {
+        // SAFETY: the process is single-threaded and owns nothing above
+        // stderr yet. The directory's own descriptor is already closed, so
+        // closing its number fails harmlessly with EBADF.
+        unsafe { libc::close(fd) };
+    }
+}
+
 const READY: u8 = b'R';
 const CONTENDED: u8 = b'C';
 
