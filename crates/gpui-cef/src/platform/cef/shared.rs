@@ -272,6 +272,9 @@ pub(crate) struct Shared {
     native_frame_dirty: Cell<bool>,
     native_hidden: Cell<Option<bool>>,
     native_keyboard: Cell<Option<bool>>,
+    native_wake: Cell<bool>,
+    pending_unfreeze: Cell<bool>,
+    was_occluded: Cell<bool>,
     native_queued_at: Cell<Option<std::time::Instant>>,
     /// Windowed mode: the gpui view of the window the page was last laid out
     /// in, while that is not the window its view is in yet.
@@ -423,6 +426,65 @@ impl Shared {
             self.transition_unfreeze(apply_active);
         }
     }
+
+    /// Updates `hidden` for a windowed view and queues the native hide/show.
+    ///
+    /// When showing a frozen windowed page (`hidden == false && is_frozen()`),
+    /// `frozen` is cleared immediately and `pending_unfreeze` is set so
+    /// `apply_native()` sends `Page.setWebLifecycleState("active")` only after
+    /// `[NSView setHidden:NO]`. Hiding clears any stale `pending_unfreeze`.
+    pub(crate) fn queue_windowed_hidden(&self, hidden: bool) {
+        self.set_hidden(hidden);
+        if hidden {
+            self.pending_unfreeze.set(false);
+        } else if self.is_frozen() {
+            self.set_frozen(false);
+            self.pending_unfreeze.set(true);
+        }
+        self.request_native_hidden(hidden);
+    }
+
+    pub(crate) fn take_pending_unfreeze(&self) -> bool {
+        self.pending_unfreeze.replace(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_unfreeze(&self) -> bool {
+        self.pending_unfreeze.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_wake_pending(&self) -> bool {
+        self.native_wake.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_hidden_pending(&self) -> Option<bool> {
+        self.native_hidden.get()
+    }
+
+    /// Records the current `NSWindow` occlusion visibility and returns `true`
+    /// when transitioning from occluded to visible.
+    pub(crate) fn record_occlusion_transition(&self, visible: bool) -> bool {
+        let was_occluded = self.was_occluded.replace(!visible);
+        was_occluded && visible
+    }
+
+    /// Detects occlusion-to-visible transitions on the hosting `NSWindow` and
+    /// queues a native wake immediately when returning from Stage Manager.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_occlusion_recovery(&self) {
+        let Some(view) = self.native_view.get() else {
+            return;
+        };
+        let visible = view.window_is_visible();
+        if self.record_occlusion_transition(visible) && !self.is_hidden() {
+            self.request_native_wake();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn check_occlusion_recovery(&self) {}
 
     pub(crate) fn set_adblock_enabled(&self, enabled: bool) {
         self.adblock.set_enabled(enabled);
@@ -993,6 +1055,15 @@ impl Shared {
         super::pump::schedule(0.);
     }
 
+    pub(crate) fn request_native_wake(&self) {
+        if self.native_queued_at.get().is_none() {
+            self.native_queued_at.set(Some(std::time::Instant::now()));
+        }
+        self.native_wake.set(true);
+        self.native_dirty.set(true);
+        super::pump::schedule(0.);
+    }
+
     /// Windowed: moves the page into the window whose gpui view is `parent`
     /// on the pump's next pass.
     pub(crate) fn request_native_parent(&self, parent: *mut std::ffi::c_void) {
@@ -1071,6 +1142,13 @@ impl Shared {
         let hidden_val = self.native_hidden.take();
         if let Some(hidden) = hidden_val {
             view.set_hidden(hidden);
+            if hidden {
+                self.pending_unfreeze.set(false);
+            } else if !self.is_hidden() && self.take_pending_unfreeze() {
+                if let Some(host) = self.host() {
+                    send_web_lifecycle_state(&host, "active");
+                }
+            }
         }
         if self
             .veil
@@ -1079,6 +1157,17 @@ impl Shared {
         {
             self.veil.set(None);
             view.set_veiled(false);
+        }
+        let wake_val = self.native_wake.take();
+        if wake_val && !self.is_hidden() {
+            self.pending_unfreeze.set(false);
+            view.wake_after_occlusion();
+            if let Some(host) = self.host() {
+                use cef::ImplBrowserHost as _;
+                host.notify_screen_info_changed();
+                host.invalidate(cef::PaintElementType::VIEW);
+                send_web_lifecycle_state(&host, "active");
+            }
         }
         let keyboard_val = self.native_keyboard.take();
         if let Some(page) = keyboard_val {
@@ -1451,6 +1540,21 @@ impl Shared {
         self.note_activity();
         super::pump::schedule(0.);
     }
+}
+
+/// Sends `Page.setWebLifecycleState` to Chromium and returns whether CEF
+/// accepted the DevTools command (non-zero message id).
+pub(crate) fn send_web_lifecycle_state(host: &BrowserHost, state: &str) -> bool {
+    use cef::{ImplBrowserHost as _, ImplDictionaryValue as _};
+    let Some(mut params) = cef::dictionary_value_create() else {
+        return false;
+    };
+    params.set_string(Some(&"state".into()), Some(&state.into()));
+    host.execute_dev_tools_method(
+        0,
+        Some(&"Page.setWebLifecycleState".into()),
+        Some(&mut params),
+    ) != 0
 }
 
 #[cfg(test)]
@@ -1957,6 +2061,67 @@ mod tests {
         assert_eq!(active_calls, 1);
         assert!(shared.transition_freeze(|| true));
         assert!(shared.is_frozen());
+    }
+
+    #[test]
+    fn windowed_show_defers_unfreeze_until_after_native_unhide() {
+        let shared = Shared::new("about:blank".into());
+        shared.queue_windowed_hidden(true);
+        assert!(shared.is_hidden());
+        assert_eq!(shared.native_hidden_pending(), Some(true));
+        assert!(!shared.pending_unfreeze());
+
+        assert!(shared.transition_freeze(|| true));
+        assert!(shared.is_frozen());
+
+        shared.queue_windowed_hidden(false);
+        assert!(!shared.is_hidden());
+        assert!(!shared.is_frozen());
+        assert!(shared.pending_unfreeze());
+        assert_eq!(shared.native_hidden_pending(), Some(false));
+        assert!(shared.has_pending_native());
+
+        // Consuming pending_unfreeze happens once after [NSView setHidden:NO].
+        assert!(shared.take_pending_unfreeze());
+        assert!(!shared.take_pending_unfreeze());
+    }
+
+    #[test]
+    fn windowed_hide_cancels_pending_unfreeze() {
+        let shared = Shared::new("about:blank".into());
+        shared.queue_windowed_hidden(true);
+        assert!(shared.transition_freeze(|| true));
+
+        shared.queue_windowed_hidden(false);
+        assert!(shared.pending_unfreeze());
+
+        shared.queue_windowed_hidden(true);
+        assert!(shared.is_hidden());
+        assert!(!shared.pending_unfreeze());
+        assert_eq!(shared.native_hidden_pending(), Some(true));
+    }
+
+    #[test]
+    fn occlusion_transition_triggers_only_on_occluded_to_visible() {
+        let shared = Shared::new("about:blank".into());
+        // Initial visible state does not fire a recovery wake.
+        assert!(!shared.record_occlusion_transition(true));
+        // Becoming occluded does not fire a recovery wake.
+        assert!(!shared.record_occlusion_transition(false));
+        // Staying occluded does not fire a recovery wake.
+        assert!(!shared.record_occlusion_transition(false));
+        // Returning from occluded to visible triggers exactly once.
+        assert!(shared.record_occlusion_transition(true));
+        assert!(!shared.record_occlusion_transition(true));
+    }
+
+    #[test]
+    fn request_native_wake_marks_native_dirty() {
+        let shared = Shared::new("about:blank".into());
+        assert!(!shared.native_wake_pending());
+        shared.request_native_wake();
+        assert!(shared.native_wake_pending());
+        assert!(shared.has_pending_native());
     }
 
     #[test]

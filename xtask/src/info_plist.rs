@@ -154,6 +154,7 @@ fn entries(signed: bool, updates: Option<&UpdateConfig>) -> Vec<(String, Value)>
         "LSMinimumSystemVersion".into(),
         MINIMUM_SYSTEM_VERSION.into(),
     ));
+    entries.push(("NSAppSleepDisabled".into(), true.into()));
     if let Some(updates) = updates {
         entries.extend(updates.info_plist_entries());
     }
@@ -346,6 +347,16 @@ mod tests {
         assert!(!entries(false, None)
             .iter()
             .any(|(key, _)| key.starts_with("SU")));
+    }
+
+    #[test]
+    fn disables_app_nap_in_info_plist() {
+        let dir = crate::test_dir("info_plist_app_nap");
+        let path = dir.join("Contents/Info.plist");
+        write_plist(&path, IDENTIFIER);
+        apply(&dir, false, None).unwrap();
+        let plist = read(&path);
+        assert_eq!(plist["NSAppSleepDisabled"].as_boolean(), Some(true));
     }
 
     #[test]
