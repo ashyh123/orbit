@@ -12,7 +12,7 @@ use super::{
     plan::{self, *},
     *,
 };
-use crate::browser::profiles;
+use orbit_core::profiles;
 
 const SAMPLE: &str = r#"{
   "version": 1,

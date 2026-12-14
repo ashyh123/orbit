@@ -9,21 +9,49 @@
 //!
 //! Firefox / Zen store cookies unencrypted in `cookies.sqlite` (`moz_cookies`).
 //!
-//! All reads happen on a temporary [`super::history::DatabaseCopy`] so running
+//! All reads happen on a temporary `DatabaseCopy` so running
 //! source browsers are never blocked or modified. Decrypted values become
-//! [`gpui_cef::CookieSpec`]s that CEF hot-injects into the target profile's
-//! `CefCookieManager` (encrypted under Orbit's own storage key).
+//! [`ImportedCookie`]s that the browser shell maps into CEF's `CefCookieManager`
+//! (encrypted under Orbit's own storage key).
 
 use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use gpui_cef::{CookieSpec, SameSite};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use super::history::DatabaseCopy;
+
+/// A cookie read from another browser, ready to be mapped into CEF's cookie store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedCookie {
+    /// A URL the cookie belongs to, such as `https://github.com/`; the store
+    /// checks the cookie against it.
+    pub url: String,
+    pub name: String,
+    pub value: String,
+    /// The domain, with a leading dot for a domain cookie; empty for a
+    /// host-only cookie.
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    /// Seconds since the Unix epoch; `None` for a session cookie.
+    pub expires: Option<i64>,
+    pub same_site: SameSite,
+}
+
+/// A cookie's `SameSite` policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SameSite {
+    #[default]
+    Unspecified,
+    None,
+    Lax,
+    Strict,
+}
 
 /// Chromium counts microseconds since 1601-01-01; this is the gap to 1970-01-01 in seconds.
 const CHROMIUM_EPOCH_SECS: i64 = 11_644_473_600;
@@ -36,7 +64,7 @@ const CHROMIUM_DOMAIN_HASH_VERSION: i64 = 24;
 /// Result of reading and decrypting cookies from a single source profile.
 #[derive(Debug, Default)]
 pub struct CookieReadOutcome {
-    pub cookies: Vec<CookieSpec>,
+    pub cookies: Vec<ImportedCookie>,
     pub skipped: usize,
 }
 
@@ -139,7 +167,7 @@ struct RawCookie<'a> {
     same_site: SameSite,
 }
 
-fn build_cookie_spec(raw: RawCookie<'_>) -> Option<CookieSpec> {
+fn build_cookie_spec(raw: RawCookie<'_>) -> Option<ImportedCookie> {
     let RawCookie {
         host_key,
         name,
@@ -165,7 +193,7 @@ fn build_cookie_spec(raw: RawCookie<'_>) -> Option<CookieSpec> {
     }
     let scheme = if secure { "https" } else { "http" };
     let url = format!("{scheme}://{host_for_url}/");
-    // Per CookieSpec docs: leading dot for domain cookie, empty string for host-only cookie.
+    // Per ImportedCookie docs: leading dot for domain cookie, empty string for host-only cookie.
     let domain = if is_domain {
         host_key.to_string()
     } else {
@@ -176,7 +204,7 @@ fn build_cookie_spec(raw: RawCookie<'_>) -> Option<CookieSpec> {
     } else {
         path
     };
-    Some(CookieSpec {
+    Some(ImportedCookie {
         url,
         name,
         value,
@@ -219,7 +247,7 @@ fn read_cookie_db<R>(
     partition_col: &str,
     base_sql: &str,
     map_row: fn(&rusqlite::Row<'_>) -> rusqlite::Result<R>,
-    mut to_spec: impl FnMut(&Connection, R, i64) -> Option<CookieSpec>,
+    mut to_spec: impl FnMut(&Connection, R, i64) -> Option<ImportedCookie>,
 ) -> Result<CookieReadOutcome, String> {
     let Some(db_path) = db_path else {
         return Ok(CookieReadOutcome::default());

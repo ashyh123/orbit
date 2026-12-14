@@ -580,7 +580,11 @@ impl BrowserWindow {
                                                 batches.push((
                                                     target_profile,
                                                     src.label,
-                                                    outcome.cookies,
+                                                    outcome
+                                                        .cookies
+                                                        .into_iter()
+                                                        .map(to_cef_cookie)
+                                                        .collect(),
                                                 ));
                                             }
                                         }
@@ -653,7 +657,11 @@ impl BrowserWindow {
                                                     batches.push((
                                                         target_profile,
                                                         src.label,
-                                                        outcome.cookies,
+                                                        outcome
+                                                            .cookies
+                                                            .into_iter()
+                                                            .map(to_cef_cookie)
+                                                            .collect(),
                                                     ));
                                                 }
                                             }
@@ -1037,6 +1045,25 @@ impl BrowserWindow {
             reply["passwords"] = 0.into();
             Ok(reply)
         })
+    }
+}
+
+fn to_cef_cookie(cookie: cookies::ImportedCookie) -> gpui_cef::CookieSpec {
+    gpui_cef::CookieSpec {
+        url: cookie.url,
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        path: cookie.path,
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        expires: cookie.expires,
+        same_site: match cookie.same_site {
+            cookies::SameSite::Unspecified => gpui_cef::SameSite::Unspecified,
+            cookies::SameSite::None => gpui_cef::SameSite::None,
+            cookies::SameSite::Lax => gpui_cef::SameSite::Lax,
+            cookies::SameSite::Strict => gpui_cef::SameSite::Strict,
+        },
     }
 }
 

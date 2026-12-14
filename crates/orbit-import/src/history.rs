@@ -51,7 +51,7 @@ pub struct Outcome {
 }
 
 fn store_path() -> Option<PathBuf> {
-    Some(crate::prefs::profile_dir()?.join("Imported History.sqlite"))
+    Some(orbit_core::brand::profile_dir()?.join("Imported History.sqlite"))
 }
 
 fn open_store(path: &Path) -> rusqlite::Result<Connection> {
