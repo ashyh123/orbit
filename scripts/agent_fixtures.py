@@ -125,6 +125,9 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 "Orbit Editable",
                 """
                 <textarea id="draft-area"></textarea>
+                <select id="list" size="3"><option>One</option><option>Two</option></select>
+                <input id="slider" type="range" min="10" max="80" step="4">
+                <input id="color" type="color">
                 <div id="rich" contenteditable="true">draft</div>
                 <div id="shadow-host"></div>
                 <script>

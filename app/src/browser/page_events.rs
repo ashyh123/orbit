@@ -190,6 +190,12 @@ impl BrowserWindow {
             return;
         }
         match event {
+            WebviewEvent::Message(message) if message == "orbit-edited" => {
+                // A page can invalidate its own leave check, never approve one.
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.edit_epoch = tab.edit_epoch.wrapping_add(1);
+                }
+            }
             WebviewEvent::Message(message) => {
                 self.on_idle_answer(tab_id, message, cx);
                 self.on_leave_answer(tab_id, message, cx);

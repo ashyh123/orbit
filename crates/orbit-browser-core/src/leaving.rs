@@ -56,9 +56,6 @@ pub struct LeavingState<K> {
     stayed: bool,
     /// Counts the checks, so a timer left from one does not act on the next.
     round: u64,
-    /// Monotonic counter bumped by cancel/stop, so a Quit waiting on a `Subset`
-    /// check does not start stage 2 if cancelled during the handoff.
-    cancel_epoch: u64,
     /// Pages asked by a check that ended before they answered. Their
     /// agreement may still come, and must not close their tab.
     late: HashSet<u64>,
@@ -73,7 +70,6 @@ impl<K> Default for LeavingState<K> {
             tabs: HashMap::new(),
             stayed: false,
             round: 0,
-            cancel_epoch: 0,
             late: HashSet::new(),
         }
     }
@@ -92,14 +88,6 @@ impl<K: Copy + Eq + Hash> LeavingState<K> {
         self.round
     }
 
-    pub fn cancel_epoch(&self) -> u64 {
-        self.cancel_epoch
-    }
-
-    pub fn bump_cancel_epoch(&mut self) {
-        self.cancel_epoch += 1;
-    }
-
     pub fn start(&mut self, pages: impl IntoIterator<Item = (u64, K)>, scope: LeaveScope) {
         self.round += 1;
         self.active = true;
@@ -113,10 +101,8 @@ impl<K: Copy + Eq + Hash> LeavingState<K> {
             .collect();
     }
 
-    pub fn already_asked_with(&self, exclude: &HashSet<(u64, K)>) -> HashSet<(u64, K)> {
-        let mut already_asked = exclude.clone();
-        already_asked.extend(self.active_pages.iter().copied());
-        already_asked
+    pub fn active_pages(&self) -> &[(u64, K)] {
+        &self.active_pages
     }
 
     pub fn is_asked(&self, id: u64) -> bool {
@@ -357,7 +343,8 @@ mod tests {
         assert_eq!(leaving.active_pages, vec![tab_a]);
 
         let exclude = HashSet::from([tab_b]);
-        let already_asked = leaving.already_asked_with(&exclude);
+        let mut already_asked = exclude;
+        already_asked.extend(leaving.active_pages());
         assert!(already_asked.contains(&tab_a));
         assert!(already_asked.contains(&tab_b));
         // Same tab id with a different webview entity must still be checked.
@@ -373,7 +360,7 @@ mod tests {
         let tab_b = page(2);
         leaving.start([tab_a], LeaveScope::Subset);
         assert_eq!(leaving.scope(), LeaveScope::Subset);
-        let already_asked = leaving.already_asked_with(&HashSet::new());
+        let already_asked = HashSet::from_iter(leaving.active_pages().iter().copied());
         assert_eq!(already_asked, HashSet::from([tab_a]));
 
         assert!(leaving.probed(tab_a.0, true));

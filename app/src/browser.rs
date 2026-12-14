@@ -59,6 +59,7 @@ mod hub;
 mod idle;
 mod import;
 mod leaving;
+pub(crate) use leaving::LeaveChecks;
 mod links;
 mod little;
 mod meeting;
@@ -225,6 +226,8 @@ struct Tab {
     /// Where a pinned tab had got to when it went to sleep. `url` stays where
     /// it was pinned.
     resume_url: Option<String>,
+    /// Incremented on the first edit after a leave probe (or document load).
+    edit_epoch: u64,
     /// When the tab was last showing, in seconds since the epoch.
     last_used: u64,
     /// When the tab last stopped being shown (monotonic, so lid-close sleep
@@ -254,6 +257,7 @@ impl Tab {
             webview: None,
             favicon: None,
             resume_url: None,
+            edit_epoch: 0,
             last_used: crate::session::unix_now(),
             inactive_since: None,
             crashed: None,
@@ -1684,17 +1688,6 @@ impl BrowserWindow {
                 }
             })
     }
-}
-
-fn unapproved_page_keys<K: std::marker::Copy + Eq + std::hash::Hash>(
-    pages: &[(u64, K)],
-    approved: &HashSet<(u64, K)>,
-) -> Vec<(u64, K)> {
-    pages
-        .iter()
-        .copied()
-        .filter(|key| !approved.contains(key))
-        .collect()
 }
 
 fn webview_should_be_hidden(crashed: bool, spaces_overview: bool) -> bool {

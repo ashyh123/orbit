@@ -2424,10 +2424,11 @@ SPACE_COLD_TIMEOUT_S = 8 * 60.0
 
 def _has_work_expression() -> str:
     """The exact `HAS_WORK_IN_IT` question Sedna asks a page before sleeping it."""
-    src = (ROOT / "app" / "src" / "browser" / "idle.rs").read_text(encoding="utf-8")
+    source = ROOT / "crates" / "orbit-browser-core" / "src" / "idle.rs"
+    src = source.read_text(encoding="utf-8")
     m = re.search(r'const HAS_WORK_IN_IT: &str = r#"(.*?)"#;', src, re.S)
     if m is None:
-        raise HarnessError("HAS_WORK_IN_IT not found in app/src/browser/idle.rs")
+        raise HarnessError(f"HAS_WORK_IN_IT not found in {source}")
     return m.group(1)
 
 
@@ -2500,7 +2501,13 @@ def check_tab_sleep_policy(ctx: VerifyContext) -> None:
                 return txt == "true"
 
             cases = [
-                ("nothing typed or focused", "document.activeElement.blur()", False),
+                ("untouched list, range and color controls", "document.activeElement.blur()", False),
+                ("list first item", "document.getElementById('list').selectedIndex = 0", True),
+                ("list cleared", "document.getElementById('list').selectedIndex = -1", False),
+                ("range edited", "document.getElementById('slider').value = '22'", True),
+                ("range reset", "document.getElementById('slider').value = ''", False),
+                ("color edited", "document.getElementById('color').value = '#654321'", True),
+                ("color reset", "document.getElementById('color').value = ''", False),
                 ("caret in contenteditable", "document.getElementById('rich').focus()", True),
                 (
                     "caret in shadow-DOM contenteditable",
@@ -2518,6 +2525,18 @@ def check_tab_sleep_policy(ctx: VerifyContext) -> None:
             for label, setup, expected in cases:
                 if asks(setup) != expected:
                     raise CheckFailed(f"has-work for {label}: expected {expected}")
+            # Real input, then blur. A focus-only check or a synthetic event
+            # cannot distinguish an edited host from the fixture's initial text.
+            if asks("document.getElementById('draft-area').value = ''; document.activeElement.blur()"):
+                raise CheckFailed("pristine fields kept the page awake")
+            require_ok(
+                mcp.call_tool("type", {"tab": tab, "locator": "css:#rich", "text": "keep this draft"})[0],
+                "edit rich text",
+            )
+            if not asks("document.getElementById('draft-area').focus()"):
+                raise CheckFailed("blurred rich-text edit was not protected")
+            if asks("document.getElementById('rich').remove()"):
+                raise CheckFailed("detached editor still kept the page awake")
             _release_quietly(mcp, "tab-sleep-policy done")
 
 

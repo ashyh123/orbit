@@ -8,12 +8,12 @@
 //! would go quiet and its unread count would stop where it was.
 //!
 //! Sleeping loses what a page holds in memory, so a page is asked first. Sound
-//! it plays, text typed into its forms, a focused rich-text editor
+//! it plays, text typed into its forms, a focused or edited rich-text editor
 //! (`contenteditable`, `designMode`) and an `onbeforeunload` handler keep it
 //! awake, in its own document and in every same-origin frame inside it. Sound
 //! from frames of other sites counts too, through what `audio.js` reports for
 //! each frame; Web Audio and `addEventListener("beforeunload")` cannot be
-//! seen from here. No answer by the next look counts as nothing to lose.
+//! seen from here. An unanswered pressure probe enters backoff.
 //!
 //! Memory pressure asks the same way at `Warning`. Only `Critical` unloads
 //! without asking, as the system is about to start killing processes.

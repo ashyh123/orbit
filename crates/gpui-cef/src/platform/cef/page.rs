@@ -65,6 +65,7 @@ fn string(value: Option<&CefString>) -> String {
 /// How a queued request is answered.
 enum Answer {
     Dialog(JsdialogCallback),
+    ConfirmClose,
     Certificates {
         callback: SelectClientCertificateCallback,
         certificates: Vec<Option<X509Certificate>>,
@@ -293,6 +294,20 @@ impl PageState {
         id
     }
 
+    /// A browser-initiated confirmation uses the normal leave strip, but
+    /// there is no CEF dialog callback to resume.
+    pub(crate) fn confirm_close_after_edit(&self) {
+        self.queue(
+            PageRequest::Dialog {
+                id: self.next_id(),
+                kind: DialogKind::BeforeUnload { is_reload: false },
+                origin: self.shared.url(),
+                message: String::new(),
+            },
+            Answer::ConfirmClose,
+        );
+    }
+
     fn queue(&self, request: PageRequest, answer: Answer) {
         self.pending.borrow_mut().push(Pending { request, answer });
         self.shared.mark_dirty();
@@ -324,6 +339,11 @@ impl PageState {
         };
         // Outside the borrow: CEF may call straight back into this handler.
         match pending.answer {
+            Answer::ConfirmClose => {
+                if matches!(answer, PageAnswer::Accept { .. }) {
+                    self.shared.push_event(WebviewEvent::CloseRequested);
+                }
+            }
             Answer::Dialog(callback) => match answer {
                 PageAnswer::Accept { text } => callback.cont(1, Some(&text.as_str().into())),
                 _ => callback.cont(0, None),
@@ -808,7 +828,7 @@ wrap_request_handler! {
             log::warn!("a page's process ended: {status:?}");
             self.page.shared.set_broken(true);
             self.page.withdraw(|answer| {
-                matches!(answer, Answer::Unresponsive(_) | Answer::Dialog(_))
+                matches!(answer, Answer::Unresponsive(_) | Answer::Dialog(_) | Answer::ConfirmClose)
             });
             self.page
                 .shared

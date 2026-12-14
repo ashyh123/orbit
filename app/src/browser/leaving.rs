@@ -1,21 +1,74 @@
 //! Asking a window's pages before the window goes: on Quit and on closing the
 //! window, each page that may have something to say gets its `beforeunload`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use futures::channel::oneshot;
-use gpui::{App, Context, Window};
+use gpui::{App, Context, Entity, EntityId, Window};
 use gpui_cef::{PageAnswer, Webview};
 use orbit_browser_core::leaving::{
     LeaveScope, LeavingState, ANSWER_PREFIX, HAS_BEEN_USED, PROBE_TIMEOUT,
 };
 
-use super::{page_requests::is_leave_prompt, BrowserWindow};
+use super::{page_requests::is_leave_prompt, BrowserWindow, Tab};
+
+type PageVersion = (EntityId, u64);
+
+/// A check belongs to one close operation. Reuse answers only while the
+/// tab, live webview and edits all still match, even across other windows.
+#[derive(Default)]
+pub(crate) struct LeaveChecks {
+    asked: HashMap<(u64, EntityId), u64>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum LeaveAction {
+    Probe,
+    ConfirmEdit,
+}
+
+pub(super) struct LeavePage {
+    id: u64,
+    version: PageVersion,
+    page: Entity<Webview>,
+    action: LeaveAction,
+}
+
+impl LeaveChecks {
+    fn remember(&mut self, pages: &[(u64, PageVersion)]) {
+        for &(id, (entity, epoch)) in pages {
+            self.asked.insert((id, entity), epoch);
+        }
+    }
+
+    fn action(&self, id: u64, (entity, epoch): PageVersion) -> Option<LeaveAction> {
+        match self.asked.get(&(id, entity)) {
+            None => Some(LeaveAction::Probe),
+            Some(previous) if *previous != epoch => Some(LeaveAction::ConfirmEdit),
+            Some(_) => None,
+        }
+    }
+
+    pub(super) fn pending<'a>(&self, tabs: impl Iterator<Item = &'a Tab>) -> Vec<LeavePage> {
+        tabs.filter(|tab| tab.crashed.is_none())
+            .filter_map(|tab| {
+                let page = tab.webview.as_ref()?;
+                let version = (page.entity_id(), tab.edit_epoch);
+                Some(LeavePage {
+                    id: tab.id,
+                    version,
+                    action: self.action(tab.id, version)?,
+                    page: page.clone(),
+                })
+            })
+            .collect()
+    }
+}
 
 /// One window's pages being asked whether the window may go.
 #[derive(Default)]
 pub(super) struct Leaving {
-    state: LeavingState<gpui::EntityId>,
+    state: LeavingState<PageVersion>,
     /// Who is waiting for the answer: `true` when the window may go.
     waiters: Vec<oneshot::Sender<bool>>,
 }
@@ -33,22 +86,31 @@ pub(super) enum BatchLeave {
 impl BrowserWindow {
     fn start_leaving_for_pages(
         &mut self,
-        pages: Vec<(u64, gpui::Entity<Webview>)>,
+        pages: Vec<LeavePage>,
         scope: LeaveScope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let leaving = &mut self.page_ui.requests.leaving;
-        leaving.state.start(
-            pages.iter().map(|(id, page)| (*id, page.entity_id())),
-            scope,
-        );
+        leaving
+            .state
+            .start(pages.iter().map(|p| (p.id, p.version)), scope);
         let round = leaving.state.round();
         let question =
             gpui_cef::post_message_script(&format!("{ANSWER_PREFIX:?} + {HAS_BEEN_USED}"));
-        for (_, page) in &pages {
-            // Also wakes a frozen page, so it can answer what comes next.
-            page.read(cx).eval(&question);
+        for target in &pages {
+            let page = target.page.read(cx);
+            // A draft can also be in an embedded frame. Arm one notification
+            // per frame before probing so a later edit invalidates this pass.
+            page.eval_in_all_frames("window.dispatchEvent(new Event('orbit-watch-edits'))");
+            if target.action == LeaveAction::ConfirmEdit {
+                // CEF can acknowledge a second close without firing beforeunload
+                // again. Never apply that earlier consent to a newer edit.
+                leaving.state.probed(target.id, true);
+                page.confirm_close_after_edit();
+            } else {
+                page.eval(&question);
+            }
         }
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(PROBE_TIMEOUT).await;
@@ -69,103 +131,53 @@ impl BrowserWindow {
         .detach();
     }
 
-    /// Asks a specific subset of pages whether they may be removed in a batch.
-    /// Does not clobber or join an already-running check (returns `Busy`).
+    /// The caller rechecks its current targets after a positive reply. Waiters
+    /// on a subset inherit only the versions that subset actually checked.
+    fn wait_for_leave(&mut self, checks: &mut LeaveChecks) -> oneshot::Receiver<bool> {
+        let leaving = &mut self.page_ui.requests.leaving;
+        checks.remember(leaving.state.active_pages());
+        let (answer, waiting) = oneshot::channel();
+        leaving.waiters.push(answer);
+        waiting
+    }
+
     pub(super) fn ask_batch_pages_to_leave(
         &mut self,
-        pages: Vec<(u64, gpui::Entity<Webview>)>,
+        pages: Vec<LeavePage>,
+        checks: &mut LeaveChecks,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> BatchLeave {
-        if self.page_ui.requests.leaving.state.is_running() {
-            return BatchLeave::Busy;
-        }
         if pages.is_empty() {
             return BatchLeave::Immediate;
         }
+        if self.is_asking_pages_to_leave() {
+            return BatchLeave::Busy;
+        }
         self.start_leaving_for_pages(pages, LeaveScope::Subset, window, cx);
-        let (answer, waiting) = oneshot::channel();
-        self.page_ui.requests.leaving.waiters.push(answer);
-        BatchLeave::Wait(waiting)
+        BatchLeave::Wait(self.wait_for_leave(checks))
     }
 
-    fn window_leave_pages(
-        &self,
-        exclude: &HashSet<(u64, gpui::EntityId)>,
-    ) -> Vec<(u64, gpui::Entity<Webview>)> {
-        self.spaces
-            .iter()
-            .filter(|space| !space.is_agent_controlled())
-            .flat_map(|space| space.favorites.iter().chain(&space.tabs))
-            .filter(|tab| tab.crashed.is_none())
-            .filter_map(|tab| {
-                let webview = tab.webview.clone()?;
-                let key = (tab.id, webview.entity_id());
-                (!exclude.contains(&key)).then_some((tab.id, webview))
-            })
-            .collect()
-    }
-
-    /// Asks this window's pages whether it may go, for Quit or for closing
-    /// it. `None` when there is no page to ask; otherwise the answer comes,
-    /// `true` when the window may go.
+    /// None means the caller can close the window in this same update.
     pub(crate) fn ask_pages_to_leave(
         &mut self,
+        checks: &mut LeaveChecks,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<oneshot::Receiver<bool>> {
-        self.ask_pages_to_leave_excluding(&HashSet::new(), window, cx)
-    }
-
-    fn ask_pages_to_leave_excluding(
-        &mut self,
-        exclude: &HashSet<(u64, gpui::EntityId)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<oneshot::Receiver<bool>> {
-        if !self.page_ui.requests.leaving.state.is_running() {
-            let pages = self.window_leave_pages(exclude);
+        if !self.is_asking_pages_to_leave() {
+            let tabs = self
+                .spaces
+                .iter()
+                .filter(|space| !space.is_agent_controlled())
+                .flat_map(|space| space.favorites.iter().chain(&space.tabs));
+            let pages = checks.pending(tabs);
             if pages.is_empty() {
                 return None;
             }
             self.start_leaving_for_pages(pages, LeaveScope::Window, window, cx);
-            let (answer, waiting) = oneshot::channel();
-            self.page_ui.requests.leaving.waiters.push(answer);
-            return Some(waiting);
         }
-
-        if self.page_ui.requests.leaving.state.scope() == LeaveScope::Window {
-            let (answer, waiting) = oneshot::channel();
-            self.page_ui.requests.leaving.waiters.push(answer);
-            return Some(waiting);
-        }
-
-        let leaving = &mut self.page_ui.requests.leaving;
-        let already_asked = leaving.state.already_asked_with(exclude);
-        let cancel_epoch = leaving.state.cancel_epoch();
-        let (sub_tx, sub_rx) = oneshot::channel();
-        leaving.waiters.push(sub_tx);
-        let (quit_tx, quit_rx) = oneshot::channel();
-        cx.spawn_in(window, async move |this, cx| {
-            if sub_rx.await != Ok(true) {
-                quit_tx.send(false).ok();
-                return;
-            }
-            let next = this.update_in(cx, |this, window, cx| {
-                if this.page_ui.requests.leaving.state.cancel_epoch() != cancel_epoch {
-                    return None;
-                }
-                Some(this.ask_pages_to_leave_excluding(&already_asked, window, cx))
-            });
-            let may_go = match next {
-                Ok(Some(Some(next_rx))) => next_rx.await == Ok(true),
-                Ok(Some(None)) => true,
-                Ok(None) | Err(_) => false,
-            };
-            quit_tx.send(may_go).ok();
-        })
-        .detach();
-        Some(quit_rx)
+        Some(self.wait_for_leave(checks))
     }
 
     /// Whether this window's pages are being asked whether it may go.
@@ -176,7 +188,6 @@ impl BrowserWindow {
     /// Stops asking, as if the user had stayed: another window's page kept
     /// Quit from going through.
     pub(crate) fn stop_asking_pages_to_leave(&mut self, cx: &mut Context<Self>) {
-        self.page_ui.requests.leaving.state.bump_cancel_epoch();
         self.page_ui.requests.leaving.state.give_up();
         self.settle_leaving(cx);
     }
@@ -293,5 +304,41 @@ impl BrowserWindow {
             waiter.send(outcome.may_go).ok();
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recheck_new_loaded_and_edited_pages_without_repeating_unchanged_prompts() {
+        let mut leaving = LeavingState::default();
+        let mut checks = LeaveChecks::default();
+        let a = (EntityId::from(100), 1);
+        let b = (EntityId::from(200), 0);
+        leaving.start([(1, a), (2, b)], LeaveScope::Subset);
+        assert!(!leaving.probed(2, false));
+        assert!(leaving.probed(1, true));
+        // Quit joins an in-progress batch after B's initial probe.
+        checks.remember(leaving.active_pages());
+        assert!(leaving.agreed(1));
+        assert!(leaving.finish().unwrap().may_go);
+        assert_eq!(checks.action(1, a), None);
+        assert_eq!(checks.action(2, b), None);
+        let edited = (b.0, 1);
+        assert_eq!(checks.action(2, edited), Some(LeaveAction::ConfirmEdit));
+        assert_eq!(
+            checks.action(2, (EntityId::from(201), 0)),
+            Some(LeaveAction::Probe)
+        );
+        assert_eq!(
+            checks.action(3, (EntityId::from(300), 0)),
+            Some(LeaveAction::Probe)
+        );
+
+        checks.remember(&[(2, edited)]);
+        assert_eq!(checks.action(2, edited), None);
+        assert_eq!(checks.action(2, (b.0, 2)), Some(LeaveAction::ConfirmEdit));
     }
 }
