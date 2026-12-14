@@ -16,6 +16,9 @@
 //! Refs name elements by their DOM node (`backendDOMNodeId`), which is what
 //! clicking one needs.
 
+pub mod dom;
+pub mod refs;
+
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Deserializer};
@@ -158,7 +161,7 @@ pub struct Ref {
     pub frame_offset: (f64, f64),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Options {
     /// Only what can be acted on. Otherwise headings, text and landmarks too.
     pub interactive: bool,
@@ -233,10 +236,8 @@ pub struct RendererIframe {
     pub x: f64,
     #[serde(deserialize_with = "null_as_default")]
     pub y: f64,
-    #[allow(dead_code)]
     #[serde(deserialize_with = "null_as_default")]
     pub w: f64,
-    #[allow(dead_code)]
     #[serde(deserialize_with = "null_as_default")]
     pub h: f64,
 }
@@ -247,7 +248,6 @@ pub struct RendererIframe {
 pub struct RendererExtract {
     #[serde(deserialize_with = "null_as_default")]
     pub ok: bool,
-    #[allow(dead_code)]
     #[serde(deserialize_with = "null_as_default")]
     pub gone: bool,
     pub error: Option<String>,

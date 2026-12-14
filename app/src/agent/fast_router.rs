@@ -473,7 +473,7 @@ impl FastRouter {
                 .ok()
                 .and_then(|p| p.cached_main_url());
             match crate::agent::policy::evaluate_tool_call(
-                &settings,
+                &settings.agent_policy(),
                 &request.method,
                 &request.params,
                 page_url.as_deref(),
@@ -679,6 +679,24 @@ fn sanitize_hot_path_result(
             }
         }
         _ => {}
+    }
+}
+
+impl crate::agent::server::FastDispatch for FastRouter {
+    fn try_cancel(&self, connection: u64, request: &Request) -> bool {
+        FastRouter::try_cancel(self, connection, request)
+    }
+
+    fn try_dispatch(&self, connection: u64, request: &Request) -> bool {
+        FastRouter::try_dispatch(self, connection, request)
+    }
+
+    fn begin_slow_request(&self, connection: u64) {
+        FastRouter::begin_slow_request(self, connection);
+    }
+
+    fn end_slow_request(&self, connection: u64) {
+        FastRouter::end_slow_request(self, connection);
     }
 }
 

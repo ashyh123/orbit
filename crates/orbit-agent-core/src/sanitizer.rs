@@ -10,8 +10,9 @@ use std::{
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::Value;
 
-use crate::settings::AgentSecurityMode;
+use crate::policy::AgentSecurityMode;
 
 const REDACTED_SECRET: &str = "[REDACTED_SECRET]";
 
@@ -277,6 +278,26 @@ pub fn sanitize_page_output(
         wrap_untrusted_page_data(&redacted, nonce)
     } else {
         redacted
+    }
+}
+
+/// Recursively sanitizes every string value inside a JSON payload according to `mode`.
+pub fn sanitize_json_strings(value: &mut Value, mode: AgentSecurityMode, nonce: &str) {
+    match value {
+        Value::String(s) => {
+            *s = sanitize_page_output(s, mode, nonce, false);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_json_strings(item, mode, nonce);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                sanitize_json_strings(v, mode, nonce);
+            }
+        }
+        _ => {}
     }
 }
 

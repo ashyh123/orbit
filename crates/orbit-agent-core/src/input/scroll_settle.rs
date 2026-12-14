@@ -2,12 +2,10 @@
 //!
 //! `Input.dispatchMouseEvent` with `mouseWheel` answers before the compositor
 //! has applied the scroll and synced it to the page's main thread, so a
-//! snapshot taken right after it still shows the old position. [`page`]
+//! snapshot taken right after it still shows the old position. The browser
 //! samples the scroll offsets of every scroller under the wheel (innermost
 //! first, the window last) before dispatching, then polls them;
 //! [`ScrollWatch`] decides from those samples when the scroll has settled.
-//!
-//! [`page`]: super::page
 
 use std::time::Duration;
 
@@ -182,6 +180,15 @@ impl ScrollWatch {
 
 fn same(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < EPSILON)
+}
+
+pub fn scroll_delta(direction: &str, amount: f64) -> (f64, f64) {
+    match direction {
+        "up" => (0., -amount),
+        "left" => (-amount, 0.),
+        "right" => (amount, 0.),
+        _ => (0., amount),
+    }
 }
 
 /// The reply for a wheel scroll of `subject` (an element's name, or `None`

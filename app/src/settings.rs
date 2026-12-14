@@ -43,36 +43,7 @@ const CUSTOM_ENGINE: &str = "custom";
 /// [`crate::prefs::write_versioned`] for a file from a newer one.
 const VERSION: u64 = 1;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentSecurityMode {
-    /// Confirms risky actions on sensitive sites and refuses blocked ones.
-    Balanced,
-    Strict,
-    /// The default: agents may do whatever the person can, as `AGENTS.md`
-    /// says. The person can choose a tighter mode in Settings.
-    #[default]
-    Unrestricted,
-}
-
-impl AgentSecurityMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Balanced => "balanced",
-            Self::Strict => "strict",
-            Self::Unrestricted => "unrestricted",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "balanced" => Some(Self::Balanced),
-            "strict" => Some(Self::Strict),
-            "unrestricted" => Some(Self::Unrestricted),
-            _ => None,
-        }
-    }
-}
+pub use orbit_agent_core::policy::{AgentSecurityMode, PolicyConfig};
 
 /// Where browser tabs live: vertical sidebar (default) or horizontal top strip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,6 +372,15 @@ fn domain_list_from(value: &Value) -> Option<Vec<String>> {
 }
 
 impl Settings {
+    /// Extracts the minimal agent policy configuration for `orbit_agent_core::policy`.
+    pub fn agent_policy(&self) -> PolicyConfig {
+        PolicyConfig {
+            mode: self.agent_security_mode,
+            allow_private_windows: self.agent_allow_private_windows,
+            blocked_domains: self.agent_blocked_domains.clone(),
+            confirm_domains: self.agent_confirm_domains.clone(),
+        }
+    }
     /// Settings from a parsed file. What is missing or unusable is its default.
     pub fn from_json(value: &Value) -> Self {
         let mut settings = Self::default();
