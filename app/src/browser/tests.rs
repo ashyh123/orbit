@@ -671,28 +671,6 @@ fn delete_space_confirm_detail_covers_tabs_and_favorites() {
 }
 
 #[test]
-fn unapproved_page_keys_filters_only_already_approved_pairs() {
-    let mut approved = HashSet::new();
-    approved.insert((1, 100));
-    approved.insert((2, 200));
-
-    // All approved -> empty.
-    assert!(unapproved_page_keys(&[(1, 100), (2, 200)], &approved).is_empty());
-
-    // Newly moved tab (regular/pinned/favorite) is included.
-    assert_eq!(
-        unapproved_page_keys(&[(1, 100), (2, 200), (3, 300)], &approved),
-        vec![(3, 300)]
-    );
-
-    // Replaced webview entity on same tab_id is re-asked.
-    assert_eq!(
-        unapproved_page_keys(&[(1, 100), (2, 201), (3, 300)], &approved),
-        vec![(2, 201), (3, 300)]
-    );
-}
-
-#[test]
 fn resolve_clear_unpinned_focus_restores_origin_or_falls_back() {
     // Prompt-activated A is removed; focus returns to original active B.
     assert_eq!(resolve_clear_unpinned_focus(Some(2), &[1, 2, 3]), Some(2));

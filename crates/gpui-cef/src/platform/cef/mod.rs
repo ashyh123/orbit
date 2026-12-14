@@ -1630,6 +1630,12 @@ impl Webview {
         }
     }
 
+    /// Ask for fresh consent to discard edits made during a pending close.
+    /// Accepted requests emit the same close event as a native page dialog.
+    pub fn confirm_close_after_edit(&self) {
+        self.page.confirm_close_after_edit();
+    }
+
     /// Takes the page out of fullscreen, as Esc does.
     pub fn exit_fullscreen(&self) {
         if let Some(host) = self.host() {

@@ -114,12 +114,21 @@ fn ask_before_closing_the_last(window: &mut gpui::Window, cx: &mut App) -> bool 
 /// so `beforeunload` gets its say as when one tab closes, and closes once
 /// they agree; then the last window asks about downloads as before.
 fn ask_before_closing(window: &mut gpui::Window, cx: &mut App) -> bool {
+    check_window_close(window, cx, browser::LeaveChecks::default())
+}
+
+fn check_window_close(
+    window: &mut gpui::Window,
+    cx: &mut App,
+    mut checked: browser::LeaveChecks,
+) -> bool {
     let Some(Some(browser)) = window.root::<BrowserWindow>() else {
         return ask_before_closing_the_last(window, cx);
     };
     let check = browser.update(cx, |this, cx| {
         // Asked already: the first close goes through once they answer.
-        (!this.is_asking_pages_to_leave()).then(|| this.ask_pages_to_leave(window, cx))
+        (!this.is_asking_pages_to_leave())
+            .then(|| this.ask_pages_to_leave(&mut checked, window, cx))
     });
     let answer = match check {
         None => return false,
@@ -132,7 +141,7 @@ fn ask_before_closing(window: &mut gpui::Window, cx: &mut App) -> bool {
         if answer.await == Ok(true) {
             handle
                 .update(cx, |_, window, cx| {
-                    if ask_before_closing_the_last(window, cx) {
+                    if check_window_close(window, cx, checked) {
                         window.remove_window();
                     }
                 })
@@ -674,11 +683,19 @@ fn quit_unless_downloading(cx: &mut App) {
 /// can keep what is typed in a page from being lost. If the user stays on
 /// one, nothing quits, and the other windows stop asking.
 fn quit_once_pages_agree(cx: &mut App) {
+    check_quit(browser::LeaveChecks::default(), cx);
+}
+
+// Revisit every window together. An earlier window may have gained a new
+// page or an edit while a different window was still waiting for an answer.
+fn check_quit(mut checked: browser::LeaveChecks, cx: &mut App) {
     let checks: Vec<_> = browser_windows(cx)
         .into_iter()
         .filter_map(|handle| {
             handle
-                .update(cx, |this, window, cx| this.ask_pages_to_leave(window, cx))
+                .update(cx, |this, window, cx| {
+                    this.ask_pages_to_leave(&mut checked, window, cx)
+                })
                 .ok()
                 .flatten()
         })
@@ -689,7 +706,7 @@ fn quit_once_pages_agree(cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         if all_agree(checks).await {
-            cx.update(quit_now);
+            cx.update(|cx| check_quit(checked, cx));
         } else {
             cx.update(|cx| {
                 for handle in browser_windows(cx) {

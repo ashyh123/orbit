@@ -30,6 +30,8 @@ mod renderer {
         "\n",
         include_str!("page_scripts/notifications.js"),
         "\n",
+        include_str!("page_scripts/drafts.js"),
+        "\n",
         include_str!("page_scripts/audio.js"),
         "\n",
         include_str!("page_scripts/display_capture.js"),

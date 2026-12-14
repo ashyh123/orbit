@@ -31,10 +31,20 @@ pub const ANSWER_PREFIX: &str = "orbit-idle:";
 /// through every frame it can reach: a cross-origin one throws on `document`.
 pub const HAS_WORK_IN_IT: &str = r#"(() => {
   const playing = m => !m.paused && !m.ended && !m.muted && m.volume > 0;
-  const typed = f => f.type !== 'hidden'
-    && ((f.type === 'checkbox' || f.type === 'radio')
-      ? f.checked !== f.defaultChecked
-      : f.value !== f.defaultValue);
+  const typed = f => {
+    if (f.type === 'hidden') return false;
+    if (f.type === 'checkbox' || f.type === 'radio') return f.checked !== f.defaultChecked;
+    if (f.value === f.defaultValue) return false;
+    if (f.type !== 'range' && f.type !== 'color') return true;
+    // defaultValue reflects the raw attribute. Let Chromium compute the initial
+    // value (including midpoint, clamping, step rounding and color parsing).
+    const initial = f.ownerDocument.createElement('input');
+    for (const name of ['min', 'max', 'step', 'value', 'colorspace', 'alpha']) {
+      if (f.hasAttribute(name)) initial.setAttribute(name, f.getAttribute(name));
+    }
+    initial.type = f.type;
+    return f.value !== initial.value;
+  };
   const editing = d => {
     if (d.designMode === 'on') return true;
     let el = d.activeElement;
@@ -49,7 +59,9 @@ pub const HAS_WORK_IN_IT: &str = r#"(() => {
     for (let i = opts.length - 1; i >= 0; i--) {
       if (opts[i].defaultSelected) { def = i; break; }
     }
-    if (def === -1) {
+    // A single-select list box starts with no selection. Only a dropdown
+    // implicitly selects its first enabled option.
+    if (def === -1 && s.size <= 1) {
       def = opts.findIndex(o => !o.disabled
         && !(o.parentElement && o.parentElement.tagName === 'OPTGROUP' && o.parentElement.disabled));
     }
@@ -59,7 +71,9 @@ pub const HAS_WORK_IN_IT: &str = r#"(() => {
     if ([...root.querySelectorAll('audio, video')].some(playing)
       || Boolean(root.pictureInPictureElement)
       || [...root.querySelectorAll('textarea, input')].some(typed)
-      || [...root.querySelectorAll('select')].some(selectChanged)) return true;
+      || [...root.querySelectorAll('select')].some(selectChanged)
+      || [...root.querySelectorAll('[contenteditable]')].some(el =>
+        !el.dispatchEvent(new Event('orbit-check-draft', { cancelable: true })))) return true;
     if (shadowDepth >= 8) return false;
     for (const el of root.querySelectorAll('*')) {
       if (el.shadowRoot && rootBusy(el.shadowRoot, shadowDepth + 1)) return true;
@@ -1036,10 +1050,18 @@ const opt = (selected, defaultSelected = false, disabled = false, parentElement 
 }});
 const disabledGroup = {{ tagName: 'OPTGROUP', disabled: true }};
 const enabledGroup = {{ tagName: 'OPTGROUP', disabled: false }};
-const makeSelect = (options, selectedIndex, {{ multiple = false, disabled = false }} = {{}}) => ({{
-  options, selectedIndex, multiple, disabled,
+const makeSelect = (options, selectedIndex, {{ multiple = false, disabled = false, size = 0 }} = {{}}) => ({{
+  options, selectedIndex, multiple, disabled, size,
 }});
 
+// List boxes have no implicit selection, unlike a single-row dropdown.
+for (const [size, index, dirty] of [[3, -1, false], [3, 0, true], [3, 1, true], [1, 0, false]]) {{
+  const opts = [opt(index === 0), opt(index === 1)];
+  assert.equal(evalWithDoc(makeRoot({{ selects: [makeSelect(opts, index, {{ size }})] }})), dirty);
+}}
+assert.equal(evalWithDoc(makeRoot({{
+  selects: [makeSelect([opt(false), opt(true, true)], 1, {{ size: 3 }})],
+}})), false);
 assert.equal(evalWithDoc(makeRoot({{
   selects: [makeSelect([opt(false, true), opt(true, false)], 1, {{ disabled: true }})],
 }})), false);

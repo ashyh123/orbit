@@ -1119,36 +1119,58 @@ impl BrowserWindow {
 
     /// Closes the unpinned tabs of this space, all but the one showing.
     pub(super) fn clear_unpinned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let space = self.spaces[self.current].id;
-        let origin_active = self.active;
-        let mut candidate_ids = Vec::new();
-        let mut pages = Vec::new();
-        for tab in &self.spaces[self.current].tabs {
-            if tab.pinned || self.shows_tab(tab.id) {
-                continue;
-            }
-            candidate_ids.push(tab.id);
-            if tab.crashed.is_none() {
-                if let Some(webview) = tab.webview.clone() {
-                    pages.push((tab.id, webview));
-                }
-            }
+        let ids: HashSet<_> = self
+            .space()
+            .tabs
+            .iter()
+            .filter(|tab| !tab.pinned && !self.shows_tab(tab.id))
+            .map(|tab| tab.id)
+            .collect();
+        if !ids.is_empty() {
+            self.check_clear_unpinned(
+                self.space().id,
+                ids,
+                self.active,
+                LeaveChecks::default(),
+                window,
+                cx,
+            );
         }
-        if candidate_ids.is_empty() {
+    }
+
+    // Keep the original candidates and focus, but recheck their current pages.
+    // A tab loaded or edited while a prompt was up may now have a draft.
+    fn check_clear_unpinned(
+        &mut self,
+        space: u64,
+        ids: HashSet<u64>,
+        origin_active: Option<u64>,
+        mut checks: LeaveChecks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.spaces.iter().find(|s| s.id == space) else {
             return;
-        }
-        match self.ask_batch_pages_to_leave(pages, window, cx) {
+        };
+        let pages = checks.pending(
+            source
+                .tabs
+                .iter()
+                .filter(|tab| !tab.pinned && ids.contains(&tab.id)),
+        );
+        match self.ask_batch_pages_to_leave(pages, &mut checks, window, cx) {
             leaving::BatchLeave::Immediate => {
-                self.clear_unpinned_now(space, &candidate_ids, origin_active, window, cx);
+                self.clear_unpinned_now(space, &ids, origin_active, window, cx);
             }
             leaving::BatchLeave::Wait(rx) => {
                 cx.spawn_in(window, async move |this, cx| {
                     if rx.await == Ok(true) {
                         this.update_in(cx, |this, window, cx| {
-                            this.clear_unpinned_now(
+                            this.check_clear_unpinned(
                                 space,
-                                &candidate_ids,
+                                ids,
                                 origin_active,
+                                checks,
                                 window,
                                 cx,
                             );
@@ -1165,7 +1187,7 @@ impl BrowserWindow {
     pub(super) fn clear_unpinned_now(
         &mut self,
         space: u64,
-        candidate_ids: &[u64],
+        candidate_ids: &HashSet<u64>,
         origin_active: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,

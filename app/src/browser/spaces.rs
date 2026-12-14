@@ -592,27 +592,16 @@ impl BrowserWindow {
         cx.notify();
     }
 
-    /// Returns live (non-crashed) webviews for a space's favorites and tabs.
-    pub(super) fn space_live_pages(&self, index: usize) -> Vec<(u64, Entity<Webview>)> {
-        self.spaces[index]
-            .favorites
-            .iter()
-            .chain(&self.spaces[index].tabs)
-            .filter(|tab| tab.crashed.is_none())
-            .filter_map(|tab| Some((tab.id, tab.webview.clone()?)))
-            .collect()
-    }
-
     /// Deletes a space and its tabs, which can be reopened like any closed
     /// tab. Deleting the space showing moves to its neighbor first.
     pub(super) fn delete_space(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.delete_space_after_asking(id, HashSet::new(), window, cx);
+        self.delete_space_after_asking(id, LeaveChecks::default(), window, cx);
     }
 
-    pub(super) fn delete_space_after_asking(
+    fn delete_space_after_asking(
         &mut self,
         id: u64,
-        approved: HashSet<(u64, gpui::EntityId)>,
+        mut checks: LeaveChecks,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -626,26 +615,9 @@ impl BrowserWindow {
         if self.spaces.iter().filter(|s| s.should_persist()).count() <= 1 {
             return;
         }
-        let pages = self.space_live_pages(index);
-        let keys: Vec<(u64, gpui::EntityId)> = pages
-            .iter()
-            .map(|(tab_id, webview)| (*tab_id, webview.entity_id()))
-            .collect();
-        let needed: HashSet<(u64, gpui::EntityId)> =
-            unapproved_page_keys(&keys, &approved).into_iter().collect();
-        let unapproved: Vec<(u64, Entity<Webview>)> = pages
-            .into_iter()
-            .filter(|(tab_id, webview)| needed.contains(&(*tab_id, webview.entity_id())))
-            .collect();
-        if unapproved.is_empty() {
-            self.delete_space_now(id, window, cx);
-            return;
-        }
-        let mut next_approved = approved;
-        for (tab_id, webview) in &unapproved {
-            next_approved.insert((*tab_id, webview.entity_id()));
-        }
-        match self.ask_batch_pages_to_leave(unapproved, window, cx) {
+        let space = &self.spaces[index];
+        let pages = checks.pending(space.favorites.iter().chain(&space.tabs));
+        match self.ask_batch_pages_to_leave(pages, &mut checks, window, cx) {
             leaving::BatchLeave::Immediate => {
                 self.delete_space_now(id, window, cx);
             }
@@ -653,7 +625,7 @@ impl BrowserWindow {
                 cx.spawn_in(window, async move |this, cx| {
                     if rx.await == Ok(true) {
                         this.update_in(cx, |this, window, cx| {
-                            this.delete_space_after_asking(id, next_approved, window, cx);
+                            this.delete_space_after_asking(id, checks, window, cx);
                         })
                         .ok();
                     }
