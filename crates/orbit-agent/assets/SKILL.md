@@ -37,6 +37,7 @@ return info;
 ```
 
 - For large lists, check `await p.apis()`, parse HTML with `DOMParser` in `p.eval()`, or use `await p.fetchAll(urls)` (`{ results }` of strings). Filter in JS; returned JSON truncates past 32 KB.
+- Structure & deltas: `p.describe()` returns deterministic `{ url, title, headings, jsonLdTypes, forms, collections, alerts, dialogs, actions }`; `p.collections(opts?)` parses `{ tables, pagination, jsonLd }` (default `maxRows = 50`); `p.changes()` diffs against the previous state baseline (`alerts`, `errors`, `cleared_errors`, `enabled`, `disabled`, `appeared_buttons`, `appeared_options`, `dialogs_opened`/`dialogs_closed`, `active_tab`, `headings`, `url`); `p.click(t, { changes: true })` attaches the same delta inline (default `p.click(t)` adds zero extra evals).
 - For canvas, maps, spreadsheets, and rich editors, inspect `await p.screenshot()` and drive mouse/keyboard (`orbit.help("mouse")`). Verify a small edit before doing more.
 - `p.url` and `p.title` are properties. Use `await p.press("Escape")` for keys, and `p.waitForText()` / `p.waitForSelector()` for delayed state.
 

@@ -3375,6 +3375,146 @@ def check_agent_open_reuse(ctx: VerifyContext) -> None:
             _close_tab_quietly(ctx.mcp, tab)
 
 
+# ---------------------------------------------------------------------------
+# agent-page-structure: describe(), collections(), changes(), click({ changes })
+# ---------------------------------------------------------------------------
+
+
+def _validate_page_structure(out: dict[str, object]) -> None:
+    snap = str(out.get("snap") or "")
+    for needle in ("Confirm booking", "(disabled)", "SKU", "Next"):
+        if needle not in snap:
+            raise CheckFailed(f"first snapshot() missing {needle!r}: {snap!r}")
+    if "name@example.com" not in snap and "Email" not in snap:
+        raise CheckFailed(f"first snapshot() missing Email field hint: {snap!r}")
+
+    desc = out.get("desc")
+    if not isinstance(desc, dict):
+        raise CheckFailed(f"describe() did not return an object: {desc!r}")
+    for key in ("headings", "jsonLdTypes", "forms", "collections", "actions"):
+        if key not in desc:
+            raise CheckFailed(f"describe() missing key {key!r}: {desc!r}")
+    if "page" in desc:
+        raise CheckFailed(f"describe() must not guess a heuristic 'page' field: {desc!r}")
+    headings = [str(h) for h in (desc.get("headings") or [])] if isinstance(desc.get("headings"), list) else []
+    if not any("Studio Booking" in h for h in headings):
+        raise CheckFailed(f"describe().headings missing 'Studio Booking': {headings!r}")
+    ld_types = [str(t) for t in (desc.get("jsonLdTypes") or [])] if isinstance(desc.get("jsonLdTypes"), list) else []
+    if "ItemList" not in ld_types and "Product" not in ld_types:
+        raise CheckFailed(f"describe().jsonLdTypes missing ItemList/Product: {ld_types!r}")
+    actions = desc.get("actions") if isinstance(desc.get("actions"), list) else []
+    confirm_action = next(
+        (a for a in actions if isinstance(a, dict) and "Confirm booking" in str(a.get("name") or "")),
+        None,
+    )
+    if confirm_action is None or confirm_action.get("enabled") is not False:
+        raise CheckFailed(f"describe().actions expected disabled 'Confirm booking': {actions!r}")
+
+    cols = out.get("cols")
+    if not isinstance(cols, dict):
+        raise CheckFailed(f"collections() did not return an object: {cols!r}")
+    tables = cols.get("tables") if isinstance(cols.get("tables"), list) else []
+    if not tables or not isinstance(tables[0], dict):
+        raise CheckFailed(f"collections().tables is empty: {cols!r}")
+    first_table = tables[0]
+    if first_table.get("headers") != ["SKU", "Name", "Stock"]:
+        raise CheckFailed(f"collections().tables[0].headers unexpected: {first_table!r}")
+    rows = first_table.get("rows")
+    if not isinstance(rows, list) or len(rows) != 3:
+        raise CheckFailed(f"collections().tables[0].rows expected 3 rows: {first_table!r}")
+    pagination = cols.get("pagination")
+    if not isinstance(pagination, dict):
+        raise CheckFailed(f"collections().pagination missing: {cols!r}")
+    if pagination.get("nextText") != "Next" or "/agent-structure?page=2" not in str(pagination.get("nextHref") or ""):
+        raise CheckFailed(f"collections().pagination unexpected: {pagination!r}")
+    json_ld = cols.get("jsonLd")
+    if not isinstance(json_ld, list) or not json_ld:
+        raise CheckFailed(f"collections().jsonLd is empty: {cols!r}")
+
+    load_changes = out.get("loadChanges")
+    if not isinstance(load_changes, dict) or not load_changes.get("changed"):
+        raise CheckFailed(f"click('Load slots', {{ changes: true }}) missing changed delta: {load_changes!r}")
+    appeared = [str(b) for b in (load_changes.get("appeared_buttons") or [])] if isinstance(load_changes.get("appeared_buttons"), list) else []
+    for slot in ("09:00", "14:00"):
+        if not any(slot in b for b in appeared):
+            raise CheckFailed(f"loadChanges.appeared_buttons missing {slot!r}: {load_changes!r}")
+    load_alerts = load_changes.get("alerts")
+    if not isinstance(load_alerts, list) or not load_alerts:
+        raise CheckFailed(f"loadChanges.alerts is empty: {load_changes!r}")
+
+    slot_changes = out.get("slotChanges")
+    if not isinstance(slot_changes, dict) or not slot_changes.get("changed"):
+        raise CheckFailed(f"p.changes() after clicking slot missing changed delta: {slot_changes!r}")
+    enabled = [str(b) for b in (slot_changes.get("enabled") or [])] if isinstance(slot_changes.get("enabled"), list) else []
+    if not any("Confirm booking" in b for b in enabled):
+        raise CheckFailed(f"slotChanges.enabled missing 'Confirm booking': {slot_changes!r}")
+
+    invalid_changes = out.get("invalidChanges")
+    if not isinstance(invalid_changes, dict) or not invalid_changes.get("changed"):
+        raise CheckFailed(f"p.changes() after invalid submit missing changed delta: {invalid_changes!r}")
+    errors = invalid_changes.get("errors")
+    if not isinstance(errors, list) or not errors:
+        raise CheckFailed(f"invalidChanges.errors is empty: {invalid_changes!r}")
+
+    fixed_changes = out.get("fixedChanges")
+    if not isinstance(fixed_changes, dict) or not fixed_changes.get("changed"):
+        raise CheckFailed(f"p.changes() after valid submit missing changed delta: {fixed_changes!r}")
+    cleared = fixed_changes.get("cleared_errors")
+    if not isinstance(cleared, list) or not cleared:
+        raise CheckFailed(f"fixedChanges.cleared_errors is empty: {fixed_changes!r}")
+    fixed_alerts = [str(a) for a in (fixed_changes.get("alerts") or [])] if isinstance(fixed_changes.get("alerts"), list) else []
+    if not any("confirmed" in a.lower() for a in fixed_alerts):
+        raise CheckFailed(f"fixedChanges.alerts missing confirmation message: {fixed_changes!r}")
+
+
+def check_agent_page_structure(ctx: VerifyContext) -> None:
+    url = ctx.srv.url("/agent-structure")
+    code = f"""
+const p = await orbit.open({json.dumps(url)}, {{ new_tab: true }});
+try {{
+  const snap = await p.snapshot({{ scope: "full" }});
+  const desc = await p.describe();
+  const cols = await p.collections();
+  const loadRes = await p.click('button "Load slots"', {{ changes: true }});
+  await p.click('button "09:00"');
+  const slotChanges = await p.changes();
+  await p.fill("Email", "ada@example.com");
+  await p.fill("Phone", "123");
+  await p.click('button "Confirm booking"');
+  const invalidChanges = await p.changes();
+  await p.fill("Phone", "+15551234567");
+  await p.click('button "Confirm booking"');
+  const fixedChanges = await p.changes();
+  return {{
+    snap,
+    desc,
+    cols,
+    loadChanges: loadRes && loadRes.changes,
+    slotChanges,
+    invalidChanges,
+    fixedChanges,
+  }};
+}} finally {{
+  await p.close().catch(() => null);
+}}
+"""
+    res = subprocess.run(
+        [str(ctx.cli_bin), "run", "--json", "-e", code],
+        env=ctx.cli_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise CheckFailed(f"`sedna run` agent-page-structure failed: {res.stderr.strip() or res.stdout.strip()}")
+    payload = json.loads(res.stdout)
+    out = payload.get("value", payload)
+    if not isinstance(out, dict):
+        raise CheckFailed(f"agent-page-structure returned non-object payload: {out!r}")
+    _validate_page_structure(out)
+
+
 CHECKS: list[tuple[str, VerifyCheckFn]] = [
     ("tools-and-core", check_tools_and_core),
     ("osr-screenshot", check_osr_screenshot),
@@ -3391,6 +3531,7 @@ CHECKS: list[tuple[str, VerifyCheckFn]] = [
     ("agent-form-fill", check_agent_form_fill),
     ("agent-playwright-aliases", check_agent_playwright_aliases),
     ("agent-page-reading", check_agent_page_reading),
+    ("agent-page-structure", check_agent_page_structure),
     ("agent-open-reuse", check_agent_open_reuse),
     ("tab-freeze-usability", check_tab_freeze_usability),
 ]

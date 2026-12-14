@@ -196,10 +196,11 @@ class SymbolizeCrashScriptTests(unittest.TestCase):
 
 
 class VerifyHarnessTests(unittest.TestCase):
-    def test_all_17_checks_registered_and_budget_realistic(self) -> None:
-        self.assertEqual(len(verify.CHECKS), 17)
+    def test_all_18_checks_registered_and_budget_realistic(self) -> None:
+        self.assertEqual(len(verify.CHECKS), 18)
         check_names = [name for name, _ in verify.CHECKS]
         self.assertIn("tab-freeze-usability", check_names)
+        self.assertIn("agent-page-structure", check_names)
         self.assertEqual(len(verify.LEAK_CHECKS), 1)
         self.assertEqual(len(verify.SLEEP_CHECKS), 2)
         sleep_names = [name for name, _ in verify.SLEEP_CHECKS]
@@ -374,6 +375,105 @@ class VerifyHarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(harness_client.CheckFailed, "IFRAME_INITIAL"):
             verify._validate_iframe_reading(
                 {**good, "iframeText": good["iframeText"] + "\n\nIFRAME_INITIAL"}
+            )
+
+    def test_agent_structure_fixture_route(self) -> None:
+        with agent_fixtures.FixtureServer() as srv:
+            with urllib.request.urlopen(srv.url("/agent-structure"), timeout=5.0) as resp:
+                self.assertEqual(resp.status, 200)
+                body = resp.read().decode("utf-8")
+        for token in (
+            'type="application/ld+json"',
+            '"ItemList"',
+            '"Product"',
+            'placeholder="name@example.com"',
+            "Load slots",
+            "Confirm booking",
+            "<th>SKU</th><th>Name</th><th>Stock</th>",
+            'aria-label="Pagination"',
+            'aria-current="page"',
+            'rel="next"',
+            'href="/agent-structure?page=2"',
+        ):
+            self.assertIn(token, body)
+
+    def test_validate_page_structure(self) -> None:
+        good = {
+            "snap": (
+                '- textbox "Email" (required, e.g. "name@example.com")\n'
+                '- button "Confirm booking" (disabled)\n'
+                "Table: SKU | Name | Stock (3 rows)\n"
+                'Pagination: page 1, Next -> /agent-structure?page=2'
+            ),
+            "desc": {
+                "url": "http://127.0.0.1:1/agent-structure",
+                "title": "Orbit Agent Structure Fixture",
+                "headings": ["Studio Booking", "Inventory"],
+                "jsonLdTypes": ["ItemList", "Product"],
+                "forms": {"fields": ["Email", "Phone"], "missing": ["Email"], "invalid": [], "buttons": ["Load slots", "Confirm booking"]},
+                "collections": {"tables": [{"headers": ["SKU", "Name", "Stock"], "rowCount": 3}], "pagination": {"nextText": "Next"}},
+                "alerts": [],
+                "dialogs": [],
+                "actions": [{"name": "Load slots", "enabled": True}, {"name": "Confirm booking", "enabled": False}],
+            },
+            "cols": {
+                "tables": [
+                    {
+                        "heading": "Inventory",
+                        "selector": "#inventory-table",
+                        "headers": ["SKU", "Name", "Stock"],
+                        "totalRows": 3,
+                        "rows": [
+                            {"SKU": "KB-01", "Name": "Keyboard", "Stock": "12"},
+                            {"SKU": "MS-02", "Name": "Mouse", "Stock": "8"},
+                            {"SKU": "MN-03", "Name": "Monitor", "Stock": "4"},
+                        ],
+                    }
+                ],
+                "pagination": {"current": "1", "nextText": "Next", "nextHref": "/agent-structure?page=2"},
+                "jsonLd": [{"types": ["ItemList", "Product"], "count": 3}],
+            },
+            "loadChanges": {
+                "changed": True,
+                "appeared_buttons": ["09:00", "14:00"],
+                "alerts": ["2 slots loaded"],
+            },
+            "slotChanges": {
+                "changed": True,
+                "enabled": ["Confirm booking"],
+            },
+            "invalidChanges": {
+                "changed": True,
+                "errors": ["Phone: Phone must start with + and 10-15 digits"],
+            },
+            "fixedChanges": {
+                "changed": True,
+                "cleared_errors": ["Phone: Phone must start with + and 10-15 digits"],
+                "alerts": ["Booking confirmed for 09:00"],
+            },
+        }
+        verify._validate_page_structure(good)
+
+        # Missing collections
+        with self.assertRaisesRegex(harness_client.CheckFailed, "collections"):
+            verify._validate_page_structure({**good, "cols": {"tables": [], "pagination": {}, "jsonLd": []}})
+
+        # Heuristic 'page' field rejected
+        with self.assertRaisesRegex(harness_client.CheckFailed, "page"):
+            verify._validate_page_structure({**good, "desc": {**good["desc"], "page": "checkout"}})
+
+        # Missing loadChanges delta
+        with self.assertRaisesRegex(harness_client.CheckFailed, "loadChanges|changed delta"):
+            verify._validate_page_structure({**good, "loadChanges": {"changed": False}})
+
+        # Missing enabled submit flip
+        with self.assertRaisesRegex(harness_client.CheckFailed, "Confirm booking"):
+            verify._validate_page_structure({**good, "slotChanges": {"changed": True, "enabled": []}})
+
+        # Missing cleared_errors
+        with self.assertRaisesRegex(harness_client.CheckFailed, "cleared_errors"):
+            verify._validate_page_structure(
+                {**good, "fixedChanges": {"changed": True, "alerts": ["Booking confirmed for 09:00"]}}
             )
 
 

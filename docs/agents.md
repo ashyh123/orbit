@@ -316,6 +316,15 @@ CLI Import (`sedna import`)                                               └─
   answers with its message, the line (`transform.rs` keeps line numbers), and
   the calls that completed, all bounded in size. A returned value longer than
   `MAX_RETURN_BYTES` (32 KB of JSON) comes back cut, as a string, with a note.
+  Deterministic page-structure and delta helpers are built into the SDK:
+  `p.describe()` returns `{ url, title, headings, jsonLdTypes, forms, collections, alerts, dialogs, actions }`
+  (with no heuristic page-type guessing); `p.collections(opts?)` parses
+  `{ tables, pagination, jsonLd }` (default `maxRows = 50`); `p.changes()`
+  diffs the page against the previous baseline (`url`, `alerts`, `errors`,
+  `cleared_errors`, `enabled`, `disabled`, `appeared_buttons`,
+  `appeared_options`, `dialogs_opened`, `dialogs_closed`, `active_tab`,
+  `headings`); and `p.click(t, { changes: true })` attaches that delta to the
+  click result without adding extra evals to default `p.click(t)`.
 
 ### Runtime boundaries & capabilities (enforced in Sedna)
 
