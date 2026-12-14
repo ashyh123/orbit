@@ -4234,6 +4234,7 @@ dependencies = [
  "orbit-core",
  "orbit-extensions",
  "orbit-import",
+ "orbit-page",
  "raw-window-handle",
  "ring",
  "serde",
@@ -4299,6 +4300,17 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "orbit-page"
+version = "0.3.11"
+dependencies = [
+ "base64 0.22.1",
+ "gpui-cef",
+ "log",
+ "orbit-agent-core",
+ "serde_json",
 ]
 
 [[package]]

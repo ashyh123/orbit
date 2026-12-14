@@ -22,7 +22,7 @@ pub use orbit_agent_core::{api_index, policy, sanitizer, server, snapshot};
 pub mod audit;
 pub(crate) mod fast_router;
 mod native_tools;
-pub mod page;
+pub use orbit_page as page;
 pub mod pinned_context;
 pub mod tools;
 

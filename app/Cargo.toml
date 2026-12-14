@@ -23,6 +23,7 @@ orbit-browser-core = { path = "../crates/orbit-browser-core" }
 orbit-core = { path = "../crates/orbit-core" }
 orbit-extensions = { path = "../crates/orbit-extensions" }
 orbit-import = { path = "../crates/orbit-import" }
+orbit-page = { path = "../crates/orbit-page" }
 gpui.workspace = true
 log.workspace = true
 env_logger = "0.11"
