@@ -4217,6 +4217,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
  "orbit-agent",
+ "orbit-core",
  "rand 0.8.8",
  "raw-window-handle",
  "ring",
@@ -4227,6 +4228,17 @@ dependencies = [
  "sha2",
  "unicode-segmentation",
  "ureq 2.12.1",
+]
+
+[[package]]
+name = "orbit-core"
+version = "0.3.11"
+dependencies = [
+ "libc",
+ "log",
+ "orbit-agent",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

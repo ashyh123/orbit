@@ -71,7 +71,7 @@ thread_local! {
 }
 
 fn path() -> Option<PathBuf> {
-    Some(crate::prefs::profile_dir()?.join("archive.json"))
+    Some(crate::brand::profile_dir()?.join("archive.json"))
 }
 
 fn with_entries<R>(f: impl FnOnce(&mut Vec<Archived>) -> R) -> R {
@@ -79,7 +79,7 @@ fn with_entries<R>(f: impl FnOnce(&mut Vec<Archived>) -> R) -> R {
         let mut entries = entries.borrow_mut();
         f(entries.get_or_insert_with(|| {
             path().map_or_else(Vec::new, |path| {
-                from_json(&crate::prefs::load_object(&path).into_map())
+                from_json(&crate::store::load_object(&path).into_map())
             })
         }))
     })
@@ -101,7 +101,7 @@ pub fn add(tabs: Vec<(String, String)>, now: u64) {
     with_entries(|entries| {
         *entries = merged(std::mem::take(entries), added);
         if let Some(path) = path() {
-            crate::prefs::save_object(&path, to_json(entries), "the archive");
+            crate::store::save_object(&path, to_json(entries), "the archive");
         }
     });
 }

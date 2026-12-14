@@ -40,7 +40,7 @@ fn system_reports_dir() -> Option<PathBuf> {
 }
 
 /// Year, month and day of a day count from the epoch.
-pub(crate) fn civil_date(days: i64) -> (i64, u32, u32) {
+pub fn civil_date(days: i64) -> (i64, u32, u32) {
     // Howard Hinnant's civil_from_days, which counts in 400-year eras from
     // a March 1st so that leap days fall at the end of the year.
     let z = days + 719_468;
@@ -126,7 +126,7 @@ fn write_log(dir: &Path, name: &str, report: &str) -> std::io::Result<()> {
 pub fn install() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let now = crate::session::unix_now();
+        let now = crate::time::unix_now();
         let thread = std::thread::current();
         let text = report(
             now,
@@ -222,7 +222,7 @@ pub struct Summary {
     pub kind: String,
     /// More of the exception, like `SIGSEGV`, or the panic's file and line.
     pub detail: String,
-    /// What kind of panic it was, from [`panic_cause`].
+    /// What kind of panic it was, from `panic_cause`.
     pub cause: Option<&'static str>,
     /// The crashed thread, innermost first: `image+0xoffset`, with a symbol
     /// where there is one.

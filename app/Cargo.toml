@@ -18,6 +18,7 @@ display-name = "Sedna"
 gpui-cef = { path = "../crates/gpui-cef" }
 # The agent socket's protocol and checks, shared with `orbit mcp`.
 orbit-agent = { path = "../crates/orbit-agent", default-features = false }
+orbit-core = { path = "../crates/orbit-core" }
 gpui.workspace = true
 log.workspace = true
 env_logger = "0.11"
