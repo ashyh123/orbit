@@ -18,7 +18,7 @@
 
 pub use orbit_agent_core::input::replies;
 pub use orbit_agent_core::input::scroll_settle;
-pub use orbit_agent_core::{api_index, policy, sanitizer, server, snapshot};
+pub use orbit_agent_core::{policy, sanitizer, server, snapshot};
 pub mod audit;
 pub(crate) mod fast_router;
 mod native_tools;
