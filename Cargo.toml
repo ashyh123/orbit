@@ -11,6 +11,7 @@ members = [
     "crates/orbit-extensions",
     "crates/orbit-helper",
     "crates/orbit-import",
+    "crates/orbit-page",
     "crates/ztracing-stub",
     "crates/ztracing-stub/macro",
     "app",

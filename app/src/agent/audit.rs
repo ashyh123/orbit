@@ -7,8 +7,7 @@ use orbit_agent::protocol::{self, Error};
 use serde_json::Value;
 
 pub use orbit_agent_core::audit::{
-    activity_seq, civil_from_days, clear_recent_activity, record_entry, write_prepared,
-    ActivityEntry, PreparedAudit,
+    activity_seq, clear_recent_activity, record_entry, write_prepared, ActivityEntry, PreparedAudit,
 };
 
 use super::Agents;

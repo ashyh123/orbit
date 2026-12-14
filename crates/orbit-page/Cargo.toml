@@ -1,0 +1,13 @@
+[package]
+name = "orbit-page"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+gpui-cef = { path = "../gpui-cef" }
+log.workspace = true
+orbit-agent-core = { path = "../orbit-agent-core" }
+serde_json = "1"
