@@ -1456,9 +1456,19 @@ impl Page {
             bridge,
             frame_id,
             "focus_clear",
-            &json!({ "node_id": node_id, "clear": clear }),
+            &json!({ "node_id": node_id, "clear": clear, "text": text }),
             Duration::from_secs(3),
         )?;
+        // The renderer set the value itself (a time or date input, or a field
+        // that did not take focus): typing now would go to another element.
+        let set_in_page = resp["set"].as_bool() == Some(true);
+        if !set_in_page && resp["focused"].as_bool() == Some(false) {
+            return Err(Trouble::Failed(
+                "That element did not take focus, so nothing was typed (it may be hidden or disabled; \
+                 open what holds it, or click it first)."
+                    .into(),
+            ));
+        }
         let at = match (resp["x"].as_f64(), resp["y"].as_f64()) {
             (Some(x), Some(y)) => Some((x + frame_offset.0, y + frame_offset.1)),
             _ => None,
@@ -1470,11 +1480,13 @@ impl Page {
             None
         };
 
-        self.call_on(
-            child_session.as_deref(),
-            "Input.insertText",
-            json!({ "text": text }),
-        )?;
+        if !set_in_page {
+            self.call_on(
+                child_session.as_deref(),
+                "Input.insertText",
+                json!({ "text": text }),
+            )?;
+        }
 
         let mut readback = None;
         if !submit {
@@ -1498,6 +1510,13 @@ impl Page {
         }
 
         let went = if submit {
+            if resp["focused"].as_bool() == Some(false) {
+                return Err(Trouble::Failed(
+                    "The text is in, but the field did not take focus, so Enter was not pressed to submit; \
+                     click the form's submit button."
+                        .into(),
+                ));
+            }
             self.press_in(child_session.as_deref(), "Enter", &[])?;
             self.settle_after_action(&before_loader, before_nav_seq, Duration::from_secs(10))
         } else {

@@ -3035,6 +3035,61 @@ try {{
     if page.get("marks") != 0:
         raise CheckFailed(f"fill left {page.get('marks')} data-orbit-fill marks in the page")
 
+    _check_form_widgets(ctx)
+
+
+def _check_form_widgets(ctx: VerifyContext) -> None:
+    """Custom controls in one fill, the field list a first snapshot gives, and a Save that asks to confirm."""
+    url = ctx.srv.url("/form-widgets")
+    code = f"""
+const p = await orbit.open({json.dumps(url)}, {{ new_tab: true }});
+try {{
+  const snap = await p.snapshot();
+  const again = await p.snapshot();
+  const answered = await p.fill({{ "Alerts": false, "Theme": "Dark", "City": "Lisbon" }}, {{ submit: "Save", dialog: "accept" }});
+  const left = await p.fill({{ "Theme": "Sepia" }}, {{ submit: "Save" }});
+  await p.dialog(true);
+  const after = await p.read();
+  const timed = await p.fill({{ "Limit": "60", "From": "22:00" }});
+  const fields = await p.evaluate(() => ({{ limit: document.getElementById("limit").value, from: document.getElementById("qfrom").value }}));
+  return {{ snap, again, answered, left, after, timed, fields }};
+}} finally {{
+  await p.close().catch(() => null);
+}}
+"""
+    out = json.loads(ctx.ok("script", {"code": code}, "page.fill on custom controls", metric="form_fill_widgets", timeout=60.0))
+    snap, again, answered, left, after = out["snap"], out["again"], out["answered"], out["left"], out["after"]
+
+    # 1. The first snapshot lists the fields as fill names them, once per page.
+    for line in ['"Alerts" switch: on', '"Theme" dropdown: "Light" (options: "Light", "Dark", "Sepia")', '"City" autocomplete', 'Buttons: "Save"']:
+        if line not in snap:
+            raise CheckFailed(f"first snapshot lacks {line!r} in its field list: {snap[-600:]!r}")
+    if "Form fields" in again:
+        raise CheckFailed("a second snapshot of the same page repeated the field list")
+
+    # 2. One fill sets the switch, the dropdown and the autocomplete, accepts
+    # the confirm and reports the status the save shows a moment later.
+    if answered.get("filled") != ["Alerts", "Theme", "City"] or answered.get("submitted") is not True:
+        raise CheckFailed(f"fill on custom controls: {answered!r}")
+    if (answered.get("dialog") or {}).get("accepted") is not True:
+        raise CheckFailed(f"confirm not accepted by fill's dialog option: {answered!r}")
+    want = 'Saved 1 {"alerts":false,"theme":"dark","city":"Lisbon"}'
+    if want not in (answered.get("status") or []):
+        raise CheckFailed(f"status after an accepted confirm {answered.get('status')!r}, want {want!r}")
+
+    # 3. Without the option the confirm is reported, not an error, and the
+    # read after p.dialog(true) waits for the save it let go on.
+    dlg = left.get("dialog") or {}
+    if dlg.get("answered") is not False or dlg.get("message") != "Save these settings?" or "p.dialog(true)" not in left.get("text", ""):
+        raise CheckFailed(f"open confirm not reported: {left!r}")
+    if 'Saved 2 {"alerts":false,"theme":"sepia","city":"Lisbon"}' not in after:
+        raise CheckFailed(f"read after accepting the confirm missed the save: {after[-300:]!r}")
+
+    # 4. A time field in a closed <details> gets its value, and the number
+    # field that had focus keeps its own.
+    if out["fields"] != {"limit": "60", "from": "22:00"} or out["timed"].get("filled") != ["Limit", "From"]:
+        raise CheckFailed(f"time field typed into another field: {out['fields']!r}, {out['timed']!r}")
+
 
 # ---------------------------------------------------------------------------
 # agent-playwright-aliases: the Playwright names models reach for work

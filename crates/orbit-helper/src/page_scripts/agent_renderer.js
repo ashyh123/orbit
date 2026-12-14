@@ -200,6 +200,8 @@
     URL: getDocURL, defaultView: getDocDefaultView,
   } = bindGetters(DocProto, ['title', 'body', 'documentElement', 'URL', 'defaultView']);
   const getLocationHref = LocationProto ? findGetter(LocationProto, 'href') : null;
+  const getDocActiveElement = findGetter(DocProto, 'activeElement');
+  const getSrActiveElement = ShadowRootProto ? findGetter(ShadowRootProto, 'activeElement') : null;
 
   const { innerHeight: getWinInnerHeight, scrollY: getWinScrollY } = bindGetters(win, ['innerHeight', 'scrollY']);
 
@@ -1697,7 +1699,42 @@
     };
   }
 
+  // Inputs whose value is a structured string (a time, a date, a colour):
+  // typed keys go to segments or a picker, so the value is set as a whole.
+  const VALUE_SET_INPUT_TYPES = new _Set(['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range']);
+
+  // Whether el holds focus in its own document or shadow root.
+  function holdsFocus(el) {
+    try {
+      const root = nodeGetRootNode ? call(nodeGetRootNode, el) : getOwnerDoc(el);
+      const isShadow = ShadowRootProto && root instanceof ShadowRoot;
+      const getter = isShadow ? getSrActiveElement : getDocActiveElement;
+      return Boolean(getter) && call(getter, root) === el;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Sets an input or textarea's value with the native setter and the events
+  // a user's edit fires, for when keys cannot be typed into it.
+  function setFieldValue(el, value) {
+    const isTextArea = getTag(el) === 'TEXTAREA';
+    const getVal = isTextArea ? getTextAreaValue : getInputValue;
+    const setVal = isTextArea ? setTextAreaValue : setInputValue;
+    if (!getVal || !setVal) return false;
+    const prev = call(getVal, el) || '';
+    call(setVal, el, value);
+    const tracker = el._valueTracker;
+    if (tracker && typeof tracker.setValue === 'function') tracker.setValue(prev);
+    call(etDispatchEvent, el, new (_InputEvent || _Event)('input', { bubbles: true, composed: true, inputType: 'insertReplacementText', data: value }));
+    call(etDispatchEvent, el, new _Event('change', { bubbles: true }));
+    return true;
+  }
+
   // --- Op 3: focus_clear ---
+  // With `text`, answers `set: true` when it put the text in itself: for a
+  // time or date input, or a field that did not take focus (in a closed
+  // <details>, say), where typed keys would land in whatever else has it.
   function opFocusClear(params) {
     const el = lookupNode(params.node_id);
     if (!el) return { ok: false, gone: true };
@@ -1780,7 +1817,21 @@
       }
     }
 
-    return { ok: true, x: x, y: y };
+    const focused = holdsFocus(el);
+    if (typeof params.text === 'string') {
+      const tag = getTag(el);
+      if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        const type = tag === 'INPUT' ? lower((getInputType ? call(getInputType, el) : '') || getAttr(el, 'type') || 'text') : '';
+        if (!focused || call(setHas, VALUE_SET_INPUT_TYPES, type)) {
+          const getVal = tag === 'TEXTAREA' ? getTextAreaValue : getInputValue;
+          const prev = params.clear || !getVal ? '' : call(getVal, el) || '';
+          try {
+            if (setFieldValue(el, prev + params.text)) return { ok: true, x: x, y: y, focused: focused, set: true };
+          } catch (_) {}
+        }
+      }
+    }
+    return { ok: true, x: x, y: y, focused: focused };
   }
 
   // --- Op 4: verify_value ---

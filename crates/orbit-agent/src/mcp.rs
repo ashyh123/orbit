@@ -47,9 +47,9 @@ Target 1-3 `script` calls per task:
 4. **Stop on the first clean result — never re-verify**: Once `p.fill(..., { submit })` succeeds or your script aggregated the complete dataset, release and answer immediately. Do NOT reload to verify persistence, do NOT probe guessed URLs/endpoints (`/accounts`, `/login`), do NOT resubmit, and do NOT dump HTML or re-run the same computation just to double-check.
 
 ## High-leverage patterns
-- **Forms (including multi-tab / multi-step / `<details>`)**: `const r = await p.fill({ \"Email\": \"ada@example.com\", \"Plan\": \"Pro\", \"Agree\": true }, { submit: \"Submit\" });` — opens hidden tabs/steps automatically and returns `{ ok, filled, not_filled?, errors?, submitted, status?, text }`. Note: `: [hidden]` on password inputs in snapshots only masks the secret value — they are normal fillable fields. 2-arg `p.fill(targetOrLabel, val)` also resolves labels and clears first (`p.type` appends). On a validation error, fix only that field with `p.fill({ \"Field\": val }, { submit: \"...\" })`.
+- **Forms (including multi-tab / multi-step / `<details>`)**: `const r = await p.fill({ \"Email\": \"ada@example.com\", \"Plan\": \"Pro\", \"Agree\": true }, { submit: \"Submit\" });` — sets switches, custom dropdowns and autocompletes too, opens hidden tabs/steps automatically and returns `{ ok, filled, not_filled?, errors?, submitted, status?, dialog?, text }`. A page's first `snapshot` ends with its form fields as `fill` names them, with current values and options: set them all in that one `fill` call. Note: `: [hidden]` on password inputs in snapshots only masks the secret value — they are normal fillable fields. 2-arg `p.fill(targetOrLabel, val)` also resolves labels and clears first (`p.type` appends). On a validation error, fix only that field with `p.fill({ \"Field\": val }, { submit: \"...\" })`.
 - **Dynamic widgets (switches, custom dropdowns, autocomplete comboboxes, calendars)**: Chain open/fill + pick in one script (`await p.click(dropdown); await p.click(\"Dark mode\");` or `await p.fill(combo, \"Tokyo\"); await p.click(\"Tokyo\");`, or call `await p.snapshot({ scope: \"full\" })` + `findRef(...)` inside the same script when new options/steps appear).
-- **Dialogs (`alert`/`confirm`/`prompt`)**: Arm `p.once(\"dialog\", d => d.accept());` right before the click that triggers it, or call `await p.dialog(true)` if one is already open.
+- **Dialogs (`alert`/`confirm`/`prompt`)**: Arm `p.once(\"dialog\", d => d.accept());` right before the click that triggers it, pass `{ submit: \"Book\", dialog: \"accept\" }` to `p.fill` when the submit asks to confirm, or call `await p.dialog(true)` if one is already open.
 - **Avoid error turns**: `p.url`/`p.title` are properties (not functions); `p.press(\"Escape\")` (no `p.key()`); `await orbit.tabs()` is async; no `sleep()`/`setTimeout()` after `open`, `click`, or `fill` (`read` auto-waits for `Loading…`/`Searching…`).
 
 ## Spaces, profiles, and the person
@@ -530,9 +530,10 @@ impl<W: Write + Send + 'static> Server<W> {
     #[cfg(feature = "script")]
     fn call_script(&self, arguments: &Value, cancel: Arc<AtomicBool>) -> Result<Value, Error> {
         let mut req = ScriptRequest::from_args(arguments)?;
-        if req.session.is_none() {
-            req.session = Some("__default__".to_string());
-        }
+        req.session = Some(
+            self.sessions
+                .connection_session(req.session.take(), "__default__"),
+        );
         req.cancel = Some(cancel);
         let client = self.orbit()?;
         let out = self.sessions.run(client, req)?;

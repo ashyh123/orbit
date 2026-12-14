@@ -497,6 +497,8 @@
       copy.querySelectorAll("input, select, textarea, option, script, style").forEach((n) => n.remove());
       return copy.textContent;
     };
+    // A button that opens a list of options: a custom dropdown.
+    const popup = (el) => !/^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName) && /^(listbox|true)$/i.test(el.getAttribute("aria-haspopup") || "");
     const names = (el) => {
       const out = [];
       const add = (t, weight) => { const n = norm(t); if (n) out.push([n, weight]); };
@@ -509,7 +511,7 @@
         if (lbl) add(textOf(lbl), 3);
       }
       const role = el.getAttribute && el.getAttribute("role");
-      if (role === "switch" || role === "checkbox" || role === "combobox") add(textOf(el), 2);
+      if (role === "switch" || role === "checkbox" || role === "combobox" || popup(el)) add(textOf(el), 2);
       add(el.getAttribute("placeholder"), 2);
       add(el.getAttribute("name"), 2);
       add(el.id, 1);
@@ -525,8 +527,9 @@
       return best;
     };
     const controls = Array.from(document.querySelectorAll(
-      "input, select, textarea, [contenteditable=''], [contenteditable='true'], [role=textbox], [role=combobox], [role=switch], [role=checkbox]"
-    )).filter((el) => !(el.tagName === "INPUT" && /^(hidden|submit|button|reset|image|file)$/i.test(el.type)));
+      "input, select, textarea, [contenteditable=''], [contenteditable='true'], [role=textbox], [role=combobox], [role=switch], [role=checkbox], [aria-haspopup]"
+    )).filter((el) => !(el.tagName === "INPUT" && /^(hidden|submit|button|reset|image|file)$/i.test(el.type)))
+      .filter((el) => !el.hasAttribute("aria-haspopup") || /^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName) || popup(el));
     const truthy = (v) => v === true || /^(true|yes|on|1|checked)$/i.test(String(v));
     let n = 0;
     const mark = (el) => {
@@ -584,7 +587,7 @@
         || (el.getAttribute("aria-controls") && document.getElementById(el.getAttribute("aria-controls"))?.getAttribute("role") === "listbox")
       )) {
         kind = "autocomplete";
-      } else if (el.getAttribute("role") === "combobox" && !/^(SELECT|INPUT|TEXTAREA)$/i.test(el.tagName)) {
+      } else if ((el.getAttribute("role") === "combobox" || popup(el)) && !/^(SELECT|INPUT|TEXTAREA)$/i.test(el.tagName)) {
         kind = "combobox";
       } else if (el.type === "radio") {
         const group = el.name ? controls.filter((c) => c.type === "radio" && c.name === el.name) : [el];
@@ -630,8 +633,141 @@
       }
       if (hit) submit = mark(hit);
     }
-    return { fields, missing, submit, submitReveal };
+    const messages = Array.from(document.querySelectorAll("[role=status], [role=alert], [aria-live]"))
+      .map((el) => el.isConnected && el.getClientRects().length ? el.innerText.trim() : "").join("\n");
+    return { fields, missing, submit, submitReveal, messages };
   }
+
+  // Runs in the page: the form fields as p.fill names them, with what each
+  // holds and offers, so one fill call can set them all. Null for a page
+  // with no form worth listing.
+  function _formInventory() {
+    const clean = (t) => String(t == null ? "" : t).replace(/\s+/g, " ").trim();
+    const visible = (el) => {
+      if (!el.isConnected || !el.getClientRects().length) return false;
+      const st = getComputedStyle(el);
+      return st.visibility !== "hidden" && st.display !== "none";
+    };
+    const textOf = (node) => {
+      if (!node) return "";
+      const copy = node.cloneNode(true);
+      copy.querySelectorAll("input, select, textarea, option, [role=option], [role=listbox], script, style").forEach((n) => n.remove());
+      return clean(copy.textContent);
+    };
+    const native = (el) => /^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName);
+    const popup = (el) => !native(el) && /^(listbox|true)$/i.test(el.getAttribute("aria-haspopup") || "");
+    const label = (el) => {
+      const own = el.getAttribute("aria-label");
+      if (own) return clean(own);
+      for (const l of el.labels || []) { const t = textOf(l); if (t) return t; }
+      const wrap = el.closest && el.closest("label");
+      if (wrap && !(el.labels && el.labels.length)) { const t = textOf(wrap); if (t) return t; }
+      const by = (el.getAttribute("aria-labelledby") || "").split(/\s+/).filter((id) => id && id !== el.id);
+      const t = by.map((id) => textOf(document.getElementById(id))).join(" ");
+      if (clean(t)) return clean(t);
+      if (el.type === "radio" || el.type === "checkbox") {
+        const fs = el.closest && el.closest("fieldset");
+        const lg = fs && fs.querySelector("legend");
+        if (lg) return textOf(lg);
+      }
+      return clean(el.getAttribute("placeholder") || el.getAttribute("name") || "");
+    };
+    const optionsOf = (el) => {
+      const ids = ["aria-controls", "aria-owns"].flatMap((a) => (el.getAttribute(a) || "").split(/\s+/).filter(Boolean));
+      let boxes = ids.map((id) => document.getElementById(id)).filter(Boolean);
+      if (!boxes.length && el.parentElement) boxes = Array.from(el.parentElement.querySelectorAll("[role=listbox]"));
+      return boxes.flatMap((b) => Array.from(b.querySelectorAll("[role=option]"))).map((o) => clean(o.textContent)).filter(Boolean);
+    };
+    // A field in a hidden tab, step or <details>: fill opens it, so it is
+    // listed with where it lives. One hidden for no such reason is left out.
+    const panelOf = (el) => {
+      for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+        if (visible(n)) return null;
+        const head = n.matches("details") ? n.querySelector(":scope > summary")
+          : n.querySelector(":scope > legend, :scope > h1, :scope > h2, :scope > h3, :scope > h4");
+        const name = clean((head && head.textContent) || n.getAttribute("aria-label") || "");
+        if (name && (n.matches("fieldset, details, section, [role=tabpanel], form > div") || Object.keys(n.dataset || {}).length)) return name;
+      }
+      return null;
+    };
+    const short = (list) => {
+      const uniq = Array.from(new Set(list));
+      return uniq.slice(0, 10).map((o) => JSON.stringify(o)).join(", ") + (uniq.length > 10 ? `, +${uniq.length - 10} more` : "");
+    };
+    const all = Array.from(document.querySelectorAll(
+      "input, select, textarea, [role=textbox], [role=combobox], [role=switch], [role=checkbox], [aria-haspopup]"
+    )).filter((el) => !el.disabled && el.closest("[aria-hidden=true], template") === null
+      && !(el.tagName === "INPUT" && /^(hidden|submit|button|reset|image|file)$/i.test(el.type))
+      && (!el.hasAttribute("aria-haspopup") || native(el) || popup(el)));
+    const where = new Map();
+    const shown = all.filter((el) => {
+      if (visible(el)) return true;
+      const panel = panelOf(el);
+      if (panel) where.set(el, panel);
+      return Boolean(panel);
+    });
+    const fields = [];
+    const radios = new Set();
+    let custom = 0;
+    for (const el of shown) {
+      const at = where.has(el) ? ` [in "${where.get(el)}", which fill opens]` : "";
+      const before = fields.length;
+      if (el.type === "radio") {
+        if (radios.has(el.name)) continue;
+        radios.add(el.name);
+        const group = shown.filter((r) => r.type === "radio" && r.name === el.name);
+        const on = group.find((r) => r.checked);
+        const opt = (r) => (r.labels && r.labels[0] ? textOf(r.labels[0]) : "") || r.value;
+        // fill finds a radio group by its name or an option's label.
+        const name = el.name || label(el);
+        if (!name) continue;
+        fields.push(`"${name}" radio: ${on ? JSON.stringify(opt(on)) : "none"} (options: ${short(group.map(opt))})${at}`);
+        continue;
+      }
+      const name = label(el);
+      if (!name) continue;
+      if (el.type === "password") {
+        fields.push(`"${name}" password: ${el.value ? "set" : "empty"}`);
+      } else if (el.tagName === "SELECT") {
+        const cur = el.selectedOptions[0];
+        fields.push(`"${name}" select: ${cur ? JSON.stringify(clean(cur.text)) : "none"} (options: ${short(Array.from(el.options).map((o) => clean(o.text)))})`);
+      } else if (el.type === "checkbox") {
+        fields.push(`"${name}" checkbox: ${el.checked ? "on" : "off"}`);
+      } else if (el.getAttribute("role") === "switch" || el.getAttribute("role") === "checkbox") {
+        custom++;
+        fields.push(`"${name}" ${el.getAttribute("role")}: ${el.getAttribute("aria-checked") === "true" ? "on" : "off"}`);
+      } else if (popup(el) || (el.getAttribute("role") === "combobox" && !native(el))) {
+        custom++;
+        const opts = optionsOf(el);
+        fields.push(`"${name}" dropdown: ${JSON.stringify(textOf(el).replace(/[▾▼⌄]/g, "").trim())}${opts.length ? ` (options: ${short(opts)})` : ""}`);
+      } else if (native(el) && (el.getAttribute("role") === "combobox" || el.hasAttribute("aria-autocomplete") || el.getAttribute("list"))) {
+        custom++;
+        fields.push(`"${name}" autocomplete: ${JSON.stringify(el.value)} (fill types it and picks the matching suggestion)`);
+      } else {
+        const kind = el.tagName === "TEXTAREA" ? "textarea" : (el.type || "text");
+        fields.push(`"${name}" ${kind}: ${el.value ? JSON.stringify(el.value) : "empty"}${el.required ? ", required" : ""}`);
+      }
+      if (at && fields.length > before) fields[fields.length - 1] += at;
+    }
+    if (!fields.length || (!custom && fields.length < 3)) return null;
+    const buttons = Array.from(document.querySelectorAll("button, input[type=submit], [role=button]"))
+      .filter((b) => (visible(b) || panelOf(b)) && !popup(b) && !b.disabled && b.getAttribute("role") !== "tab")
+      .map((b) => clean(b.getAttribute("aria-label") || b.textContent || b.value))
+      .filter((t) => t && t.length <= 40 && /save|submit|send|book|sign|register|continue|next|apply|update|create|confirm|place|pay|order|done|finish|join|subscribe|search/i.test(t));
+    return { fields, buttons: Array.from(new Set(buttons)).slice(0, 4) };
+  }
+
+  function _formInventoryText(inv) {
+    const example = inv.fields.slice(0, 2).map((f) => f.match(/^"([^"]*)"/)[1]).map((n) => `${JSON.stringify(n)}: …`).join(", ");
+    const submit = inv.buttons.length ? `, { submit: ${JSON.stringify(inv.buttons[0])} }` : "";
+    return `\n\nForm fields — set them all, then submit, with ONE call: await p.fill({ ${example} }${submit})\n`
+      + inv.fields.map((f) => `- ${f}`).join("\n")
+      + (inv.buttons.length ? `\nButtons: ${inv.buttons.map((b) => JSON.stringify(b)).join(", ")}` : "");
+  }
+
+  // Runs in the page: the text of its status and alert areas, as one string.
+  const _FORM_MESSAGES = "() => Array.from(document.querySelectorAll('[role=status], [role=alert], [aria-live]'))"
+    + ".map((el) => el.isConnected && el.getClientRects().length ? el.innerText.trim() : '').join('\\n')";
 
   // Runs in the page after a fill: what it shows as errors and status now.
   function _formFeedback(submitted) {
@@ -665,16 +801,16 @@
     if (!info || !handlers || !handlers.length) return;
     const h = handlers[0];
     if (h.once) handlers.shift();
-    let answered = false;
+    let answered = false, accepted = false;
     const dialog = {
       type: () => String(info.type || "dialog"),
       message: () => String(info.message || ""),
       defaultValue: () => String(info.default_prompt || info.defaultValue || ""),
-      accept: async (text) => { answered = true; return page.dialog(true, text); },
+      accept: async (text) => { answered = true; accepted = true; return page.dialog(true, text); },
       dismiss: async () => { answered = true; return page.dialog(false); },
     };
     await h.fn(dialog);
-    res.dialog = { type: dialog.type(), message: dialog.message(), answered };
+    res.dialog = { type: dialog.type(), message: dialog.message(), answered, accepted };
   }
 
   function _targetArg(key) {
@@ -861,6 +997,22 @@
     return { failed, errors };
   }
 
+  // A dialog the submit opened (a confirm before booking): answered as
+  // fill's { dialog: "accept" | "dismiss" } says, else by a page.on("dialog")
+  // handler, else left open and reported.
+  async function _answerSubmitDialog(page, info, choice) {
+    const type = String(info.type || "dialog"), message = String(info.message || "");
+    if (choice !== undefined && choice !== null && choice !== "") {
+      const accept = choice === true || /^(accept|ok|yes|true)$/i.test(String(choice));
+      await page.dialog(accept);
+      return { type, message, answered: true, accepted: accept };
+    }
+    const res = { receipt: { dialog: info } };
+    await _answerDialog(page, res);
+    if (res.dialog && res.dialog.answered) return { type, message, answered: true, accepted: res.dialog.accepted };
+    return { type, message, answered: false };
+  }
+
   function _fillSubmitStatusLine(submitOk, submit, allErrors, notFilled, preBatchFailed, comboboxFailed) {
     if (submitOk) {
       return (!allErrors.length && !notFilled.length) ? "Submitted cleanly (no errors)." : "Submitted.";
@@ -905,6 +1057,15 @@
       // Nothing to act on: answer with what the page says, saving a read().
       if (/\(Nothing on this page can be clicked or typed in\. /.test(text)) {
         return (await this.read()) + "\n\n(Nothing on this page can be clicked or typed in; this is its text.)";
+      }
+      // A form's fields, as fill names them, once per page: the agent can
+      // set them all in one call instead of a turn per control.
+      if (!opts.diff && this._formsListed !== this.url) {
+        this._formsListed = this.url;
+        try {
+          const inv = await this.eval(_formInventory);
+          if (inv && Array.isArray(inv.fields)) return text + _formInventoryText(inv);
+        } catch (_) { /* the snapshot alone still answers */ }
       }
       return text;
     }
@@ -997,6 +1158,9 @@
       let notFilled = [];
       let submitTarget = callOpts.submit;
       let submitReveal = null;
+      // What the page's status and alert areas say before the submit (read
+      // with the fields), so the answer waits for this submit's message.
+      let priorMessages = null;
       if (labelled.length || submitByLabel) {
         const token = "f" + Date.now().toString(36);
         const res = await this.eval(_resolveFormFields, {
@@ -1005,6 +1169,7 @@
           token,
         });
         found = (res && res.fields) || {};
+        if (res && typeof res.messages === "string") priorMessages = res.messages;
         notFilled = (res && res.missing) || [];
         if (submitByLabel) {
           if (res && res.submit) {
@@ -1113,6 +1278,7 @@
       let batchFailed = false;
       let finalStepErrors = [];
       let submitOk = false;
+      let dialog = null;
       if (steps.length) {
         res = await _call("batch", {
           steps,
@@ -1128,6 +1294,8 @@
           submitOk = Array.isArray(res?.steps)
             ? res.steps.length > submitIdx && res.steps[submitIdx]?.ok !== false
             : res?.ok !== false;
+          const info = Array.isArray(res?.steps) ? res.steps[submitIdx]?.result?.receipt?.dialog : null;
+          if (submitOk && info) dialog = await _answerSubmitDialog(this, info, callOpts.dialog);
         }
       }
       if (!res || typeof res !== "object") res = { value: res };
@@ -1139,10 +1307,20 @@
       res.filled = filled;
       res.submitted = submitOk;
       if (notFilled.length) res.not_filled = notFilled;
+      if (dialog) res.dialog = dialog;
       let feedback = null;
-      if (submitOk || labelled.length || submitByLabel) {
-        if (submitOk) {
+      // An open dialog blocks the page: nothing can be read until it is answered.
+      if ((submitOk || labelled.length || submitByLabel) && !(dialog && !dialog.answered)) {
+        // After an answered dialog, the eval below waits for what the answer
+        // let go on (page.dialog marks it); an explicit wait now would end first.
+        if (submitOk && !dialog) {
           try { await this.waitForNetworkIdle(3000); } catch (_) { /* a page that keeps polling still answers below */ }
+        }
+        if (submitOk && typeof priorMessages === "string") {
+          const pending = _settle(this.id);
+          if (pending) await pending;
+          // A message can follow a timer or a render after the network is quiet.
+          try { await this.waitForFunction(`(prior) => (${_FORM_MESSAGES})() !== prior`, priorMessages, 1500); } catch (_) { /* no new message: answer with what shows */ }
         }
         feedback = await this.eval(_formFeedback, submitOk);
         if (feedback?.status?.length) res.status = feedback.status;
@@ -1161,6 +1339,11 @@
       for (const miss of notFilled) lines.push(`Not filled: ${miss.field} (${miss.why}).`);
       if (submitTarget !== undefined && submitTarget !== null) {
         lines.push(_fillSubmitStatusLine(submitOk, submit, allErrors, notFilled, preBatchFailed, comboboxFailed));
+      }
+      if (dialog) {
+        lines.push(dialog.answered
+          ? `The ${dialog.type} dialog ("${dialog.message}") was ${dialog.accepted ? "accepted" : "dismissed"}.`
+          : `A ${dialog.type} dialog is open: "${dialog.message}". Answer it with await p.dialog(true) or p.dialog(false); the result shows after that. Next time pass { dialog: "accept" } to fill.`);
       }
       for (const err of res.errors || []) lines.push(`Page error: ${err}`);
       for (const msg of res.status || []) lines.push(`Page status: ${msg}`);
@@ -1488,7 +1671,13 @@
       }
       const params = { tab: this.id, accept: Boolean(accept) };
       if (promptText !== undefined) params.prompt_text = String(promptText);
-      return _call("dialog", params);
+      return _call("dialog", params).then((res) => {
+        // The answer lets the page go on with what opened the dialog (a
+        // confirm before a submit): the next read waits for it, as after a click.
+        _actions ??= new Map();
+        _actions.set(this.id, { wait: null });
+        return res;
+      });
     }
 
     findRef(snap, query) {

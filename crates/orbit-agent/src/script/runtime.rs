@@ -60,6 +60,8 @@ pub struct SessionManager {
     sessions: Mutex<HashMap<String, SessionHandle>>,
     idle_ttl: Duration,
     max_sessions: usize,
+    /// The first session name a connection's calls gave; see [`SessionManager::connection_session`].
+    first_named: Mutex<Option<String>>,
 }
 
 struct SessionHandle {
@@ -188,6 +190,30 @@ impl SessionManager {
             sessions: Mutex::new(HashMap::new()),
             idle_ttl,
             max_sessions: max_sessions.max(1),
+            first_named: Mutex::new(None),
+        }
+    }
+
+    /// The session a connection's call runs in. Calls without a name share
+    /// `default`, and so does the first name any call gives: agents often
+    /// open a page with no name and go on with one (or the other way round),
+    /// and would otherwise lose the variables they made. A second, different
+    /// name is a session of its own, for work kept apart.
+    pub fn connection_session(&self, requested: Option<String>, default: &str) -> String {
+        let Some(name) = requested.filter(|n| n != default) else {
+            return default.to_string();
+        };
+        let mut first = self
+            .first_named
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match first.as_deref() {
+            Some(seen) if seen == name => default.to_string(),
+            Some(_) => name,
+            None => {
+                *first = Some(name);
+                default.to_string()
+            }
         }
     }
 
@@ -1882,6 +1908,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.value, json!([["1", "1", 1], [2, "2", "2"], "2"]));
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn the_first_session_name_shares_the_default_session() {
+        let mgr = SessionManager::new();
+        let d = "__default__";
+        assert_eq!(mgr.connection_session(None, d), d);
+        assert_eq!(mgr.connection_session(Some("s".into()), d), d);
+        assert_eq!(mgr.connection_session(None, d), d);
+        assert_eq!(mgr.connection_session(Some("s".into()), d), d);
+        assert_eq!(mgr.connection_session(Some("other".into()), d), "other");
+        assert_eq!(mgr.connection_session(Some(d.into()), d), d);
+    }
+
+    #[test]
+    fn a_submit_that_asks_to_confirm_is_answered_or_reported() {
+        let (_folder, client, server) = connect_mock("fill-dialog");
+        let mgr = SessionManager::new();
+        let out = run_once(
+            &mgr,
+            &client,
+            r##"
+                // A fake browser: the submit click opens a confirm, which
+                // blocks every read until it is answered.
+                const calls = [];
+                let open = false;
+                globalThis.__orbit_start = (id, method, params) => {
+                    const a = JSON.parse(params);
+                    calls.push(method === "batch" ? "batch:" + a.steps.map(s => s.tool).join(",") : method);
+                    const reply = (v) => Promise.resolve().then(() => __orbit_resolve(id, JSON.stringify(v)));
+                    const blocked = () => Promise.resolve().then(() => __orbit_reject(id, "refused", "A confirm dialog is open"));
+                    if (method === "eval") {
+                        if (open) return blocked();
+                        const src = String(a.expression || a.code || a.fn || "");
+                        if (src.includes("token")) return reply({ value: { fields: { "Your name": { kind: "text", locator: "css=#name" } }, submit: "css=#book" } });
+                        return reply({ value: { errors: [], status: ["Booked."] } });
+                    }
+                    if (method === "batch") {
+                        open = true;
+                        return reply({ text: "", steps: a.steps.map((s, i) => ({ tool: s.tool, ok: true,
+                            result: i === a.steps.length - 1 ? { receipt: { dialog: { type: "confirm", message: "Book at 14:30?" } } } : {} })) });
+                    }
+                    if (method === "dialog") { open = false; return reply({ text: "Accepted." }); }
+                    if (method === "wait") return open ? blocked() : reply({ happened: true });
+                    return reply({});
+                };
+                const p = orbit.page("t5");
+                const left = await p.fill({ "Your name": "Sam" }, { submit: "Book" });
+                const leftCalls = calls.splice(0);
+                await p.dialog(true);
+                await p.read();
+                const afterAnswer = calls.splice(0);
+                const answered = await p.fill({ "Your name": "Sam" }, { submit: "Book", dialog: "accept" });
+                return {
+                    left: [left.submitted, left.dialog, left.status ?? null, /p\.dialog\(true\)/.test(left.text), leftCalls.includes("wait")],
+                    answered: [answered.submitted, answered.dialog, answered.status, /was accepted/.test(answered.text)],
+                    afterAnswer,
+                };
+            "##,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(
+            out.value,
+            json!({
+                "left": [true, { "type": "confirm", "message": "Book at 14:30?", "answered": false }, null, true, false],
+                "answered": [true, { "type": "confirm", "message": "Book at 14:30?", "answered": true, "accepted": true }, ["Booked."], true],
+                // The read after an answer waits for what the answer let go on.
+                "afterAnswer": ["dialog", "wait", "read"],
+            })
+        );
         mgr.close_all();
         drop(client);
         server.join().unwrap();

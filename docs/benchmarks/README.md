@@ -603,6 +603,58 @@ exit are under 1 s a run on every arm.
   runs a side), MCP Slim took 38 turns, 262k tokens and 84 s; the CLI 43,
   222k and 101 s; EgoLite 44, 453k and 96 s.
 
+**Forms in fewer turns** (2026-12-14, five runs a side,
+`agent/2026-12-14-tasks-deepseek-flash-forms-before-5trials.json` and
+`-forms-after-5trials.json`; before is the main-branch bundle of
+2026-12-14 01:18, after adds the changes below). `settings`, `booking` and
+`signup` were tuned on before. `checkout` and `alerts` (group `blind`) were
+written alongside these changes, with controls built differently, and were
+not used to tune them.
+
+- A page's first `snapshot` ends with its form fields as `fill` names them:
+  kind, current value, options (a closed dropdown's too) and the fields in
+  hidden tabs or `<details>` that `fill` opens, so one `fill` call sets them
+  all. `fill` now also sets a button that opens a listbox (`aria-haspopup`),
+  which it could not find before.
+- A submit that opens a `confirm()` comes back as `dialog` in `fill`'s answer,
+  not as an error from the next read. `{ dialog: "accept" }` answers it and
+  reports the page's message. The read after `page.dialog(true)` waits for
+  what the answer let go on. After a submit, `fill` waits up to 1.5 s for
+  this submit's own status or alert message.
+- The first session name a MCP connection's calls give shares the default
+  session. Agents often open with no name and go on with `"s"`, and lost `p`
+  (11 of 28 MCP traces in the 2026-12-12 v6 round).
+
+| Turns over five runs, before → after | MCP Slim | CLI | EgoLite (after run) |
+|---|---|---|---|
+| settings | 43 → **18** (p = 0.005) | 44 → 21 (p = 0.01) | 42 |
+| checkout (blind) | 32 → **20** (p = 0.005) | 27 → 22 (p = 0.04) | 46 |
+| booking | 37 → 34 | 39 → 34 | 44 |
+| signup | 58 → 52 | 52 → 47 | 69 |
+| alerts (blind) | 50 → 52 | 46 → 43 | 51 |
+| all five | 220 → **176** | 208 → 167 | 252 |
+
+One-sided permutation tests on runs. Tokens over the five tasks went from
+907k to 751k (MCP) and 1,172k to 917k (CLI); EgoLite used 2,376k. Wall time
+went from 349 to 315 s (MCP) and 296 to 269 s (CLI); EgoLite took 605 s.
+Every run succeeded except one CLI `signup` before.
+
+- `alerts` did not improve. Its channel is a custom `role=radio` group,
+  which `fill` does not set, and typing into its `type=time` quiet-hours
+  fields put the text into the price field ("60" became "6022000700"): 6 of
+  10 MCP and CLI runs before, all 10 after, since the field list leads agents
+  to set the time fields in the same `fill`. The bug predates these changes;
+  EgoLite's runs did not hit it. Typing into a field fell back to focusing it
+  and inserting text at the focus, and a field in a closed `<details>` does
+  not take focus. Now a time, date or colour input, or a field that did not
+  take focus, gets its value set whole, and a contenteditable that did not
+  take focus is an error instead of text typed elsewhere. Rerun with that fix
+  (`agent/2026-12-14-tasks-deepseek-flash-alerts-timefix-5trials.json`, five
+  runs a side, all succeeded): MCP 36 turns, the CLI 34, EgoLite 44, and no
+  run's price field was overwritten.
+- `booking`'s calendar is not a form field, so its first snapshot lists none,
+  and agents still click day and slot one turn at a time.
+
 ### 0.3.6 against 0.3.7 (2026-12-11)
 
 Both built with `just release --skip-preflight`, from v0.3.6 and from main at

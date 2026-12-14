@@ -71,7 +71,7 @@ await p.click("Next");
 const s2 = await p.snapshot({ scope: "full" });
 await p.click(findRef(s2, /confirm/i) || "Confirm");
 
-// 5. Dialogs (alert/confirm/prompt): arm before click, or answer an open one with p.dialog(true)
+// 5. Dialogs (alert/confirm/prompt): arm before click, pass { dialog: "accept" } to fill's submit, or answer an open one with p.dialog(true)
 p.once("dialog", d => d.accept());
 await p.click("Confirm");
 

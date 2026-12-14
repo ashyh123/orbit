@@ -238,6 +238,62 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/form-widgets":
+            # page.fill on custom controls: an ARIA switch, a button that opens
+            # a listbox (no aria-controls), an autocomplete, and a Save that
+            # asks to confirm and then saves over the network. The first save
+            # shows its message on a timer after the reply, as some pages do.
+            # A number field, then a time field in a closed <details>: typing
+            # the time must not land in the number field that has focus.
+            body = _html_page(
+                "Orbit Widget Form",
+                """
+                <div><span id="l-alerts">Alerts</span>
+                  <div role="switch" tabindex="0" aria-checked="true" aria-labelledby="l-alerts" id="alerts">●</div></div>
+                <div style="position:relative"><span id="l-theme">Theme</span>
+                  <div role="button" tabindex="0" aria-haspopup="listbox" aria-labelledby="l-theme theme" id="theme">Light ▾</div>
+                  <ul role="listbox" aria-labelledby="l-theme" hidden>
+                    <li role="option" data-v="light">Light</li><li role="option" data-v="dark">Dark</li><li role="option" data-v="sepia">Sepia</li>
+                  </ul></div>
+                <div><span id="l-city">City</span>
+                  <input id="city" role="combobox" aria-autocomplete="list" aria-controls="cities" aria-labelledby="l-city" autocomplete="off">
+                  <ul id="cities" role="listbox" hidden></ul></div>
+                <label>Limit <input id="limit" type="number"></label>
+                <details><summary>Quiet hours</summary><label>From <input id="qfrom" type="time"></label></details>
+                <button type="button" id="save">Save</button>
+                <p id="ok" role="status"></p>
+                <script>
+                  const state = { alerts: true, theme: "light", city: "" };
+                  const sw = document.getElementById("alerts");
+                  sw.onclick = () => { state.alerts = !state.alerts; sw.setAttribute("aria-checked", String(state.alerts)); };
+                  const theme = document.getElementById("theme"), box = theme.nextElementSibling;
+                  theme.onclick = () => { box.hidden = !box.hidden; };
+                  box.querySelectorAll("[role=option]").forEach(o => o.onclick = () => {
+                    state.theme = o.dataset.v; theme.textContent = o.textContent + " ▾"; box.hidden = true;
+                  });
+                  const city = document.getElementById("city"), cities = document.getElementById("cities");
+                  city.oninput = () => {
+                    const hits = ["Lisbon", "Porto", "London"].filter(c => city.value && c.toLowerCase().startsWith(city.value.toLowerCase()));
+                    cities.innerHTML = hits.map(c => `<li role="option">${c}</li>`).join("");
+                    cities.hidden = !hits.length;
+                    cities.querySelectorAll("li").forEach(li => li.onmousedown = (e) => {
+                      e.preventDefault(); city.value = li.textContent; state.city = li.textContent; cities.hidden = true;
+                    });
+                  };
+                  let saves = 0;
+                  document.getElementById("save").onclick = async () => {
+                    if (!confirm("Save these settings?")) return;
+                    const n = ++saves, text = "Saved " + n + " " + JSON.stringify(state);
+                    await (await fetch("/form-widgets?saved=" + n)).text();
+                    const show = () => { document.getElementById("ok").textContent = text; };
+                    if (n === 1) setTimeout(show, 400); else show();
+                  };
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
         if path == "/form-labels":
             # page.fill by label: wrapping <label>, for=, aria-label, placeholder,
             # "Name" next to "Username", a select, a radio group, a checkbox, a

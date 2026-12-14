@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from agent_task_bench import parse_stream, phases, summarize  # noqa: E402
+from agent_task_bench import env_delta, parse_stream, phases, summarize  # noqa: E402
 from agent_task_fixtures import (  # noqa: E402
     SETTINGS_EXPECTED,
     SIGNUP_EXPECTED,
@@ -297,6 +297,13 @@ class ParseTest(unittest.TestCase):
         o = summarize([row(True, 1000), row(False, 3000)], ["sedna"])["overall"]["sedna"]
         self.assertEqual((o["successes"], o["tokens_per_success"], o["wall_s_per_success"]), (1, 4000, 20.0))
 
+
+
+class EnvDeltaTest(unittest.TestCase):
+    def test_keeps_only_changed_variables_so_secrets_stay_off_disk(self):
+        base = {"ANTHROPIC_API_KEY": "secret", "HOME": "/Users/me", "PATH": "/bin"}
+        env = dict(base, HOME="/tmp/h", ORBIT_DEV_AGENT_SOCKET="/tmp/s/a.sock")
+        self.assertEqual(env_delta(env, base), {"HOME": "/tmp/h", "ORBIT_DEV_AGENT_SOCKET": "/tmp/s/a.sock"})
 
 if __name__ == "__main__":
     unittest.main()
