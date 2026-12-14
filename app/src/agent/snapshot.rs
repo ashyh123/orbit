@@ -1003,7 +1003,6 @@ pub fn build_with_refs(
 }
 
 /// Computes a compact line diff between two snapshot texts.
-#[allow(dead_code)]
 pub fn diff_snapshots(prev_text: &str, curr_text: &str) -> String {
     let prev_lines: Vec<&str> = prev_text.lines().collect();
     let curr_lines: Vec<&str> = curr_text.lines().collect();
@@ -1117,7 +1116,6 @@ fn is_empty_or_placeholder(snap: &Snapshot) -> bool {
 /// Merges child iframe snapshots into `main`, skipping empty/placeholder frames,
 /// indenting child lines under `- iframe "<label>"`, and tagging each child ref
 /// with its `child_session_id`.
-#[allow(dead_code)]
 pub fn merge_frame_snapshots(
     mut main: Snapshot,
     frames: Vec<(String, String, Snapshot)>,

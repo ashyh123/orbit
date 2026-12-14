@@ -21,6 +21,7 @@ pub mod install;
 #[cfg(feature = "cli")]
 pub mod mcp;
 pub mod protocol;
+#[cfg(feature = "cli")]
 pub mod record;
 pub mod scope;
 #[cfg(feature = "script")]

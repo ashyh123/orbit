@@ -34,10 +34,9 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use futures::{channel::mpsc, StreamExt};
@@ -313,23 +312,12 @@ fn teardown_agent_window(agent: &Agent, cx: &mut App) {
     }
 }
 
-fn generate_nonce() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mixed = nanos ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    format!("{mixed:016x}")
-}
-
 /// Returns the per-connection 16-char lowercase hex nonce, or a fresh fallback nonce if missing.
 pub(crate) fn connection_nonce(connection: u64, cx: &App) -> String {
     cx.try_global::<Agents>()
         .and_then(|agents| agents.agents.get(&connection))
         .map(|agent| agent.nonce.clone())
-        .unwrap_or_else(generate_nonce)
+        .unwrap_or_else(sanitizer::generate_nonce)
 }
 
 /// Whether a call from `connection` is under way, which keeps its Space from
@@ -482,13 +470,14 @@ fn receive(message: Inbound, cx: &mut App) {
             let refs = Arc::new(Mutex::new(HashMap::new()));
             let live = Live::new();
             let peer_exe_path = peer.exe_path.as_ref().map(|p| p.display().to_string());
-            let nonce = generate_nonce();
+            let nonce = sanitizer::generate_nonce();
             let agents = cx.global_mut::<Agents>();
             agents.fast_router.register_conn(
                 connection,
                 replies.clone(),
                 live.clone(),
                 Arc::clone(&refs),
+                nonce.clone(),
             );
             agents.agents.insert(
                 connection,

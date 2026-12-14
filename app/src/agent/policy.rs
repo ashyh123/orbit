@@ -67,40 +67,6 @@ const DENIED_EXACT_FILENAMES: &[&str] = &[
     "known_hosts",
 ];
 
-#[allow(dead_code)]
-const HIGH_RISK_KEYWORDS: &[&str] = &[
-    "pay",
-    "payment",
-    "checkout",
-    "purchase",
-    "buy now",
-    "place order",
-    "submit order",
-    "confirm payment",
-    "delete",
-    "remove account",
-    "close account",
-    "transfer",
-    "wire",
-    "send money",
-    "authorize",
-    "grant access",
-    "oauth",
-    "支付",
-    "付款",
-    "结账",
-    "下单",
-    "购买",
-    "立即购买",
-    "确认付款",
-    "确认支付",
-    "删除",
-    "注销",
-    "转账",
-    "汇款",
-    "授权",
-];
-
 /// Whether agents are permitted to access private/incognito windows.
 pub fn allow_private_windows(settings: &Settings) -> bool {
     settings.agent_security_mode == AgentSecurityMode::Unrestricted
@@ -476,13 +442,6 @@ pub fn is_dangerous_cdp_method(method: &str) -> bool {
             | "Fetch.enable"
     ) || method.starts_with("Storage.")
         || method.starts_with("Browser.")
-}
-
-/// Returns `true` if `label` contains payment, deletion, transfer, or OAuth keywords (EN/ZH).
-#[allow(dead_code)]
-pub fn is_high_risk_action_label(label: &str) -> bool {
-    let lower = label.to_ascii_lowercase();
-    HIGH_RISK_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
 fn collect_target_urls<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
@@ -941,14 +900,5 @@ mod tests {
             ),
             PolicyDecision::Allow
         );
-    }
-
-    #[test]
-    fn high_risk_action_labels_detect_en_and_zh() {
-        assert!(is_high_risk_action_label("Confirm Payment"));
-        assert!(is_high_risk_action_label("Delete Account"));
-        assert!(is_high_risk_action_label("立即购买"));
-        assert!(is_high_risk_action_label("确认转账"));
-        assert!(!is_high_risk_action_label("Next Page"));
     }
 }

@@ -71,6 +71,7 @@ impl FastConn {
         live: Live,
         refs: Arc<Mutex<HashMap<u64, TabRefs>>>,
         slow_pending: Arc<AtomicUsize>,
+        nonce: String,
     ) -> Self {
         Self {
             replies,
@@ -89,7 +90,7 @@ impl FastConn {
             in_flight_cancels: Mutex::new(HashMap::new()),
             slow_pending,
             touch_pending: Arc::new(AtomicBool::new(false)),
-            nonce: crate::agent::sanitizer::generate_nonce(),
+            nonce,
         }
     }
 
@@ -246,9 +247,10 @@ impl FastRouter {
         replies: Replies,
         live: Live,
         refs: Arc<Mutex<HashMap<u64, TabRefs>>>,
+        nonce: String,
     ) {
         let slow_pending = self.slow_counter(connection);
-        let conn = Arc::new(FastConn::new(replies, live, refs, slow_pending));
+        let conn = Arc::new(FastConn::new(replies, live, refs, slow_pending, nonce));
         write_rwlock(&self.conns).insert(connection, conn);
     }
 
@@ -701,7 +703,13 @@ mod tests {
         let router = FastRouter::new(None);
         let (tx, rx) = mpsc::channel::<String>();
         let refs = Arc::new(Mutex::new(HashMap::new()));
-        router.register_conn(connection, tx, Live::new(), refs);
+        router.register_conn(
+            connection,
+            tx,
+            Live::new(),
+            refs,
+            crate::agent::sanitizer::generate_nonce(),
+        );
         router.set_hello(connection, "test-agent".to_string());
         router.set_active_tab(connection, 1);
 
@@ -922,7 +930,13 @@ mod tests {
         let router = FastRouter::new(None);
         router.begin_slow_request(8);
         let (tx, _rx) = mpsc::channel::<String>();
-        router.register_conn(8, tx, Live::new(), Arc::new(Mutex::new(HashMap::new())));
+        router.register_conn(
+            8,
+            tx,
+            Live::new(),
+            Arc::new(Mutex::new(HashMap::new())),
+            crate::agent::sanitizer::generate_nonce(),
+        );
         router.set_hello(8, "test-agent".to_string());
         router.set_active_tab(8, 1);
         let entry = Arc::new(FastTabEntry {
@@ -947,5 +961,25 @@ mod tests {
             router.conn(8).unwrap().slow_pending.load(Ordering::Acquire),
             0
         );
+    }
+
+    #[test]
+    fn register_conn_preserves_exact_passed_nonce() {
+        let router = FastRouter::new(None);
+        let (tx, _rx) = mpsc::channel::<String>();
+        let expected = crate::agent::sanitizer::generate_nonce();
+        assert_eq!(expected.len(), 16);
+        assert!(expected
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        router.register_conn(
+            9,
+            tx,
+            Live::new(),
+            Arc::new(Mutex::new(HashMap::new())),
+            expected.clone(),
+        );
+        assert_eq!(router.conn(9).unwrap().nonce, expected);
     }
 }

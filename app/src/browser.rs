@@ -1170,9 +1170,6 @@ pub struct BrowserWindow {
     traffic_lights_hidden: bool,
     /// Last applied macOS traffic light origin `(x, y)`.
     traffic_lights_origin: (f32, f32),
-    /// How far the traffic lights are drawn off their place, riding with
-    /// the sidebar, and how solid.
-    traffic_lights_at: (f32, f32),
     /// While the sidebar's edge is being dragged: how far right of the
     /// sidebar's width the pointer grabbed it, so the edge stays under it.
     sidebar_drag: Option<f32>,
@@ -1282,8 +1279,6 @@ pub struct BrowserWindow {
     last_user_space: Option<u64>,
     /// Per-Space adblock overrides (`None`/absent falls back to `Settings.adblock`).
     space_adblock: HashMap<u64, bool>,
-    /// WebMCP tools discovered per tab ID, surfaced as an "Agent-Ready" badge.
-    webmcp_tools: HashMap<u64, Vec<String>>,
     /// Chrome-style New Tab Page state (prefs, realbox input, shortcut modal, drawer).
     ntp: ntp::NtpState,
 }
@@ -1352,7 +1347,6 @@ impl BrowserWindow {
             dragging_tab: None,
             traffic_lights_hidden: false,
             traffic_lights_origin: TRAFFIC_LIGHTS_ORIGIN,
-            traffic_lights_at: (0., 1.),
             sidebar_slide: None,
             dock_slide: None,
             held_page: None,
@@ -1400,7 +1394,6 @@ impl BrowserWindow {
             address_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             last_user_space: None,
             space_adblock: HashMap::new(),
-            webmcp_tools: HashMap::new(),
             ntp: ntp::NtpState::new(cx),
         }
     }
@@ -4662,55 +4655,7 @@ impl BrowserWindow {
                 pill.child(icon("search", rgba(colors().text_faint)))
             })
             .child(div().flex_1().min_w_0().child(Self::render_url(&url)))
-            .children(self.render_webmcp_badge(cx))
             .children(self.render_site_info_button(cx).filter(|_| !empty))
-    }
-
-    /// Passive `"Agent-Ready"` pill shown in the address bar when the active tab
-    /// exposes WebMCP tools.
-    fn render_webmcp_badge(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let tab_id = self.active_tab().map(|tab| tab.id)?;
-        let tools = self.webmcp_tools.get(&tab_id).filter(|t| !t.is_empty())?;
-        let count = tools.len();
-        let label = if count == 1 {
-            t("Agent 就绪 · 1 个工具", "Agent-Ready · 1 tool").to_string()
-        } else {
-            tf(
-                || format!("Agent 就绪 · {count} 个工具"),
-                || format!("Agent-Ready · {count} tools"),
-            )
-        };
-        let summary = tf(
-            || format!("WebMCP 工具：{}", tools.join(", ")),
-            || format!("WebMCP tools: {}", tools.join(", ")),
-        );
-        Some(
-            div()
-                .id("webmcp-badge")
-                .role(Role::Button)
-                .aria_label(SharedString::from(label.clone()))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(px(4.))
-                .h(px(22.))
-                .px(px(8.))
-                .rounded_full()
-                .bg(rgba(pill_active_bg()))
-                .border_1()
-                .border_color(rgba(colors().stroke))
-                .text_xs()
-                .text_color(rgba(colors().text_dim))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgba(colors().glass_hover)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.show_toast(summary.clone(), cx);
-                }))
-                .child(icon("code", rgba(colors().text_dim)))
-                .child(SharedString::from(label)),
-        )
     }
 
     fn toolbar_button(
@@ -6483,11 +6428,6 @@ impl BrowserWindow {
                 px(desired_lights_origin.0),
                 px(desired_lights_origin.1),
             ));
-        }
-        let lights = (0., 1.);
-        if !hide_traffic_lights && self.traffic_lights_at != lights {
-            self.traffic_lights_at = lights;
-            crate::window_chrome::place_traffic_lights(window, lights.0, lights.1);
         }
         let is_split = self.active_pane_count() >= 2;
         let (page_radius, bottom_corners_only) =
