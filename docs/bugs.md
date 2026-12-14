@@ -68,7 +68,7 @@
 | [BUG-058](#bug-058) | 已修复 | [P1 渲染/生命周期] 切到别的 App 或台前调度后台一段时间后切回，当前网页彻底卡死无响应，需刷新或重进 | `xtask/src/info_plist.rs`、`crates/gpui-cef/src/platform/cef/{mod,native,pump,shared}.rs`、`app/src/browser.rs` | 2026-12-14 |
 | [BUG-059](#bug-059) | 已修复 | [P1 功能/阅读模式] 阅读模式（`sedna://reader`）仅截取文章尾部部分段落，丢失前半段正文、配图、小标题及站点/作者信息 | `crates/orbit-core/src/reader.js`、`crates/orbit-core/src/reader.rs` | 2026-12-14 |
 | [BUG-060](#bug-060) | 已修复 | [P2 测试/台前调度] 台前调度开启且窗口铺满屏幕宽度时，smoke「Fullscreen fills the screen」偶发失败 | `app/src/browser/tabs.rs`、`crates/gpui-cef/src/platform/cef/mod.rs`、`scripts/smoke_test.py`、`scripts/test_smoke_fullscreen.py` | 2026-12-14 |
-| [BUG-061](#bug-061) | 待修复 | [P1 能耗/电源] 关闭 App Nap 的活动标志用错，Sedna 运行期间阻止 Mac 空闲睡眠；后台闲置时 CEF pump 仍以 30Hz 常驻唤醒 | `crates/gpui-cef/src/platform/cef/{mod,pump}.rs`、`xtask/src/info_plist.rs` | 2026-12-14 |
+| [BUG-061](#bug-061) | 已修复 | [P1 能耗/电源] 关闭 App Nap 的活动标志用错，Sedna 运行期间阻止 Mac 空闲睡眠；后台闲置时 CEF pump 仍常驻全速唤醒 | `crates/gpui-cef/src/platform/cef/{mod,pump}.rs` | 2026-12-14 |
 
 ---
 
@@ -777,18 +777,9 @@
 ---
 
 <a id="bug-061"></a>
-## BUG-061　关闭 App Nap 的活动标志用错，Sedna 运行期间阻止 Mac 空闲睡眠；后台闲置时 CEF pump 仍以 30Hz 常驻唤醒
+## BUG-061　关闭 App Nap 的活动标志用错，Sedna 运行期间阻止 Mac 空闲睡眠；后台闲置时 CEF pump 仍常驻全速唤醒
 
-- **状态**：`待修复`；发现日期 2026-12-14；涉及 `crates/gpui-cef/src/platform/cef/{mod,pump}.rs`、`xtask/src/info_plist.rs`；由 BUG-058 的修复（PR #45，`dc53676`）引入
-- **现象**：
-  - 安装 0.4.0（`6f763e3`）后，只要 Sedna 在运行，`pmset -g assertions` 就显示 `orbit-browser` 持有 `PreventUserIdleSystemSleep named: "Keep Chromium message pump responsive"`。Mac 到了「节能」设置的时间也不会自动睡眠，只能合盖或手动睡眠。
-  - 同一进程 `top -l 3 -s 5 -stats pid,command,cpu,idlew,power` 采样为 `%CPU 9.3`、`IDLEW 1728+`（5 秒内）、`POWER 11.2`。采样时没有控制窗口是在前台还是后台，这组数只作参考，修复时要在「窗口完全遮挡且无页面活动」的条件下重测。
-- **根因**：
-  1. **活动标志用错（主因）**：`crates/gpui-cef/src/platform/cef/mod.rs:82-84` 把常量命名为 `NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP`，值却是 `0x00FF_FFFF`。按 Foundation 的 `NSProcessInfo.h`，`NSActivityIdleSystemSleepDisabled = 1 << 20`，`NSActivityUserInitiated = 0x00FFFFFF | NSActivityIdleSystemSleepDisabled`（即 `0x00FFFFFF`，第 20 位本来就在里面），`NSActivityUserInitiatedAllowingIdleSystemSleep = NSActivityUserInitiated & ~NSActivityIdleSystemSleepDisabled`（即 `0x00EFFFFF`）。传 `0x00FFFFFF` 等于传 `NSActivityUserInitiated`，所以系统建立了阻止空闲睡眠的断言，和注释的意图相反。该活动在 `Runtime::start`（`mod.rs:300`）开始后持有到进程退出。
-  2. **后台无法降频**：`Info.plist` 的 `NSAppSleepDisabled: true`（`xtask/src/info_plist.rs:157`）和上面的活动都让系统不再对 Sedna 做 App Nap 的定时器合并。`pump.rs` 在空闲时只把 `CFRunLoopTimer` 降到 `IDLE_INTERVAL = 1/30s`（`pump.rs:64`、`slow_down_when_idle` 约 `438-460` 行），从不停下。以前 App Nap 会在窗口被遮挡时替它合并这些唤醒，现在不会了。此外 `tick_windowed` 每帧都调用 `check_occlusion_recovery`（`pump.rs:1110`）发两次 ObjC 消息查询遮挡状态，单次开销小，但随 30–60Hz 常驻。
-- **修复方案**：
-  1. 把常量改成 `0x00EF_FFFF`，最好按头文件写成 `NS_ACTIVITY_USER_INITIATED & !NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED` 用两个具名常量按位清除，避免再抄错。修复后 `pmset -g assertions` 里不应再出现 `PreventUserIdleSystemSleep`。
-  2. 重新评估是否需要全程关 App Nap：BUG-058 的卡死主要靠「激活/解除遮挡时唤醒并重同步」（`wake_from_background`、`check_occlusion_recovery`）修好。可以考虑去掉 `NSAppSleepDisabled` 与常驻活动，只在有可见页面、播放音视频、下载或 agent 任务进行时持有活动；或保留活动，但窗口完全被遮挡且无上述任务时让 pump 退到更慢的间隔（例如 1s）并依赖 `on_schedule_message_pump_work` 按需唤醒。
-  3. 改动后必须重跑 BUG-058 的复现（台前调度/切到别的 App 停留数分钟后切回）确认没有回退。
-  4. 回归测试：`xtask` 的 Info.plist 测试同步调整；为活动标志加一个单测断言常量值不含 `1 << 20`；手动验证用 `pmset -g assertions` 与 `top -stats idlew,power` 对比遮挡状态下的修复前后数据。
-- **临时规避**：长时间离开电脑时手动退出 Sedna，或手动让 Mac 睡眠（菜单 › 睡眠 / 合盖）。
+- **状态**：`已修复`；修复日期 2026-12-14；涉及 `crates/gpui-cef/src/platform/cef/{mod,pump}.rs`；由 BUG-058 的修复（`dc53676`）引入
+- **根因**：① `disable_app_nap` 传给 `beginActivityWithOptions:` 的 `0x00FFFFFF` 实为 `NSActivityUserInitiated`（含 `NSActivityIdleSystemSleepDisabled = 1 << 20`），系统因此一直持有 `PreventUserIdleSystemSleep`；② CEF 即使闲置也约每 250ms 从非主线程请求一次立即执行（`on_schedule_message_pump_work(0)`），而 `slow_down_when_idle` 规定「1 秒内有过请求就保持全速」，pump 在前后台都从未进入空闲，App Nap 关闭后后台也一直 60Hz。
+- **修复**：按 `NSProcessInfo.h` 用具名常量算出 `NSActivityUserInitiatedAllowingIdleSystemSleep`（`0x00EFFFFF`）；macOS 上应用所有窗口都不可见（`-[NSApplication occlusionState]` 无 Visible 位）时，跳过「1 秒内保持全速」并把兜底 tick 放宽到 `BACKGROUND_IDLE_INTERVAL = 1s`；`REQUESTED` 记录尚未执行的最早请求（每个 tick 开始时清掉已到期的），降频不晚于它，`schedule` 在 macOS 上允许的最长延迟同步放宽到 1s。前台行为不变。
+- **验证**：`just fmt-check && just clippy && just test` 通过（新增 `app_nap_activity_allows_idle_system_sleep`、`idle_tick_slows_to_a_second_only_off_screen`、`slow_idle_tick_still_comes_when_a_request_is_due`、`requests_may_ask_as_far_out_as_the_slowest_idle_tick`）；`just smoke` 24 ok。应用隐藏时与修复前 0.4.0 对比（lldb 断点计数 `pump::driver::on_tick`、`top` 平均 11 次 5 秒采样）：tick 约 26 → 4 次/秒，上下文切换 48.5 → 20.4 次/秒，CPU 0.69% → 0.22%，能耗分 1.06 → 0.22，`pmset -g assertions` 不再出现 `PreventUserIdleSystemSleep`。BUG-058 回归：隐藏 72 秒后恢复，页面 rAF 立即触发、100ms `setInterval` 期间未停；隐藏状态下 CDP `Runtime.evaluate` 往返 p50 1.1ms / p95 1.7ms。完整排查记录见 `git show cee1f82:docs/bugs.md`。

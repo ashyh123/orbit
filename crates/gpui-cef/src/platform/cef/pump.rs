@@ -63,6 +63,43 @@ const OSR_IDLE_INTERVAL: f64 = 0.125;
 /// most between calls, so this goes no further than CEF itself does.
 const IDLE_INTERVAL: f64 = 1. / 30.;
 
+/// The idle tick while no window of the app is on screen at all (every window
+/// fully occluded, minimized, or parked in Stage Manager). App Nap is kept off
+/// for the pump (BUG-058), so without this the 30Hz safety net would run all
+/// day in the background (BUG-061). Nothing waits on it: Chromium's own
+/// requests and Orbit's queued work still pull the tick in through
+/// [`schedule`] (see [`idle_fire_date`]).
+const BACKGROUND_IDLE_INTERVAL: f64 = 1.;
+
+/// The idle tick for an app that is or is not on screen.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn idle_interval(on_screen: bool) -> f64 {
+    if on_screen {
+        IDLE_INTERVAL
+    } else {
+        BACKGROUND_IDLE_INTERVAL
+    }
+}
+
+/// The idle tick's fire date: `idle` after `now`, or sooner when a request
+/// made through [`schedule`] and not yet served is due first. `requested` is
+/// the earliest such request, or infinity for none; one already due brings
+/// the next tick to `now`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn idle_fire_date(now: f64, idle: f64, requested: f64) -> f64 {
+    (now + idle).min(requested.max(now))
+}
+
+/// The longest delay [`schedule`] passes on. On macOS the idle tick can be as
+/// slow as [`BACKGROUND_IDLE_INTERVAL`], and the driver remembers each request
+/// so the slow tick still comes when asked. Elsewhere the idle tick never goes
+/// past [`IDLE_INTERVAL`], so a longer delay would change nothing.
+const MAX_REQUEST_DELAY: f64 = if cfg!(target_os = "macos") {
+    BACKGROUND_IDLE_INTERVAL
+} else {
+    IDLE_INTERVAL
+};
+
 /// How long after the last sign of work the pump keeps its full pace.
 const IDLE_AFTER: f64 = 1.;
 
@@ -123,7 +160,7 @@ enum Disposal {
 /// resize wants handling right away: each hop that waits for the regular
 /// 16ms tick shows up as the page lagging behind the window edge.
 pub(crate) fn schedule(delay: f64) {
-    let delay = delay.clamp(0., IDLE_INTERVAL);
+    let delay = delay.clamp(0., MAX_REQUEST_DELAY);
     if delay <= INTERVAL {
         note_work(now_secs());
     }
@@ -367,7 +404,7 @@ mod driver {
     use std::{
         ffi::c_void,
         rc::Rc,
-        sync::atomic::{AtomicPtr, Ordering},
+        sync::atomic::{AtomicPtr, AtomicU64, Ordering},
     };
 
     use core_foundation::{
@@ -381,12 +418,54 @@ mod driver {
     };
 
     use super::{
-        last_work, note_work, now_secs, tick, PumpState, IDLE_AFTER, IDLE_INTERVAL, INTERVAL,
+        idle_fire_date, idle_interval, last_work, note_work, now_secs, tick, PumpState, IDLE_AFTER,
+        INTERVAL,
     };
+
+    /// Whether any window of the app is at least partly visible, from
+    /// `-[NSApplication occlusionState]`. Assumes it is when that cannot be
+    /// read, so a failure only costs the old 30Hz.
+    fn app_on_screen() -> bool {
+        const NS_APPLICATION_OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
+        let Some(class) = objc2::runtime::AnyClass::get(c"NSApplication") else {
+            return true;
+        };
+        // SAFETY: on the main thread (the pump's timer runs there), with
+        // `NSApp` created before CEF started.
+        unsafe {
+            let app: *mut objc2::runtime::AnyObject = objc2::msg_send![class, sharedApplication];
+            if app.is_null() {
+                return true;
+            }
+            let state: usize = objc2::msg_send![app, occlusionState];
+            state & NS_APPLICATION_OCCLUSION_STATE_VISIBLE != 0
+        }
+    }
 
     /// The pump's timer, so it can be pulled forward from any thread. Set once
     /// when the pump starts; the timer lives for the rest of the process.
     static TIMER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// The earliest tick asked for through [`schedule`] and not yet served,
+    /// as a `CFAbsoluteTime`; infinity for none. Kept even when the request
+    /// did not move the timer: one for later than the next regular tick
+    /// leaves the timer alone, and the slow idle tick must still come no
+    /// later than it asked. A request made during a tick, CEF's own for more
+    /// work included, must not be pushed out by that tick's slow-down either.
+    static REQUESTED: AtomicU64 = AtomicU64::new(f64::INFINITY.to_bits());
+
+    fn note_request(wanted: f64) {
+        let _ = REQUESTED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+            (wanted < f64::from_bits(bits)).then_some(wanted.to_bits())
+        });
+    }
+
+    /// Forgets the requests that a tick starting at `now` serves.
+    fn served_requests(now: f64) {
+        let _ = REQUESTED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+            (f64::from_bits(bits) <= now).then_some(f64::INFINITY.to_bits())
+        });
+    }
 
     pub(super) struct Handle {
         _timer: CFRunLoopTimer,
@@ -425,6 +504,7 @@ mod driver {
         unsafe {
             let now = CFAbsoluteTimeGetCurrent();
             let wanted = now + delay;
+            note_request(wanted);
             // Only ever pull the tick earlier. CEF asks constantly, and pushing
             // the fire date out on every request postpones the tick indefinitely:
             // CEF then stops painting until it goes quiet.
@@ -444,10 +524,17 @@ mod driver {
         unsafe {
             let now_cf = CFAbsoluteTimeGetCurrent();
             let seen = last_work();
-            if now_secs() - seen < IDLE_AFTER {
+            // On screen, recent work keeps the full pace a while for what
+            // follows it. Off screen nothing is drawn, and CEF asks for work
+            // every few hundred milliseconds even when idle (BUG-061), which
+            // would keep the pump at 60Hz all day; there each request is
+            // served as it comes, through `REQUESTED` and `schedule`.
+            let on_screen = app_on_screen();
+            if on_screen && now_secs() - seen < IDLE_AFTER {
                 return;
             }
-            let next = now_cf + IDLE_INTERVAL;
+            let requested = f64::from_bits(REQUESTED.load(Ordering::Acquire));
+            let next = idle_fire_date(now_cf, idle_interval(on_screen), requested);
             if CFRunLoopTimerGetNextFireDate(timer) < next {
                 CFRunLoopTimerSetNextFireDate(timer, next);
             }
@@ -465,6 +552,8 @@ mod driver {
             return;
         }
         let state = unsafe { &*(info as *const PumpState) };
+        // SAFETY: CFAbsoluteTimeGetCurrent only reads the clock.
+        served_requests(unsafe { CFAbsoluteTimeGetCurrent() });
         tick(state);
     }
 }
@@ -1192,6 +1281,37 @@ fn tick_off_screen(view: &View) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_tick_slows_to_a_second_only_off_screen() {
+        assert_eq!(idle_interval(true), IDLE_INTERVAL);
+        assert_eq!(idle_interval(false), BACKGROUND_IDLE_INTERVAL);
+    }
+
+    #[test]
+    fn slow_idle_tick_still_comes_when_a_request_is_due() {
+        // A request 200ms out is kept even though the tick would wait 1s.
+        assert_eq!(idle_fire_date(100., 1., 100.2), 100.2);
+        // The on-screen tick is sooner than that request, so it wins.
+        assert_eq!(
+            idle_fire_date(100., IDLE_INTERVAL, 100.2),
+            100. + IDLE_INTERVAL
+        );
+        // A request for right away made during this tick runs the next now.
+        assert_eq!(idle_fire_date(100., 1., 99.99), 100.);
+        // No request: the full idle wait.
+        assert_eq!(idle_fire_date(100., 1., f64::INFINITY), 101.);
+    }
+
+    #[test]
+    fn requests_may_ask_as_far_out_as_the_slowest_idle_tick() {
+        let expected = if cfg!(target_os = "macos") {
+            BACKGROUND_IDLE_INTERVAL
+        } else {
+            IDLE_INTERVAL
+        };
+        assert_eq!(MAX_REQUEST_DELAY, expected);
+    }
 
     #[test]
     fn tick_guard_blocks_reentrancy_and_clears_on_drop() {
