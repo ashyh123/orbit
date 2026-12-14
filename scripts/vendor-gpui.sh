@@ -17,11 +17,43 @@
 # borderless panel, where gpui gives it a hidden title bar. macOS keeps a
 # titled window out from under the menu bar, so the panels laid over the
 # browser window (the command bar) came out too low over a fullscreen one.
+#
+# patches/gpui-apple-shader-path.patch reads the sibling `gpui` crate directly
+# in `gpui_apple/build.rs` instead of depending on `gpui` as a build-dependency.
 set -euo pipefail
 
 ZED_REV=ef075910c99ce2c8fd07da4174e7c3bb71513f35
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/vendor/zed"
+PATCHES=(
+  "$ROOT/patches/gpui-bgra-surfaces.patch"
+  "$ROOT/patches/gpui-ztracing-stub.patch"
+  "$ROOT/patches/gpui-bare-popups.patch"
+  "$ROOT/patches/gpui-apple-shader-path.patch"
+)
+
+if [[ "${1:-}" == "--sync-patches" ]]; then
+  if [[ ! -d "$DEST" ]]; then
+    echo "vendor/zed does not exist; run scripts/vendor-gpui.sh first" >&2
+    exit 1
+  fi
+  for patch in "${PATCHES[@]}"; do
+    name="$(basename "$patch")"
+    if git -C "$DEST" apply --reverse --check "$patch" 2>/dev/null; then
+      echo "skip (already applied): $name"
+    else
+      git -C "$DEST" apply --check "$patch"
+      git -C "$DEST" apply "$patch"
+      echo "applied: $name"
+    fi
+  done
+  exit 0
+fi
+
+if [[ $# -gt 0 ]]; then
+  echo "usage: bash scripts/vendor-gpui.sh [--sync-patches]" >&2
+  exit 2
+fi
 
 if [[ -d "$DEST" ]]; then
   echo "vendor/zed already exists; delete it first to recreate it" >&2
@@ -31,7 +63,7 @@ fi
 mkdir -p "$ROOT/vendor"
 git clone --filter=blob:none --no-checkout https://github.com/zed-industries/zed "$DEST"
 git -C "$DEST" checkout --quiet "$ZED_REV"
-git -C "$DEST" apply "$ROOT/patches/gpui-bgra-surfaces.patch"
-git -C "$DEST" apply "$ROOT/patches/gpui-ztracing-stub.patch"
-git -C "$DEST" apply "$ROOT/patches/gpui-bare-popups.patch"
+for patch in "${PATCHES[@]}"; do
+  git -C "$DEST" apply "$patch"
+done
 echo "vendor/zed ready at $ZED_REV with the gpui patches applied"

@@ -38,7 +38,7 @@ pub fn assemble(release: bool, no_build: bool, target: &Path) -> anyhow::Result<
         build_binaries(release)?;
     }
 
-    let cef_dir = cef_dir().context(
+    let cef_dir = crate::cef_bundle::cef_dir(target, release).context(
         "could not locate CEF distribution (set CEF_PATH or ensure cef-dll-sys downloaded CEF)",
     )?;
     let out_dir = target
@@ -46,15 +46,6 @@ pub fn assemble(release: bool, no_build: bool, target: &Path) -> anyhow::Result<
         .join(EXECUTABLE);
 
     assemble_flat_bundle(&binaries_dir, &cef_dir, &out_dir)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn cef_dir() -> Option<PathBuf> {
-    cef::sys::get_cef_dir().or_else(|| {
-        std::env::var_os("CEF_PATH")
-            .map(PathBuf::from)
-            .filter(|path| path.is_dir())
-    })
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

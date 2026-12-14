@@ -10,6 +10,7 @@
 mod bundle;
 mod bundle_linux;
 mod bundle_windows;
+mod cef_bundle;
 #[cfg(target_os = "macos")]
 mod cef_kind;
 #[cfg(target_os = "macos")]

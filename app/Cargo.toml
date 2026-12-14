@@ -57,7 +57,6 @@ gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
 # bar. The SQLite that comes with macOS, so nothing has to be compiled or
 # shipped.
 rusqlite = "0.32"
-cef = { workspace = true, features = ["build-util"] }
 # Hiding the traffic lights along with the sidebar.
 objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["alloc", "std", "objc2-core-foundation", "NSArray", "NSBundle", "NSError", "NSGeometry", "NSObject", "NSString", "NSUserNotification"] }
