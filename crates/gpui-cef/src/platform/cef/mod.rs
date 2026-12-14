@@ -60,6 +60,18 @@ use std::{
 /// lives here rather than in the runtime.
 static DEV_SWITCHES: AtomicBool = AtomicBool::new(false);
 
+/// `NSActivityIdleSystemSleepDisabled` in Foundation's `NSProcessInfo.h`.
+const NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED: u64 = 1 << 20;
+/// `NSActivityUserInitiated`: `0x00FFFFFF | NSActivityIdleSystemSleepDisabled`.
+/// The sleep bit already lies inside `0x00FFFFFF`, so this value on its own
+/// keeps the Mac from idle-sleeping (BUG-061).
+const NS_ACTIVITY_USER_INITIATED: u64 = 0x00FF_FFFF | NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED;
+/// `NSActivityUserInitiatedAllowingIdleSystemSleep`: keeps App Nap away from
+/// the pump but lets the Mac idle-sleep.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const APP_NAP_ACTIVITY_OPTIONS: u64 =
+    NS_ACTIVITY_USER_INITIATED & !NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED;
+
 /// Disables macOS App Nap for the lifetime of the process so Chromium's
 /// external message pump and `CFRunLoopTimer` are not throttled while the
 /// window is occluded or parked in Stage Manager.
@@ -78,10 +90,6 @@ fn disable_app_nap() {
     if guard.is_some() {
         return;
     }
-
-    // NSActivityUserInitiatedAllowingIdleSystemSleep (0x00FFFFFF) prevents App
-    // Nap throttling while still allowing idle system sleep.
-    const NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 = 0x00FF_FFFF;
 
     // SAFETY: NSProcessInfo and NSString are Foundation classes available on
     // the main thread. `beginActivityWithOptions:reason:` returns an
@@ -105,7 +113,7 @@ fn disable_app_nap() {
         }
         let token: *mut AnyObject = msg_send![
             process_info,
-            beginActivityWithOptions: NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP,
+            beginActivityWithOptions: APP_NAP_ACTIVITY_OPTIONS,
             reason: reason
         ];
         if !token.is_null() {
@@ -2558,7 +2566,19 @@ fn framework_binary(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 mod tests {
     #[cfg(target_os = "macos")]
     use super::framework_binary;
-    use super::{PopupSeed, PopupTemplate, Shared};
+    use super::{
+        PopupSeed, PopupTemplate, Shared, APP_NAP_ACTIVITY_OPTIONS,
+        NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED,
+    };
+
+    #[test]
+    fn app_nap_activity_allows_idle_system_sleep() {
+        assert_eq!(APP_NAP_ACTIVITY_OPTIONS, 0x00EF_FFFF);
+        assert_eq!(
+            APP_NAP_ACTIVITY_OPTIONS & NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED,
+            0
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
