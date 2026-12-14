@@ -784,7 +784,7 @@
       }
       if (at && fields.length > before) fields[fields.length - 1] += at;
     }
-    if (!fields.length || (!custom && fields.length < 3)) return null;
+    if (!fields.length) return null;
     const actionRe = /save|submit|send|book|sign|register|continue|next|apply|update|create|confirm|place|pay|order|done|finish|join|subscribe|search/i;
     const allBtns = Array.from(document.querySelectorAll("button, input[type=submit], [role=button]"))
       .filter((b) => (visible(b) || panelOf(b)) && !popup(b) && b.getAttribute("role") !== "tab")
@@ -802,6 +802,7 @@
       if (b.disabled) disabledButtons.push(b.text);
       else buttons.push(b.text);
     }
+    if (!custom && fields.length < 3 && !disabledButtons.length) return null;
     return { fields, buttons: buttons.slice(0, 4), disabledButtons: disabledButtons.slice(0, 4) };
   }
 
