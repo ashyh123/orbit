@@ -138,6 +138,23 @@ pub fn dialog_blocks_message(kind: &str, message: &str) -> String {
     )
 }
 
+/// What `click` says it did. The nudge to take a snapshot is left out when
+/// one is already attached (`then_snapshot`).
+pub fn click_reply(name: &str, went: Option<&str>, snapshot_attached: bool) -> String {
+    let mut text = format!("Clicked {name}.");
+    if let Some(to) = went {
+        text.push_str(&format!(" The page went to {to}."));
+    }
+    if !snapshot_attached {
+        text.push_str(if went.is_some() {
+            " Take a new snapshot."
+        } else {
+            " Take a new snapshot to see what changed."
+        });
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +276,24 @@ mod tests {
         );
         assert!(dialog_blocks_message("", "hi").starts_with("A dialog is open"));
         assert!(dialog_blocks_message("alert", "hi").starts_with("An alert dialog is open"));
+    }
+    #[test]
+    fn click_reply_reports_navigation_and_skips_nudge_with_snapshot() {
+        assert_eq!(
+            click_reply("the button \"Go\"", None, false),
+            "Clicked the button \"Go\". Take a new snapshot to see what changed."
+        );
+        assert_eq!(
+            click_reply("the button \"Go\"", Some("https://a.test/post"), false),
+            "Clicked the button \"Go\". The page went to https://a.test/post. Take a new snapshot."
+        );
+        assert_eq!(
+            click_reply("the button \"Go\"", Some("https://a.test/post"), true),
+            "Clicked the button \"Go\". The page went to https://a.test/post."
+        );
+        assert_eq!(
+            click_reply("the button \"Go\"", None, true),
+            "Clicked the button \"Go\"."
+        );
     }
 }

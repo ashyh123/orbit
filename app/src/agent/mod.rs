@@ -16,18 +16,14 @@
 //! in it, going into those of the person's spaces they have opened to agents,
 //! and taking over the person's own windows via `take_over`.
 
-pub(crate) mod api_index;
+pub use orbit_agent_core::input::replies;
+pub use orbit_agent_core::input::scroll_settle;
+pub use orbit_agent_core::{api_index, policy, sanitizer, server, snapshot};
 pub mod audit;
 pub(crate) mod fast_router;
 mod native_tools;
 pub mod page;
 pub mod pinned_context;
-pub(crate) mod policy;
-pub mod replies;
-pub(crate) mod sanitizer;
-mod scroll_settle;
-pub mod server;
-pub mod snapshot;
 pub mod tools;
 
 use std::{
@@ -373,7 +369,7 @@ pub fn apply_setting(cx: &mut App) {
                 return;
             };
             let inbound = agents.inbound.clone();
-            let fast_router = Arc::clone(&agents.fast_router);
+            let fast_router = Arc::clone(&agents.fast_router) as Arc<dyn server::FastDispatch>;
             match server::serve_with_router(&path, inbound, Some(fast_router)) {
                 Ok(serving) => {
                     log::info!("agents: listening at {}", path.display());

@@ -452,7 +452,8 @@ fn hold_to_guardrails(connection: u64, cx: &mut App) {
     };
     let (window, space_id) = (agent.window, agent.space_id);
     let allowed = agent.scope.allowed_domains.clone();
-    let blocked = crate::agent::policy::effective_blocked_domains(&crate::settings::current());
+    let blocked =
+        crate::agent::policy::effective_blocked_domains(&crate::settings::current().agent_policy());
     if let Some(window) = window {
         window
             .update(cx, |this, _, cx| {
@@ -778,24 +779,7 @@ fn current_page_url_for_call(connection: u64, params: &Value, cx: &mut AsyncApp)
         .filter(|url| !url.is_empty())
 }
 
-fn sanitize_json_strings(value: &mut Value, mode: crate::settings::AgentSecurityMode, nonce: &str) {
-    match value {
-        Value::String(s) => {
-            *s = crate::agent::sanitizer::sanitize_page_output(s, mode, nonce, false);
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                sanitize_json_strings(item, mode, nonce);
-            }
-        }
-        Value::Object(map) => {
-            for (_, v) in map.iter_mut() {
-                sanitize_json_strings(v, mode, nonce);
-            }
-        }
-        _ => {}
-    }
-}
+use crate::agent::sanitizer::sanitize_json_strings;
 
 async fn run(
     connection: u64,
@@ -810,7 +794,7 @@ async fn run(
     let settings = crate::settings::current();
     let current_page_url = current_page_url_for_call(connection, params, cx);
     match crate::agent::policy::evaluate_tool_call(
-        &settings,
+        &settings.agent_policy(),
         method,
         params,
         current_page_url.as_deref(),
@@ -1343,7 +1327,8 @@ fn find_human_window(
     caller_connection: Option<u64>,
     cx: &mut App,
 ) -> Option<(WindowHandle<BrowserWindow>, u64, String, Option<String>)> {
-    let allow_private = crate::agent::policy::allow_private_windows(&crate::settings::current());
+    let allow_private =
+        crate::agent::policy::allow_private_windows(&crate::settings::current().agent_policy());
     cx.window_stack()
         .unwrap_or_else(|| cx.windows())
         .into_iter()
@@ -1648,7 +1633,8 @@ fn find_switch_space_in_windows(
     caller_connection: u64,
     cx: &mut App,
 ) -> WindowSpaceLookup {
-    let allow_private = crate::agent::policy::allow_private_windows(&crate::settings::current());
+    let allow_private =
+        crate::agent::policy::allow_private_windows(&crate::settings::current().agent_policy());
     let mut busy: Option<String> = None;
     let windows = cx.window_stack().unwrap_or_else(|| cx.windows());
     for window in windows

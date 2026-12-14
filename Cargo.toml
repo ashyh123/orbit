@@ -5,6 +5,7 @@ exclude = ["vendor"]
 members = [
     "crates/gpui-cef",
     "crates/orbit-agent",
+    "crates/orbit-agent-core",
     "crates/orbit-core",
     "crates/orbit-extensions",
     "crates/orbit-helper",

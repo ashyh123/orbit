@@ -23,7 +23,14 @@ use orbit_agent::{
     socket::{peer_identity, stop_pair, Listener, PeerIdentity, Stop, Stopped, Stream},
 };
 
-use super::fast_router::FastRouter;
+/// Hot-path request dispatcher invoked on the socket reader thread before
+/// falling back to the main-thread `inbound` channel.
+pub trait FastDispatch: Send + Sync {
+    fn try_cancel(&self, connection: u64, request: &Request) -> bool;
+    fn try_dispatch(&self, connection: u64, request: &Request) -> bool;
+    fn begin_slow_request(&self, connection: u64);
+    fn end_slow_request(&self, connection: u64);
+}
 
 /// Where a connection's replies go, one line each, without the newline.
 pub type Replies = mpsc::Sender<String>;
@@ -62,10 +69,10 @@ pub fn serve(path: &Path, inbound: UnboundedSender<Inbound>) -> io::Result<Servi
 
 /// Serves the socket at `path`, routing eligible hot-path requests through
 /// `fast_router` when present before falling back to `inbound`.
-pub(crate) fn serve_with_router(
+pub fn serve_with_router(
     path: &Path,
     inbound: UnboundedSender<Inbound>,
-    fast_router: Option<Arc<FastRouter>>,
+    fast_router: Option<Arc<dyn FastDispatch>>,
 ) -> io::Result<Serving> {
     let listener = Listener::bind(path)?;
     let (stop, stopped) = stop_pair()?;
@@ -105,7 +112,7 @@ fn accept(
     stopped: &Stopped,
     open: &Arc<Mutex<HashMap<u64, Stream>>>,
     inbound: &UnboundedSender<Inbound>,
-    fast_router: Option<&Arc<FastRouter>>,
+    fast_router: Option<&Arc<dyn FastDispatch>>,
 ) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     loop {
@@ -136,7 +143,7 @@ fn start_connection(
     stream: Stream,
     open: &Arc<Mutex<HashMap<u64, Stream>>>,
     inbound: &UnboundedSender<Inbound>,
-    fast_router: Option<Arc<FastRouter>>,
+    fast_router: Option<Arc<dyn FastDispatch>>,
 ) -> io::Result<()> {
     let peer = peer_identity(&stream).unwrap_or_default();
     let reader = stream.try_clone()?;
@@ -196,7 +203,7 @@ fn read_requests(
     stream: Stream,
     replies: &Replies,
     inbound: &UnboundedSender<Inbound>,
-    fast_router: Option<&FastRouter>,
+    fast_router: Option<&dyn FastDispatch>,
 ) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();

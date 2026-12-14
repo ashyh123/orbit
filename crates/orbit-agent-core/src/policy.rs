@@ -2,16 +2,56 @@
 //!
 //! Pure policy module (no GPUI or CEF dependencies) that decides whether an
 //! agent tool call should be allowed, denied, or confirmed by the user based on
-//! [`crate::settings::Settings`] and [`crate::settings::AgentSecurityMode`].
+//! [`PolicyConfig`] and [`AgentSecurityMode`].
 
 use std::{
     env, fs,
     path::{Component, Path, PathBuf},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::settings::{AgentSecurityMode, Settings};
+/// Security posture controlling what browser agents are permitted to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSecurityMode {
+    /// Confirms risky actions on sensitive sites and refuses blocked ones.
+    Balanced,
+    Strict,
+    /// The default: agents may do whatever the person can, as `AGENTS.md`
+    /// says. The person can choose a tighter mode in Settings.
+    #[default]
+    Unrestricted,
+}
+
+impl AgentSecurityMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Strict => "strict",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "balanced" => Some(Self::Balanced),
+            "strict" => Some(Self::Strict),
+            "unrestricted" => Some(Self::Unrestricted),
+            _ => None,
+        }
+    }
+}
+
+/// Minimal policy configuration extracted from browser settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyConfig {
+    pub mode: AgentSecurityMode,
+    pub allow_private_windows: bool,
+    pub blocked_domains: Vec<String>,
+    pub confirm_domains: Vec<String>,
+}
 
 /// Result of evaluating an agent action or path against the security policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,19 +108,18 @@ const DENIED_EXACT_FILENAMES: &[&str] = &[
 ];
 
 /// Whether agents are permitted to access private/incognito windows.
-pub fn allow_private_windows(settings: &Settings) -> bool {
-    settings.agent_security_mode == AgentSecurityMode::Unrestricted
-        || settings.agent_allow_private_windows
+pub fn allow_private_windows(policy: &PolicyConfig) -> bool {
+    policy.mode == AgentSecurityMode::Unrestricted || policy.allow_private_windows
 }
 
 /// Effective list of blocked domains combining built-ins and user settings.
-pub fn effective_blocked_domains(settings: &Settings) -> Vec<String> {
-    merge_domain_lists(BUILTIN_BLOCKED_DOMAINS, &settings.agent_blocked_domains)
+pub fn effective_blocked_domains(policy: &PolicyConfig) -> Vec<String> {
+    merge_domain_lists(BUILTIN_BLOCKED_DOMAINS, &policy.blocked_domains)
 }
 
 /// Effective list of confirmation-required domains combining built-ins and user settings.
-pub fn effective_confirm_domains(settings: &Settings) -> Vec<String> {
-    merge_domain_lists(BUILTIN_CONFIRM_DOMAINS, &settings.agent_confirm_domains)
+pub fn effective_confirm_domains(policy: &PolicyConfig) -> Vec<String> {
+    merge_domain_lists(BUILTIN_CONFIRM_DOMAINS, &policy.confirm_domains)
 }
 
 fn merge_domain_lists(builtin: &[&str], custom: &[String]) -> Vec<String> {
@@ -488,17 +527,17 @@ fn write_path_for_tool<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
 
 /// Evaluates an agent tool call against the configured security policy.
 pub fn evaluate_tool_call(
-    settings: &Settings,
+    policy: &PolicyConfig,
     method: &str,
     params: &Value,
     current_page_url: Option<&str>,
 ) -> PolicyDecision {
-    let mode = settings.agent_security_mode;
+    let mode = policy.mode;
     if mode == AgentSecurityMode::Unrestricted {
         return PolicyDecision::Allow;
     }
 
-    let blocked = effective_blocked_domains(settings);
+    let blocked = effective_blocked_domains(policy);
     for url in collect_target_urls(method, params) {
         if host_matches(url, &blocked) {
             return PolicyDecision::Deny {
@@ -603,7 +642,7 @@ pub fn evaluate_tool_call(
 
     if acts {
         if let Some(page_url) = current_page_url {
-            let confirm_domains = effective_confirm_domains(settings);
+            let confirm_domains = effective_confirm_domains(policy);
             if host_matches(page_url, &confirm_domains) {
                 return PolicyDecision::Confirm {
                     rule: "confirm_domain_action",
@@ -624,10 +663,10 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
-    fn settings_with_mode(mode: AgentSecurityMode) -> Settings {
-        Settings {
-            agent_security_mode: mode,
-            ..Settings::default()
+    fn settings_with_mode(mode: AgentSecurityMode) -> PolicyConfig {
+        PolicyConfig {
+            mode,
+            ..PolicyConfig::default()
         }
     }
 
@@ -660,11 +699,11 @@ mod tests {
     fn allow_private_windows_respects_mode_and_setting() {
         let mut s = settings_with_mode(AgentSecurityMode::Balanced);
         assert!(!allow_private_windows(&s));
-        s.agent_allow_private_windows = true;
+        s.allow_private_windows = true;
         assert!(allow_private_windows(&s));
 
         let mut u = settings_with_mode(AgentSecurityMode::Unrestricted);
-        u.agent_allow_private_windows = false;
+        u.allow_private_windows = false;
         assert!(allow_private_windows(&u));
     }
 
