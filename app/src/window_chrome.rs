@@ -64,73 +64,6 @@ mod imp {
         }
     }
 
-    /// Core Graphics' affine transform, for sliding the traffic lights.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGAffineTransform {
-        a: f64,
-        b: f64,
-        c: f64,
-        d: f64,
-        tx: f64,
-        ty: f64,
-    }
-
-    // SAFETY: six doubles, as Core Graphics declares it.
-    unsafe impl objc2::Encode for CGAffineTransform {
-        const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
-            "CGAffineTransform",
-            &[
-                objc2::Encoding::Double,
-                objc2::Encoding::Double,
-                objc2::Encoding::Double,
-                objc2::Encoding::Double,
-                objc2::Encoding::Double,
-                objc2::Encoding::Double,
-            ],
-        );
-    }
-
-    /// Draws the traffic lights `offset` points to the right of their place
-    /// (left, if negative) and `alpha` solid, from 0 to 1: they ride and fade
-    /// with the sidebar they sit in. Only how their layers are drawn changes:
-    /// AppKit puts the buttons themselves straight back when they are moved.
-    pub fn place_traffic_lights(window: &Window, offset: f32, alpha: f32) {
-        let Some(ns_window) = ns_window_ptr(window) else {
-            return;
-        };
-        // SAFETY: as in `set_traffic_lights_hidden`.
-        unsafe {
-            let ns_window = &*ns_window;
-            let transaction = objc2::runtime::AnyClass::get(c"CATransaction");
-            // Layer changes animate by default; these have to follow the sidebar
-            // frame by frame.
-            if let Some(transaction) = transaction {
-                let _: () = msg_send![transaction, begin];
-                let _: () = msg_send![transaction, setDisableActions: Bool::YES];
-            }
-            for kind in [0u64, 1, 2] {
-                let button: *mut AnyObject = msg_send![ns_window, standardWindowButton: kind];
-                let Some(button) = button.as_ref() else {
-                    continue;
-                };
-                let layer: *mut AnyObject = msg_send![button, layer];
-                if let Some(layer) = layer.as_ref() {
-                    // On the layer too: a new alpha for the button itself has
-                    // AppKit lay the titlebar out again, back at its defaults.
-                    let _: () = msg_send![layer, setOpacity: alpha];
-                    // Only sideways: AppKit keeps a shift of its own in there.
-                    let mut slide: CGAffineTransform = msg_send![layer, affineTransform];
-                    slide.tx = offset as f64;
-                    let _: () = msg_send![layer, setAffineTransform: slide];
-                }
-            }
-            if let Some(transaction) = transaction {
-                let _: () = msg_send![transaction, commit];
-            }
-        }
-    }
-
     /// Lets the user resize a window opened without a titlebar, which gpui
     /// leaves at a fixed size whatever `is_resizable` says.
     pub fn make_resizable(window: &Window) {
@@ -774,7 +707,6 @@ mod imp {
     pub struct ScreenFrame;
 
     pub fn set_traffic_lights_hidden(_window: &Window, _hidden: bool) {}
-    pub fn place_traffic_lights(_window: &Window, _offset: f32, _alpha: f32) {}
     pub fn make_resizable(_window: &Window) {}
     pub fn hold_size(_window: &Window, _size: Option<(f64, f64)>) {}
     pub fn grow_to(_window: &Window, _width: f64, _height: f64) {}

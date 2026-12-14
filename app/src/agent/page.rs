@@ -1506,32 +1506,6 @@ impl Page {
         Ok(loader)
     }
 
-    /// Zero-CDP renderer shared-memory snapshot fast path.
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn snapshot_fast(
-        &self,
-        bridge: &gpui_cef::RendererBridge,
-        interactive: bool,
-        scope: Scope,
-        selector: Option<&str>,
-        root_renderer: Option<(String, u32)>,
-        prev_renderer_refs: Option<&HashMap<(String, u32), String>>,
-        next_ref_start: usize,
-    ) -> Result<SnapshotResult, String> {
-        self.snapshot_fast_with_options(
-            bridge,
-            Options {
-                interactive,
-                ..Options::default()
-            },
-            scope,
-            selector,
-            root_renderer,
-            prev_renderer_refs,
-            next_ref_start,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn snapshot_fast_with_options(
         &self,
