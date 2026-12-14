@@ -18,9 +18,7 @@ use std::{
 use serde_json::{Map, Value};
 
 pub use orbit_core::prefs::{new_space_id, SavedFolder};
-pub use orbit_core::store::{
-    load_object, save_object, set_aside, version_of, write_atomic, write_versioned,
-};
+pub use orbit_core::store::{load_object, save_object, set_aside, write_atomic, write_versioned};
 use orbit_core::store::{write_atomic_checked, write_raw_atomic};
 
 pub type SavedPin = orbit_core::prefs::SavedPin<Arc<gpui::RenderImage>>;
@@ -133,22 +131,6 @@ fn favicon_path(url: &str) -> Option<PathBuf> {
             .join("pin-icons")
             .join(orbit_core::prefs::favicon_filename(url)),
     )
-}
-
-pub fn read_pins(pins: Option<&Value>) -> Vec<SavedPin> {
-    orbit_core::prefs::read_pins_with(pins, crate::extensions::current_address, |saved| {
-        favicon_path(saved).and_then(|path| load_favicon(&path))
-    })
-}
-
-pub fn read_spaces(spaces: &[Value]) -> Vec<SavedSpace> {
-    orbit_core::prefs::read_spaces_with(spaces, crate::extensions::current_address, |saved| {
-        favicon_path(saved).and_then(|path| load_favicon(&path))
-    })
-}
-
-pub fn adopt_shared_favorites(spaces: &mut [SavedSpace], favorites: Vec<SavedPin>, current: usize) {
-    orbit_core::prefs::adopt_shared_favorites(spaces, favorites, current);
 }
 
 /// The saved spaces and favorites, as they are in the file, to take elsewhere.
@@ -375,7 +357,7 @@ mod tests {
         let (spaces, _) = orbit_core::prefs::parse_spaces(
             &load_object(&path).into_map(),
             |u| u.to_string(),
-            |_| None,
+            |_| None::<Arc<gpui::RenderImage>>,
         );
         assert_eq!(spaces[0].name, "Newer");
         fs::remove_dir_all(&dir).ok();

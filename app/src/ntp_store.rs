@@ -11,9 +11,9 @@ use crate::prefs::profile_dir;
 
 pub use orbit_core::ntp_store::{
     add_shortcut, apply_shortcut_edit, badge_color_for_host, ensure_shortcut_ids,
-    load_ntp_prefs_from, next_shortcut_id, normalize_shortcut_url, remove_shortcut_by_id,
-    resolve_shortcuts, save_ntp_prefs_to, update_ntp_prefs_at, NtpLogo, NtpPrefs, NtpShortcut,
-    NtpTheme, ResolvedShortcut, ShortcutEditResult, TopSite, PREFS_FILE,
+    load_ntp_prefs_from, normalize_shortcut_url, remove_shortcut_by_id, resolve_shortcuts,
+    update_ntp_prefs_at, NtpLogo, NtpPrefs, NtpShortcut, NtpTheme, ResolvedShortcut,
+    ShortcutEditResult, TopSite, PREFS_FILE,
 };
 
 struct NtpPrefsStoreHandle(Entity<NtpPrefsStore>);
