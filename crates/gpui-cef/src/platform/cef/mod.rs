@@ -60,6 +60,61 @@ use std::{
 /// lives here rather than in the runtime.
 static DEV_SWITCHES: AtomicBool = AtomicBool::new(false);
 
+/// Disables macOS App Nap for the lifetime of the process so Chromium's
+/// external message pump and `CFRunLoopTimer` are not throttled while the
+/// window is occluded or parked in Stage Manager.
+#[cfg(target_os = "macos")]
+fn disable_app_nap() {
+    use std::sync::{Mutex, OnceLock};
+
+    use objc2::{
+        msg_send,
+        runtime::{AnyClass, AnyObject},
+    };
+
+    static ACTIVITY_TOKEN: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+    let slot = ACTIVITY_TOKEN.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return;
+    }
+
+    // NSActivityUserInitiatedAllowingIdleSystemSleep (0x00FFFFFF) prevents App
+    // Nap throttling while still allowing idle system sleep.
+    const NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 = 0x00FF_FFFF;
+
+    // SAFETY: NSProcessInfo and NSString are Foundation classes available on
+    // the main thread. `beginActivityWithOptions:reason:` returns an
+    // autoreleased token; retain it so it stays alive for the process lifetime.
+    unsafe {
+        let (Some(process_info_cls), Some(ns_string_cls)) =
+            (AnyClass::get(c"NSProcessInfo"), AnyClass::get(c"NSString"))
+        else {
+            return;
+        };
+        let process_info: *mut AnyObject = msg_send![process_info_cls, processInfo];
+        if process_info.is_null() {
+            return;
+        }
+        let reason: *mut AnyObject = msg_send![
+            ns_string_cls,
+            stringWithUTF8String: c"Keep Chromium message pump responsive".as_ptr()
+        ];
+        if reason.is_null() {
+            return;
+        }
+        let token: *mut AnyObject = msg_send![
+            process_info,
+            beginActivityWithOptions: NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP,
+            reason: reason
+        ];
+        if !token.is_null() {
+            let _: *mut AnyObject = msg_send![token, retain];
+            *guard = Some(token as usize);
+        }
+    }
+}
+
 pub(crate) fn dev_switch(name: &str) -> bool {
     DEV_SWITCHES.load(Ordering::Relaxed) && std::env::var_os(name).is_some()
 }
@@ -241,6 +296,8 @@ impl Runtime {
         // asleep. The pump used to start with the first webview, so until a
         // tab was woken Chromium answered nothing, its helper processes gave
         // up waiting for it, and no extension loaded, Orbit's own included.
+        #[cfg(target_os = "macos")]
+        disable_app_nap();
         pump::ensure_running();
 
         Ok(())
@@ -868,23 +925,21 @@ impl Webview {
         let accelerated = cfg!(target_os = "macos") && options.accelerated && parent_view.is_none();
         #[cfg(target_os = "macos")]
         let window_info = match parent_view {
-            Some(parent_view) => {
-                let size = window.viewport_size();
-                WindowInfo {
-                    parent_view,
-                    // Placed properly once layout runs (see `native`).
-                    bounds: cef::Rect {
-                        x: 0,
-                        y: 0,
-                        width: f32::from(size.width) as i32,
-                        height: f32::from(size.height) as i32,
-                    },
-                    // Alloy: a bare page with no Chrome UI or Chrome keyboard
-                    // shortcuts of its own; the app provides those.
-                    runtime_style: cef::RuntimeStyle::ALLOY,
-                    ..Default::default()
-                }
-            }
+            Some(parent_view) => WindowInfo {
+                parent_view,
+                // Start inside `initial_bounds` rather than covering the full
+                // window before GPUI's first `prepaint`.
+                bounds: cef::Rect {
+                    x: f32::from(initial_bounds.origin.x).round() as i32,
+                    y: f32::from(initial_bounds.origin.y).round() as i32,
+                    width: (f32::from(initial_bounds.size.width).round() as i32).max(1),
+                    height: (f32::from(initial_bounds.size.height).round() as i32).max(1),
+                },
+                // Alloy: a bare page with no Chrome UI or Chrome keyboard
+                // shortcuts of its own; the app provides those.
+                runtime_style: cef::RuntimeStyle::ALLOY,
+                ..Default::default()
+            },
             None => WindowInfo {
                 windowless_rendering_enabled: 1,
                 // Receive frames through a shared texture (IOSurface).
@@ -973,6 +1028,9 @@ impl Webview {
             });
             match view {
                 Some(view) => {
+                    if initial_bounds.size.width > px(0.) && initial_bounds.size.height > px(0.) {
+                        view.set_frame(initial_bounds, None, &[]);
+                    }
                     // Now rather than from the pump: until then it covers the
                     // window.
                     view.set_hidden(options.hidden);
@@ -1741,38 +1799,63 @@ impl Webview {
     }
 
     fn set_web_lifecycle_state(&self, state: &str) -> bool {
-        use cef::ImplDictionaryValue as _;
         #[cfg(target_os = "macos")]
         if self.shared.webkit().is_some() {
             return false;
         }
-        let (Some(host), Some(mut params)) = (self.host(), cef::dictionary_value_create()) else {
+        let Some(host) = self.host() else {
             return false;
         };
-        params.set_string(Some(&"state".into()), Some(&state.into()));
-        host.execute_dev_tools_method(
-            0,
-            Some(&"Page.setWebLifecycleState".into()),
-            Some(&mut params),
-        );
-        true
+        shared::send_web_lifecycle_state(&host, state)
+    }
+
+    /// Wakes a visible webview after window activation or macOS occlusion /
+    /// Stage Manager backgrounding so timers and compositing resume promptly.
+    pub fn wake_from_background(&self) {
+        pump::schedule(0.);
+        if self.shared.is_hidden() {
+            return;
+        }
+        self.unfreeze();
+        if self.shared.is_windowed() {
+            self.shared.request_native_wake();
+        } else {
+            self.request_fresh_osr_frame();
+        }
     }
 
     /// Tells CEF whether the page is on screen. A hidden page stops painting
     /// and throttles its timers, which is what keeps background tabs cheap.
     pub fn set_hidden(&self, hidden: bool) {
-        self.shared.transition_hidden(hidden, || {
-            self.set_web_lifecycle_state("active");
-        });
-        if let Some(host) = self.host() {
-            host.was_hidden(hidden as _);
-        }
         if self.shared.is_windowed() {
-            self.shared.request_native_hidden(hidden);
-        } else {
-            self.shared.set_osr_hidden(hidden);
             if hidden {
+                if let Some(host) = self.host() {
+                    host.was_hidden(1);
+                }
+            }
+            self.shared.queue_windowed_hidden(hidden);
+            if !hidden {
+                if let Some(host) = self.host() {
+                    host.was_hidden(0);
+                }
+            }
+        } else {
+            if !hidden {
+                if let Some(host) = self.host() {
+                    host.was_hidden(0);
+                }
+            }
+            self.shared.transition_hidden(hidden, || {
+                self.set_web_lifecycle_state("active");
+            });
+            if hidden {
+                if let Some(host) = self.host() {
+                    host.was_hidden(1);
+                }
+                self.shared.set_osr_hidden(true);
                 self.shared.release_osr_buffers();
+            } else {
+                self.shared.set_osr_hidden(false);
             }
         }
     }

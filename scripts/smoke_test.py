@@ -1139,10 +1139,41 @@ def check_download_and_page(ctx):
         ctx.leave(downloads_page)
 
 
+def wait_for_chrome_inset_viewport(page, timeout=5, interval=0.2):
+    """Waits until page viewport is positive, inset by browser chrome, and
+    unchanged across two consecutive polls (not mid-resize)."""
+    state = {"prev": None, "last": None}
+
+    def settled():
+        metrics = page.peek(
+            "[window.innerWidth, window.innerHeight, window.outerWidth, window.outerHeight]"
+        )
+        if not metrics or len(metrics) < 4:
+            state["prev"] = None
+            return None
+        iw, ih, ow, oh = metrics[:4]
+        state["last"] = [iw, ih, ow, oh]
+        if iw > 0 and ih > 0 and ((ow - iw) > 2 or (oh - ih) > 2):
+            current = (iw, ih, ow, oh)
+            if state["prev"] == current:
+                return (iw, ih)
+            state["prev"] = current
+            return None
+        state["prev"] = None
+        return None
+
+    before = wait_until(settled, timeout, interval)
+    if not before:
+        raise Failed(
+            f"viewport did not settle with chrome inset within {timeout}s: last {state['last']}"
+        )
+    return before
+
+
 @check("fullscreen", "Fullscreen fills the screen")
 def check_fullscreen(ctx):
     page = ctx.page()
-    before = page.viewport()
+    before = wait_for_chrome_inset_viewport(page)
     page.eval(
         "document.documentElement.requestFullscreen().then(() => true)",
         await_promise=True,

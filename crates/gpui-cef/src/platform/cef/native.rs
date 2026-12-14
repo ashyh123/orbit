@@ -826,6 +826,32 @@ mod macos {
             }
         }
 
+        /// Wakes the view from macOS occlusion or Stage Manager backgrounding
+        /// by requesting AppKit redraws of the page and clip views.
+        pub(crate) fn wake_after_occlusion(&self) {
+            // SAFETY: `self.page` and `self.clip` are live `NSView`s on the main thread.
+            unsafe {
+                let _: () = msg_send![self.page(), setNeedsDisplay: Bool::YES];
+                let _: () = msg_send![self.clip(), setNeedsDisplay: Bool::YES];
+            }
+        }
+
+        /// Returns whether the hosting `NSWindow` is currently visible
+        /// (`NSWindowOcclusionStateVisible`), i.e. not occluded or hidden by
+        /// Stage Manager or another application.
+        pub(crate) fn window_is_visible(&self) -> bool {
+            const NS_WINDOW_OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
+            // SAFETY: `self.host()` is a live `NSView` on the main thread.
+            unsafe {
+                let window: *mut AnyObject = msg_send![self.host(), window];
+                let Some(window) = window.as_ref() else {
+                    return false;
+                };
+                let state: usize = msg_send![window, occlusionState];
+                (state & NS_WINDOW_OCCLUSION_STATE_VISIBLE) != 0
+            }
+        }
+
         pub(crate) fn set_hidden(&self, hidden: bool) {
             // SAFETY: as above. Hiding the clip too keeps an empty clip from
             // taking clicks meant for gpui.
@@ -1138,6 +1164,12 @@ mod stub {
         pub(crate) fn dispose(self) {}
 
         pub(crate) fn set_veiled(&self, _veiled: bool) {}
+
+        pub(crate) fn wake_after_occlusion(&self) {}
+
+        pub(crate) fn window_is_visible(&self) -> bool {
+            true
+        }
 
         pub(crate) fn set_hidden(&self, _hidden: bool) {}
 

@@ -622,8 +622,13 @@ impl BrowserWindow {
         // after this update, when the window can be read again.
         cx.observe_self(|_, cx| cx.defer(pages::sync_history_menu))
             .detach();
-        cx.observe_window_activation(window, |_, _, cx| cx.defer(pages::sync_history_menu))
-            .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.wake_visible_panes(cx);
+            }
+            cx.defer(pages::sync_history_menu);
+        })
+        .detach();
         // An agent's window keeps to its own space and is not kept for the
         // next launch. It goes without extensions for now.
         if !this.is_private() && !this.is_agent() {
@@ -638,6 +643,17 @@ impl BrowserWindow {
     }
 
     // The sidebar
+
+    fn wake_visible_panes(&self, cx: &App) {
+        let visible = self.visible_pane_ids();
+        for tab in self.tabs_in_view() {
+            if visible.contains(&tab.id) {
+                if let Some(webview) = &tab.webview {
+                    webview.read(cx).wake_from_background();
+                }
+            }
+        }
+    }
 
     /// Cmd-T opens the command bar empty, for a new tab. Cmd-L, or a click on
     /// the address, opens it on the current URL, selected so typing replaces

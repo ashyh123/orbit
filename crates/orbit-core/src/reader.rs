@@ -312,4 +312,305 @@ mod tests {
         let article = article(&text, "https://example.com/").unwrap();
         assert_eq!(article["blocks"][1]["items"].as_array().unwrap().len(), 1);
     }
+
+    fn run_reader_js(page_setup_js: &str, url: &str) -> Option<Value> {
+        use std::process::Command;
+
+        let has_node = Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_node {
+            eprintln!("skipping reader.js execution test: node not found");
+            return None;
+        }
+
+        let harness = format!(
+            r#"
+const Node = {{ TEXT_NODE: 3, ELEMENT_NODE: 1 }};
+globalThis.Node = Node;
+globalThis.getComputedStyle = (el) => ({{
+  display: el._style?.display ?? 'block',
+  visibility: el._style?.visibility ?? 'visible',
+}});
+
+function matchesSelector(el, sel) {{
+  if (!el || el.nodeType !== 1) return false;
+  return sel.split(',').map((s) => s.trim()).some((part) => {{
+    let rest = part;
+    const attrs = [];
+    rest = rest.replace(/\[([^\]]+)\]/g, (_, expr) => {{
+      const eq = expr.indexOf('=');
+      if (eq === -1) attrs.push([expr.trim(), null]);
+      else attrs.push([expr.slice(0, eq).trim(), expr.slice(eq + 1).trim().replace(/^["']|["']$/g, '')]);
+      return '';
+    }});
+    const tagMatch = rest.match(/^[a-zA-Z0-9-]+/);
+    if (tagMatch && el.tagName !== tagMatch[0].toUpperCase()) return false;
+    const idMatch = rest.match(/#([a-zA-Z0-9_-]+)/);
+    if (idMatch && el.id !== idMatch[1]) return false;
+    for (const [k, v] of attrs) {{
+      const actual = el.getAttribute(k);
+      if (actual === null) return false;
+      if (v !== null && actual !== v) return false;
+    }}
+    return true;
+  }});
+}}
+
+function textNode(text) {{
+  return {{ nodeType: 3, textContent: text, childNodes: [], children: [] }};
+}}
+
+function el(tag, attrs = {{}}, children = [], style = {{}}) {{
+  const node = {{
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    id: attrs.id ?? '',
+    className: attrs.class ?? attrs.className ?? '',
+    content: attrs.content ?? '',
+    href: attrs.href ?? '',
+    src: attrs.src ?? '',
+    currentSrc: attrs.currentSrc ?? '',
+    srcset: attrs.srcset ?? '',
+    alt: attrs.alt ?? '',
+    naturalWidth: attrs.naturalWidth ?? 800,
+    _attrs: attrs,
+    _style: style,
+    parentElement: null,
+    childNodes: [],
+    children: [],
+    getAttribute(name) {{
+      return Object.prototype.hasOwnProperty.call(this._attrs, name) ? String(this._attrs[name]) : null;
+    }},
+    get textContent() {{
+      return this.childNodes.map((c) => c.textContent).join('');
+    }},
+    querySelectorAll(sel) {{
+      const out = [];
+      const walk = (n) => {{
+        for (const c of n.children) {{
+          if (matchesSelector(c, sel)) out.push(c);
+          walk(c);
+        }}
+      }};
+      walk(this);
+      return out;
+    }},
+    querySelector(sel) {{
+      return this.querySelectorAll(sel)[0] ?? null;
+    }},
+    closest(sel) {{
+      for (let at = this; at; at = at.parentElement) {{
+        if (matchesSelector(at, sel)) return at;
+      }}
+      return null;
+    }},
+  }};
+  for (const child of children) {{
+    const c = typeof child === 'string' ? textNode(child) : child;
+    c.parentElement = node;
+    node.childNodes.push(c);
+    if (c.nodeType === 1) node.children.push(c);
+  }}
+  return node;
+}}
+
+const page = (() => {{
+{page_setup_js}
+}})();
+
+globalThis.location = {{ hostname: page.hostname ?? 'www.example.com' }};
+globalThis.document = {{
+  title: page.title ?? '',
+  baseURI: page.baseURI ?? 'https://www.example.com/news/story',
+  head: page.head,
+  body: page.body,
+  documentElement: el('html', {{}}, [page.head, page.body]),
+  querySelectorAll(sel) {{
+    return this.documentElement.querySelectorAll(sel);
+  }},
+  querySelector(sel) {{
+    return this.documentElement.querySelector(sel);
+  }},
+}};
+
+const captured = [];
+const origDebug = console.debug;
+console.debug = (msg) => {{
+  if (typeof msg === 'string' && msg.startsWith('gpui-cef:message:orbit-reader:')) {{
+    captured.push(msg);
+  }} else {{
+    origDebug(msg);
+  }}
+}};
+
+{script}
+
+const payload = captured.map((line) => line.split(':').slice(6).join(':')).join('');
+process.stdout.write(payload);
+"#,
+            page_setup_js = page_setup_js,
+            script = script("testnonce")
+        );
+
+        let output = Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("failed to execute node");
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let raw = String::from_utf8(output.stdout).expect("utf8 stdout");
+        Some(article(&raw, url).expect("reader::article should accept extracted payload"))
+    }
+
+    fn blocks_text(article: &Value) -> String {
+        article["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["c"].as_array())
+            .flat_map(|runs| runs.iter().filter_map(|r| r["t"].as_str()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn extracts_bbc_style_componentized_article() {
+        let setup = r#"
+const head = el('head', {}, [
+  el('meta', { property: 'og:title', content: 'Global summit opens in Geneva' }),
+  el('meta', { property: 'article:author', content: 'https://www.bbc.com/news/authors/jane-reporter' }),
+  el('script', { type: 'application/ld+json' }, [JSON.stringify({
+    '@type': 'NewsArticle',
+    author: [{ '@type': 'Person', name: 'Jane Reporter' }],
+    publisher: { '@type': 'NewsMediaOrganization', name: 'BBC News' },
+  })]),
+]);
+const tailParagraphs = Array.from({ length: 8 }, (_, i) =>
+  el('p', {}, [`Tail paragraph ${i + 1}, with detailed reporting, context, and analysis from our correspondent.`])
+);
+const body = el('body', {}, [
+  el('main', {}, [
+    el('article', {}, [
+      el('div', { 'data-component': 'text-block' }, [
+        el('div', {}, [
+          el('p', {}, ['Intro paragraph opening the story, explaining the core facts, and setting the scene clearly.']),
+        ]),
+      ]),
+      el('div', { 'data-component': 'image-block' }, [
+        el('figure', {}, [
+          el('picture', {}, [
+            el('source', { srcset: 'https://ichef.bbci.co.uk/news/1024/hero.jpg 1024w, https://ichef.bbci.co.uk/news/640/hero.jpg 640w' }),
+            el('img', { alt: 'Summit hall' }),
+          ]),
+          el('figcaption', {}, ['Delegates gather ahead of the opening plenary session.']),
+        ]),
+      ]),
+      el('div', { 'data-component': 'subheadline-block' }, [
+        el('h2', {}, ['What happens next']),
+      ]),
+      el('div', { 'data-component': 'text-block' }, [
+        el('p', {}, ['Middle paragraph covering key negotiations, timeline updates, and official responses.']),
+      ]),
+      el('div', { 'data-component': 'links-block', class: 'story-links' }, [
+        el('a', { href: 'https://www.bbc.com/news/related-1' }, ['Related story one']),
+        el('a', { href: 'https://www.bbc.com/news/related-2' }, ['Related story two']),
+      ]),
+      el('div', { class: 'related-topics' }, [
+        el('a', { href: 'https://www.bbc.com/news/topic' }, ['Noise topic link']),
+      ]),
+      el('div', { 'data-component': 'text-block' }, tailParagraphs),
+    ]),
+  ]),
+]);
+return { head, body, title: 'Global summit opens in Geneva', hostname: 'www.bbc.com', baseURI: 'https://www.bbc.com/news/world-1' };
+"#;
+        let Some(article) = run_reader_js(setup, "https://www.bbc.com/news/world-1") else {
+            return;
+        };
+        assert_eq!(article["byline"], "Jane Reporter");
+        assert_eq!(article["site"], "BBC News");
+        let text = blocks_text(&article);
+        assert!(text.contains("Intro paragraph opening the story"));
+        assert!(text.contains("Delegates gather ahead of the opening plenary session."));
+        assert!(text.contains("What happens next"));
+        assert!(text.contains("Middle paragraph covering key negotiations"));
+        assert!(text.contains("Tail paragraph 1"));
+        assert!(text.contains("Tail paragraph 8"));
+        assert!(!text.contains("Related story one"));
+        assert!(!text.contains("Noise topic link"));
+        let imgs: Vec<_> = article["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["k"] == "img")
+            .collect();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(
+            imgs[0]["src"],
+            "https://ichef.bbci.co.uk/news/1024/hero.jpg"
+        );
+        assert_eq!(imgs[0]["alt"], "Summit hall");
+    }
+
+    #[test]
+    fn extracts_chinese_long_form_article() {
+        let setup = r#"
+const head = el('head', {}, [
+  el('meta', { property: 'og:title', content: '深度报道：城市更新的挑战' }),
+]);
+const body = el('body', {}, [
+  el('article', {}, [
+    el('span', { rel: 'author' }, ['张记者']),
+    el('p', {}, ['过去十年间，随着城市化进程不断加快，许多老旧街区面临基础设施老化、公共空间不足、以及居民生活需求升级等多重挑战。']),
+    el('p', {}, ['规划团队通过走访居民、整理历史档案、评估交通流量，提出了一套兼顾保护与发展的改造方案，并分阶段推进实施。']),
+    el('p', {}, ['在首批试点项目中，社区公园、无障碍通道、以及共享活动中心陆续建成，居民的日常出行和休闲体验得到了明显改善。']),
+  ]),
+]);
+return { head, body, title: '深度报道：城市更新的挑战', hostname: 'www.news.cn', baseURI: 'https://www.news.cn/story' };
+"#;
+        let Some(article) = run_reader_js(setup, "https://www.news.cn/story") else {
+            return;
+        };
+        assert_eq!(article["byline"], "张记者");
+        assert_eq!(article["site"], "news.cn");
+        let text = blocks_text(&article);
+        assert!(text.contains("基础设施老化"));
+        assert!(text.contains("兼顾保护与发展的改造方案"));
+        assert!(text.contains("共享活动中心陆续建成"));
+    }
+
+    #[test]
+    fn extracts_standard_single_container_article() {
+        let setup = r#"
+const head = el('head', {}, [
+  el('meta', { property: 'og:title', content: 'Simple Article' }),
+  el('meta', { name: 'author', content: 'Alice Writer' }),
+  el('meta', { property: 'og:site_name', content: 'Example Journal' }),
+]);
+const body = el('body', {}, [
+  el('div', { id: 'content' }, [
+    el('h1', {}, ['Simple Article']),
+    el('p', {}, ['This is the first paragraph of a straightforward single-container article, with commas, clauses, and enough words to score well.']),
+    el('p', {}, ['This is the second paragraph continuing the explanation, providing examples, and completing the reading test payload.']),
+  ]),
+]);
+return { head, body, title: 'Simple Article', hostname: 'example.com', baseURI: 'https://example.com/post' };
+"#;
+        let Some(article) = run_reader_js(setup, "https://example.com/post") else {
+            return;
+        };
+        assert_eq!(article["byline"], "Alice Writer");
+        assert_eq!(article["site"], "Example Journal");
+        let blocks = article["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        let text = blocks_text(&article);
+        assert!(text.contains("first paragraph"));
+        assert!(text.contains("second paragraph"));
+    }
 }

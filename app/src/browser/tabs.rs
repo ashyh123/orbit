@@ -301,6 +301,22 @@ impl BrowserWindow {
         }
     }
 
+    /// Logical bounds for a windowed tab before it has been painted in GPUI,
+    /// matching the main island page area so the initial viewport leaves room
+    /// for sidebar and toolbar chrome instead of starting at full window size.
+    pub(super) fn initial_page_bounds(&self, window: &Window) -> Bounds<Pixels> {
+        let area = self.page_area();
+        if f32::from(area.size.width) > 1. && f32::from(area.size.height) > 1. {
+            return area;
+        }
+        let sidebar_width = if self.sidebar.show_sidebar && !self.is_top_tabs() {
+            self.sidebar.visible_sidebar_width.max(SIDEBAR_MIN_WIDTH)
+        } else {
+            0.
+        };
+        initial_page_bounds_for(window.viewport_size(), sidebar_width, self.is_top_tabs())
+    }
+
     pub(super) fn build_webview(
         &self,
         tab_id: u64,
@@ -334,7 +350,11 @@ impl BrowserWindow {
             } else {
                 page_ui::context_menu
             }),
-            initial_bounds: agent_tab.then(|| self.agent_osr_bounds(window)),
+            initial_bounds: Some(if agent_tab {
+                self.agent_osr_bounds(window)
+            } else {
+                self.initial_page_bounds(window)
+            }),
             eager_agent_bridge: agent_tab,
             ..Self::page_options(url)
         };
@@ -1414,5 +1434,103 @@ impl BrowserWindow {
             (None, None) => self.open_tab(url, window, cx),
         }
         cx.notify();
+    }
+}
+
+/// Computes the initial inset page bounds inside the main browser island
+/// before GPUI's first layout pass paints the webview.
+pub(super) fn initial_page_bounds_for(
+    viewport: gpui::Size<Pixels>,
+    sidebar_width: f32,
+    top_tabs: bool,
+) -> Bounds<Pixels> {
+    let docked = if !top_tabs && sidebar_width > 0. {
+        1.
+    } else {
+        0.
+    };
+    let page_left = if top_tabs {
+        MAIN_ISLAND_INSET
+    } else {
+        main_island_left(sidebar_width, docked, true)
+    };
+    let top_inset = if top_tabs {
+        top_tabs::top_tabs_extra_y(true)
+    } else {
+        MAIN_ISLAND_INSET
+    };
+    let border = 1.;
+    let origin_x = page_left + border;
+    let origin_y = top_inset + border + TITLEBAR_HEIGHT;
+    let right_inset = MAIN_ISLAND_INSET + border;
+    let bottom_inset = MAIN_ISLAND_INSET + border;
+    let width = (f32::from(viewport.width) - origin_x - right_inset).max(320.);
+    let height = (f32::from(viewport.height) - origin_y - bottom_inset).max(240.);
+    Bounds {
+        origin: point(px(origin_x), px(origin_y)),
+        size: size(px(width), px(height)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_page_bounds_insets_sidebar_mode() {
+        let viewport = size(px(1280.), px(803.));
+        let bounds = initial_page_bounds_for(viewport, 220., false);
+
+        assert!(f32::from(bounds.origin.x) >= 220. + 1.);
+        assert_eq!(
+            f32::from(bounds.origin.y),
+            MAIN_ISLAND_INSET + 1. + TITLEBAR_HEIGHT
+        );
+        assert!(f32::from(bounds.size.width) < 1280.);
+        assert!(f32::from(bounds.size.height) < 803.);
+        assert_eq!(
+            f32::from(bounds.size.width),
+            1280. - f32::from(bounds.origin.x) - (MAIN_ISLAND_INSET + 1.)
+        );
+        assert_eq!(
+            f32::from(bounds.size.height),
+            803. - f32::from(bounds.origin.y) - (MAIN_ISLAND_INSET + 1.)
+        );
+    }
+
+    #[test]
+    fn initial_page_bounds_insets_collapsed_sidebar_mode() {
+        let viewport = size(px(1280.), px(803.));
+        let bounds = initial_page_bounds_for(viewport, 0., false);
+
+        assert_eq!(f32::from(bounds.origin.x), MAIN_ISLAND_INSET + 1.);
+        assert_eq!(
+            f32::from(bounds.origin.y),
+            MAIN_ISLAND_INSET + 1. + TITLEBAR_HEIGHT
+        );
+        assert_eq!(
+            f32::from(bounds.size.width),
+            1280. - 2. * (MAIN_ISLAND_INSET + 1.)
+        );
+        assert!(f32::from(bounds.size.height) < 803.);
+    }
+
+    #[test]
+    fn initial_page_bounds_insets_top_tabs_mode() {
+        let viewport = size(px(1280.), px(803.));
+        let bounds = initial_page_bounds_for(viewport, 220., true);
+
+        assert_eq!(f32::from(bounds.origin.x), MAIN_ISLAND_INSET + 1.);
+        assert_eq!(
+            f32::from(bounds.origin.y),
+            top_tabs::top_tabs_extra_y(true) + 1. + TITLEBAR_HEIGHT
+        );
+        assert!(f32::from(bounds.size.width) < 1280.);
+        assert!(f32::from(bounds.size.height) < 803.);
+        assert_eq!(
+            f32::from(bounds.size.height),
+            803. - (top_tabs::top_tabs_extra_y(true) + 1. + TITLEBAR_HEIGHT)
+                - (MAIN_ISLAND_INSET + 1.)
+        );
     }
 }

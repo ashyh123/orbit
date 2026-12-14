@@ -1107,6 +1107,7 @@ fn tick_view(view: &View) {
 /// applying view changes gpui asked for, and passing shortcuts and focus the
 /// page's view received back to gpui.
 fn tick_windowed(view: &View) {
+    view.shared.check_occlusion_recovery();
     view.shared.apply_native();
 
     let shortcuts = view.shared.take_shortcuts();
