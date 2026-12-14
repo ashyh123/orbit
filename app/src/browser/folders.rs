@@ -234,6 +234,7 @@ impl BrowserWindow {
             ))
         };
         let edit = self
+            .menus
             .folder_edit
             .as_ref()
             .filter(|(editing, _)| *editing == id)
@@ -297,7 +298,7 @@ impl BrowserWindow {
                     gpui::MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.folder_menu = Some((id, event.position));
+                        this.menus.folder_menu = Some((id, event.position));
                         cx.notify();
                     }),
                 )
@@ -332,11 +333,12 @@ impl BrowserWindow {
     }
 
     fn folder_menu_is_on(&self, id: u64) -> bool {
-        self.folder_menu.is_some_and(|(menu, _)| menu == id)
+        self.menus.folder_menu.is_some_and(|(menu, _)| menu == id)
     }
 
     fn is_editing_folder(&self, id: u64) -> bool {
-        self.folder_edit
+        self.menus
+            .folder_edit
             .as_ref()
             .is_some_and(|(editing, _)| *editing == id)
     }
@@ -344,15 +346,15 @@ impl BrowserWindow {
     /// What a right-click on a folder offers. Like a tab's menu, it floats
     /// where the folder was clicked, kept inside the sidebar.
     pub(super) fn render_folder_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (id, position) = self.folder_menu?;
+        let (id, position) = self.menus.folder_menu?;
         self.space().folders.iter().find(|folder| folder.id == id)?;
         let left = position
             .x
-            .min(px(self.visible_sidebar_width - TAB_MENU_WIDTH - 6.))
+            .min(px(self.sidebar.visible_sidebar_width - TAB_MENU_WIDTH - 6.))
             .max(px(6.));
         let action = |run: fn(&mut Self, u64, &mut Window, &mut Context<Self>)| {
             cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
-                this.folder_menu = None;
+                this.menus.folder_menu = None;
                 run(this, id, window, cx);
                 cx.notify();
             })
@@ -363,7 +365,7 @@ impl BrowserWindow {
             .occlude()
             .w(px(TAB_MENU_WIDTH))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.folder_menu = None;
+                this.menus.folder_menu = None;
                 cx.notify();
             }))
             .child(
@@ -480,17 +482,17 @@ impl BrowserWindow {
                 t("文件夹名称", "Folder name"),
                 folder.name.clone(),
                 true,
-                &self.folder_edit_focus,
+                &self.menus.folder_edit_focus,
                 cx,
             );
-            self.folder_edit = Some((id, name));
-            window.focus(&self.folder_edit_focus, cx);
+            self.menus.folder_edit = Some((id, name));
+            window.focus(&self.menus.folder_edit_focus, cx);
             cx.notify();
         }
     }
 
     fn finish_folder_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, edit)) = self.folder_edit.take() else {
+        let Some((id, edit)) = self.menus.folder_edit.take() else {
             return;
         };
         let name = edit.read(cx).text().trim().to_string();
@@ -501,7 +503,7 @@ impl BrowserWindow {
             }
         }
         self.save_spaces(cx);
-        if self.folder_edit_focus.is_focused(window) {
+        if self.menus.folder_edit_focus.is_focused(window) {
             self.focus_page(window, cx);
         }
         cx.notify();

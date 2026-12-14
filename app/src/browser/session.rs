@@ -481,7 +481,8 @@ impl BrowserWindow {
                 })
                 .collect(),
             closed: self
-                .closed
+                .closed_history
+                .entries()
                 .iter()
                 .map(|entry| ClosedTab {
                     url: entry.url.clone(),
@@ -553,19 +554,12 @@ impl BrowserWindow {
         if let Some(current) = saved.current_space.and_then(|id| space_index(self, id)) {
             self.current = current;
         }
-        self.closed = saved
-            .closed
-            .iter()
-            .map(|tab| {
-                let close_id = self.next_close_id;
-                self.next_close_id += 1;
-                super::ClosedEntry {
-                    close_id,
-                    url: tab.url.clone(),
-                    title: tab.title.clone(),
-                }
-            })
-            .collect();
+        self.closed_history.restore(
+            saved
+                .closed
+                .iter()
+                .map(|tab| (tab.url.clone(), tab.title.clone())),
+        );
         if !saved.has_tabs() {
             return false;
         }

@@ -216,7 +216,7 @@ impl BrowserWindow {
     fn reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.let_go(cx);
         self.onboarding = false;
-        self.show_sidebar = true;
+        self.sidebar.show_sidebar = true;
         UNDER_WAY.store(false, Ordering::Relaxed);
         // Once it has grown, so that popups are placed by the window it is
         // now, and since the hubs reach back into it.
@@ -232,7 +232,7 @@ impl BrowserWindow {
         .detach();
         crate::window_chrome::hold_size(window, None);
         crate::window_chrome::grow_to(window, BROWSER_WINDOW.0, BROWSER_WINDOW.1);
-        self.dock_slide = Some(SidebarSlide {
+        self.sidebar.dock_slide = Some(SidebarSlide {
             start: Instant::now(),
             from: 0.,
         });

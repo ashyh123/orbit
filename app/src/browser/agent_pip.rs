@@ -373,7 +373,7 @@ impl AgentPipWindow {
             tab_url,
             tab_count: space.tabs.len(),
             is_windowed,
-            fallback_preview: browser.space_previews.get(&space.id).cloned(),
+            fallback_preview: browser.previews.space_previews.get(&space.id).cloned(),
             latest_activity,
         })
     }

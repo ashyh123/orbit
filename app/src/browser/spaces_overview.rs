@@ -84,7 +84,7 @@ fn overview_display_order(spaces: &[Space]) -> Vec<usize> {
 impl BrowserWindow {
     pub(super) fn toggle_spaces_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_spaces_overview_with_capture(window, cx);
-        if self.overview_opening {
+        if self.previews.overview_opening {
             self.sync_agent_island(window, cx);
         }
     }
@@ -115,13 +115,13 @@ impl BrowserWindow {
                 }
             }
             Some(false) => {
-                if self.spaces_overview || self.overview_opening {
+                if self.spaces_overview || self.previews.overview_opening {
                     self.close_spaces_overview(window, cx);
                 }
             }
             None => self.toggle_spaces_overview(window, cx),
         }
-        (self.spaces_overview, self.overview_opening)
+        (self.spaces_overview, self.previews.overview_opening)
     }
 
     pub(crate) fn verify_window_snapshot(&self, cx: &App) -> Value {
@@ -160,7 +160,7 @@ impl BrowserWindow {
                     "loaded_tab_count": loaded_tab_count,
                     "osr_tab_count": osr_tab_count,
                     "tab_urls": tab_urls,
-                    "has_preview_in_memory": self.space_previews.contains_key(&space.id),
+                    "has_preview_in_memory": self.previews.space_previews.contains_key(&space.id),
                     "preview_file_exists": preview_file_exists,
                     "preview_file_bytes": preview_file_bytes,
                 })
@@ -177,7 +177,7 @@ impl BrowserWindow {
             "active_tab_id": active_tab_id,
             "active_tab_url": active_tab_url,
             "spaces_overview": self.spaces_overview,
-            "overview_opening": self.overview_opening,
+            "overview_opening": self.previews.overview_opening,
             "hub_open": self.is_hub_open(),
             "split_pane_count": split_pane_count,
             "spaces": spaces,
@@ -189,7 +189,7 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.overview_opening = false;
+        self.previews.overview_opening = false;
         self.spaces_overview = true;
         self.load_saved_space_previews(cx);
         for tab in self.all_tabs() {
@@ -206,7 +206,7 @@ impl BrowserWindow {
     }
 
     pub(super) fn close_spaces_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.overview_opening = false;
+        self.previews.overview_opening = false;
         if !self.spaces_overview {
             self.clear_space_previews_if_not_overview(cx);
             self.sync_agent_island(window, cx);
@@ -395,7 +395,7 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_current = index == self.current;
-        let preview = self.space_previews.get(&space.id).cloned();
+        let preview = self.previews.space_previews.get(&space.id).cloned();
 
         let waiting = space.control.as_ref().is_some_and(|c| c.needs_attention());
         let agent_glow = space.control.as_ref().map(|_| {

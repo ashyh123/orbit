@@ -202,7 +202,7 @@ impl BrowserWindow {
         img: Arc<RenderImage>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(old) = self.space_previews.insert(space_id, img) {
+        if let Some(old) = self.previews.space_previews.insert(space_id, img) {
             cx.defer(move |cx| cx.drop_image(old, None));
         }
     }
@@ -210,7 +210,12 @@ impl BrowserWindow {
     /// Drops all decoded Space preview [`RenderImage`]s from memory and GPUI's
     /// texture atlas.
     pub(super) fn clear_space_previews_in_memory(&mut self, cx: &mut Context<Self>) {
-        let images: Vec<_> = self.space_previews.drain().map(|(_, img)| img).collect();
+        let images: Vec<_> = self
+            .previews
+            .space_previews
+            .drain()
+            .map(|(_, img)| img)
+            .collect();
         if !images.is_empty() {
             cx.defer(move |cx| {
                 for img in images {
@@ -231,17 +236,17 @@ impl BrowserWindow {
     /// Loads persisted and ephemeral Space preview thumbnails into memory on
     /// demand when Spaces Overview is opening or open.
     pub(super) fn load_saved_space_previews(&mut self, cx: &mut Context<Self>) {
-        if !self.spaces_overview && !self.overview_opening {
+        if !self.spaces_overview && !self.previews.overview_opening {
             return;
         }
         let window_private = self.is_private();
         let mut ephemeral_to_decode: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut disk_to_load: Vec<u64> = Vec::new();
         for space in &self.spaces {
-            if self.space_previews.contains_key(&space.id) {
+            if self.previews.space_previews.contains_key(&space.id) {
                 continue;
             }
-            if let Some(jpeg_bytes) = self.ephemeral_space_preview_jpegs.get(&space.id) {
+            if let Some(jpeg_bytes) = self.previews.ephemeral_space_preview_jpegs.get(&space.id) {
                 ephemeral_to_decode.push((space.id, jpeg_bytes.clone()));
             } else if !window_private && space.should_persist() {
                 disk_to_load.push(space.id);
@@ -274,12 +279,12 @@ impl BrowserWindow {
             this.update(cx, |this, cx| {
                 // Drop decoded images without inserting if Overview closed
                 // before background decoding finished.
-                if !this.spaces_overview && !this.overview_opening {
+                if !this.spaces_overview && !this.previews.overview_opening {
                     return;
                 }
                 for (id, img) in loaded {
                     if this.spaces.iter().any(|s| s.id == id)
-                        && !this.space_previews.contains_key(&id)
+                        && !this.previews.space_previews.contains_key(&id)
                     {
                         this.set_space_preview(id, img, cx);
                     }
@@ -306,10 +311,11 @@ impl BrowserWindow {
             return;
         }
         if private {
-            self.ephemeral_space_preview_jpegs
+            self.previews
+                .ephemeral_space_preview_jpegs
                 .insert(space_id, jpeg_bytes.clone());
         }
-        if self.spaces_overview || self.overview_opening {
+        if self.spaces_overview || self.previews.overview_opening {
             if let Some(img) = img.or_else(|| decode_disk_preview(&jpeg_bytes)) {
                 self.set_space_preview(space_id, img, cx);
                 cx.notify();
@@ -371,6 +377,7 @@ impl BrowserWindow {
         let url = tab.url(cx);
         if !force
             && self
+                .previews
                 .preview_captured_at
                 .get(&space_id)
                 .is_some_and(|(prev_url, at)| prev_url == &url && at.elapsed() < RECAPTURE_COOLDOWN)
@@ -384,7 +391,8 @@ impl BrowserWindow {
 
         if let Some(handle) = webview.read(cx).capture_osr_frame() {
             osr_captured = true;
-            self.preview_captured_at
+            self.previews
+                .preview_captured_at
                 .insert(space_id, (url, Instant::now()));
             self.spawn_preview_capture(
                 space_id,
@@ -395,7 +403,8 @@ impl BrowserWindow {
         } else {
             osr_captured = false;
             if let Some(target_id) = webview.read(cx).target_id() {
-                self.preview_captured_at
+                self.previews
+                    .preview_captured_at
                     .insert(space_id, (url, Instant::now()));
                 self.spawn_preview_capture(
                     space_id,
@@ -433,7 +442,7 @@ impl BrowserWindow {
             self.close_spaces_overview(window, cx);
             return;
         }
-        if self.overview_opening {
+        if self.previews.overview_opening {
             return;
         }
         self.close_hub(cx);
@@ -484,7 +493,8 @@ impl BrowserWindow {
         let private = self.is_private() || !self.space_should_persist(space_id);
 
         if let Some(handle) = webview.read(cx).capture_osr_frame() {
-            self.preview_captured_at
+            self.previews
+                .preview_captured_at
                 .insert(space_id, (url, Instant::now()));
             self.enter_spaces_overview_now(window, cx);
             self.spawn_preview_capture(
@@ -497,9 +507,10 @@ impl BrowserWindow {
         }
 
         if let Some(target_id) = webview.read(cx).target_id() {
-            self.preview_captured_at
+            self.previews
+                .preview_captured_at
                 .insert(space_id, (url, Instant::now()));
-            self.overview_opening = true;
+            self.previews.overview_opening = true;
 
             let (tx, rx) =
                 futures::channel::oneshot::channel::<Option<(Arc<RenderImage>, Vec<u8>)>>();
@@ -517,10 +528,11 @@ impl BrowserWindow {
                         this.update_in(cx, |this, window, cx| {
                             if this.spaces.iter().any(|s| s.id == space_id) {
                                 if private {
-                                    this.ephemeral_space_preview_jpegs
+                                    this.previews
+                                        .ephemeral_space_preview_jpegs
                                         .insert(space_id, jpeg_bytes);
                                 }
-                                if this.spaces_overview || this.overview_opening {
+                                if this.spaces_overview || this.previews.overview_opening {
                                     this.set_space_preview(space_id, img, cx);
                                 } else {
                                     cx.defer(move |cx| cx.drop_image(img, None));
@@ -528,7 +540,7 @@ impl BrowserWindow {
                             } else {
                                 cx.defer(move |cx| cx.drop_image(img, None));
                             }
-                            if this.overview_opening {
+                            if this.previews.overview_opening {
                                 this.enter_spaces_overview_now(window, cx);
                             } else {
                                 cx.notify();
@@ -538,7 +550,7 @@ impl BrowserWindow {
                     }
                     futures::future::Either::Left((_, _)) => {
                         this.update_in(cx, |this, window, cx| {
-                            if this.overview_opening {
+                            if this.previews.overview_opening {
                                 this.enter_spaces_overview_now(window, cx);
                             }
                         })
@@ -546,7 +558,7 @@ impl BrowserWindow {
                     }
                     futures::future::Either::Right((_, _)) => {
                         this.update_in(cx, |this, window, cx| {
-                            if this.overview_opening {
+                            if this.previews.overview_opening {
                                 this.enter_spaces_overview_now(window, cx);
                             }
                         })
@@ -575,11 +587,13 @@ impl BrowserWindow {
 
     /// Removes the cached preview and deletes its persisted JPEG file.
     pub(super) fn remove_space_preview(&mut self, space_id: u64, cx: &mut Context<Self>) {
-        if let Some(old) = self.space_previews.remove(&space_id) {
+        if let Some(old) = self.previews.space_previews.remove(&space_id) {
             cx.defer(move |cx| cx.drop_image(old, None));
         }
-        self.ephemeral_space_preview_jpegs.remove(&space_id);
-        self.preview_captured_at.remove(&space_id);
+        self.previews
+            .ephemeral_space_preview_jpegs
+            .remove(&space_id);
+        self.previews.preview_captured_at.remove(&space_id);
         if !self.is_private() {
             cx.background_executor()
                 .spawn(async move {

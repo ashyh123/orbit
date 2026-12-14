@@ -339,7 +339,7 @@ impl HubSnapshot {
             adblock_enabled,
             adblock_blocked,
             split_active,
-            sidebar_open: browser.show_sidebar,
+            sidebar_open: browser.sidebar.show_sidebar,
             pinned_for_agents,
             spaces,
             active_agents,
@@ -2130,7 +2130,7 @@ impl BrowserWindow {
         self.close_hub(cx);
         self.close_site_info(cx);
         self.close_extensions_popover(cx);
-        if self.spaces_overview || self.overview_opening {
+        if self.spaces_overview || self.previews.overview_opening {
             self.close_spaces_overview(window, cx);
         }
         let initial_snap = HubSnapshot::from_window(self, cx);

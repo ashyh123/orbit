@@ -1465,7 +1465,7 @@ impl BrowserWindow {
     pub(super) fn become_agents(&mut self, name: String) {
         // No sidebar: the window is the agent's, and the strip over its
         // page says all there is to say.
-        self.show_sidebar = false;
+        self.sidebar.show_sidebar = false;
         self.links.agent = Some(AgentMark::new(name, false, next_arrow_color()));
         self.spaces = vec![make_agent_space(
             crate::prefs::new_space_id(),
