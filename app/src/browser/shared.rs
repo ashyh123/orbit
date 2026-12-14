@@ -336,11 +336,13 @@ impl BrowserWindow {
         }
         let mut stale_previews = Vec::new();
         for &space_id in old_spaces.keys() {
-            if let Some(old) = self.space_previews.remove(&space_id) {
+            if let Some(old) = self.previews.space_previews.remove(&space_id) {
                 stale_previews.push(old);
             }
-            self.ephemeral_space_preview_jpegs.remove(&space_id);
-            self.preview_captured_at.remove(&space_id);
+            self.previews
+                .ephemeral_space_preview_jpegs
+                .remove(&space_id);
+            self.previews.preview_captured_at.remove(&space_id);
             self.space_adblock.remove(&space_id);
             self.ntp.remove_space(space_id);
         }

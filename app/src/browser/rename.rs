@@ -39,6 +39,7 @@ impl BrowserWindow {
     /// The name in a tab's row, as text or as the field it is edited in.
     pub(super) fn render_tab_label(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
         let edit = self
+            .menus
             .tab_edit
             .as_ref()
             .filter(|(editing, _)| *editing == tab.id)
@@ -65,7 +66,8 @@ impl BrowserWindow {
     }
 
     pub(super) fn is_renaming_tab(&self, id: u64) -> bool {
-        self.tab_edit
+        self.menus
+            .tab_edit
             .as_ref()
             .is_some_and(|(editing, _)| *editing == id)
     }
@@ -73,7 +75,7 @@ impl BrowserWindow {
     /// Typing a name ends when the keyboard goes somewhere else, however it
     /// got there: a click in the page, another tab, another space.
     pub(super) fn watch_tab_rename(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.on_focus_out(&self.tab_edit_focus, window, |this, _, _, cx| {
+        cx.on_focus_out(&self.menus.tab_edit_focus, window, |this, _, _, cx| {
             this.settle_tab_rename(true, cx)
         })
         .detach();
@@ -95,17 +97,17 @@ impl BrowserWindow {
             t("标签页名称", "Tab name"),
             tab.label(cx),
             true,
-            &self.tab_edit_focus,
+            &self.menus.tab_edit_focus,
             cx,
         );
-        self.tab_edit = Some((id, name));
-        window.focus(&self.tab_edit_focus, cx);
+        self.menus.tab_edit = Some((id, name));
+        window.focus(&self.menus.tab_edit_focus, cx);
         cx.notify();
     }
 
     /// Ends the typing. With `keep` what was typed becomes the tab's name.
     fn settle_tab_rename(&mut self, keep: bool, cx: &mut Context<Self>) {
-        let Some((id, edit)) = self.tab_edit.take() else {
+        let Some((id, edit)) = self.menus.tab_edit.take() else {
             return;
         };
         let title = self.all_tabs().find(|tab| tab.id == id);
@@ -127,7 +129,7 @@ impl BrowserWindow {
     /// Ends the typing and gives the keyboard back to the page.
     fn finish_tab_rename(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.settle_tab_rename(keep, cx);
-        if self.tab_edit_focus.is_focused(window) {
+        if self.menus.tab_edit_focus.is_focused(window) {
             self.focus_page(window, cx);
         }
     }
@@ -139,6 +141,7 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         let composing = self
+            .menus
             .tab_edit
             .as_ref()
             .is_some_and(|(_, edit)| edit.read(cx).is_composing());

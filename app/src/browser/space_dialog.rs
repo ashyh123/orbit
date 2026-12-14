@@ -2268,7 +2268,7 @@ impl BrowserWindow {
                 self.set_space_theme(draft.theme.clone(), cx);
             } else {
                 self.spaces[index].theme = draft.theme.clone();
-                if self.space_switch.is_some() {
+                if self.space_motion.space_switch.is_some() {
                     self.finish_space_switch(true);
                 }
             }

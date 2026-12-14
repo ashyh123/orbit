@@ -747,10 +747,10 @@ impl BrowserWindow {
             self.opening,
             self.onboarding,
             self.spaces_overview,
-            self.overview_opening,
-            self.space_switch.is_some(),
-            matches!(self.swipe, Some(super::Swipe::Sideways(_))),
-            self.swipe_release.is_some(),
+            self.previews.overview_opening,
+            self.space_motion.space_switch.is_some(),
+            matches!(self.space_motion.swipe, Some(super::Swipe::Sideways(_))),
+            self.space_motion.swipe_release.is_some(),
         )
     }
 
