@@ -1421,12 +1421,87 @@ impl BrowserWindow {
                 webview.read(cx).set_navigation_filter(None);
             }
         }
-        self.discard_agent_tabs(tabs_to_drop, cx);
 
         let should_destroy = created_for_task
             && self.spaces[idx].tabs.is_empty()
             && self.spaces[idx].favorites.is_empty()
             && self.spaces[idx].folders.is_empty();
+
+        if !self.is_private() {
+            let mut urls: Vec<crate::task_history::TaskRunUrl> = Vec::new();
+            let mut first_page_title: Option<String> = None;
+            let mut first_url: Option<String> = None;
+            for tab in self.spaces[idx].tabs.iter().chain(&tabs_to_drop) {
+                let raw_url = tab.url(cx);
+                let url = raw_url.trim().to_string();
+                let title = tab.title(cx);
+                if first_page_title.is_none() && !title.trim().is_empty() {
+                    first_page_title = Some(title.clone());
+                }
+                if first_url.is_none() && !url.is_empty() {
+                    first_url = Some(url.clone());
+                }
+                let is_http = url
+                    .get(..7)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("http://"))
+                    || url
+                        .get(..8)
+                        .is_some_and(|head| head.eq_ignore_ascii_case("https://"));
+                if is_http
+                    && urls.len() < crate::task_history::MAX_TASK_URLS
+                    && !urls.iter().any(|existing| existing.url == url)
+                {
+                    urls.push(crate::task_history::TaskRunUrl { label: title, url });
+                }
+            }
+            let explicit_title = control
+                .task_title
+                .as_deref()
+                .or(deliver.name.as_deref())
+                .or_else(|| {
+                    let name = self.spaces[idx].name.as_str();
+                    (!name.trim().is_empty()).then_some(name)
+                });
+            let title = crate::task_history::derive_task_title(
+                explicit_title,
+                first_page_title.as_deref(),
+                first_url.as_deref(),
+            )
+            .unwrap_or_else(|| crate::i18n::t("Agent 任务", "Agent task").to_string());
+            let finished_at_ms = crate::task_history::now_ms();
+            let kept_count = kept_tabs.len();
+            let last_step = control.last_step.trim();
+            let summary = if !last_step.is_empty() {
+                last_step.to_string()
+            } else if should_destroy {
+                crate::i18n::t("已销毁临时空间", "Temporary space cleaned up").to_string()
+            } else {
+                crate::i18n::tf(
+                    || format!("已保留 {kept_count} 个标签页"),
+                    || format!("Kept {kept_count} tabs"),
+                )
+            };
+            let status = if should_destroy {
+                crate::task_history::TaskRunStatus::Completed
+            } else {
+                crate::task_history::TaskRunStatus::Delivered
+            };
+            crate::task_history::record(crate::task_history::TaskRunRecord {
+                id: format!("{finished_at_ms}-{space_id}"),
+                title,
+                agent_name: control.mark.name.to_string(),
+                status,
+                started_at_ms: control.started_at_ms,
+                finished_at_ms,
+                duration_secs: control.started_at.elapsed().as_secs(),
+                summary,
+                steps: control.recent_steps.clone(),
+                urls,
+                space_destroyed: should_destroy,
+            });
+        }
+
+        self.discard_agent_tabs(tabs_to_drop, cx);
 
         if should_destroy {
             if idx == self.current {

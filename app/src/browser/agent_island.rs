@@ -289,6 +289,19 @@ impl AgentIslandWindow {
             .and_then(|agent| agent.pending_approval.as_ref())
             .map(|pending| pending.summary.clone())
     }
+
+    fn active_task_title(&self, cx: &gpui::App) -> Option<SharedString> {
+        let browser = self.browser.upgrade()?;
+        let guard = browser.read(cx);
+        let current_space_id = guard.spaces.get(guard.current)?.id;
+        guard
+            .active_agent_tasks()
+            .into_iter()
+            .find(|task| task.space_id == current_space_id)
+            .map(|task| task.task_title)
+            .filter(|title| !title.trim().is_empty())
+            .map(SharedString::from)
+    }
 }
 
 impl gpui::Render for AgentIslandWindow {
@@ -404,7 +417,8 @@ impl gpui::Render for AgentIslandWindow {
                 .filter(|summary| !summary.trim().is_empty())
                 .unwrap_or_else(|| mode.title().into())
         } else {
-            mode.title().into()
+            self.active_task_title(cx)
+                .unwrap_or_else(|| mode.title().into())
         };
 
         let trailing: AnyElement = if mode == AgentIslandMode::Confirming {
@@ -513,10 +527,10 @@ impl gpui::Render for AgentIslandWindow {
                     MouseButton::Left,
                     cx.listener(move |_, _, _, cx| {
                         cx.stop_propagation();
-                        let _ = browser_window.update(cx, |browser, _, cx| match mode {
+                        let _ = browser_window.update(cx, |browser, window, cx| match mode {
                             AgentIslandMode::Working => browser.agent_stop(cx),
                             AgentIslandMode::TakenOver | AgentIslandMode::NeedsUser => {
-                                browser.agent_resume(cx)
+                                browser.agent_resume_with_window(window, cx)
                             }
                             AgentIslandMode::Finished => browser.agent_page_to_person(cx),
                             AgentIslandMode::Confirming => browser.agent_resolve_approval(true, cx),
