@@ -13,6 +13,9 @@ use gpui::{
     Subscription, Task, WeakEntity, Window,
 };
 use gpui_cef::{DownloadAction, DownloadState, Zoom};
+use orbit_core::task_history::{
+    format_duration, format_relative_age, TaskHistoryStore, TaskRunRecord, TaskRunStatus,
+};
 
 use super::{
     agent::{self, AGENT_AURORA_A, AGENT_WAIT},
@@ -29,6 +32,8 @@ use crate::{
 const HUB_WIDTH: f32 = 344.;
 const ROW_HEIGHT: f32 = 36.;
 const HUB_RECENT_DOWNLOAD_LIMIT: usize = 10;
+const HUB_TASK_HISTORY_LIMIT: usize = 10;
+const TASK_HISTORY_FILENAME: &str = "task_history.json";
 const HUB_ACTIVITY_LIMIT: usize = 200;
 const HUB_ACTIVITY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(220);
@@ -91,6 +96,9 @@ pub(super) enum HubAction {
     ToggleAgentPause(u64),
     ToggleAgentPip(u64),
     StopAgentSpace(u64),
+    JumpToAgentSpace(u64),
+    OpenTaskUrl(String),
+    ClearTaskHistory,
     ClearAgentActivity,
     ToggleSidebar,
     OpenDevTools,
@@ -195,16 +203,63 @@ pub(super) fn filter_activity_entries(
     }
 }
 
+/// Allows opening only `http://` or `https://` links from persisted task history.
+fn is_safe_task_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+}
+
+fn task_history_path() -> Option<std::path::PathBuf> {
+    crate::prefs::profile_dir().map(|dir| dir.join(TASK_HISTORY_FILENAME))
+}
+
+fn task_status_meta(status: &TaskRunStatus) -> (&'static str, u32) {
+    match status {
+        TaskRunStatus::Completed => (t("已完成", "Completed"), AGENT_AURORA_A),
+        TaskRunStatus::Delivered => (t("已交付", "Delivered"), AGENT_AURORA_A),
+        TaskRunStatus::Stopped => (t("已停止", "Stopped"), AGENT_WAIT),
+        TaskRunStatus::Failed => (t("失败", "Failed"), AGENT_WAIT),
+    }
+}
+
+fn task_history_step_label(step_count: u32, step_total: Option<u32>) -> Option<String> {
+    if step_count == 0 {
+        return None;
+    }
+    Some(match step_total.filter(|&total| total > 0) {
+        Some(total) => format!("{step_count}/{total}"),
+        None => tf(
+            || format!("{step_count} 步"),
+            || {
+                format!(
+                    "{step_count} {}",
+                    if step_count == 1 { "step" } else { "steps" }
+                )
+            },
+        ),
+    })
+}
+
 #[derive(Clone)]
 struct HubAgentSpaceSummary {
     space_index: usize,
     space_id: u64,
     space_name: String,
+    task_title: String,
     agent_name: String,
+    live_step: String,
     state_label: &'static str,
     state_color: u32,
     paused: bool,
+    needs_attention: bool,
     finished: bool,
+    step_count: u32,
+    step_total: Option<u32>,
     tab_count: usize,
 }
 
@@ -297,15 +352,35 @@ impl HubSnapshot {
                 if let Some(control) = space.control.as_ref() {
                     let (agent_name, state_label, state_color, paused, _) =
                         control.mark.hub_summary();
+                    let needs_attention = control.needs_attention();
+                    let finished = state_label == "Finished" || state_label == "已完成";
+                    let task_title = control
+                        .task_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| space_name.clone());
+                    let doing = control.mark.doing().trim();
+                    let live_step = if !doing.is_empty() {
+                        doing.to_string()
+                    } else {
+                        control.last_step.trim().to_string()
+                    };
                     active_agents.push(HubAgentSpaceSummary {
                         space_index: index,
                         space_id: space.id,
                         space_name: space_name.clone(),
+                        task_title,
                         agent_name,
+                        live_step,
                         state_label,
                         state_color,
                         paused,
-                        finished: state_label == "Finished" || state_label == "已完成",
+                        needs_attention,
+                        finished,
+                        step_count: control.step_count,
+                        step_total: control.step_total,
                         tab_count,
                     });
                 }
@@ -326,6 +401,19 @@ impl HubSnapshot {
                 }
             })
             .collect();
+
+        active_agents.sort_by_key(|agent| {
+            let priority = if agent.needs_attention {
+                0
+            } else if !agent.finished && !agent.paused {
+                1
+            } else if !agent.finished {
+                2
+            } else {
+                3
+            };
+            (priority, agent.space_index)
+        });
 
         let cfg = settings::current();
         Self {
@@ -1073,6 +1161,19 @@ impl BrowserHub {
             &current_labels,
         );
 
+        let zh = crate::i18n::is_zh();
+        let history_records: Vec<TaskRunRecord> = if snap.is_private {
+            Vec::new()
+        } else {
+            task_history_path()
+                .map(|path| {
+                    TaskHistoryStore::read_from(&path)
+                        .recent(HUB_TASK_HISTORY_LIMIT)
+                        .to_vec()
+                })
+                .unwrap_or_default()
+        };
+
         let spaces_section = div()
             .px(px(6.))
             .py(px(4.))
@@ -1089,7 +1190,7 @@ impl BrowserHub {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgba(colors().text_dim))
-                            .child(t("活跃的 Agent 空间", "Active Agent Spaces")),
+                            .child(t("进行中", "Active Tasks")),
                     )
                     .child(
                         div()
@@ -1104,7 +1205,7 @@ impl BrowserHub {
                     .text_xs()
                     .text_color(rgba(colors().text_faint))
                     .child(if snap.agents_enabled {
-                        t("暂无活跃的 Agent 空间", "No active agent spaces")
+                        t("暂无进行中的任务", "No active tasks")
                     } else {
                         t(
                             "已在设置中禁用 Agent 桥接",
@@ -1119,22 +1220,51 @@ impl BrowserHub {
                     .gap(px(6.))
                     .children(snap.active_agents.iter().map(|agent| {
                         let space_id = agent.space_id;
-                        let space_index = agent.space_index;
+                        let is_blocked = agent.needs_attention;
                         let pause_label = if agent.paused {
                             t("继续", "Resume")
                         } else {
                             t("暂停", "Pause")
                         };
+                        let step_badge =
+                            task_history_step_label(agent.step_count, agent.step_total);
+                        let meta_line = if agent.task_title != agent.space_name {
+                            format!("{} · {}", agent.agent_name, agent.space_name)
+                        } else {
+                            agent.agent_name.clone()
+                        };
+                        let border_color = if is_blocked {
+                            agent::with_alpha(AGENT_WAIT, 0xaa)
+                        } else {
+                            colors().stroke
+                        };
+                        let card_bg = if is_blocked {
+                            agent::with_alpha(AGENT_WAIT, 0x12)
+                        } else {
+                            colors().glass
+                        };
                         div()
                             .id(("hub-agent-space", space_id))
+                            .role(Role::Button)
+                            .tab_index(0)
+                            .cursor_pointer()
                             .p(px(7.))
                             .rounded(px(8.))
-                            .bg(rgba(colors().glass))
+                            .bg(rgba(card_bg))
                             .border_1()
-                            .border_color(rgba(colors().stroke))
+                            .border_color(rgba(border_color))
+                            .hover(|s| s.bg(rgba(colors().glass_hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.trigger(
+                                    HubAction::JumpToAgentSpace(space_id),
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            }))
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
+                            .gap(px(4.))
                             .child(
                                 div()
                                     .flex()
@@ -1148,11 +1278,13 @@ impl BrowserHub {
                                             .items_center()
                                             .gap(px(6.))
                                             .child(
-                                                div()
-                                                    .size(px(7.))
-                                                    .flex_none()
-                                                    .rounded_full()
-                                                    .bg(rgba(agent.state_color)),
+                                                div().size(px(7.)).flex_none().rounded_full().bg(
+                                                    rgba(if is_blocked {
+                                                        AGENT_WAIT
+                                                    } else {
+                                                        agent.state_color
+                                                    }),
+                                                ),
                                             )
                                             .child(
                                                 div()
@@ -1160,10 +1292,9 @@ impl BrowserHub {
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgba(colors().text))
-                                                    .child(SharedString::from(format!(
-                                                        "{} · {}",
-                                                        agent.agent_name, agent.space_name
-                                                    ))),
+                                                    .child(SharedString::from(
+                                                        agent.task_title.clone(),
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -1171,20 +1302,51 @@ impl BrowserHub {
                                             .flex_none()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.))
+                                            .gap(px(4.))
+                                            .when_some(step_badge, |row, badge| {
+                                                row.child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(rgba(agent::with_alpha(
+                                                            if is_blocked {
+                                                                AGENT_WAIT
+                                                            } else {
+                                                                AGENT_AURORA_A
+                                                            },
+                                                            0x1a,
+                                                        )))
+                                                        .text_size(px(10.))
+                                                        .text_color(rgba(if is_blocked {
+                                                            AGENT_WAIT
+                                                        } else {
+                                                            colors().text_dim
+                                                        }))
+                                                        .child(badge),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .px(px(6.))
                                                     .py(px(1.))
                                                     .rounded_full()
                                                     .bg(rgba(rail_bg()))
-                                                    .text_xs()
-                                                    .text_color(rgba(colors().text_dim))
-                                                    .child(agent.state_label),
+                                                    .text_size(px(10.))
+                                                    .text_color(rgba(if is_blocked {
+                                                        AGENT_WAIT
+                                                    } else {
+                                                        colors().text_dim
+                                                    }))
+                                                    .child(if is_blocked {
+                                                        t("待你处理", "Needs you")
+                                                    } else {
+                                                        agent.state_label
+                                                    }),
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(px(10.))
                                                     .text_color(rgba(colors().text_faint))
                                                     .child(SharedString::from(format!(
                                                         "{}t",
@@ -1195,28 +1357,30 @@ impl BrowserHub {
                             )
                             .child(
                                 div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(colors().text_faint))
+                                    .child(SharedString::from(meta_line)),
+                            )
+                            .when(!agent.live_step.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(rgba(if is_blocked {
+                                            AGENT_WAIT
+                                        } else {
+                                            colors().text_dim
+                                        }))
+                                        .child(SharedString::from(agent.live_step.clone())),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .mt(px(2.))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(
-                                        chip_button(
-                                            "hub-agent-view",
-                                            t("查看空间", "View Space"),
-                                            false,
-                                            true,
-                                        )
-                                        .id(("hub-agent-view", space_id))
-                                        .h(px(22.))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.trigger(
-                                                HubAction::SwitchSpace(space_index),
-                                                true,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(t("查看", "View")),
-                                    )
                                     .child(
                                         chip_button(
                                             "hub-agent-pip",
@@ -1227,6 +1391,7 @@ impl BrowserHub {
                                         .id(("hub-agent-pip", space_id))
                                         .h(px(22.))
                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
                                             this.trigger(
                                                 HubAction::ToggleAgentPip(space_id),
                                                 true,
@@ -1247,6 +1412,7 @@ impl BrowserHub {
                                             .id(("hub-agent-pause", space_id))
                                             .h(px(22.))
                                             .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
                                                 this.trigger(
                                                     HubAction::ToggleAgentPause(space_id),
                                                     false,
@@ -1267,6 +1433,7 @@ impl BrowserHub {
                                         .id(("hub-agent-stop", space_id))
                                         .h(px(22.))
                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
                                             this.trigger(
                                                 HubAction::StopAgentSpace(space_id),
                                                 false,
@@ -1280,6 +1447,200 @@ impl BrowserHub {
                     }))
                     .into_any_element()
             });
+
+        let task_history_section = (!snap.is_private).then(|| {
+            let has_history = !history_records.is_empty();
+            div()
+                .px(px(6.))
+                .py(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgba(colors().text_dim))
+                                        .child(t("任务历史", "Task History")),
+                                )
+                                .child(
+                                    div().text_xs().text_color(rgba(colors().text_faint)).child(
+                                        SharedString::from(format!("{}", history_records.len())),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            chip_button(
+                                "hub-task-history-clear",
+                                t("清除", "Clear"),
+                                false,
+                                has_history,
+                            )
+                            .h(px(22.))
+                            .when(has_history, |btn| {
+                                btn.on_click(cx.listener(|this, _, window, cx| {
+                                    this.trigger(HubAction::ClearTaskHistory, false, window, cx);
+                                }))
+                            })
+                            .child(t("清除", "Clear")),
+                        ),
+                )
+                .child(if history_records.is_empty() {
+                    div()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(colors().text_faint))
+                        .child(t("暂无任务历史记录", "No task history yet"))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(history_records.iter().enumerate().map(|(rec_idx, record)| {
+                            let (status_label, status_color) = task_status_meta(&record.status);
+                            let duration = format_duration(record.duration_secs, zh);
+                            let age = format_relative_age(record.finished_at_ms, now_ms, zh);
+                            let meta = if record.agent_name.trim().is_empty() {
+                                format!("{status_label} · {duration}")
+                            } else {
+                                format!("{} · {status_label} · {duration}", record.agent_name)
+                            };
+                            let title = if record.title.trim().is_empty() {
+                                t("未命名任务", "Untitled Task").to_string()
+                            } else {
+                                record.title.clone()
+                            };
+                            div()
+                                .id(("hub-task-history-card", rec_idx))
+                                .p(px(7.))
+                                .rounded(px(8.))
+                                .bg(rgba(colors().glass))
+                                .border_1()
+                                .border_color(rgba(colors().stroke))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .flex_none()
+                                                        .rounded_full()
+                                                        .bg(rgba(status_color)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgba(colors().text))
+                                                        .child(SharedString::from(title)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(10.))
+                                                .text_color(rgba(colors().text_faint))
+                                                .child(SharedString::from(age)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(rgba(colors().text_faint))
+                                        .child(SharedString::from(meta)),
+                                )
+                                .when(!record.summary.trim().is_empty(), |card| {
+                                    card.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(colors().text_dim))
+                                            .child(SharedString::from(record.summary.clone())),
+                                    )
+                                })
+                                .when(!record.urls.is_empty(), |card| {
+                                    card.child(
+                                        div().mt(px(2.)).flex().flex_wrap().gap(px(4.)).children(
+                                            record.urls.iter().enumerate().map(
+                                                |(url_idx, entry)| {
+                                                    let url = entry.url.clone();
+                                                    let pill_id = (rec_idx * 16 + url_idx) as u64;
+                                                    div()
+                                                        .id(("hub-task-url", pill_id))
+                                                        .role(Role::Link)
+                                                        .tab_index(0)
+                                                        .cursor_pointer()
+                                                        .max_w(px(150.))
+                                                        .truncate()
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .rounded(px(5.))
+                                                        .bg(rgba(agent::with_alpha(
+                                                            AGENT_AURORA_A,
+                                                            0x18,
+                                                        )))
+                                                        .border_1()
+                                                        .border_color(rgba(agent::with_alpha(
+                                                            AGENT_AURORA_A,
+                                                            0x44,
+                                                        )))
+                                                        .hover(|s| {
+                                                            s.bg(rgba(agent::with_alpha(
+                                                                AGENT_AURORA_A,
+                                                                0x28,
+                                                            )))
+                                                        })
+                                                        .text_size(px(10.))
+                                                        .text_color(rgba(colors().text))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.trigger(
+                                                                    HubAction::OpenTaskUrl(
+                                                                        url.clone(),
+                                                                    ),
+                                                                    true,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(SharedString::from(
+                                                            entry.label.clone(),
+                                                        ))
+                                                },
+                                            ),
+                                        ),
+                                    )
+                                })
+                        }))
+                        .into_any_element()
+                })
+        });
 
         let filter_pill = |id: &'static str,
                            label: &'static str,
@@ -1526,6 +1887,9 @@ impl BrowserHub {
             ))
             .child(hub_separator())
             .child(spaces_section)
+            .when_some(task_history_section, |col, section| {
+                col.child(hub_separator()).child(section)
+            })
             .child(hub_separator())
             .child(
                 div()
@@ -2252,6 +2616,24 @@ impl BrowserWindow {
             HubAction::StopAgentSpace(space_id) => {
                 self.stop_agent_space_from_hub(space_id, window, cx);
             }
+            HubAction::JumpToAgentSpace(space_id) => {
+                self.jump_to_agent_space(space_id, window, cx);
+            }
+            HubAction::OpenTaskUrl(ref url) => {
+                if is_safe_task_url(url) {
+                    self.open_tab(url.clone(), window, cx);
+                }
+            }
+            HubAction::ClearTaskHistory => {
+                if !self.is_private() {
+                    if let Some(path) = task_history_path() {
+                        let empty = TaskHistoryStore::default();
+                        if let Err(err) = TaskHistoryStore::write_to(&path, &empty) {
+                            log::warn!("failed to clear task history: {err}");
+                        }
+                    }
+                }
+            }
             HubAction::ClearAgentActivity => {
                 audit::clear_recent_activity();
             }
@@ -2413,5 +2795,42 @@ mod tests {
         let dot_rgba = crate::ui::rgb_to_rgba(accent_rgb);
         assert_eq!(dot_rgba & 0xff, 0xff);
         assert_eq!(dot_rgba >> 8, accent_rgb);
+    }
+
+    #[test]
+    fn task_url_guard_allows_only_http_and_https() {
+        assert!(is_safe_task_url("https://example.com"));
+        assert!(is_safe_task_url("  HTTP://example.com/path  "));
+        assert!(!is_safe_task_url("javascript:alert(1)"));
+        assert!(!is_safe_task_url("file:///etc/passwd"));
+        assert!(!is_safe_task_url("sedna://settings"));
+        assert!(!is_safe_task_url(""));
+    }
+
+    #[test]
+    fn task_status_meta_uses_theme_aurora_and_wait_tokens() {
+        assert_eq!(
+            task_status_meta(&TaskRunStatus::Completed).1,
+            AGENT_AURORA_A
+        );
+        assert_eq!(
+            task_status_meta(&TaskRunStatus::Delivered).1,
+            AGENT_AURORA_A
+        );
+        assert_eq!(task_status_meta(&TaskRunStatus::Stopped).1, AGENT_WAIT);
+        assert_eq!(task_status_meta(&TaskRunStatus::Failed).1, AGENT_WAIT);
+    }
+
+    #[test]
+    fn task_history_step_label_formats_en_and_zh() {
+        assert_eq!(task_history_step_label(0, None), None);
+        assert_eq!(task_history_step_label(2, Some(5)).as_deref(), Some("2/5"));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(task_history_step_label(1, None).as_deref(), Some("1 step"));
+            assert_eq!(task_history_step_label(3, None).as_deref(), Some("3 steps"));
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            assert_eq!(task_history_step_label(3, None).as_deref(), Some("3 步"));
+        });
     }
 }
