@@ -125,12 +125,23 @@
   let _actions;
 
   async function _click(page, target, opts) {
-    const { settle, ...rest } = opts || {};
+    const { settle, changes, ...rest } = opts || {};
+    let before = null;
+    if (changes === true) {
+      before = page._lastState || await page.eval(_capturePageState);
+    }
     const res = await _call("click", { tab: page.id, ...rest, ...target });
     await _answerDialog(page, res);
     if (settle !== false && rest.mode !== "fast" && !(res && res.receipt && res.receipt.dialog && !(res.dialog && res.dialog.answered))) {
       _actions ??= new Map();
       _actions.set(page.id, { wait: null });
+    }
+    if (changes === true && res && typeof res === "object" && !(res.receipt && res.receipt.dialog && !(res.dialog && res.dialog.answered))) {
+      const wait = _settle(page.id);
+      if (wait) await wait;
+      const after = await page.eval(_capturePageState);
+      page._lastState = after;
+      res.changes = _diffPageState(before, after);
     }
     return res;
   }
@@ -159,6 +170,7 @@
   async function _navigate(page, params) {
     const res = await _call("navigate", { tab: page.id, ...params });
     _actions?.delete(page.id);
+    page._lastState = null;
     return _absorbMeta(page, res);
   }
 
@@ -1175,6 +1187,182 @@
   const _FORM_MESSAGES = "() => Array.from(document.querySelectorAll('[role=status], [role=alert], [aria-live]'))"
     + ".map((el) => el.isConnected && el.getClientRects().length ? el.innerText.trim() : '').join('\\n')";
 
+  // Runs in the page (serialized by page.eval): captures a compact semantic snapshot
+  // of transient UI state in one fast pass for deterministic post-action deltas.
+  function _capturePageState() {
+    const collapse = (t) => String(t ?? "").replace(/\s+/g, " ").trim();
+    const visible = (el) => {
+      if (!el || !el.isConnected || !el.getClientRects || !el.getClientRects().length) return false;
+      if (typeof getComputedStyle === "function") {
+        const st = getComputedStyle(el);
+        if (st && (st.visibility === "hidden" || st.display === "none")) return false;
+      }
+      return true;
+    };
+    const addUnique = (list, seen, raw, cap, maxLen = 240) => {
+      const t = collapse(raw).slice(0, maxLen);
+      if (t && !seen.has(t) && list.length < cap) {
+        seen.add(t);
+        list.push(t);
+      }
+    };
+    const textOf = (el) => collapse(el.innerText || el.textContent || "");
+
+    const alerts = [];
+    const seenAlerts = new Set();
+    document.querySelectorAll("[role=alert], [role=status], [aria-live]").forEach((el) => {
+      if (visible(el)) addUnique(alerts, seenAlerts, el.innerText || el.textContent, 8, 240);
+    });
+
+    const errors = [];
+    const seenErrors = new Set();
+    document.querySelectorAll("input, select, textarea").forEach((el) => {
+      if (!visible(el)) return;
+      if ((el.willValidate && el.validity && !el.validity.valid) || el.getAttribute("aria-invalid") === "true") {
+        const lbl = el.labels && el.labels[0] ? (el.labels[0].innerText || el.labels[0].textContent) : "";
+        const name = collapse(lbl || el.getAttribute("aria-label") || el.name || el.id || el.tagName.toLowerCase());
+        const msg = collapse(el.validationMessage || "invalid");
+        addUnique(errors, seenErrors, `${name}: ${msg}`, 8, 240);
+      }
+    });
+    document.querySelectorAll(".error, .invalid-feedback, .field-error, .form-error, [data-error]").forEach((el) => {
+      if (visible(el)) addUnique(errors, seenErrors, el.innerText || el.textContent, 8, 240);
+    });
+
+    const dialogs = [];
+    const seenDialogs = new Set();
+    document.querySelectorAll("dialog[open], [role=dialog], [role=alertdialog]").forEach((el) => {
+      if (!visible(el)) return;
+      let label = el.getAttribute("aria-label") || "";
+      if (!label) {
+        const by = el.getAttribute("aria-labelledby");
+        if (by) label = by.split(/\s+/).map((id) => {
+          const target = document.getElementById(id);
+          return target ? textOf(target) : "";
+        }).join(" ");
+      }
+      if (!collapse(label)) {
+        const heading = el.querySelector && el.querySelector("h1, h2, h3, h4, [role=heading]");
+        if (heading) label = textOf(heading);
+      }
+      if (!collapse(label)) label = el.id || textOf(el).slice(0, 80);
+      addUnique(dialogs, seenDialogs, label, 4, 120);
+    });
+
+    const buttons = {};
+    let btnCount = 0;
+    document.querySelectorAll("button, input[type=submit], [role=button]").forEach((el) => {
+      if (btnCount >= 48 || !visible(el) || el.getAttribute("role") === "tab") return;
+      const label = collapse(el.getAttribute("aria-label") || el.innerText || el.textContent || el.value || "");
+      if (!label || Object.prototype.hasOwnProperty.call(buttons, label)) return;
+      buttons[label] = { disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true") };
+      btnCount++;
+    });
+
+    let activeTab = "";
+    const tabs = document.querySelectorAll('[role=tab][aria-selected="true"]');
+    for (let i = 0; i < tabs.length; i++) {
+      if (visible(tabs[i])) {
+        activeTab = textOf(tabs[i]);
+        break;
+      }
+    }
+
+    const headings = [];
+    const seenHeadings = new Set();
+    document.querySelectorAll("h1, h2, h3").forEach((el) => {
+      if (visible(el)) addUnique(headings, seenHeadings, el.innerText || el.textContent, 12, 160);
+    });
+
+    const options = [];
+    const seenOptions = new Set();
+    document.querySelectorAll("[role=option], [role=radio]").forEach((el) => {
+      if (visible(el)) {
+        addUnique(options, seenOptions, el.getAttribute("aria-label") || el.innerText || el.textContent || el.value, 24, 160);
+      }
+    });
+
+    return {
+      url: typeof location !== "undefined" ? String(location.href || "") : "",
+      title: String(document.title || ""),
+      alerts,
+      errors,
+      dialogs,
+      buttons,
+      activeTab,
+      headings,
+      options,
+    };
+  }
+
+  // Pure diff running in QuickJS between two _capturePageState snapshots.
+  function _diffPageState(before, after) {
+    const b = before || {};
+    const a = after || {};
+    const out = {};
+    let changed = false;
+
+    const added = (prev, next, cap) => {
+      const pSet = new Set(Array.isArray(prev) ? prev : []);
+      const res = (Array.isArray(next) ? next : []).filter((x) => !pSet.has(x));
+      return cap !== undefined ? res.slice(0, cap) : res;
+    };
+
+    const bUrl = b.url || "";
+    const aUrl = a.url || "";
+    if (bUrl !== aUrl) {
+      out.url = { from: bUrl, to: aUrl };
+      changed = true;
+    }
+
+    const alerts = added(b.alerts, a.alerts);
+    if (alerts.length) { out.alerts = alerts; changed = true; }
+
+    const errors = added(b.errors, a.errors);
+    if (errors.length) { out.errors = errors; changed = true; }
+
+    const clearedErrors = added(a.errors, b.errors);
+    if (clearedErrors.length) { out.cleared_errors = clearedErrors; changed = true; }
+
+    const bBtns = (b.buttons && typeof b.buttons === "object") ? b.buttons : {};
+    const aBtns = (a.buttons && typeof a.buttons === "object") ? a.buttons : {};
+    const enabled = [];
+    const disabled = [];
+    const appearedButtons = [];
+    for (const label of Object.keys(aBtns)) {
+      const hasPrev = Object.prototype.hasOwnProperty.call(bBtns, label);
+      const nowDis = Boolean(aBtns[label] && aBtns[label].disabled);
+      if (!hasPrev) {
+        if (appearedButtons.length < 12) appearedButtons.push(label);
+      } else {
+        const wasDis = Boolean(bBtns[label] && bBtns[label].disabled);
+        if (wasDis && !nowDis) enabled.push(label);
+        else if (!wasDis && nowDis) disabled.push(label);
+      }
+    }
+    if (enabled.length) { out.enabled = enabled; changed = true; }
+    if (disabled.length) { out.disabled = disabled; changed = true; }
+    if (appearedButtons.length) { out.appeared_buttons = appearedButtons; changed = true; }
+
+    const appearedOptions = added(b.options, a.options, 12);
+    if (appearedOptions.length) { out.appeared_options = appearedOptions; changed = true; }
+
+    const dialogsOpened = added(b.dialogs, a.dialogs);
+    if (dialogsOpened.length) { out.dialogs_opened = dialogsOpened; changed = true; }
+
+    const dialogsClosed = added(a.dialogs, b.dialogs);
+    if (dialogsClosed.length) { out.dialogs_closed = dialogsClosed; changed = true; }
+
+    const bTab = b.activeTab || "";
+    const aTab = a.activeTab || "";
+    if (aTab && aTab !== bTab) { out.active_tab = aTab; changed = true; }
+
+    const headings = added(b.headings, a.headings, 6);
+    if (headings.length) { out.headings = headings; changed = true; }
+
+    return changed ? { changed: true, ...out } : { changed: false };
+  }
+
   // Runs in the page after a fill: what it shows as errors and status now.
   function _formFeedback(submitted) {
     document.querySelectorAll("[data-orbit-fill]").forEach((el) => el.removeAttribute("data-orbit-fill"));
@@ -1467,8 +1655,9 @@
       if (!opts.diff && this._formsListed !== this.url) {
         this._formsListed = this.url;
         try {
-          const inv = await this.eval(`(() => ({ form: (${_formInventory})(), collections: (${_collectionInventory})() }))()`);
+          const inv = await this.eval(`(() => ({ form: (${_formInventory})(), collections: (${_collectionInventory})(), state: (${_capturePageState})() }))()`);
           if (inv && typeof inv === "object") {
+            if (inv.state) this._lastState = inv.state;
             let extra = "";
             if (inv.form && Array.isArray(inv.form.fields)) extra += _formInventoryText(inv.form);
             if (inv.collections) extra += _collectionInventoryText(inv.collections);
@@ -1485,11 +1674,29 @@
     }
 
     async describe() {
-      return this.eval(`(${_describePage})(${_collectionInventory})`);
+      const res = await this.eval(`(() => ({ desc: (${_describePage})(${_collectionInventory}), state: (${_capturePageState})() }))()`);
+      if (res && typeof res === "object" && "desc" in res) {
+        if (res.state) this._lastState = res.state;
+        return res.desc;
+      }
+      return res;
     }
 
     diff(opts = {}) {
       return this.snapshot({ ...opts, diff: true });
+    }
+
+    async changes() {
+      const wait = _settle(this.id);
+      if (wait) await wait;
+      const after = await this.eval(_capturePageState);
+      if (!this._lastState) {
+        this._lastState = after;
+        return { changed: false, baseline: true };
+      }
+      const delta = _diffPageState(this._lastState, after);
+      this._lastState = after;
+      return delta;
     }
 
     async read() {
@@ -1579,15 +1786,23 @@
       // What the page's status and alert areas say before the submit (read
       // with the fields), so the answer waits for this submit's message.
       let priorMessages = null;
+      let beforeState = null;
       if (labelled.length || submitByLabel) {
         const token = "f" + Date.now().toString(36);
-        const res = await this.eval(_resolveFormFields, {
+        const resolveArg = {
           fields: labelled,
           submit: submitByLabel ? String(callOpts.submit) : null,
           token,
-        });
+        };
+        const res = await this.eval(
+          `((arg) => { const out = (${_resolveFormFields.toString()})(arg); out.state = (${_capturePageState.toString()})(); return out; })(${JSON.stringify(resolveArg)})`
+        );
         found = (res && res.fields) || {};
         if (res && typeof res.messages === "string") priorMessages = res.messages;
+        if (res && res.state) {
+          beforeState = res.state;
+          this._lastState = res.state;
+        }
         notFilled = (res && res.missing) || [];
         if (submitByLabel) {
           if (res && res.submit) {
@@ -1740,8 +1955,18 @@
           // A message can follow a timer or a render after the network is quiet.
           try { await this.waitForFunction(`(prior) => (${_FORM_MESSAGES})() !== prior`, priorMessages, 1500); } catch (_) { /* no new message: answer with what shows */ }
         }
-        feedback = await this.eval(_formFeedback, submitOk);
+        feedback = await this.eval(
+          `((submitted) => { const out = (${_formFeedback.toString()})(submitted); out.state = (${_capturePageState.toString()})(); return out; })(${JSON.stringify(Boolean(submitOk))})`
+        );
         if (feedback?.status?.length) res.status = feedback.status;
+        if (feedback && feedback.state) {
+          const baseState = beforeState || this._lastState;
+          this._lastState = feedback.state;
+          if (baseState) {
+            const delta = _diffPageState(baseState, feedback.state);
+            if (delta.changed) res.changes = delta;
+          }
+        }
       }
       const allErrors = [...stepErrors, ...(feedback?.errors || [])];
       if (allErrors.length) res.errors = allErrors;
