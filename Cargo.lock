@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-cef"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "adblock",
  "cc",
@@ -4185,7 +4185,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orbit-agent"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -4199,7 +4199,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-agent-core"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "futures",
  "log",
@@ -4212,7 +4212,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-browser"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -4246,7 +4246,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-browser-core"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "orbit-core",
  "serde",
@@ -4255,7 +4255,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-core"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "libc",
  "log",
@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-extensions"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -4284,14 +4284,14 @@ dependencies = [
 
 [[package]]
 name = "orbit-helper"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "cef",
 ]
 
 [[package]]
 name = "orbit-import"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "log",
@@ -4304,7 +4304,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-page"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "gpui-cef",
@@ -7623,7 +7623,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
