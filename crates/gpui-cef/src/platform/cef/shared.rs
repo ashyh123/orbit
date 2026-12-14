@@ -274,6 +274,7 @@ pub(crate) struct Shared {
     native_keyboard: Cell<Option<bool>>,
     native_wake: Cell<bool>,
     pending_unfreeze: Cell<bool>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     was_occluded: Cell<bool>,
     native_queued_at: Cell<Option<std::time::Instant>>,
     /// Windowed mode: the gpui view of the window the page was last laid out
@@ -465,6 +466,7 @@ impl Shared {
 
     /// Records the current `NSWindow` occlusion visibility and returns `true`
     /// when transitioning from occluded to visible.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn record_occlusion_transition(&self, visible: bool) -> bool {
         let was_occluded = self.was_occluded.replace(!visible);
         was_occluded && visible
