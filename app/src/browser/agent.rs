@@ -318,38 +318,8 @@ fn clean_task_title(raw: &str) -> Option<String> {
     Some(truncated)
 }
 
-fn is_ignored_task_title(title: &str) -> bool {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    lower == "new tab"
-        || trimmed == "新标签页"
-        || lower == "sedna"
-        || lower == "about:blank"
-        || lower.starts_with("sedna://")
-}
-
 fn derive_task_title(page_title: Option<&str>, url: Option<&str>) -> Option<String> {
-    if let Some(title) = page_title {
-        if !is_ignored_task_title(title) {
-            if let Some(cleaned) = clean_task_title(title) {
-                return Some(cleaned);
-            }
-        }
-    }
-    if let Some(url) = url {
-        let trimmed = url.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if !trimmed.is_empty() && lower != "about:blank" && !lower.starts_with("sedna://") {
-            let host = crate::url::display_host(trimmed);
-            if !is_ignored_task_title(&host) {
-                return clean_task_title(&host);
-            }
-        }
-    }
-    None
+    crate::task_history::derive_task_title(None, page_title, url)
 }
 
 fn apply_task_title(
@@ -508,6 +478,44 @@ fn clone_profile_in_use<'a>(
 }
 
 impl SpaceControl {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        connection: u64,
+        created_for_task: bool,
+        mark: AgentMark,
+        active_tab: Option<u64>,
+        profile_mode: AgentProfileMode,
+        ephemeral_store: Option<gpui_cef::EphemeralStore>,
+        default_profile: Option<String>,
+        explicit_name: bool,
+        task_title: Option<String>,
+    ) -> Self {
+        Self {
+            connection,
+            last_call: Instant::now(),
+            created_for_task,
+            mark,
+            active_tab,
+            bound_space: None,
+            stashed_tabs: HashMap::new(),
+            profile_mode,
+            ephemeral_store,
+            temp_profile_dir: None,
+            default_profile,
+            allowed_domains: None,
+            started_at: Instant::now(),
+            started_at_ms: now_epoch_ms(),
+            explicit_name,
+            task_title,
+            step_count: 0,
+            step_total: None,
+            recent_steps: Vec::new(),
+            last_step: SharedString::default(),
+            return_space_on_resume: None,
+            handoff_seq: 0,
+        }
+    }
+
     pub(super) fn is_delegated_to_user(&self) -> bool {
         self.mark.state == AgentState::TakenOver
     }
@@ -549,30 +557,17 @@ impl SpaceControl {
 
     #[cfg(test)]
     pub(super) fn for_test(created_for_task: bool) -> Self {
-        Self {
-            connection: 1,
-            last_call: Instant::now(),
+        Self::new(
+            1,
             created_for_task,
-            mark: AgentMark::new("test".to_string(), false, 0),
-            active_tab: None,
-            bound_space: None,
-            stashed_tabs: HashMap::new(),
-            profile_mode: AgentProfileMode::Persistent,
-            ephemeral_store: None,
-            temp_profile_dir: None,
-            default_profile: None,
-            allowed_domains: None,
-            started_at: Instant::now(),
-            started_at_ms: now_epoch_ms(),
-            explicit_name: false,
-            task_title: None,
-            step_count: 0,
-            step_total: None,
-            recent_steps: Vec::new(),
-            last_step: SharedString::default(),
-            return_space_on_resume: None,
-            handoff_seq: 0,
-        }
+            AgentMark::new("test".to_string(), false, 0),
+            None,
+            AgentProfileMode::Persistent,
+            None,
+            None,
+            false,
+            None,
+        )
     }
 }
 
@@ -1055,30 +1050,17 @@ impl BrowserWindow {
             "rocket".into(),
             plain_agent_theme(),
             resolved_profile.clone(),
-            Some(SpaceControl {
+            Some(SpaceControl::new(
                 connection,
-                last_call: Instant::now(),
-                created_for_task: true,
+                true,
                 mark,
-                active_tab: None,
-                bound_space: None,
-                stashed_tabs: HashMap::new(),
+                None,
                 profile_mode,
                 ephemeral_store,
-                temp_profile_dir: None,
-                default_profile: resolved_profile,
-                allowed_domains: None,
-                started_at: Instant::now(),
-                started_at_ms: now_epoch_ms(),
+                resolved_profile,
                 explicit_name,
                 task_title,
-                step_count: 0,
-                step_total: None,
-                recent_steps: Vec::new(),
-                last_step: SharedString::default(),
-                return_space_on_resume: None,
-                handoff_seq: 0,
-            }),
+            )),
         ));
         cx.notify();
         id
@@ -1299,30 +1281,17 @@ impl BrowserWindow {
         let default_profile = self.spaces[idx].profile.clone();
         let mut mark = AgentMark::new(agent_name, true, color);
         mark.connection = connection;
-        self.spaces[idx].control = Some(SpaceControl {
+        self.spaces[idx].control = Some(SpaceControl::new(
             connection,
-            last_call: Instant::now(),
-            created_for_task: false,
+            false,
             mark,
             active_tab,
-            bound_space: None,
-            stashed_tabs: HashMap::new(),
-            profile_mode: AgentProfileMode::Persistent,
-            ephemeral_store: None,
-            temp_profile_dir: None,
+            AgentProfileMode::Persistent,
+            None,
             default_profile,
-            allowed_domains: None,
-            started_at: Instant::now(),
-            started_at_ms: now_epoch_ms(),
-            explicit_name: false,
-            task_title: None,
-            step_count: 0,
-            step_total: None,
-            recent_steps: Vec::new(),
-            last_step: SharedString::default(),
-            return_space_on_resume: None,
-            handoff_seq: 0,
-        });
+            false,
+            None,
+        ));
         cx.notify();
         true
     }
@@ -4135,29 +4104,18 @@ mod tests {
 
     #[test]
     fn resolve_agents_space_profile_isolates_persistent_main_default() {
-        let make_control = |profile_mode, default_profile| SpaceControl {
-            connection: 1,
-            last_call: Instant::now(),
-            created_for_task: true,
-            mark: sample_mark(false, AgentState::Working, false),
-            active_tab: None,
-            bound_space: None,
-            stashed_tabs: HashMap::new(),
-            profile_mode,
-            ephemeral_store: None,
-            temp_profile_dir: None,
-            default_profile,
-            allowed_domains: None,
-            started_at: Instant::now(),
-            started_at_ms: now_epoch_ms(),
-            explicit_name: false,
-            task_title: None,
-            step_count: 0,
-            step_total: None,
-            recent_steps: Vec::new(),
-            last_step: SharedString::default(),
-            return_space_on_resume: None,
-            handoff_seq: 0,
+        let make_control = |profile_mode, default_profile| {
+            SpaceControl::new(
+                1,
+                true,
+                sample_mark(false, AgentState::Working, false),
+                None,
+                profile_mode,
+                None,
+                default_profile,
+                false,
+                None,
+            )
         };
 
         // Main-default persistent workspace upgrades to isolated Agents profile.
@@ -4198,30 +4156,18 @@ mod tests {
         assert!(dir.exists());
 
         {
-            let _control = SpaceControl {
-                connection: 1,
-                last_call: Instant::now(),
-                created_for_task: true,
-                mark: sample_mark(false, AgentState::Working, false),
-                active_tab: None,
-                bound_space: None,
-                stashed_tabs: HashMap::new(),
-                profile_mode: AgentProfileMode::CloneSpace(99),
-                ephemeral_store: None,
-                temp_profile_dir: Some(dir.clone()),
-                default_profile: None,
-                allowed_domains: None,
-                started_at: Instant::now(),
-                started_at_ms: now_epoch_ms(),
-                explicit_name: false,
-                task_title: None,
-                step_count: 0,
-                step_total: None,
-                recent_steps: Vec::new(),
-                last_step: SharedString::default(),
-                return_space_on_resume: None,
-                handoff_seq: 0,
-            };
+            let mut _control = SpaceControl::new(
+                1,
+                true,
+                sample_mark(false, AgentState::Working, false),
+                None,
+                AgentProfileMode::CloneSpace(99),
+                None,
+                None,
+                false,
+                None,
+            );
+            _control.temp_profile_dir = Some(dir.clone());
         }
 
         // Retired, not pulled out from under a browser CEF is still closing:
@@ -4361,30 +4307,17 @@ mod tests {
     #[test]
     fn space_control_needs_attention_includes_pending_approval() {
         let (tx, _rx) = futures::channel::oneshot::channel::<bool>();
-        let mut control = SpaceControl {
-            connection: 1,
-            last_call: Instant::now(),
-            created_for_task: true,
-            mark: sample_mark(false, AgentState::Working, false),
-            active_tab: None,
-            bound_space: None,
-            stashed_tabs: HashMap::new(),
-            profile_mode: AgentProfileMode::Persistent,
-            ephemeral_store: None,
-            temp_profile_dir: None,
-            default_profile: None,
-            allowed_domains: None,
-            started_at: Instant::now(),
-            started_at_ms: now_epoch_ms(),
-            explicit_name: false,
-            task_title: None,
-            step_count: 0,
-            step_total: None,
-            recent_steps: Vec::new(),
-            last_step: SharedString::default(),
-            return_space_on_resume: None,
-            handoff_seq: 0,
-        };
+        let mut control = SpaceControl::new(
+            1,
+            true,
+            sample_mark(false, AgentState::Working, false),
+            None,
+            AgentProfileMode::Persistent,
+            None,
+            None,
+            false,
+            None,
+        );
         assert!(!control.needs_attention());
         control.mark.set_state(AgentState::TakenOver);
         assert!(

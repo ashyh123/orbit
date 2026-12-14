@@ -246,6 +246,32 @@ pub(super) fn collect_recent_candidates_from_sources(
     records
 }
 
+fn sidebar_footer_pill(
+    id: &'static str,
+    aria_label: &'static str,
+    label: &'static str,
+    pad_x: f32,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(aria_label)
+        .flex_shrink_0()
+        .px(px(pad_x))
+        .py(px(2.))
+        .rounded_full()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgba(colors().text_faint))
+        .hover(|style| {
+            style
+                .bg(rgba(colors().glass_hover))
+                .text_color(rgba(colors().text))
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(label)
+}
+
 impl BrowserWindow {
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         if self.has_no_sidebar() {
@@ -1421,52 +1447,32 @@ impl BrowserWindow {
                         .gap(px(2.))
                         .flex_shrink_0()
                         .child(
-                            div()
-                                .id("task-history-view-all")
-                                .role(Role::Button)
-                                .aria_label(t("查看全部任务历史", "View all task history"))
-                                .px(px(5.))
-                                .py(px(2.))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(rgba(colors().text_faint))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgba(colors().glass_hover))
-                                        .text_color(rgba(colors().text))
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            sidebar_footer_pill(
+                                "task-history-view-all",
+                                t("查看全部任务历史", "View all task history"),
+                                t("查看全部", "View All"),
+                                5.,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.open_hub_tab(super::hub::HubTab::Agents, window, cx);
-                                }))
-                                .child(t("查看全部", "View All")),
+                                },
+                            )),
                         )
                         .child(
-                            div()
-                                .id("task-history-clear")
-                                .role(Role::Button)
-                                .aria_label(t("清除任务历史", "Clear task history"))
-                                .px(px(5.))
-                                .py(px(2.))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(rgba(colors().text_faint))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgba(colors().glass_hover))
-                                        .text_color(rgba(colors().text))
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    crate::task_history::clear();
-                                    this.sidebar.task_history_open = false;
-                                    cx.notify();
-                                }))
-                                .child(t("清除", "Clear")),
+                            sidebar_footer_pill(
+                                "task-history-clear",
+                                t("清除任务历史", "Clear task history"),
+                                t("清除", "Clear"),
+                                5.,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                crate::task_history::clear();
+                                this.sidebar.task_history_open = false;
+                                cx.notify();
+                            })),
                         ),
                 )
             });
@@ -1586,28 +1592,16 @@ impl BrowserWindow {
             )
             .when(expanded, |row| {
                 row.child(
-                    div()
-                        .id("recent-records-clear")
-                        .role(Role::Button)
-                        .aria_label(t("清除最近记录", "Clear recent records"))
-                        .flex_shrink_0()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(rgba(colors().text_faint))
-                        .hover(|style| {
-                            style
-                                .bg(rgba(colors().glass_hover))
-                                .text_color(rgba(colors().text))
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.clear_recent_records(cx);
-                        }))
-                        .child(t("清除", "Clear")),
+                    sidebar_footer_pill(
+                        "recent-records-clear",
+                        t("清除最近记录", "Clear recent records"),
+                        t("清除", "Clear"),
+                        6.,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.clear_recent_records(cx);
+                    })),
                 )
             });
 
