@@ -53,8 +53,21 @@ pub(super) fn workspace_or_new(
     profile: Option<String>,
     cx: &mut App,
 ) -> Result<(WindowHandle<BrowserWindow>, Option<u64>), Error> {
-    if let Some(ws) = workspace_of(connection, cx) {
-        return Ok(ws);
+    if let Some((window, space_id)) = workspace_of(connection, cx) {
+        if let (Some(sid), Some(title)) = (
+            space_id,
+            space_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            window
+                .update(cx, |this, _, cx| {
+                    this.set_agent_task_title(sid, title.to_string(), true, cx)
+                })
+                .ok();
+        }
+        return Ok((window, space_id));
     }
     let name = cx
         .global::<Agents>()
@@ -363,6 +376,7 @@ pub(super) struct TakeOverParams {
     pub(super) space_filter: Option<String>,
     pub(super) window_number: Option<isize>,
     pub(super) tab_id: Option<u64>,
+    pub(super) title: Option<String>,
 }
 
 fn parse_window_id(name: &str) -> Result<isize, Error> {
@@ -426,11 +440,18 @@ pub(super) fn parse_take_over_params(params: &Value) -> Result<TakeOverParams, E
         .filter(|s| !s.is_empty())
         .map(parse_tab_id)
         .transpose()?;
+    let title = params
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     Ok(TakeOverParams {
         reason,
         space_filter: space_id.or(space),
         window_number,
         tab_id,
+        title,
     })
 }
 
@@ -678,6 +699,9 @@ pub(super) async fn take_over(
     }
     let (tabs, windowed) = window
         .update(cx, |this, win, cx| {
+            if let Some(title) = parsed.title.as_deref() {
+                this.set_agent_task_title(space_id, title.to_string(), true, cx);
+            }
             if let Some(tab_id) = target_tab_id {
                 this.agent_page(Some(space_id), tab_id, win, cx);
             }
@@ -1036,7 +1060,10 @@ pub(super) async fn hand_off(
         .ok_or_else(no_window)?;
     window
         .update(cx, |this, win, cx| {
-            this.agent_handoff(space_id, reason.clone(), win, cx)
+            this.agent_handoff(space_id, reason.clone(), win, cx);
+            if let Some(sid) = space_id {
+                this.note_agent_step(sid, reason.clone(), None, None, cx);
+            }
         })
         .map_err(|_| no_window())?;
     if non_blocking {

@@ -37,6 +37,10 @@ pub(super) struct SidebarState {
     /// URLs cleared from the sidebar Recent footer (without erasing Cmd+Shift+T
     /// or full browser history).
     pub(super) recent_cleared_urls: BoundedUrlSet,
+    /// Whether the bottom-left agent task slot is expanded when tasks are active.
+    pub(super) task_slot_expanded: bool,
+    /// Whether the collapsed or nested task history drawer is open.
+    pub(super) task_history_open: bool,
 }
 
 /// How many favorites fit in a row, and how tall their tiles are.
@@ -240,6 +244,32 @@ pub(super) fn collect_recent_candidates_from_sources(
         }
     }
     records
+}
+
+fn sidebar_footer_pill(
+    id: &'static str,
+    aria_label: &'static str,
+    label: &'static str,
+    pad_x: f32,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(aria_label)
+        .flex_shrink_0()
+        .px(px(pad_x))
+        .py(px(2.))
+        .rounded_full()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgba(colors().text_faint))
+        .hover(|style| {
+            style
+                .bg(rgba(colors().glass_hover))
+                .text_color(rgba(colors().text))
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(label)
 }
 
 impl BrowserWindow {
@@ -1044,7 +1074,7 @@ impl BrowserWindow {
             .children(self.render_sidebar_filter_bar(cx))
             .children(self.render_favorites(cx))
             .child(self.render_space_tabs(cx))
-            .children(self.render_recent_records(cx))
+            .children(self.render_task_history_slot(cx))
             .children(self.render_downloads(cx))
             .children(self.render_sharing(cx))
             .children(self.render_media_controls(cx))
@@ -1106,6 +1136,395 @@ impl BrowserWindow {
         }
         self.sidebar.recent_open = false;
         cx.notify();
+    }
+
+    /// Bottom-left unified agent task & history slot. Falls back to
+    /// [`Self::render_recent_records`] when agents are disabled and there are
+    /// no active tasks or recorded history entries.
+    pub(super) fn render_task_history_slot(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let query = self.sidebar.sidebar_filter.trim().to_lowercase();
+        let filtering = !query.is_empty();
+        let agents_enabled = crate::settings::current().agents;
+
+        let all_active = self.active_agent_tasks();
+        let all_history: Vec<crate::task_history::TaskRunRecord> = if self.is_private() {
+            Vec::new()
+        } else {
+            crate::task_history::current().recent(5).to_vec()
+        };
+
+        if !agents_enabled && all_active.is_empty() && all_history.is_empty() {
+            return self.render_recent_records(cx);
+        }
+
+        let active: Vec<super::agent::ActiveAgentTask> = if filtering {
+            all_active
+                .into_iter()
+                .filter(|task| {
+                    task.task_title.to_lowercase().contains(&query)
+                        || task.agent_name.to_lowercase().contains(&query)
+                        || task.doing.to_lowercase().contains(&query)
+                        || task.last_step.to_lowercase().contains(&query)
+                })
+                .collect()
+        } else {
+            all_active
+        };
+        let history: Vec<crate::task_history::TaskRunRecord> = if filtering {
+            all_history
+                .into_iter()
+                .filter(|entry| {
+                    entry.title.to_lowercase().contains(&query)
+                        || entry.agent_name.to_lowercase().contains(&query)
+                        || entry.summary.to_lowercase().contains(&query)
+                })
+                .collect()
+        } else {
+            all_history
+        };
+
+        if active.is_empty() && history.is_empty() {
+            return None;
+        }
+
+        if active.is_empty() {
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap(px(2.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(rgba(colors().stroke))
+                    .child(self.render_task_history_drawer(&history, filtering, cx))
+                    .into_any_element(),
+            );
+        }
+
+        let blocked_count = active
+            .iter()
+            .filter(|task| task.needs_user || task.pending_approval)
+            .count();
+        let active_count = active.len();
+        let accent = if blocked_count > 0 {
+            super::agent::AGENT_WAIT
+        } else {
+            super::agent::AGENT_AURORA_A
+        };
+        let header_label = if blocked_count > 0 {
+            tf(
+                || format!("待处理（{blocked_count}）"),
+                || format!("Needs Attention ({blocked_count})"),
+            )
+        } else {
+            tf(
+                || format!("任务动态（{active_count}）"),
+                || format!("Active Tasks ({active_count})"),
+            )
+        };
+        let expanded = self.sidebar.task_slot_expanded || filtering;
+
+        let header = div()
+            .id("task-slot-toggle")
+            .role(Role::Button)
+            .aria_label(t("展开或收起任务动态", "Toggle active agent tasks"))
+            .h(px(26.))
+            .px(px(6.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(colors().glass_hover)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar.task_slot_expanded = !this.sidebar.task_slot_expanded;
+                cx.notify();
+            }))
+            .child(icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                rgba(accent),
+            ))
+            .child(div().size(px(6.)).rounded_full().bg(rgba(accent)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(accent))
+                    .child(header_label),
+            );
+
+        let cards: Vec<_> = active
+            .into_iter()
+            .map(|task| {
+                let space_id = task.space_id;
+                let blocked = task.needs_user || task.pending_approval;
+                let detail = if !task.doing.trim().is_empty() {
+                    task.doing.to_string()
+                } else if !task.last_step.trim().is_empty() {
+                    task.last_step.to_string()
+                } else {
+                    task.agent_name.clone()
+                };
+                let step_badge = (task.step_count > 0).then(|| match task.step_total {
+                    Some(total) => format!("{}/{}", task.step_count, total),
+                    None => task.step_count.to_string(),
+                });
+                let border = if blocked {
+                    super::agent::with_alpha(super::agent::AGENT_WAIT, 0x80)
+                } else {
+                    colors().stroke
+                };
+                let bg = if blocked {
+                    super::agent::with_alpha(super::agent::AGENT_WAIT, 0x16)
+                } else {
+                    colors().glass
+                };
+                let dot = if blocked {
+                    super::agent::AGENT_WAIT
+                } else if task.is_paused {
+                    colors().text_faint
+                } else {
+                    super::agent::AGENT_AURORA_A
+                };
+                div()
+                    .id(ElementId::NamedInteger(
+                        "sidebar-agent-task".into(),
+                        space_id,
+                    ))
+                    .role(Role::Button)
+                    .aria_label(task.task_title.clone())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgba(border))
+                    .bg(rgba(bg))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(colors().glass_hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.jump_to_agent_space(space_id, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_none().size(px(6.)).rounded_full().bg(rgba(dot)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(colors().text))
+                                    .child(task.task_title),
+                            )
+                            .when_some(step_badge, |row, badge| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(10.))
+                                        .text_color(rgba(colors().text_faint))
+                                        .child(badge),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .pl(px(12.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgba(if blocked {
+                                super::agent::AGENT_WAIT
+                            } else {
+                                colors().text_dim
+                            }))
+                            .child(detail),
+                    )
+            })
+            .collect();
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(4.))
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(rgba(colors().stroke))
+                .child(header)
+                .when(expanded, |section| {
+                    section.children(cards).when(
+                        !history.is_empty() && !self.is_private(),
+                        |section| {
+                            section.child(self.render_task_history_drawer(&history, filtering, cx))
+                        },
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_task_history_drawer(
+        &self,
+        history: &[crate::task_history::TaskRunRecord],
+        filtering: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let count = history.len();
+        let expanded = self.sidebar.task_history_open || filtering;
+        let now_ms = crate::task_history::now_ms();
+        let zh = crate::i18n::is_zh();
+
+        let header = div()
+            .h(px(26.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("task-history-toggle")
+                    .role(Role::Button)
+                    .aria_label(t("展开或收起任务历史", "Toggle task history"))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(4.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(rgba(colors().glass_hover))
+                            .text_color(rgba(colors().text_dim))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar.task_history_open = !this.sidebar.task_history_open;
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        rgba(colors().text_faint),
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba(colors().text_faint))
+                            .child(tf(
+                                || format!("任务历史（{count}）"),
+                                || format!("Task History ({count})"),
+                            )),
+                    ),
+            )
+            .when(expanded, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .flex_shrink_0()
+                        .child(
+                            sidebar_footer_pill(
+                                "task-history-view-all",
+                                t("查看全部任务历史", "View all task history"),
+                                t("查看全部", "View All"),
+                                5.,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_hub_tab(super::hub::HubTab::Agents, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            sidebar_footer_pill(
+                                "task-history-clear",
+                                t("清除任务历史", "Clear task history"),
+                                t("清除", "Clear"),
+                                5.,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                crate::task_history::clear();
+                                this.sidebar.task_history_open = false;
+                                cx.notify();
+                            })),
+                        ),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(header)
+            .when(expanded, |section| {
+                section.children(history.iter().enumerate().map(|(idx, entry)| {
+                    let first_url = entry.urls.first().map(|u| u.url.clone());
+                    let age =
+                        crate::task_history::format_relative_age(entry.finished_at_ms, now_ms, zh);
+                    let title = entry.title.clone();
+                    div()
+                        .id(ElementId::NamedInteger(
+                            "task-history-item".into(),
+                            idx as u64,
+                        ))
+                        .role(Role::Button)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded_full()
+                        .text_xs()
+                        .text_color(rgba(colors().text_dim))
+                        .when(first_url.is_some(), |row| {
+                            row.cursor_pointer().hover(|style| {
+                                style
+                                    .bg(rgba(colors().glass_hover))
+                                    .text_color(rgba(colors().text))
+                            })
+                        })
+                        .when_some(first_url, |row, url| {
+                            row.on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_tab(url.clone(), window, cx);
+                            }))
+                        })
+                        .child(icon("history", rgba(colors().text_faint)))
+                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.))
+                                .text_color(rgba(colors().text_faint))
+                                .child(age),
+                        )
+                }))
+            })
     }
 
     /// Bottom-anchored, collapsed-by-default Recent footer: expands on click
@@ -1173,28 +1592,16 @@ impl BrowserWindow {
             )
             .when(expanded, |row| {
                 row.child(
-                    div()
-                        .id("recent-records-clear")
-                        .role(Role::Button)
-                        .aria_label(t("清除最近记录", "Clear recent records"))
-                        .flex_shrink_0()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(rgba(colors().text_faint))
-                        .hover(|style| {
-                            style
-                                .bg(rgba(colors().glass_hover))
-                                .text_color(rgba(colors().text))
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.clear_recent_records(cx);
-                        }))
-                        .child(t("清除", "Clear")),
+                    sidebar_footer_pill(
+                        "recent-records-clear",
+                        t("清除最近记录", "Clear recent records"),
+                        t("清除", "Clear"),
+                        6.,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.clear_recent_records(cx);
+                    })),
                 )
             });
 

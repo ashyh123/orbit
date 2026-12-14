@@ -41,6 +41,7 @@ mod spelling;
 mod style;
 mod sync;
 mod system;
+mod task_history;
 mod telemetry;
 mod text_input;
 mod ui;
