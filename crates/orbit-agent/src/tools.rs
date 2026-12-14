@@ -938,7 +938,7 @@ define_tools! {
         description: SCRIPT_DESCRIPTION,
         input: || object(json!({
             "code": str_prop!("Async JS workflow; combine open, inspect/act loops, JS aggregation, and conditional `await orbit.release()` in 1-3 calls."),
-            "session": str_prop!("Optional session id (defaults to a persistent connection session; pass a distinct id only for isolated parallel sessions)."),
+            "session": str_prop!("Optional session id (defaults to a persistent connection session, which the first id you pass also names; a second, different id is an isolated parallel session)."),
             "reset": bool_prop!(false, "Reset the named session before running."),
             "timeout_ms": int_prop!(100, 600000, 60000, "Execution timeout in milliseconds."),
         }), &["code"]),

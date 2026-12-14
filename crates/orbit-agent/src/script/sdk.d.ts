@@ -26,7 +26,7 @@ declare class Page { // methods return Promise
   type(t: Target, text: string, opts?: { mode?: Mode } & Opts);
   fill(t: Target, text: string, opts?: { mode?: Mode } & Opts); // Target or label; clears first
   // Whole form: keys are labels/Target, radio=option, checkbox=bool. Returns { filled, not_filled?, errors?, status?, text }.
-  fill(fields: Record<string, string | boolean | string[]>, opts?: { submit?: string; mode?: Mode; submitMode?: Mode } & Opts): Promise<any>; // handles inputs, selects, switches, comboboxes, autocomplete & hidden tabs/steps
+  fill(fields: Record<string, string | boolean | string[]>, opts?: { submit?: string; dialog?: "accept" | "dismiss"; mode?: Mode; submitMode?: Mode } & Opts): Promise<any>; // handles inputs, selects, switches, comboboxes, autocomplete & hidden tabs/steps
   select(t: Target, values: string | string[], opts?: Opts);
   batch(steps: { tool: string; args?: Opts }[], opts?: { mode?: Mode } & Opts): Promise<any>;
   locator(expr: string, opts?: Opts): Locator; // bare selector = css; also getByRole/getByLabel/getByText (help("more"))

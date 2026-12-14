@@ -186,6 +186,11 @@ script body as `script`{session}. It runs exactly as `{cli} <<'EOF' ... EOF` doe
 """
 
 
+def env_delta(env: dict[str, str], base: dict[str, str] | None = None) -> dict[str, str]:
+    """The variables in `env` that `base` (this process's environment) lacks or sets differently."""
+    base = os.environ if base is None else base
+    return {k: v for k, v in env.items() if base.get(k) != v}
+
 class Arm:
     """One browser as the agent sees it: the claude flags, and what to start around a run.
 
@@ -216,20 +221,23 @@ class Arm:
         return path
 
     def before(self, run_dir: pathlib.Path) -> list[str]:
+        # mcp.json is written to disk and kept with --keep-scratch: it names
+        # only what differs from this process's environment (the app's home
+        # and sockets), never the API key or other secrets the server inherits.
         cfg = run_dir / "mcp.json"
         if self.name in ("sedna", "sedna-cli"):
             self.app = OrbitAppRunner(self.args.bundle, run_dir, keep_scratch=self.args.keep_scratch).start()
         if self.name == "sedna":
             mode_args = {"full": ["--full"], "slim": ["--slim"], "micro": ["--micro"]}[self.args.sedna_mode]
             server = {"sedna": {"command": str(self.app.cli), "args": ["mcp", *mode_args],
-                                "env": self.app.cli_env()}}
+                                "env": env_delta(self.app.cli_env())}}
             cfg.write_text(json.dumps({"mcpServers": server}), encoding="utf-8")
             return ["--mcp-config", str(cfg), "--tools", "", "--allowedTools", "mcp__sedna"]
         wrapper = str(SCRIPTS_DIR / "agent_task_cli_mcp.py")
         times = {"CLI_MCP_TIMES": str(run_dir / "cli-times.jsonl")}
         if self.name == "sedna-cli":
             server = {"sedna-cli": {"command": sys.executable, "args": [wrapper, "sedna"],
-                                    "env": dict(self.app.cli_env(), SEDNA_CLI=str(self.app.cli), **times)}}
+                                    "env": dict(env_delta(self.app.cli_env()), SEDNA_CLI=str(self.app.cli), **times)}}
         else:
             server = {"ego-browser": {"command": sys.executable, "args": [wrapper, "ego"], "env": times}}
         cfg.write_text(json.dumps({"mcpServers": server}), encoding="utf-8")
@@ -507,7 +515,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--bundle", type=pathlib.Path, default=DEFAULT_BUNDLE, help="Sedna .app (a release bundle)")
     p.add_argument("--browsers", default=",".join(BROWSERS), help="any of sedna, sedna-cli, egolite")
     p.add_argument("--tasks", default="", help="comma-separated task or group names; default core (orders,shop,signup,thread,news,compare,returns); "
-                   "groups: core, heldout (catalog,settings,booking,help), web (ghrelease,ghpr,ghdocs: live GitHub pages)")
+                   "groups: core, heldout (catalog,settings,booking,help), web (ghrelease,ghpr,ghdocs: live GitHub pages), "
+                   "blind (checkout,alerts)")
     p.add_argument("--trials", type=int, default=1, help="runs a side per task; 5+ for numbers to keep")
     p.add_argument("--sedna-mode", choices=("slim", "full", "micro"), default="slim",
                    help="`sedna mcp` surface: slim (3 tools, what `sedna setup` installs), full (43), micro (1)")

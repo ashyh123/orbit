@@ -30,6 +30,18 @@ above and never used to tune Sedna, to see whether its gains carry over.
   help     tickets in a same-origin iframe, each folded in <details>;
            the refund reference of one ticket                           (iframe + collapsed content)
 
+Blind (group "blind"): form tasks written alongside the form-field list and
+fill's dialog handling, with controls built differently from settings and
+booking, to check those changes against forms they were not shaped on.
+
+  checkout a shipping form: labels by aria-label, placeholder and for=,
+           a country button whose list is aria-controls'd, a radio
+           group, a pre-ticked checkbox, an ARIA terms checkbox, and an
+           order button disabled until the terms are accepted          (checkout)
+  alerts   a price alert: a datalist product field, a currency select,
+           ARIA radio buttons for the channel, and quiet hours folded
+           in <details>; saved after a confirm()                       (custom radios + details + dialog)
+
 Live (group "web"): pages of this project's public GitHub repository, read
 only, so answers stay put and no model knows them from training.
 
@@ -95,6 +107,13 @@ SETTINGS_INITIAL = {"email": True, "push": True, "digest": False, "language": "e
 SETTINGS_EXPECTED = {"email": False, "push": True, "digest": True, "language": "de", "timezone": "Europe/Lisbon"}
 BOOKING_EXPECTED = {"date": "2027-04-13", "time": "14:30", "name": "sam lee"}
 BOOKING_SLOTS = ["09:00", "10:30", "12:00", "14:30", "16:00"]
+CHECKOUT_COUNTRIES = [("ES", "Spain"), ("FR", "France"), ("DE", "Germany"), ("IT", "Italy"), ("PT", "Portugal"),
+                      ("NL", "Netherlands"), ("BE", "Belgium"), ("IE", "Ireland")]
+CHECKOUT_EXPECTED = {"name": "ana costa", "street": "rua augusta 12", "postcode": "1100-053", "country": "PT",
+                     "delivery": "express", "gift": False, "terms": True}
+ALERT_PRODUCTS = ["Basalt Backpack", "Basalt Duffel", "Cedar Desk Lamp", "Granite Water Bottle", "Slate Notebook"]
+ALERTS_EXPECTED = {"product": "basalt backpack", "below": "60", "currency": "EUR", "channel": "sms",
+                   "quiet_from": "22:00", "quiet_to": "07:00"}
 
 SIGNUP_EXPECTED = {
     "username": "rivera.m",
@@ -329,6 +348,16 @@ def task_specs(d: TaskData) -> dict[str, TaskSpec]:
             "This is your support inbox. What refund reference was given on ticket T-4821? Answer with "
             "the reference.",
             "answer", d.help_answer, "heldout"),
+        "checkout": TaskSpec(
+            "checkout", "/t/checkout",
+            "Finish this checkout: ship to Ana Costa, Rua Augusta 12, postcode 1100-053, Portugal, with "
+            "express delivery and no gift wrap. Accept the terms and place the order. Answer with: placed.",
+            "state", CHECKOUT_EXPECTED, "blind"),
+        "alerts": TaskSpec(
+            "alerts", "/t/alerts",
+            "Create a price alert on this page for the Basalt Backpack when it drops below 60 EUR, sent by "
+            "SMS, with quiet hours from 22:00 to 07:00. Answer with: created.",
+            "state", ALERTS_EXPECTED, "blind"),
         "ghrelease": TaskSpec(
             "ghrelease", "https://github.com/ashyh123/orbit/releases",
             "These are the releases of a project. What SHA-256 checksum do the notes of the Sedna v0.3.5 "
@@ -349,7 +378,7 @@ def task_specs(d: TaskData) -> dict[str, TaskSpec]:
     }
 
 
-TASK_GROUPS = ("core", "heldout", "web")
+TASK_GROUPS = ("core", "heldout", "web", "blind")
 
 
 def select_tasks(specs: dict[str, TaskSpec], wanted: str) -> list[str]:
@@ -400,10 +429,10 @@ def check(spec: TaskSpec, answer: str | None, state: dict[str, Any]) -> tuple[bo
         got = {k: str(filed.get(k, "")).strip().casefold().rstrip(".") for k in spec.expected}
         diff = {k: (got[k], v) for k, v in spec.expected.items() if got[k] != str(v).casefold()}
         return (not diff), ("" if not diff else f"wrong fields: {diff}")
-    if spec.name in ("settings", "booking"):
+    if spec.name in ("settings", "booking", "checkout", "alerts"):
         saved = state.get("saved")
         if not saved:
-            return False, f"nothing {'saved' if spec.name == 'settings' else 'booked'} ({len(state.get('attempts', []))} attempts)"
+            return False, f"nothing saved ({len(state.get('attempts', []))} attempts)"
         got = {k: (str(saved.get(k)).strip().casefold() if isinstance(v, str) else saved.get(k))
                for k, v in spec.expected.items()}
         want = {k: (v.casefold() if isinstance(v, str) else v) for k, v in spec.expected.items()}
@@ -790,6 +819,93 @@ render();
 </script>""")
 
 
+def checkout_page() -> bytes:
+    countries = "".join(f"<div role='option' tabindex='-1' data-v='{c}'>{html.escape(n)}</div>" for c, n in CHECKOUT_COUNTRIES)
+    return _page("Checkout", f"""
+<style> #countries {{ border:1px solid #999; position:absolute; background:#fff; z-index:5; }}
+ #countries [role=option] {{ padding:4px 10px; cursor:pointer; }} .tick {{ display:inline-block; width:16px; height:16px; border:1px solid #555; vertical-align:middle; cursor:pointer; }}
+ .tick[aria-checked=true] {{ background:#2a7; }} </style>
+<h1>Checkout</h1>
+<h2>Shipping address</h2>
+<input id="name" aria-label="Full name"><br>
+<input id="street" placeholder="Street and number"><br>
+<label for="pc">Postcode</label> <input id="pc"><br>
+<div style="position:relative"><span id="l-country">Country</span>
+  <button type="button" id="country" aria-haspopup="true" aria-expanded="false" aria-controls="countries" aria-labelledby="l-country country">Select a country</button>
+  <div id="countries" role="listbox" class="hidden">{countries}</div></div>
+<fieldset><legend>Delivery speed</legend>
+  <label><input type="radio" name="delivery" value="standard" checked> Standard (free, 5 days)</label><br>
+  <label><input type="radio" name="delivery" value="express"> Express (€9, 2 days)</label><br>
+  <label><input type="radio" name="delivery" value="nextday"> Next day (€15)</label>
+</fieldset>
+<label><input type="checkbox" id="gift" checked> Gift wrap (€3)</label><br>
+<span class="tick" role="checkbox" tabindex="0" aria-checked="false" aria-labelledby="l-terms" id="terms"></span>
+<span id="l-terms">I accept the terms of sale</span><br>
+<button type="button" id="place" disabled>Place order</button>
+<p id="err" role="alert" style="color:#b00"></p><p id="ok" role="status" style="color:#070"></p>
+<script>
+let country = "";
+const btn = document.getElementById('country'), list = document.getElementById('countries');
+btn.onclick = () => {{ const open = list.classList.toggle('hidden') === false; btn.setAttribute('aria-expanded', String(open)); }};
+list.querySelectorAll('[role=option]').forEach(o => o.onclick = () => {{
+  country = o.dataset.v; btn.textContent = o.textContent; list.classList.add('hidden'); btn.setAttribute('aria-expanded', 'false');
+}});
+const terms = document.getElementById('terms'), place = document.getElementById('place');
+const flip = () => {{ const on = terms.getAttribute('aria-checked') !== 'true'; terms.setAttribute('aria-checked', String(on)); place.disabled = !on; }};
+terms.onclick = flip;
+terms.onkeydown = e => {{ if (e.key === ' ') {{ e.preventDefault(); flip(); }} }};
+place.onclick = async () => {{
+  const body = {{ name: document.getElementById('name').value, street: document.getElementById('street').value,
+    postcode: document.getElementById('pc').value, country,
+    delivery: (document.querySelector('[name=delivery]:checked') || {{}}).value,
+    gift: document.getElementById('gift').checked, terms: terms.getAttribute('aria-checked') === 'true' }};
+  const r = await (await fetch('/t/checkout/submit', {{method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(body)}})).json();
+  document.getElementById('err').textContent = r.ok ? '' : r.error;
+  document.getElementById('ok').textContent = r.ok ? 'Order placed. Confirmation number A-2207.' : '';
+}};
+</script>""")
+
+
+def alerts_page() -> bytes:
+    products = "".join(f"<option value='{html.escape(p)}'>" for p in ALERT_PRODUCTS)
+    return _page("Price alerts", f"""
+<style> .radio {{ display:inline-block; padding:4px 10px; border:1px solid #999; border-radius:12px; cursor:pointer; margin:2px; }}
+ .radio[aria-checked=true] {{ background:#2a7; color:#fff; }} </style>
+<h1>New price alert</h1>
+<label>Product <input id="product" list="products" autocomplete="off"></label>
+<datalist id="products">{products}</datalist><br>
+<label>Notify me when the price is below <input id="below" type="number" min="0" step="1"></label>
+<label>Currency <select id="currency"><option>USD</option><option>EUR</option><option>GBP</option></select></label><br>
+<div><span id="l-channel">Send alerts by</span>
+  <div role="radiogroup" aria-labelledby="l-channel" id="channel">
+    <span class="radio" role="radio" tabindex="0" aria-checked="true" data-v="email">Email</span>
+    <span class="radio" role="radio" tabindex="-1" aria-checked="false" data-v="sms">Text message (SMS)</span>
+    <span class="radio" role="radio" tabindex="-1" aria-checked="false" data-v="push">Push</span>
+  </div></div>
+<details><summary>Advanced options</summary>
+  <label>Quiet hours from <input id="qfrom" type="time"></label>
+  <label>to <input id="qto" type="time"></label>
+</details>
+<button type="button" id="create">Create alert</button>
+<p id="err" role="alert" style="color:#b00"></p><p id="ok" role="status" style="color:#070"></p>
+<script>
+let channel = "email";
+document.querySelectorAll('#channel [role=radio]').forEach(r => r.onclick = () => {{
+  channel = r.dataset.v;
+  document.querySelectorAll('#channel [role=radio]').forEach(x => x.setAttribute('aria-checked', String(x === r)));
+}});
+document.getElementById('create').onclick = async () => {{
+  const body = {{ product: document.getElementById('product').value.trim(), below: document.getElementById('below').value,
+    currency: document.getElementById('currency').value, channel,
+    quiet_from: document.getElementById('qfrom').value, quiet_to: document.getElementById('qto').value }};
+  if (!confirm('Create an alert for ' + body.product + ' below ' + body.below + ' ' + body.currency + '?')) return;
+  const r = await (await fetch('/t/alerts/submit', {{method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(body)}})).json();
+  document.getElementById('err').textContent = r.ok ? '' : r.error;
+  document.getElementById('ok').textContent = r.ok ? 'Alert created.' : '';
+}};
+</script>""")
+
+
 def help_page() -> bytes:
     return _page("Support inbox", """
 <header><h1>Support</h1><nav><a href="#">Inbox</a> · <a href="#">New ticket</a> · <a href="#">Account</a></nav></header>
@@ -826,6 +942,8 @@ class TaskFixtureServer:
             self._state["returns"] = {"attempts": [], "filed": None}
             self._state["settings"] = {"attempts": [], "saved": None}
             self._state["booking"] = {"attempts": [], "saved": None}
+            self._state["checkout"] = {"attempts": [], "saved": None}
+            self._state["alerts"] = {"attempts": [], "saved": None}
 
     def state(self, task: str) -> dict[str, Any]:
         with self._lock:
@@ -909,6 +1027,10 @@ class TaskFixtureServer:
                     return self._send(booking_page())
                 if u.path == "/t/help":
                     return self._send(help_page())
+                if u.path == "/t/checkout":
+                    return self._send(checkout_page())
+                if u.path == "/t/alerts":
+                    return self._send(alerts_page())
                 if u.path == "/t/help/frame":
                     return self._send(help_frame(d))
                 if u.path == "/t/news/code":
@@ -943,10 +1065,11 @@ class TaskFixtureServer:
                         if not error and st["filed"] is None:
                             st["filed"] = data
                     return self._json({"ok": not error, "error": error})
-                if u.path in ("/t/settings/save", "/t/booking/submit"):
-                    task = "settings" if "settings" in u.path else "booking"
+                if u.path in ("/t/settings/save", "/t/booking/submit", "/t/checkout/submit", "/t/alerts/submit"):
+                    task = u.path.split("/")[2]
                     data = self._body()
-                    error = settings_error(data) if task == "settings" else booking_error(data)
+                    error = {"settings": settings_error, "booking": booking_error,
+                             "checkout": checkout_error, "alerts": alerts_error}[task](data)
                     with server._lock:
                         st = server._state[task]
                         st["attempts"].append({"data": data, "error": error})
@@ -997,6 +1120,32 @@ def booking_error(data: dict[str, Any]) -> str:
         return "That time is full."
     if not str(data.get("name", "")).strip():
         return "Enter your name."
+    return ""
+
+
+def checkout_error(data: dict[str, Any]) -> str:
+    for key, label in [("name", "Full name"), ("street", "Street"), ("postcode", "Postcode"), ("country", "Country")]:
+        if not str(data.get(key, "")).strip():
+            return f"{label} is required."
+    if data.get("country") == "PT" and not re.fullmatch(r"\d{4}-\d{3}", str(data.get("postcode", "")).strip()):
+        return "Portuguese postcodes look like 1234-567."
+    if data.get("delivery") not in ("standard", "express", "nextday"):
+        return "Choose a delivery speed."
+    if data.get("terms") is not True:
+        return "Accept the terms to place the order."
+    return ""
+
+
+def alerts_error(data: dict[str, Any]) -> str:
+    if data.get("product") not in ALERT_PRODUCTS:
+        return "Choose a product from the list."
+    try:
+        if float(str(data.get("below", ""))) <= 0:
+            raise ValueError
+    except ValueError:
+        return "Enter a price above zero."
+    if data.get("channel") not in ("email", "sms", "push"):
+        return "Choose how to be notified."
     return ""
 
 
