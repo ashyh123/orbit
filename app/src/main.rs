@@ -5,40 +5,34 @@
 //! next to it. CEF renders the page off-screen, so gpui can clip it, shadow
 //! it, and draw on top of it like any other element.
 
+pub(crate) use orbit_core::{
+    archive, brand, calc, crash, dev, i18n, markdown, page_channel, reader, routes, url,
+};
+
 mod actions;
 mod agent;
 mod app_icon;
-mod archive;
 mod assets;
-mod brand;
 mod browser;
 mod browser_import;
-mod calc;
 mod cli;
 mod command_bar;
-mod crash;
 mod crash_report;
 mod default_browser;
-mod dev;
 mod downloads;
 mod extensions;
 mod feedback;
 mod history;
-pub(crate) mod i18n;
 mod keychain;
 mod link_drop;
 mod logging;
 mod login_item;
-mod markdown;
 mod memory_pressure;
 mod move_to_applications;
 mod notifications;
 mod ntp_store;
-mod page_channel;
 mod prefs;
-mod reader;
 mod restore;
-mod routes;
 mod screen_capture;
 mod session;
 mod settings;
@@ -51,7 +45,6 @@ mod telemetry;
 mod text_input;
 mod ui;
 mod updates;
-mod url;
 mod window_chrome;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};

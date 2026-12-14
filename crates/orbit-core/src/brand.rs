@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 /// The full name: the app, its menu, its folders.
+#[macro_export]
 macro_rules! name {
     () => {
         "Sedna"
@@ -16,13 +17,14 @@ macro_rules! name {
 }
 
 /// The name in a sentence: "Sedna crashed last time."
+#[macro_export]
 macro_rules! short_name {
     () => {
         "Sedna"
     };
 }
 
-pub(crate) use {name, short_name};
+pub use crate::{name, short_name};
 
 pub const NAME: &str = name!();
 pub const SHORT_NAME: &str = short_name!();
@@ -257,7 +259,7 @@ mod tests {
 
     #[test]
     fn the_bundle_is_named_the_same() {
-        let manifest = include_str!("../Cargo.toml");
+        let manifest = include_str!("../../../app/Cargo.toml");
         assert!(manifest.contains(&format!("display-name = \"{NAME}\"")));
     }
 

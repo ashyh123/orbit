@@ -8,7 +8,7 @@
 use serde_json::{json, Map, Value};
 
 /// Finds the article and reports it. See the script's own comments.
-const SCRIPT: &str = include_str!("page_scripts/reader.js");
+const SCRIPT: &str = include_str!("reader.js");
 /// What the script's messages start with.
 pub const MESSAGE_PREFIX: &str = "orbit-reader:";
 
@@ -42,6 +42,7 @@ impl Pieces {
     /// Takes one message, without its prefix: `index:count:text`. Gives the
     /// whole text once it has every piece. `Err` means the page is not playing
     /// by the rules, and the article is off.
+    #[allow(clippy::result_unit_err)]
     pub fn add(&mut self, message: &str) -> Result<Option<String>, ()> {
         let mut parts = message.splitn(3, ':');
         let index: usize = parts.next().and_then(|n| n.parse().ok()).ok_or(())?;

@@ -1066,10 +1066,7 @@ pub fn info(dir: &Path) -> Result<Info, String> {
     })
 }
 
-/// Whether text is shaped like an extension id. It ends up in URLs and paths.
-pub fn is_extension_id(text: &str) -> bool {
-    text.len() == 32 && text.bytes().all(|byte| (b'a'..=b'p').contains(&byte))
-}
+pub use orbit_core::extensions::is_extension_id;
 
 /// Walks a tree, refusing symbolic links: one could reach outside the folder
 /// and hand an extension's page any file on the Mac.

@@ -71,7 +71,7 @@ class Sources(unittest.TestCase):
     def test_the_files_are_where_orbit_keeps_them(self):
         self.assertIn(f'join("{smoke.SESSION_FILE}")', self.source("app/src/session.rs"))
         self.assertIn(f'join("{smoke.PREFS_FILE}")', self.source("app/src/prefs.rs"))
-        brand = self.source("app/src/brand.rs")
+        brand = self.source("crates/orbit-core/src/brand.rs")
         self.assertIn('\n        "Sedna"\n', brand)
         if sys.platform == "darwin":
             self.assertEqual(smoke.SUPPORT_DIR, "Library/Application Support/Sedna")
@@ -111,7 +111,7 @@ class Sources(unittest.TestCase):
         self.assertIn('"link_routes": routes_json(&self.link_routes)', settings)
         self.assertIn('"link_routes" => {', settings)
         self.assertIn('json!({ "site": route.site, "space": route.space })',
-                      self.source("app/src/routes.rs"))
+                      self.source("crates/orbit-core/src/routes.rs"))
         pages = self.source("app/src/browser/pages.rs")
         self.assertIn('("settings", "set") => change_setting(request, cx)', pages)
         # picture-in-picture-command: where a site's permissions are kept.
@@ -142,7 +142,7 @@ class Sources(unittest.TestCase):
     def test_the_log_lines_the_checks_look_for_are_still_written(self):
         pump = self.source("crates/gpui-cef/src/platform/cef/pump.rs")
         self.assertIn('log::info!("shutting CEF down")', pump)
-        self.assertIn('"could not start: {detail}"', self.source("app/src/crash.rs"))
+        self.assertIn('"could not start: {detail}"', self.source("crates/orbit-core/src/crash.rs"))
         main = self.source("app/src/main.rs")
         self.assertIn('startup_mark("windows opened ahead")', main)
         self.assertIn('"startup: {step} at', main)

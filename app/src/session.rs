@@ -5,11 +5,7 @@
 //! Reading never fails. Whatever cannot be understood, from a newer version or
 //! a damaged file, is left out and the rest is restored.
 
-use std::{
-    path::PathBuf,
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{path::PathBuf, sync::Mutex};
 
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
@@ -25,9 +21,7 @@ const MIN_VISIBLE: (f32, f32) = (120., 30.);
 /// Seconds since the epoch, which survive a restart where an `Instant` does
 /// not.
 pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
+    orbit_core::time::unix_now()
 }
 
 fn deserialize_lenient_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>

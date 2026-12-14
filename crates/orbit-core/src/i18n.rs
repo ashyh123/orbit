@@ -60,13 +60,11 @@ impl UiLanguage {
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
-#[cfg(test)]
 thread_local! {
     static OVERRIDE: std::cell::Cell<Option<UiLanguage>> = const { std::cell::Cell::new(None) };
 }
 
 pub fn current() -> UiLanguage {
-    #[cfg(test)]
     if let Some(lang) = OVERRIDE.with(|cell| cell.get()) {
         return lang;
     }
@@ -101,7 +99,6 @@ pub fn tf(zh: impl FnOnce() -> String, en: impl FnOnce() -> String) -> String {
     }
 }
 
-#[cfg(test)]
 pub fn with_language<R>(lang: UiLanguage, f: impl FnOnce() -> R) -> R {
     struct Guard(Option<UiLanguage>);
     impl Drop for Guard {
