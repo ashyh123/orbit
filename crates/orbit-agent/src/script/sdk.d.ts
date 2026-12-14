@@ -20,7 +20,9 @@ declare class Page { // methods return Promise
   goto(url: string); back(); forward(); reload(); close();
   snapshot(opts?: { scope?: "viewport" | "full"; compact?: boolean; max_bytes?: number } & Opts): Promise<string>; // a string of '- role "name" [ref=e4]' lines
   diff(opts?: Opts): Promise<string>;
-  describe(): Promise<any>; collections(opts?: Opts): Promise<any>; changes(): Promise<any>;
+  describe(): Promise<any>; // { forms, collections, alerts, dialogs, actions }
+  collections(opts?: Opts): Promise<any>; // { tables, pagination, jsonLd }
+  changes(): Promise<any>; // delta since last snapshot/action ({ alerts, errors, enabled, appeared_buttons, ... })
   read(): Promise<string>; // the page's text, a string
   click(t: Target, opts?: { mode?: Mode; settle?: boolean; changes?: boolean } & Opts); // next read auto-waits; settle:false skips
   hover(t: Target, opts?: Opts);

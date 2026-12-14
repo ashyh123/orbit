@@ -139,7 +139,7 @@ pub const SCRIPT_DESCRIPTION: &str = concat!(
     "Run async JavaScript in QuickJS. Put DOM code in p.eval(). Reuse variables and Page handles in the same session. Run `return orbit.help('topics')` to find more APIs.\n",
     include_str!("script/sdk.d.ts"),
     r#"
-Use p.read() for text, p.snapshot() for controls and fresh refs after a page change, and screenshots with orbit.help("mouse") for canvas or visual checks. Wait for a specific change instead of sleeping.
+Use p.read() for text, p.snapshot() for controls and fresh refs after a page change, and screenshots with orbit.help("mouse") for canvas or visual checks. Use p.describe() / p.collections() for forms, tables, pagination & JSON-LD, and p.click(t, { changes: true }) / p.changes() for newly enabled buttons, alerts, errors & dialogs. Wait for a specific change instead of sleeping.
 The first snapshot can list fields and options for p.fill(). Check errors, not_filled and dialog even if ok or submitted is true. Look for a new status or the intended change on the page before reporting success.
 Filter or aggregate in JS. Returned JSON is truncated at 32 KB.
 
