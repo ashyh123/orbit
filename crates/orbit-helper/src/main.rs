@@ -26,23 +26,23 @@ mod renderer {
     /// `window`.
     const CORE_PAGE_SCRIPT: &str = concat!(
         "(() => {\n",
-        include_str!("../page_scripts/first_paint.js"),
+        include_str!("page_scripts/first_paint.js"),
         "\n",
-        include_str!("../page_scripts/notifications.js"),
+        include_str!("page_scripts/notifications.js"),
         "\n",
-        include_str!("../page_scripts/audio.js"),
+        include_str!("page_scripts/audio.js"),
         "\n",
-        include_str!("../page_scripts/display_capture.js"),
+        include_str!("page_scripts/display_capture.js"),
         "\nreturn { bridge: __orbitMakeBridge, dispatch: __orbitDispatch };\n",
         "})()",
     );
 
     /// Chrome Web Store install helper, evaluated only on Web Store origins.
-    const WEB_STORE_SCRIPT: &str = include_str!("../page_scripts/web_store.js");
+    const WEB_STORE_SCRIPT: &str = include_str!("page_scripts/web_store.js");
 
     /// Private tamper-proof agent fast-path factory evaluated in each web frame
     /// before any page script runs. Never attaches globals to `window`.
-    const AGENT_RENDERER_FACTORY: &str = include_str!("../page_scripts/agent_renderer.js");
+    const AGENT_RENDERER_FACTORY: &str = include_str!("page_scripts/agent_renderer.js");
 
     const MSG_AGENT_REQ: &str = "orbit.agent.req";
     const MSG_AGENT_RES: &str = "orbit.agent.res";

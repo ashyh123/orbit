@@ -9,10 +9,6 @@ publish = false
 name = "orbit-browser"
 path = "src/main.rs"
 
-[[bin]]
-name = "orbit-browser_helper"
-path = "src/bin/helper.rs"
-
 [package.metadata.cef.bundle]
 helper_name = "orbit-browser_helper"
 identifier = "io.github.ashyh123.sedna"
@@ -40,7 +36,6 @@ flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # macOS reports on notifications from threads of its own.
 futures = "0.3"
-cef = { workspace = true }
 
 [dev-dependencies]
 # Signing test packages: `ring` can check an RSA signature but not make a key.

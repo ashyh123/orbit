@@ -611,6 +611,8 @@ mod tests {
         let manifest = include_str!("../../app/Cargo.toml");
         assert!(manifest.contains(&format!("name = \"{EXECUTABLE}\"")));
         assert!(manifest.contains(&format!("helper_name = \"{HELPER}\"")));
+        assert!(include_str!("../../crates/orbit-helper/Cargo.toml")
+            .contains(&format!("name = \"{HELPER}\"")));
         assert!(manifest.contains(&format!("identifier = \"{IDENTIFIER}\"")));
         assert!(manifest.contains(&format!("display-name = \"{APP_NAME}\"")));
         // The app's own name for itself, which its menus, folders and pages
