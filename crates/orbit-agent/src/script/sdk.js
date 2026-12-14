@@ -712,6 +712,29 @@
     for (const el of shown) {
       const at = where.has(el) ? ` [in "${where.get(el)}", which fill opens]` : "";
       const before = fields.length;
+      const invMsg = (node) => {
+        const ariaInv = node.getAttribute && node.getAttribute("aria-invalid") === "true";
+        const htmlInv = Boolean(node.willValidate && node.validity && !node.validity.valid);
+        if (!ariaInv && !htmlInv) return "";
+        return clean(node.validationMessage) || "invalid";
+      };
+      const invSuffix = (node) => {
+        const msg = invMsg(node);
+        if (!msg) return "";
+        return msg === "invalid" ? ", invalid" : `, invalid (${msg})`;
+      };
+      const hintOf = (node, fieldName) => {
+        const parts = [];
+        const ph = clean(node.getAttribute("placeholder") || "");
+        if (ph && ph.toLowerCase() !== fieldName.toLowerCase() && ph.length <= 32) {
+          parts.push(`e.g. ${JSON.stringify(ph)}`);
+        }
+        const pat = clean(node.getAttribute("pattern") || "");
+        if (pat && pat.length <= 32) {
+          parts.push(`pattern ${pat}`);
+        }
+        return parts.length ? ` (${parts.join(", ")})` : "";
+      };
       if (el.type === "radio") {
         if (radios.has(el.name)) continue;
         radios.add(el.name);
@@ -721,48 +744,431 @@
         // fill finds a radio group by its name or an option's label.
         const name = el.name || label(el);
         if (!name) continue;
-        fields.push(`"${name}" radio: ${on ? JSON.stringify(opt(on)) : "none"} (options: ${short(group.map(opt))})${at}`);
+        fields.push(`"${name}" radio: ${on ? JSON.stringify(opt(on)) : "none"} (options: ${short(group.map(opt))})${invSuffix(el)}${at}`);
         continue;
       }
       const name = label(el);
       if (!name) continue;
       if (el.type === "password") {
-        fields.push(`"${name}" password: ${el.value ? "set" : "empty"}`);
+        fields.push(`"${name}" password: ${el.value ? "set" : "empty"}${el.required ? ", required" : ""}${invSuffix(el)}${hintOf(el, name)}`);
       } else if (el.tagName === "SELECT") {
-        const cur = el.selectedOptions[0];
-        fields.push(`"${name}" select: ${cur ? JSON.stringify(clean(cur.text)) : "none"} (options: ${short(Array.from(el.options).map((o) => clean(o.text)))})`);
+        const cur = el.selectedOptions && el.selectedOptions[0];
+        fields.push(`"${name}" select: ${cur ? JSON.stringify(clean(cur.text)) : "none"} (options: ${short(Array.from(el.options || []).map((o) => clean(o.text)))})${el.required ? ", required" : ""}${invSuffix(el)}`);
       } else if (el.type === "checkbox") {
-        fields.push(`"${name}" checkbox: ${el.checked ? "on" : "off"}`);
+        fields.push(`"${name}" checkbox: ${el.checked ? "on" : "off"}${el.required ? ", required" : ""}${invSuffix(el)}`);
       } else if (el.getAttribute("role") === "switch" || el.getAttribute("role") === "checkbox") {
         custom++;
-        fields.push(`"${name}" ${el.getAttribute("role")}: ${el.getAttribute("aria-checked") === "true" ? "on" : "off"}`);
+        fields.push(`"${name}" ${el.getAttribute("role")}: ${el.getAttribute("aria-checked") === "true" ? "on" : "off"}${invSuffix(el)}`);
       } else if (popup(el) || (el.getAttribute("role") === "combobox" && !native(el))) {
         custom++;
         const opts = optionsOf(el);
-        fields.push(`"${name}" dropdown: ${JSON.stringify(textOf(el).replace(/[▾▼⌄]/g, "").trim())}${opts.length ? ` (options: ${short(opts)})` : ""}`);
+        fields.push(`"${name}" dropdown: ${JSON.stringify(textOf(el).replace(/[▾▼⌄]/g, "").trim())}${opts.length ? ` (options: ${short(opts)})` : ""}${invSuffix(el)}`);
       } else if (native(el) && (el.getAttribute("role") === "combobox" || el.hasAttribute("aria-autocomplete") || el.getAttribute("list"))) {
         custom++;
-        fields.push(`"${name}" autocomplete: ${JSON.stringify(el.value)} (fill types it and picks the matching suggestion)`);
+        fields.push(`"${name}" autocomplete: ${JSON.stringify(el.value)} (fill types it and picks the matching suggestion)${el.required ? ", required" : ""}${invSuffix(el)}${hintOf(el, name)}`);
       } else {
         const kind = el.tagName === "TEXTAREA" ? "textarea" : (el.type || "text");
-        fields.push(`"${name}" ${kind}: ${el.value ? JSON.stringify(el.value) : "empty"}${el.required ? ", required" : ""}`);
+        fields.push(`"${name}" ${kind}: ${el.value ? JSON.stringify(el.value) : "empty"}${el.required ? ", required" : ""}${invSuffix(el)}${hintOf(el, name)}`);
       }
       if (at && fields.length > before) fields[fields.length - 1] += at;
     }
     if (!fields.length || (!custom && fields.length < 3)) return null;
-    const buttons = Array.from(document.querySelectorAll("button, input[type=submit], [role=button]"))
-      .filter((b) => (visible(b) || panelOf(b)) && !popup(b) && !b.disabled && b.getAttribute("role") !== "tab")
-      .map((b) => clean(b.getAttribute("aria-label") || b.textContent || b.value))
-      .filter((t) => t && t.length <= 40 && /save|submit|send|book|sign|register|continue|next|apply|update|create|confirm|place|pay|order|done|finish|join|subscribe|search/i.test(t));
-    return { fields, buttons: Array.from(new Set(buttons)).slice(0, 4) };
+    const actionRe = /save|submit|send|book|sign|register|continue|next|apply|update|create|confirm|place|pay|order|done|finish|join|subscribe|search/i;
+    const allBtns = Array.from(document.querySelectorAll("button, input[type=submit], [role=button]"))
+      .filter((b) => (visible(b) || panelOf(b)) && !popup(b) && b.getAttribute("role") !== "tab")
+      .map((b) => ({
+        text: clean(b.getAttribute("aria-label") || b.textContent || b.value),
+        disabled: Boolean(b.disabled || b.getAttribute("aria-disabled") === "true"),
+      }))
+      .filter((b) => b.text && b.text.length <= 40 && actionRe.test(b.text));
+    const buttons = [];
+    const disabledButtons = [];
+    const seenBtns = new Set();
+    for (const b of allBtns) {
+      if (seenBtns.has(b.text)) continue;
+      seenBtns.add(b.text);
+      if (b.disabled) disabledButtons.push(b.text);
+      else buttons.push(b.text);
+    }
+    return { fields, buttons: buttons.slice(0, 4), disabledButtons: disabledButtons.slice(0, 4) };
   }
 
   function _formInventoryText(inv) {
+    const enabledBtns = Array.isArray(inv.buttons) ? inv.buttons : [];
+    const disabledBtns = Array.isArray(inv.disabledButtons) ? inv.disabledButtons : [];
+    const firstBtn = enabledBtns[0] || disabledBtns[0] || null;
     const example = inv.fields.slice(0, 2).map((f) => f.match(/^"([^"]*)"/)[1]).map((n) => `${JSON.stringify(n)}: …`).join(", ");
-    const submit = inv.buttons.length ? `, { submit: ${JSON.stringify(inv.buttons[0])} }` : "";
+    const submit = firstBtn ? `, { submit: ${JSON.stringify(firstBtn)} }` : "";
+    const btnParts = [
+      ...enabledBtns.map((b) => JSON.stringify(b)),
+      ...disabledBtns.map((b) => `${JSON.stringify(b)} (disabled)`),
+    ];
     return `\n\nForm fields — set them all, then submit, with ONE call: await p.fill({ ${example} }${submit})\n`
       + inv.fields.map((f) => `- ${f}`).join("\n")
-      + (inv.buttons.length ? `\nButtons: ${inv.buttons.map((b) => JSON.stringify(b)).join(", ")}` : "");
+      + (btnParts.length ? `\nButtons: ${btnParts.join(", ")}` : "");
+  }
+
+  // Runs in the page (serialized by page.eval): extracts deterministic table,
+  // pagination, and JSON-LD summaries (or full rows when opts.extract is true).
+  function _collectionInventory(opts) {
+    const extract = Boolean(opts && opts.extract);
+    const maxRows = Math.max(1, Number((opts && (opts.maxRows ?? opts.max_rows)) ?? 50) || 50);
+    const clean = (t) => String(t == null ? "" : t).replace(/\s+/g, " ").trim();
+    const visible = (el) => {
+      if (!el || !el.isConnected || !el.getClientRects().length) return false;
+      const st = getComputedStyle(el);
+      return st.visibility !== "hidden" && st.display !== "none";
+    };
+    const cellText = (el) => clean(el.innerText || el.textContent);
+    const selectorFor = (el) => {
+      if (el.id) return `#${el.id}`;
+      const tid = el.getAttribute && el.getAttribute("data-testid");
+      if (tid) return `[data-testid="${tid}"]`;
+      if (el.tagName === "TABLE") return "table";
+      const role = el.getAttribute && el.getAttribute("role");
+      return role ? `[role="${role}"]` : el.tagName.toLowerCase();
+    };
+    const headingFor = (el) => {
+      const cap = el.querySelector && el.querySelector("caption");
+      if (cap) { const t = clean(cap.textContent); if (t) return t; }
+      const aria = el.getAttribute && el.getAttribute("aria-label");
+      if (aria) { const t = clean(aria); if (t) return t; }
+      let prev = el.previousElementSibling || null;
+      while (prev) {
+        const tag = prev.tagName || "";
+        if (/^H[1-6]$/.test(tag) || (prev.getAttribute && prev.getAttribute("role") === "heading")) {
+          const t = clean(prev.textContent);
+          if (t) return t;
+        }
+        prev = prev.previousElementSibling || null;
+      }
+      if (el.parentElement && el.parentElement.children) {
+        const sibs = Array.from(el.parentElement.children);
+        const idx = sibs.indexOf(el);
+        for (let i = idx - 1; i >= 0; i--) {
+          const s = sibs[i];
+          if (/^H[1-6]$/.test(s.tagName || "") || (s.getAttribute && s.getAttribute("role") === "heading")) {
+            const t = clean(s.textContent);
+            if (t) return t;
+          }
+        }
+      }
+      return "";
+    };
+    const tables = [];
+    const tableEls = Array.from(document.querySelectorAll("table, [role=table], [role=grid]")).filter(visible);
+    const tableCap = extract ? tableEls.length : 5;
+    for (const el of tableEls) {
+      if (tables.length >= tableCap) break;
+      let headers = [];
+      let dataRows = [];
+      if (el.tagName === "TABLE") {
+        const thead = el.querySelector("thead");
+        const allRows = Array.from(el.querySelectorAll("tr")).filter(visible);
+        let headerRow = null;
+        if (thead) {
+          const ths = Array.from(thead.querySelectorAll("th"));
+          if (ths.length) {
+            headers = ths.map(cellText);
+            headerRow = thead.querySelector("tr");
+          }
+        }
+        if (!headers.length && allRows.length) {
+          const first = allRows[0];
+          const ths = Array.from(first.querySelectorAll("th"));
+          const tds = Array.from(first.querySelectorAll("td"));
+          if (ths.length && !tds.length) {
+            headers = ths.map(cellText);
+            headerRow = first;
+          }
+        }
+        const tbody = el.querySelector("tbody");
+        const candidates = tbody ? Array.from(tbody.querySelectorAll("tr")).filter(visible) : allRows;
+        dataRows = candidates.filter((r) => r !== headerRow && r.querySelectorAll("td, th").length > 0);
+      } else {
+        const allRows = Array.from(el.querySelectorAll("[role=row]")).filter(visible);
+        let headerRow = null;
+        for (const r of allRows) {
+          const chs = Array.from(r.querySelectorAll("[role=columnheader]"));
+          if (chs.length) {
+            headers = chs.map(cellText);
+            headerRow = r;
+            break;
+          }
+        }
+        dataRows = allRows.filter((r) => r !== headerRow && r.querySelectorAll("[role=cell], [role=gridcell], [role=rowheader]").length > 0);
+      }
+      if (dataRows.length < (extract ? 1 : 2)) continue;
+      const cellSel = el.tagName === "TABLE" ? "td, th" : "[role=cell], [role=gridcell], [role=rowheader]";
+      if (extract) {
+        const useObjects = headers.length > 0 && headers.every(Boolean);
+        const rows = dataRows.slice(0, maxRows).map((r) => {
+          const vals = Array.from(r.querySelectorAll(cellSel)).map(cellText);
+          if (useObjects && vals.length === headers.length) {
+            const obj = {};
+            for (let i = 0; i < headers.length; i++) obj[headers[i]] = vals[i];
+            return obj;
+          }
+          return vals;
+        });
+        tables.push({
+          heading: headingFor(el),
+          selector: selectorFor(el),
+          headers,
+          totalRows: dataRows.length,
+          rows,
+        });
+      } else {
+        const hasRowActions = dataRows.slice(0, 5).some((r) =>
+          Array.from(r.querySelectorAll("button, a, [role=button]")).some((a) =>
+            a.tagName !== "A" || a.hasAttribute("href")
+          )
+        );
+        const sampleRow = Array.from(dataRows[0].querySelectorAll(cellSel))
+          .slice(0, 10)
+          .map((c) => cellText(c).slice(0, 60));
+        tables.push({
+          heading: headingFor(el),
+          selector: selectorFor(el),
+          headers: headers.slice(0, 10),
+          rowCount: dataRows.length,
+          sampleRow,
+          hasRowActions,
+        });
+      }
+    }
+
+    // Pagination extraction
+    const nextRe = /^(next|next page|下一页|load more|more results)(\s*[›»→>])?$/i;
+    const totalRe = /(?:page\s+\d+\s+of\s+\d+|\b\d+\s*\/\s*\d+\b|第\s*\d+\s*[\/页]\s*共?\s*\d+\s*页?|共\s*\d+\s*页)/i;
+    const curEl = Array.from(document.querySelectorAll('[aria-current="page"]')).find(visible) || null;
+    const current = curEl ? (clean(curEl.textContent) || null) : null;
+    const navs = Array.from(document.querySelectorAll("nav, [role=navigation]")).filter((n) => {
+      if (!visible(n)) return false;
+      const aria = n.getAttribute("aria-label") || "";
+      if (/pag/i.test(aria)) return true;
+      return n.getAttribute("role") === "navigation" && n.querySelectorAll("a, button").length >= 2;
+    });
+    let nextEl = Array.from(document.querySelectorAll("a[rel=next]")).find(visible) || null;
+    if (!nextEl) {
+      for (const n of navs) {
+        nextEl = Array.from(n.querySelectorAll("a, button, [role=button]")).find((b) => {
+          if (!visible(b)) return false;
+          const t = clean(b.textContent || "");
+          const al = clean(b.getAttribute("aria-label") || "");
+          return nextRe.test(t) || nextRe.test(al);
+        }) || null;
+        if (nextEl) break;
+      }
+    }
+    if (!nextEl) {
+      nextEl = Array.from(document.querySelectorAll("a, button, [role=button]")).find((b) => {
+        if (!visible(b)) return false;
+        const t = clean(b.textContent || "");
+        const al = clean(b.getAttribute("aria-label") || "");
+        return nextRe.test(t) || nextRe.test(al);
+      }) || null;
+    }
+    const nextText = nextEl ? (clean(nextEl.textContent || nextEl.getAttribute("aria-label") || "") || null) : null;
+    const nextHref = nextEl && nextEl.getAttribute ? (nextEl.getAttribute("href") || null) : null;
+    let totalPagesText = null;
+    const pagContainers = [...navs];
+    if (curEl && curEl.parentElement && !pagContainers.includes(curEl.parentElement)) {
+      pagContainers.push(curEl.parentElement);
+    }
+    for (const c of pagContainers) {
+      const m = clean(c.textContent || "").match(totalRe);
+      if (m) { totalPagesText = m[0]; break; }
+    }
+    const pagination = (current || nextText || nextHref || totalPagesText)
+      ? { current, nextText, nextHref, totalPagesText }
+      : null;
+
+    // JSON-LD extraction
+    const counts = new Map();
+    const visitLd = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) visitLd(item);
+        return;
+      }
+      const tp = node["@type"];
+      if (typeof tp === "string" && tp.trim()) {
+        const k = tp.trim();
+        counts.set(k, (counts.get(k) || 0) + 1);
+      } else if (Array.isArray(tp)) {
+        for (const t of tp) {
+          if (typeof t === "string" && t.trim()) {
+            const k = t.trim();
+            counts.set(k, (counts.get(k) || 0) + 1);
+          }
+        }
+      }
+      if (Array.isArray(node["@graph"])) visitLd(node["@graph"]);
+    };
+    const scripts = Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
+    for (const s of scripts) {
+      const raw = s.textContent || "";
+      if (!raw.trim()) continue;
+      try {
+        visitLd(JSON.parse(raw));
+      } catch (_) { /* ignore malformed JSON-LD */ }
+    }
+    const jsonLd = Array.from(counts.entries()).slice(0, 8).map(([type, count]) => ({ type, count }));
+
+    return { tables, pagination, jsonLd };
+  }
+
+  function _collectionInventoryText(col) {
+    if (!col || typeof col !== "object") return "";
+    const tables = Array.isArray(col.tables) ? col.tables : [];
+    const pag = col.pagination || null;
+    const jsonLd = Array.isArray(col.jsonLd) ? col.jsonLd : [];
+    if (!tables.length && !pag && !jsonLd.length) return "";
+    const lines = [];
+    if (tables.length) {
+      lines.push("Tables — extract rows with await p.collections({ maxRows: 50 })");
+      for (const t of tables) {
+        const label = t.heading ? `${JSON.stringify(t.heading)} ` : "";
+        const cols = Array.isArray(t.headers) && t.headers.length
+          ? `, cols: ${t.headers.slice(0, 6).join(", ")}`
+          : "";
+        const acts = t.hasRowActions ? ", row actions" : "";
+        lines.push(`- ${label}${t.selector} (${t.rowCount} rows${cols}${acts})`);
+      }
+    }
+    if (pag) {
+      const parts = [];
+      if (pag.current) parts.push(`current ${pag.current}`);
+      if (pag.nextText) parts.push(`next ${JSON.stringify(pag.nextText)}`);
+      if (pag.totalPagesText) parts.push(pag.totalPagesText);
+      if (parts.length) lines.push(`Pagination: ${parts.join(", ")}`);
+    }
+    if (jsonLd.length) {
+      lines.push(`JSON-LD: ${jsonLd.map((j) => j.count > 1 ? `${j.type} (${j.count})` : j.type).join(", ")}`);
+    }
+    const out = "\n\n" + lines.join("\n");
+    return out.length > 1000 ? out.slice(0, 999) + "…" : out;
+  }
+
+  // Runs in the page (serialized by page.eval): returns deterministic page
+  // structure without any heuristic page-type guessing.
+  function _describePage(collectFn) {
+    const clean = (t) => String(t == null ? "" : t).replace(/\s+/g, " ").trim();
+    const visible = (el) => {
+      if (!el || !el.isConnected || !el.getClientRects().length) return false;
+      const st = getComputedStyle(el);
+      return st.visibility !== "hidden" && st.display !== "none";
+    };
+    const native = (el) => /^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName);
+    const textOf = (node) => {
+      if (!node) return "";
+      const copy = node.cloneNode ? node.cloneNode(true) : node;
+      if (copy.querySelectorAll && copy !== node) {
+        copy.querySelectorAll("input, select, textarea, option, [role=option], [role=listbox], script, style").forEach((n) => n.remove());
+      }
+      return clean(copy.textContent);
+    };
+    const labelOf = (el) => {
+      const own = el.getAttribute("aria-label");
+      if (own) return clean(own);
+      for (const l of el.labels || []) { const t = textOf(l); if (t) return t; }
+      const wrap = el.closest && el.closest("label");
+      if (wrap && !(el.labels && el.labels.length)) { const t = textOf(wrap); if (t) return t; }
+      const by = (el.getAttribute("aria-labelledby") || "").split(/\s+/).filter((id) => id && id !== el.id);
+      const t = by.map((id) => textOf(document.getElementById(id))).join(" ");
+      if (clean(t)) return clean(t);
+      return clean(el.getAttribute("placeholder") || el.getAttribute("name") || el.id || "");
+    };
+    const col = collectFn();
+    const headings = Array.from(document.querySelectorAll("h1, h2, h3"))
+      .filter(visible)
+      .slice(0, 15)
+      .map((h) => ({ level: Number(h.tagName.slice(1)) || 0, text: clean(h.textContent) }))
+      .filter((h) => h.text);
+    const fields = [];
+    const missing = [];
+    const invalid = [];
+    const controls = Array.from(document.querySelectorAll(
+      "input, select, textarea, [role=textbox], [role=combobox], [role=switch], [role=checkbox]"
+    )).filter((el) => visible(el) && !(el.tagName === "INPUT" && /^(hidden|submit|button|reset|image|file)$/i.test(el.type)));
+    for (const el of controls) {
+      const name = labelOf(el);
+      if (!name) continue;
+      const isInvalid = Boolean((el.willValidate && el.validity && !el.validity.valid) || el.getAttribute("aria-invalid") === "true");
+      const validationMessage = isInvalid ? (clean(el.validationMessage) || "invalid") : "";
+      const kind = el.tagName === "SELECT" ? "select"
+        : el.tagName === "TEXTAREA" ? "textarea"
+        : (el.type || el.getAttribute("role") || "text");
+      const isCheck = el.type === "checkbox" || el.type === "radio" || el.getAttribute("role") === "checkbox" || el.getAttribute("role") === "switch";
+      const val = el.type === "password" ? (el.value ? "set" : "")
+        : isCheck ? Boolean(el.checked || el.getAttribute("aria-checked") === "true")
+        : (el.value !== undefined && el.value !== null ? String(el.value) : "");
+      const required = Boolean(el.required || el.getAttribute("aria-required") === "true");
+      const entry = { name, kind, value: val, required, invalid: isInvalid };
+      if (validationMessage) entry.validationMessage = validationMessage;
+      const ph = clean(el.getAttribute("placeholder") || "");
+      if (ph && ph.length <= 64) entry.placeholder = ph;
+      const pat = clean(el.getAttribute("pattern") || "");
+      if (pat && pat.length <= 64) entry.pattern = pat;
+      if (native(el) && el.tagName === "SELECT") {
+        entry.options = Array.from(el.options || []).map((o) => clean(o.text)).slice(0, 12);
+      }
+      fields.push(entry);
+      if (required && (isCheck ? !val : !clean(val))) missing.push(name);
+      if (isInvalid) invalid.push({ name, message: validationMessage });
+    }
+    const actionRe = /save|submit|send|book|sign|register|continue|next|apply|update|create|confirm|place|pay|order|done|finish|join|subscribe|search|ok|cancel|close/i;
+    const btnEls = Array.from(document.querySelectorAll("button, input[type=submit], [role=button]")).filter(visible);
+    const formButtons = [];
+    const actions = [];
+    const seenActions = new Set();
+    for (const b of btnEls) {
+      const name = clean(b.getAttribute("aria-label") || b.textContent || b.value);
+      if (!name || name.length > 60) continue;
+      const enabled = !(b.disabled || b.getAttribute("aria-disabled") === "true");
+      const inDialog = Boolean(b.closest && b.closest("dialog, [role=dialog], [role=alertdialog]"));
+      const isSubmit = b.type === "submit" || actionRe.test(name);
+      if ((b.closest && b.closest("form")) || b.type === "submit" || actionRe.test(name)) {
+        if (!formButtons.some((x) => x.name === name)) formButtons.push({ name, enabled });
+      }
+      if ((isSubmit || inDialog) && !seenActions.has(name) && actions.length < 12) {
+        seenActions.add(name);
+        actions.push({ name, enabled });
+      }
+    }
+    const seenAlerts = new Set();
+    const alerts = [];
+    Array.from(document.querySelectorAll("[role=alert], [aria-live=assertive], .invalid-feedback, .form-error")).forEach((el) => {
+      if (!visible(el) || alerts.length >= 8) return;
+      const t = clean(el.innerText || el.textContent).slice(0, 200);
+      if (t && !seenAlerts.has(t)) { seenAlerts.add(t); alerts.push(t); }
+    });
+    const dialogs = Array.from(document.querySelectorAll("dialog, [role=dialog], [role=alertdialog]"))
+      .filter((el) => {
+        if (!visible(el)) return false;
+        if (el.tagName === "DIALOG" && !el.open && !el.hasAttribute("open")) return false;
+        return true;
+      })
+      .slice(0, 5)
+      .map((el) => {
+        const heading = el.querySelector("h1, h2, h3, [role=heading]");
+        return {
+          label: clean(el.getAttribute("aria-label") || (heading && heading.textContent) || ""),
+          text: clean(el.innerText || el.textContent).slice(0, 200),
+        };
+      });
+    return {
+      url: typeof location !== "undefined" && location.href ? String(location.href) : "",
+      title: clean(document.title || ""),
+      headings,
+      jsonLdTypes: (col.jsonLd || []).map((j) => j.type),
+      forms: { fields, missing, invalid, buttons: formButtons.slice(0, 8) },
+      collections: { tables: col.tables || [], pagination: col.pagination || null },
+      alerts,
+      dialogs,
+      actions,
+    };
   }
 
   // Runs in the page: the text of its status and alert areas, as one string.
@@ -1056,16 +1462,30 @@
       if (/\(Nothing on this page can be clicked or typed in\. /.test(text)) {
         return (await this.read()) + "\n\n(Nothing on this page can be clicked or typed in; this is its text.)";
       }
-      // A form's fields, as fill names them, once per page: the agent can
-      // set them all in one call instead of a turn per control.
+      // Form fields + collection/pagination/JSON-LD summary, once per page,
+      // in a single eval call so the agent can fill or extract in one turn.
       if (!opts.diff && this._formsListed !== this.url) {
         this._formsListed = this.url;
         try {
-          const inv = await this.eval(_formInventory);
-          if (inv && Array.isArray(inv.fields)) return text + _formInventoryText(inv);
+          const inv = await this.eval(`(() => ({ form: (${_formInventory})(), collections: (${_collectionInventory})() }))()`);
+          if (inv && typeof inv === "object") {
+            let extra = "";
+            if (inv.form && Array.isArray(inv.form.fields)) extra += _formInventoryText(inv.form);
+            if (inv.collections) extra += _collectionInventoryText(inv.collections);
+            if (extra) return text + extra;
+          }
         } catch (_) { /* the snapshot alone still answers */ }
       }
       return text;
+    }
+
+    async collections(opts = {}) {
+      const maxRows = opts.max_rows ?? opts.maxRows ?? 50;
+      return this.eval(_collectionInventory, { extract: true, maxRows });
+    }
+
+    async describe() {
+      return this.eval(`(${_describePage})(${_collectionInventory})`);
     }
 
     diff(opts = {}) {

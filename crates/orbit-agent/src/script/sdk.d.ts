@@ -20,6 +20,7 @@ declare class Page { // methods return Promise
   goto(url: string); back(); forward(); reload(); close();
   snapshot(opts?: { scope?: "viewport" | "full"; compact?: boolean; max_bytes?: number } & Opts): Promise<string>; // a string of '- role "name" [ref=e4]' lines
   diff(opts?: Opts): Promise<string>;
+  describe(): Promise<any>; collections(opts?: Opts): Promise<any>;
   read(): Promise<string>; // the page's text, a string
   click(t: Target, opts?: { mode?: Mode; settle?: boolean } & Opts); // next read auto-waits; settle:false skips
   hover(t: Target, opts?: Opts);
