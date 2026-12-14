@@ -4218,11 +4218,11 @@ dependencies = [
  "objc2-user-notifications",
  "orbit-agent",
  "orbit-core",
+ "orbit-import",
  "rand 0.8.8",
  "raw-window-handle",
  "ring",
  "rsa",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -4246,6 +4246,19 @@ name = "orbit-helper"
 version = "0.3.11"
 dependencies = [
  "cef",
+]
+
+[[package]]
+name = "orbit-import"
+version = "0.3.11"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "orbit-core",
+ "ring",
+ "rusqlite",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

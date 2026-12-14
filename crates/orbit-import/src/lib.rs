@@ -751,7 +751,7 @@ pub fn read_chosen(sources: &[Source], choice: &Choice) -> Read {
                 read.warnings.push(format!(
                     "macOS blocked reading {}. Grant Full Disk Access to {} in System Settings › Privacy & Security, then rescan.",
                     src.browser.name,
-                    crate::brand::NAME
+                    orbit_core::brand::NAME
                 ));
                 return None;
             }

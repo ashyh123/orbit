@@ -43,7 +43,7 @@ use super::{
     plan::{count_links, FolderItem, Item, Link},
     MAX_FILE,
 };
-use crate::url::display_host;
+use orbit_core::url::display_host;
 
 /// macOS's own unzip.
 const UNZIP: &str = "/usr/bin/unzip";
@@ -185,14 +185,14 @@ pub(super) fn read_export_in(
         export.warnings.push(if saves_passwords {
             concat!(
                 "Passwords don't come over from here. Open the file Safari saved to unpack it, then import Passwords.csv under Passwords in ",
-                crate::brand::short_name!(),
+                orbit_core::brand::short_name!(),
                 "'s Settings, and delete it afterwards."
             )
             .into()
         } else {
             concat!(
                 "Passwords stay behind: this build of ",
-                crate::brand::short_name!(),
+                orbit_core::brand::short_name!(),
                 " doesn't save them."
             )
             .into()

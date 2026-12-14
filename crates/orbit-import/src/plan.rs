@@ -12,7 +12,7 @@ use super::{
     arc::{self, ArcProfile, Sidebar},
     ImportPlacement, SourceBookmarks,
 };
-use crate::browser::profiles;
+use orbit_core::profiles;
 
 /// A saved page, from bookmarks or from Arc's sidebar.
 #[derive(Clone, Debug, PartialEq)]

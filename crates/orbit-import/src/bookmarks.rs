@@ -16,7 +16,7 @@ use super::{
     plan::{count_links, FolderItem, Item, Link},
     read_small,
 };
-use crate::url::display_host;
+use orbit_core::url::display_host;
 
 /// How deep folders nest. Deeper than this, a folder's bookmarks sit in the
 /// folder above, so a file that nests endlessly cannot run the stack out.

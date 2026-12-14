@@ -7,6 +7,7 @@ members = [
     "crates/orbit-agent",
     "crates/orbit-core",
     "crates/orbit-helper",
+    "crates/orbit-import",
     "crates/ztracing-stub",
     "crates/ztracing-stub/macro",
     "app",

@@ -31,7 +31,7 @@ use super::{
     plan::{count_links, FolderItem, Item, Link},
     read_small,
 };
-use crate::url::display_host;
+use orbit_core::url::display_host;
 
 /// Where a profile keeps its bookmarks and history.
 pub(super) const PLACES: &str = "places.sqlite";

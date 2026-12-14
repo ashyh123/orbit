@@ -14,7 +14,7 @@ mod agent;
 mod app_icon;
 mod assets;
 mod browser;
-mod browser_import;
+pub(crate) use orbit_import as browser_import;
 mod cli;
 mod command_bar;
 mod crash_report;

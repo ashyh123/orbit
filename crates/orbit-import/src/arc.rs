@@ -17,7 +17,7 @@ use super::{
     plan::{FolderItem, Item, Link},
     read_small,
 };
-use crate::{brand::SHORT_NAME, browser::profiles, url::display_host};
+use orbit_core::{brand::SHORT_NAME, profiles, url::display_host};
 
 /// How deep folders nest here. Arc's own never get close: this is for a file
 /// that points at itself in a long chain.

@@ -14,7 +14,7 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use super::{clean, read_small};
-use crate::extensions::is_extension_id;
+use orbit_core::extensions::is_extension_id;
 
 /// Where Chromium says an extension came from (`ManifestLocation`).
 const UNPACKED: i64 = 4;
