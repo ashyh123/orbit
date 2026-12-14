@@ -285,6 +285,123 @@ pub(super) struct SpaceControl {
     /// and the filter that holds its tabs here to them: see
     /// [`BrowserWindow::agent_hold_to_domains`].
     pub(super) allowed_domains: Option<(Option<DomainAllowlist>, Vec<String>, NavigationFilter)>,
+    #[allow(dead_code)]
+    pub(super) started_at: Instant,
+    #[allow(dead_code)]
+    pub(super) started_at_ms: u64,
+    pub(super) explicit_name: bool,
+    pub(super) task_title: Option<String>,
+    pub(super) step_count: u32,
+    pub(super) step_total: Option<u32>,
+    pub(super) recent_steps: Vec<String>,
+    pub(super) last_step: SharedString,
+    pub(super) return_space_on_resume: Option<u64>,
+    pub(super) handoff_seq: u64,
+}
+
+const MAX_RECENT_STEPS: usize = 8;
+const MAX_TASK_TITLE_CHARS: usize = 60;
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn clean_task_title(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(MAX_TASK_TITLE_CHARS).collect();
+    Some(truncated)
+}
+
+fn is_ignored_task_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "new tab"
+        || trimmed == "新标签页"
+        || lower == "sedna"
+        || lower == "about:blank"
+        || lower.starts_with("sedna://")
+}
+
+fn derive_task_title(page_title: Option<&str>, url: Option<&str>) -> Option<String> {
+    if let Some(title) = page_title {
+        if !is_ignored_task_title(title) {
+            if let Some(cleaned) = clean_task_title(title) {
+                return Some(cleaned);
+            }
+        }
+    }
+    if let Some(url) = url {
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !trimmed.is_empty() && lower != "about:blank" && !lower.starts_with("sedna://") {
+            let host = crate::url::display_host(trimmed);
+            if !is_ignored_task_title(&host) {
+                return clean_task_title(&host);
+            }
+        }
+    }
+    None
+}
+
+fn apply_task_title(
+    space_name: &mut String,
+    control: &mut SpaceControl,
+    title: String,
+    explicit: bool,
+) {
+    let Some(cleaned) = clean_task_title(&title) else {
+        return;
+    };
+    control.task_title = Some(cleaned.clone());
+    if control.created_for_task {
+        *space_name = cleaned;
+        if explicit {
+            control.explicit_name = true;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(super) struct ActiveAgentTask {
+    pub(super) space_id: u64,
+    pub(super) space_index: usize,
+    pub(super) space_name: String,
+    pub(super) task_title: String,
+    pub(super) agent_name: String,
+    pub(super) icon: SharedString,
+    pub(super) doing: SharedString,
+    pub(super) last_step: SharedString,
+    pub(super) needs_user: bool,
+    pub(super) pending_approval: bool,
+    pub(super) is_paused: bool,
+    pub(super) created_for_task: bool,
+    pub(super) step_count: u32,
+    pub(super) step_total: Option<u32>,
+    pub(super) handoff_seq: u64,
+    pub(super) is_current: bool,
+}
+
+fn sort_active_agent_tasks(tasks: &mut [ActiveAgentTask]) {
+    tasks.sort_by_key(|task| {
+        let priority = if task.needs_user || task.pending_approval {
+            0
+        } else if !task.is_paused {
+            1
+        } else {
+            2
+        };
+        (priority, task.space_index)
+    });
 }
 
 impl Drop for SpaceControl {
@@ -399,6 +516,23 @@ impl SpaceControl {
         self.mark.needs_user || self.mark.pending_approval.is_some()
     }
 
+    pub(super) fn record_step(&mut self, step_label: &str) {
+        self.step_count = self.step_count.saturating_add(1);
+        let trimmed = step_label.split_whitespace().collect::<Vec<_>>().join(" ");
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_steps.push(trimmed.clone());
+        if self.recent_steps.len() > MAX_RECENT_STEPS {
+            let overflow = self.recent_steps.len() - MAX_RECENT_STEPS;
+            self.recent_steps.drain(0..overflow);
+        }
+        self.last_step = trimmed.clone().into();
+        if self.mark.doing.trim().is_empty() || !self.mark.needs_user {
+            self.mark.doing = trimmed.into();
+        }
+    }
+
     /// The agent as the idle-tab watcher sees it. `calling`: a call of its
     /// is under way right now.
     pub(super) fn idle_use(&self, calling: bool) -> super::idle::AgentUse {
@@ -428,6 +562,16 @@ impl SpaceControl {
             temp_profile_dir: None,
             default_profile: None,
             allowed_domains: None,
+            started_at: Instant::now(),
+            started_at_ms: now_epoch_ms(),
+            explicit_name: false,
+            task_title: None,
+            step_count: 0,
+            step_total: None,
+            recent_steps: Vec::new(),
+            last_step: SharedString::default(),
+            return_space_on_resume: None,
+            handoff_seq: 0,
         }
     }
 }
@@ -693,13 +837,10 @@ impl BrowserWindow {
             })
     }
 
-    fn approval_target_mark_mut(&mut self, space_id: Option<u64>) -> Option<&mut AgentMark> {
+    fn approval_target_control_mut(&mut self, space_id: Option<u64>) -> Option<&mut SpaceControl> {
         if let Some(idx) = space_id.and_then(|sid| self.space_index_of(sid)) {
             if self.spaces[idx].control.is_some() {
-                return self.spaces[idx]
-                    .control
-                    .as_mut()
-                    .map(|control| &mut control.mark);
+                return self.spaces[idx].control.as_mut();
             }
         }
         if self
@@ -707,18 +848,12 @@ impl BrowserWindow {
             .get(self.current)
             .is_some_and(|space| space.control.is_some())
         {
-            return self.spaces[self.current]
-                .control
-                .as_mut()
-                .map(|control| &mut control.mark);
+            return self.spaces[self.current].control.as_mut();
         }
         if let Some(idx) = self.spaces.iter().position(|space| space.control.is_some()) {
-            return self.spaces[idx]
-                .control
-                .as_mut()
-                .map(|control| &mut control.mark);
+            return self.spaces[idx].control.as_mut();
         }
-        self.links.agent.as_mut()
+        None
     }
 
     /// Requests user approval for a high-risk agent action, surfacing the
@@ -732,11 +867,15 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(mark) = self.approval_target_mark_mut(space_id) else {
+        if let Some(control) = self.approval_target_control_mut(space_id) {
+            control.mark.pending_approval = Some(PendingApproval::new(summary, detail, tx));
+            control.handoff_seq = control.handoff_seq.wrapping_add(1);
+        } else if let Some(mark) = self.links.agent.as_mut() {
+            mark.pending_approval = Some(PendingApproval::new(summary, detail, tx));
+        } else {
             let _ = tx.send(false);
             return;
-        };
-        mark.pending_approval = Some(PendingApproval::new(summary, detail, tx));
+        }
         self.sync_agent_island(window, cx);
         cx.notify();
     }
@@ -901,6 +1040,8 @@ impl BrowserWindow {
             .filter(|s| !s.is_empty())
             .unwrap_or("")
             .to_string();
+        let explicit_name = !display_name.is_empty();
+        let task_title = explicit_name.then(|| display_name.clone());
         let (profile_mode, resolved_profile) = resolve_task_profile_arg(profile);
         let ephemeral_store = match profile_mode {
             AgentProfileMode::Ephemeral => gpui_cef::EphemeralStore::new(),
@@ -927,6 +1068,16 @@ impl BrowserWindow {
                 temp_profile_dir: None,
                 default_profile: resolved_profile,
                 allowed_domains: None,
+                started_at: Instant::now(),
+                started_at_ms: now_epoch_ms(),
+                explicit_name,
+                task_title,
+                step_count: 0,
+                step_total: None,
+                recent_steps: Vec::new(),
+                last_step: SharedString::default(),
+                return_space_on_resume: None,
+                handoff_seq: 0,
             }),
         ));
         cx.notify();
@@ -1161,6 +1312,16 @@ impl BrowserWindow {
             temp_profile_dir: None,
             default_profile,
             allowed_domains: None,
+            started_at: Instant::now(),
+            started_at_ms: now_epoch_ms(),
+            explicit_name: false,
+            task_title: None,
+            step_count: 0,
+            step_total: None,
+            recent_steps: Vec::new(),
+            last_step: SharedString::default(),
+            return_space_on_resume: None,
+            handoff_seq: 0,
         });
         cx.notify();
         true
@@ -2424,7 +2585,23 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         let mut paused_conn = None;
-        if let Some(agent) = self.agent_mark_for_mut(space_id) {
+        if let Some(sid) = space_id {
+            if let Some(idx) = self.space_index_of(sid) {
+                if let Some(control) = self.spaces[idx].control.as_mut() {
+                    if control.mark.state != AgentState::Finished {
+                        let was_needs_user = control.mark.needs_user;
+                        control.mark.set_state(AgentState::TakenOver);
+                        control.mark.needs_user = true;
+                        if !was_needs_user {
+                            control.handoff_seq = control.handoff_seq.wrapping_add(1);
+                        }
+                        control.mark.cursor = None;
+                        control.mark.doing = reason.trim().to_string().into();
+                        paused_conn = Some(control.mark.connection);
+                    }
+                }
+            }
+        } else if let Some(agent) = self.agent_mark_for_mut(space_id) {
             if agent.state != AgentState::Finished {
                 agent.set_state(AgentState::TakenOver);
                 agent.needs_user = true;
@@ -2470,6 +2647,164 @@ impl BrowserWindow {
         if let Some(conn) = resumed_conn {
             crate::agent::set_agent_paused(conn, false, cx);
         }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn active_agent_tasks(&self) -> Vec<ActiveAgentTask> {
+        let mut tasks = Vec::new();
+        for (idx, space) in self.spaces.iter().enumerate() {
+            let Some(control) = space.control.as_ref() else {
+                continue;
+            };
+            if control.mark.state == AgentState::Finished {
+                continue;
+            }
+            let agent_name = if control.mark.name.trim().is_empty() {
+                "Agent".to_string()
+            } else {
+                control.mark.name.to_string()
+            };
+            let task_title = control
+                .task_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let name = space.name.trim();
+                    (!name.is_empty()).then(|| name.to_string())
+                })
+                .unwrap_or_else(|| agent_name.clone());
+            tasks.push(ActiveAgentTask {
+                space_id: space.id,
+                space_index: idx,
+                space_name: space.name.clone(),
+                task_title,
+                agent_name,
+                icon: space.icon.clone().into(),
+                doing: control.mark.doing.clone(),
+                last_step: control.last_step.clone(),
+                needs_user: control.mark.needs_user,
+                pending_approval: control.mark.pending_approval.is_some(),
+                is_paused: control.mark.state == AgentState::TakenOver,
+                created_for_task: control.created_for_task,
+                step_count: control.step_count,
+                step_total: control.step_total,
+                handoff_seq: control.handoff_seq,
+                is_current: idx == self.current,
+            });
+        }
+        sort_active_agent_tasks(&mut tasks);
+        tasks
+    }
+
+    pub(crate) fn note_agent_step(
+        &mut self,
+        space_id: u64,
+        step_label: impl Into<String>,
+        page_title: Option<&str>,
+        url: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.space_index_of(space_id) else {
+            return;
+        };
+        let space = &mut self.spaces[idx];
+        let Some(control) = space.control.as_mut() else {
+            return;
+        };
+        let label = step_label.into();
+        control.record_step(&label);
+        if control.created_for_task && !control.explicit_name {
+            if let Some(derived) = derive_task_title(page_title, url) {
+                space.name = derived.clone();
+                control.task_title = Some(derived);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_agent_task_title(
+        &mut self,
+        space_id: u64,
+        title: String,
+        explicit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.space_index_of(space_id) else {
+            return;
+        };
+        let space = &mut self.spaces[idx];
+        let Some(control) = space.control.as_mut() else {
+            return;
+        };
+        apply_task_title(&mut space.name, control, title, explicit);
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn jump_to_agent_space(
+        &mut self,
+        space_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_idx) = self.space_index_of(space_id) else {
+            return;
+        };
+        let current_user_space = self
+            .spaces
+            .get(self.current)
+            .filter(|space| space.control.is_none() && space.id != space_id)
+            .map(|space| space.id);
+        if let Some(user_space_id) = current_user_space {
+            self.last_user_space = Some(user_space_id);
+            if let Some(control) = self.spaces[target_idx].control.as_mut() {
+                control.return_space_on_resume = Some(user_space_id);
+            }
+        }
+        self.enter_space(target_idx, None, window, cx);
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn agent_resume_with_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_info = self.spaces.get(self.current).and_then(|space| {
+            let control = space.control.as_ref()?;
+            if control.mark.state != AgentState::TakenOver {
+                return None;
+            }
+            Some((
+                space.id,
+                control.mark.needs_user,
+                control.return_space_on_resume,
+            ))
+        });
+        self.agent_resume(cx);
+        let Some((current_space_id, had_needs_user, return_space_id)) = current_info else {
+            return;
+        };
+        if !had_needs_user {
+            return;
+        }
+        if let Some(control) = self.spaces[self.current].control.as_mut() {
+            control.return_space_on_resume = None;
+        }
+        let Some(ret_id) = return_space_id.filter(|&id| id != current_space_id) else {
+            return;
+        };
+        let Some(ret_idx) = self.space_index_of(ret_id) else {
+            return;
+        };
+        let name = self.spaces[ret_idx].name.clone();
+        self.enter_space(ret_idx, None, window, cx);
+        self.show_toast(
+            crate::i18n::tf(
+                || format!("已交还控制权，回到「{name}」"),
+                || format!("Resumed agent, returned to \"{name}\""),
+            ),
+            cx,
+        );
     }
 
     /// Toggles pause (`Working` <-> `TakenOver`) for a specific agent-controlled `space_id`.
@@ -3738,6 +4073,16 @@ mod tests {
             temp_profile_dir: None,
             default_profile,
             allowed_domains: None,
+            started_at: Instant::now(),
+            started_at_ms: now_epoch_ms(),
+            explicit_name: false,
+            task_title: None,
+            step_count: 0,
+            step_total: None,
+            recent_steps: Vec::new(),
+            last_step: SharedString::default(),
+            return_space_on_resume: None,
+            handoff_seq: 0,
         };
 
         // Main-default persistent workspace upgrades to isolated Agents profile.
@@ -3791,6 +4136,16 @@ mod tests {
                 temp_profile_dir: Some(dir.clone()),
                 default_profile: None,
                 allowed_domains: None,
+                started_at: Instant::now(),
+                started_at_ms: now_epoch_ms(),
+                explicit_name: false,
+                task_title: None,
+                step_count: 0,
+                step_total: None,
+                recent_steps: Vec::new(),
+                last_step: SharedString::default(),
+                return_space_on_resume: None,
+                handoff_seq: 0,
             };
         }
 
@@ -3944,6 +4299,16 @@ mod tests {
             temp_profile_dir: None,
             default_profile: None,
             allowed_domains: None,
+            started_at: Instant::now(),
+            started_at_ms: now_epoch_ms(),
+            explicit_name: false,
+            task_title: None,
+            step_count: 0,
+            step_total: None,
+            recent_steps: Vec::new(),
+            last_step: SharedString::default(),
+            return_space_on_resume: None,
+            handoff_seq: 0,
         };
         assert!(!control.needs_attention());
         control.mark.set_state(AgentState::TakenOver);
@@ -3979,5 +4344,111 @@ mod tests {
                 ToolbarAgentIndicator { count, waiting }
             );
         }
+    }
+
+    #[test]
+    fn active_agent_tasks_sort_attention_then_working_then_paused() {
+        let make =
+            |space_id, space_index, needs_user, pending_approval, is_paused| ActiveAgentTask {
+                space_id,
+                space_index,
+                space_name: format!("Space {space_id}"),
+                task_title: format!("Task {space_id}"),
+                agent_name: "Agent".into(),
+                icon: "rocket".into(),
+                doing: SharedString::default(),
+                last_step: SharedString::default(),
+                needs_user,
+                pending_approval,
+                is_paused,
+                created_for_task: true,
+                step_count: 0,
+                step_total: None,
+                handoff_seq: 0,
+                is_current: false,
+            };
+        let mut tasks = vec![
+            make(1, 0, false, false, true),  // paused
+            make(2, 1, false, false, false), // working
+            make(3, 2, true, false, true),   // needs_user
+            make(4, 3, false, true, false),  // pending_approval
+            make(5, 4, false, false, false), // working
+        ];
+        sort_active_agent_tasks(&mut tasks);
+        let ids: Vec<u64> = tasks.into_iter().map(|t| t.space_id).collect();
+        assert_eq!(ids, vec![3, 4, 2, 5, 1]);
+    }
+
+    #[test]
+    fn record_step_caps_recent_steps_at_eight_and_preserves_handoff_doing() {
+        let mut control = SpaceControl::for_test(true);
+        for i in 1..=11 {
+            control.record_step(&format!("  step   {i}  "));
+        }
+        assert_eq!(control.step_count, 11);
+        assert_eq!(control.recent_steps.len(), 8);
+        assert_eq!(
+            control.recent_steps.first().map(String::as_str),
+            Some("step 4")
+        );
+        assert_eq!(
+            control.recent_steps.last().map(String::as_str),
+            Some("step 11")
+        );
+        assert_eq!(control.last_step.as_ref(), "step 11");
+        assert_eq!(control.mark.doing.as_ref(), "step 11");
+
+        control.mark.needs_user = true;
+        control.mark.doing = "Need login".into();
+        control.record_step("waiting for user");
+        assert_eq!(control.step_count, 12);
+        assert_eq!(control.last_step.as_ref(), "waiting for user");
+        assert_eq!(control.mark.doing.as_ref(), "Need login");
+    }
+
+    #[test]
+    fn title_updates_preserve_user_space_name_and_rename_task_space() {
+        let mut user_space_name = "Work".to_string();
+        let mut user_control = SpaceControl::for_test(false);
+        apply_task_title(
+            &mut user_space_name,
+            &mut user_control,
+            "Check PR".into(),
+            true,
+        );
+        assert_eq!(user_space_name, "Work");
+        assert_eq!(user_control.task_title.as_deref(), Some("Check PR"));
+        assert!(!user_control.explicit_name);
+
+        let mut task_space_name = String::new();
+        let mut task_control = SpaceControl::for_test(true);
+        apply_task_title(
+            &mut task_space_name,
+            &mut task_control,
+            "Flight search".into(),
+            true,
+        );
+        assert_eq!(task_space_name, "Flight search");
+        assert_eq!(task_control.task_title.as_deref(), Some("Flight search"));
+        assert!(task_control.explicit_name);
+
+        assert_eq!(
+            derive_task_title(Some("New Tab"), Some("https://example.com/a")),
+            Some("example.com".into())
+        );
+        assert_eq!(
+            derive_task_title(Some("新标签页"), Some("https://github.com/foo")),
+            Some("github.com".into())
+        );
+        assert_eq!(derive_task_title(Some("Sedna"), Some("about:blank")), None);
+        assert_eq!(
+            derive_task_title(Some("  Docs  Home  "), Some("https://example.com")),
+            Some("Docs Home".into())
+        );
+        assert_eq!(
+            derive_task_title(Some("Ignored"), Some("sedna://settings")),
+            Some("Ignored".into())
+        );
+        assert_eq!(derive_task_title(None, Some("sedna://settings")), None);
     }
 }
