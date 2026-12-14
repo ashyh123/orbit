@@ -67,6 +67,7 @@
 | [BUG-057](#bug-057) | 已修复 | [P2] 中文输入提交后撤销，会把未提交的拼音写回搜索框 | `app/src/text_input.rs` | 2026-12-14 |
 | [BUG-058](#bug-058) | 待修复 | [P1 渲染/生命周期] 切到别的 App 或台前调度后台一段时间后切回，当前网页彻底卡死无响应，需刷新或重进 | `xtask/src/info_plist.rs`、`crates/gpui-cef/src/platform/cef/{mod,native,pump,handlers}.rs`、`app/src/browser.rs` | 2026-12-14 |
 | [BUG-059](#bug-059) | 待修复 | [P1 功能/阅读模式] 阅读模式（`sedna://reader`）仅截取文章尾部部分段落，丢失前半段正文、配图、小标题及站点/作者信息 | `app/src/page_scripts/reader.js`、`app/src/reader.rs` | 2026-12-14 |
+| [BUG-060](#bug-060) | 待修复 | [P2 测试/台前调度] 台前调度开启且窗口铺满屏幕宽度时，smoke「Fullscreen fills the screen」偶发失败 | `scripts/smoke_test.py`、`app/src/browser/fullscreen.rs` | 2026-12-14 |
 
 ---
 
@@ -804,3 +805,24 @@
   - **建议回归验证**：在 JS/Rust 单测或 `scripts/smoke_test.py` 中增加组件化多 `text-block` + `image-block` + `subheadline-block` + `<figure><picture><img><figcaption>` + 中文长文的 HTML 夹具测试，验证首尾段落、小标题、配图与站点/作者信息完整提取且不混入 `related`/`nav` 噪声。
 - **临时规避**
   - 点击阅读模式页面底部的「查看原文」切回原网页阅读。
+
+---
+
+<a id="bug-060"></a>
+## BUG-060　台前调度开启且窗口铺满屏幕宽度时，smoke「Fullscreen fills the screen」偶发失败
+
+- **状态**：`待修复` · P2 · 发现日期 2026-12-14（0.4.0 发版 preflight）
+- **涉及模块**：`scripts/smoke_test.py`（`check_fullscreen`）、`app/src/browser/fullscreen.rs`
+- **现象**
+  - `just preflight` 两次都只挂在这一项：`fullscreen did not hide chrome or grow from 1280x803`。检查开始时，可见标签页的页面尺寸已经等于整个窗口（1280x803，或正在变化中的 1276x803），没有侧边栏和顶栏留出的空间；同一窗口里其他标签页仍是 1050x745。
+- **触发条件**（13 英寸屏幕 1280x832 上实测）
+  - 台前调度开启，且左侧缩略条为空或自动隐藏，新窗口铺满屏幕宽度：约一半运行失败。
+  - 台前调度开启但缩略条里有其他 App 窗口（窗口 1087 宽）：新旧包各 12 次全部通过。
+  - 台前调度关闭（窗口 1280 宽）：新旧包各 8 次全部通过。
+  - 只跑 `--only fullscreen`：通过。前面带上 `extension-apis,target-blank,cmd-click,window-open,download-and-page` 才会出现。
+- **结论**
+  - 不是 0.4.0 重构引入的：同样条件下，重构前的 0.3.11（`3137d73`）也会失败。
+  - 怀疑台前调度在前面的检查（`window.open` 弹窗开关、切到下载页）之后重新排布主窗口，`check_fullscreen` 在窗口变化中读取了 `before` 尺寸。尚未确认用户能否看到侧边栏或顶栏被盖住。
+- **临时规避**
+  - 跑 smoke / preflight 时保持台前调度缩略条里有其他窗口，或临时关闭台前调度。
+
