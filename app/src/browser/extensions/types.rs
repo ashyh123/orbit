@@ -272,7 +272,7 @@ pub(in crate::browser) enum Outcome {
     Done(Value),
     /// A page was opened; see [`Later`].
     Opened(Waiting),
-    /// Something else will answer: see [`Hub::reply`].
+    /// Something else will answer: see `Hub::reply`.
     Pending,
 }
 
