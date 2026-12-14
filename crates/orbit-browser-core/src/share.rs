@@ -241,6 +241,11 @@ impl ShareState {
         }
     }
 
+    /// Clears any pending ticket for `tab` without ending an active share.
+    pub fn clear_ticket(&mut self, tab: u64) {
+        self.tickets.remove(&tab);
+    }
+
     /// The tab has nothing to share any more, or never got as far.
     pub fn ended(&mut self, tab: u64) {
         self.tickets.remove(&tab);

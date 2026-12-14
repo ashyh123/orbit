@@ -45,7 +45,7 @@ use gpui::{App, Context, Entity, Task};
 use gpui_cef::Webview;
 pub(super) use orbit_browser_core::idle::AgentUse;
 use orbit_browser_core::idle::{
-    agent_lets_go, decide_idle_answer, is_busy, is_cold, over_the_cap_with_limit,
+    agent_lets_go, can_freeze, decide_idle_answer, is_busy, is_cold, over_the_cap_with_limit,
     split_pressure_asks, to_archive, to_freeze_eligible, to_sleep, to_sleep_cold, IdleAnswerAction,
     SpaceUse, TabUse, ANSWER_PREFIX, BUSY_BACKOFF, HAS_WORK_IN_IT, SPACE_FREEZE_DELAY,
     TAB_FREEZE_DELAY, TICK, WARN_PRESSURE_CAP,

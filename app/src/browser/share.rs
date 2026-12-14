@@ -34,7 +34,7 @@
 //! still cannot be checked here is the source id in the request itself: that
 //! takes a change to CEF (`patches/cef/drafts/README-screen-source.md`).
 
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use gpui::{
     div, img, point, prelude::*, px, rgb, rgba, size, AnyElement, App, Bounds, Context, ElementId,
@@ -46,7 +46,7 @@ use orbit_browser_core::share::{
     parse, Fallback, Message, ShareState, CHANNEL, RECEIVER, STOP_GRACE, TICKET_LIFETIME,
 };
 pub(super) use orbit_browser_core::share::{Share, PREFIX};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::{
     close_overlay,
@@ -286,7 +286,7 @@ impl BrowserWindow {
             // Any share already running goes on, and one that never started
             // expires.
             Message::Failed { id } => {
-                self.sharing.state.tickets.remove(&tab_id);
+                self.sharing.state.clear_ticket(tab_id);
                 reply_to_share(&webview, json!({ "id": id, "event": "retry" }), cx);
             }
         }
