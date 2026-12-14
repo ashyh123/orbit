@@ -320,6 +320,59 @@ fn concurrent_named_runs_share_one_host_and_can_reuse_the_name_after_close() {
     server.join().unwrap();
 }
 
+#[cfg(all(unix, feature = "script"))]
+#[test]
+fn session_host_does_not_keep_descriptors_its_caller_leaked() {
+    use orbit_agent::script::session_host::close_session;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    const ID: &str = "leak";
+    let base = TempDir::new("orbit-leak", Some(Path::new("/tmp")));
+    let home = base.path().canonicalize().unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let agent = home.join("agent.sock");
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("ORBIT_DEV_AGENT_SOCKET", agent.to_str().unwrap()),
+        ("SEDNA_NO_AUTO_LAUNCH", "1"),
+    ];
+    let listener = Listener::bind(&agent).unwrap();
+    let (stop, stopped) = stop_pair().unwrap();
+    let server = thread::spawn(move || {
+        while let Ok(Some(stream)) = listener.accept_until(&stopped) {
+            handle_mock_cli_conn(stream, env!("CARGO_PKG_VERSION"));
+        }
+    });
+
+    // A pipe without FD_CLOEXEC, as a concurrent spawn on macOS can leak one.
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two descriptors pipe() writes.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: pipe() just opened both and nothing else owns them.
+    let (read_end, write_end) =
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let value = run_orbit_json(&["run", "--session", ID, "--json", "-e", "return 1;"], &env);
+    drop(write_end);
+    assert_eq!(value["value"], 1);
+
+    let mut poll = libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(&read_end),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one pollfd we own.
+    let ready = unsafe { libc::poll(&mut poll, 1, 5_000) };
+    let host_holds_pipe = ready == 0;
+
+    let _ = close_session(&agent, ID);
+    stop.stop();
+    server.join().unwrap();
+    assert!(
+        !host_holds_pipe,
+        "the session host kept the caller's pipe open"
+    );
+}
+
 #[test]
 fn doctor_and_status_against_mock_cli_socket() {
     #[cfg(unix)]
