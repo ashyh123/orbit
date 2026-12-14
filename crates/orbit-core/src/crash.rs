@@ -222,7 +222,7 @@ pub struct Summary {
     pub kind: String,
     /// More of the exception, like `SIGSEGV`, or the panic's file and line.
     pub detail: String,
-    /// What kind of panic it was, from [`panic_cause`].
+    /// What kind of panic it was, from `panic_cause`.
     pub cause: Option<&'static str>,
     /// The crashed thread, innermost first: `image+0xoffset`, with a symbol
     /// where there is one.
