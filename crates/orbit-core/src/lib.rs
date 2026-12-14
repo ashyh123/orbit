@@ -24,6 +24,7 @@ pub mod settings;
 pub mod site_settings;
 pub mod store;
 pub mod sync;
+pub mod task_history;
 pub mod theme;
 pub mod time;
 pub mod url;

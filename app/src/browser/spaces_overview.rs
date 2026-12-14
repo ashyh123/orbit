@@ -718,6 +718,30 @@ impl BrowserWindow {
             });
 
         let delivered_unread = space.delivered_unread;
+        let control = space.control.as_ref();
+        let subtitle_task = control
+            .filter(|c| !c.created_for_task)
+            .and_then(|c| c.task_title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != space_name);
+        let live_step = control
+            .map(|c| {
+                let doing = c.mark.doing().trim();
+                if !doing.is_empty() {
+                    doing
+                } else {
+                    c.last_step.trim()
+                }
+            })
+            .filter(|s| !s.is_empty());
+        let step_count = control.map_or(0, |c| c.step_count);
+        let step_total = control.and_then(|c| c.step_total);
+        let task_meta_text = match (subtitle_task, live_step) {
+            (Some(task), Some(step)) => Some(format!("{task} · {step}")),
+            (Some(task), None) => Some(task.to_string()),
+            (None, Some(step)) => Some(step.to_string()),
+            (None, None) => None,
+        };
         let caption = div()
             .mt(px(8.))
             .px(px(4.))
@@ -784,6 +808,53 @@ impl BrowserWindow {
                     }),
             );
 
+        let task_meta_row = (task_meta_text.is_some() || step_count > 0).then(|| {
+            let tone = if waiting {
+                super::agent::AGENT_WAIT
+            } else {
+                super::agent::AGENT_AURORA_A
+            };
+            let step_badge = step_count_label(step_count, step_total);
+            div()
+                .mt(px(3.))
+                .px(px(4.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_color(rgba(if waiting {
+                            super::agent::AGENT_WAIT
+                        } else {
+                            colors().text_dim
+                        }))
+                        .child(task_meta_text.unwrap_or_default()),
+                )
+                .when_some(step_badge, |row, badge| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgba(with_alpha(tone, 0x1e)))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba(if waiting {
+                                super::agent::AGENT_WAIT
+                            } else {
+                                colors().text_dim
+                            }))
+                            .child(badge),
+                    )
+                })
+        });
+
         div()
             .flex()
             .flex_col()
@@ -791,6 +862,7 @@ impl BrowserWindow {
             .w(px(card_w))
             .child(thumbnail)
             .child(caption)
+            .children(task_meta_row)
             .into_any_element()
     }
 
@@ -847,6 +919,24 @@ impl BrowserWindow {
     }
 }
 
+fn step_count_label(step_count: u32, step_total: Option<u32>) -> Option<String> {
+    if step_count == 0 {
+        return None;
+    }
+    Some(match step_total.filter(|&total| total > 0) {
+        Some(total) => format!("{step_count}/{total}"),
+        None => tf(
+            || format!("{step_count} 步"),
+            || {
+                format!(
+                    "{step_count} {}",
+                    if step_count == 1 { "step" } else { "steps" }
+                )
+            },
+        ),
+    })
+}
+
 fn attention_color() -> u32 {
     if is_dark() {
         0xffd951ff
@@ -878,6 +968,36 @@ impl ToolbarAgentIndicator {
             title.into()
         } else {
             format!("{title} · {}", self.summary()).into()
+        }
+    }
+
+    pub(super) fn capsule(self) -> impl IntoElement {
+        let is_waiting = self.waiting > 0;
+        let count_text = if self.count > 99 {
+            "99+".to_string()
+        } else {
+            self.count.to_string()
+        };
+        if is_waiting {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgba(super::agent::AGENT_WAIT))
+                .child("!")
+                .child(count_text)
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(colors().text))
+                .child(crate::ui::status_dot(6., super::agent::AGENT_AURORA_A))
+                .child(count_text)
         }
     }
 
@@ -1081,5 +1201,18 @@ mod tests {
         let tiers = [2, 1, 0, 2, 1, 0, 2];
         let order = overview_display_order_by_tiers(tiers);
         assert_eq!(order, vec![2, 5, 1, 4, 0, 3, 6]);
+    }
+
+    #[test]
+    fn step_count_label_formats_compactly() {
+        assert_eq!(step_count_label(0, None), None);
+        assert_eq!(step_count_label(2, Some(4)).as_deref(), Some("2/4"));
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(step_count_label(1, None).as_deref(), Some("1 step"));
+            assert_eq!(step_count_label(3, None).as_deref(), Some("3 steps"));
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
+            assert_eq!(step_count_label(3, None).as_deref(), Some("3 步"));
+        });
     }
 }

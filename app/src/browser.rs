@@ -443,6 +443,8 @@ pub struct BrowserWindow {
     move_offer: Option<move_offer::MoveOffer>,
     /// Where the cards over the page were laid out.
     notices: notice::Notices,
+    /// Background agent handoff notices dismissed for `(space_id -> handoff_seq)`.
+    dismissed_handoffs: HashMap<u64, u64>,
     /// Pages that want to go somewhere, or take up more room.
     links: links::Links,
     /// The article reader mode is waiting for.
@@ -544,6 +546,8 @@ impl BrowserWindow {
                 sidebar_filter_focus: cx.focus_handle(),
                 recent_open: false,
                 recent_cleared_urls: BoundedUrlSet::default(),
+                task_slot_expanded: true,
+                task_history_open: false,
             },
             extension_panel_width: crate::prefs::extension_panel_width()
                 .unwrap_or(extensions::PANEL_DEFAULT_WIDTH)
@@ -573,6 +577,7 @@ impl BrowserWindow {
             usage_question: false,
             move_offer: None,
             notices: notice::Notices::default(),
+            dismissed_handoffs: HashMap::new(),
             links: Default::default(),
             reader: None,
             floated: HashSet::new(),
@@ -1187,6 +1192,7 @@ impl BrowserWindow {
         } else {
             [
                 self.render_fullscreen_notice(),
+                self.render_agent_handoff_notice(cx),
                 self.render_crash_notice(cx),
                 self.render_usage_question(cx),
                 self.render_move_offer(cx),

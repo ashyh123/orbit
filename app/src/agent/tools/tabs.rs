@@ -259,12 +259,19 @@ pub(super) async fn open(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let space_arg = parse_open_space_arg(params)?;
+    let explicit_title = params
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let space_name = params
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| explicit_title.clone());
     let mut profile = params
         .get("profile")
         .and_then(Value::as_str)
@@ -326,6 +333,13 @@ pub(super) async fn open(
         sync_task_guardrails(connection, cx);
         hold_to_guardrails(connection, cx);
     });
+    if let (Some(title), Some(sid)) = (explicit_title.as_deref(), space_id) {
+        window
+            .update(cx, |this, _, cx| {
+                this.set_agent_task_title(sid, title.to_string(), true, cx)
+            })
+            .ok();
+    }
 
     let picked_profile_mode = profile_mode.is_some();
     if let (Some(mode), Some(sid)) = (profile_mode, space_id) {
@@ -388,6 +402,34 @@ pub(super) async fn open(
         (tab, loaded, "Opened")
     };
     let mut opened = describe_tab(window, space_id, tab, did, loaded, cx)?;
+    if let Some(sid) = space_id {
+        let page_title = window
+            .update(cx, |this, _, cx| {
+                this.agent_tabs(Some(sid), cx)
+                    .into_iter()
+                    .find(|listed| listed.id == tab)
+                    .map(|listed| (listed.title, listed.url))
+            })
+            .ok()
+            .flatten();
+        let (title, page_url) = page_title.unwrap_or_else(|| (String::new(), url.clone()));
+        let step_label = if title.trim().is_empty() {
+            format!("{did} {page_url}")
+        } else {
+            format!("{did} {}", title.trim())
+        };
+        window
+            .update(cx, |this, _, cx| {
+                this.note_agent_step(
+                    sid,
+                    step_label,
+                    Some(title.as_str()),
+                    Some(page_url.as_str()),
+                    cx,
+                )
+            })
+            .ok();
+    }
     if did != "Opened" {
         opened["reused"] = Value::Bool(true);
     }
@@ -481,6 +523,19 @@ pub(super) async fn navigate(
         None => Some(web_address(params)?),
         Some(_) => None,
     };
+    let explicit_title = params
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let (Some(title), Some(sid)) = (explicit_title.as_deref(), space_id) {
+        window
+            .update(cx, |this, _, cx| {
+                this.set_agent_task_title(sid, title.to_string(), true, cx)
+            })
+            .ok();
+    }
     let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let tab = ph.tab;
     let bridge = ph.bridge;
@@ -514,7 +569,39 @@ pub(super) async fn navigate(
     forget_refs(connection, tab, cx);
     let loaded = arrive(connection, tab, before, cancel.as_ref(), cx).await?;
     bridge.bump_dirty();
-    describe_tab(window, space_id, tab, "Now at", loaded, cx)
+    let result = describe_tab(window, space_id, tab, "Now at", loaded, cx)?;
+    if let Some(sid) = space_id {
+        let page_info = window
+            .update(cx, |this, _, cx| {
+                this.agent_tabs(Some(sid), cx)
+                    .into_iter()
+                    .find(|listed| listed.id == tab)
+                    .map(|listed| (listed.title, listed.url))
+            })
+            .ok()
+            .flatten();
+        let (title, page_url) =
+            page_info.unwrap_or_else(|| (String::new(), url.clone().unwrap_or_default()));
+        let step_label = match action {
+            Some("back") => "Navigated back".to_string(),
+            Some("forward") => "Navigated forward".to_string(),
+            Some("reload") => "Reloaded page".to_string(),
+            _ if !title.trim().is_empty() => format!("Navigated to {}", title.trim()),
+            _ => format!("Navigated to {page_url}"),
+        };
+        window
+            .update(cx, |this, _, cx| {
+                this.note_agent_step(
+                    sid,
+                    step_label,
+                    Some(title.as_str()),
+                    Some(page_url.as_str()),
+                    cx,
+                )
+            })
+            .ok();
+    }
+    Ok(result)
 }
 
 /// Where a tab was before it was sent somewhere: the document showing and

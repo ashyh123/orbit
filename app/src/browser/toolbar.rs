@@ -567,6 +567,15 @@ impl BrowserWindow {
         label: impl Into<SharedString>,
         open: bool,
     ) -> Stateful<Div> {
+        Self::toolbar_button_with_hover(id, label, open, colors().glass_hover)
+    }
+
+    fn toolbar_button_with_hover(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        open: bool,
+        hover_bg: u32,
+    ) -> Stateful<Div> {
         div()
             .id(id.into())
             .role(Role::Button)
@@ -580,7 +589,7 @@ impl BrowserWindow {
             .rounded(px(9.))
             .cursor_pointer()
             .when(open, |btn| btn.bg(rgba(pill_active_bg())))
-            .when(!open, |btn| btn.hover(|s| s.bg(rgba(colors().glass_hover))))
+            .when(!open, |btn| btn.hover(move |s| s.bg(rgba(hover_bg))))
             .active(|s| s.bg(rgba(colors().glass_active)))
             .focus_visible(|s| s.shadow(focus_ring()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -596,16 +605,46 @@ impl BrowserWindow {
         let show_collapsed_toggle = !self.sidebar.show_sidebar && !top_tabs;
 
         let agent_indicator = self.toolbar_agent_indicator();
-        let spaces_overview_button = Self::toolbar_button(
-            "spaces-overview-button",
-            agent_indicator.label(),
-            self.previews.overview_opening,
-        )
+        let spaces_overview_button = if agent_indicator.count == 0 {
+            Self::toolbar_button(
+                "spaces-overview-button",
+                agent_indicator.label(),
+                self.previews.overview_opening,
+            )
+            .child(agent_indicator.icon())
+        } else {
+            let is_waiting = agent_indicator.waiting > 0;
+            let tone = if is_waiting {
+                agent::AGENT_WAIT
+            } else {
+                agent::AGENT_AURORA_A
+            };
+            let hover_bg = agent::with_alpha(tone, if is_waiting { 0x3a } else { 0x28 });
+            Self::toolbar_button_with_hover(
+                "spaces-overview-button",
+                agent_indicator.label(),
+                self.previews.overview_opening,
+                hover_bg,
+            )
+            .w_auto()
+            .min_w(px(TOOLBAR_BUTTON_SIZE))
+            .max_w(px(52.))
+            .px(px(8.))
+            .bg(rgba(agent::with_alpha(
+                tone,
+                if is_waiting { 0x2a } else { 0x1a },
+            )))
+            .border_1()
+            .border_color(rgba(agent::with_alpha(
+                tone,
+                if is_waiting { 0xaa } else { 0x55 },
+            )))
+            .child(agent_indicator.capsule())
+        }
         .on_click(cx.listener(|this, _, window, cx| {
             cx.stop_propagation();
             this.toggle_spaces_overview(window, cx);
-        }))
-        .child(agent_indicator.icon());
+        }));
 
         div()
             .flex()

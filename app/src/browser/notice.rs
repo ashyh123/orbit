@@ -16,8 +16,15 @@ use gpui::{
     ElementId, Entity, FontWeight, MouseButton, Pixels, Role, SharedString, Stateful, Window,
 };
 
-use super::BrowserWindow;
-use crate::{style::*, text_input::TextInput};
+use super::{
+    agent::{with_alpha, AGENT_WAIT},
+    BrowserWindow,
+};
+use crate::{
+    i18n::{t, tf},
+    style::*,
+    text_input::TextInput,
+};
 
 /// How wide a card is, where the page has room for it.
 const WIDTH: f32 = 420.;
@@ -154,6 +161,53 @@ pub(super) fn field(input: &Entity<TextInput>) -> Div {
 }
 
 impl BrowserWindow {
+    /// Renders the 420px handoff card for the highest-priority background
+    /// agent task waiting on the user, unless dismissed for its current
+    /// `handoff_seq`.
+    pub(super) fn render_agent_handoff_notice(
+        &self,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<AnyElement> {
+        let task = self.active_agent_tasks().into_iter().find(|task| {
+            (task.needs_user || task.pending_approval)
+                && !task.is_current
+                && self.dismissed_handoffs.get(&task.space_id).copied() != Some(task.handoff_seq)
+        })?;
+        let space_id = task.space_id;
+        let handoff_seq = task.handoff_seq;
+        let title = task.task_title;
+        let detail = Some(task.doing.trim().to_string()).filter(|s| !s.is_empty());
+
+        let later = button("agent-handoff-later", t("稍后", "Later"), false).on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.dismissed_handoffs.insert(space_id, handoff_seq);
+                cx.notify();
+            },
+        ));
+        let handle = button("agent-handoff-jump", t("立即去处理", "Handle Now"), true).on_click(
+            cx.listener(move |this, _, window, cx| {
+                this.jump_to_agent_space(space_id, window, cx);
+            }),
+        );
+
+        Some(
+            card(
+                "agent-handoff-notice",
+                "alert-triangle",
+                text(
+                    tf(
+                        || format!("需要你的协助：{title}"),
+                        || format!("Action needed: {title}"),
+                    ),
+                    detail,
+                ),
+                vec![later.into_any_element(), handle.into_any_element()],
+            )
+            .border_color(rgba(with_alpha(AGENT_WAIT, 0x88)))
+            .into_any_element(),
+        )
+    }
+
     /// Where the page needs holes for `count` cards: where the cards were a
     /// frame ago. Asks for another frame when their number has changed, as
     /// nothing else would draw one.
