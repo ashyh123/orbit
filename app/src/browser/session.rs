@@ -600,7 +600,7 @@ impl BrowserWindow {
                         ..super::split::Pair::new(left, right)
                     });
                     if let Some(layout_str) = split.layout.as_deref() {
-                        let kind = super::split::LayoutKind::from_str(layout_str);
+                        let kind = super::split::LayoutKind::parse(layout_str);
                         if kind.slots() >= 3 {
                             let extra: Vec<u64> = split
                                 .extra

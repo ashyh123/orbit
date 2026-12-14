@@ -4230,6 +4230,7 @@ dependencies = [
  "objc2-user-notifications",
  "orbit-agent",
  "orbit-agent-core",
+ "orbit-browser-core",
  "orbit-core",
  "orbit-extensions",
  "orbit-import",
@@ -4240,6 +4241,15 @@ dependencies = [
  "sha2",
  "unicode-segmentation",
  "ureq 2.12.1",
+]
+
+[[package]]
+name = "orbit-browser-core"
+version = "0.3.11"
+dependencies = [
+ "orbit-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
