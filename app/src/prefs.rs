@@ -23,7 +23,7 @@ use serde_json::{Map, Value};
 #[cfg(test)]
 use orbit_core::store::sibling;
 pub use orbit_core::store::{
-    load_object, save_object, set_aside, version_of, write_atomic, write_versioned, Loaded,
+    load_object, save_object, set_aside, version_of, write_atomic, write_versioned,
 };
 use orbit_core::store::{write_atomic_checked, write_raw_atomic};
 

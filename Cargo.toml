@@ -6,6 +6,7 @@ members = [
     "crates/gpui-cef",
     "crates/orbit-agent",
     "crates/orbit-core",
+    "crates/orbit-extensions",
     "crates/orbit-helper",
     "crates/orbit-import",
     "crates/ztracing-stub",

@@ -88,7 +88,7 @@ class Sources(unittest.TestCase):
         self.assertIn("crate::brand::profile_dir()", self.source("app/src/prefs.rs"))
         settings = self.source("app/src/settings.rs")
         self.assertIn(f'profile_dir()?.join("{smoke.SETTINGS_FILE}")', settings)
-        extensions = self.source("app/src/extensions.rs")
+        extensions = self.source("crates/orbit-extensions/src/lib.rs")
         self.assertIn(f'ROOT_DIR: &str = "{smoke.EXTENSIONS_DIR}";', extensions)
         delay = f"Duration = std::time::Duration::from_secs({smoke.SAVE_DELAY});"
         saving = self.source("app/src/browser/session.rs")
@@ -126,8 +126,9 @@ class Sources(unittest.TestCase):
             "downloads.html": ('id="list"', 'id="empty"'),
             "reader.html": ('id="title"', 'id="body"', 'id="gone"'),
         }
+        ext_crate = self.source("crates/orbit-extensions/src/lib.rs")
+        self.assertIn('BRIDGE_DIR: &str = "orbit_bridge"', ext_crate)
         extensions = self.source("app/src/extensions.rs")
-        self.assertIn('BRIDGE_DIR: &str = "orbit_bridge"', extensions)
         self.assertIn('bridge.join("host.html")', extensions)
         for page, parts in pages.items():
             self.assertIn(f'"{page}"', extensions)

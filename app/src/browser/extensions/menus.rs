@@ -3,7 +3,7 @@
 use std::{cell::RefCell, collections::HashMap};
 
 use gpui::{App, Context, Keystroke};
-use gpui_cef::{ContextTarget, MenuEntry, MAX_MENU_COMMAND};
+use gpui_cef::{ContextTarget, MediaKind, MenuEntry, MAX_MENU_COMMAND};
 use serde_json::json;
 
 use super::{optional_tab_event_args, Hub};
@@ -11,9 +11,44 @@ use crate::{
     browser::BrowserWindow,
     extensions::{
         commands::Command,
-        menus::{Choice, Menus},
+        menus::{self as ext_menus, Choice, Menus},
     },
 };
+
+fn to_ext_target(target: &ContextTarget) -> ext_menus::ContextTarget {
+    ext_menus::ContextTarget {
+        page_url: target.page_url.clone(),
+        link_url: target.link_url.clone(),
+        media_url: target.media_url.clone(),
+        media: match target.media {
+            MediaKind::None => ext_menus::MediaKind::None,
+            MediaKind::Image => ext_menus::MediaKind::Image,
+            MediaKind::Video => ext_menus::MediaKind::Video,
+            MediaKind::Audio => ext_menus::MediaKind::Audio,
+        },
+        selection: target.selection.clone(),
+        is_editable: target.is_editable,
+    }
+}
+
+fn from_ext_entry(entry: ext_menus::MenuEntry) -> MenuEntry {
+    match entry {
+        ext_menus::MenuEntry::Item {
+            command,
+            label,
+            enabled,
+        } => MenuEntry::Item {
+            command,
+            label,
+            enabled,
+        },
+        ext_menus::MenuEntry::Submenu { label, items } => MenuEntry::Submenu {
+            label,
+            items: items.into_iter().map(from_ext_entry).collect(),
+        },
+        ext_menus::MenuEntry::Separator => MenuEntry::Separator,
+    }
+}
 
 /// Where extension items start among a menu's command numbers. Below this is
 /// the browser's own.
@@ -46,15 +81,18 @@ pub(super) fn set_active_menu_profile(profile: &str) {
 }
 
 fn context_menu_items_for(profile: &str, target: &ContextTarget) -> Vec<MenuEntry> {
+    let ext_target = to_ext_target(target);
     let (entries, choices) = MENUS.with(|menus| {
         let menus = menus.borrow();
         match menus.get(profile) {
-            Some(profile_menus) => profile_menus.build(target, FIRST_COMMAND, MAX_MENU_COMMAND),
+            Some(profile_menus) => {
+                profile_menus.build(&ext_target, FIRST_COMMAND, MAX_MENU_COMMAND)
+            }
             None => (Vec::new(), Vec::new()),
         }
     });
     SHOWN.with(|shown| *shown.borrow_mut() = (profile.to_string(), choices));
-    entries
+    entries.into_iter().map(from_ext_entry).collect()
 }
 
 /// The rows extensions add to a right-click menu.
@@ -194,7 +232,8 @@ impl Hub {
     }
 
     fn on_menu_chosen(&mut self, choice: Choice, target: &ContextTarget, cx: &mut App) {
-        let Some(info) = update_menus(&self.key, |menus| menus.choose(&choice, target)) else {
+        let ext_target = to_ext_target(target);
+        let Some(info) = update_menus(&self.key, |menus| menus.choose(&choice, &ext_target)) else {
             return;
         };
         self.grant_active_tab(&choice.extension, cx);
