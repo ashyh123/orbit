@@ -69,6 +69,10 @@
 | [BUG-059](#bug-059) | 已修复 | [P1 功能/阅读模式] 阅读模式（`sedna://reader`）仅截取文章尾部部分段落，丢失前半段正文、配图、小标题及站点/作者信息 | `crates/orbit-core/src/reader.js`、`crates/orbit-core/src/reader.rs` | 2026-12-14 |
 | [BUG-060](#bug-060) | 已修复 | [P2 测试/台前调度] 台前调度开启且窗口铺满屏幕宽度时，smoke「Fullscreen fills the screen」偶发失败 | `app/src/browser/tabs.rs`、`crates/gpui-cef/src/platform/cef/mod.rs`、`scripts/smoke_test.py`、`scripts/test_smoke_fullscreen.py` | 2026-12-14 |
 | [BUG-061](#bug-061) | 已修复 | [P1 能耗/电源] 关闭 App Nap 的活动标志用错，Sedna 运行期间阻止 Mac 空闲睡眠；后台闲置时 CEF pump 仍常驻全速唤醒 | `crates/gpui-cef/src/platform/cef/{mod,pump}.rs` | 2026-12-14 |
+| [BUG-062](#bug-062) | 待修复 | [P1] 等待离开确认时在另一页输入，退出或批量关闭会跳过该页确认 | `crates/orbit-browser-core/src/leaving.rs`、`app/src/browser/{leaving,tabs,spaces}.rs`、`app/src/main.rs` | 2026-12-14 |
+| [BUG-063](#bug-063) | 待修复 | [P1] 多行单选列表选第一项后休眠，唤醒时选择丢失 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-14 |
+| [BUG-064](#bug-064) | 待修复 | [P1] 富文本编辑器失焦后，内存警告可让标签休眠并丢失草稿 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-14 |
+| [BUG-065](#bug-065) | 待修复 | [P2] 未操作的滑块和颜色选择器会阻止标签在内存警告时休眠 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-14 |
 
 ---
 
@@ -783,3 +787,60 @@
 - **根因**：① `disable_app_nap` 传给 `beginActivityWithOptions:` 的 `0x00FFFFFF` 实为 `NSActivityUserInitiated`（含 `NSActivityIdleSystemSleepDisabled = 1 << 20`），系统因此一直持有 `PreventUserIdleSystemSleep`；② CEF 即使闲置也约每 250ms 从非主线程请求一次立即执行（`on_schedule_message_pump_work(0)`），而 `slow_down_when_idle` 规定「1 秒内有过请求就保持全速」，pump 在前后台都从未进入空闲，App Nap 关闭后后台也一直 60Hz。
 - **修复**：按 `NSProcessInfo.h` 用具名常量算出 `NSActivityUserInitiatedAllowingIdleSystemSleep`（`0x00EFFFFF`）；macOS 上应用所有窗口都不可见（`-[NSApplication occlusionState]` 无 Visible 位）时，跳过「1 秒内保持全速」并把兜底 tick 放宽到 `BACKGROUND_IDLE_INTERVAL = 1s`；`REQUESTED` 记录尚未执行的最早请求（每个 tick 开始时清掉已到期的），降频不晚于它，`schedule` 在 macOS 上允许的最长延迟同步放宽到 1s。前台行为不变。
 - **验证**：`just fmt-check && just clippy && just test` 通过（新增 `app_nap_activity_allows_idle_system_sleep`、`idle_tick_slows_to_a_second_only_off_screen`、`slow_idle_tick_still_comes_when_a_request_is_due`、`requests_may_ask_as_far_out_as_the_slowest_idle_tick`）；`just smoke` 24 ok。应用隐藏时与修复前 0.4.0 对比（lldb 断点计数 `pump::driver::on_tick`、`top` 平均 11 次 5 秒采样）：tick 约 26 → 4 次/秒，上下文切换 48.5 → 20.4 次/秒，CPU 0.69% → 0.22%，能耗分 1.06 → 0.22，`pmset -g assertions` 不再出现 `PreventUserIdleSystemSleep`。BUG-058 回归：隐藏 72 秒后恢复，页面 rAF 立即触发、100ms `setInterval` 期间未停；隐藏状态下 CDP `Runtime.evaluate` 往返 p50 1.1ms / p95 1.7ms。完整排查记录见 `git show cee1f82:docs/bugs.md`。
+
+---
+
+<a id="native-8e17a37"></a>
+## 2026-12-14 浏览器复验与表单休眠检查
+
+基于 `origin/main` 的 `8e17a37`。以下路径和行号均对应此提交。原版 `just test` 通过 1,835 项 Rust 和 119 项 Python 测试，包含此前曾卡住的 CLI 并发检查。`just smoke` 通过全部 24 项，无跳过。
+
+- **BUG-052～054** 清除期间发起退出会补问原活动页。删除空间会补问提示期间移入的页面。两者选择留下均保住了该页草稿。确认清除后台页后，该页进入最近关闭，焦点回到原活动页。
+- **BUG-055～057** 已访问网页的固定新标签在模拟 `critical` 休眠后可直接分屏并恢复目标网址。两个空空间的搜索草稿独立。通过 GPUI 输入法回调组字后，撤销和重做得到 `a你 → a → a你`，未手测实体输入法。
+- **BUG-058～061** 原版开发包隐藏 72 秒后，页面的 100 ms 定时器累计触发 729 次。恢复前台后 `requestAnimationFrame` 和点击事件均有响应。两次 `pmset -g assertions` 采样未发现该进程持有 `PreventUserIdleSystemSleep`，未重新测量唤醒次数或实际耗电。阅读模式的本地文章、中文长文及分块文章用例通过。全屏冒烟通过一次，未逐一覆盖台前调度配置。
+- **复验方法** 每例使用独立的 HOME、配置目录、套接字和本地测试页。针对浏览器交互，在临时源码副本中接入 GPUI 按键、操作处理函数和状态采样。网页通过 CEF 接收点击和输入。删除空间从系统确认后的处理函数开始。离开提示使用按钮对应的答复函数。另测切走再切回后用回车或 Esc 答复，模拟按键未能可靠触发，未将其计为独立缺陷。
+- **BUG-063～065 的内存警告步骤** 在空空间打开待测表单页。操作完成后等系统时钟进入下一秒，再打开五个普通本地页，均不固定。这样表单页的最近使用时间最早。通过 `dev_verify_memory_pressure` 向该实例发出一次 `warning`，留在第六页。观察超过三个标签上限的后台页是否卸载，切回表单页读取实际值。对照页同期可正常休眠。未向系统施加真实内存压力。
+
+---
+
+<a id="bug-062"></a>
+## BUG-062　等待离开确认时在另一页输入，退出或批量关闭会跳过该页确认
+
+- **状态** `待修复` · P1 · 2026-12-14 · `crates/orbit-browser-core/src/leaving.rs`、`app/src/browser/{leaving,tabs,spaces}.rs`、`app/src/main.rs`
+- **复现** 打开 B、A 两个本地表单，均在有内容时阻止离开。在 A 输入文字，保持 B 未交互，发起退出。等 A 的提示出现后，按 ⌘1 切到 B，输入 `draft`，按 ⌘2 回到 A，仅同意 A 离开。两次均未再询问 B，进程退出码为 0，`clean_exit` 为真。提示期间新建 B 并输入，结果相同。
+- **对照** 删除当前空间，或将 C 留在前台按 ⌘⇧K 清除 A、B，都能触发。两种操作各两次均移除了 B，从最近关闭记录重开 B，输入值为 `''`。对照组在开始操作前就写好 A、B，三个入口都会询问两页。若在提示期间向 B 输入文字并在 A 选择留下，B 的草稿仍在。
+- **根因** `crates/orbit-browser-core/src/leaving.rs:103–120,135–144,190–210` 在首次探测时把未交互的 B 移出等待集合，只有 A 还在等待。`app/src/browser/leaving.rs:92–146,191–205` 按初始页面集合发问，`app/src/main.rs:675–701` 收到同意就退出。`app/src/browser/tabs.rs:1121–1162,1175–1205` 仍按原候选 ID 清除。`app/src/browser/spaces.rs:628–660` 能补问新移入的实例，但同一实例后来新增的输入仍沿用之前的结果。
+- **建议与规避** 在等待期间记录页面的新增、导航和用户编辑。执行关闭前核对当前成员和交互变化，补问新增或已变化的页面，保留未变化页面的同意结果。三个入口都要覆盖先输入、后输入、取消和新增标签。遇到提示时先选“留下”，保存草稿后重新发起操作。
+
+---
+
+<a id="bug-063"></a>
+## BUG-063　多行单选列表选第一项后休眠，唤醒时选择丢失
+
+- **状态** `待修复` · P1 · 2026-12-14 · `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs`
+- **复现** 本地页面仅放 `<select size=3><option>One</option><option>Two</option><option>Three</option></select>` 和普通按钮。初始 `selectedIndex` 为 `-1`。点击第一项变为 `0`，再按上文的内存警告步骤让页面休眠。两次唤醒都变回 `-1`，所选项丢失。
+- **对照** 选第二项时会保留 `1`。完全不操作这份列表反而不会休眠。普通单行下拉框从第一项改到第二项也能保留，BUG-035 的原场景仍有效。
+- **根因** `crates/orbit-browser-core/src/idle.rs:44–56,61–62` 将所有没有显式默认项的单选控件都按首个可用选项计算默认值。多行列表在 CEF 中起初没有选中任何项，所以正好把已选第一项误判为未修改、把未选误判为已修改。`app/src/browser/idle.rs:433–465` 收到未修改的结果后允许卸载页面。
+- **建议与规避** 按控件的实际初始选择比较，只有单行下拉框才推断首个可用项。用真实页面覆盖 `size=1`、`size=3`、显式默认、禁用选项和多选。提交表单前记录所选项，唤醒后复核。
+
+---
+
+<a id="bug-064"></a>
+## BUG-064　富文本编辑器失焦后，内存警告可让标签休眠并丢失草稿
+
+- **状态** `待修复` · P1 · 2026-12-14 · `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs`
+- **复现** 本地页面放一个空的 `<div contenteditable=true>` 和普通按钮，不设离开确认或自动保存。键入 `unsaved` 后点击按钮，确认编辑器仍有文字。按上文的内存警告步骤操作，两次都卸载了该页，唤醒后原文变成空字符串。
+- **对照** 保持编辑器焦点再切换标签，原文仍在。换成 `<textarea>`，点击同一个按钮再切换也能保留。本次仅测试了没有其他草稿保护措施的页面。
+- **根因** `crates/orbit-browser-core/src/idle.rs:38–43,58–75` 仅在当前焦点位于可编辑区域或文档开启设计模式时保护富文本，失焦后无编辑记录可查。`app/src/browser/idle.rs:10–18,433–465,507–526` 按这一结果卸载页面，重新加载时只有原网页内容。现有注释明确只保护有焦点的编辑器。
+- **建议与规避** 为当前文档记录真实的富文本输入，失焦后保留已修改标志，换文档或确认内容复原时再清理。增加仅聚焦、编辑后失焦、未修改及普通文本框对照。离开页面前先保存或复制草稿。
+
+---
+
+<a id="bug-065"></a>
+## BUG-065　未操作的滑块和颜色选择器会阻止标签在内存警告时休眠
+
+- **状态** `待修复` · P2 · 2026-12-14 · `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs`
+- **复现** 两个本地页面分别放 `<input type=range>` 和 `<input type=color>`，都不设置 `value`，不进行任何编辑。按上文的内存警告步骤操作。两轮中滑块与颜色页都被判为有未保存内容，始终保持加载，同轮另两个普通后台页正常休眠。
+- **对照** 给这两个控件分别显式设置与当前显示相同的 `value=50`、`value="#000000"` 后，检测结果都变成未修改，页面进入休眠。
+- **根因** `crates/orbit-browser-core/src/idle.rs:34–37,61–62` 直接比较 `value` 和 `defaultValue`。CEF 为缺省滑块和颜色控件返回的当前值分别为 `50`、`#000000`，两者的 `defaultValue` 却都是空字符串。`app/src/browser/idle.rs:441–445` 据此将标签标为忙碌。
+- **建议与规避** 按控件类型比较浏览器规范化后的初始值，滑块还需考虑上下限及步长。回归覆盖省略初值、显式初值、实际改值与恢复初值。用户可在确认内容已保存后关闭闲置标签。
