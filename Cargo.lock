@@ -4205,7 +4205,6 @@ dependencies = [
  "block2 0.6.2",
  "core-foundation 0.10.0",
  "env_logger",
- "flate2",
  "futures",
  "gpui",
  "gpui-cef",
@@ -4218,11 +4217,10 @@ dependencies = [
  "objc2-user-notifications",
  "orbit-agent",
  "orbit-core",
+ "orbit-extensions",
  "orbit-import",
- "rand 0.8.8",
  "raw-window-handle",
  "ring",
- "rsa",
  "serde",
  "serde_json",
  "sha2",
@@ -4239,6 +4237,24 @@ dependencies = [
  "orbit-agent",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "orbit-extensions"
+version = "0.3.11"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "libc",
+ "log",
+ "orbit-core",
+ "rand 0.8.8",
+ "ring",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq 2.12.1",
 ]
 
 [[package]]

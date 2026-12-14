@@ -1,10 +1,45 @@
 //! What `chrome.contextMenus` has built, and which of it applies to a
 //! right-click. Chromium keeps its own list, but Alloy pages never show it.
 
-use gpui_cef::{ContextTarget, MediaKind, MenuEntry};
 use serde_json::{json, Map, Value};
 
 use super::access::host_matches;
+
+/// The media element under a right-click, if any.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MediaKind {
+    #[default]
+    None,
+    Image,
+    Video,
+    Audio,
+}
+
+/// What was under the pointer when a right-click menu opened.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextTarget {
+    pub page_url: String,
+    pub link_url: String,
+    pub media_url: String,
+    pub media: MediaKind,
+    pub selection: String,
+    pub is_editable: bool,
+}
+
+/// An extension row contributed to a right-click menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuEntry {
+    Item {
+        command: u32,
+        label: String,
+        enabled: bool,
+    },
+    Submenu {
+        label: String,
+        items: Vec<MenuEntry>,
+    },
+    Separator,
+}
 
 /// Far past what anyone shows, and small enough to keep menus quick.
 const MAX_ITEMS: usize = 200;
@@ -382,7 +417,6 @@ mod tests {
                     format!("{label} > {}", labels(items).join(", "))
                 }
                 MenuEntry::Separator => "-".into(),
-                MenuEntry::Native(_) => "native".into(),
             })
             .collect()
     }

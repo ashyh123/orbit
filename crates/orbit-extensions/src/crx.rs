@@ -19,7 +19,7 @@ const MAX_UNPACKED: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 100_000;
 
 /// The extension id Chromium derives from a public key.
-pub(super) fn id_of_key(der: &[u8]) -> String {
+pub fn id_of_key(der: &[u8]) -> String {
     Sha256::digest(der)[..16]
         .iter()
         .flat_map(|byte| [byte >> 4, byte & 15])

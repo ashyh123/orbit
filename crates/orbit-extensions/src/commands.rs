@@ -87,22 +87,6 @@ mod tests {
         assert_eq!(keystroke("Ctrl+Shift+9").unwrap(), "secondary-shift-9");
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn secondary_keystrokes_match_cmd_on_macos() {
-        for (chrome, mac) in [
-            ("Ctrl+Shift+Y", "cmd-shift-y"),
-            ("Command+Shift+X", "cmd-shift-x"),
-            ("Ctrl+Comma", "cmd-,"),
-            ("Ctrl+Shift+9", "cmd-shift-9"),
-        ] {
-            let parsed = gpui::Keystroke::parse(&keystroke(chrome).unwrap()).unwrap();
-            let expected = gpui::Keystroke::parse(mac).unwrap();
-            assert_eq!(parsed.modifiers, expected.modifiers, "{chrome}");
-            assert_eq!(parsed.key, expected.key, "{chrome}");
-        }
-    }
-
     #[test]
     fn a_key_chrome_would_refuse_is_no_shortcut() {
         assert_eq!(keystroke("Y"), None);
