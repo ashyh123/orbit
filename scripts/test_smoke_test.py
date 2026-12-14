@@ -95,15 +95,15 @@ class Sources(unittest.TestCase):
         self.assertIn(f"const SAVE_DELAY: std::time::{delay}", saving)
 
     def test_the_keys_read_are_the_keys_written(self):
-        session = self.source("app/src/session.rs")
+        session = self.source("crates/orbit-core/src/session.rs")
         keys = ("windows", "clean_exit", "spaces", "today", "closed", "active")
         for key in keys + ("current_space", "space", "url"):
             self.assertIn(f'"{key}":', session)
         for key in ("today", "pin", "favorite"):
             self.assertIn(f'json!({{ "{key}":', session)
-        prefs = self.source("app/src/prefs.rs")
+        prefs = self.source("crates/orbit-core/src/prefs.rs")
         self.assertIn('"pinned_tabs": pins_json(&space.pins)', prefs)
-        settings = self.source("app/src/settings.rs")
+        settings = self.source("crates/orbit-core/src/settings.rs")
         for key in ("suggestions", "onboarded"):
             self.assertIn(f'"{key}": self.{key}', settings)
         # link-route: the spaces' ids, the routes, and how a page sets them.
@@ -117,7 +117,8 @@ class Sources(unittest.TestCase):
         # picture-in-picture-command: where a site's permissions are kept.
         sites = self.source("app/src/site_settings.rs")
         self.assertIn(f'join("{smoke.SITES_FILE}")', sites)
-        self.assertIn('site.insert(kind.into(), Value::Bool(allowed));', sites)
+        sites_core = self.source("crates/orbit-core/src/site_settings.rs")
+        self.assertIn('site.insert((*kind).into(), Value::Bool(allowed));', sites_core)
 
     def test_orbits_pages_have_what_the_checks_read(self):
         pages = {

@@ -12,14 +12,12 @@ use std::{
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use gpui_cef::{DownloadAction, DownloadState, DownloadUpdate};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// How many finished downloads are remembered.
-const MAX_KEPT: usize = 200;
-const MAX_URL: usize = 2048;
-/// How long a finished download stays in the sidebar.
-const NOTICE_TIME: Duration = Duration::from_secs(8);
+use orbit_core::downloads::SavedDownload;
+pub use orbit_core::downloads::{
+    format_bytes, quit_warning, Notice, MAX_KEPT, MAX_URL, NOTICE_TIME,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -105,18 +103,6 @@ impl Item {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct SavedDownload {
-    #[serde(default)]
-    url: String,
-    path: String,
-    #[serde(default)]
-    received: u64,
-    #[serde(default)]
-    total: u64,
-    state: String,
-}
-
 pub fn state_name(state: DownloadState) -> &'static str {
     match state {
         DownloadState::InProgress => "active",
@@ -125,41 +111,6 @@ pub fn state_name(state: DownloadState) -> &'static str {
         DownloadState::Cancelled => "cancelled",
         DownloadState::Failed => "failed",
     }
-}
-
-/// What the prompt on quitting says about the downloads it would stop.
-pub fn quit_warning(running: usize) -> String {
-    match running {
-        1 => "1 download is still in progress. Quitting stops it.".to_string(),
-        count => format!("{count} downloads are still in progress. Quitting stops them."),
-    }
-}
-
-/// Sizes the way the Finder writes them.
-pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1000 {
-        return format!("{bytes} bytes");
-    }
-    let mut size = bytes as f64;
-    let mut unit = 0;
-    size /= 1000.;
-    while size >= 1000. && unit + 1 < UNITS.len() {
-        size /= 1000.;
-        unit += 1;
-    }
-    if size < 10. {
-        format!("{size:.1} {}", UNITS[unit])
-    } else {
-        format!("{size:.0} {}", UNITS[unit])
-    }
-}
-
-/// A download finished, one way or the other.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Notice {
-    Finished(String),
-    Failed(String),
 }
 
 /// The list itself, with no gpui in it.
