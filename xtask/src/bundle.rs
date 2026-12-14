@@ -2,7 +2,7 @@
 //!
 //! cef-rs's `build_bundle` only knows the dev profile, so this drives the
 //! same pieces itself: `cargo build` for the chosen profile, then
-//! `build_util::mac::bundle` for the layout, then what that leaves out.
+//! `cef_bundle::bundle_mac` for the layout, then what that leaves out.
 
 use std::{
     fs, io,
@@ -13,8 +13,8 @@ use std::{
 use anyhow::Context;
 
 use crate::{
-    cef_kind, icon, info_plist, notices, provisioning, sign, sparkle, telemetry, updates,
-    AGENT_CLI, APP_NAME, EXECUTABLE, HELPER,
+    cef_bundle, cef_kind, icon, info_plist, notices, provisioning, sign, sparkle, telemetry,
+    updates, AGENT_CLI, APP_NAME, EXECUTABLE, HELPER,
 };
 
 pub const CEF_FRAMEWORK: &str = "Chromium Embedded Framework.framework";
@@ -193,7 +193,8 @@ pub fn assemble(
     };
 
     let out_dir = profile.bundle_dir(target);
-    let cef_dir_path = cef_dir();
+    let release = profile != Profile::Dev;
+    let cef_dir_path = cef_bundle::cef_dir(target, release);
     let embedded = updates::for_build(updates::configured()?, &signing);
     let dev_incremental = profile == Profile::Dev && !signed && embedded.is_none();
     let stamp =
@@ -239,7 +240,14 @@ pub fn assemble(
     }
     fs::create_dir_all(&out_dir)?;
     let binaries = profile.binaries(target);
-    let app = lay_out(&out_dir, &binaries, resources)?;
+    let app = lay_out(
+        &out_dir,
+        &binaries,
+        resources,
+        cef_dir_path.as_deref(),
+        target,
+        release,
+    )?;
     let sparkle_license = match embedded {
         Some(_) => Some(sparkle::embed(&app, target)?.join("LICENSE")),
         None => None,
@@ -412,37 +420,47 @@ fn build_binaries(profile: Profile, signed: bool, signing: &Signing) -> anyhow::
 }
 
 #[cfg(target_os = "macos")]
-fn lay_out(out_dir: &Path, binaries: &Path, resources: Option<PathBuf>) -> anyhow::Result<PathBuf> {
-    use cef::build_util::mac::{bundle, BundleInfo};
-
-    let info = BundleInfo::new(
+fn lay_out(
+    out_dir: &Path,
+    binaries: &Path,
+    resources: Option<PathBuf>,
+    cef_dir_path: Option<&Path>,
+    target: &Path,
+    release: bool,
+) -> anyhow::Result<PathBuf> {
+    let resolved;
+    let cef_dir = match cef_dir_path {
+        Some(path) => path,
+        None => {
+            resolved = cef_bundle::cef_dir(target, release).context(
+                "could not locate CEF distribution (set CEF_PATH or ensure cef-dll-sys downloaded CEF)",
+            )?;
+            &resolved
+        }
+    };
+    cef_bundle::bundle_mac(
+        out_dir,
+        binaries,
+        EXECUTABLE,
+        HELPER,
+        resources.as_deref(),
+        cef_dir,
         APP_NAME,
         crate::IDENTIFIER,
-        APP_NAME,
-        "en",
-        semver::Version::parse(crate::VERSION)?,
-    );
-    bundle(out_dir, binaries, EXECUTABLE, HELPER, resources, info)
-        .map_err(|error| anyhow::anyhow!("failed to bundle the app: {error:?}"))
-}
-
-/// The CEF distribution the framework was copied from, which has CEF's
-/// `CREDITS.html` beside it: `$CEF_PATH/<version>/<platform>`, or the
-/// download cef-dll-sys made. cef-rs's `bundle` takes the framework from
-/// the same place.
-#[cfg(target_os = "macos")]
-fn cef_dir() -> Option<PathBuf> {
-    cef::sys::get_cef_dir()
+        crate::VERSION,
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
-fn cef_dir() -> Option<PathBuf> {
-    None
-}
-
-#[cfg(not(target_os = "macos"))]
-fn lay_out(_: &Path, _: &Path, _: Option<PathBuf>) -> anyhow::Result<PathBuf> {
-    anyhow::bail!("the bundle layout comes from cef-rs, which only does this on macOS")
+fn lay_out(
+    _: &Path,
+    _: &Path,
+    _: Option<PathBuf>,
+    _: Option<&Path>,
+    _: &Path,
+    _: bool,
+) -> anyhow::Result<PathBuf> {
+    anyhow::bail!("macOS bundle layout is only supported on macOS")
 }
 
 fn remove_dir_if_present(path: &Path) -> io::Result<()> {

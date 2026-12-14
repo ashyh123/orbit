@@ -12,13 +12,14 @@ Start in the repository root on macOS with Command Line Tools and rustup.
 brew install cmake ninja just
 just doctor       # checks the prerequisites
 bash scripts/vendor-gpui.sh  # once per fresh checkout, if vendor/zed is absent
+bash scripts/vendor-gpui.sh --sync-patches  # apply missing patches to an existing vendor/zed
 just run          # builds, assembles target/bundle/orbit-browser.app, opens it
 ```
 
 | | Why | How |
 |---|---|---|
 | cmake, ninja | building `libcef_dll_wrapper` | `brew install cmake ninja` |
-| GPUI | a pinned copy of Zed in `vendor/zed` | [vendoring script](../scripts/vendor-gpui.sh) and [patches](../patches/) |
+| GPUI | a pinned copy of Zed in `vendor/zed` | [vendoring script](../scripts/vendor-gpui.sh) and [patches](../patches/) (including `gpui-apple-shader-path.patch`, which keeps `gpui` out of `gpui_apple`'s build-dependencies) |
 | CEF binaries (~500MB) | downloaded into `$CEF_PATH` by `cef-dll-sys` on the first build | automatic |
 
 **Xcode.app is not required to build.** gpui's `runtime_shaders` feature hands

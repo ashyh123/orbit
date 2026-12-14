@@ -24,11 +24,13 @@ license = "GPL-3.0-only"
 # surface element can draw BGRA frames (CEF's zero-copy IOSurfaces) with
 # rounded corners, and with its GPL-3.0 `ztracing` swapped for our no-op
 # `crates/ztracing-stub`. `scripts/vendor-gpui.sh` recreates it from
-# `patches/gpui-bgra-surfaces.patch`, `patches/gpui-ztracing-stub.patch` and
-# `patches/gpui-bare-popups.patch` (pop-ups with no title bar at all).
+# `patches/gpui-bgra-surfaces.patch`, `patches/gpui-ztracing-stub.patch`,
+# `patches/gpui-bare-popups.patch` (pop-ups with no title bar at all), and
+# `patches/gpui-apple-shader-path.patch` (keeps gpui out of gpui_apple's
+# build-dependencies).
 gpui = { path = "vendor/zed/crates/gpui" }
 gpui_platform = { path = "vendor/zed/crates/gpui_platform" }
-cef = "158"
+cef = { version = "158", default-features = false, features = ["sandbox", "resources"] }
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 log = "0.4"
 sha2 = { version = "0.10", features = ["oid"] }
@@ -41,6 +43,16 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Build scripts and proc-macros run only at compile time; keep them unoptimized
+# so syn/serde_derive/bindgen/cbindgen/download-cef don't compile at -O3.
+[profile.dev.build-override]
+opt-level = 0
+
+# The browser unit-test binary never draws a window. Its dependencies keep
+# the same profile as the development bundle so Cargo can reuse them.
+[profile.test.package.orbit-browser]
+opt-level = 0
 
 # What a release is built with. The heavy lifting happens inside CEF's own
 # binaries, so full LTO would mostly buy longer builds. Thin LTO keeps gpui's

@@ -1,0 +1,47 @@
+diff --git a/crates/gpui_apple/Cargo.toml b/crates/gpui_apple/Cargo.toml
+--- a/crates/gpui_apple/Cargo.toml
++++ b/crates/gpui_apple/Cargo.toml
+@@ -38,7 +38,6 @@
+ 
+ [target.'cfg(target_os = "macos")'.build-dependencies]
+ cbindgen.workspace = true
+-gpui.workspace = true
+ 
+ [target.'cfg(target_os = "macos")'.dev-dependencies]
+ gpui = { workspace = true, features = ["test-support"] }
+diff --git a/crates/gpui_apple/build.rs b/crates/gpui_apple/build.rs
+--- a/crates/gpui_apple/build.rs
++++ b/crates/gpui_apple/build.rs
+@@ -26,7 +26,10 @@
+     fn generate_shader_bindings() -> PathBuf {
+         let output_path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("scene.h");
+ 
+-        let gpui_dir = find_gpui_crate_dir();
++        // In the pinned Zed checkout these crates are siblings. Reading the
++        // sources directly keeps GPUI out of the build script's dependencies.
++        let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
++        let gpui_dir = crate_dir.with_file_name("gpui");
+ 
+         let mut config = Config {
+             include_guard: Some("SCENE_H".into()),
+@@ -68,8 +71,6 @@
+ 
+         let mut builder = cbindgen::Builder::new();
+ 
+-        let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+-
+         // Source files from gpui that define types used in shaders
+         let gpui_src_paths = [
+             gpui_dir.join("src/scene.rs"),
+@@ -94,11 +95,6 @@
+             .write_to_file(&output_path);
+ 
+         output_path
+-    }
+-
+-    /// Locate the gpui crate directory relative to this crate.
+-    fn find_gpui_crate_dir() -> PathBuf {
+-        gpui::GPUI_MANIFEST_DIR.into()
+     }
+ 
+     /// To enable runtime compilation, we need to "stitch" the shaders file with the generated header
