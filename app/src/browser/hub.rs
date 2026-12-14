@@ -14,7 +14,7 @@ use gpui::{
 };
 use gpui_cef::{DownloadAction, DownloadState, Zoom};
 use orbit_core::task_history::{
-    format_duration, format_relative_age, TaskHistoryStore, TaskRunRecord, TaskRunStatus,
+    format_duration, format_relative_age, TaskRunRecord, TaskRunStatus,
 };
 
 use super::{
@@ -33,7 +33,6 @@ const HUB_WIDTH: f32 = 344.;
 const ROW_HEIGHT: f32 = 36.;
 const HUB_RECENT_DOWNLOAD_LIMIT: usize = 10;
 const HUB_TASK_HISTORY_LIMIT: usize = 10;
-const TASK_HISTORY_FILENAME: &str = "task_history.json";
 const HUB_ACTIVITY_LIMIT: usize = 200;
 const HUB_ACTIVITY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(220);
@@ -212,10 +211,6 @@ fn is_safe_task_url(url: &str) -> bool {
         || trimmed
             .get(..8)
             .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
-}
-
-fn task_history_path() -> Option<std::path::PathBuf> {
-    crate::prefs::profile_dir().map(|dir| dir.join(TASK_HISTORY_FILENAME))
 }
 
 fn task_status_meta(status: &TaskRunStatus) -> (&'static str, u32) {
@@ -1165,13 +1160,9 @@ impl BrowserHub {
         let history_records: Vec<TaskRunRecord> = if snap.is_private {
             Vec::new()
         } else {
-            task_history_path()
-                .map(|path| {
-                    TaskHistoryStore::read_from(&path)
-                        .recent(HUB_TASK_HISTORY_LIMIT)
-                        .to_vec()
-                })
-                .unwrap_or_default()
+            crate::task_history::current()
+                .recent(HUB_TASK_HISTORY_LIMIT)
+                .to_vec()
         };
 
         let spaces_section = div()
@@ -2626,12 +2617,7 @@ impl BrowserWindow {
             }
             HubAction::ClearTaskHistory => {
                 if !self.is_private() {
-                    if let Some(path) = task_history_path() {
-                        let empty = TaskHistoryStore::default();
-                        if let Err(err) = TaskHistoryStore::write_to(&path, &empty) {
-                            log::warn!("failed to clear task history: {err}");
-                        }
-                    }
+                    crate::task_history::clear();
                 }
             }
             HubAction::ClearAgentActivity => {
