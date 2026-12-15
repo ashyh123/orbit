@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import shutil
 import subprocess
@@ -108,7 +109,7 @@ def _extract_floats(records: list[dict[str, Any]], key: str) -> list[float]:
     values: list[float] = []
     for rec in records:
         val = rec.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if type(val) in (int, float) and math.isfinite(val) and val >= 0:
             values.append(float(val))
     return values
 
@@ -123,11 +124,32 @@ def aggregate_perf_report(
     pump_stalls = events.get("pump_stall", [])
     native_applies = events.get("native_apply", [])
 
+    # An interrupted wake belongs to the interrupted group only.
+    interrupted, wakes, hot = [], [], []
+    zero_frames = invalid = 0
+    for switch in space_switches:
+        frames = switch.get("frame_count")
+        gap = switch.get("max_frame_gap_ms")
+        if switch.get("interrupted") is True:
+            interrupted.append(switch)
+        elif frames == 0:
+            zero_frames += 1
+        elif (
+            switch.get("interrupted") is not False
+            or type(switch.get("target_asleep")) is not bool
+            or type(frames) is not int or frames < 0
+            or type(gap) not in (float, int) or not math.isfinite(gap) or gap < 0
+        ):
+            invalid += 1
+        elif switch["target_asleep"]:
+            wakes.append(switch)
+        else:
+            hot.append(switch)
+
     metrics: dict[str, dict[str, Any]] = {}
-    for field in SPACE_SWITCH_FIELDS:
-        metrics[f"space_switch.{field}"] = _summarize_with_p99(
-            _extract_floats(space_switches, field)
-        )
+    for group, records in (("space_switch", hot), ("space_wake", wakes), ("space_interrupted", interrupted)):
+        for field in SPACE_SWITCH_FIELDS:
+            metrics[f"{group}.{field}"] = _summarize_with_p99(_extract_floats(records, field))
     for field in PUMP_STALL_FIELDS:
         metrics[f"pump_stall.{field}"] = _summarize_with_p99(
             _extract_floats(pump_stalls, field)
@@ -139,20 +161,18 @@ def aggregate_perf_report(
 
     counts = {
         "space_switch": len(space_switches),
-        "space_switch_zero_frames": sum(
-            1 for r in space_switches
-            if r.get("frame_count") == 0 and not r.get("interrupted")
-        ),
-        "space_switch_interrupted": sum(
-            1 for r in space_switches if r.get("interrupted") is True
-        ),
+        "space_switch_hot": len(hot),
+        "space_switch_wake": len(wakes),
+        "space_switch_zero_frames": zero_frames,
+        "space_switch_invalid": invalid,
+        "space_switch_interrupted": len(interrupted),
         "space_switch_target_asleep": sum(
             1 for r in space_switches if r.get("target_asleep") is True
         ),
         "space_switch_total_frames": sum(
             int(r.get("frame_count", 0))
             for r in space_switches
-            if isinstance(r.get("frame_count"), (int, float))
+            if type(r.get("frame_count")) is int and r["frame_count"] > 0
         ),
         "space_switch_hitch_16ms": sum(
             int(r.get("hitch_16ms", 0))
@@ -192,44 +212,51 @@ def check_thresholds(
     regression_pct: float = 20.0,
 ) -> tuple[bool, list[str], list[dict[str, Any]]]:
     """Evaluate absolute frame-gap thresholds and optional baseline regressions."""
-    passed = True
     failures: list[str] = []
     compare_rows: list[dict[str, Any]] = []
 
-    zero_frames = report.get("counts", {}).get("space_switch_zero_frames", 0)
+    counts = report.get("counts", {})
+    expected = report.get("config", {}).get("switches")
+    if expected is not None and counts.get("space_switch") != expected:
+        failures.append(f"Recorded {counts.get('space_switch', 0)} space switches, expected {expected}")
+    zero_frames = counts.get("space_switch_zero_frames", 0)
     if zero_frames:
-        passed = False
         failures.append(f"{zero_frames} completed space switches had zero frames")
+    invalid = counts.get("space_switch_invalid", 0)
+    if invalid:
+        failures.append(f"{invalid} space switches had invalid telemetry")
 
-    if max_p95_frame_gap_ms is not None:
-        gap_metric = report.get("metrics", {}).get("space_switch.max_frame_gap_ms", {})
-        runs = int(gap_metric.get("runs", 0))
-        p95 = float(gap_metric.get("p95_ms", 0.0))
-        if runs == 0:
-            passed = False
-            failures.append(
-                "space_switch.max_frame_gap_ms has 0 samples "
-                f"(max_p95_frame_gap_ms={max_p95_frame_gap_ms:.2f}ms)"
-            )
-        elif p95 > max_p95_frame_gap_ms:
-            passed = False
-            failures.append(
-                f"space_switch.max_frame_gap_ms p95 {p95:.2f}ms > "
-                f"threshold {max_p95_frame_gap_ms:.2f}ms"
-            )
+    gap_metric = report.get("metrics", {}).get("space_switch.max_frame_gap_ms", {})
+    if not gap_metric.get("runs"):
+        failures.append("space_switch.max_frame_gap_ms has 0 samples from completed hot switches")
+    elif max_p95_frame_gap_ms is not None and gap_metric["p95_ms"] > max_p95_frame_gap_ms:
+        failures.append(
+            f"space_switch.max_frame_gap_ms p95 {gap_metric['p95_ms']:.2f}ms > "
+            f"threshold {max_p95_frame_gap_ms:.2f}ms"
+        )
 
     if baseline is not None:
-        cmp_passed, compare_rows = compare_benchmarks(
-            baseline, report, regression_pct=regression_pct
-        )
-        if not cmp_passed:
-            passed = False
+        old_counts = baseline.get("counts", {})
+        if "space_switch_hot" not in old_counts and (
+            old_counts.get("space_switch_interrupted") or old_counts.get("space_switch_target_asleep")
+        ):
+            failures.append("Baseline mixes hot switches with wakes or interruptions. Record a new baseline.")
+            return False, failures, []
+        # Wake and interrupted samples are diagnostic only.
+        measured = {
+            k: v for k, v in report.get("metrics", {}).items()
+            if not k.startswith(("space_wake.", "space_interrupted."))
+        }
+        cmp_passed, compare_rows = compare_benchmarks(baseline, {"metrics": measured}, regression_pct)
+        if not any(r["metric"] == "space_switch.max_frame_gap_ms" for r in compare_rows):
+            failures.append("No comparable hot space_switch.max_frame_gap_ms in both reports")
+        elif not cmp_passed:
             regressed_names = [r["metric"] for r in compare_rows if r.get("regressed")]
             failures.append(
                 f"regression > {regression_pct:.1f}% on: {', '.join(regressed_names)}"
             )
 
-    return passed, failures, compare_rows
+    return not failures, failures, compare_rows
 
 
 def format_summary_table(report: dict[str, Any]) -> str:
@@ -254,9 +281,11 @@ def format_summary_table(report: dict[str, Any]) -> str:
     lines.append(
         "Events: "
         f"space_switch={counts.get('space_switch', 0)} "
-        f"(interrupted={counts.get('space_switch_interrupted', 0)}, "
+        f"(hot={counts.get('space_switch_hot', 0)}, "
+        f"wake={counts.get('space_switch_wake', 0)}, "
+        f"interrupted={counts.get('space_switch_interrupted', 0)}, "
         f"zero_frames={counts.get('space_switch_zero_frames', 0)}, "
-        f"asleep={counts.get('space_switch_target_asleep', 0)}, "
+        f"invalid={counts.get('space_switch_invalid', 0)}, "
         f"hitch_16ms={counts.get('space_switch_hitch_16ms', 0)}, "
         f"hitch_8ms={counts.get('space_switch_hitch_8ms', 0)}), "
         f"pump_stall={counts.get('pump_stall', 0)}, "
@@ -521,29 +550,37 @@ def _run_harness(args: argparse.Namespace) -> int:
             # Populate Space 0 (initial Space) and create remaining Spaces.
             for space_idx in range(args.spaces):
                 if space_idx > 0:
-                    known = set(smoke.space_ids(smoke.read_json(prefs_path)))
                     _send_orbit_page_message(
                         core, {"page": "dev", "action": "command", "name": "New Space"}
                     )
 
-                    def _answer_and_wait_space() -> str | None:
+                    def _answer_and_wait_space() -> int | None:
                         assert core is not None
                         _send_orbit_page_message(
                             core, {"page": "dev", "action": "space-answer"}
                         )
-                        new_ids = [
-                            sid
-                            for sid in smoke.space_ids(smoke.read_json(prefs_path))
-                            if sid not in known
-                        ]
-                        return new_ids[0] if new_ids else None
+                        # The first save may persist the initial Space and
+                        # the newly appended one together.
+                        ids = smoke.space_ids(smoke.read_json(prefs_path))
+                        return ids[space_idx] if len(ids) > space_idx else None
 
-                    poll_until(
+                    new_id = poll_until(
                         _answer_and_wait_space,
                         lambda sid: sid is not None,
                         timeout=15.0,
                         interval=0.25,
                         label=f"New Space {space_idx}",
+                    )
+                    # Preferences change before the animation ends. Otherwise the
+                    # first measured command can interrupt setup and count it as #1.
+                    poll_until(
+                        lambda: any(
+                            event.get("to_space") == new_id
+                            for event in _read_perf_events(perf_log_path)["space_switch"]
+                        ),
+                        bool,
+                        timeout=5.0,
+                        label=f"setup switch to Space {space_idx}",
                     )
 
                 for tab_idx in range(args.tabs_per_space):
@@ -645,6 +682,9 @@ def _run_harness(args: argparse.Namespace) -> int:
                 print(f"FAIL: {msg}", file=sys.stderr)
             return 1
         return 0
+    except TimeoutError as exc:
+        print(f"FAIL: {exc}. Keep the test window visible during measurement.", file=sys.stderr)
+        return 1
     finally:
         if xctrace_proc is not None:
             end_process_group(xctrace_proc, grace=3.0)

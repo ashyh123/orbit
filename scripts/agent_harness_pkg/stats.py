@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import random
 import statistics
+from collections.abc import Iterator
 from typing import Any
 
 
@@ -42,6 +43,32 @@ def summarize_samples(
     return out
 
 
+def _measured(metric: Any) -> bool:
+    # Older baselines only stored the median. A summary of zero samples
+    # also has a p50_ms field, but it isn't a measurement.
+    if not isinstance(metric, dict):
+        return False
+    median = metric.get("p50_ms")
+    return (
+        type(median) in (float, int) and math.isfinite(median) and median >= 0
+        and ("runs" not in metric or (type(metric["runs"]) is int and metric["runs"] > 0))
+        and ("samples_ms" not in metric or bool(metric["samples_ms"]))
+    )
+
+
+def _comparable_metrics(
+    baseline: dict[str, Any], current: dict[str, Any]
+) -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:
+    base_metrics = baseline.get("metrics", {})
+    for name, curr in current.get("metrics", {}).items():
+        base = base_metrics.get(name)
+        if _measured(base) and _measured(curr) and base["p50_ms"] > 0:
+            yield name, base, curr
+
+
+NO_COMPARISON = "No comparable metrics. Check the selected tests, sample counts and baseline."
+
+
 def compare_benchmarks(
     baseline: dict[str, Any],
     current: dict[str, Any],
@@ -49,26 +76,16 @@ def compare_benchmarks(
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Compare current benchmark metrics against baseline.
 
-    Returns `(passed, rows)` where `passed` is False if any shared metric's
-    `p50_ms` regressed by more than `regression_pct`%.
+    Returns `(passed, rows)`. An empty comparison or a median regression
+    above `regression_pct` fails the comparison.
     """
-    base_metrics = baseline.get("metrics", {})
-    curr_metrics = current.get("metrics", {})
     rows: list[dict[str, Any]] = []
     passed = True
 
-    for name, curr in curr_metrics.items():
-        if name not in base_metrics:
-            continue
-        base = base_metrics[name]
-        base_p50 = float(base.get("p50_ms", 0.0))
-        curr_p50 = float(curr.get("p50_ms", 0.0))
-        if base_p50 > 0:
-            delta_pct = ((curr_p50 - base_p50) / base_p50) * 100.0
-            speedup = base_p50 / curr_p50 if curr_p50 > 0 else float("inf")
-        else:
-            delta_pct = 0.0
-            speedup = 1.0
+    for name, base, curr in _comparable_metrics(baseline, current):
+        base_p50, curr_p50 = base["p50_ms"], curr["p50_ms"]
+        delta_pct = ((curr_p50 - base_p50) / base_p50) * 100.0
+        speedup = base_p50 / curr_p50 if curr_p50 > 0 else float("inf")
         regressed = delta_pct > regression_pct
         if regressed:
             passed = False
@@ -90,10 +107,12 @@ def compare_benchmarks(
                 "regressed": regressed,
             }
         )
-    return passed, rows
+    return bool(rows) and passed, rows
 
 
 def format_compare_table(rows: list[dict[str, Any]], regression_pct: float) -> str:
+    if not rows:
+        return NO_COMPARISON
     lines = [
         f"{'Metric':<24} {'Base P50':>10} {'Curr P50':>10} {'Speedup':>9} {'Bytes':>9} {'Status':>8}",
         "-" * 76,
@@ -214,17 +233,10 @@ def compare_distributions(
     and the sample sets differ with p < `alpha`; `improved` mirrors that. When
     a side lacks raw samples, only the threshold is applied (`p_value` None).
     """
-    base_metrics = baseline.get("metrics", {})
     rows: list[dict[str, Any]] = []
     passed = True
-    for name, curr in current.get("metrics", {}).items():
-        base = base_metrics.get(name)
-        if not base:
-            continue
-        base_p50 = float(base.get("p50_ms", 0.0))
-        curr_p50 = float(curr.get("p50_ms", 0.0))
-        if base_p50 <= 0:
-            continue
+    for name, base, curr in _comparable_metrics(baseline, current):
+        base_p50, curr_p50 = base["p50_ms"], curr["p50_ms"]
         delta_pct = (curr_p50 - base_p50) / base_p50 * 100.0
         a, b = base.get("samples_ms") or [], curr.get("samples_ms") or []
         p_value = mann_whitney_u(a, b) if (len(a) >= 3 and len(b) >= 3) else None
@@ -252,10 +264,12 @@ def compare_distributions(
                 "verdict": verdict,
             }
         )
-    return passed, rows
+    return bool(rows) and passed, rows
 
 
 def format_distribution_table(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return NO_COMPARISON
     lines = [
         f"{'Metric':<28} {'Base P50':>10} {'Curr P50':>10} {'Delta':>8} {'p':>8} {'Bytes':>8} {'Verdict':>10}",
         "-" * 88,

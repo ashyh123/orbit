@@ -2146,7 +2146,7 @@ def report(rows, out):
 
 
 def exit_status(rows):
-    return 1 if count(rows, FAILED) else 0
+    return 1 if count(rows, FAILED) or count(rows, SKIPPED) == len(rows) else 0
 
 
 # Running the app.
@@ -2424,11 +2424,14 @@ def selected_checks(only, skip):
     for name in only + skip:
         if name not in known:
             raise SystemExit(f"no check is called {name}; --list shows them")
-    return [
+    selected = [
         entry
         for entry in CHECKS
         if (not only or entry[0] in only) and entry[0] not in skip
     ]
+    if not selected:
+        raise SystemExit("no checks selected after --only/--skip; --list shows them")
+    return selected
 
 
 def run_all(ctx, checks, expected):
@@ -2531,6 +2534,8 @@ def main(argv=None):
             finally:
                 app.stop()
             status = exit_status(rows)
+            if count(rows, SKIPPED) == len(rows):
+                print("No checks ran. Review the skip reasons.", file=sys.stderr)
             # The log first: a CI log is read from its end.
             if status:
                 print(f"--- app.log\n{tail(out / 'app.log')}\n", flush=True)

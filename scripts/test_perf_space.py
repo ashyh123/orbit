@@ -130,14 +130,19 @@ class PerfSpaceParsingAndAggregationTests(unittest.TestCase):
 
         report = perf_space.aggregate_perf_report(events, config={"switches": 10})
         dur = report["metrics"]["space_switch.duration_ms"]
-        self.assertEqual(dur["runs"], 10)
-        self.assertEqual(dur["p50_ms"], 55.0)
-        self.assertEqual(dur["p95_ms"], 95.5)
-        self.assertEqual(dur["p99_ms"], 99.1)
-        self.assertEqual(dur["max_ms"], 100.0)
+        # Only switches 3 through 9 were completed against an awake Space.
+        self.assertEqual(dur["runs"], 7)
+        self.assertEqual(dur["p50_ms"], 60.0)
+        self.assertEqual(dur["p95_ms"], 87.0)
+        self.assertEqual(dur["p99_ms"], 89.4)
+        self.assertEqual(dur["max_ms"], 90.0)
+        self.assertEqual(report["metrics"]["space_wake.duration_ms"]["samples_ms"], [10, 20])
+        self.assertEqual(report["metrics"]["space_interrupted.duration_ms"]["samples_ms"], [100])
+        self.assertTrue(perf_space.check_thresholds(report, max_p95_frame_gap_ms=36)[0])
 
         counts = report["counts"]
         self.assertEqual(counts["space_switch"], 10)
+        self.assertEqual(counts["space_switch_hot"], 7)
         self.assertEqual(counts["space_switch_interrupted"], 1)
         self.assertEqual(counts["space_switch_target_asleep"], 2)
         self.assertEqual(counts["space_switch_hitch_16ms"], 2)
@@ -151,6 +156,7 @@ class PerfSpaceParsingAndAggregationTests(unittest.TestCase):
         table = perf_space.format_summary_table(report)
         self.assertIn("space_switch.duration_ms", table)
         self.assertIn("space_switch=10", table)
+        self.assertIn("hot=7", table)
 
     def test_split_setup_and_bench_lines(self) -> None:
         lines = [
@@ -191,6 +197,9 @@ class PerfSpaceParsingAndAggregationTests(unittest.TestCase):
                 {
                     "event": "space_switch",
                     "duration_ms": 14.0,
+                    "frame_count": 2,
+                    "interrupted": False,
+                    "target_asleep": False,
                     "sync_ms": 1.0,
                     "preview_ms": 2.0,
                     "activate_ms": 3.0,
@@ -218,6 +227,9 @@ class PerfSpaceThresholdAndCompareTests(unittest.TestCase):
                 {
                     "event": "space_switch",
                     "duration_ms": duration,
+                    "frame_count": 2,
+                    "interrupted": False,
+                    "target_asleep": False,
                     "sync_ms": 1.0,
                     "preview_ms": 2.0,
                     "activate_ms": 3.0,
@@ -249,6 +261,43 @@ class PerfSpaceThresholdAndCompareTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("0 samples", failures[0])
 
+    def test_no_valid_hot_samples_cannot_pass_even_without_a_budget(self) -> None:
+        completed = {"interrupted": False, "target_asleep": False, "frame_count": 2, "max_frame_gap_ms": 10.0}
+        for change in (
+            {"interrupted": True}, {"target_asleep": True}, {"frame_count": 0},
+            {"frame_count": None}, {"max_frame_gap_ms": float("nan")}, {"max_frame_gap_ms": None},
+        ):
+            with self.subTest(change=change):
+                report = perf_space.aggregate_perf_report({"space_switch": [{**completed, **change}]})
+                self.assertEqual(report["counts"]["space_switch_hot"], 0)
+                self.assertFalse(perf_space.check_thresholds(report)[0])
+
+    def test_interrupted_wake_does_not_count_as_a_completed_wake(self) -> None:
+        events = {"space_switch": [
+            {"interrupted": True, "target_asleep": True, "frame_count": 0, "max_frame_gap_ms": 200},
+            {"interrupted": False, "target_asleep": False, "frame_count": 4, "max_frame_gap_ms": 10},
+        ]}
+        report = perf_space.aggregate_perf_report(events)
+        self.assertTrue(perf_space.check_thresholds(report, max_p95_frame_gap_ms=15)[0])
+        self.assertEqual(report["counts"]["space_switch_interrupted"], 1)
+        self.assertEqual(report["counts"]["space_switch_wake"], 0)
+
+    def test_incomplete_sample_is_visible_among_good_switches(self) -> None:
+        event = {"interrupted": False, "target_asleep": False, "frame_count": 4, "max_frame_gap_ms": 10}
+        report = perf_space.aggregate_perf_report({"space_switch": [event, {**event, "frame_count": None}]})
+        self.assertEqual(report["counts"]["space_switch_hot"], 1)
+        self.assertEqual(report["counts"]["space_switch_invalid"], 1)
+        self.assertFalse(perf_space.check_thresholds(report)[0])
+
+    def test_unexpected_setup_or_missing_switch_cannot_pass(self) -> None:
+        event = {"interrupted": False, "target_asleep": False, "frame_count": 4, "max_frame_gap_ms": 10}
+        for received in (1, 3):
+            with self.subTest(received=received):
+                report = perf_space.aggregate_perf_report({"space_switch": [event] * received}, {"switches": 2})
+                ok, failures, _ = perf_space.check_thresholds(report)
+                self.assertFalse(ok)
+                self.assertIn("expected 2", failures[0])
+
     def test_baseline_regression_comparison(self) -> None:
         baseline = self._make_report(duration=20.0, gap=10.0)
         within_budget = self._make_report(duration=22.0, gap=11.0)
@@ -268,9 +317,33 @@ class PerfSpaceThresholdAndCompareTests(unittest.TestCase):
         self.assertTrue(any("space_switch.duration_ms" in f for f in failures))
         self.assertTrue(any(r["regressed"] for r in rows))
 
+    def test_baseline_must_share_a_hot_frame_gap_measurement(self) -> None:
+        report = self._make_report(duration=20, gap=10)
+        for baseline in (
+            {"metrics": {}},
+            {"metrics": {"space_switch.duration_ms": {"p50_ms": 20}}},
+            {"metrics": report["metrics"], "counts": {"space_switch_target_asleep": 2}},
+        ):
+            with self.subTest(baseline=baseline):
+                ok, failures, _ = perf_space.check_thresholds(report, baseline=baseline)
+                self.assertFalse(ok)
+                self.assertIn("hot", failures[0])
+
+    def test_wake_delay_does_not_fail_hot_comparison(self) -> None:
+        def with_wake(gap):
+            return perf_space.aggregate_perf_report({"space_switch": [
+                {"interrupted": False, "target_asleep": False, "frame_count": 3, "max_frame_gap_ms": 10},
+                {"interrupted": False, "target_asleep": True, "frame_count": 3, "max_frame_gap_ms": gap},
+            ]})
+
+        ok, failures, rows = perf_space.check_thresholds(with_wake(500), baseline=with_wake(50))
+        self.assertTrue(ok, failures)
+        self.assertEqual([r["metric"] for r in rows], ["space_switch.max_frame_gap_ms"])
+
     def test_compare_compatible_with_baseline_lacking_setup_counts(self) -> None:
         old_baseline = self._make_report(duration=20.0, gap=10.0)
         self.assertNotIn("setup_counts", old_baseline)
+        del old_baseline["counts"]["space_switch_hot"]
 
         current = perf_space.aggregate_perf_report(
             {
@@ -278,6 +351,9 @@ class PerfSpaceThresholdAndCompareTests(unittest.TestCase):
                     {
                         "event": "space_switch",
                         "duration_ms": 21.0,
+                        "frame_count": 2,
+                        "interrupted": False,
+                        "target_asleep": False,
                         "sync_ms": 1.0,
                         "preview_ms": 2.0,
                         "activate_ms": 3.0,
