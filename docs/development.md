@@ -227,8 +227,10 @@ just verify --sleep                   # also test tab and Space sleep, about 10 
 
 Use `--list` for the current check IDs. Smoke takes comma-separated IDs.
 Verify takes one ID per flag. The same convention applies to `--skip`.
-Check that the report lists every requested check as run. An unknown
-`verify --only` name can select zero tests and still exit successfully.
+Both suites reject unknown IDs and filters that select no checks before
+launching the browser. If every selected check skips at runtime, the
+command fails and the report lists the skip reasons. Check the report
+for individual skips even when the command succeeds.
 
 ```sh
 just smoke --list

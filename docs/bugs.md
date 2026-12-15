@@ -78,6 +78,7 @@
 | [BUG-069](#bug-069) | 已修复 | [P1] 选择后被网页临时禁用的列表会在休眠后丢失选择 | `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js` | 2026-12-15 |
 | [BUG-070](#bug-070) | 已修复 | [P2] 输入到一半的数字和日期被当成空字段，休眠后内容消失 | `crates/orbit-browser-core/src/idle.rs` | 2026-12-15 |
 | [BUG-071](#bug-071) | 已修复 | [P2] 未编辑的日期时间和邮箱控件会阻止标签休眠 | `crates/orbit-browser-core/src/idle.rs` | 2026-12-15 |
+| [BUG-072](#bug-072) | 已修复 | [P1] 验证空跑、无可比指标或没有有效热切换时仍可能通过 | `scripts/agent_harness_pkg/`、`scripts/{smoke_test,perf_space}.py` | 2026-12-15 |
 
 ---
 
@@ -891,3 +892,14 @@
 - **修复** 用脱离文档的原生输入控件还原规范化初值，再与当前值比较。保留文件和多行文本的独立判断。
 - **验证** `tab-sleep-policy` 和隔离开发包复验。覆盖日期时间、邮箱、网址、换行、真实改值与还原，并复验 BUG-065 的滑块和颜色选择器。
 - **提交** `cf41648`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
+
+---
+
+<a id="bug-072"></a>
+## BUG-072　验证空跑、无可比指标或没有有效热切换时仍可能通过
+
+- **状态** `已修复` · P1 · 2026-12-15 · `scripts/agent_harness_pkg/{verify,bench,stats}.py`、`scripts/{smoke_test,perf_space}.py`
+- **根因** 只检查是否存在失败项，遗漏了零执行和零比较。报告与基线同路径时，写入会覆盖待比较的数据。新建 Space 后，偏好设置先于动画完成写入，首条测量可能收到准备阶段的中断事件。
+- **修复** 启动前校验筛选条件，运行后检查有效样本与可比指标。读完基线再写新报告。等目标 Space 的切换事件完成，再分组统计热切换、唤醒和中断。
+- **验证** [命令与比较测试](../scripts/test_harness_results.py)和[切换统计测试](../scripts/test_perf_space.py)。真机用不同指标集交叉比较，两种命令均返回 1。同路径复验也返回 1。全部中断的 24 条记录判失败，另一次运行单列准备阶段 1 次和有效热切换 24 次。
+- **提交** `fd11981`。

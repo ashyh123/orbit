@@ -114,8 +114,13 @@ just verify --out target/verify.json          # default Agent, Space and OSR che
 just verify --compare target/verify.json      # compare a later run (default --regression-pct 20)
 ```
 
-Check which tests ran and which metrics appear in both reports.
-An empty comparison can still exit successfully.
+Both `verify --compare` and `bench-agent --compare` require at least one
+shared timing metric with a positive baseline median. They exclude empty
+samples and missing, negative or nonfinite medians. Older reports with
+only a median still work. Check the table for which metrics overlapped.
+When `--out` and `--compare` name the same file, the previous report is
+read first and then replaced, even on a regression. Use separate files
+to keep both reports.
 The leak probe allows up to 150 MB of RSS growth by default
 (`--max-rss-growth-mb`).
 
@@ -144,6 +149,11 @@ just bench-agent --only flow --no-load                 # one tier
   connection and Space, looping snapshot -> type -> click for
   `--load-seconds`. Throughput, scaling efficiency (throughput at N / (N x at 1)),
   latency per loop and errors at each N.
+
+The benchmark rejects empty selections and nonpositive sample counts.
+A load-only run needs a positive duration and at least one worker. Each
+load level must complete a measured unit. Load throughput is separate
+from scenario timings, so a load-only run has no medians for `--compare`.
 
 Method: each scenario runs in `--rounds` blocks (default 3 x `--runs` 10 after
 `--warmup` 2), in a fresh tab, in a shuffled order each round (`--seed`).
@@ -706,6 +716,19 @@ Useful flags forwarded by `just perf-space`: `--bundle <path>`, `--spaces <n>`,
 `--compare <baseline.json>`, `--regression-pct <pct>`,
 `--max-p95-frame-gap-ms <ms>`, `--xctrace`, `--keep-scratch`, and
 `--startup-timeout <sec>`.
+
+Keep the test window visible. Setup waits for each new Space to finish
+switching before measurement. The event total must match `--switches`.
+Use `counts.space_switch_hot` for the number of completed switches to an
+awake Space. Only these samples enter `space_switch.*` and the P95 gap
+check. A run fails if it has no hot samples, a completed switch with
+zero frames, or incomplete frame or switch-state data.
+
+`space_wake.*` and `space_interrupted.*` are reported separately. An
+interrupted wake counts as an interruption. Neither group contributes
+to the switch comparison. Both reports need comparable hot
+`space_switch.max_frame_gap_ms` measurements. Record a fresh baseline
+if an older one pooled wakes or interruptions with hot switches.
 
 ### Recorded milestones
 
