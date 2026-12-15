@@ -140,6 +140,16 @@ impl Default for ActivityClock {
     }
 }
 
+// CEF may agree without a dialog, even though a different tab keeps the
+// window open. A repeat close of that document can skip beforeunload.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CloseConsent {
+    #[default]
+    Unasked,
+    Agreed,
+    EditedAfterAgreement,
+}
+
 /// Shared state for one webview.
 #[derive(Default)]
 pub(crate) struct Shared {
@@ -208,6 +218,7 @@ pub(crate) struct Shared {
     /// The webview is letting go of the browser, so `do_close` should finish
     /// it off rather than ask the application.
     closing: Cell<bool>,
+    close_consent: Cell<CloseConsent>,
     /// What a popup of this browser's takes after it: the same right-click
     /// menu and keyboard shortcuts.
     popup_template: RefCell<Option<super::PopupTemplate>>,
@@ -695,6 +706,24 @@ impl Shared {
         self.dirty.set(true);
         self.note_activity();
         super::pump::schedule(0.);
+    }
+
+    pub(crate) fn note_close_agreement(&self) {
+        self.close_consent.set(CloseConsent::Agreed);
+    }
+
+    pub(crate) fn note_document_edit(&self) {
+        if self.close_consent.get() == CloseConsent::Agreed {
+            self.close_consent.set(CloseConsent::EditedAfterAgreement);
+        }
+    }
+
+    pub(crate) fn needs_close_confirmation(&self) -> bool {
+        self.close_consent.get() == CloseConsent::EditedAfterAgreement
+    }
+
+    pub(crate) fn reset_close_consent(&self) {
+        self.close_consent.set(CloseConsent::Unasked);
     }
 
     pub(crate) fn set_closing(&self) {
@@ -1684,6 +1713,22 @@ mod tests {
         // CEF reports the cursor on every move; repeats must not force repaints.
         shared.set_cursor(CursorStyle::PointingHand);
         assert!(!shared.take_dirty());
+    }
+
+    #[test]
+    fn edits_only_invalidate_a_close_acknowledged_in_this_document() {
+        let shared = Shared::new("about:blank".into());
+        shared.note_document_edit();
+        assert!(!shared.needs_close_confirmation());
+        shared.note_close_agreement();
+        assert!(!shared.needs_close_confirmation());
+        shared.note_document_edit();
+        assert!(shared.needs_close_confirmation());
+        shared.note_document_edit();
+        assert!(shared.needs_close_confirmation());
+        shared.reset_close_consent();
+        shared.note_document_edit();
+        assert!(!shared.needs_close_confirmation());
     }
 
     #[test]

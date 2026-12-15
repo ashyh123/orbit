@@ -194,6 +194,9 @@ impl BrowserWindow {
                 // A page can invalidate its own leave check, never approve one.
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.edit_epoch = tab.edit_epoch.wrapping_add(1);
+                    if let Some(page) = &tab.webview {
+                        page.read(cx).note_document_edit();
+                    }
                 }
             }
             WebviewEvent::Message(message) => {

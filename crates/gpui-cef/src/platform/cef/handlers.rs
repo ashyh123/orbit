@@ -748,6 +748,7 @@ wrap_load_handler! {
             let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else {
                 return;
             };
+            self.state.shared.reset_close_consent();
             self.state.page.cancel_sign_ins();
             // A new page's first document is in. A web page says when it has
             // painted, and is waited for that long at most; any other has no
@@ -1172,6 +1173,7 @@ wrap_life_span_handler! {
         /// the hierarchy.
         fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
             if !self.shared.is_closing() {
+                self.shared.note_close_agreement();
                 self.shared.push_event(crate::WebviewEvent::CloseRequested);
                 return 1;
             }
