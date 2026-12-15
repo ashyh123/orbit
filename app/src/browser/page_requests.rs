@@ -127,6 +127,20 @@ pub(super) fn is_leave_prompt(request: &PageRequest) -> bool {
     )
 }
 
+// Committing CEF's close on one page can suppress its next beforeunload
+// even when another page cancels the batch. Only the batch owns this vote.
+fn accept_for_batch(asked: bool, request: &PageRequest, answer: &PageAnswer) -> bool {
+    asked
+        && matches!(answer, PageAnswer::Accept { .. })
+        && matches!(
+            request,
+            PageRequest::Dialog {
+                kind: DialogKind::BeforeUnload { is_reload: false },
+                ..
+            }
+        )
+}
+
 /// Whether a request is worth moving the keyboard for. Not a certificate or a
 /// frozen page: those can wait, and typing should not land on their buttons.
 /// Nor a sign-in for something embedded in the page, or an ad could catch
@@ -364,15 +378,21 @@ impl BrowserWindow {
             return;
         };
         let page = page.read(cx);
-        let stayed = answer == PageAnswer::Cancel
-            && page
-                .page_requests()
-                .iter()
-                .any(|asked| asked.id() == request && is_leave_prompt(asked));
-        page.answer_page_request(request, answer);
-        if stayed {
-            self.page_ui.requests.closing.remove(&tab);
-            self.page_stayed(tab, cx);
+        let Some(pending) = page.page_requests().into_iter().find(|r| r.id() == request) else {
+            return;
+        };
+        if accept_for_batch(self.is_asked_to_leave(tab), &pending, &answer) {
+            // Release the modal dialog but keep CEF's document alive. The
+            // caller drops it only after the whole operation succeeds.
+            page.answer_page_request(request, PageAnswer::Cancel);
+            self.page_agreed_to_leave(tab, cx);
+        } else {
+            let stayed = answer == PageAnswer::Cancel && is_leave_prompt(&pending);
+            page.answer_page_request(request, answer);
+            if stayed {
+                self.page_ui.requests.closing.remove(&tab);
+                self.page_stayed(tab, cx);
+            }
         }
         cx.notify();
     }
@@ -889,6 +909,30 @@ mod tests {
         };
         assert!(is_leave_prompt(&leaving));
         assert!(!is_leave_prompt(&PageRequest::Unresponsive { id: 1 }));
+    }
+
+    #[test]
+    fn batch_acceptance_keeps_the_document_open_until_all_pages_agree() {
+        let request = |kind| PageRequest::Dialog {
+            id: 1,
+            kind,
+            origin: String::new(),
+            message: String::new(),
+        };
+        let close = request(DialogKind::BeforeUnload { is_reload: false });
+        let reload = request(DialogKind::BeforeUnload { is_reload: true });
+        let accept = PageAnswer::Accept {
+            text: String::new(),
+        };
+        assert!(accept_for_batch(true, &close, &accept));
+        assert!(!accept_for_batch(false, &close, &accept));
+        assert!(!accept_for_batch(true, &close, &PageAnswer::Cancel));
+        assert!(!accept_for_batch(true, &reload, &accept));
+        assert!(!accept_for_batch(
+            true,
+            &request(DialogKind::Confirm),
+            &accept
+        ));
     }
 
     #[test]

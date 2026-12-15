@@ -1625,9 +1625,16 @@ impl Webview {
     /// [`crate::WebviewEvent::CloseRequested`] once it is ready to go; drop
     /// the webview then.
     pub fn close_gracefully(&self) {
-        if let Some(host) = self.host() {
+        if self.shared.needs_close_confirmation() {
+            self.confirm_close_after_edit();
+        } else if let Some(host) = self.host() {
             host.close_browser(0);
         }
+    }
+
+    /// Invalidates a previous close that CEF acknowledged for this document.
+    pub fn note_document_edit(&self) {
+        self.shared.note_document_edit();
     }
 
     /// Ask for fresh consent to discard edits made during a pending close.

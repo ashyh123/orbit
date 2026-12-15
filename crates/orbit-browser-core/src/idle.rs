@@ -31,15 +31,18 @@ pub const ANSWER_PREFIX: &str = "orbit-idle:";
 /// through every frame it can reach: a cross-origin one throws on `document`.
 pub const HAS_WORK_IN_IT: &str = r#"(() => {
   const playing = m => !m.paused && !m.ended && !m.muted && m.volume > 0;
+  const hasDraft = el => !el.dispatchEvent(new Event('orbit-check-draft', { cancelable: true }));
   const typed = f => {
     if (f.type === 'hidden') return false;
     if (f.type === 'checkbox' || f.type === 'radio') return f.checked !== f.defaultChecked;
+    // Incomplete dates and numbers can display text while value is empty.
+    if (f.validity?.badInput || hasDraft(f)) return true;
     if (f.value === f.defaultValue) return false;
-    if (f.type !== 'range' && f.type !== 'color') return true;
-    // defaultValue reflects the raw attribute. Let Chromium compute the initial
-    // value (including midpoint, clamping, step rounding and color parsing).
+    if (f.type === 'textarea' || f.type === 'file') return true;
+    // defaultValue is the raw attribute. Recreate a pristine input so Chromium
+    // applies the type's own whitespace, date/time, range and color rules.
     const initial = f.ownerDocument.createElement('input');
-    for (const name of ['min', 'max', 'step', 'value', 'colorspace', 'alpha']) {
+    for (const name of ['min', 'max', 'step', 'multiple', 'colorspace', 'alpha', 'value']) {
       if (f.hasAttribute(name)) initial.setAttribute(name, f.getAttribute(name));
     }
     initial.type = f.type;
@@ -52,7 +55,7 @@ pub const HAS_WORK_IN_IT: &str = r#"(() => {
     return Boolean(el && el.isContentEditable);
   };
   const selectChanged = s => {
-    if (s.disabled) return false;
+    if (s.disabled && !hasDraft(s)) return false;
     const opts = [...s.options];
     if (s.multiple) return opts.some(o => o.selected !== o.defaultSelected);
     let def = -1;
@@ -72,8 +75,7 @@ pub const HAS_WORK_IN_IT: &str = r#"(() => {
       || Boolean(root.pictureInPictureElement)
       || [...root.querySelectorAll('textarea, input')].some(typed)
       || [...root.querySelectorAll('select')].some(selectChanged)
-      || [...root.querySelectorAll('[contenteditable]')].some(el =>
-        !el.dispatchEvent(new Event('orbit-check-draft', { cancelable: true })))) return true;
+      || [...root.querySelectorAll('[contenteditable]')].some(hasDraft)) return true;
     if (shadowDepth >= 8) return false;
     for (const el of root.querySelectorAll('*')) {
       if (el.shadowRoot && rootBusy(el.shadowRoot, shadowDepth + 1)) return true;
@@ -973,10 +975,10 @@ function evalWithDoc(doc) {{
   return ({expr});
 }}
 const cleanField = (type = 'text', value = 'a', defaultValue = 'a') => ({{
-  type, value, defaultValue, checked: false, defaultChecked: false,
+  type, value, defaultValue, checked: false, defaultChecked: false, dispatchEvent: () => true,
 }});
 const dirtyField = (type = 'textarea', value = 'draft', defaultValue = '') => ({{
-  type, value, defaultValue, checked: false, defaultChecked: false,
+  type, value, defaultValue, checked: false, defaultChecked: false, dispatchEvent: () => true,
 }});
 const dirtyCheck = (type = 'checkbox') => ({{
   type, value: 'on', defaultValue: 'on', checked: true, defaultChecked: false,
@@ -1001,6 +1003,13 @@ assert.equal(evalWithDoc(makeRoot({{
   all: [{{ shadowRoot: makeRoot({{ fields: [dirtyRadio()] }}) }}],
 }})), true);
 assert.equal(evalWithDoc(makeRoot({{ fields: [dirtyField()] }})), true);
+// An incomplete native input can display text while value is still empty.
+for (const type of ['number', 'date']) {{
+  for (const badInput of [false, true]) {{
+    const field = {{ ...cleanField(type, '', ''), validity: {{ badInput }} }};
+    assert.equal(evalWithDoc(makeRoot({{ fields: [field] }})), badInput);
+  }}
+}}
 "#,
             expr = HAS_WORK_IN_IT
         );
@@ -1051,8 +1060,18 @@ const opt = (selected, defaultSelected = false, disabled = false, parentElement 
 const disabledGroup = {{ tagName: 'OPTGROUP', disabled: true }};
 const enabledGroup = {{ tagName: 'OPTGROUP', disabled: false }};
 const makeSelect = (options, selectedIndex, {{ multiple = false, disabled = false, size = 0 }} = {{}}) => ({{
-  options, selectedIndex, multiple, disabled, size,
+  options, selectedIndex, multiple, disabled, size, dispatchEvent: () => true,
 }});
+
+// Disabled controls with a trusted edit still need the normal default comparison.
+for (const multiple of [true, false]) {{
+  const s = makeSelect([opt(false, true), opt(true)], 1, {{ multiple, disabled: true }});
+  s.dispatchEvent = () => false;
+  assert.equal(evalWithDoc(makeRoot({{ selects: [s] }})), true);
+  s.options = [opt(true, true), opt(false)];
+  s.selectedIndex = 0;
+  assert.equal(evalWithDoc(makeRoot({{ selects: [s] }})), false);
+}}
 
 // List boxes have no implicit selection, unlike a single-row dropdown.
 for (const [size, index, dirty] of [[3, -1, false], [3, 0, true], [3, 1, true], [1, 0, false]]) {{

@@ -128,6 +128,10 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 <select id="list" size="3"><option>One</option><option>Two</option></select>
                 <input id="slider" type="range" min="10" max="80" step="4">
                 <input id="color" type="color">
+                <input id="meeting" type="datetime-local" value="2026-12-15T11:30:00">
+                <input id="contact" type="email" value=" user@demo.test ">
+                <input id="quantity" type="number">
+                <textarea id="mirrored" oninput="this.defaultValue = this.value"></textarea>
                 <div id="rich" contenteditable="true">draft</div>
                 <div id="shadow-host"></div>
                 <script>

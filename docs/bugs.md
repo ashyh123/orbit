@@ -73,6 +73,11 @@
 | [BUG-063](#bug-063) | 已修复 | [P1] 多行单选列表选第一项后休眠，唤醒时选择丢失 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-14 |
 | [BUG-064](#bug-064) | 已修复 | [P1] 富文本编辑器失焦后，内存警告可让标签休眠并丢失草稿 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js` | 2026-12-14 |
 | [BUG-065](#bug-065) | 已修复 | [P2] 未操作的滑块和颜色选择器会阻止标签在内存警告时休眠 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-14 |
+| [BUG-067](#bug-067) | 已修复 | [P1] 取消整次退出后，已同意离开的标签再次编辑，下一次关闭会直接丢失草稿 | `app/src/browser/{page_requests,page_events}.rs`、`crates/gpui-cef/src/platform/cef/{handlers,mod,shared}.rs` | 2026-12-15 |
+| [BUG-068](#bug-068) | 已修复 | [P1] 文本框每次输入都同步默认值时，休眠会丢失尚未保存的文字 | `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js` | 2026-12-15 |
+| [BUG-069](#bug-069) | 已修复 | [P1] 选择后被网页临时禁用的列表会在休眠后丢失选择 | `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js` | 2026-12-15 |
+| [BUG-070](#bug-070) | 已修复 | [P2] 输入到一半的数字和日期被当成空字段，休眠后内容消失 | `crates/orbit-browser-core/src/idle.rs` | 2026-12-15 |
+| [BUG-071](#bug-071) | 已修复 | [P2] 未编辑的日期时间和邮箱控件会阻止标签休眠 | `crates/orbit-browser-core/src/idle.rs` | 2026-12-15 |
 
 ---
 
@@ -831,3 +836,58 @@
 - **修复** 用未挂载的原生输入控件还原初始属性和类型，让浏览器计算初值，覆盖上下限、步长与颜色值。
 - **验证** `tab-sleep-policy` 覆盖未修改、修改和重置。普通内存警告模拟中，未操作的滑块和颜色页都能正常卸载。
 - **提交** `d6826f8`。完整复现和对照记录见 `git show 8d9f1dc:docs/bugs.md`。
+
+---
+
+<a id="bug-067"></a>
+## BUG-067　取消整次退出后，已同意离开的标签再次编辑，下一次关闭会直接丢失草稿
+
+- **状态** `已修复` · P1 · 2026-12-15 · `app/src/browser/{page_requests,page_events}.rs`、`crates/gpui-cef/src/platform/cef/{handlers,mod,shared}.rs`
+- **根因** 整次退出或批量关闭被取消后，CEF 仍可能沿用先前的关闭同意，跳过下一次 `beforeunload`。页面未弹窗、自动同意时也会发生。
+- **修复** 批量操作单独记录用户的同意，并取消该页在 CEF 中的预关闭。若 CEF 已自动同意，后续编辑使旧答复失效。再次关闭时由浏览器补问，新主文档提交后清除状态。
+- **验证** 回归覆盖离开后取消、自动同意后编辑、反复取消、全员同意、切换文档与 BUG-062。单测见 `batch_acceptance_keeps_the_document_open_until_all_pages_agree`、`edits_only_invalidate_a_close_acknowledged_in_this_document`。
+- **提交** `3c2652b`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
+
+---
+
+<a id="bug-068"></a>
+## BUG-068　文本框每次输入都同步默认值时，休眠会丢失尚未保存的文字
+
+- **状态** `已修复` · P1 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js`
+- **根因** 输入处理程序同步更新 `defaultValue` 后，当前值与默认值相等，未保存草稿被当成未修改内容。
+- **修复** 渲染器按控件保留真实编辑前的文本，检查时比较原值。内容还原、表单重置或控件移除后可解除保护。文本留在当前文档中。
+- **验证** `tab-sleep-policy` 和隔离开发包复验。覆盖同步默认值的文本框与多行文本框、普通输入、删除文字、重置和移除控件。
+- **提交** `cf41648`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
+
+---
+
+<a id="bug-069"></a>
+## BUG-069　选择后被网页临时禁用的列表会在休眠后丢失选择
+
+- **状态** `已修复` · P1 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js`
+- **根因** 网页在选择后禁用列表，旧逻辑跳过了该控件的选择比较。
+- **修复** 对收到过真实输入的列表继续比较当前选择和默认项，未编辑过的禁用列表仍可休眠。
+- **验证** `tab-sleep-policy` 和隔离开发包复验。覆盖选择后禁用的单选、多选、恢复默认项及初始禁用的列表。
+- **提交** `cf41648`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
+
+---
+
+<a id="bug-070"></a>
+## BUG-070　输入到一半的数字和日期被当成空字段，休眠后内容消失
+
+- **状态** `已修复` · P2 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`
+- **根因** 数字或日期未填完时，控件仍显示输入字符，但其 `value` 已是空字符串。
+- **修复** 先检查原生 `validity.badInput`，再比较默认值。保留未完成的输入，真正空白的字段可正常休眠。
+- **验证** `tab-sleep-policy` 和隔离开发包复验。覆盖 `123e`、完整数字、只填部分年份、未输入和清空。
+- **提交** `cf41648`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
+
+---
+
+<a id="bug-071"></a>
+## BUG-071　未编辑的日期时间和邮箱控件会阻止标签休眠
+
+- **状态** `已修复` · P2 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`
+- **根因** 日期时间省略零秒、邮箱去除首尾空白后，实际值与原始 HTML 属性的字符串不同。
+- **修复** 用脱离文档的原生输入控件还原规范化初值，再与当前值比较。保留文件和多行文本的独立判断。
+- **验证** `tab-sleep-policy` 和隔离开发包复验。覆盖日期时间、邮箱、网址、换行、真实改值与还原，并复验 BUG-065 的滑块和颜色选择器。
+- **提交** `cf41648`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
