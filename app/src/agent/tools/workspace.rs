@@ -1124,7 +1124,7 @@ pub(super) fn parse_wait_for_control_config(params: &Value) -> WaitForControlCon
     } else if has_timeout {
         None
     } else {
-        Some(10)
+        Some(20)
     };
     let poll_interval_ms = params
         .get("poll_interval_ms")

@@ -908,7 +908,7 @@ define_tools! {
         title: "Wait for control",
         description: "Wait for the user to click Resume Agent (polls up to max_checks unless timeout_ms is set). Take a fresh snapshot when control returns; exhausting checks or timeout leaves the user in control.",
         input: || object(json!({
-            "max_checks": int_prop!(1, 300, 10, "Maximum status checks before returning resumed:false when timeout_ms is omitted."),
+            "max_checks": int_prop!(1, 300, 20, "Maximum status checks before returning resumed:false when timeout_ms is omitted."),
             "poll_interval_ms": int_prop!(100, 10000, 1000, "Milliseconds between status checks."),
             "timeout_ms": int_prop!(1000, 600000, 300000),
         }), &[]),
@@ -1434,7 +1434,7 @@ mod tests {
         assert_eq!(wfc_schema["required"], json!([]));
         assert_eq!(wfc_schema["properties"]["max_checks"]["minimum"], 1);
         assert_eq!(wfc_schema["properties"]["max_checks"]["maximum"], 300);
-        assert_eq!(wfc_schema["properties"]["max_checks"]["default"], 10);
+        assert_eq!(wfc_schema["properties"]["max_checks"]["default"], 20);
         assert_eq!(wfc_schema["properties"]["poll_interval_ms"]["minimum"], 100);
         assert_eq!(
             wfc_schema["properties"]["poll_interval_ms"]["maximum"],

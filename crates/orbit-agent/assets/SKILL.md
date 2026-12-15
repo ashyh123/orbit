@@ -56,7 +56,7 @@ Inspect `r.not_filled`, `r.errors`, and `r.dialog` even when `r.ok` or `r.submit
 
 When login, 2FA, CAPTCHA, a permission prompt, or payment blocks progress, call `await orbit.handOff(reason)` (or MCP `hand_off`). A sign-in link alone is insufficient. Never request passwords or bypass these steps.
 
-Tell the user to open the Space, complete the step, click **Resume Agent** (**交回 Agent**), then reply. End the turn and leave the Space open. If waiting in place, check `(await orbit.waitForControl({ max_checks: 10, poll_interval_ms: 1000 })).resumed` (defaults: `10` checks / `1000` ms, or pass `timeout_ms` to override); on check-limit exhaustion, timeout, or `paused`, leave control with the user without retrying; once resumed, re-snapshot; on `stopped`, stop work on that Space.
+Tell the user to open the Space, complete the step, click **Resume Agent** (**交回 Agent**), then reply. End the turn and leave the Space open. If waiting in place, check `(await orbit.waitForControl({ max_checks: 20, poll_interval_ms: 1000 })).resumed` (defaults: `20` checks / `1000` ms, or pass `timeout_ms` to override); on check-limit exhaustion, timeout, or `paused`, leave control with the user without retrying; once resumed, re-snapshot; on `stopped`, stop work on that Space.
 
 ## Reference
 

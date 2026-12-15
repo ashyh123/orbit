@@ -468,7 +468,7 @@ fn phase1_and_phase2_param_validation_and_clamping() {
 #[test]
 fn wait_for_control_config_defaults_and_clamping() {
     let default = parse_wait_for_control_config(&json!({}));
-    assert_eq!(default.max_checks, Some(10));
+    assert_eq!(default.max_checks, Some(20));
     assert_eq!(default.poll_interval, Duration::from_secs(1));
     assert_eq!(default.timeout, Duration::from_millis(300_000));
 
