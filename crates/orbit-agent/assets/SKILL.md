@@ -27,7 +27,7 @@ Dispose temporary work with `await orbit.release()`. To deliver drafts, comparis
 
 ## Inspect and act
 
-Batch known steps in one script; when the next step depends on the page, return enough evidence to decide. Use `await p.read()` for text, `await p.snapshot()` for controls, and `await p.click(target)` by ref, text, role, or CSS; refresh refs after navigation or `stale_ref`. Scripts run in QuickJS, with DOM code inside `p.eval()`. This lookup leaves no temporary tabs:
+Batch known steps in one script; when the next step depends on the page, return enough evidence to decide. Use `await p.read()` for text, `await p.snapshot()` (defaults to `scope: "viewport"`; pass `scope: "full"` only for off-screen controls) for controls, and `await p.click(target)` by ref, text, role, or CSS; refresh refs after navigation or `stale_ref`. Scripts run in QuickJS, with DOM code inside `p.eval()`. This lookup leaves no temporary tabs:
 
 ```js
 const p = await orbit.open('https://example.com');
@@ -56,7 +56,7 @@ Inspect `r.not_filled`, `r.errors`, and `r.dialog` even when `r.ok` or `r.submit
 
 When login, 2FA, CAPTCHA, a permission prompt, or payment blocks progress, call `await orbit.handOff(reason)` (or MCP `hand_off`). A sign-in link alone is insufficient. Never request passwords or bypass these steps.
 
-Tell the user to open the Space, complete the step, click **Resume Agent** (**交回 Agent**), then reply. End the turn and leave the Space open. If waiting in place, check `(await orbit.waitForControl(30000)).resumed`; on timeout or `paused`, leave control with the user; once resumed, re-snapshot; on `stopped`, stop work on that Space.
+Tell the user to open the Space, complete the step, click **Resume Agent** (**交回 Agent**), then reply. End the turn and leave the Space open. If waiting in place, check `(await orbit.waitForControl({ max_checks: 10, poll_interval_ms: 1000 })).resumed` (defaults: `10` checks / `1000` ms, or pass `timeout_ms` to override); on check-limit exhaustion, timeout, or `paused`, leave control with the user without retrying; once resumed, re-snapshot; on `stopped`, stop work on that Space.
 
 ## Reference
 

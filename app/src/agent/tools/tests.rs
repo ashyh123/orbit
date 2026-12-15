@@ -47,8 +47,8 @@ use super::tabs::{
 use super::wait::parse_wait_params;
 use super::workspace::{
     format_release_text, parse_hand_off_reason, parse_release_keep, parse_release_name,
-    parse_release_present, parse_take_over_params, parse_wait_for_control_timeout,
-    resolve_switch_space_target,
+    parse_release_present, parse_take_over_params, parse_wait_for_control_config,
+    parse_wait_for_control_timeout, resolve_switch_space_target,
 };
 use super::{does, doing, hits_page_while_dialog_open};
 
@@ -463,6 +463,44 @@ fn phase1_and_phase2_param_validation_and_clamping() {
         parse_wait_for_control_timeout(&json!({ "timeout_ms": 10_000_000 })),
         Duration::from_millis(600_000)
     );
+}
+
+#[test]
+fn wait_for_control_config_defaults_and_clamping() {
+    let default = parse_wait_for_control_config(&json!({}));
+    assert_eq!(default.max_checks, Some(10));
+    assert_eq!(default.poll_interval, Duration::from_secs(1));
+    assert_eq!(default.timeout, Duration::from_millis(300_000));
+
+    let low = parse_wait_for_control_config(&json!({
+        "max_checks": 0,
+        "poll_interval_ms": 10,
+    }));
+    assert_eq!(low.max_checks, Some(1));
+    assert_eq!(low.poll_interval, Duration::from_millis(100));
+
+    let high = parse_wait_for_control_config(&json!({
+        "max_checks": 999,
+        "poll_interval_ms": 99_999,
+    }));
+    assert_eq!(high.max_checks, Some(300));
+    assert_eq!(high.poll_interval, Duration::from_secs(10));
+
+    let timeout_only = parse_wait_for_control_config(&json!({
+        "timeout_ms": 5_000,
+    }));
+    assert_eq!(timeout_only.max_checks, None);
+    assert_eq!(timeout_only.poll_interval, Duration::from_secs(1));
+    assert_eq!(timeout_only.timeout, Duration::from_millis(5_000));
+
+    let combined = parse_wait_for_control_config(&json!({
+        "max_checks": 5,
+        "timeout_ms": 15_000,
+        "poll_interval_ms": 500,
+    }));
+    assert_eq!(combined.max_checks, Some(5));
+    assert_eq!(combined.poll_interval, Duration::from_millis(500));
+    assert_eq!(combined.timeout, Duration::from_millis(15_000));
 }
 
 #[test]

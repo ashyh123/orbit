@@ -11,7 +11,7 @@ declare const orbit: {
   switchSpace(space: string, reason: string): Promise<any>;
   takeOver(reason: string | Opts, space?: string | Opts): Promise<any>;
   handOff(reason: string, opts?: { non_blocking?: boolean }): Promise<any>;
-  waitForControl(timeoutMs?: number): Promise<{ resumed: boolean; text: string }>;
+  waitForControl(timeoutMsOrOpts?: number | { max_checks?: number; poll_interval_ms?: number; timeout_ms?: number }): Promise<{ resumed: boolean; text: string; checks?: number; max_checks?: number; should_stop?: boolean }>;
   release(opts?: string | { summary?: string; close?: boolean; keep?: "all" | (Page | string)[]; name?: string; present?: "notify" | "switch" | "silent" }): Promise<any>;
   help(topic?: string): string; // orbit.help("more"): mouse, upload, cookies, network, cdp, pdf, webmcp, fs, space/split/pins/history/extensions/downloads/task/skill
 };

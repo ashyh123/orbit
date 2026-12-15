@@ -420,26 +420,36 @@ fn collections_extracts_rows_respecting_max_rows_pagination_and_survives_bad_jso
     let test = r#"
     (async () => {
         const p = orbit.page("t1");
-        globalThis.__res = await p.collections({ maxRows: 2 });
+        const compact = await p.collections({ maxRows: 2 });
+        const objects = await p.collections({ maxRows: 2, format: "objects" });
+        globalThis.__res = { compact, objects };
     })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
     "#;
     let (res, _) = run_sdk_script(&setup, test);
-    assert_eq!(res["tables"][0]["heading"], "Catalog");
-    assert_eq!(res["tables"][0]["selector"], "#items");
-    assert_eq!(res["tables"][0]["headers"], json!(["SKU", "Name", "Price"]));
-    assert_eq!(res["tables"][0]["totalRows"], 3);
+    let compact = &res["compact"];
+    assert_eq!(compact["tables"][0]["heading"], "Catalog");
+    assert_eq!(compact["tables"][0]["selector"], "#items");
     assert_eq!(
-        res["tables"][0]["rows"],
+        compact["tables"][0]["headers"],
+        json!(["SKU", "Name", "Price"])
+    );
+    assert_eq!(compact["tables"][0]["totalRows"], 3);
+    assert_eq!(
+        compact["tables"][0]["rows"],
+        json!([["A1", "Widget", "$10"], ["B2", "Gadget", "$20"]])
+    );
+    assert_eq!(
+        res["objects"]["tables"][0]["rows"],
         json!([
             { "SKU": "A1", "Name": "Widget", "Price": "$10" },
             { "SKU": "B2", "Name": "Gadget", "Price": "$20" }
         ])
     );
-    assert_eq!(res["pagination"]["current"], "1");
-    assert_eq!(res["pagination"]["nextText"], "Next");
-    assert_eq!(res["pagination"]["nextHref"], "/catalog?p=2");
+    assert_eq!(compact["pagination"]["current"], "1");
+    assert_eq!(compact["pagination"]["nextText"], "Next");
+    assert_eq!(compact["pagination"]["nextHref"], "/catalog?p=2");
     assert_eq!(
-        res["jsonLd"],
+        compact["jsonLd"],
         json!([
             { "type": "Product", "count": 2 },
             { "type": "BreadcrumbList", "count": 1 }
@@ -540,4 +550,360 @@ fn describe_returns_deterministic_structure_without_page_guessing() {
         .filter(|c| c["method"] == "eval")
         .count();
     assert_eq!(eval_calls, 1, "describe() should run a single eval call");
+}
+
+#[test]
+fn collections_defaults_large_table_to_20_rows_and_honors_explicit_max_rows() {
+    let setup = format!(
+        r#"
+        {MOCK_DOM_JS}
+        const rows = [];
+        for (let i = 1; i <= 120; i++) {{
+            rows.push(makeEl("tr", {{}}, [
+                makeEl("td", {{}}, [], "R" + i),
+                makeEl("td", {{}}, [], "Item " + i),
+            ]));
+        }}
+        installDoc([
+            makeEl("table", {{ id: "big" }}, [
+                makeEl("thead", {{}}, [
+                    makeEl("tr", {{}}, [
+                        makeEl("th", {{}}, [], "ID"),
+                        makeEl("th", {{}}, [], "Label"),
+                    ]),
+                ]),
+                makeEl("tbody", {{}}, rows),
+            ]),
+        ]);
+        globalThis.__orbit_start = function(id, method, argsJson) {{
+            const args = JSON.parse(argsJson);
+            __calls.push({{ method, args }});
+            let value = {{ ok: true }};
+            if (method === "eval") {{
+                value = {{ value: (0, eval)(args.expression) }};
+            }}
+            __orbit_resolve(id, JSON.stringify(value));
+        }};
+        "#
+    );
+    let test = r#"
+    (async () => {
+        const p = orbit.page("t1");
+        const defaulted = await p.collections();
+        const explicit = await p.collections({ maxRows: 105 });
+        globalThis.__res = {
+            defaultLen: defaulted.tables[0].rows.length,
+            defaultTotal: defaulted.tables[0].totalRows,
+            firstRow: defaulted.tables[0].rows[0],
+            explicitLen: explicit.tables[0].rows.length,
+        };
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (res, _) = run_sdk_script(&setup, test);
+    assert_eq!(res["defaultTotal"], 120);
+    assert_eq!(res["defaultLen"], 20);
+    assert_eq!(res["firstRow"], json!(["R1", "Item 1"]));
+    assert_eq!(res["explicitLen"], 105);
+}
+
+#[test]
+fn aria_radiogroup_supported_in_snapshot_describe_and_fill() {
+    let setup = format!(
+        r#"
+        {MOCK_DOM_JS}
+        installDoc([
+            makeEl("div", {{ role: "radiogroup", "aria-label": "Plan" }}, [
+                makeEl("div", {{ id: "plan-free", role: "radio", "aria-checked": "true" }}, [], "Free"),
+                makeEl("div", {{ id: "plan-pro", role: "radio", "aria-checked": "false" }}, [], "Pro"),
+                makeEl("div", {{ id: "plan-team", role: "radio", "aria-checked": "false" }}, [], "Team"),
+            ]),
+        ], {{ url: "https://example.test/plans", title: "Plans" }});
+        globalThis.__orbit_start = function(id, method, argsJson) {{
+            const args = JSON.parse(argsJson);
+            __calls.push({{ method, args }});
+            let value = {{ ok: true }};
+            if (method === "snapshot") {{
+                value = {{ text: "Plans\nhttps://example.test/plans\n- radio \"Free\"" }};
+            }} else if (method === "eval") {{
+                value = {{ value: (0, eval)(args.expression) }};
+            }} else if (method === "batch") {{
+                for (const s of args.steps || []) {{
+                    if (s.tool === "click" && s.args && s.args.locator && s.args.locator.startsWith("css:")) {{
+                        const sel = s.args.locator.slice(4);
+                        const el = document.querySelector(sel);
+                        if (el && el.getAttribute("role") === "radio") {{
+                            const rg = el.closest("[role=radiogroup]");
+                            if (rg) {{
+                                for (const r of rg.querySelectorAll("[role=radio]")) {{
+                                    r.setAttribute("aria-checked", "false");
+                                }}
+                            }}
+                            el.setAttribute("aria-checked", "true");
+                        }}
+                    }}
+                }}
+                value = {{ ok: true, steps: (args.steps || []).map(() => ({{ ok: true }})) }};
+            }}
+            __orbit_resolve(id, JSON.stringify(value));
+        }};
+        "#
+    );
+    let test = r#"
+    (async () => {
+        const p = orbit.page("t1");
+        const snap = await p.snapshot();
+        const descBefore = await p.describe();
+        const fillGroup = await p.fill({ Plan: "Pro" });
+        const fillOption = await p.fill({ Team: true });
+        const descAfter = await p.describe();
+        globalThis.__res = { snap, descBefore, fillGroup, fillOption, descAfter };
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (res, _) = run_sdk_script(&setup, test);
+    let snap = res["snap"].as_str().unwrap();
+    assert!(
+        snap.contains("\"Plan\" radio: \"Free\" (options: \"Free\", \"Pro\", \"Team\")"),
+        "missing ARIA radiogroup in snapshot form inventory: {snap}"
+    );
+    assert_eq!(
+        res["descBefore"]["forms"]["fields"][0],
+        json!({
+            "name": "Plan",
+            "kind": "radio",
+            "value": "Free",
+            "required": false,
+            "invalid": false,
+            "options": ["Free", "Pro", "Team"]
+        })
+    );
+    assert_eq!(res["fillGroup"]["ok"], true);
+    assert_eq!(res["fillGroup"]["filled"], json!(["Plan"]));
+    assert_eq!(res["fillOption"]["ok"], true);
+    assert_eq!(res["fillOption"]["filled"], json!(["Team"]));
+    assert_eq!(res["descAfter"]["forms"]["fields"][0]["value"], "Team");
+}
+
+#[test]
+fn aria_radio_fill_reports_error_when_aria_checked_does_not_update() {
+    let setup = format!(
+        r#"
+        {MOCK_DOM_JS}
+        installDoc([
+            makeEl("div", {{ role: "radiogroup", "aria-label": "Tier" }}, [
+                makeEl("div", {{ role: "radio", "aria-checked": "true" }}, [], "Basic"),
+                makeEl("div", {{ role: "radio", "aria-checked": "false" }}, [], "Enterprise"),
+            ]),
+        ]);
+        globalThis.__orbit_start = function(id, method, argsJson) {{
+            const args = JSON.parse(argsJson);
+            __calls.push({{ method, args }});
+            let value = {{ ok: true }};
+            if (method === "eval") {{
+                value = {{ value: (0, eval)(args.expression) }};
+            }} else if (method === "batch") {{
+                // Intentionally do NOT toggle aria-checked
+                value = {{ ok: true, steps: (args.steps || []).map(() => ({{ ok: true }})) }};
+            }}
+            __orbit_resolve(id, JSON.stringify(value));
+        }};
+        "#
+    );
+    let test = r#"
+    (async () => {
+        const p = orbit.page("t1");
+        globalThis.__res = await p.fill({ Tier: "Enterprise" });
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (res, _) = run_sdk_script(&setup, test);
+    assert_eq!(res["ok"], false);
+    assert_eq!(res["filled"], json!([]));
+    assert!(
+        res["not_filled"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("aria-checked"),
+        "expected aria-checked verification failure, got {res}"
+    );
+}
+
+#[test]
+fn readonly_large_table_snapshot_caps_text_and_appends_table_inventory() {
+    let setup = format!(
+        r#"
+        {MOCK_DOM_JS}
+        const rows = [];
+        for (let i = 1; i <= 60; i++) {{
+            rows.push(makeEl("tr", {{}}, [
+                makeEl("td", {{}}, [], "ROW-" + i),
+                makeEl("td", {{}}, [], "Value " + i),
+            ]));
+        }}
+        installDoc([
+            makeEl("h1", {{}}, [], "Report"),
+            makeEl("table", {{ id: "report" }}, [
+                makeEl("thead", {{}}, [
+                    makeEl("tr", {{}}, [
+                        makeEl("th", {{}}, [], "Key"),
+                        makeEl("th", {{}}, [], "Val"),
+                    ]),
+                ]),
+                makeEl("tbody", {{}}, rows),
+            ]),
+        ], {{ url: "https://example.test/report", title: "Report" }});
+        const longBody = "x".repeat(5200);
+        globalThis.__orbit_start = function(id, method, argsJson) {{
+            const args = JSON.parse(argsJson);
+            __calls.push({{ method, args }});
+            let value = {{ ok: true }};
+            if (method === "snapshot") {{
+                value = {{ text: "Report\nhttps://example.test/report\n(Nothing on this page can be clicked or typed in. Try read().)" }};
+            }} else if (method === "read") {{
+                value = {{ text: longBody }};
+            }} else if (method === "eval") {{
+                value = {{ value: (0, eval)(args.expression) }};
+            }}
+            __orbit_resolve(id, JSON.stringify(value));
+        }};
+        "#
+    );
+    let test = r#"
+    (async () => {
+        const p = orbit.page("t1");
+        globalThis.__res = await p.snapshot();
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (res, _) = run_sdk_script(&setup, test);
+    let text = res.as_str().unwrap();
+    assert!(
+        text.contains(
+            "[... 1200 more chars omitted; use p.collections() or p.eval() to aggregate]"
+        ),
+        "missing truncation notice: {text}"
+    );
+    assert!(
+        text.contains("Tables — extract rows with await p.collections"),
+        "missing table summary on read-only large table: {text}"
+    );
+    assert!(
+        text.contains("#report (60 rows, cols: Key, Val)"),
+        "missing report table details: {text}"
+    );
+}
+
+#[test]
+fn spa_same_url_actions_invalidate_inline_inventory_cache() {
+    let setup = format!(
+        r#"
+        {MOCK_DOM_JS}
+        installDoc([
+            makeEl("table", {{ id: "tbl" }}, [
+                makeEl("thead", {{}}, [makeEl("tr", {{}}, [makeEl("th", {{}}, [], "Col")])]),
+                makeEl("tbody", {{}}, [
+                    makeEl("tr", {{}}, [makeEl("td", {{}}, [], "A")]),
+                    makeEl("tr", {{}}, [makeEl("td", {{}}, [], "B")]),
+                ]),
+            ]),
+        ], {{ url: "https://example.test/spa", title: "SPA" }});
+        globalThis.__orbit_start = function(id, method, argsJson) {{
+            const args = JSON.parse(argsJson);
+            __calls.push({{ method, args }});
+            let value = {{ ok: true }};
+            if (method === "snapshot") {{
+                value = {{ text: "SPA\nhttps://example.test/spa\n- button \"Next\"" }};
+            }} else if (method === "eval") {{
+                value = {{ value: (0, eval)(args.expression) }};
+            }}
+            __orbit_resolve(id, JSON.stringify(value));
+        }};
+        "#
+    );
+    let test = r#"
+    (async () => {
+        const p = orbit.page("t1");
+        const s1 = await p.snapshot();
+        const s2 = await p.snapshot();
+        await p.click("e1");
+        const s3 = await p.snapshot();
+        await p.press("Enter");
+        const s4 = await p.snapshot();
+        globalThis.__res = { s1, s2, s3, s4 };
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (res, calls) = run_sdk_script(&setup, test);
+    assert!(res["s1"].as_str().unwrap().contains("Tables —"));
+    assert!(!res["s2"].as_str().unwrap().contains("Tables —"));
+    assert!(res["s3"].as_str().unwrap().contains("Tables —"));
+    assert!(res["s4"].as_str().unwrap().contains("Tables —"));
+    let eval_calls = calls
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["method"] == "eval")
+        .count();
+    assert_eq!(
+        eval_calls, 3,
+        "expected 3 inline inventory evals, got {eval_calls}"
+    );
+}
+
+#[test]
+fn pagination_extracts_total_and_current_from_next_parent_without_aria_current() {
+    let setup = format!(
+        r#"
+        {MOCK_DOM_JS}
+        installDoc([
+            makeEl("div", {{ class: "pager" }}, [
+                makeEl("button", {{}}, [], "Previous"),
+                makeEl("span", {{}}, [], "Page 1 of 4"),
+                makeEl("button", {{}}, [], "Next"),
+            ]),
+        ]);
+        globalThis.__orbit_start = function(id, method, argsJson) {{
+            const args = JSON.parse(argsJson);
+            __calls.push({{ method, args }});
+            let value = {{ ok: true }};
+            if (method === "eval") {{
+                value = {{ value: (0, eval)(args.expression) }};
+            }}
+            __orbit_resolve(id, JSON.stringify(value));
+        }};
+        "#
+    );
+    let test = r#"
+    (async () => {
+        const p = orbit.page("t1");
+        globalThis.__res = await p.collections();
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (res, _) = run_sdk_script(&setup, test);
+    assert_eq!(res["pagination"]["current"], "1");
+    assert_eq!(res["pagination"]["nextText"], "Next");
+    assert_eq!(res["pagination"]["totalPagesText"], "Page 1 of 4");
+}
+
+#[test]
+fn wait_for_control_accepts_number_or_options_object() {
+    let setup = r#"
+        globalThis.__orbit_start = function(id, method, argsJson) {
+            const args = JSON.parse(argsJson);
+            __calls.push({ method, args });
+            __orbit_resolve(id, JSON.stringify({ ok: true }));
+        };
+    "#;
+    let test = r#"
+    (async () => {
+        await orbit.waitForControl(5000);
+        await orbit.waitForControl({ max_checks: 10, poll_interval_ms: 250, timeout_ms: 3000 });
+        globalThis.__res = true;
+    })().catch((e) => { globalThis.__err = String(e && e.stack || e); });
+    "#;
+    let (_, calls) = run_sdk_script(setup, test);
+    let calls = calls.as_array().unwrap();
+    assert_eq!(calls[0]["method"], "wait_for_control");
+    assert_eq!(calls[0]["args"], json!({ "timeout_ms": 5000 }));
+    assert_eq!(calls[1]["method"], "wait_for_control");
+    assert_eq!(
+        calls[1]["args"],
+        json!({ "max_checks": 10, "poll_interval_ms": 250, "timeout_ms": 3000 })
+    );
 }

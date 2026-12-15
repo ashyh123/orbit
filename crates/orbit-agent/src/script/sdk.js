@@ -132,6 +132,7 @@
     }
     const res = await _call("click", { tab: page.id, ...rest, ...target });
     await _answerDialog(page, res);
+    page._actionEpoch = (page._actionEpoch || 0) + 1;
     if (settle !== false && rest.mode !== "fast" && !(res && res.receipt && res.receipt.dialog && !(res.dialog && res.dialog.answered))) {
       _actions ??= new Map();
       _actions.set(page.id, { wait: null });
@@ -511,7 +512,7 @@
     };
     // A button that opens a list of options: a custom dropdown.
     const popup = (el) => !/^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName) && /^(listbox|true)$/i.test(el.getAttribute("aria-haspopup") || "");
-    const names = (el) => {
+    const ownNames = (el) => {
       const out = [];
       const add = (t, weight) => { const n = norm(t); if (n) out.push([n, weight]); };
       add(el.getAttribute("aria-label"), 3);
@@ -523,10 +524,28 @@
         if (lbl) add(textOf(lbl), 3);
       }
       const role = el.getAttribute && el.getAttribute("role");
-      if (role === "switch" || role === "checkbox" || role === "combobox" || popup(el)) add(textOf(el), 2);
+      if (role === "switch" || role === "checkbox" || role === "radio" || role === "combobox" || popup(el)) add(textOf(el), 2);
       add(el.getAttribute("placeholder"), 2);
       add(el.getAttribute("name"), 2);
       add(el.id, 1);
+      return out;
+    };
+    const radioGroupOf = (el) => (el.closest && el.closest("[role=radiogroup]")) || null;
+    const radioGroupLabel = (rg) => {
+      if (!rg) return "";
+      const own = rg.getAttribute("aria-label");
+      if (own) return own;
+      const by = rg.getAttribute("aria-labelledby");
+      if (by) return by.split(/\s+/).map((id) => textOf(document.getElementById(id))).join(" ");
+      const head = rg.querySelector && rg.querySelector("legend, h1, h2, h3, h4, [role=heading]");
+      return head ? textOf(head) : "";
+    };
+    const names = (el) => {
+      const out = ownNames(el);
+      if (el.getAttribute && el.getAttribute("role") === "radio") {
+        const gl = norm(radioGroupLabel(radioGroupOf(el)));
+        if (gl) out.push([gl, 3]);
+      }
       return out;
     };
     const score = (el, key) => {
@@ -539,7 +558,7 @@
       return best;
     };
     const controls = Array.from(document.querySelectorAll(
-      "input, select, textarea, [contenteditable=''], [contenteditable='true'], [role=textbox], [role=combobox], [role=switch], [role=checkbox], [aria-haspopup]"
+      "input, select, textarea, [contenteditable=''], [contenteditable='true'], [role=textbox], [role=combobox], [role=switch], [role=checkbox], [role=radio], [aria-haspopup]"
     )).filter((el) => !(el.tagName === "INPUT" && /^(hidden|submit|button|reset|image|file)$/i.test(el.type)))
       .filter((el) => !el.hasAttribute("aria-haspopup") || /^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName) || popup(el));
     const truthy = (v) => v === true || /^(true|yes|on|1|checked)$/i.test(String(v));
@@ -590,6 +609,7 @@
       }
       let el = best;
       let kind = "text";
+      let isAriaRadio = false;
       if (el.tagName === "SELECT") {
         kind = "select";
       } else if (/^(INPUT|TEXTAREA)$/i.test(el.tagName) && (
@@ -612,6 +632,19 @@
           continue;
         }
         kind = el.checked ? "skip" : "click";
+      } else if (el.getAttribute && el.getAttribute("role") === "radio") {
+        isAriaRadio = true;
+        const rg = radioGroupOf(el);
+        const group = rg ? controls.filter((c) => c.getAttribute && c.getAttribute("role") === "radio" && radioGroupOf(c) === rg) : [el];
+        const want = norm(value);
+        const option = group.find((r) => norm(r.getAttribute("value") || r.value || "") === want || ownNames(r).some(([t]) => t === want));
+        if (option) el = option;
+        else if (!truthy(value)) {
+          const offered = group.map((r) => ownNames(r).find(([, w]) => w >= 2)?.[0] || r.getAttribute("value") || r.value || "").filter(Boolean).join(", ");
+          missing.push({ field: rawKey, why: `no option "${value}" (options: ${offered})` });
+          continue;
+        }
+        kind = el.getAttribute("aria-checked") === "true" ? "skip" : "click";
       } else if (el.type === "checkbox") {
         kind = el.checked === truthy(value) ? "skip" : "click";
       } else if (el.getAttribute("role") === "switch" || el.getAttribute("role") === "checkbox") {
@@ -626,7 +659,7 @@
           continue;
         }
       }
-      fields[rawKey] = { kind, locator: mark(el), ...(reveal ? { reveal } : {}) };
+      fields[rawKey] = { kind, locator: mark(el), ...(reveal ? { reveal } : {}), ...(isAriaRadio ? { ariaRadio: true } : {}) };
     }
     let submit = null;
     let submitReveal = null;
@@ -707,7 +740,7 @@
       return uniq.slice(0, 10).map((o) => JSON.stringify(o)).join(", ") + (uniq.length > 10 ? `, +${uniq.length - 10} more` : "");
     };
     const all = Array.from(document.querySelectorAll(
-      "input, select, textarea, [role=textbox], [role=combobox], [role=switch], [role=checkbox], [aria-haspopup]"
+      "input, select, textarea, [role=textbox], [role=combobox], [role=switch], [role=checkbox], [role=radio], [aria-haspopup]"
     )).filter((el) => !el.disabled && el.closest("[aria-hidden=true], template") === null
       && !(el.tagName === "INPUT" && /^(hidden|submit|button|reset|image|file)$/i.test(el.type))
       && (!el.hasAttribute("aria-haspopup") || native(el) || popup(el)));
@@ -720,6 +753,7 @@
     });
     const fields = [];
     const radios = new Set();
+    const ariaRadios = new Set();
     let custom = 0;
     for (const el of shown) {
       const at = where.has(el) ? ` [in "${where.get(el)}", which fill opens]` : "";
@@ -757,6 +791,28 @@
         const name = el.name || label(el);
         if (!name) continue;
         fields.push(`"${name}" radio: ${on ? JSON.stringify(opt(on)) : "none"} (options: ${short(group.map(opt))})${invSuffix(el)}${at}`);
+        continue;
+      }
+      if (el.getAttribute && el.getAttribute("role") === "radio") {
+        custom++;
+        const grpOf = (r) => (r.closest && (r.closest("[role=radiogroup]") || r.closest("fieldset"))) || null;
+        const rg = grpOf(el);
+        if (rg) {
+          if (ariaRadios.has(rg)) continue;
+          ariaRadios.add(rg);
+          const group = shown.filter((r) => r.getAttribute && r.getAttribute("role") === "radio" && grpOf(r) === rg);
+          const on = group.find((r) => r.getAttribute("aria-checked") === "true");
+          const opt = (r) => clean(r.getAttribute("aria-label") || textOf(r) || r.getAttribute("value") || "");
+          const byIds = (rg.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean).map((id) => textOf(document.getElementById(id))).join(" ");
+          const head = rg.querySelector && rg.querySelector("legend, h1, h2, h3, h4, [role=heading]");
+          const gname = clean(rg.getAttribute("aria-label") || byIds || (head ? textOf(head) : "") || label(el));
+          if (!gname) continue;
+          fields.push(`"${gname}" radio: ${on ? JSON.stringify(opt(on)) : "none"} (options: ${short(group.map(opt))})${invSuffix(rg)}${at}`);
+          continue;
+        }
+        const rname = label(el) || textOf(el);
+        if (!rname) continue;
+        fields.push(`"${rname}" radio: ${el.getAttribute("aria-checked") === "true" ? "on" : "off"}${invSuffix(el)}${at}`);
         continue;
       }
       const name = label(el);
@@ -825,7 +881,10 @@
   // pagination, and JSON-LD summaries (or full rows when opts.extract is true).
   function _collectionInventory(opts) {
     const extract = Boolean(opts && opts.extract);
-    const maxRows = Math.max(1, Number((opts && (opts.maxRows ?? opts.max_rows)) ?? 50) || 50);
+    const explicitMax = opts && (opts.maxRows ?? opts.max_rows);
+    const hasExplicitMax = explicitMax !== undefined && explicitMax !== null;
+    const requestedMax = hasExplicitMax ? Math.max(1, Number(explicitMax) || 50) : null;
+    const wantObjects = Boolean(opts && opts.format === "objects");
     const clean = (t) => String(t == null ? "" : t).replace(/\s+/g, " ").trim();
     const visible = (el) => {
       if (!el || !el.isConnected || !el.getClientRects().length) return false;
@@ -914,7 +973,8 @@
       if (dataRows.length < (extract ? 1 : 2)) continue;
       const cellSel = el.tagName === "TABLE" ? "td, th" : "[role=cell], [role=gridcell], [role=rowheader]";
       if (extract) {
-        const useObjects = headers.length > 0 && headers.every(Boolean);
+        const maxRows = hasExplicitMax ? requestedMax : (dataRows.length > 100 ? 20 : 50);
+        const useObjects = wantObjects && headers.length > 0 && headers.every(Boolean);
         const rows = dataRows.slice(0, maxRows).map((r) => {
           const vals = Array.from(r.querySelectorAll(cellSel)).map(cellText);
           if (useObjects && vals.length === headers.length) {
@@ -953,45 +1013,57 @@
 
     // Pagination extraction
     const nextRe = /^(next|next page|下一页|load more|more results)(\s*[›»→>])?$/i;
+    const prevRe = /^(prev|previous|previous page|上一页)(\s*[‹«←<])?$/i;
     const totalRe = /(?:page\s+\d+\s+of\s+\d+|\b\d+\s*\/\s*\d+\b|第\s*\d+\s*[\/页]\s*共?\s*\d+\s*页?|共\s*\d+\s*页)/i;
     const curEl = Array.from(document.querySelectorAll('[aria-current="page"]')).find(visible) || null;
-    const current = curEl ? (clean(curEl.textContent) || null) : null;
+    let current = curEl ? (clean(curEl.textContent) || null) : null;
     const navs = Array.from(document.querySelectorAll("nav, [role=navigation]")).filter((n) => {
       if (!visible(n)) return false;
       const aria = n.getAttribute("aria-label") || "";
       if (/pag/i.test(aria)) return true;
       return n.getAttribute("role") === "navigation" && n.querySelectorAll("a, button").length >= 2;
     });
-    let nextEl = Array.from(document.querySelectorAll("a[rel=next]")).find(visible) || null;
-    if (!nextEl) {
-      for (const n of navs) {
-        nextEl = Array.from(n.querySelectorAll("a, button, [role=button]")).find((b) => {
+    const findNavBtn = (rel, re) => {
+      let el = Array.from(document.querySelectorAll(`a[rel=${rel}]`)).find(visible) || null;
+      if (!el) {
+        for (const n of navs) {
+          el = Array.from(n.querySelectorAll("a, button, [role=button]")).find((b) => {
+            if (!visible(b)) return false;
+            const t = clean(b.textContent || "");
+            const al = clean(b.getAttribute("aria-label") || "");
+            return re.test(t) || re.test(al);
+          }) || null;
+          if (el) break;
+        }
+      }
+      if (!el) {
+        el = Array.from(document.querySelectorAll("a, button, [role=button]")).find((b) => {
           if (!visible(b)) return false;
           const t = clean(b.textContent || "");
           const al = clean(b.getAttribute("aria-label") || "");
-          return nextRe.test(t) || nextRe.test(al);
+          return re.test(t) || re.test(al);
         }) || null;
-        if (nextEl) break;
       }
-    }
-    if (!nextEl) {
-      nextEl = Array.from(document.querySelectorAll("a, button, [role=button]")).find((b) => {
-        if (!visible(b)) return false;
-        const t = clean(b.textContent || "");
-        const al = clean(b.getAttribute("aria-label") || "");
-        return nextRe.test(t) || nextRe.test(al);
-      }) || null;
-    }
+      return el;
+    };
+    const nextEl = findNavBtn("next", nextRe);
+    const prevEl = findNavBtn("prev", prevRe);
     const nextText = nextEl ? (clean(nextEl.textContent || nextEl.getAttribute("aria-label") || "") || null) : null;
     const nextHref = nextEl && nextEl.getAttribute ? (nextEl.getAttribute("href") || null) : null;
     let totalPagesText = null;
     const pagContainers = [...navs];
-    if (curEl && curEl.parentElement && !pagContainers.includes(curEl.parentElement)) {
-      pagContainers.push(curEl.parentElement);
+    for (const anchor of [curEl, nextEl, prevEl]) {
+      if (anchor && anchor.parentElement && !pagContainers.includes(anchor.parentElement)) {
+        pagContainers.push(anchor.parentElement);
+      }
     }
     for (const c of pagContainers) {
       const m = clean(c.textContent || "").match(totalRe);
       if (m) { totalPagesText = m[0]; break; }
+    }
+    if (!current && totalPagesText) {
+      const cm = totalPagesText.match(/(?:page\s+(\d+)\s+of\s+\d+|第\s*(\d+)\s*[\/页]|\b(\d+)\s*\/\s*\d+\b)/i);
+      if (cm) current = cm[1] || cm[2] || cm[3] || null;
     }
     const pagination = (current || nextText || nextHref || totalPagesText)
       ? { current, nextText, nextHref, totalPagesText }
@@ -1103,17 +1175,50 @@
     const missing = [];
     const invalid = [];
     const controls = Array.from(document.querySelectorAll(
-      "input, select, textarea, [role=textbox], [role=combobox], [role=switch], [role=checkbox]"
+      "input, select, textarea, [role=textbox], [role=combobox], [role=switch], [role=checkbox], [role=radio]"
     )).filter((el) => visible(el) && !(el.tagName === "INPUT" && /^(hidden|submit|button|reset|image|file)$/i.test(el.type)));
+    const seenAriaRadioGroups = new Set();
     for (const el of controls) {
-      const name = labelOf(el);
+      if (el.getAttribute && el.getAttribute("role") === "radio") {
+        const grpOf = (r) => (r.closest && (r.closest("[role=radiogroup]") || r.closest("fieldset"))) || null;
+        const rg = grpOf(el);
+        if (rg) {
+          if (seenAriaRadioGroups.has(rg)) continue;
+          seenAriaRadioGroups.add(rg);
+          const group = controls.filter((r) => r.getAttribute && r.getAttribute("role") === "radio" && grpOf(r) === rg);
+          const optOf = (r) => clean(r.getAttribute("aria-label") || textOf(r) || r.getAttribute("value") || "");
+          const on = group.find((r) => r.getAttribute("aria-checked") === "true");
+          const byIds = (rg.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean).map((id) => textOf(document.getElementById(id))).join(" ");
+          const head = rg.querySelector && rg.querySelector("legend, h1, h2, h3, h4, [role=heading]");
+          const gname = clean(rg.getAttribute("aria-label") || byIds || (head ? textOf(head) : "") || labelOf(el));
+          if (!gname) continue;
+          const required = Boolean(rg.getAttribute("aria-required") === "true" || group.some((r) => r.getAttribute("aria-required") === "true"));
+          const isInvalid = Boolean(rg.getAttribute("aria-invalid") === "true" || group.some((r) => r.getAttribute("aria-invalid") === "true"));
+          const validationMessage = isInvalid ? "invalid" : "";
+          const val = on ? optOf(on) : "";
+          const entry = {
+            name: gname,
+            kind: "radio",
+            value: val,
+            required,
+            invalid: isInvalid,
+            options: group.map(optOf).filter(Boolean).slice(0, 12),
+          };
+          if (validationMessage) entry.validationMessage = validationMessage;
+          fields.push(entry);
+          if (required && !val) missing.push(gname);
+          if (isInvalid) invalid.push({ name: gname, message: validationMessage });
+          continue;
+        }
+      }
+      const name = labelOf(el) || (el.getAttribute && el.getAttribute("role") === "radio" ? textOf(el) : "");
       if (!name) continue;
       const isInvalid = Boolean((el.willValidate && el.validity && !el.validity.valid) || el.getAttribute("aria-invalid") === "true");
       const validationMessage = isInvalid ? (clean(el.validationMessage) || "invalid") : "";
       const kind = el.tagName === "SELECT" ? "select"
         : el.tagName === "TEXTAREA" ? "textarea"
         : (el.type || el.getAttribute("role") || "text");
-      const isCheck = el.type === "checkbox" || el.type === "radio" || el.getAttribute("role") === "checkbox" || el.getAttribute("role") === "switch";
+      const isCheck = el.type === "checkbox" || el.type === "radio" || el.getAttribute("role") === "checkbox" || el.getAttribute("role") === "switch" || el.getAttribute("role") === "radio";
       const val = el.type === "password" ? (el.value ? "set" : "")
         : isCheck ? Boolean(el.checked || el.getAttribute("aria-checked") === "true")
         : (el.value !== undefined && el.value !== null ? String(el.value) : "");
@@ -1620,6 +1725,7 @@
   class Page {
     constructor(id, meta = {}) {
       this.id = id;
+      this._actionEpoch = 0;
       if (meta && typeof meta === "object") {
         if (meta.title !== undefined) this.title = meta.title;
         if (meta.url !== undefined) this.url = meta.url;
@@ -1649,12 +1755,26 @@
       const text = (res && res.text !== undefined) ? _absorbHeader(this, res.text) : String(res);
       // Nothing to act on: answer with what the page says, saving a read().
       if (/\(Nothing on this page can be clicked or typed in\. /.test(text)) {
-        return (await this.read()) + "\n\n(Nothing on this page can be clicked or typed in; this is its text.)";
+        const pageText = await this.read();
+        try {
+          const col = await this.eval(_collectionInventory);
+          if (col && Array.isArray(col.tables) && col.tables.some((t) => t.rowCount > 50)) {
+            const cap = 4000;
+            const preview = pageText.length > cap
+              ? pageText.slice(0, cap) + `\n[... ${pageText.length - cap} more chars omitted; use p.collections() or p.eval() to aggregate]`
+              : pageText;
+            return preview + _collectionInventoryText(col) + "\n\n(Nothing on this page can be clicked or typed in; this is its text.)";
+          }
+        } catch (_) { /* fall back to plain read() */ }
+        return pageText + "\n\n(Nothing on this page can be clicked or typed in; this is its text.)";
       }
-      // Form fields + collection/pagination/JSON-LD summary, once per page,
+      // Form fields + collection/pagination/JSON-LD summary, once per page
+      // (and after actions that may mutate a same-URL SPA view),
       // in a single eval call so the agent can fill or extract in one turn.
-      if (!opts.diff && this._formsListed !== this.url) {
+      const epoch = this._actionEpoch || 0;
+      if (!opts.diff && (this._formsListed !== this.url || this._formsListedEpoch !== epoch)) {
         this._formsListed = this.url;
+        this._formsListedEpoch = epoch;
         try {
           const inv = await this.eval(`(() => ({ form: (${_formInventory})(), collections: (${_collectionInventory})(), state: (${_capturePageState})() }))()`);
           if (inv && typeof inv === "object") {
@@ -1670,8 +1790,13 @@
     }
 
     async collections(opts = {}) {
-      const maxRows = opts.max_rows ?? opts.maxRows ?? 50;
-      return this.eval(_collectionInventory, { extract: true, maxRows });
+      const pass = { extract: true };
+      if (opts && typeof opts === "object") {
+        if (opts.max_rows !== undefined) pass.maxRows = opts.max_rows;
+        else if (opts.maxRows !== undefined) pass.maxRows = opts.maxRows;
+        if (opts.format !== undefined) pass.format = opts.format;
+      }
+      return this.eval(_collectionInventory, pass);
     }
 
     async describe() {
@@ -1744,17 +1869,22 @@
       return this;
     }
 
-    type(target, text, opts = {}) {
+    async type(target, text, opts = {}) {
+      let res;
       if (text === undefined) {
-        return _call("type", { tab: this.id, text: String(target) });
+        res = await _call("type", { tab: this.id, text: String(target) });
+      } else {
+        const tf = _parseTextFilter(target);
+        if (tf && tf.base !== "button" && tf.base !== "a") return this.locator(target).type(text, opts);
+        target = _loc(target);
+        if (_isLocator(target)) {
+          res = await _call("type", { tab: this.id, ...opts, locator: target, text: String(text) });
+        } else {
+          res = await _call("type", { tab: this.id, ...opts, ref: _normRef(target), text: String(text) });
+        }
       }
-      const tf = _parseTextFilter(target);
-      if (tf && tf.base !== "button" && tf.base !== "a") return this.locator(target).type(text, opts);
-      target = _loc(target);
-      if (_isLocator(target)) {
-        return _call("type", { tab: this.id, ...opts, locator: target, text: String(text) });
-      }
-      return _call("type", { tab: this.id, ...opts, ref: _normRef(target), text: String(text) });
+      this._actionEpoch = (this._actionEpoch || 0) + 1;
+      return res;
     }
 
     // fill(fields, opts): one call for a whole form. A key is a ref, a locator,
@@ -1936,6 +2066,32 @@
       const failed = preBatchFailed || comboboxFailed || batchFailed;
       const stepErrors = [...preStepErrors, ...finalStepErrors];
       const keyOrder = entries.map(([key]) => key);
+      // Verify clicked ARIA [role=radio] elements actually became aria-checked="true".
+      const radioChecks = filled
+        .map((key) => ({ key, hit: found[key] }))
+        .filter(({ hit }) => hit && hit.ariaRadio && hit.kind === "click" && hit.locator && hit.locator.startsWith("css:"));
+      if (radioChecks.length && !(dialog && !dialog.answered)) {
+        try {
+          const selectors = radioChecks.map(({ key, hit }) => ({ key, sel: hit.locator.slice(4) }));
+          const results = await this.eval(
+            (items) => items.map(({ key, sel }) => {
+              const el = document.querySelector(sel);
+              return { key, checked: Boolean(el && el.getAttribute("aria-checked") === "true") };
+            }),
+            selectors
+          );
+          if (Array.isArray(results)) {
+            for (const r of results) {
+              if (r && r.checked === false) {
+                const idx = filled.indexOf(r.key);
+                if (idx >= 0) filled.splice(idx, 1);
+                notFilled.push({ field: r.key, why: "aria-checked did not become true after click" });
+              }
+            }
+          }
+        } catch (_) { /* leave original click result */ }
+      }
+      this._actionEpoch = (this._actionEpoch || 0) + 1;
       filled.sort((x, y) => keyOrder.indexOf(x) - keyOrder.indexOf(y));
       res.ok = !failed && notFilled.length === 0;
       res.filled = filled;
@@ -2007,13 +2163,14 @@
       return _call("batch", { steps: normalized, ...opts });
     }
 
-    select(target, values, opts = {}) {
+    async select(target, values, opts = {}) {
       target = _loc(target);
       const list = Array.isArray(values) ? values.map(String) : [String(values)];
-      if (_isLocator(target)) {
-        return _call("select", { tab: this.id, ...opts, locator: target, values: list });
-      }
-      return _call("select", { tab: this.id, ...opts, ref: _normRef(target), values: list });
+      const res = _isLocator(target)
+        ? await _call("select", { tab: this.id, ...opts, locator: target, values: list })
+        : await _call("select", { tab: this.id, ...opts, ref: _normRef(target), values: list });
+      this._actionEpoch = (this._actionEpoch || 0) + 1;
+      return res;
     }
 
     hover(target, opts = {}) {
@@ -2054,12 +2211,14 @@
     waitForURL(value, opts) { return this.waitForUrl(value instanceof RegExp ? value.source : value, typeof opts === "number" ? opts : opts && (opts.timeout ?? opts.timeoutMs)); }
     waitForTimeout(ms) { return sleep(ms); }
 
-    press(key, modifiers, opts = {}) {
+    async press(key, modifiers, opts = {}) {
       const params = { tab: this.id, key: String(key), ...opts };
       if (modifiers !== undefined && modifiers !== null) {
         params.modifiers = Array.isArray(modifiers) ? modifiers : [modifiers];
       }
-      return _call("press", params);
+      const res = await _call("press", params);
+      this._actionEpoch = (this._actionEpoch || 0) + 1;
+      return res;
     }
 
     keyDown(key, modifiers) { return this.press(key, modifiers, { action: "down" }); }
@@ -2759,9 +2918,15 @@
       return _call("task", params);
     },
 
-    waitForControl(timeoutMs) {
+    waitForControl(timeoutOrOpts) {
       const params = {};
-      if (timeoutMs !== undefined) params.timeout_ms = timeoutMs;
+      if (typeof timeoutOrOpts === "number") {
+        params.timeout_ms = timeoutOrOpts;
+      } else if (timeoutOrOpts && typeof timeoutOrOpts === "object") {
+        if (timeoutOrOpts.max_checks !== undefined) params.max_checks = timeoutOrOpts.max_checks;
+        if (timeoutOrOpts.poll_interval_ms !== undefined) params.poll_interval_ms = timeoutOrOpts.poll_interval_ms;
+        if (timeoutOrOpts.timeout_ms !== undefined) params.timeout_ms = timeoutOrOpts.timeout_ms;
+      }
       return _call("wait_for_control", params);
     },
 
