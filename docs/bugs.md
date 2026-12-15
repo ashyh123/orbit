@@ -73,11 +73,11 @@
 | [BUG-063](#bug-063) | 已修复 | [P1] 多行单选列表选第一项后休眠，唤醒时选择丢失 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-14 |
 | [BUG-064](#bug-064) | 已修复 | [P1] 富文本编辑器失焦后，内存警告可让标签休眠并丢失草稿 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js` | 2026-12-14 |
 | [BUG-065](#bug-065) | 已修复 | [P2] 未操作的滑块和颜色选择器会阻止标签在内存警告时休眠 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-14 |
-| [BUG-067](#bug-067) | 待修复 | [P1] 取消整次退出后，已同意离开的标签再次编辑，下一次关闭会直接丢失草稿 | `app/src/browser/{leaving,page_requests}.rs`、`app/src/main.rs`、`crates/orbit-browser-core/src/leaving.rs`、`crates/gpui-cef/src/platform/cef/mod.rs` | 2026-12-15 |
-| [BUG-068](#bug-068) | 待修复 | [P1] 文本框每次输入都同步默认值时，休眠会丢失尚未保存的文字 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-15 |
-| [BUG-069](#bug-069) | 待修复 | [P1] 选择后被网页临时禁用的列表会在休眠后丢失选择 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-15 |
-| [BUG-070](#bug-070) | 待修复 | [P2] 输入到一半的数字和日期被当成空字段，休眠后内容消失 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-15 |
-| [BUG-071](#bug-071) | 待修复 | [P2] 未编辑的日期时间和邮箱控件会阻止标签休眠 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-15 |
+| [BUG-067](#bug-067) | 已修复 | [P1] 取消整次退出后，已同意离开的标签再次编辑，下一次关闭会直接丢失草稿 | `app/src/browser/{page_requests,page_events}.rs`、`crates/gpui-cef/src/platform/cef/{handlers,mod,shared}.rs` | 2026-12-15 |
+| [BUG-068](#bug-068) | 已修复 | [P1] 文本框每次输入都同步默认值时，休眠会丢失尚未保存的文字 | `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js` | 2026-12-15 |
+| [BUG-069](#bug-069) | 已修复 | [P1] 选择后被网页临时禁用的列表会在休眠后丢失选择 | `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js` | 2026-12-15 |
+| [BUG-070](#bug-070) | 已修复 | [P2] 输入到一半的数字和日期被当成空字段，休眠后内容消失 | `crates/orbit-browser-core/src/idle.rs` | 2026-12-15 |
+| [BUG-071](#bug-071) | 已修复 | [P2] 未编辑的日期时间和邮箱控件会阻止标签休眠 | `crates/orbit-browser-core/src/idle.rs` | 2026-12-15 |
 
 ---
 
@@ -842,67 +842,52 @@
 <a id="bug-067"></a>
 ## BUG-067　取消整次退出后，已同意离开的标签再次编辑，下一次关闭会直接丢失草稿
 
-- **状态** `待修复` · P1 · 2026-12-15 · `app/src/browser/{leaving,page_requests}.rs`、`app/src/main.rs`、`crates/orbit-browser-core/src/leaving.rs`、`crates/gpui-cef/src/platform/cef/mod.rs`
-- **复现** 在 B、A 两页各放一个文本框，非空时通过 `window.onbeforeunload` 请求确认。分别输入 `one` 和 `alpha`。退出时先在 B 选“离开”，再在 A 选“留下”。回到仍打开的 B，追加 `two`，确认内容为 `onetwo`。执行“关闭标签页”，B 未再询问就被移除。执行“重新打开关闭的标签页”，文本框为空。
-- **对照** 在 `c814244` 的隔离开发包中，用临时测试入口切换标签并操作原生提示条，再执行浏览器的关闭命令。两轮均复现。B 的编辑计数从 1 变成 2，页面只收到一次离开事件。若第一次直接在 A 选“留下”、不给 B 答复，B 下一次关闭会收到第二次事件并询问。首次操作换成清除后台标签也复现。第二次改为退出时，只同意 A 就会退出。
-- **根因** `crates/orbit-browser-core/src/leaving.rs:150–152,176–185` 移除已同意的页面并在结束时清空本轮集合。`app/src/browser/leaving.rs:44–49,105–113,278–297` 仅在同一轮操作里对新编辑补问，取消时只撤回尚待答复的弹窗。下一次退出重新建立检查记录（`app/src/main.rs:685–686`），单标签关闭则在 `app/src/browser/page_requests.rs:298–316` 直接调用 `crates/gpui-cef/src/platform/cef/mod.rs:1627–1631` 的 `close_browser(0)`。同一网页实例先前已经同意过，实测 CEF 没有再次触发网页的确认。
-- **建议与规避** 在整轮取消后，为仍存活且已经同意过的页面保留需要重新确认的状态，单标签和批量关闭都要检查，换文档时清理。覆盖先同意再取消、未答复就取消、继续编辑后单独关闭和再次退出。取消退出后，先保存这些标签中的草稿，再关闭。
+- **状态** `已修复` · P1 · 2026-12-15 · `app/src/browser/{page_requests,page_events}.rs`、`crates/gpui-cef/src/platform/cef/{handlers,mod,shared}.rs`
+- **根因** 整次退出或批量关闭被取消后，CEF 仍可能沿用先前的关闭同意，跳过下一次 `beforeunload`。页面未弹窗、自动同意时也会发生。
+- **修复** 批量操作单独记录用户的同意，并取消该页在 CEF 中的预关闭。若 CEF 已自动同意，后续编辑使旧答复失效。再次关闭时由浏览器补问，新主文档提交后清除状态。
+- **验证** 回归覆盖离开后取消、自动同意后编辑、反复取消、全员同意、切换文档与 BUG-062。单测见 `batch_acceptance_keeps_the_document_open_until_all_pages_agree`、`edits_only_invalidate_a_close_acknowledged_in_this_document`。
+- **提交** `3c2652b`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
 
 ---
 
 <a id="bug-068"></a>
 ## BUG-068　文本框每次输入都同步默认值时，休眠会丢失尚未保存的文字
 
-- **状态** `待修复` · P1 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs`
-- **复现** 本地页仅有 `<textarea oninput="this.defaultValue=this.value"></textarea>` 和普通按钮，无表单提交、存储或离开提示。输入 `sedna-draft` 后点击按钮。按下文的普通内存警告步骤操作，重新激活后文本变成空字符串。
-- **对照** 移除这一行输入处理，输入同样的文字并失焦，草稿保留。两组都有真实 `input` 事件，差别仅在页面是否同步了 DOM 默认值。未测试具体框架或线上站点。
-- **根因** `crates/orbit-browser-core/src/idle.rs:34–38,70–76` 在 `value === defaultValue` 时直接判定未修改。页面更新 DOM 默认值并不代表内容已经保存。`app/src/browser/page_events.rs:193–198` 记录了编辑，但休眠判断没有使用该信息。
-- **建议与规避** 在渲染器内按控件记录真实输入前的初始状态，结合内容还原、表单重置和文档切换清理，避免仅凭动态默认值解除保护。对照普通文本框、同步默认值、恢复原文和重置。长文提交前先另存或复制。
+- **状态** `已修复` · P1 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js`
+- **根因** 输入处理程序同步更新 `defaultValue` 后，当前值与默认值相等，未保存草稿被当成未修改内容。
+- **修复** 渲染器按控件保留真实编辑前的文本，检查时比较原值。内容还原、表单重置或控件移除后可解除保护。文本留在当前文档中。
+- **验证** `tab-sleep-policy` 和隔离开发包复验。覆盖同步默认值的文本框与多行文本框、普通输入、删除文字、重置和移除控件。
+- **提交** `cf41648`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
 
 ---
 
 <a id="bug-069"></a>
 ## BUG-069　选择后被网页临时禁用的列表会在休眠后丢失选择
 
-- **状态** `待修复` · P1 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs`
-- **复现** 本地页放 `<select id="f" size="3"><option>One</option><option>Two</option></select>` 和一个执行 `f.disabled=true` 的普通按钮。选第二项后点击按钮，选择仍为 `Two`。触发普通内存警告并唤醒，`selectedIndex` 从 `1` 回到 `-1`。
-- **对照** 按钮只让列表失焦、不禁用控件时，选择保持为 `1`。这与 BUG-063 的首项初值问题相互独立。
-- **根因** `crates/orbit-browser-core/src/idle.rs:54–68` 一遇到 `s.disabled` 就返回未修改，跳过选择值比较。网页暂时锁定控件并没有保存用户的选择。
-- **建议与规避** 对曾有真实选择的列表，即使后来禁用也核对选择变化。覆盖初始禁用、选择后禁用、恢复默认项及多选。页面重新加载后核对选项再提交。
+- **状态** `已修复` · P1 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js`
+- **根因** 网页在选择后禁用列表，旧逻辑跳过了该控件的选择比较。
+- **修复** 对收到过真实输入的列表继续比较当前选择和默认项，未编辑过的禁用列表仍可休眠。
+- **验证** `tab-sleep-policy` 和隔离开发包复验。覆盖选择后禁用的单选、多选、恢复默认项及初始禁用的列表。
+- **提交** `cf41648`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
 
 ---
 
 <a id="bug-070"></a>
 ## BUG-070　输入到一半的数字和日期被当成空字段，休眠后内容消失
 
-- **状态** `待修复` · P2 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs`
-- **复现** 分别在空的 `<input type="number">` 输入 `123e`，在 `<input type="date">` 只输入部分年份，随后点击普通按钮。原生控件仍显示已输入字符，`validity.badInput` 为真。触发普通内存警告并唤醒，数字清空，日期恢复占位符。
-- **对照** 完整数字 `123` 保留。两个真正空白的控件都能正常休眠。用 CEF 原生控件的显示文本核对了前后值，单看脚本的 `value` 会漏掉这个问题。
-- **根因** `crates/orbit-browser-core/src/idle.rs:34–38` 在控件的值与默认值相等时直接返回未修改。Chromium 在无法解析中间输入时返回空字符串，与无初值的空字段相同。
-- **建议与规避** 在字符串比较前检查 `validity.badInput`，同时覆盖半成品、完整值及清空操作。切走前先把数字或日期填完整。
+- **状态** `已修复` · P2 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`
+- **根因** 数字或日期未填完时，控件仍显示输入字符，但其 `value` 已是空字符串。
+- **修复** 先检查原生 `validity.badInput`，再比较默认值。保留未完成的输入，真正空白的字段可正常休眠。
+- **验证** `tab-sleep-policy` 和隔离开发包复验。覆盖 `123e`、完整数字、只填部分年份、未输入和清空。
+- **提交** `cf41648`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
 
 ---
 
 <a id="bug-071"></a>
 ## BUG-071　未编辑的日期时间和邮箱控件会阻止标签休眠
 
-- **状态** `待修复` · P2 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs`
-- **复现** 两个本地页分别放 `<input type="datetime-local" value="2026-12-15T11:30:00">` 和 `<input type="email" value=" user@demo.test ">`。不做任何输入，触发普通内存警告，两页均被当作有未保存内容，仍保持加载。
-- **对照** 只将初值分别改为 `2026-12-15T11:30` 和 `user@demo.test`，显示内容相同，两页都能正常休眠。
-- **根因** `crates/orbit-browser-core/src/idle.rs:34–46` 仅对滑块与颜色控件重建原生初值。日期时间省略零秒、邮箱去除首尾空白后，实际值与 HTML 属性字符串不同，导致误判。
-- **建议与规避** 对存在值规范化的类型按浏览器计算出的初值比较，覆盖初始、改值、恢复初值。可控页面可先使用规范化后的初值，普通用户确认无未保存内容后可手动关闭闲置标签。
-
----
-
-### 2026-12-15 复验与普通内存警告复现步骤
-
-基线为 `origin/main` 的 `c814244`，使用 macOS 开发包、独立临时配置和本地 HTTP 页面。BUG-062 在同一次关闭操作内会补问新增或再次编辑的页面。BUG-063 的首项选择及 BUG-064 失焦后的富文本仍在，BUG-065 未操作的滑块和颜色页可以休眠。
-
-BUG-068～071 均按以下步骤重复验证两轮。
-
-1. 每个样例及其对照各用一个普通、未固定的标签页。记录控件显示内容，在页面内留一个仅存在于本次加载中的随机标记。
-2. 切走后再打开至少三个较新的普通标签，使目标页排在三个保留名额之外。通过隔离开发包的 `dev_verify_memory_pressure` 发送 `warning`，不使用 `critical`。
-3. 检查加载状态，重新激活原标签，对比标记与控件的实际内容。标准开发包用于核对休眠判断与卸载结果，带临时测试入口的隔离副本用于切换及检查原标签。
-4. 对应代码在 `crates/orbit-browser-core/src/idle.rs:17,309–320` 和 `app/src/browser/idle.rs:418–465,505–523,564–579`。页面回答无待保存内容后，普通内存警告可以卸载网页，唤醒时重新加载地址。
-
-另有两项已知限制，见 `app/src/browser/idle.rs:10–16`。实测不同端口嵌入的跨源表单会丢失输入，同源对照保留。仅用 `addEventListener("beforeunload", ...)` 保护内存中计数的页面会重载，改用 `window.onbeforeunload` 的对照保留。本轮没有给这两项重复编号。
+- **状态** `已修复` · P2 · 2026-12-15 · `crates/orbit-browser-core/src/idle.rs`
+- **根因** 日期时间省略零秒、邮箱去除首尾空白后，实际值与原始 HTML 属性的字符串不同。
+- **修复** 用脱离文档的原生输入控件还原规范化初值，再与当前值比较。保留文件和多行文本的独立判断。
+- **验证** `tab-sleep-policy` 和隔离开发包复验。覆盖日期时间、邮箱、网址、换行、真实改值与还原，并复验 BUG-065 的滑块和颜色选择器。
+- **提交** `cf41648`。完整复现与对照记录见 `git show 56a7e23:docs/bugs.md`。
