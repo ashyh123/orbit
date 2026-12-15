@@ -2502,6 +2502,10 @@ def check_tab_sleep_policy(ctx: VerifyContext) -> None:
 
             cases = [
                 ("untouched list, range and color controls", "document.activeElement.blur()", False),
+                ("edited email", "document.getElementById('contact').value = 'new@demo.test'", True),
+                ("restored email", "document.getElementById('contact').value = 'user@demo.test'", False),
+                ("edited meeting", "document.getElementById('meeting').value = '2026-12-15T11:31'", True),
+                ("restored meeting", "document.getElementById('meeting').value = '2026-12-15T11:30'", False),
                 ("list first item", "document.getElementById('list').selectedIndex = 0", True),
                 ("list cleared", "document.getElementById('list').selectedIndex = -1", False),
                 ("range edited", "document.getElementById('slider').value = '22'", True),
@@ -2537,6 +2541,47 @@ def check_tab_sleep_policy(ctx: VerifyContext) -> None:
                 raise CheckFailed("blurred rich-text edit was not protected")
             if asks("document.getElementById('rich').remove()"):
                 raise CheckFailed("detached editor still kept the page awake")
+
+            # Drive native controls with trusted input, as changing .value in JS
+            # cannot produce a partially typed number or a user-edited list.
+            def insert(field: str, text: str) -> None:
+                if asks(f"document.getElementById('{field}').focus()"):
+                    raise CheckFailed(f"unexpected draft before editing {field}")
+                require_ok(mcp.call_tool("cdp", {
+                    "tab": tab, "method": "Input.insertText", "params": {"text": text},
+                })[0], f"type in {field}")
+
+            insert("mirrored", "unsaved")
+            if not asks("""
+                const f = document.getElementById('mirrored');
+                f.blur();
+                if (f.value !== 'unsaved' || f.defaultValue !== f.value) throw Error('mirror failed');
+            """):
+                raise CheckFailed("synchronizing defaultValue hid a real edit")
+            if asks("document.getElementById('mirrored').remove()"):
+                raise CheckFailed("a detached text field kept the page awake")
+
+            insert("quantity", "123e")
+            if not asks("""
+                const f = document.getElementById('quantity');
+                f.blur();
+                if (!f.validity.badInput || f.value !== '') throw Error('expected incomplete input');
+            """):
+                raise CheckFailed("incomplete number was treated as empty")
+            if asks("document.getElementById('quantity').value = ''"):
+                raise CheckFailed("cleared number kept the page awake")
+
+            if asks("document.getElementById('list').focus()"):
+                raise CheckFailed("unmodified list kept the page awake")
+            require_ok(mcp.call_tool("press", {"tab": tab, "key": "ArrowDown"})[0], "choose a list option")
+            if not asks("""
+                const list = document.getElementById('list');
+                if (list.selectedIndex < 0) throw Error('list did not receive selection');
+                list.disabled = true;
+            """):
+                raise CheckFailed("disabling a list hid a real selection")
+            if asks("document.getElementById('list').selectedIndex = -1"):
+                raise CheckFailed("a disabled list restored to its initial state kept the page awake")
             _release_quietly(mcp, "tab-sleep-policy done")
 
 
