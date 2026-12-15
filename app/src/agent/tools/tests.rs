@@ -46,9 +46,9 @@ use super::tabs::{
 };
 use super::wait::parse_wait_params;
 use super::workspace::{
-    format_release_text, parse_hand_off_reason, parse_release_keep, parse_release_name,
-    parse_release_present, parse_take_over_params, parse_wait_for_control_config,
-    parse_wait_for_control_timeout, resolve_switch_space_target,
+    format_release_text, format_wait_for_control_exhausted, parse_hand_off_reason,
+    parse_release_keep, parse_release_name, parse_release_present, parse_take_over_params,
+    parse_wait_for_control_config, parse_wait_for_control_timeout, resolve_switch_space_target,
 };
 use super::{does, doing, hits_page_while_dialog_open};
 
@@ -1872,4 +1872,25 @@ fn default_download_dir_override_always_ends_with_separator() {
         "fallback download override must be treated as a directory: {}",
         dir.display()
     );
+}
+
+#[test]
+fn wait_for_control_exhausted_signals_stop_without_retry() {
+    let by_checks = format_wait_for_control_exhausted(20, Some(20));
+    assert_eq!(by_checks["resumed"], json!(false));
+    assert_eq!(by_checks["should_stop"], json!(true));
+    assert_eq!(by_checks["checks"], json!(20));
+    assert_eq!(by_checks["max_checks"], json!(20));
+    let checks_text = by_checks["text"].as_str().unwrap();
+    assert!(checks_text.contains("Control was not handed back after 20 checks."));
+    assert!(checks_text.contains("Do not call wait_for_control again"));
+
+    let by_timeout = format_wait_for_control_exhausted(7, None);
+    assert_eq!(by_timeout["resumed"], json!(false));
+    assert_eq!(by_timeout["should_stop"], json!(true));
+    assert_eq!(by_timeout["checks"], json!(7));
+    assert!(by_timeout.get("max_checks").is_none());
+    let timeout_text = by_timeout["text"].as_str().unwrap();
+    assert!(timeout_text.contains("Timed out waiting for the person to hand control back."));
+    assert!(timeout_text.contains("Do not call wait_for_control again"));
 }

@@ -1153,6 +1153,26 @@ fn check_control_paused(
         .map_err(|_| no_window())
 }
 
+pub(super) fn format_wait_for_control_exhausted(checks: u32, max_checks: Option<u32>) -> Value {
+    match max_checks {
+        Some(limit) => json!({
+            "text": format!(
+                "Control was not handed back after {limit} checks. Do not call wait_for_control again; report the blocker to the user and stop so they can respond."
+            ),
+            "resumed": false,
+            "should_stop": true,
+            "checks": checks,
+            "max_checks": limit,
+        }),
+        None => json!({
+            "text": "Timed out waiting for the person to hand control back. Do not call wait_for_control again; report the blocker to the user and stop so they can respond.",
+            "resumed": false,
+            "should_stop": true,
+            "checks": checks,
+        }),
+    }
+}
+
 pub(super) async fn wait_for_control(
     connection: u64,
     params: &Value,
@@ -1176,20 +1196,10 @@ pub(super) async fn wait_for_control(
                 }));
             }
             if checks >= limit {
-                return Ok(json!({
-                    "text": format!("Control was not handed back after {limit} checks."),
-                    "resumed": false,
-                    "checks": checks,
-                    "max_checks": limit,
-                }));
+                return Ok(format_wait_for_control_exhausted(checks, Some(limit)));
             }
             if explicit_timeout && std::time::Instant::now() >= deadline {
-                return Ok(json!({
-                    "text": "Timed out waiting for the person to hand control back.",
-                    "resumed": false,
-                    "checks": checks,
-                    "max_checks": limit,
-                }));
+                return Ok(format_wait_for_control_exhausted(checks, None));
             }
             let next_check = std::time::Instant::now() + config.poll_interval;
             loop {
@@ -1208,12 +1218,7 @@ pub(super) async fn wait_for_control(
                     }));
                 }
                 if explicit_timeout && std::time::Instant::now() >= deadline {
-                    return Ok(json!({
-                        "text": "Timed out waiting for the person to hand control back.",
-                        "resumed": false,
-                        "checks": checks,
-                        "max_checks": limit,
-                    }));
+                    return Ok(format_wait_for_control_exhausted(checks, None));
                 }
             }
         }
@@ -1229,11 +1234,7 @@ pub(super) async fn wait_for_control(
             }));
         }
         if std::time::Instant::now() >= deadline {
-            return Ok(json!({
-                "text": "Timed out waiting for the person to hand control back.",
-                "resumed": false,
-                "checks": checks,
-            }));
+            return Ok(format_wait_for_control_exhausted(checks, None));
         }
         cx.background_executor()
             .timer(Duration::from_millis(100))
