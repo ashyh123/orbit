@@ -1,43 +1,59 @@
 # Sedna 当前计划
 
-2026-12-15 更新 · [文档索引](README.md) · [产品路线图](agent-roadmap.md) · [验证指南](development.md#testing-and-typechecking)
+2026-12-16 更新 · [文档索引](README.md) · [产品路线图](agent-roadmap.md) · [验证指南](development.md#testing-and-typechecking) · [Bug 台账](bugs.md)
 
-**本轮目标是让后台任务的结果可核实。** 用户继续操作前台页面时，Agent 的提交应只生效一次，读回的结果和截图应反映本次操作。任务结束后，用户能接收保留的标签，其余临时资源应释放。
+**战略聚焦：全面收缩至 macOS 单端打磨，将 Sedna 建设为纯本地 Personal Agent（PA）脚手架。**
+Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”的纯脚手架原则；通过聚焦 macOS 原生日常体验、重构核心 UI、开放用户的真实登录态（Profile 与 Cookie）与通用采集能力、并把本地 Skills 体系做成一等能力，让任意外部 Personal Agent 都能安全高效地接管、收集并向用户反馈信息。
 
-12 月 12 日的预览实测基于 `v0.3.7`（`b266ab6`）之后的本地工作树，详见[预览版复验范围](reports/performance-preview-2026-12-12.zh-CN.md#复验范围)。12 月 15 日的脚本复验使用 `b7c2ecf` 的开发包，两批数据分别记录。
+## 里程碑总览
 
-## 原方案进度
+| 里程碑 | 优先级 | 主题 | 核心目标与验收标准 |
+| --- | --- | --- | --- |
+| **M0** | P0 | **彻底收缩至 macOS-only** | 下线 Windows / Linux CI 任务并清理非 macOS 跨平台代码路径；`just fmt-check && just clippy && just test` 与 macOS CI 全绿，仓库不再维护多端构建负担 |
+| **M1** | P0 | **基础 UI 视觉与布局重构** | 重构侧栏、顶栏、命令栏（`⌘L`/`⌘T`）与新标签页的视觉质感与信息密度；双布局均通过 `just ui-review --check`、`just smoke`，按键响应与焦点/中文输入零回退 |
+| **M2** | P0 | **Personal Agent 通用脚手架** | 围绕“只要有 Cookie 和 Profile 就能打通一切”，建设会话资产发现、真实浏览器上下文通用采集、登录/2FA 平滑交接与本地 API/Webhook 交付通道 |
+| **M3** | P1 | **本地 Skills 体系升级** | 将 `~/.sedna/skills` 升级为带参数/输出 Schema、域与登录态前置检查、故障诊断的一等本地技能平台，并自动暴露给 `sedna mcp` 与外部 PA |
 
-| 工作项 | 已知结果 | 验收状态 |
-| --- | --- | --- |
-| [验证脚本](../scripts/test_harness_results.py)和[热切换统计](../scripts/test_perf_space.py) | 12 月 15 日在本地开发包上复验，冒烟 24 项、Agent 17 项通过。两个 Space 各一页，准备阶段 1 次另计，24 次热切换有效，最大回调间隔 P95 为 26.46 ms | 未知检查名、零项执行、无可比指标均返回非零。唤醒与中断单列，全部中断时判失败。详见[统计口径](benchmarks/README.md#space-switch--frame-pacing-benchmarks) |
-| 同页并发读取 | 预览版 100 组都读到 40 条评论。另一临时构建在编译负载下有 2/100 组仍停在 20 条 | 预览样本通过。需要分别检查读数一致和动作生效 |
-| 新文档首次点击 | 本地 SPA 三轮各 100 次，每次只收到一次可信点击 | 预览样本通过。保留超时、漏点、重复点击和快照遗漏的分项检查 |
-| CLI 命名会话 | 创建 P50 11.65 ms，热调用 P95 6.75 ms，关闭 P95 7.49 ms | 本机交替测量达标，保留同名复用与清理检查 |
-| 同步表单 | 默认 P50 340.25 ms。显式等待本次确认文本时 P50 89.50 ms、P95 174.90 ms | 未达 P50 ≤ 100 ms、P95 ≤ 150 ms 的目标 |
-| 命令栏和 Space 切换 | 两个热 Space 各一页，三轮最大回调间隔 P95 均低于 33 ms | 热切换通过初筛。⌘T、⌘L 到首字回显的 P95 ≤ 50 ms 仍待实测 |
+---
 
-原始目标见[性能方案](reports/performance-plan-2026-12-12.zh-CN.md#建议排期)，样本和对照见[预览版实测](reports/performance-preview-2026-12-12.zh-CN.md)。其中的测试数量只适用于当时的构建。
+## M0：彻底收缩至 macOS-only（CI + 跨平台代码清理）
 
-## 下一批建议
+- **CI 减负**：从 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 移除 `Linux Check & Build`、`Windows Check & Build` 与 `orbit-agent (Linux)`，保留 `Detect changes`、`rustfmt`、`Python tests` 与 `macOS Check & Build`。
+- **代码与构建清理**：删除 `xtask/src/bundle_linux.rs`、`xtask/src/bundle_windows.rs` 与 `justfile` 中的 `[linux]`/`[windows]` 配方；系统清理 `app/`、`crates/gpui-cef/`、`crates/orbit-*` 与 `xtask/` 中的非 macOS `#[cfg]` 分支与条件桩代码（`crates/gpui-pilot` 保持独立可导出形态不变）。
+- **文档对齐**：更新 `AGENTS.md`、`README.md` 与 [开发指南](development.md) 为 macOS-only。
+- **完成标准**：macOS 全工作区构建、单测、rustdoc 与打包门禁全绿；开发与 CI 不再为 Windows / Linux 产生维护或阻塞成本。
 
-建议用同一构建排查并发问题。12 月 15 日复验中，`reopen-closed-tab` 和 `crash-restore` 曾分别未打开目标页、未等到两窗活动标签写入会话，后续整轮冒烟通过。`agent-trusted-click-pipeline` 曾在点击链接后读到旧路径，单项复测通过。这三项仍需排查，保留原有断言。
+## M1：浏览器基础视觉与布局重构（侧栏 / 顶栏 / 命令栏 / 新标签页）
 
-| 优先级 | 先做什么 | 怎样判断完成 |
-| --- | --- | --- |
-| P0 | [发布预检](release.md#preflight)与实际构建对应 | 预检通过后再改源码，常规 `release` 和 `release-signed` 不能沿用旧标记。测量报告记录实际浏览器和 CLI 的摘要 |
-| P0 | 用真实 CEF 检查同页读取和[并发提交](../scripts/agent_harness_pkg/bench.py) | 两个 Page 句柄指向同一标签，交换读取顺序后都能读到新增内容。按提交序号检查漏点和重复，预热单列 |
-| P0 | 核对截图是否反映刚完成的操作 | 单实例分别施加 CPU 和图形负载，逐次核对页面状态与截图像素。多实例干扰单独记录 |
-| P1 | 检查任务交接和资源回收 | 后台任务不切换前台标签，交接只保留指定内容。临时 Space 和会话正常退出。冻结后唤醒的页面可继续操作，草稿保留 |
-| P1 | 验收[原生界面](native-ui-access.zh-CN.md) | 核对私密窗口新标签页的历史记录和快捷方式来源，确认私密浏览记录不会出现在普通窗口。⌘T、⌘L 到首字回显达到上表目标，中文输入不中断，Esc 后焦点恢复 |
-| P1 | 缩短表单等待，减少注册、设置与预约的模型轮数 | 先验证异步结果和提交次数，再对照上表时延。分开报告业务生效、Agent 正常结束和额外提交。用未参与调优的任务复测 |
-| P1 | 让 `fill` 支持自定义 `role=radio` 组（`type=time` 写进别的字段已修复） | 单选组由一次 `fill` 设好。见[表单轮数实测](benchmarks/README.md#open-ended-agent-tasks-just-bench-agent-tasks)（2026-12-14：设置页 MCP 43 → 18 轮，盲测结账页 32 → 20 轮） |
+- **聚焦范围**：围绕日常浏览主界面做重构，而非零散修补：
+  1. **侧栏（Sidebar）**：Spaces 切换、固定标签与文件夹、Today 分区、筛选与后台状态的信息层级与视觉降噪。
+  2. **顶栏与顶部标签模式（Toolbar / Top Tabs）**：控件间距、标签可读性、扩展与空间状态入口收敛。
+  3. **命令栏（Command Bar）**：`⌘L` / `⌘T` 的排版、搜索/历史/本地 Skills 触发体验与首字回显速度。
+  4. **新标签页（New Tab Page）**：整体视觉质感、快捷方式与日常启动信息密度。
+- **推进方式**：先做设计/原型对齐，再分模块增量落地，避免与主干热点文件产生大面积冲突。
+- **完成标准**：侧栏与顶栏双布局均通过 `just ui-review --check` 与 `just smoke`；⌘T、⌘L、焦点恢复、中文输入法（IME）、窄窗口及浅/深色主题无回归。
 
-并行测试曾读到旧帧，串行换色测试 100 次都正确。两组结果不能区分多实例干扰和渲染延迟。排查时保留失败样本，并记录是否触发[等帧超时回退](../app/src/agent/tools.rs)。
+## M2：Personal Agent 通用脚手架（只要有 Cookie 和 Profile 就能打通一切）
 
-## 验证与交付
+不预先写死特定站点爬虫，而是为任意外部 Personal Agent 提供统一的已登录站点底座：
 
-- 从 [开发验证指南](development.md#testing-and-typechecking) 选择检查。用 `just smoke --list`、`just verify --list` 和 `just bench-agent --list` 对照当前工作树。确认报告实际执行了预期用例。
-- 真实窗口测试在解锁的 Mac 上串行运行。并发实验在同一套隔离环境内施加指定负载，保留构建标识、参数、成功数、失败阶段和原始样本。
-- [外部模型任务评测](benchmarks/README.md#open-ended-agent-tasks-just-bench-agent-tasks)单独运行。现有 `heldout` 任务已参与调优，保留作回归，另留盲测任务。日常回归使用本地页面。
-- 进度变化时更新本页，附验证记录或提交。已确认的缺陷记在 [Bug 台账](bugs.md)，长期取舍记在[路线图](agent-roadmap.md)。有日期的报告归档在 `docs/reports/`，并保留其原始数据。
+- **会话资产发现（Auth Context & Session Inventory）**：让外部 PA 能查询可用 Profile、Space 与已登录域名会话状态，支持 Chrome / Arc / Safari / Firefox 的 Cookie 与 Profile 导入及主 Profile / `clone_space` 静默复用，无需前台切走用户视线。
+- **通用已登录采集（Universal Authenticated Collection）**：强化真实浏览器上下文 `fetch` / `fetchAll`、结构化感知（`p.describe`、`p.collections`、`p.changes`、网络/XHR 捕获），让 PA 对任意已登录站点都能以低 token、高确定性的 JSON 读取内容。
+- **平滑鉴权交接（Auth Handoff）**：当任意站点遇到登录过期、验证码或 2FA 时，统一触发通知并定位到对应标签页让用户登录一次，完成后无感交还给 PA 继续执行。
+- **PA 桥接与交付（Bridge & Delivery）**：在 `sedna mcp` / `sedna run` / `agent.sock` 之上补齐本地 API、页面监听/事件回调与 Webhook 投递，方便外部 PA 定时或按事件拉取并把结果反馈给用户。
+- **完成标准**：任意已登录网站均可通过统一接口完成发现、采集、状态回传与异常登录接管，且不打断用户前台浏览。
+
+## M3：本地 Skills 体系升级（基于 `~/.sedna/skills`）
+
+- **结构化 Skill 契约**：升级 [skills_store.rs](../crates/orbit-agent/src/skills_store.rs)，为 `<name>.js` + `.meta.json` 增加入参 Schema、输出结构说明、依赖域名与登录态前置校验、只读/写入分级及执行诊断信息（站点 DOM 变更时定位失效步骤）。
+- **自动发现与双端调用**：保存的本地 Skill 自动暴露给 `sedna mcp` 与 `sedna skill` CLI，并在命令栏（`⌘L`）和浏览器界面中支持检索与一键运行。
+- **录制 → 固化闭环**：打通 `sedna record` / Agent 生成脚本到保存为本地 Skill 的链路，让任何已登录站点的工作流都能快速沉淀为可复用资产。
+- **完成标准**：覆盖「录制/保存 → Schema 与登录态预检 → MCP/CLI 自动发现与执行 → 失效诊断」完整单测与真机验证。
+
+---
+
+## 持续工程底座与发布门禁
+
+- **日常门禁**：提交前执行 `just fmt-check && just clippy && just test`；真实 macOS 窗口套件（`just smoke`、`just verify`、`just ui-review`、`just preflight`）必须在解锁的 Mac 上串行执行，详见[开发验证指南](development.md#testing-and-typechecking)与[发布说明](release.md#preflight)。
+- **历史基线归档**：`v0.3.7`–`v0.4.1` 期间关于并发读取、同步表单与 Space 热切换的阶段性数据及[性能方案](reports/performance-plan-2026-12-12.zh-CN.md)、[预览版实测](reports/performance-preview-2026-12-12.zh-CN.md)保留在 `docs/reports/` 与[基准文档](benchmarks/README.md)中作为回归参考。
+- **台账与路线**：已复现缺陷统一记录在 [Bug 台账](bugs.md)，长期架构边界与已交付里程碑维护在[产品路线图](agent-roadmap.md)。

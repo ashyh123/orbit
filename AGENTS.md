@@ -1,7 +1,7 @@
 # Sedna — Agent & Contributor Map
 
-Sedna is a **macOS-first** desktop browser (Windows/Linux port in progress; macOS is the only shipped platform) built on **Rust + GPUI (vendored Zed) + CEF 158**.
-Core product rule: **Sedna has no AI in it.** No model, no chat UI, no API key, and no external AI service calls. It exposes a local BYO-Agent interface (`sedna mcp` / `sedna run` / `agent.sock`), enabled by default (`agents: true`) under Settings › Experimental › Let agents use Sedna.
+Sedna is a **macOS-only** desktop browser (Windows/Linux support has been paused and is scheduled for removal in M0) built on **Rust + GPUI (vendored Zed) + CEF 158**.
+Core product rule: **Sedna has no AI in it.** No model, no chat UI, no API key, and no external AI service calls. It acts as a local Personal Agent (PA) scaffolding / BYO-Agent interface (`sedna mcp` / `sedna run` / `agent.sock`), enabled by default (`agents: true`) under Settings › Experimental › Let agents use Sedna.
 
 ## Where to start
 
