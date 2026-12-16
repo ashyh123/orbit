@@ -18,7 +18,7 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 
 ## M0：彻底收缩至 macOS-only（CI + 跨平台代码清理，已完成）
 
-- **CI 减负**：从 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 移除 `Linux Check & Build`、`Windows Check & Build` 与 `orbit-agent (Linux)`，保留 `Detect changes`、`rustfmt`、`Python tests` 与 `macOS Check & Build`。
+- **CI 退场与本地分级验证**：已下线每次 push/PR 自动触发的 `.github/workflows/ci.yml` 与 `nightly.yml`（仅保留每日巡检 `cef-watch.yml`），日常迭代改用本地变更感知、带指纹缓存的 `just v`（及 `just v --app`），发版前统一运行 `just preflight` / `just preflight --full`。
 - **代码与构建清理**：删除 `xtask/src/bundle_linux.rs`、`xtask/src/bundle_windows.rs` 与 `justfile` 中的 `[linux]`/`[windows]` 配方；系统清理 `app/`、`crates/gpui-cef/`、`crates/orbit-*` 与 `xtask/` 中的非 macOS `#[cfg]` 分支与条件桩代码（`crates/gpui-pilot` 保持独立可导出形态不变）。
 - **文档对齐**：更新 `AGENTS.md`、`README.md` 与 [开发指南](development.md) 为 macOS-only。
 - **完成标准**：macOS 全工作区构建、单测、rustdoc 与打包门禁全绿；开发与 CI 不再为 Windows / Linux 产生维护或阻塞成本。
@@ -54,6 +54,6 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 
 ## 持续工程底座与发布门禁
 
-- **日常门禁**：提交前执行 `just fmt-check && just clippy && just test`；真实 macOS 窗口套件（`just smoke`、`just verify`、`just ui-review`、`just preflight`）必须在解锁的 Mac 上串行执行，详见[开发验证指南](development.md#testing-and-typechecking)与[发布说明](release.md#preflight)。
+- **日常门禁**：日常迭代运行 `just v`（按变更自动裁剪并缓存指纹；`just v --app` 补跑受影响真机用例）或显式全量 `just fmt-check && just clippy && just test`；真实 macOS 窗口套件（`just smoke`、`just verify`、`just ui-review`、`just preflight` / `just preflight --full`）必须在解锁的 Mac 上串行执行，详见[开发验证指南](development.md#testing-and-typechecking)与[发布说明](release.md#preflight)。
 - **历史基线归档**：`v0.3.7`–`v0.4.1` 期间关于并发读取、同步表单与 Space 热切换的阶段性数据及[性能方案](reports/performance-plan-2026-12-12.zh-CN.md)、[预览版实测](reports/performance-preview-2026-12-12.zh-CN.md)保留在 `docs/reports/` 与[基准文档](benchmarks/README.md)中作为回归参考。
 - **台账与路线**：已复现缺陷统一记录在 [Bug 台账](bugs.md)，长期架构边界与已交付里程碑维护在[产品路线图](agent-roadmap.md)。

@@ -196,10 +196,16 @@ commands. When writing a test, fixture, benchmark or workflow, follow the
 
 ```sh
 just check                           # cargo check --workspace while editing
-just fmt-check && just clippy && just test   # before pushing
+just v                               # diff-aware, cached fast checks (fmt/clippy/test/python)
+just v --app                         # also bundle & run impacted smoke/agent checks
+just v --dry-run                     # inspect what `just v` would run for current diff
+just fmt-check && just clippy && just test   # explicit full static checks
 ```
 
-`just fmt-check` leaves the vendored Zed workspace alone. Avoid `cargo fmt --all`.
+`just v` inspects uncommitted changes and the branch diff against `origin/main`,
+skips untouched crates, and caches passing working-tree fingerprints under
+`target/verify-cache/` (use `--no-cache` or `--all` to bypass). `just fmt-check`
+leaves the vendored Zed workspace alone. Avoid `cargo fmt --all`.
 Clippy checks all workspace targets with warnings as errors. `just test` runs
 the Rust workspace tests and discovers Python contract tests under `scripts/`.
 To narrow a failure, run the relevant command directly.
@@ -268,20 +274,17 @@ For performance work, use `just bench-agent --list` to select scenarios and
 the results. [Benchmarks](benchmarks/README.md) also covers the separate
 external-agent task benchmark, which can incur API charges.
 
-### CI and release checks
+### Local verification and release checks
 
-[CI](../.github/workflows/ci.yml) selects jobs by changed paths on pull
-requests. Markdown and docs-only changes normally skip the test jobs.
-Python scripts trigger the Python suite. For code changes, draft PRs run
-formatting and Python tests. Ready PRs add workspace Clippy, tests, bundle
-builds, and rustdoc with warnings as errors on macOS. Pushes to `main` and manual
-runs select the full set. [Nightly](../.github/workflows/nightly.yml)
-builds the ad-hoc macOS release with `--skip-preflight`.
+Automatic GitHub Actions build CI (`ci.yml` and `nightly.yml`) has been retired
+so solo macOS iteration has zero remote queue wait; only the daily CEF version
+watch (`.github/workflows/cef-watch.yml`) remains.
 
-Neither workflow launches the browser. Before a release or tag, run
-[`just preflight`](release.md#preflight) locally on the clean commit.
-It runs smoke and a subset of verify. Run the full agent suite separately
-when changing agent, Space or rendering behavior.
+Use `just v` (and `just v --app` for impacted real-browser checks) during daily
+development. Before a release or tag, run
+[`just preflight`](release.md#preflight) (or `just preflight --full` to run the
+full agent suite with `--leak`) locally on the clean commit. Run `just smoke`
+and `just verify` separately when doing broad agent, Space, or rendering work.
 
 ### The smoke test
 

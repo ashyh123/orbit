@@ -52,18 +52,18 @@ run `bash scripts/vendor-gpui.sh` before Cargo reads the workspace.
 
 ### 3-Tier Verification Workflow
 
-1. Run `just fmt-check && just clippy && just test` before pushing. This covers the Rust workspace and Python contract tests. Do not run `cargo fmt --all`, which would touch `vendor/zed`.
-2. Run `just bundle && just smoke` for the browser CDP suite on macOS. Use `just smoke --list` for the current checks.
+1. **Daily diff-aware check (`just v`)**: Runs only the static checks impacted by your branch/working-tree diff and caches passing tree fingerprints in `target/verify-cache/` (`just v --app` also runs impacted `smoke` / `verify` checks; `just v --all` forces full static checks; `just v --dry-run` previews). For explicit full static checks, run `just fmt-check && just clippy && just test` (do not run `cargo fmt --all`, which would touch `vendor/zed`).
+2. Run `just bundle && just smoke` for the full browser CDP suite on macOS. Use `just smoke --list` for the current checks.
 3. Run `just verify` against the bundle for agents, Spaces, and OSR. Use `just verify --list` for check IDs and optional groups. `--leak` adds `cycle-leak-probe`. `--sleep` adds the longer tab and Space sleep checks.
 
-Run the browser suites one at a time on an unlocked Mac. CI does not launch
-Sedna. For selectors, `--live`, and isolated builds, see the
+Run the browser suites one at a time on an unlocked Mac. Automatic push/PR CI has been retired in favor of local verification; for selectors, `--live`, and isolated builds, see the
 [verification guide](docs/development.md#testing-and-typechecking).
 
 ### Release preflight
 
 Before a release or tag, run [`just preflight`](docs/release.md#preflight)
-on a clean checkout. It runs the fast checks, rustdoc, smoke, and the
+(or `just preflight --full` to include the full agent suite with `--leak`)
+on a clean checkout. It runs the full static checks, rustdoc, smoke, and the
 [selected agent checks](xtask/src/preflight.rs) and marks HEAD in
 `target/preflight/`. The mark applies to that commit. Use `just preview`
 to try local changes in a separate optimized app.
@@ -79,4 +79,4 @@ and include them in the local report. Keep suggestions and unverified
 findings in the report. Leave product code unchanged unless asked to fix it.
 
 Follow the [testing and harness rules](.agents/rules/testing-and-harness.md)
-whenever adding or modifying tests, harnesses, fixtures, benchmarks, or CI workflows.
+whenever adding or modifying tests, harnesses, fixtures, or benchmarks.

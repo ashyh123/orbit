@@ -28,6 +28,7 @@ mod sign;
 mod sparkle;
 mod telemetry;
 mod updates;
+mod verify;
 
 use std::path::{Path, PathBuf};
 
@@ -58,8 +59,12 @@ usage: cargo run -p xtask -- [task]
   bundle [--no-build]  build the dev profile into target/bundle (the default);
                        --no-build assembles from already-built binaries
   preview              build a local ad-hoc macOS preview with its own profile
-  preflight            on a clean tree: fmt, clippy, tests, bundle, smoke
-                       test and agent checks, then mark HEAD as passed
+  verify [--app] [--all] [--dry-run] [--no-cache]
+                       diff-aware, fingerprinted local check (`just v`);
+                       --app also runs impacted smoke/agent checks in the bundle
+  preflight [--full]   on a clean tree: fmt, clippy, tests, bundle, smoke
+                       test and agent checks, then mark HEAD as passed;
+                       --full runs the full agent suite with --leak
   release [--signed] [--allow-stock-cef] [--skip-preflight]
                        build the release profile into target/release-bundle;
                        refuses a HEAD that has not passed preflight, and a
@@ -87,7 +92,15 @@ enum Task {
     Bundle {
         no_build: bool,
     },
-    Preflight,
+    Verify {
+        app: bool,
+        all: bool,
+        dry_run: bool,
+        no_cache: bool,
+    },
+    Preflight {
+        full: bool,
+    },
     Release {
         signed: bool,
         allow_stock_cef: bool,
@@ -148,10 +161,22 @@ fn parse(args: &[String]) -> anyhow::Result<Task> {
                 no_build: flags.contains(&"--no-build"),
             })
         }
-        "preflight" => {
-            allow_flags(&[])?;
+        "verify" => {
+            allow_flags(&["--app", "--all", "--dry-run", "--no-cache"])?;
             no_path()?;
-            Ok(Task::Preflight)
+            Ok(Task::Verify {
+                app: flags.contains(&"--app"),
+                all: flags.contains(&"--all"),
+                dry_run: flags.contains(&"--dry-run"),
+                no_cache: flags.contains(&"--no-cache"),
+            })
+        }
+        "preflight" => {
+            allow_flags(&["--full"])?;
+            no_path()?;
+            Ok(Task::Preflight {
+                full: flags.contains(&"--full"),
+            })
         }
         "release" => {
             allow_flags(&["--signed", ALLOW_STOCK_FLAG, SKIP_PREFLIGHT])?;
@@ -289,7 +314,22 @@ fn main() -> anyhow::Result<()> {
             sign_bundle(&app, &Signer::AdHoc, None)?;
             println!("{}", app.display());
         }
-        Task::Preflight => preflight::run(&workspace_root(), &target)?,
+        Task::Verify {
+            app,
+            all,
+            dry_run,
+            no_cache,
+        } => verify::run(
+            &workspace_root(),
+            &target,
+            verify::Options {
+                app,
+                all,
+                dry_run,
+                no_cache,
+            },
+        )?,
+        Task::Preflight { full } => preflight::run(&workspace_root(), &target, full)?,
         Task::Release {
             signed,
             allow_stock_cef,
@@ -489,9 +529,47 @@ mod tests {
                 skip_preflight: true
             }
         );
-        assert_eq!(parse(&args(&["preflight"])).unwrap(), Task::Preflight);
+        assert_eq!(
+            parse(&args(&["preflight"])).unwrap(),
+            Task::Preflight { full: false }
+        );
+        assert_eq!(
+            parse(&args(&["preflight", "--full"])).unwrap(),
+            Task::Preflight { full: true }
+        );
         assert!(parse(&args(&["preflight", "--skip-preflight"])).is_err());
         assert!(parse(&args(&["bundle", "--skip-preflight"])).is_err());
+    }
+
+    #[test]
+    fn verify_parses_its_flags_and_rejects_paths() {
+        assert_eq!(
+            parse(&args(&["verify"])).unwrap(),
+            Task::Verify {
+                app: false,
+                all: false,
+                dry_run: false,
+                no_cache: false,
+            }
+        );
+        assert_eq!(
+            parse(&args(&[
+                "verify",
+                "--app",
+                "--all",
+                "--dry-run",
+                "--no-cache"
+            ]))
+            .unwrap(),
+            Task::Verify {
+                app: true,
+                all: true,
+                dry_run: true,
+                no_cache: true,
+            }
+        );
+        assert!(parse(&args(&["verify", "Some.app"])).is_err());
+        assert!(parse(&args(&["verify", "--full"])).is_err());
     }
 
     #[test]

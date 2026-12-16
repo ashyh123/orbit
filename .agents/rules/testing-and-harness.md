@@ -1,11 +1,11 @@
 ---
 trigger: model_decision
-description: "在 Sedna 仓库中编写、修改、重构或运行单元测试、集成测试、E2E/Smoke/Agent Harness、基准测试或 GitHub Actions CI 配置时适用。"
+description: "在 Sedna 仓库中编写、修改、重构或运行单元测试、集成测试、E2E/Smoke/Agent Harness 或基准测试时适用。"
 ---
 
-# Sedna Testing, Harness & CI Standards
+# Sedna Testing & Harness Standards
 
-在 Sedna 中新增或修改测试、验证脚本、基准测试或 CI 工作流时，统一遵循以下工程原则：
+在 Sedna 中新增或修改测试、验证脚本或基准测试时，统一遵循以下工程原则：
 
 ## 1. 测试分层与落点
 - **纯逻辑下沉到 Rust 单测**：URL/配置/导入解析（`browser_import*`）、协议帧、权限状态机、脚本变换、`xtask` 发布逻辑优先写 `#[cfg(test)]` 单测，不依赖启动完整 `.app`。
@@ -32,16 +32,13 @@ description: "在 Sedna 仓库中编写、修改、重构或运行单元测试�
 - **结构化产物**：E2E Harness 应输出机器可读结果（JSON，并逐步补齐 JUnit XML 以接入 CI 趋势/抖动追踪）。
 - **清理过期 xfail**：`EXPECTED_FAILURES` 命中 `FIXED` 时应显式告警或支持严格模式失败，避免过时豁免长期堆积。
 
-## 5. 选择验证层级
+## 5. 两级本地验证体系（日常极速 + 发版全量）
 
-命令、筛选参数和 CI 范围见[开发验证指南](../../docs/development.md#testing-and-typechecking)。检查清单由 `just smoke --list` 和 `just verify --list` 输出。
+命令、筛选参数和本地验证范围见[开发验证指南](../../docs/development.md#testing-and-typechecking)。检查清单由 `just smoke --list` 和 `just verify --list` 输出。
 
-- 提交前运行 `just fmt-check && just clippy && just test`。修改 MCP 文档时可单独运行 `cargo test -p orbit-agent --test docs_tools`，纯文档 PR 可能跳过该检查。
-- 需要真实浏览器时，在已解锁的 Mac 上先运行 `just bundle && just smoke`，再运行 `just verify`。检查报告中实际执行和跳过的用例。泄漏和休眠检查分别使用 `--leak` 和 `--sleep`。
-- [CI](../../.github/workflows/ci.yml) 按变更路径和 PR 状态选择检查。[Nightly](../../.github/workflows/nightly.yml) 验证 macOS 发布包构建。两者均不启动浏览器。发布或打标签前按[发布预检](../../docs/release.md#preflight)执行本地验证。
-- [性能与任务基准](../../docs/benchmarks/README.md)单独运行。外部模型和真实网站仅用于专项评测，PR 回归继续使用本地确定性用例。
-
-## 6. GitHub Actions CI 规范
-- 所有 Workflow / Job 必须显式声明最小 `permissions:` 与 `timeout-minutes:`。
-- 缓存 key 必须绑定真实输入：`vendor/zed` 绑定 `scripts/vendor-gpui.sh` + `patches/*.patch` 哈希；`.cef` 绑定 `Cargo.lock` 中 `cef` 版本，禁止硬编码版本号；macOS Rust 缓存统一共享 `macos-ci-v2`（配合 `CARGO_PROFILE_DEV_OPT_LEVEL=0`、`CARGO_PROFILE_DEV_DEBUG=0` 与依赖 `opt-level=1`）。
-- 文档检查（`cargo doc --workspace --no-deps`）需纳入 CI 覆盖。
+- **日常迭代（`just v`）**：按当前分支 / 工作区变更文件自动裁剪检查范围，并按 Git tree + 脏文件指纹缓存在 `target/verify-cache/`（工作区未变时秒级命中）：
+  - `just v`：只跑受影响的静态检查（`fmt` / `clippy` / `test` / Python 单测）；仅改文档时自动跳过或仅跑 `docs_tools`。
+  - `just v --app`：在静态检查基础上，按变更路径自动挑选受影响的 `smoke` / `agent` 真机子集执行；`just v --all` 强制全量静态检查；`just v --dry-run` 仅打印计划。
+- **全量与发版门禁（`just preflight`）**：仓库已下线每次 push / PR 自动触发的云端构建 CI（仅保留每日巡检 `.github/workflows/cef-watch.yml`）。发布或打标签前在干净工作树上运行 `just preflight`（或 `just preflight --full` 跑全量 agent 套件与 `--leak`），见[发布预检](../../docs/release.md#preflight)。
+- **真机注意事项**：需要真实浏览器时，在已解锁的 Mac 上串行运行（`just bundle && just smoke` / `just verify` / `just v --app`）。检查报告中实际执行和跳过的用例；泄漏和休眠检查分别使用 `--leak` 和 `--sleep`。
+- [性能与任务基准](../../docs/benchmarks/README.md)单独运行。外部模型和真实网站仅用于专项评测，回归继续使用本地确定性用例。

@@ -82,7 +82,10 @@ fn tag_message(version: &str) -> String {
 
 /// Runs everything, and marks the commit if all of it passed. The tree has to
 /// be clean, or the mark would vouch for a commit that was not what ran.
-pub fn run(root: &Path, target: &Path) -> anyhow::Result<()> {
+///
+/// With `full`, runs the full agent suite with `--leak` instead of only the
+/// core `AGENT_CHECKS` subset.
+pub fn run(root: &Path, target: &Path, full: bool) -> anyhow::Result<()> {
     releases::check_clean(&git(root, &["status", "--porcelain"])?)?;
     let commit = head(root)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -151,8 +154,12 @@ pub fn run(root: &Path, target: &Path) -> anyhow::Result<()> {
         .arg(&app)
         .arg("--out")
         .arg(out.join("verify"));
-    for check in AGENT_CHECKS {
-        verify.args(["--only", check]);
+    if full {
+        verify.arg("--leak");
+    } else {
+        for check in AGENT_CHECKS {
+            verify.args(["--only", check]);
+        }
     }
     cmd::run(&mut verify).context("the agent checks failed")?;
 

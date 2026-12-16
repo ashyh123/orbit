@@ -501,9 +501,7 @@ Back up first: an engine upgrade can damage a profile.
 3. Make it build. `crates/gpui-cef/src/platform/cef/` is where the API changes
    land, and a new major can change the handlers' signatures. Typecheck, then
    `cargo test --workspace`.
-4. Review the resolved `cef` version in `Cargo.lock`. Both
-   [CI](../.github/workflows/ci.yml) and [nightly](../.github/workflows/nightly.yml)
-   derive the CEF cache key from it automatically.
+4. Review the resolved `cef` version in `Cargo.lock`.
 5. For a new major, compare `xtask/entitlements/` with Chromium's files at that
    revision, and `MINIMUM_SYSTEM_VERSION` in `xtask/src/info_plist.rs` with the
    branch's row in CEF's `branches_and_building.md`. Compare the macOS section of
