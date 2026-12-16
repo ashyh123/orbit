@@ -11,7 +11,7 @@ Sedna 的原生 GPUI 评审引擎已解耦到独立的 [`crates/gpui-pilot/`](..
 - **原生 CLI 与 MCP**：除了 `just ui-review`，也可以直接使用 Rust `gpui-pilot` 二进制连接隔离实例的私有 `cli.sock`：
   - 交互式 JSONL 会话：`gpui-pilot --socket <path>`
   - stdio MCP 服务：`gpui-pilot --socket <path> --mcp`（暴露 16 个工具：`ui_snapshot`、`ui_find`、`ui_click`、`ui_hover`、`ui_drag`、`ui_scroll`、`ui_type`、`ui_press`、`ui_resize`、`ui_diff`、`ui_expect`、`ui_wait_for`、`ui_screenshot`、`ui_note`、`ui_windows`、`ui_select_window`；采用惰性 socket 连接，应用启动前即可响应 `initialize` / `ping` / `tools/list`，应用重启断开时返回 `code: "disconnected"` 并在下次请求时自动重连）
-- **独立导出**：运行 `bash scripts/export_gpui_pilot.sh <target-dir>` 可将 `crates/gpui-pilot/` 与 `patches/gpui-ui-review.patch` 导出为独立仓库。`--no-default-features` 可跳过编译 GPUI（在主仓库内 `vendor/zed` 为本地路径，导出后的独立仓库在生成 `Cargo.lock` 时仍会解析固定版本的 Zed git 依赖，离线或使用本地补丁副本时需在 `.cargo/config.toml` 中通过 `[patch."https://github.com/zed-industries/zed"]` 覆盖）。
+- **独立导出**：运行 `bash scripts/export_gpui_pilot.sh [--gpui-path <path>] <target-dir>` 可将 `crates/gpui-pilot/` 与 `patches/gpui-ui-review.patch` 导出到空白或不存在的目标目录（拒绝非空目录、文件或符号链接以防覆盖）。`--no-default-features` 可跳过编译 GPUI；若需离线生成 `Cargo.lock` 或使用本地补丁副本，建议直接传入 `--gpui-path vendor/zed/crates/gpui`（将 `gpui` 写为本地 `path` 依赖）。
 
 ## 准备
 

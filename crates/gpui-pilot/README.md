@@ -27,7 +27,7 @@ gpui-pilot --socket /path/to/app.sock --out target/ui-review
 gpui-pilot --socket /path/to/app.sock --mcp --out target/ui-review
 ```
 
-In an exported standalone repo, `--no-default-features` skips compiling GPUI, though Cargo still resolves optional git dependencies when generating `Cargo.lock` unless you override Zed locally via `.cargo/config.toml` (`[patch."https://github.com/zed-industries/zed"]`).
+In an exported standalone repo, `--no-default-features` skips compiling GPUI, though Cargo still resolves the optional Zed git dependency when generating `Cargo.lock`. For offline or local-Zed builds, export with `bash scripts/export_gpui_pilot.sh --gpui-path <path/to/gpui> <target-dir>` (for example `--gpui-path vendor/zed/crates/gpui`), which writes `gpui = { path = "...", optional = true }` directly into `Cargo.toml`.
 
 ### Waiting, Multi-Window & MCP Connection Behavior
 

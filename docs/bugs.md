@@ -80,6 +80,12 @@
 | [BUG-071](#bug-071) | 已修复 | [P2] 未编辑的日期时间和邮箱控件会阻止标签休眠 | `crates/orbit-browser-core/src/idle.rs` | 2026-12-15 |
 | [BUG-072](#bug-072) | 已修复 | [P1] 验证空跑、无可比指标或没有有效热切换时仍可能通过 | `scripts/agent_harness_pkg/`、`scripts/{smoke_test,perf_space}.py` | 2026-12-15 |
 | [BUG-073](#bug-073) | 已修复 | [P0] 页面查找框（FindBar）按 Enter 触发 TextInput 换行 panic 导致浏览器崩溃 | `app/src/text_input.rs`、`app/src/browser/{find_bar,folders,sidebar}.rs` | 2026-12-16 |
+| [BUG-082](#bug-082) | 已修复 | [P1] Rust 客户端用 within 断言时把可见子控件判为消失 | `crates/gpui-pilot/src/{client,protocol}.rs` | 2026-12-16 |
+| [BUG-083](#bug-083) | 已修复 | [P1] gpui-pilot MCP 重连会覆盖本轮已保存的步骤和报告 | `crates/gpui-pilot/src/client.rs` | 2026-12-16 |
+| [BUG-084](#bug-084) | 已修复 | [P2] gpui-pilot 等待超过指定超时时间后仍可成功 | `crates/gpui-pilot/src/client.rs` | 2026-12-16 |
+| [BUG-085](#bug-085) | 已修复 | [P2] Rust 客户端丢失文档承诺的 disconnected 错误码 | `crates/gpui-pilot/src/{client,mcp}.rs` | 2026-12-16 |
+| [BUG-086](#bug-086) | 已修复 | [P1] 导出 gpui-pilot 到非空目录会覆盖已有项目文件并删除 target | `scripts/export_gpui_pilot.sh` | 2026-12-16 |
+| [BUG-087](#bug-087) | 已修复 | [P2] 导出说明的本地 GPUI 覆盖方式无法在缺少 Zed Git 缓存时离线生成锁文件 | `scripts/export_gpui_pilot.sh`、`docs/ui-review.zh-CN.md`、`crates/gpui-pilot/README.md` | 2026-12-16 |
 
 ---
 
@@ -914,3 +920,63 @@
 - **根因** `TextInput` 仅支持单行渲染，调用 GPUI `shape_line` 时若包含 `\n` 或 `\r` 会直接 panic；此前仅 `paste()` 过滤了换行，`set_text`、`replace_text_in_range`、`replace_and_mark_text_in_range` 与 `prepaint` 均未防御，且 `find_bar`、`folders`、`sidebar` 的 `on_key_down` 未在提交/取消键上调用 `cx.stop_propagation()`，导致模拟 IME 或回车输入（`key_char: Some("\n")`）穿透写入 `TextInput`。
 - **修复** 在 `TextInput` 新增 `strip_line_breaks` 统一剥离 `set_text`、`replace_text_in_range`（空选区且非组合态下收到纯换行直接早退）、`replace_and_mark_text_in_range` 和 `TextElement::prepaint` 中的 `\n`/`\r` 并夹紧偏移范围（保留 `paste()` 用空格连接多行文本的行为）；同时在 `on_find_key`、`on_folder_edit_key` 和 `render_sidebar_filter_bar` 的提交/取消分支补充 `cx.stop_propagation()`。
 - **验证** `cargo test -p orbit-browser --lib text_input` 与 `cargo test -p orbit-browser --lib find_bar` 均通过（新增 `strip_line_breaks_removes_cr_and_lf_without_allocating_clean_text`）。
+
+---
+
+<a id="bug-082"></a>
+## BUG-082　Rust 客户端用 within 断言时把可见子控件判为消失
+
+- **状态** `已修复` · P1 · 2026-12-16 · `crates/gpui-pilot/src/{protocol,client}.rs`
+- **根因** `protocol::find` 的 `within` 分支仅读取暴露后的 `ref` 字段，对原始帧（`key`）无法建立祖先-子孙映射；同时 `Session::{expect,wait_for}` 直接把未暴露的 `self.frame` 传给 `matches`。
+- **修复** 在 `protocol.rs` 提取 `node_id`（优先 `ref`，回退 `key`）用于 `within` 的 `by_ref` 映射与 `seen` 过滤；在 `client.rs` 的 `expect` 与 `wait_for` 中统一使用同一份 `expose(...)` 帧执行 `matches` 与 `find`。
+- **验证** `protocol::tests::matches_within_works_on_raw_and_exposed_three_level_frames` 与 `expect_and_wait_for_within_three_levels_before_and_after_removal`（覆盖 3 级节点及移除前后 `count=1`/`count=0`/`visible`/`hidden`）。
+
+---
+
+<a id="bug-083"></a>
+## BUG-083　gpui-pilot MCP 重连会覆盖本轮已保存的步骤和报告
+
+- **状态** `已修复` · P1 · 2026-12-16 · `crates/gpui-pilot/src/client.rs`
+- **根因** `LazySession` 在断连时直接丢弃整个 `Session`（`self.session = None`），重连后重建 `Session` 导致 `trace`/`notes`/截图编号归零并覆盖 `steps.json`、`report.md` 与 `001.png`；`Session::request` 还静默忽略了 `self.save()` 错误。
+- **修复** 拆分持久化评审状态与底层传输，新增 `Session::replace_client` 仅重置连接态并递增 `revision`；`LazySession` 改用 `needs_reconnect` 标志保留 `Session`（重连失败也不清空既有状态）；`Session::request` 捕获 `self.save()` 错误并回传 `save_error` 与 `ok: false`。
+- **验证** `mcp_reconnect_preserves_steps_report_and_screenshots_and_surfaces_save_error`（覆盖 `ui_note` → 截图 → 断连 → 重连 → 截图编号连续不覆盖、零重放与只读保存报错）。
+
+---
+
+<a id="bug-084"></a>
+## BUG-084　gpui-pilot 等待超过指定超时时间后仍可成功
+
+- **状态** `已修复` · P2 · 2026-12-16 · `crates/gpui-pilot/src/client.rs`
+- **根因** `poll_until` 内部调用 `observe(..., Duration::from_secs(5))` 且底层 `UnixStream` 读超时固定 30s，既可能超额阻塞，又未在 `f()?` 返回 `Some` 后校验是否已过 `deadline`。
+- **修复** 新增 `SocketClient::call_with_timeout` / `call_ui_with_timeout`（动态设置并在返回前恢复 30s 默认读超时；超时标记 `transport_failed = true` 且跳过失败截图）；将 `poll_until` 重构为 `poll_until_deadline`，将剩余预算传入 `observe_until` 并在返回前二次校验 `Instant::now() > deadline`。
+- **验证** `wait_for_and_expect_reject_late_success_and_unresponsive_server_timeout`（覆盖 200ms 延迟 vs `timeout=0.03` 拒绝、按时成功及无响应服务端快速超时）。
+
+---
+
+<a id="bug-085"></a>
+## BUG-085　Rust 客户端丢失文档承诺的 disconnected 错误码
+
+- **状态** `已修复` · P2 · 2026-12-16 · `crates/gpui-pilot/src/{client,mcp}.rs`
+- **根因** `Session::request` 与 `LazySession::request` 构造错误 JSON 时仅写入 `ok` 与 `error`，遗漏了 `err.code`（包括 `disconnected` 与 `bad_request`）。
+- **修复** 在 `client.rs` 提取 `error_map(err: &PilotError)` 统一输出 `ok: false`、`code` 与 `error`，并应用于 `Session::request` 和 `LazySession::request` 的所有连接、握手与执行错误路径。
+- **验证** `disconnected_code_preserved_across_connect_hello_and_mid_call`（覆盖建连失败、`hello` 断连及请求中途断连下的 `code == "disconnected"` 与零动作重放）。
+
+---
+
+<a id="bug-086"></a>
+## BUG-086　导出 gpui-pilot 到非空目录会覆盖已有项目文件并删除 target
+
+- **状态** `已修复` · P1 · 2026-12-16 · `scripts/export_gpui_pilot.sh`
+- **根因** 导出脚本直接向 `$TARGET_DIR` 拷贝并执行 `rm -rf "$TARGET_DIR/target"`，未校验目标路径是否已包含文件或为符号链接/普通文件。
+- **修复** 导出前拒绝符号链接、非目录文件及非空目录；改在 `mktemp -d` 临时目录中完成拷贝、清理 `target`、改写 `Cargo.toml` 与 `git init`，全部成功后再发布到 `$TARGET_DIR`。
+- **验证** `scripts/test_ui_review.py` 中 `test_export_rejects_nonempty_dir_symlink_and_file_without_overwrite`。
+
+---
+
+<a id="bug-087"></a>
+## BUG-087　导出说明的本地 GPUI 覆盖方式无法在缺少 Zed Git 缓存时离线生成锁文件
+
+- **状态** `已修复` · P2 · 2026-12-16 · `scripts/export_gpui_pilot.sh`、`docs/ui-review.zh-CN.md`、`crates/gpui-pilot/README.md`
+- **根因** 导出后的 `Cargo.toml` 固定写入 Zed Git 依赖，在无网络或缺少本地 Zed Git 缓存时 `cargo generate-lockfile --offline` 会因无法解析可选 Git 依赖而失败。
+- **修复** 为 `scripts/export_gpui_pilot.sh` 新增 `--gpui-path <path>` 参数，校验 `<path>/Cargo.toml` 后直接写入本地 `path` 依赖；同步更新脚本提示、`docs/ui-review.zh-CN.md` 与 `crates/gpui-pilot/README.md`。
+- **验证** `scripts/test_ui_review.py` 中 `test_export_with_gpui_path_supports_offline_lockfile`（使用 `--gpui-path vendor/zed/crates/gpui` 导出并离线执行 `cargo generate-lockfile --offline` 通过）。

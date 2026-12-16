@@ -185,6 +185,12 @@ pub fn has_ref(target: &Value) -> bool {
     }
 }
 
+fn node_id(node: &Value) -> Option<&str> {
+    node.get("ref")
+        .or_else(|| node.get("key"))
+        .and_then(Value::as_str)
+}
+
 /// Match nodes by snapshot ref string or semantic selector object.
 pub fn find(nodes: &[Value], target: &Value) -> Result<Vec<Value>, PilotError> {
     if let Some(ref_str) = target.as_str() {
@@ -220,7 +226,7 @@ pub fn find(nodes: &[Value], target: &Value) -> Result<Vec<Value>, PilotError> {
         }
         let by_ref: HashMap<&str, &Value> = nodes
             .iter()
-            .filter_map(|n| n.get("ref").and_then(Value::as_str).map(|r| (r, n)))
+            .filter_map(|n| node_id(n).map(|r| (r, n)))
             .collect();
         let mut pending: Vec<String> = parents[0]
             .get("children")
@@ -248,11 +254,7 @@ pub fn find(nodes: &[Value], target: &Value) -> Result<Vec<Value>, PilotError> {
         }
         nodes
             .iter()
-            .filter(|n| {
-                n.get("ref")
-                    .and_then(Value::as_str)
-                    .is_some_and(|r| seen.contains(r))
-            })
+            .filter(|n| node_id(n).is_some_and(|r| seen.contains(r)))
             .cloned()
             .collect()
     } else {
@@ -741,5 +743,53 @@ mod tests {
         assert_eq!(err.code, code::DISCONNECTED);
         assert_eq!(err.message, "peer closed connection");
         assert_eq!(err.to_string(), "disconnected: peer closed connection");
+    }
+
+    #[test]
+    fn matches_within_works_on_raw_and_exposed_three_level_frames() {
+        let raw_with_child = json!({
+            "ready": true,
+            "surface": 1,
+            "frame": 1,
+            "layer": "primary",
+            "focus": "page",
+            "state": {},
+            "nodes": [
+                { "key": "1", "id": "grandparent", "role": "Window", "name": "GP", "children": ["2"] },
+                { "key": "2", "id": "parent", "role": "Group", "name": "P", "children": ["3"] },
+                { "key": "3", "id": "child", "role": "Button", "name": "Go", "children": [] }
+            ]
+        });
+        let raw_without_child = json!({
+            "ready": true,
+            "surface": 1,
+            "frame": 2,
+            "layer": "primary",
+            "focus": "page",
+            "state": {},
+            "nodes": [
+                { "key": "1", "id": "grandparent", "role": "Window", "name": "GP", "children": ["2"] },
+                { "key": "2", "id": "parent", "role": "Group", "name": "P", "children": [] }
+            ]
+        });
+
+        let nested_target = json!({
+            "id": "child",
+            "within": { "id": "parent", "within": { "id": "grandparent" } }
+        });
+        let count_one = json!({ "target": nested_target.clone(), "count": 1 });
+        let count_zero = json!({ "target": nested_target.clone(), "count": 0 });
+
+        let exposed_with_child = expose(&raw_with_child, 1, "s.");
+        let exposed_without_child = expose(&raw_without_child, 2, "s.");
+
+        for frame in [&raw_with_child, &exposed_with_child] {
+            assert!(matches(frame, &count_one).unwrap());
+            assert!(!matches(frame, &count_zero).unwrap());
+        }
+        for frame in [&raw_without_child, &exposed_without_child] {
+            assert!(!matches(frame, &count_one).unwrap());
+            assert!(matches(frame, &count_zero).unwrap());
+        }
     }
 }
