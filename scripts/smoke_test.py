@@ -557,10 +557,7 @@ class TestSite:
 # Orbit's own files. The names and shapes are from app/src/session.rs,
 # app/src/prefs.rs and app/src/settings.rs.
 
-if sys.platform == "darwin":
-    SUPPORT_DIR = "Library/Application Support/Sedna"
-else:
-    SUPPORT_DIR = ".local/share/sedna"
+SUPPORT_DIR = "Library/Application Support/Sedna"
 EXTENSIONS_DIR = "Extensions"
 SESSION_FILE = "session.json"
 PREFS_FILE = "ui-preferences.json"
