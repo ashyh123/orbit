@@ -1,8 +1,7 @@
 //! Diagnostics (`orbit doctor`) and live status (`orbit status`) for Orbit CLI & agents.
 
-#[cfg(unix)]
-use std::fs;
 use std::{
+    fs,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -18,6 +17,7 @@ use crate::{
     install::{self, CliInstallStatus},
     protocol,
     setup::{self, ClientStatus},
+    skill::{self, SkillClient},
 };
 
 #[cfg(feature = "script")]
@@ -285,7 +285,7 @@ pub fn collect_report() -> DoctorReport {
         .map(session_host::list_sessions)
         .unwrap_or_default();
 
-    evaluate_report(
+    let mut report = evaluate_report(
         cli_version,
         cli_install,
         live,
@@ -294,7 +294,40 @@ pub fn collect_report() -> DoctorReport {
         mcp_clients,
         #[cfg(feature = "script")]
         sessions,
-    )
+    );
+    if let Some(home) = home {
+        report.checks.push(check_installed_guides(&home));
+    }
+    report
+}
+
+fn check_installed_guides(home: &Path) -> CheckItem {
+    let guide = skill::skill_markdown();
+    let revision = skill::prompt_revision();
+    let mut different = Vec::new();
+    let mut checked = 0;
+    for client in SkillClient::ALL {
+        let path = client.skill_path(home);
+        if !path.is_file() {
+            continue;
+        }
+        checked += 1;
+        if !fs::read_to_string(path).is_ok_and(|s| s.replace("\r\n", "\n") == guide) {
+            different.push(client.id());
+        }
+    }
+    let matched = different.is_empty();
+    CheckItem {
+        id: "skill_revision",
+        label: "Sedna browser guide",
+        state: if matched { CheckState::Ok } else { CheckState::Warn },
+        detail: if matched {
+            format!("CLI guide {revision}, {checked} installed copies checked")
+        } else {
+            format!("Different from CLI guide {revision} or unreadable: {}", different.join(", "))
+        },
+        hint: (!matched).then(|| "Check the MCP executable and any local edits. To refresh a client, run `sedna install-skill --client <name>` from the same build and reconnect MCP.".into()),
+    }
 }
 
 /// Pure evaluation of collected inputs into a [`DoctorReport`].

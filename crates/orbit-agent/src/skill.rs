@@ -90,11 +90,28 @@ impl SkillOutcome {
     }
 }
 
-/// Returns the built-in `SKILL.md` stamped with the current crate version.
+/// Identify a guidance change even when two builds share the same app version.
+pub fn prompt_revision() -> String {
+    use crate::{mcp, tools};
+    let mut parts = vec![
+        RAW_SKILL_MD,
+        mcp::SHARED_INSTRUCTIONS,
+        mcp::SLIM_INSTRUCTIONS,
+        tools::INSTRUCTIONS,
+        tools::MICRO_DESCRIPTION,
+        tools::SCRIPT_CODE_DESCRIPTION,
+    ];
+    parts.extend(tools::TOOLS.iter().map(|t| t.description));
+    let text = parts.join("\0").replace("\r\n", "\n");
+    format!("{:08x}", crate::protocol::fnv1a64(text.as_bytes()) as u32)
+}
+
+/// Returns the built-in `SKILL.md` stamped with this build's version and revision.
 pub fn skill_markdown() -> String {
     RAW_SKILL_MD
         .replace("\r\n", "\n")
         .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+        .replace("{{PROMPT_REVISION}}", &prompt_revision())
 }
 
 /// Installs `SKILL.md` into `dir` (if provided) or the selected/detected client directories.
@@ -226,27 +243,24 @@ mod tests {
     }
 
     #[test]
-    fn embedded_skill_documents_v032_turbo_capabilities() {
+    fn embedded_skill_documents_open_ended_capabilities() {
         let md = skill_markdown();
         for needle in [
-            "page.fill",
-            "then_snapshot: true",
-            "page.batch",
-            "\"auto\" | \"trusted\" | \"fast\"",
-            "page.apis",
-            "network(action=\"apis\")",
-            "page.fetchAll",
-            "concurrency",
-            "page.watch",
-            "wait(for=\"watch\")",
+            "orbit.open(",
+            "clone_space",
+            "source_space_id",
+            "orbit.release(",
+            "present: \"notify\"",
+            "orbit.handOff(",
+            "orbit.waitForControl(",
+            "orbit.help(",
+            "p.fill(",
+            "p.eval(",
+            "p.screenshot(",
             "~/.sedna/skills/",
             "sedna skill save|list|run|rm",
             "orbit.skill(",
-            "orbit.skills",
-            "navigator.modelContext",
-            "[webmcp: ...]",
-            "page.webmcp.list()",
-            "page.webmcp.call(",
+            "webmcp",
         ] {
             assert!(md.contains(needle), "SKILL.md missing {needle:?}");
         }

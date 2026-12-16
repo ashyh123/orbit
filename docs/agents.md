@@ -21,7 +21,9 @@ and can be toggled off in Settings).
     default it lists the 3-tool Script-First surface (Slim: `script`, `hand_off`,
     `wait_for_control`; `--slim` is still
     accepted) with server instructions; `--full` lists all 43 tools, and
-    `--micro` lists only `script` (Code Mode, with `orbit.help(topic?)`). Every
+    `--micro` lists only `script`. In all modes, `return orbit.help("guide")`
+    in a script gives the connected build's workflow and examples.
+    `return orbit.help("topics")` lists the SDK reference topics. Every
     mode accepts all 43 tools in `tools/call` and `script`. On the agent-task
     benchmark the full list cost about 12k tokens a turn against 3.5k for Slim;
   - `sedna run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
@@ -46,7 +48,14 @@ and can be toggled off in Settings).
   - `sedna audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]`:
     inspects `<profile>/agent-audit.jsonl` (`0600`, size-rotated, redacted);
   - `sedna skill [--json]` and `sedna install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]`:
-    outputs or installs the built-in `orbit-browser` `SKILL.md`;
+    prints or installs the built-in `sedna-browser` guide. Its metadata and
+    `sedna skill --json` include `prompt_revision`. Compare it with the Sedna
+    guide ID in the Slim or Full server instructions, or the Micro script
+    description. The guide can change within a single app version.
+    `sedna doctor` warns when a copy in a standard client directory differs
+    from the invoking CLI. It leaves local files untouched. To refresh a
+    client, review any local edits, use the MCP executable to run
+    `sedna install-skill --client <name>`, then reconnect MCP and reload the Skill.
   - quiet macOS cold-start (`crates/orbit-agent/src/client.rs`): when the default
     `agent.sock` is unreachable, `sedna` silently launches `Sedna.app`
     in the background (`/usr/bin/open -g -j -a <app> --args --background`,
@@ -106,7 +115,7 @@ and can be toggled off in Settings).
   - live agent UI: a subtle indicator on the **Spaces Overview** toolbar button
     when agents are active, Spaces Overview cards showing Space ownership and
     active agent status, ambient aurora border, animated per-agent cursor, and
-    bottom dock with **Take over** / **Hand back** (or `Esc`) plus one-click
+    bottom dock with **Take Over** / **Resume Agent** plus one-click
     Space close;
   - Settings › Agents tab: copyable MCP setup commands (`claude mcp add`,
     Codex, generic `mcpServers` JSON), CLI install controls, and Space status;
@@ -114,8 +123,7 @@ and can be toggled off in Settings).
     (including private windows), auto-detaching any prior workspace without
     closing user tabs, with `close_tab` able to close any tab in the active
     Space and non-closing `release` detach;
-  - `hand_off` (blocking or `non_blocking: true`) and `wait_for_control` for
-    login, 2FA, and CAPTCHA flows.
+  - `hand_off` transfers control to the user. Only `wait_for_control` waits.
   - [Space hibernation](../app/src/browser/idle.rs) applies only to background
     TaskSpaces. Set **Settings › Tabs › Put an agent's Space to sleep after**
     (`space_sleep_minutes`, 5/10/15/30/60, default 10, `null` = off).
@@ -207,11 +215,13 @@ for isolated tests, selectors and optional leak and sleep checks.
   - `close_tab` can close any tab in the active Space;
   - `release` (and disconnect) cleanly detaches the agent without closing your
     Space or your user tabs.
-- **Take over / Hand back & selective `release({ keep })`.** Clicking
-  **Take over** or pressing `Esc` pauses the agent: calls return `paused` until
-  you click **Hand back**. Agents can also request control transfer explicitly
-  via `hand_off` + `wait_for_control` (for example during login, 2FA, or
-  CAPTCHA). Closing the Space permanently stops the agent (`stopped`). When an
+- **Take Over / Resume Agent and selective `release({ keep })`.** Clicking
+  **Take Over** or pressing `Esc` pauses the agent. Calls return `paused` until
+  you click **Resume Agent** (交回 Agent). For a blocking login, 2FA challenge,
+  CAPTCHA or payment, the agent calls `hand_off`, explains what to complete
+  and leaves the Space open. Complete the step, click **Resume Agent** and
+  reply. The agent should take a fresh snapshot before continuing.
+  Closing the Space permanently stops the agent (`stopped`). When an
   agent finishes and calls `release`:
   - with `keep` omitted or `[]` (the default), Sedna closes agent-opened tabs
     and automatically destroys the Space if no user tabs remain;
@@ -448,9 +458,9 @@ default; pass `strict: false` to act on the first match).
 | `spaces` | *(none)* | Lists all of the user's spaces (including private windows), all open to agents by default, and which space the agent window is currently in. |
 | `switch_space` | `space` (required), `reason` (required) | Attaches directly to an existing user Space (including private windows) without creating a duplicate temporary space, or switches to the isolated `"Agents"` space, auto-detaching any prior workspace without closing user tabs. |
 | `take_over` | `reason` (required), `space` | Claims any existing user Space (including private windows, native `NSView`) so the agent can inspect and act on its open tabs, auto-detaching any prior workspace without closing user tabs. |
-| `hand_off` | `reason` (required), `non_blocking` (default `false`) | Prompts the user to take over the Space (e.g. for login, 2FA, or CAPTCHA). Set `non_blocking: true` to return immediately without blocking for control. |
-| `wait_for_control` | `timeout_ms` (`1000`–`600000`, default `300000`) | Waits without MCP client timeout until the user hands control back to the agent. |
-| `script` | `code` (required), `session`, `reset` (default `false`), `timeout_ms` (`100`–`600000`, default `60000`) | Runs programmable JavaScript (`await`, loops, `Promise.all`, `orbit.*`, `orbit.skill`/`orbit.skills`, `Page`, `page.webmcp`, `findRef`, `sleep`, `fs`) in the embedded QuickJS-NG runtime, optionally persisting state across calls in a named `session`. The default for multi-step work: its description carries the whole SDK as TypeScript declarations (`script/sdk.d.ts`), a thrown error or timeout names the failing script line and the Sedna calls that completed first, and a returned value over 32 KB of JSON is cut off with a note to filter inside the script. |
+| `hand_off` | `reason` (required), `non_blocking` (default `false`) | Pauses the agent and returns immediately. With `non_blocking: true`, also marks a linked task as handed off for later claim. |
+| `wait_for_control` | `timeout_ms` (`1000`–`600000`, default `300000`) | Optionally waits in place. A timeout leaves the user in control. MCP reports the outcome as text. In scripts, check `(await orbit.waitForControl(30000)).resumed` and take a fresh snapshot when true. |
+| `script` | `code` (required), `session`, `reset` (default `false`), `timeout_ms` (`100`–`600000`, default `60000`) | Runs async JavaScript in QuickJS-NG. Page handles and top-level variables persist on the same MCP connection by default. Slim and Full include the core SDK declarations. Run `return orbit.help("more")` for additional methods. Errors identify the failing line and completed calls. Filter or aggregate large results in the script because returned JSON is truncated at 32 KB. |
 | `cdp` | `tab`, `method` (required), `params` | Raw Chrome DevTools Protocol escape hatch; accepts any well-formed `Domain.method` command. |
 | `cookies` | `tab`, `action` (`get` \| `set` \| `delete` \| `clear` \| `export_state` \| `import_state`, required), `urls`, `cookies`, `name`, `url`, `domain`, `path`, `state` | Reads/writes/deletes/clears cookies (including `HttpOnly`) and exports/imports `storageState` (`cookies` + origin `localStorage`). |
 | `pdf` | `tab`, `path` (required), `landscape` (default `false`), `print_background` (default `false`), `scale` (`0.1`–`2.0`, default `1.0`) | Renders the tab to a PDF file at `path`. |

@@ -3570,7 +3570,7 @@ mod tests {
         assert!(out.value["topics"]
             .as_str()
             .unwrap()
-            .contains("Orbit Script SDK Topics:"));
+            .contains("Sedna Script SDK Topics:"));
 
         mgr.close_all();
         drop(client);

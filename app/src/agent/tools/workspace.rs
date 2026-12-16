@@ -1097,7 +1097,7 @@ pub(super) async fn hand_off(
         }));
     }
     Ok(json!({
-        "text": "Handed off to the person. Call `wait_for_control` or wait until they press Hand back.",
+        "text": "Handed off. Ask the user to complete the step, click Resume Agent (交回 Agent) and reply. Take a fresh snapshot when control returns.",
     }))
 }
 
