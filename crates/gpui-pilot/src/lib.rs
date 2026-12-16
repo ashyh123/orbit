@@ -9,9 +9,13 @@ pub mod protocol;
 pub mod engine;
 #[cfg(all(target_os = "macos", feature = "gpui"))]
 pub mod host;
+#[cfg(all(target_os = "macos", feature = "gpui"))]
+pub mod prompt;
 
 #[cfg(all(target_os = "macos", feature = "gpui"))]
 pub use engine::handle_request;
 #[cfg(all(target_os = "macos", feature = "gpui"))]
 pub use host::{HostSurface, OverlaySurface, UiReviewHost, WindowInfo};
+#[cfg(all(target_os = "macos", feature = "gpui"))]
+pub use prompt::install_prompt_builder;
 pub use protocol::{code, PilotError};

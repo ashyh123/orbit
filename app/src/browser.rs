@@ -1442,6 +1442,9 @@ impl BrowserWindow {
                     this.close_tab(id, window, cx);
                 }
             }))
+            .on_action(|_: &CloseWindow, window, cx| {
+                crate::close_window(window, cx);
+            })
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
                 this.reopen_closed(0, window, cx)
             }));

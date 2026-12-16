@@ -256,6 +256,9 @@ impl Render for SettingsWindow {
             .bg(rgb(surface))
             .text_color(rgba(colors().text))
             .on_action(cx.listener(|_, _: &CloseTab, window, cx| crate::close_window(window, cx)))
+            .on_action(
+                cx.listener(|_, _: &CloseWindow, window, cx| crate::close_window(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Reload, _, cx| this.page.read(cx).reload()));
         crate::actions::on_edit_actions!(el, cx, |this: &mut Self, cmd, _, cx| this.edit(cmd, cx))
             .child(title)
