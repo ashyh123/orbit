@@ -225,6 +225,8 @@ struct Tab {
     /// The last icon the page showed. Kept after a pinned tab unloads, so its
     /// row keeps its icon.
     favicon: Option<Arc<RenderImage>>,
+    /// The `Webview::favicon_version` last synced into `favicon`.
+    favicon_version: u64,
     /// Where a pinned tab had got to when it went to sleep. `url` stays where
     /// it was pinned.
     resume_url: Option<String>,
@@ -258,6 +260,7 @@ impl Tab {
             name: None,
             webview: None,
             favicon: None,
+            favicon_version: 0,
             resume_url: None,
             edit_epoch: 0,
             last_used: crate::session::unix_now(),
@@ -286,6 +289,7 @@ impl Tab {
             title,
             resume_url,
             webview: None,
+            favicon_version: 0,
             crashed: None,
             ..self
         }
@@ -559,6 +563,7 @@ impl BrowserWindow {
             root_focus: cx.focus_handle(),
             menus: MenuAndEditState {
                 tab_menu: None,
+                tab_menu_focus: cx.focus_handle(),
                 tab_menu_bounds: Rc::new(Cell::new(None)),
                 folder_menu: None,
                 folder_edit: None,
@@ -706,6 +711,7 @@ impl BrowserWindow {
     /// the address, opens it on the current URL, selected so typing replaces
     /// it.
     fn open_command_bar(&mut self, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_context_menus();
         self.close_command_bar(cx);
         let text = if new_tab {
             String::new()
@@ -1608,6 +1614,19 @@ impl BrowserWindow {
                 }))
                 .child(self.render_spaces_overview(window, cx))
             })
+            .when(
+                !self.spaces_overview
+                    && (self.menus.tab_menu.is_some() || self.menus.folder_menu.is_some()),
+                |root| {
+                    root.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" && this.dismiss_context_menus() {
+                            this.focus_page(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                },
+            )
             .when(!self.spaces_overview, |root| {
                 let page_container = div()
                     .relative()

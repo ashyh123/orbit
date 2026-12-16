@@ -1774,6 +1774,7 @@ impl BrowserWindow {
             Self::watch_webview(id, &webview, window, cx);
             if let Some(tab) = self.tab_mut(id) {
                 tab.webview = Some(webview.clone());
+                tab.favicon_version = 0;
             }
             webview.read(cx).load_url(url);
         } else {

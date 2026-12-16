@@ -741,11 +741,14 @@ impl BrowserWindow {
             self.show_ntp_split_toast(cx);
             return;
         }
-        let other = self
-            .recent
+        let space_tabs: Vec<(u64, u64)> = self
+            .tabs()
             .iter()
-            .copied()
-            .find(|id| *id != active && self.in_view(*id) && !self.is_tab_unloaded_ntp(*id));
+            .map(|tab| (tab.id, tab.last_used))
+            .collect();
+        let other = pick_split_partner(active, &self.recent, &space_tabs, |id| {
+            self.in_view(id) && !self.is_tab_unloaded_ntp(id)
+        });
         match other {
             Some(other) => self.split_with(other, window, cx),
             None => self.show_toast(t("请先打开另一个标签页", "Open another tab first"), cx),
@@ -1635,7 +1638,7 @@ impl BrowserWindow {
                     .px(px(6.))
                     .bg(rgba(colors().glass))
                     .child(Self::render_tab_icon(tab, color.into()))
-                    .child(div().flex_1().min_w_0().truncate().child(label));
+                    .child(self.render_single_tab_label(tab, cx));
                 let room = part().bg(rgba(colors().glass_active));
                 let on_the_left = self
                     .settled_over_row()
@@ -1746,10 +1749,23 @@ impl BrowserWindow {
                 })
             })
             .hover(|style| style.bg(rgba(colors().glass_active)))
-            .on_click(cx.listener(move |this, _, window, cx| this.activate(id, window, cx)))
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if this.is_renaming_tab(id) {
+                        return;
+                    }
+                    if event.click_count() == 2 {
+                        this.start_tab_rename(id, window, cx);
+                    } else {
+                        this.activate(id, window, cx);
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event, _, cx| this.open_tab_menu(id, event, cx)),
+                cx.listener(move |this, event, window, cx| {
+                    this.open_tab_menu(id, event, window, cx)
+                }),
             )
             .when(self.tab_menu_is_on(id), |half| {
                 half.bg(rgba(colors().glass_active))
@@ -1760,7 +1776,7 @@ impl BrowserWindow {
                 }
                 _ => Self::render_tab_icon(tab, color.into()),
             })
-            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(self.render_single_tab_label(tab, cx))
             .children(self.render_audio_button(tab, cx))
             // The button only shows while the pointer is on its half, and
             // takes its room from the title: the half keeps its width.
@@ -2505,6 +2521,27 @@ impl BrowserWindow {
     }
 }
 
+fn pick_split_partner(
+    active: u64,
+    recent: &[u64],
+    space_tabs: &[(u64, u64)],
+    mut eligible: impl FnMut(u64) -> bool,
+) -> Option<u64> {
+    if let Some(id) = recent
+        .iter()
+        .copied()
+        .find(|&id| id != active && eligible(id))
+    {
+        return Some(id);
+    }
+    space_tabs
+        .iter()
+        .copied()
+        .filter(|&(id, _)| id != active && eligible(id))
+        .max_by_key(|&(id, last_used)| (last_used, id))
+        .map(|(id, _)| id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2556,5 +2593,28 @@ mod tests {
         assert!(should_load_split_tab(&pinned_navigated_slept));
         assert!(is_unloaded_ntp_tab(&unloaded_resume_ntp));
         assert!(!should_load_split_tab(&unloaded_resume_ntp));
+    }
+
+    #[test]
+    fn pick_split_partner_falls_back_to_space_tabs_when_recent_has_none() {
+        // Recent only has active tab (1): should fall back to newest eligible space tab (3).
+        let space_tabs = [(1, 100), (2, 101), (3, 105)];
+        assert_eq!(pick_split_partner(1, &[1], &space_tabs, |_| true), Some(3));
+
+        // Recent has an eligible tab (2): prefers recent over space fallback.
+        assert_eq!(
+            pick_split_partner(1, &[1, 2], &space_tabs, |_| true),
+            Some(2)
+        );
+
+        // Uneligible tabs (e.g. unloaded NTP or not in view) are skipped.
+        assert_eq!(
+            pick_split_partner(1, &[1], &space_tabs, |id| id != 3),
+            Some(2)
+        );
+        assert_eq!(
+            pick_split_partner(1, &[1], &[(1, 100), (2, 101)], |id| id != 2),
+            None
+        );
     }
 }

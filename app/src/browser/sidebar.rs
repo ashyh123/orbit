@@ -792,7 +792,9 @@ impl BrowserWindow {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event, _, cx| this.open_tab_menu(id, event, cx)),
+                cx.listener(move |this, event, window, cx| {
+                    this.open_tab_menu(id, event, window, cx)
+                }),
             )
             .when(self.tab_menu_is_on(id), |row| {
                 row.bg(rgba(colors().glass_hover))
@@ -1015,7 +1017,9 @@ impl BrowserWindow {
             .on_click(cx.listener(move |this, _, window, cx| this.activate(id, window, cx)))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event, _, cx| this.open_tab_menu(id, event, cx)),
+                cx.listener(move |this, event, window, cx| {
+                    this.open_tab_menu(id, event, window, cx)
+                }),
             )
             .child(
                 div()
@@ -1666,11 +1670,18 @@ impl BrowserWindow {
         let offset = self.space_offset();
         let query = self.sidebar.sidebar_filter.trim().to_lowercase();
         let filtering = !query.is_empty();
-        let matches_filter = |tab: &Tab, cx: &App| {
-            !filtering
-                || tab.label(cx).to_lowercase().contains(&query)
-                || tab.url(cx).to_lowercase().contains(&query)
+        let tab_matches = |tab: &Tab, cx: &App| {
+            super::tabs::tab_matches_query(&tab.label(cx), &tab.url(cx), &query)
         };
+        let row_matches = |tab: &Tab, cx: &App| {
+            !filtering
+                || tab_matches(tab, cx)
+                || self
+                    .row_partner(tab.id)
+                    .and_then(|id| self.tabs().iter().find(|tab| tab.id == id))
+                    .is_some_and(|partner| tab_matches(partner, cx))
+        };
+        let can_clear = !self.clearable_today_tab_ids(cx).is_empty();
 
         let tabs = div()
             .id("space-tabs")
@@ -1696,7 +1707,7 @@ impl BrowserWindow {
             })
             .when(filtering, |this| {
                 this.children(self.tabs()[..self.pinned_count()].iter().filter_map(|tab| {
-                    if self.has_own_row(tab.id) && matches_filter(tab, cx) {
+                    if self.has_own_row(tab.id) && row_matches(tab, cx) {
                         Some(self.render_tab_row(tab, cx))
                     } else {
                         None
@@ -1734,17 +1745,14 @@ impl BrowserWindow {
                 |this| {
                     this.child(Self::tab_drop_zone(
                         // The tab showing stays, so it alone is nothing to clear.
-                        self.render_today_divider(
-                            today.iter().any(|tab| Some(tab.id) != self.active),
-                            cx,
-                        ),
+                        self.render_today_divider(can_clear, cx),
                         DropSlot::TodayStart,
                         cx,
                     ))
                 },
             )
             .children(today.iter().filter_map(|tab| {
-                if self.has_own_row(tab.id) && matches_filter(tab, cx) {
+                if self.has_own_row(tab.id) && row_matches(tab, cx) {
                     Some(self.render_tab_row(tab, cx))
                 } else {
                     None

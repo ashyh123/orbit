@@ -93,6 +93,9 @@ impl BrowserWindow {
     }
 
     /// Brings back a closed tab, counted from the one closed last.
+    /// When the full closed-tab payload is still available for the current
+    /// space, restores it in place with its custom name, favicon, pinned state,
+    /// folder, and original index.
     pub(super) fn reopen_closed(
         &mut self,
         back: usize,
@@ -102,11 +105,26 @@ impl BrowserWindow {
         let Some((entry, removed)) = self.closed_history.reopen(back) else {
             return;
         };
-        if let Some(removed) = removed {
-            if let Some(old) = removed.tab.favicon {
-                drop_image_deferred(old, cx);
+        match removed {
+            Some(closed) if closed.space == self.space().id => {
+                let restored = self.restore_closed_tab(closed, cx);
+                self.hold_undo_key(cx);
+                if let Some((id, saved)) = restored {
+                    if saved {
+                        self.save_spaces(cx);
+                    }
+                    self.activate(id, window, cx);
+                    cx.notify();
+                    return;
+                }
             }
-            self.hold_undo_key(cx);
+            Some(closed) => {
+                if let Some(old) = closed.tab.favicon {
+                    drop_image_deferred(old, cx);
+                }
+                self.hold_undo_key(cx);
+            }
+            None => {}
         }
         self.open_tab(entry.url, window, cx);
         cx.notify();
@@ -178,6 +196,41 @@ impl BrowserWindow {
         self.edit(EditCommand::Undo, window, cx);
     }
 
+    /// Inserts `closed` back into its space at its original index, returning
+    /// `(restored_tab_id, needs_save_spaces)` or `None` if its space was deleted.
+    fn restore_closed_tab(&mut self, closed: ClosedTab<Tab>, cx: &mut App) -> Option<(u64, bool)> {
+        let Some(space) = self
+            .spaces
+            .iter()
+            .position(|space| space.id == closed.space)
+        else {
+            if let Some(old) = closed.tab.favicon {
+                drop_image_deferred(old, cx);
+            }
+            return None;
+        };
+        let id = self.next_tab_id();
+        let mut tab = Tab { id, ..closed.tab };
+        let space = &mut self.spaces[space];
+        if tab
+            .folder
+            .is_some_and(|folder| !space.folders.iter().any(|f| f.id == folder))
+        {
+            tab.folder = None;
+        }
+        let saved = tab.pinned || closed.favorite;
+        if closed.favorite {
+            let at = closed.index.min(space.favorites.len());
+            space.favorites.insert(at, tab);
+        } else {
+            // Pins stay above Today, whatever has moved since.
+            let pins = space.tabs.iter().take_while(|tab| tab.pinned).count();
+            let at = restore_tab_index(closed.index, tab.pinned, pins, space.tabs.len());
+            space.tabs.insert(at, tab);
+        }
+        Some((id, saved))
+    }
+
     /// Puts back what the last close took out, where it was. One tab comes
     /// back showing; the tabs of a Clear come back behind the one showing.
     pub(super) fn undo_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -188,37 +241,10 @@ impl BrowserWindow {
         let mut back = None;
         let mut saved = false;
         for closed in batch.tabs {
-            // Its space may have been deleted since.
-            let Some(space) = self
-                .spaces
-                .iter()
-                .position(|space| space.id == closed.space)
-            else {
-                if let Some(old) = closed.tab.favicon {
-                    drop_image_deferred(old, cx);
-                }
-                continue;
-            };
-            let id = self.next_tab_id();
-            let mut tab = Tab { id, ..closed.tab };
-            let space = &mut self.spaces[space];
-            if tab
-                .folder
-                .is_some_and(|folder| !space.folders.iter().any(|f| f.id == folder))
-            {
-                tab.folder = None;
+            if let Some((id, tab_saved)) = self.restore_closed_tab(closed, cx) {
+                saved |= tab_saved;
+                back = Some(id);
             }
-            saved |= tab.pinned || closed.favorite;
-            if closed.favorite {
-                let at = closed.index.min(space.favorites.len());
-                space.favorites.insert(at, tab);
-            } else {
-                // Pins stay above Today, whatever has moved since.
-                let pins = space.tabs.iter().take_while(|tab| tab.pinned).count();
-                let at = restore_tab_index(closed.index, tab.pinned, pins, space.tabs.len());
-                space.tabs.insert(at, tab);
-            }
-            back = Some(id);
         }
         self.hold_undo_key(cx);
         if saved {
@@ -228,5 +254,33 @@ impl BrowserWindow {
             self.activate(id, window, cx);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_browser_core::closed_tabs::{ClosedTab, ClosedTabs, UndoBatchKind};
+
+    #[test]
+    fn reopen_returns_full_closed_tab_for_matching_space_and_consumes_undo() {
+        let mut history = ClosedTabs::default();
+        let close_id = history.record("https://example.com".into(), "导航参考".into());
+        history.remember(
+            UndoBatchKind::CloseTab,
+            vec![ClosedTab {
+                close_id,
+                tab: ("导航参考", true, Some(7u64)),
+                space: 1,
+                favorite: false,
+                index: 0,
+            }],
+        );
+        let (entry, removed) = history.reopen(0).unwrap();
+        assert_eq!(entry.title, "导航参考");
+        let closed = removed.unwrap();
+        assert_eq!(closed.space, 1);
+        assert_eq!(closed.index, 0);
+        assert_eq!(closed.tab, ("导航参考", true, Some(7u64)));
+        assert!(!history.can_undo());
     }
 }

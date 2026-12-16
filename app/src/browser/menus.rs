@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct MenuAndEditState {
     /// The tab whose right-click menu is open, and where it was clicked.
     pub(super) tab_menu: Option<(u64, gpui::Point<Pixels>)>,
+    pub(super) tab_menu_focus: FocusHandle,
     pub(super) tab_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The folder whose right-click menu is open, and where it was clicked.
     pub(super) folder_menu: Option<(u64, gpui::Point<Pixels>)>,
@@ -49,15 +50,44 @@ pub(super) fn menu_item(
         .child(div().min_w_0().truncate().child(label))
 }
 
+fn pinned_remove_label(favorite: bool, pinned: bool) -> (&'static str, bool) {
+    if favorite {
+        (t("移除收藏", "Remove Favorite"), true)
+    } else if pinned {
+        (t("取消固定并关闭标签页", "Remove Pin"), true)
+    } else {
+        (t("关闭标签页", "Close Tab"), false)
+    }
+}
+
+fn pin_toggle_label(favorite: bool, pinned: bool) -> &'static str {
+    if favorite {
+        t("移至固定标签页", "Move to Pinned")
+    } else if pinned {
+        t("取消固定", "Unpin")
+    } else {
+        t("固定标签页", "Pin Tab")
+    }
+}
+
 impl BrowserWindow {
+    pub(super) fn dismiss_context_menus(&mut self) -> bool {
+        let had_tab = self.menus.tab_menu.take().is_some();
+        let had_folder = self.menus.folder_menu.take().is_some();
+        had_tab || had_folder
+    }
+
     pub(super) fn open_tab_menu(
         &mut self,
         id: u64,
         event: &MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
+        self.menus.folder_menu = None;
         self.menus.tab_menu = Some((id, event.position));
+        window.focus(&self.menus.tab_menu_focus, cx);
         cx.notify();
     }
 
@@ -107,18 +137,21 @@ impl BrowserWindow {
         } else {
             Vec::new()
         };
-        let (remove_label, remove_danger): (&'static str, bool) = if favorite {
-            (t("移除收藏", "Remove Favorite"), true)
-        } else if pinned {
-            (t("取消固定", "Remove Pin"), true)
-        } else {
-            (t("关闭标签页", "Close Tab"), false)
-        };
+        let (remove_label, remove_danger) = pinned_remove_label(favorite, pinned);
         let menu = menu_surface()
             .id("tab-menu")
             .role(Role::Menu)
+            .track_focus(&self.menus.tab_menu_focus)
             .occlude()
             .w(px(TAB_MENU_WIDTH))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.dismiss_context_menus();
+                    this.focus_page(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.menus.tab_menu = None;
                 cx.notify();
@@ -216,13 +249,7 @@ impl BrowserWindow {
                 menu_item(
                     "tab-menu-pin",
                     "pin",
-                    if favorite {
-                        t("移至固定标签页", "Move to Pinned")
-                    } else if pinned {
-                        t("取消固定", "Unpin")
-                    } else {
-                        t("固定标签页", "Pin Tab")
-                    },
+                    pin_toggle_label(favorite, pinned),
                     false,
                 )
                 .on_click(action(|this, id, _, cx| this.toggle_pin(id, cx))),
@@ -337,5 +364,23 @@ impl BrowserWindow {
                 .snap_to_window_with_margin(px(8.))
                 .child(menu),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with_language, UiLanguage};
+
+    #[test]
+    fn pinned_tab_pin_and_remove_labels_differ_in_zh_and_en() {
+        for lang in [UiLanguage::ZhCn, UiLanguage::En] {
+            with_language(lang, || {
+                let pin = pin_toggle_label(false, true);
+                let (remove, danger) = pinned_remove_label(false, true);
+                assert!(danger);
+                assert_ne!(pin, remove);
+            });
+        }
     }
 }

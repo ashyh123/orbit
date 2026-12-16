@@ -445,6 +445,7 @@ impl BrowserWindow {
         if self.previews.overview_opening {
             return;
         }
+        self.dismiss_context_menus();
         self.close_hub(cx);
         self.close_extensions_popover(cx);
         // Snapshot any background ephemeral Agent Spaces into memory (zero-copy

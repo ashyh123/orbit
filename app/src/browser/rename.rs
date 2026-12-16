@@ -6,7 +6,10 @@
 //! from site to site. A pin's is kept with the pin, a Today tab's with the
 //! session.
 
-use gpui::{div, prelude::*, AnyElement, Context, KeyDownEvent, Keystroke, SharedString, Window};
+use gpui::{
+    div, prelude::*, AnyElement, Context, KeyDownEvent, Keystroke, MouseButton, SharedString,
+    Window,
+};
 
 use super::{browser_field, BrowserWindow, FieldKey, Tab};
 use crate::i18n::t;
@@ -36,17 +39,23 @@ fn tab_edit_key_outcome(keystroke: &Keystroke, composing: bool) -> Option<bool> 
 }
 
 impl BrowserWindow {
-    /// The name in a tab's row, as text or as the field it is edited in.
-    pub(super) fn render_tab_label(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
+    fn render_editable_label(
+        &self,
+        id: u64,
+        display: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let edit = self
             .menus
             .tab_edit
             .as_ref()
-            .filter(|(editing, _)| *editing == tab.id)
+            .filter(|(editing, _)| *editing == id)
             .map(|(_, edit)| edit.clone());
         match edit {
             Some(edit) => div()
                 .id("tab-name")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(Self::on_tab_edit_key))
                 .on_mouse_down_out(
                     cx.listener(|this, _, window, cx| this.finish_tab_rename(true, window, cx)),
@@ -60,9 +69,20 @@ impl BrowserWindow {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .child(SharedString::from(self.row_title(tab, cx)))
+                .child(SharedString::from(display))
                 .into_any_element(),
         }
+    }
+
+    /// The name in a tab's row, as text or as the field it is edited in.
+    pub(super) fn render_tab_label(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
+        self.render_editable_label(tab.id, self.row_title(tab, cx), cx)
+    }
+
+    /// The name of a single tab (top tab bar or one half of a split row),
+    /// as text or as the field it is edited in.
+    pub(super) fn render_single_tab_label(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
+        self.render_editable_label(tab.id, tab.label(cx), cx)
     }
 
     pub(super) fn is_renaming_tab(&self, id: u64) -> bool {

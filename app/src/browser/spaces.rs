@@ -404,6 +404,7 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         log::debug!(target: "input", "enter space {index} from {}, peeking {}", self.current, self.sidebar.peeking);
+        self.dismiss_context_menus();
         if index >= self.spaces.len() {
             return;
         }
@@ -671,7 +672,7 @@ impl BrowserWindow {
         }
         for tab in removed.tabs.drain(..) {
             let url = tab.url(cx);
-            let title = tab.title(cx);
+            let title = tab.label(cx);
             self.push_closed(url, title);
             self.teardown_tab_page(&tab, cx);
             if let Some(old) = tab.favicon {
@@ -679,7 +680,7 @@ impl BrowserWindow {
             }
         }
         for tab in removed.favorites.drain(..) {
-            self.push_closed(tab.url(cx), tab.title(cx));
+            self.push_closed(tab.url(cx), tab.label(cx));
             self.teardown_tab_page(&tab, cx);
             if let Some(old) = tab.favicon {
                 drop_image_deferred(old, cx);

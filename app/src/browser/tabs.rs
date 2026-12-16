@@ -392,21 +392,23 @@ impl BrowserWindow {
         // Repaint the chrome when the title, URL, load state, or icon changes,
         // and remember the icon on the tab.
         cx.observe(webview, move |this, webview, cx| {
-            if let Some(icon) = webview.read(cx).favicon() {
-                if let Some(tab) = this.tab_mut(tab_id) {
-                    let changed = tab
-                        .favicon
-                        .as_ref()
-                        .is_none_or(|old| !Arc::ptr_eq(old, &icon));
-                    if changed {
-                        if let Some(old) = tab.favicon.replace(icon) {
-                            drop_image_deferred(old, cx);
-                        }
-                        // A pinned site's icon is kept for the next launch.
-                        if tab.pinned {
-                            this.save_spaces(cx);
-                        }
-                    }
+            let (page_favicon, page_version) = {
+                let view = webview.read(cx);
+                (view.favicon(), view.favicon_version())
+            };
+            if let Some(tab) = this.tab_mut(tab_id) {
+                let (changed, old) = sync_tab_favicon(
+                    &mut tab.favicon,
+                    &mut tab.favicon_version,
+                    page_favicon,
+                    page_version,
+                );
+                if let Some(old) = old {
+                    drop_image_deferred(old, cx);
+                }
+                // A pinned site's icon is kept for the next launch.
+                if changed && tab.pinned {
+                    this.save_spaces(cx);
                 }
             }
             cx.notify()
@@ -455,6 +457,7 @@ impl BrowserWindow {
     /// Shows a tab, loading it first if it has never been opened. A tab in
     /// another space switches to that space.
     pub(super) fn activate(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_context_menus();
         if self.favorite_index(id).is_none() {
             let found = self.find_tab(id).or_else(|| self.find_favorite(id));
             let Some((space, _)) = found else {
@@ -564,6 +567,7 @@ impl BrowserWindow {
         let webview = self.build_webview(id, &url, profile.as_deref(), hidden, window, cx);
         if let Some(tab) = self.tab_mut(id) {
             tab.webview = Some(webview.clone());
+            tab.favicon_version = 0;
         }
         Some(webview)
     }
@@ -648,6 +652,7 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_context_menus();
         crate::agent::pinned_context::unpin(id, cx);
         let Some(tab) = self.tab_mut(id) else {
             return;
@@ -688,6 +693,7 @@ impl BrowserWindow {
     /// Takes a tab out of the sidebar for good, pinned or not. Cmd-Shift-T
     /// brings it back, as a Today tab.
     pub(super) fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_context_menus();
         self.page_ui.requests.clear_closing(id);
         self.ntp.remove_tab(id);
         crate::agent::pinned_context::unpin(id, cx);
@@ -710,7 +716,7 @@ impl BrowserWindow {
             webview.read(cx).set_hidden(true);
         }
         let url = tab.url(cx);
-        let close_id = self.push_closed(url, tab.title(cx));
+        let close_id = self.push_closed(url, tab.label(cx));
         self.leave_tab(id, window, cx);
         let pinned = tab.pinned;
         let closed = ClosedTab {
@@ -1117,15 +1123,24 @@ impl BrowserWindow {
         self.show_toast(t("已添加到收藏夹", "Added to Favorites"), cx);
     }
 
-    /// Closes the unpinned tabs of this space, all but the one showing.
-    pub(super) fn clear_unpinned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: HashSet<_> = self
-            .space()
+    /// Returns the IDs of unpinned tabs in the current space that are not
+    /// currently shown and match the active sidebar filter (individually, not
+    /// via a split partner).
+    pub(super) fn clearable_today_tab_ids(&self, cx: &App) -> HashSet<u64> {
+        let query = self.sidebar.sidebar_filter.trim().to_lowercase();
+        self.space()
             .tabs
             .iter()
             .filter(|tab| !tab.pinned && !self.shows_tab(tab.id))
+            .filter(|tab| tab_matches_query(&tab.label(cx), &tab.url(cx), &query))
             .map(|tab| tab.id)
-            .collect();
+            .collect()
+    }
+
+    /// Closes the unpinned tabs of this space that are not currently shown and
+    /// match the active sidebar filter.
+    pub(super) fn clear_unpinned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.clearable_today_tab_ids(cx);
         if !ids.is_empty() {
             self.check_clear_unpinned(
                 self.space().id,
@@ -1221,7 +1236,7 @@ impl BrowserWindow {
             }
             let tab = self.spaces[space_idx].tabs.remove(index);
             let url = tab.url(cx);
-            let title = tab.title(cx);
+            let title = tab.label(cx);
             let close_id = self.push_closed(url, title);
             self.teardown_tab_page(&tab, cx);
             if let Some(favicon) = tab.favicon.clone() {
@@ -1494,6 +1509,58 @@ pub(super) fn initial_page_bounds_for(
     }
 }
 
+/// Returns `true` when `query` is empty or matches `label` or `url`
+/// case-insensitively.
+pub(super) fn tab_matches_query(label: &str, url: &str, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty() || label.to_lowercase().contains(&query) || url.to_lowercase().contains(&query)
+}
+
+/// Pure helper computing which unpinned, non-shown tabs are eligible for
+/// "Clear Today's Tabs" under the active sidebar filter.
+#[cfg(test)]
+fn clearable_tab_ids<'a>(
+    tabs: impl IntoIterator<Item = (u64, bool, bool, &'a str, &'a str)>,
+    query: &str,
+) -> HashSet<u64> {
+    tabs.into_iter()
+        .filter(|(_, pinned, shown, _, _)| !*pinned && !*shown)
+        .filter(|(_, _, _, label, url)| tab_matches_query(label, url, query))
+        .map(|(id, _, _, _, _)| id)
+        .collect()
+}
+
+/// Syncs a tab's cached favicon from its webview only when the webview's
+/// `favicon_version` has advanced beyond `tab_version`.
+pub(super) fn sync_tab_favicon(
+    tab_favicon: &mut Option<Arc<RenderImage>>,
+    tab_version: &mut u64,
+    page_favicon: Option<Arc<RenderImage>>,
+    page_version: u64,
+) -> (bool, Option<Arc<RenderImage>>) {
+    if page_version <= *tab_version {
+        return (false, None);
+    }
+    *tab_version = page_version;
+    match page_favicon {
+        Some(icon) => {
+            if tab_favicon
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &icon))
+            {
+                (false, None)
+            } else {
+                let old = tab_favicon.replace(icon);
+                (true, old)
+            }
+        }
+        None => {
+            let old = tab_favicon.take();
+            (old.is_some(), old)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1554,5 +1621,86 @@ mod tests {
             803. - (top_tabs::top_tabs_extra_y(true) + 1. + TITLEBAR_HEIGHT)
                 - (MAIN_ISLAND_INSET + 1.)
         );
+    }
+
+    fn test_favicon() -> Arc<RenderImage> {
+        let pixels = image::RgbaImage::new(2, 2);
+        Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+    }
+
+    #[test]
+    fn sync_tab_favicon_preserves_cached_icon_at_version_zero() {
+        let cached = test_favicon();
+        let mut tab_favicon = Some(cached.clone());
+        let mut tab_version = 0;
+
+        let (changed, old) = sync_tab_favicon(&mut tab_favicon, &mut tab_version, None, 0);
+        assert!(!changed);
+        assert!(old.is_none());
+        assert!(tab_favicon
+            .as_ref()
+            .is_some_and(|img| Arc::ptr_eq(img, &cached)));
+        assert_eq!(tab_version, 0);
+    }
+
+    #[test]
+    fn sync_tab_favicon_updates_and_clears_when_version_advances() {
+        let cached = test_favicon();
+        let next = test_favicon();
+        let mut tab_favicon = Some(cached.clone());
+        let mut tab_version = 0;
+
+        // Replace cached icon with new icon at version 1.
+        let (changed, old) =
+            sync_tab_favicon(&mut tab_favicon, &mut tab_version, Some(next.clone()), 1);
+        assert!(changed);
+        assert!(old.as_ref().is_some_and(|img| Arc::ptr_eq(img, &cached)));
+        assert!(tab_favicon
+            .as_ref()
+            .is_some_and(|img| Arc::ptr_eq(img, &next)));
+        assert_eq!(tab_version, 1);
+
+        // Clear icon back to None at version 2 (cross-origin nav to no-favicon site).
+        let (changed, old) = sync_tab_favicon(&mut tab_favicon, &mut tab_version, None, 2);
+        assert!(changed);
+        assert!(old.as_ref().is_some_and(|img| Arc::ptr_eq(img, &next)));
+        assert!(tab_favicon.is_none());
+        assert_eq!(tab_version, 2);
+    }
+
+    #[test]
+    fn tab_matches_query_is_case_insensitive_and_trimmed() {
+        assert!(tab_matches_query(
+            "Zed Source",
+            "https://zed.dev",
+            "  source "
+        ));
+        assert!(tab_matches_query("Zed", "https://ZED.dev/docs", "zed.dev"));
+        assert!(!tab_matches_query("Example", "https://example.com", "rust"));
+        assert!(tab_matches_query("Anything", "https://a.com", "   "));
+    }
+
+    #[test]
+    fn clearable_tab_ids_excludes_shown_pinned_and_unmatched_tabs() {
+        // (id, pinned, shown, label, url)
+        let tabs = [
+            (1, true, false, "Pinned Match", "https://pin.example"),
+            (2, false, true, "Active Split A", "https://a.example"),
+            (3, false, true, "Active Split B", "https://b.example"),
+            (4, false, false, "Background Match", "https://match.example"),
+            (5, false, false, "Background Other", "https://other.example"),
+        ];
+
+        // Two split tabs only (plus a pinned tab): nothing clearable.
+        assert!(clearable_tab_ids(tabs[..3].iter().copied(), "").is_empty());
+
+        // No filter: only unpinned, non-shown tabs (4 and 5).
+        assert_eq!(clearable_tab_ids(tabs, ""), HashSet::from([4, 5]));
+
+        // Filter matching only tab 4: tab 5 is preserved.
+        assert_eq!(clearable_tab_ids(tabs, "match"), HashSet::from([4]));
+
+        // Filter matching only active tab 2: nothing clearable.
+        assert!(clearable_tab_ids(tabs, "Split A").is_empty());
     }
 }
