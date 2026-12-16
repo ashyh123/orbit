@@ -827,6 +827,11 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx| {
             // 2. Inside gpui's run loop: the windows, and then the engine.
+            #[cfg(target_os = "macos")]
+            if cli::background_ui_review() {
+                cx.begin_background_ui_review();
+                gpui_pilot::install_prompt_builder(cx);
+            }
             guarded(|| launch(&cef, &arrivals, cx));
         });
 

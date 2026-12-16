@@ -4,6 +4,7 @@ resolver = "2"
 exclude = ["vendor"]
 members = [
     "crates/gpui-cef",
+    "crates/gpui-pilot",
     "crates/orbit-agent",
     "crates/orbit-agent-core",
     "crates/orbit-browser-core",

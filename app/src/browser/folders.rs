@@ -516,6 +516,7 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         if FieldKey::of(&event.keystroke).is_some() {
+            cx.stop_propagation();
             self.finish_folder_edit(window, cx);
         }
     }

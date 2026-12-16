@@ -13,6 +13,7 @@ Core product rule: **Sedna has no AI in it.** No model, no chat UI, no API key, 
 
 - `app/` (`orbit-browser`) — Main macOS app: startup (`src/main.rs`), window & spaces (`src/browser.rs`, `src/browser/`), agent server & 43 tool handlers (`src/agent/`), multi-browser importer (`src/browser_import/`), extensions (`src/extensions/`), `cli.sock` handler (`src/cli.rs`), dev env gates (`src/dev.rs`).
 - `crates/gpui-cef/` — GPUI + CEF 158 bridge: `DevToolsFfi`, `RendererBridge` (SHM), OSR `IOSurface` capture (`capture.rs`), macOS `NSApp`/pump integration (`src/platform/cef/`).
+- `crates/gpui-pilot/` — Decoupled, MIT/Apache-2.0 GPUI UI-review engine & native `gpui-pilot` CLI / `--mcp` stdio server (protocol, alpha-composited overlay capture, `UiReviewHost` trait, Unix socket client). Exportable standalone via `scripts/export_gpui_pilot.sh`.
 - `crates/orbit-agent/` — `sedna` CLI binary & MCP stdio server (tool list in `src/tools.rs`, QuickJS-NG script runtime in `src/script/`, Unix socket security in `src/socket.rs`).
 - `crates/ztracing-stub/` — No-op replacement for Zed's `ztracing` crate.
 - `xtask/` — macOS `.app` bundling, code signing, notarization, DMG, Sparkle release pipeline.
@@ -66,6 +67,16 @@ on a clean checkout. It runs the fast checks, rustdoc, smoke, and the
 [selected agent checks](xtask/src/preflight.rs) and marks HEAD in
 `target/preflight/`. The mark applies to that commit. Use `just preview`
 to try local changes in a separate optimized app.
+
+For usability reviews of Sedna's own controls, use the repository
+[`$sedna-ux-review` skill](.agents/skills/sedna-ux-review/SKILL.md) and
+[`just ui-review`](docs/ui-review.zh-CN.md) (or the native `gpui-pilot` CLI /
+`gpui-pilot --mcp` binary from `crates/gpui-pilot/`) with the isolated
+development or preview bundle. Record every reproducible Sedna defect in the
+[bug register](docs/bugs.md) and its index using the
+[triage workflow](.agents/rules/bug-triage-workflow.md). Reuse existing IDs
+and include them in the local report. Keep suggestions and unverified
+findings in the report. Leave product code unchanged unless asked to fix it.
 
 Follow the [testing and harness rules](.agents/rules/testing-and-harness.md)
 whenever adding or modifying tests, harnesses, fixtures, benchmarks, or CI workflows.

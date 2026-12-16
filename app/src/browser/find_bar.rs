@@ -139,8 +139,14 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) {
         match FieldKey::of(&event.keystroke) {
-            Some(FieldKey::Submit { reverse }) => self.find_step(!reverse, cx),
-            Some(FieldKey::Cancel) => self.close_find(window, cx),
+            Some(FieldKey::Submit { reverse }) => {
+                cx.stop_propagation();
+                self.find_step(!reverse, cx);
+            }
+            Some(FieldKey::Cancel) => {
+                cx.stop_propagation();
+                self.close_find(window, cx);
+            }
             None => {}
         }
     }

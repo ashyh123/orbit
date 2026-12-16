@@ -842,6 +842,9 @@ impl Render for LittleWindow {
             .flex_col()
             .text_color(rgba(colors().text))
             .on_action(cx.listener(|_, _: &CloseTab, window, cx| crate::close_window(window, cx)))
+            .on_action(
+                cx.listener(|_, _: &CloseWindow, window, cx| crate::close_window(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Reload, _, cx| this.webview.read(cx).reload()))
             .on_action(cx.listener(|this, _: &Back, _, cx| this.webview.read(cx).go_back()))
             .on_action(cx.listener(|this, _: &Forward, _, cx| this.webview.read(cx).go_forward()));

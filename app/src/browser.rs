@@ -109,6 +109,8 @@ pub(crate) use pages::{browser_windows_front_first, send_downloads_to_page};
 pub use session::{
     finish_session, init, launch_links_opened, note_came_back, restore_asleep, restored_place,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use settings_window::SettingsWindow;
 
 #[cfg(test)]
 mod tests;
@@ -494,6 +496,42 @@ impl BrowserWindow {
         let mut this = Self::bare(cx);
         this.opening = true;
         this
+    }
+
+    /// Popups intercept input before the window underneath them.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn review_overlay(&self) -> Option<(&'static str, gpui::AnyWindowHandle)> {
+        if let Some(dialog) = &self.space_dialog {
+            return Some(("space_dialog", dialog.window.into()));
+        }
+        if let Some((handle, _)) = &self.command_bar {
+            return Some(("command_bar", (*handle).into()));
+        }
+        if let Some((handle, _)) = &self.page_ui.hub {
+            return Some(("hub", (*handle).into()));
+        }
+        if let Some((handle, _)) = &self.page_ui.site_info {
+            return Some(("site_info", (*handle).into()));
+        }
+        self.page_ui
+            .extensions_popover
+            .as_ref()
+            .map(|(handle, _)| ("extensions", (*handle).into()))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn review_focus(&self, window: &Window, cx: &App) -> &'static str {
+        if self.root_focus.is_focused(window) {
+            "browser"
+        } else if self
+            .active_tab()
+            .and_then(|tab| tab.webview.as_ref())
+            .is_some_and(|page| page.read(cx).focus_handle(cx).is_focused(window))
+        {
+            "page"
+        } else {
+            "control"
+        }
     }
 
     /// Whether this is still a window with nothing in it.
@@ -1405,6 +1443,9 @@ impl BrowserWindow {
                     this.close_tab(id, window, cx);
                 }
             }))
+            .on_action(|_: &CloseWindow, window, cx| {
+                crate::close_window(window, cx);
+            })
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
                 this.reopen_closed(0, window, cx)
             }));

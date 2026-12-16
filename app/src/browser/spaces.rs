@@ -938,6 +938,7 @@ impl BrowserWindow {
 
             div()
                 .id(("sidebar-space-pill", space.id))
+                .aria_selected(is_active)
                 .role(Role::Button)
                 .aria_label(label)
                 .relative()
@@ -1011,6 +1012,8 @@ impl BrowserWindow {
         Some(
             div()
                 .id("sidebar-space-switcher")
+                .role(Role::Group)
+                .aria_label(t("空间", "Spaces"))
                 .flex()
                 .flex_shrink_0()
                 .items_center()

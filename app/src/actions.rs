@@ -109,6 +109,7 @@ actions!(
         ToggleSplitView,
         NewWindow,
         NewPrivateWindow,
+        CloseWindow,
         ToggleFullscreen,
         Minimize,
         ZoomWindow,
@@ -143,6 +144,7 @@ shortcuts![
     ("secondary-n", NewWindow),
     ("secondary-shift-n", NewPrivateWindow),
     ("secondary-w", CloseTab),
+    ("secondary-shift-w", CloseWindow),
     ("secondary-shift-t", ReopenClosedTab),
     ("secondary-d", TogglePin),
     ("secondary-shift-c", CopyUrl),
@@ -342,6 +344,7 @@ commands![
         InstallUblockLite
     ),
     ("Close Tab", "关闭标签页", "", "x", CloseTab),
+    ("Close Window", "关闭窗口", "window", "x", CloseWindow),
     (
         "Reopen Closed Tab",
         "重新打开关闭的标签页",
@@ -823,6 +826,7 @@ pub fn menus(recently_closed: &[String]) -> Vec<Menu> {
                 MenuItem::action(t("打开位置…", "Open Location…"), FocusAddressBar),
                 MenuItem::separator(),
                 MenuItem::action(t("关闭标签页", "Close Tab"), CloseTab),
+                MenuItem::action(t("关闭窗口", "Close Window"), CloseWindow),
                 MenuItem::action(
                     t("重新打开关闭的标签页", "Reopen Closed Tab"),
                     ReopenClosedTab,
@@ -1110,6 +1114,12 @@ mod tests {
             let settings = command_named("Settings").unwrap();
             assert_eq!(settings.label(), "Settings");
         });
+    }
+
+    #[test]
+    fn close_window_shortcut_and_command_exist() {
+        assert!(browser_shortcuts().contains(&"secondary-shift-w".to_string()));
+        assert!(command_named("Close Window").is_some());
     }
 
     #[test]

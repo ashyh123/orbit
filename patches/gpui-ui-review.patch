@@ -1,0 +1,387 @@
+diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
+index 80e9f73..d9b6aaf 100644
+--- a/crates/gpui/src/app.rs
++++ b/crates/gpui/src/app.rs
+@@ -763,6 +763,7 @@ pub struct App {
+     /// Whether the app was created by [`Application::new_inaccessible`]. No
+     /// accesskit APIs will be called when this flag is set.
+     pub(crate) accessibility_force_disabled: bool,
++    pub(crate) background_ui_review: bool,
+     flushing_effects: bool,
+     pending_updates: usize,
+     quit_mode: QuitMode,
+@@ -863,6 +864,7 @@ impl App {
+                 reduce_motion: false,
+                 synced_animation_epoch,
+                 accessibility_force_disabled: false,
++                background_ui_review: false,
+ 
+                 #[cfg(any(test, feature = "test-support", debug_assertions))]
+                 name: None,
+@@ -1291,9 +1293,17 @@ impl App {
+         })
+     }
+ 
++    /// Keep all review windows offscreen, including transient popups. GPUI
++    /// focus and event dispatch still run inside those windows.
++    pub fn begin_background_ui_review(&mut self) {
++        self.background_ui_review = true;
++    }
++
+     /// Instructs the platform to activate the application by bringing it to the foreground.
+     pub fn activate(&self, ignoring_other_apps: bool) {
+-        self.platform.activate(ignoring_other_apps);
++        if !self.background_ui_review {
++            self.platform.activate(ignoring_other_apps);
++        }
+     }
+ 
+     /// Hide the application at the platform level.
+diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
+index 70e63d7..d04ee7d 100644
+--- a/crates/gpui/src/elements/div.rs
++++ b/crates/gpui/src/elements/div.rs
+@@ -2427,6 +2427,29 @@ impl Interactivity {
+                 }
+ 
+                 window.with_element_opacity(style.opacity, |window| {
++                    if window.a11y.inspecting && window.element_opacity() > 0.0 {
++                        let handles_pointer = !self.click_listeners.is_empty()
++                            || !self.mouse_down_listeners.is_empty()
++                            || self.drag_listener.is_some();
++                        if handles_pointer {
++                            if let Some(hit) = hitbox {
++                                window.review_pointer_hitboxes.insert(hit.id);
++                            }
++                        }
++                        if let Some(global_id) = global_id {
++                            let node_id = global_id.accesskit_node_id();
++                            if window.a11y.node_bounds.contains_key(&node_id) {
++                                let bounds = bounds.intersect(&window.content_mask().bounds);
++                                let control = crate::window::ReviewControl {
++                                    id: global_id.0.last().map(ToString::to_string).unwrap_or_default(),
++                                    bounds,
++                                    hitbox: hitbox.map(|hit| hit.id),
++                                    handles_pointer,
++                                };
++                                window.review_controls.insert(node_id, control);
++                            }
++                        }
++                    }
+                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                         window.with_text_style(style.text_style().cloned(), |window| {
+                             window.with_content_mask(
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index eeba999..716a467 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -47,7 +47,7 @@ use anyhow::bail;
+ use anyhow::{Context as _, Result};
+ use async_task::Runnable;
+ use futures::channel::oneshot;
+-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
++#[cfg(any(target_os = "macos", test, feature = "test-support", feature = "bench-support"))]
+ use image::RgbaImage;
+ use image::codecs::gif::GifDecoder;
+ use image::{AnimationDecoder as _, DynamicImage, Frame};
+@@ -987,7 +987,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     /// Renders the given scene to a texture and returns the pixel data as an RGBA image.
+     /// This does not present the frame to screen - useful for visual testing where we want
+     /// to capture what would be rendered without displaying it or requiring the window to be visible.
+-    #[cfg(any(test, feature = "test-support"))]
++    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+     fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
+         anyhow::bail!("render_to_image not implemented for this platform")
+     }
+diff --git a/crates/gpui/src/view.rs b/crates/gpui/src/view.rs
+index f8343be..0c9264c 100644
+--- a/crates/gpui/src/view.rs
++++ b/crates/gpui/src/view.rs
+@@ -321,7 +321,7 @@ impl<V: View> Element for ViewElement<V> {
+         if let Some(entity_id) = self.entity_id {
+             // Stateful path: create a reactive boundary.
+             window.with_rendered_view(entity_id, |window| {
+-                let caching_disabled = window.is_inspector_picking(cx);
++                let caching_disabled = window.is_inspector_picking(cx) || window.a11y.inspecting;
+                 match self.cached_style.as_ref() {
+                     Some(style) if !caching_disabled => {
+                         let mut root_style = Style::default();
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index d3c98b2..5e1d776 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -77,6 +77,18 @@ use crate::util::{
+ };
+ pub use prompts::*;
+ 
++/// Painted geometry in logical window coordinates, scoped to a single frame.
++pub struct ReviewControl {
++    /// Leaf of the GPUI element ID path, for human-readable selectors.
++    pub id: String,
++    /// Visible portion after clipping.
++    pub bounds: Bounds<Pixels>,
++    /// Hitbox used for pointer dispatch.
++    pub hitbox: Option<HitboxId>,
++    /// Includes controls using mouse-down instead of click.
++    pub handles_pointer: bool,
++}
++
+ /// Default window size used when no explicit size is provided.
+ pub const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(1095.));
+ 
+@@ -1213,6 +1225,9 @@ pub struct Window {
+     #[cfg(feature = "profiler")]
+     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
+     pub(crate) a11y: A11y,
++    background_ui_review: bool,
++    pub(crate) review_controls: FxHashMap<accesskit::NodeId, ReviewControl>,
++    pub(crate) review_pointer_hitboxes: FxHashSet<HitboxId>,
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+@@ -1399,8 +1414,8 @@ impl Window {
+                 app_owns_titlebar_drag,
+                 is_resizable,
+                 is_minimizable,
+-                focus,
+-                show,
++                focus: focus && !cx.background_ui_review,
++                show: show && !cx.background_ui_review,
+                 display_id,
+                 window_min_size,
+                 app_id: app_id.clone(),
+@@ -1904,6 +1919,9 @@ impl Window {
+             inspector: None,
+             #[cfg(feature = "profiler")]
+             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
++            review_controls: FxHashMap::default(),
++            review_pointer_hitboxes: FxHashSet::default(),
++            background_ui_review: cx.background_ui_review,
+             a11y: A11y::new(
+                 a11y_active_flag,
+                 accessibility_force_disabled,
+@@ -2458,7 +2476,7 @@ impl Window {
+     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
+     /// This does not present the frame to screen - useful for visual testing where we want
+     /// to capture what would be rendered without displaying it or requiring the window to be visible.
+-    #[cfg(any(test, feature = "test-support"))]
++    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+     pub fn render_to_image(&self) -> anyhow::Result<image::RgbaImage> {
+         self.platform_window
+             .render_to_image(&self.rendered_frame.scene)
+@@ -3093,6 +3111,8 @@ impl Window {
+ 
+         self.a11y.sync_active_flag();
+         if self.a11y.is_active() {
++            self.review_controls.clear();
++            self.review_pointer_hitboxes.clear();
+             self.a11y.begin_frame();
+         }
+ 
+@@ -3181,7 +3201,9 @@ impl Window {
+         self.a11y.sync_active_flag();
+         let a11y_active_end_of_frame = self.a11y.is_active();
+ 
+-        let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
++        let should_send_a11y_update = a11y_active_start_of_frame
++            && a11y_active_end_of_frame
++            && self.a11y.platform_active();
+ 
+         if a11y_active_start_of_frame {
+             // Harvest frame metadata for the debug dump while the live window
+@@ -5824,7 +5846,9 @@ impl Window {
+ 
+     /// Focus the current window and bring it to the foreground at the platform level.
+     pub fn activate_window(&self) {
+-        self.platform_window.activate();
++        if !self.background_ui_review {
++            self.platform_window.activate();
++        }
+     }
+ 
+     /// Requests that the operating system draw attention to this window.
+@@ -6198,6 +6222,51 @@ impl Window {
+         self.a11y.is_active()
+     }
+ 
++    /// Build the local tree independently of the system accessibility adapter.
++    pub fn set_ui_review(&mut self, enabled: bool) {
++        if self.a11y.inspecting != enabled {
++            self.a11y.inspecting = enabled;
++            self.review_controls.clear();
++            self.review_pointer_hitboxes.clear();
++            self.refresh();
++        }
++    }
++
++    /// Last completed frame, actual keyboard focus and monotonic frame number.
++    pub fn ui_review_frame(&self) -> Option<(&accesskit::TreeUpdate, Option<accesskit::NodeId>, u64)> {
++        self.a11y.inspecting.then(|| self.a11y.debug.review_frame()).flatten()
++    }
++
++    /// Painted div for an accessibility node.
++    pub fn ui_review_control(&self, id: accesskit::NodeId) -> Option<&ReviewControl> {
++        self.review_controls.get(&id)
++    }
++
++    /// Use GPUI's actual z-order, clipping and pointer occlusion rules.
++    pub fn ui_review_hit(&self, id: accesskit::NodeId, position: Point<Pixels>) -> bool {
++        let Some(control) = self.review_controls.get(&id) else { return false };
++        let Some(wanted) = control.hitbox else { return false };
++        let hit = self.rendered_frame.hit_test(position);
++        for candidate in hit.ids.iter().take(hit.hover_hitbox_count) {
++            if *candidate == wanted {
++                return true;
++            }
++            if self.review_pointer_hitboxes.contains(candidate) {
++                return false;
++            }
++        }
++        false
++    }
++
++    /// Commit text through the same focused input handler used by the platform.
++    pub fn ui_review_input(&mut self, text: &str, cx: &mut App) -> bool {
++        if !self.a11y.inspecting { return false; }
++        let Some(mut handler) = self.platform_window.take_input_handler() else { return false };
++        handler.dispatch_input(text, self, cx);
++        self.platform_window.set_input_handler(handler);
++        true
++    }
++
+     /// Debug representation of the last frame's accessibility information.
+     pub fn debug_a11y_tree_json(&self) -> Option<String> {
+         self.a11y.debug_tree_json()
+diff --git a/crates/gpui/src/window/a11y.rs b/crates/gpui/src/window/a11y.rs
+index 234e7f0..4ee9bad 100644
+--- a/crates/gpui/src/window/a11y.rs
++++ b/crates/gpui/src/window/a11y.rs
+@@ -145,6 +145,7 @@ pub(crate) struct A11y {
+     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
+     /// determine whether we should actually send the finished [`TreeUpdate`].
+     active_this_frame: bool,
++    pub(crate) inspecting: bool,
+     pub(crate) nodes: A11yNodeBuilder,
+     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
+     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
+@@ -157,7 +158,7 @@ pub(crate) struct A11y {
+     last_focus_without_node: Option<FocusId>,
+     /// Retains the last tree update (and, in debug builds, per-node provenance)
+     /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
+-    debug: debug::A11yDebug,
++    pub(crate) debug: debug::A11yDebug,
+     /// Maps a view's [`EntityId`] to its `Render` type name
+     #[cfg(debug_assertions)]
+     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
+@@ -173,6 +174,7 @@ impl A11y {
+             force_disabled,
+             active_flag,
+             active_this_frame: false,
++            inspecting: false,
+             nodes: A11yNodeBuilder::new(),
+             focus_ids: FxHashMap::default(),
+             node_bounds: FxHashMap::default(),
+@@ -210,7 +212,11 @@ impl A11y {
+     /// See the docs for [`Self::active_flag`] and [`Self::active_this_frame`]
+     /// for more commentary.
+     pub(crate) fn sync_active_flag(&mut self) {
+-        self.active_this_frame = !self.force_disabled && self.active_flag.load(Ordering::SeqCst);
++        self.active_this_frame = self.inspecting || self.platform_active();
++    }
++
++    pub(crate) fn platform_active(&self) -> bool {
++        !self.force_disabled && self.active_flag.load(Ordering::SeqCst)
+     }
+ 
+     pub(crate) fn is_active(&self) -> bool {
+diff --git a/crates/gpui/src/window/a11y/debug.rs b/crates/gpui/src/window/a11y/debug.rs
+index ae98aa5..3a087eb 100644
+--- a/crates/gpui/src/window/a11y/debug.rs
++++ b/crates/gpui/src/window/a11y/debug.rs
+@@ -68,6 +68,10 @@ pub(crate) struct A11yDebug {
+ }
+ 
+ impl A11yDebug {
++    pub(crate) fn review_frame(&self) -> Option<(&TreeUpdate, Option<NodeId>, u64)> {
++        Some((self.last_tree_update.as_ref()?, self.last_gpui_focus, self.frame_number))
++    }
++
+     pub(crate) fn capture(
+         &mut self,
+         update: &TreeUpdate,
+diff --git a/crates/gpui_apple/src/metal_renderer.rs b/crates/gpui_apple/src/metal_renderer.rs
+index 206406b..a5dc0d4 100644
+--- a/crates/gpui_apple/src/metal_renderer.rs
++++ b/crates/gpui_apple/src/metal_renderer.rs
+@@ -586,12 +586,11 @@ impl MetalRenderer {
+     ///
+     /// This is the primary method for headless rendering. It creates an offscreen
+     /// texture, renders the scene to it, and returns the pixel data as an RGBA image.
+-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+     pub fn render_scene_to_image(
+         &mut self,
+         scene: &Scene,
+         size: Size<DevicePixels>,
+-    ) -> Result<RgbaImage> {
++    ) -> Result<image::RgbaImage> {
+         if size.width.0 <= 0 || size.height.0 <= 0 {
+             anyhow::bail!("Invalid size for render_scene_to_image: {:?}", size);
+         }
+@@ -1303,8 +1302,7 @@ fn new_command_encoder_for_texture<'a>(
+     command_encoder
+ }
+ 
+-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+-fn read_texture_to_image(texture: &metal::TextureRef) -> Result<RgbaImage> {
++fn read_texture_to_image(texture: &metal::TextureRef) -> Result<image::RgbaImage> {
+     let width = texture.width() as u32;
+     let height = texture.height() as u32;
+     let bytes_per_row = width as usize * 4;
+@@ -1330,7 +1328,7 @@ fn read_texture_to_image(texture: &metal::TextureRef) -> Result<RgbaImage> {
+         chunk.swap(0, 2);
+     }
+ 
+-    RgbaImage::from_raw(width, height, pixels).context("failed to create RgbaImage from pixel data")
++    image::RgbaImage::from_raw(width, height, pixels).context("failed to create RgbaImage from pixel data")
+ }
+ 
+ fn build_pipeline_state(
+diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
+index 9dfde98..2026358 100644
+--- a/crates/gpui_macos/src/window.rs
++++ b/crates/gpui_macos/src/window.rs
+@@ -4,8 +4,6 @@ use crate::{
+     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
+     ns_string, renderer,
+ };
+-#[cfg(any(test, feature = "test-support"))]
+-use anyhow::Result;
+ use block::ConcreteBlock;
+ use cocoa::{
+     appkit::{
+@@ -32,8 +30,6 @@ use gpui::{
+     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
+     WindowParams, point, px, size,
+ };
+-#[cfg(any(test, feature = "test-support"))]
+-use image::RgbaImage;
+ 
+ use core_foundation::base::{CFRelease, CFTypeRef};
+ use core_foundation_sys::base::CFEqual;
+@@ -2145,10 +2141,13 @@ impl PlatformWindow for MacWindow {
+         NSBeep()
+     }
+ 
+-    #[cfg(any(test, feature = "test-support"))]
+-    fn render_to_image(&self, scene: &gpui::Scene) -> Result<RgbaImage> {
++    fn render_to_image(&self, scene: &gpui::Scene) -> anyhow::Result<image::RgbaImage> {
+         let mut this = self.0.lock();
+-        this.renderer.render_to_image(scene)
++        let size = this.renderer.layer().ok_or_else(|| anyhow::anyhow!("missing Metal layer"))?.drawable_size();
++        this.renderer.render_scene_to_image(
++            scene,
++            gpui::size((size.width.ceil() as i32).into(), (size.height.ceil() as i32).into()),
++        )
+     }
+ 
+     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {

@@ -155,6 +155,15 @@ fn byte_offset(text: &str, utf16: usize) -> usize {
     utf8_offset
 }
 
+/// Removes `\n` and `\r` from single-line text without allocating when clean.
+fn strip_line_breaks(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\n', '\r']) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.replace(['\n', '\r'], ""))
+    }
+}
+
 /// `text` if nothing in it is still being composed.
 fn committed<'a>(text: &'a str, marked: Option<&Range<usize>>) -> Option<&'a str> {
     marked.is_none().then_some(text)
@@ -393,7 +402,11 @@ impl TextInput {
         select_all: bool,
         cx: &mut Context<Self>,
     ) {
-        self.content = text.into();
+        let text: SharedString = text.into();
+        self.content = match strip_line_breaks(&text) {
+            std::borrow::Cow::Borrowed(_) => text,
+            std::borrow::Cow::Owned(clean) => clean.into(),
+        };
         self.marked_range = None;
         self.composition_undo = None;
         self.completion = None;
@@ -826,14 +839,19 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let new_text = strip_line_breaks(new_text);
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        if new_text.is_empty() && range.is_empty() && self.marked_range.is_none() {
+            return;
+        }
 
-        let next_content =
-            self.content[0..range.start].to_owned() + new_text + &self.content[range.end..];
+        let next_content = self.content[0..range.start].to_owned()
+            + new_text.as_ref()
+            + &self.content[range.end..];
         finalize_composition_undo(
             &mut self.composition_undo,
             &mut self.undo_stack,
@@ -859,6 +877,7 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let new_text = strip_line_breaks(new_text);
         capture_composition_undo(
             &mut self.composition_undo,
             self.marked_range.as_ref(),
@@ -871,9 +890,10 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+        self.content = (self.content[0..range.start].to_owned()
+            + new_text.as_ref()
+            + &self.content[range.end..])
+            .into();
         self.marked_range =
             (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         if new_text.is_empty() {
@@ -889,7 +909,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = new_selected_range_utf16
             .as_ref()
             // Counted within the new text, not the whole field.
-            .map(|new| byte_offset(new_text, new.start)..byte_offset(new_text, new.end))
+            .map(|new| byte_offset(&new_text, new.start)..byte_offset(&new_text, new.end))
             .map(|new_range| new_range.start + range.start..new_range.end + range.start)
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         cx.emit(Changed);
@@ -1016,19 +1036,29 @@ impl Element for TextElement {
         } else {
             (input.shown_text(), rgba(colors().text).into())
         };
+        let display_text = match strip_line_breaks(&display_text) {
+            std::borrow::Cow::Borrowed(_) => display_text,
+            std::borrow::Cow::Owned(clean) => clean.into(),
+        };
+        let display_len = display_text.len();
+        let cursor = cursor.min(display_len);
+        let selected_range =
+            selected_range.start.min(display_len)..selected_range.end.min(display_len);
+        let typed = typed.min(display_len);
 
         let run = TextRun {
-            len: display_text.len(),
+            len: display_len,
             font: style.font(),
             color: text_color,
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        let marked_range = input
-            .marked_range
-            .as_ref()
-            .map(|range| input.shown_offset(range.start)..input.shown_offset(range.end));
+        let marked_range = input.marked_range.as_ref().map(|range| {
+            let start = input.shown_offset(range.start).min(display_len);
+            let end = input.shown_offset(range.end).min(display_len).max(start);
+            start..end
+        });
         let runs = if let Some(marked_range) = marked_range.as_ref() {
             vec![
                 TextRun {
@@ -1045,7 +1075,7 @@ impl Element for TextElement {
                     ..run.clone()
                 },
                 TextRun {
-                    len: display_text.len() - marked_range.end,
+                    len: display_len - marked_range.end,
                     ..run
                 },
             ]
@@ -1059,7 +1089,7 @@ impl Element for TextElement {
                     ..run.clone()
                 },
                 TextRun {
-                    len: display_text.len() - typed,
+                    len: display_len - typed,
                     color: rgba(colors().text_faint).into(),
                     ..run
                 },
@@ -1635,5 +1665,16 @@ mod tests {
         assert!(h.undo());
         assert_eq!(h.content.as_ref(), "hello world");
         assert_eq!(h.selected_range, 6..11);
+    }
+
+    #[test]
+    fn strip_line_breaks_removes_cr_and_lf_without_allocating_clean_text() {
+        assert!(matches!(
+            strip_line_breaks("hello world"),
+            std::borrow::Cow::Borrowed("hello world")
+        ));
+        assert_eq!(strip_line_breaks("\n").as_ref(), "");
+        assert_eq!(strip_line_breaks("\r\n").as_ref(), "");
+        assert_eq!(strip_line_breaks("foo\r\nbar\nbaz").as_ref(), "foobarbaz");
     }
 }

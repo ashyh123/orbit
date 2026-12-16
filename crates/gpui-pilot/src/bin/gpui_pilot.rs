@@ -1,0 +1,167 @@
+//! Native CLI and stdio MCP server for `gpui-pilot`.
+
+#[cfg(unix)]
+mod unix_cli {
+    use gpui_pilot::client::{LazySession, Session, SocketClient};
+    use gpui_pilot::mcp;
+    use serde_json::{json, Value};
+    use std::io::{self, BufRead, Write};
+    use std::path::PathBuf;
+    use std::process::ExitCode;
+
+    struct Config {
+        socket: Option<PathBuf>,
+        method: String,
+        out_dir: PathBuf,
+        mcp_mode: bool,
+        help: bool,
+    }
+
+    fn print_help() {
+        println!(
+            "Usage: gpui-pilot --socket <path> [--method <name>] [--out <dir>] [--mcp] [--help]\n\
+             \n\
+             Options:\n\
+             \t--socket <path>   Unix socket exposed by the target GPUI app\n\
+             \t--method <name>   JSON-RPC method name (default: dev_verify_ui)\n\
+             \t--out <dir>       Output directory for report.md, steps.json, and PNGs\n\
+             \t--mcp             Run as a stdio MCP JSON-RPC 2.0 server\n\
+             \t--help            Show this help message"
+        );
+    }
+
+    fn parse_args() -> Result<Config, String> {
+        let mut cfg = Config {
+            socket: None,
+            method: "dev_verify_ui".to_owned(),
+            out_dir: PathBuf::from("target/gpui-pilot"),
+            mcp_mode: false,
+            help: false,
+        };
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--help" | "-h" => cfg.help = true,
+                "--mcp" => cfg.mcp_mode = true,
+                "--socket" => {
+                    let val = args.next().ok_or("missing value for --socket")?;
+                    cfg.socket = Some(PathBuf::from(val));
+                }
+                "--method" => {
+                    cfg.method = args.next().ok_or("missing value for --method")?;
+                }
+                "--out" => {
+                    let val = args.next().ok_or("missing value for --out")?;
+                    cfg.out_dir = PathBuf::from(val);
+                }
+                other => return Err(format!("unknown argument: {other}")),
+            }
+        }
+        Ok(cfg)
+    }
+
+    fn emit(value: &Value) {
+        if let Ok(line) = serde_json::to_string(value) {
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+    }
+
+    fn run_mcp(mut lazy: LazySession) -> ExitCode {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                emit(&json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": "Parse error" }
+                }));
+                continue;
+            };
+            if let Some(reply) = mcp::handle_message_lazy(msg, &mut lazy) {
+                emit(&reply);
+            }
+        }
+        ExitCode::SUCCESS
+    }
+
+    fn run_shell(mut session: Session) -> ExitCode {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let command: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(e) => {
+                    emit(&json!({ "ok": false, "error": e.to_string() }));
+                    continue;
+                }
+            };
+            if command == json!({ "op": "quit" }) {
+                break;
+            }
+            emit(&session.request(command));
+        }
+        emit(&json!({ "report": session.report_path().display().to_string() }));
+        ExitCode::SUCCESS
+    }
+
+    pub(super) fn main() -> ExitCode {
+        let cfg = match parse_args() {
+            Ok(c) => c,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(2);
+            }
+        };
+        if cfg.help {
+            print_help();
+            return ExitCode::SUCCESS;
+        }
+        let Some(socket) = cfg.socket else {
+            eprintln!("error: --socket <path> is required (try --help)");
+            return ExitCode::from(2);
+        };
+        if cfg.mcp_mode {
+            let lazy = LazySession::new(socket, cfg.method, cfg.out_dir);
+            return run_mcp(lazy);
+        }
+        let mut client = match SocketClient::connect(&socket, cfg.method) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        if let Err(e) = client.hello() {
+            eprintln!("error: hello failed: {e}");
+            return ExitCode::from(2);
+        }
+        let session = match Session::new(client, cfg.out_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        run_shell(session)
+    }
+}
+
+#[cfg(unix)]
+fn main() -> std::process::ExitCode {
+    unix_cli::main()
+}
+
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    eprintln!("error: gpui-pilot CLI requires Unix domain sockets (macOS/Linux)");
+    std::process::ExitCode::from(2)
+}

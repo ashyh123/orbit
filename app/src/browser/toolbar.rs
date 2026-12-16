@@ -331,6 +331,9 @@ impl BrowserWindow {
         };
 
         div()
+            .id("navigation")
+            .role(Role::Toolbar)
+            .aria_label(t("导航", "Navigation"))
             .flex()
             .items_center()
             .gap(px(2.))
@@ -792,6 +795,9 @@ impl BrowserWindow {
             .justify_center()
             .child(
                 floating_glass()
+                    .id("floating-toast")
+                    .role(Role::Status)
+                    .aria_label(text.clone())
                     .px_4()
                     .py_2()
                     .rounded_full()

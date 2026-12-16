@@ -20,6 +20,8 @@
 #
 # patches/gpui-apple-shader-path.patch reads the sibling `gpui` crate directly
 # in `gpui_apple/build.rs` instead of depending on `gpui` as a build-dependency.
+# patches/gpui-ui-review.patch exposes opt-in local inspection of the
+# painted AccessKit tree and macOS offscreen scene rendering.
 set -euo pipefail
 
 ZED_REV=ef075910c99ce2c8fd07da4174e7c3bb71513f35
@@ -30,6 +32,7 @@ PATCHES=(
   "$ROOT/patches/gpui-ztracing-stub.patch"
   "$ROOT/patches/gpui-bare-popups.patch"
   "$ROOT/patches/gpui-apple-shader-path.patch"
+  "$ROOT/patches/gpui-ui-review.patch"
 )
 
 if [[ "${1:-}" == "--sync-patches" ]]; then
