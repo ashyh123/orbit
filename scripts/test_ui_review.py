@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ui_review import CliError, Review, diff, expose, find, interact, matches
+from ui_review import CliError, Review, diff, expose, find, interact, matches, wait_for_condition
 
 
 def frame(number, surface=1):
@@ -140,3 +140,109 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("按钮不易发现", report)
         self.assertIn("001.png", report)
         self.assertIn("断言通过 1/1", report)
+
+    def test_wait_for_states_and_validation(self):
+        self.assertEqual(
+            wait_for_condition({"id": "address"}, "visible"),
+            ({"target": {"id": "address"}}, {"id": "address"}),
+        )
+        self.assertEqual(
+            wait_for_condition({"id": "address"}, "hidden"),
+            ({"target": {"id": "address"}, "count": 0}, {"id": "address"}),
+        )
+        self.assertEqual(
+            wait_for_condition({"role": "TextInput"}, "focused"),
+            ({"target": {"role": "TextInput", "focused": True}}, {"role": "TextInput", "focused": True}),
+        )
+        self.assertEqual(
+            wait_for_condition({"role": "Button"}, "enabled"),
+            ({"target": {"role": "Button", "disabled": False}}, {"role": "Button", "disabled": False}),
+        )
+        self.assertEqual(
+            wait_for_condition({"role": "Button"}, "disabled"),
+            ({"target": {"role": "Button", "disabled": True}}, {"role": "Button", "disabled": True}),
+        )
+        self.assertEqual(
+            wait_for_condition({"role": "MenuItem"}, "hit"),
+            ({"target": {"role": "MenuItem", "hit": True}}, {"role": "MenuItem", "hit": True}),
+        )
+        for target, state in (
+            ("u1.1", "visible"),
+            ({"within": "u1.0", "name": "Close"}, "visible"),
+            ({}, "visible"),
+            ({"typo": 1}, "visible"),
+            ({"id": "x"}, "bogus"),
+            ({"id": "x"}, 123),
+            ({"id": "x", "focused": False}, "focused"),
+            ({"id": "x", "disabled": True}, "enabled"),
+            ({"id": "x", "disabled": False}, "disabled"),
+            ({"id": "x", "hit": False}, "hit"),
+        ):
+            with self.assertRaises(ValueError):
+                wait_for_condition(target, state)
+
+    def test_wait_for_polls_dynamic_nodes_and_all_states(self):
+        class DynamicClient(FakeClient):
+            def __init__(self, frames):
+                super().__init__()
+                self.frames = frames
+
+            def call(self, method, params):
+                if params["op"] == "observe":
+                    self.frame += 1
+                    idx = min(self.frame - 1, len(self.frames) - 1)
+                    result = self.frames[idx](self.frame)
+                    if params["capture"]:
+                        result["png"] = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+                    return result
+                return super().call(method, params)
+
+        def make_frame(number, extra=()):
+            base = frame(number)
+            base["nodes"].extend(extra)
+            return base
+
+        node_hidden = lambda n: make_frame(n)
+        node_ready = lambda n: make_frame(n, [
+            {"key": "6", "id": "input-6", "role": "TextInput", "name": "Address",
+             "focused": True, "disabled": False, "hit": True, "token": "t6",
+             "children": [], "bounds": [0, 0, 100, 24]},
+            {"key": "7", "id": "btn-7", "role": "Button", "name": "Submit",
+             "focused": False, "disabled": True, "hit": False, "token": "t7",
+             "children": [], "bounds": [0, 30, 80, 24]},
+        ])
+
+        ui = Review(DynamicClient([node_hidden, node_ready]), self.out)
+        res = ui.request({"op": "wait_for", "target": {"id": "input-6"}, "state": "focused", "timeout": 1})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["waited"], {"target": {"id": "input-6"}, "state": "focused"})
+        self.assertEqual(len(res["matches"]), 1)
+        self.assertEqual(res["matches"][0]["id"], "input-6")
+
+        for target, state, expected_id in (
+            ({"id": "input-6"}, "visible", "input-6"),
+            ({"id": "input-6"}, "enabled", "input-6"),
+            ({"id": "btn-7"}, "disabled", "btn-7"),
+            ({"id": "input-6"}, "hit", "input-6"),
+        ):
+            r = ui.request({"op": "wait_for", "target": target, "state": state, "timeout": 1})
+            self.assertTrue(r["ok"], (target, state, r))
+            self.assertEqual(r["matches"][0]["id"], expected_id)
+
+        ui_hide = Review(DynamicClient([node_ready, node_hidden]), self.out)
+        r_hide = ui_hide.request({"op": "wait_for", "target": {"id": "input-6"}, "state": "hidden", "timeout": 1})
+        self.assertTrue(r_hide["ok"])
+        self.assertEqual(r_hide["matches"], [])
+
+    def test_wait_for_timeout_captures_screenshot_and_report_counts_only_expect(self):
+        fail = self.ui.request({"op": "wait_for", "target": {"id": "missing"}, "state": "visible", "timeout": 0.01})
+        self.assertFalse(fail["ok"])
+        self.assertTrue((self.out / fail["screenshot"]).is_file())
+        self.assertTrue(self.ui.request({"op": "wait_for", "target": {"id": "Button-4"}, "state": "visible"})["ok"])
+        self.assertTrue(self.ui.request({"op": "expect", "state": {"tab_count": 2}})["ok"])
+        report = (self.out / "report.md").read_text()
+        self.assertIn("断言通过 1/1", report)
+        self.assertIn("等待完成", report)
+        steps = json.loads((self.out / "steps.json").read_text())
+        self.assertIn("after", steps[0])
+        self.assertIn("after", steps[1])

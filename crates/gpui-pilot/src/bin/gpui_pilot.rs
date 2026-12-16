@@ -1,6 +1,6 @@
 //! Native CLI and stdio MCP server for `gpui-pilot`.
 
-use gpui_pilot::client::{Session, SocketClient};
+use gpui_pilot::client::{LazySession, Session, SocketClient};
 use gpui_pilot::mcp;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -66,7 +66,7 @@ fn emit(value: &Value) {
     }
 }
 
-fn run_mcp(mut session: Session) -> ExitCode {
+fn run_mcp(mut lazy: LazySession) -> ExitCode {
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -81,7 +81,7 @@ fn run_mcp(mut session: Session) -> ExitCode {
             }));
             continue;
         };
-        if let Some(reply) = mcp::handle_message(msg, Some(&mut session)) {
+        if let Some(reply) = mcp::handle_message_lazy(msg, &mut lazy) {
             emit(&reply);
         }
     }
@@ -127,6 +127,10 @@ fn main() -> ExitCode {
         eprintln!("error: --socket <path> is required (try --help)");
         return ExitCode::from(2);
     };
+    if cfg.mcp_mode {
+        let lazy = LazySession::new(socket, cfg.method, cfg.out_dir);
+        return run_mcp(lazy);
+    }
     let mut client = match SocketClient::connect(&socket, cfg.method) {
         Ok(c) => c,
         Err(e) => {
@@ -145,9 +149,5 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if cfg.mcp_mode {
-        run_mcp(session)
-    } else {
-        run_shell(session)
-    }
+    run_shell(session)
 }

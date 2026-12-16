@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use crate::client::Session;
+use crate::client::{LazySession, Session};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -142,6 +142,23 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "ui_wait_for",
+            "description": "Poll until a selector target reaches a given UI state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "object" },
+                    "state": {
+                        "type": "string",
+                        "enum": ["visible", "hidden", "focused", "enabled", "disabled", "hit"]
+                    },
+                    "timeout": { "type": "number" }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "ui_note",
             "description": "Record a review note into the session report.",
             "inputSchema": {
@@ -174,8 +191,12 @@ fn rpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
-/// Handle a single MCP JSON-RPC 2.0 request. Returns `None` for notifications.
-pub fn handle_message(msg: Value, session: Option<&mut Session>) -> Option<Value> {
+/// Handle a single MCP JSON-RPC 2.0 request using a caller-supplied command executor.
+/// Returns `None` for notifications.
+pub fn handle_message_with<F>(msg: Value, mut exec: F) -> Option<Value>
+where
+    F: FnMut(Value) -> Value,
+{
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let id = msg.get("id").cloned();
 
@@ -197,11 +218,9 @@ pub fn handle_message(msg: Value, session: Option<&mut Session>) -> Option<Value
                 }
             }),
         )),
+        "ping" => Some(rpc_ok(id, json!({}))),
         "tools/list" => Some(rpc_ok(id, json!({ "tools": tool_definitions() }))),
         "tools/call" => {
-            let Some(session) = session else {
-                return Some(rpc_err(id, -32603, "No active UI review session"));
-            };
             let params = msg.get("params").cloned().unwrap_or(Value::Null);
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let Some(op) = name.strip_prefix("ui_") else {
@@ -213,7 +232,7 @@ pub fn handle_message(msg: Value, session: Option<&mut Session>) -> Option<Value
                 .cloned()
                 .unwrap_or_default();
             cmd.insert("op".to_owned(), Value::String(op.to_owned()));
-            let out = session.request(Value::Object(cmd));
+            let out = exec(Value::Object(cmd));
             let is_error = out.get("ok").and_then(Value::as_bool) != Some(true);
             let text = serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_owned());
             Some(rpc_ok(
@@ -226,6 +245,29 @@ pub fn handle_message(msg: Value, session: Option<&mut Session>) -> Option<Value
         }
         other => Some(rpc_err(id, -32601, format!("Method not found: {other}"))),
     }
+}
+
+/// Handle a single MCP JSON-RPC 2.0 request. Returns `None` for notifications.
+pub fn handle_message(msg: Value, mut session: Option<&mut Session>) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    if method == "tools/call" && session.is_none() {
+        if let Some(id) = msg.get("id").cloned() {
+            return Some(rpc_err(id, -32603, "No active UI review session"));
+        }
+        return None;
+    }
+    handle_message_with(msg, |cmd| {
+        session
+            .as_mut()
+            .expect("session checked for tools/call")
+            .request(cmd)
+    })
+}
+
+/// Handle a single MCP JSON-RPC 2.0 request backed by a lazily connecting session.
+/// Connection failures are reported in `tools/call` with `isError: true` so the server stays alive.
+pub fn handle_message_lazy(msg: Value, lazy: &mut LazySession) -> Option<Value> {
+    handle_message_with(msg, |cmd| lazy.request(cmd))
 }
 
 #[cfg(test)]
@@ -277,11 +319,67 @@ mod tests {
             "ui_resize",
             "ui_diff",
             "ui_expect",
+            "ui_wait_for",
             "ui_screenshot",
             "ui_note",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 14);
+    }
+
+    #[test]
+    fn mcp_ping_and_lazy_missing_socket() {
+        let ping =
+            handle_message(json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" }), None).unwrap();
+        assert_eq!(ping["jsonrpc"], "2.0");
+        assert_eq!(ping["id"], 9);
+        assert_eq!(ping["result"], json!({}));
+
+        let missing =
+            std::env::temp_dir().join(format!("gpui-pilot-missing-{}.sock", std::process::id()));
+        let out_dir = std::env::temp_dir().join(format!("gpui-pilot-out-{}", std::process::id()));
+        let mut lazy = LazySession::new(missing, "dev_verify_ui", out_dir);
+
+        let init = handle_message_lazy(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
+            }),
+            &mut lazy,
+        )
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+        let ping = handle_message_lazy(
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+            &mut lazy,
+        )
+        .unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        let list = handle_message_lazy(
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+            &mut lazy,
+        )
+        .unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+
+        let call = handle_message_lazy(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "ui_snapshot", "arguments": {} }
+            }),
+            &mut lazy,
+        )
+        .unwrap();
+        assert_eq!(call["result"]["isError"], true);
+        let text = call["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["ok"], false);
     }
 }

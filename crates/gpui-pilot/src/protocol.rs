@@ -87,6 +87,8 @@ pub const ACTIONS: &[&str] = &[
     "hover", "click", "type", "press", "drag", "resize", "scroll",
 ];
 
+pub const WAIT_STATES: &[&str] = &["visible", "hidden", "focused", "enabled", "disabled", "hit"];
+
 pub const FILTERS: &[&str] = &[
     "id",
     "role",
@@ -371,6 +373,83 @@ pub fn diff(before: &Value, after: &Value) -> Value {
     Value::Object(out)
 }
 
+/// Build an `expect` condition and effective selector for `wait_for(target, state)`.
+pub fn wait_for_condition(target: &Value, state: &str) -> Result<(Value, Value), PilotError> {
+    if has_ref(target) {
+        return Err(PilotError::bad_request(
+            "Use a selector for wait_for, not a snapshot ref",
+        ));
+    }
+    let Some(selector) = target.as_object() else {
+        return Err(PilotError::bad_request(
+            "Expected a nonempty selector with known fields",
+        ));
+    };
+    if selector.is_empty() || selector.keys().any(|k| !FILTERS.contains(&k.as_str())) {
+        return Err(PilotError::bad_request(
+            "Expected a nonempty selector with known fields",
+        ));
+    }
+    if !WAIT_STATES.contains(&state) {
+        return Err(PilotError::bad_request(format!(
+            "state must be one of: {}",
+            WAIT_STATES.join(", ")
+        )));
+    }
+
+    let mut effective = selector.clone();
+    let condition = match state {
+        "visible" => json!({ "target": Value::Object(effective.clone()) }),
+        "hidden" => json!({ "target": Value::Object(effective.clone()), "count": 0 }),
+        "focused" => {
+            if let Some(existing) = effective.get("focused") {
+                if existing != &Value::Bool(true) {
+                    return Err(PilotError::bad_request(
+                        "wait_for state \"focused\" conflicts with selector focused value",
+                    ));
+                }
+            }
+            effective.insert("focused".to_owned(), Value::Bool(true));
+            json!({ "target": Value::Object(effective.clone()) })
+        }
+        "enabled" => {
+            if let Some(existing) = effective.get("disabled") {
+                if existing != &Value::Bool(false) {
+                    return Err(PilotError::bad_request(
+                        "wait_for state \"enabled\" conflicts with selector disabled value",
+                    ));
+                }
+            }
+            effective.insert("disabled".to_owned(), Value::Bool(false));
+            json!({ "target": Value::Object(effective.clone()) })
+        }
+        "disabled" => {
+            if let Some(existing) = effective.get("disabled") {
+                if existing != &Value::Bool(true) {
+                    return Err(PilotError::bad_request(
+                        "wait_for state \"disabled\" conflicts with selector disabled value",
+                    ));
+                }
+            }
+            effective.insert("disabled".to_owned(), Value::Bool(true));
+            json!({ "target": Value::Object(effective.clone()) })
+        }
+        "hit" => {
+            if let Some(existing) = effective.get("hit") {
+                if existing != &Value::Bool(true) {
+                    return Err(PilotError::bad_request(
+                        "wait_for state \"hit\" conflicts with selector hit value",
+                    ));
+                }
+            }
+            effective.insert("hit".to_owned(), Value::Bool(true));
+            json!({ "target": Value::Object(effective.clone()) })
+        }
+        _ => unreachable!(),
+    };
+    Ok((condition, Value::Object(effective)))
+}
+
 /// Evaluate an `expect` condition against a raw frame.
 pub fn matches(frame: &Value, condition: &Value) -> Result<bool, PilotError> {
     let Some(cond) = condition.as_object() else {
@@ -574,5 +653,69 @@ mod tests {
         assert!(matches(&frame, &json!({"count": 1})).is_err());
         assert!(matches(&frame, &json!({"state": {"unknown": 1}})).is_err());
         assert!(matches(&frame, &json!({"target": "r1"})).is_err());
+    }
+
+    #[test]
+    fn wait_for_condition_covers_all_states_and_rejects_invalid_inputs() {
+        let base = json!({"id": "save", "role": "Button"});
+
+        let (cond, eff) = wait_for_condition(&base, "visible").unwrap();
+        assert_eq!(eff, base);
+        assert_eq!(cond, json!({"target": {"id": "save", "role": "Button"}}));
+
+        let (cond, eff) = wait_for_condition(&base, "hidden").unwrap();
+        assert_eq!(eff, base);
+        assert_eq!(
+            cond,
+            json!({"target": {"id": "save", "role": "Button"}, "count": 0})
+        );
+
+        let (cond, eff) = wait_for_condition(&base, "focused").unwrap();
+        assert_eq!(eff["focused"], true);
+        assert_eq!(cond["target"]["focused"], true);
+
+        let (cond, eff) = wait_for_condition(&base, "enabled").unwrap();
+        assert_eq!(eff["disabled"], false);
+        assert_eq!(cond["target"]["disabled"], false);
+
+        let (cond, eff) = wait_for_condition(&base, "disabled").unwrap();
+        assert_eq!(eff["disabled"], true);
+        assert_eq!(cond["target"]["disabled"], true);
+
+        let (cond, eff) = wait_for_condition(&base, "hit").unwrap();
+        assert_eq!(eff["hit"], true);
+        assert_eq!(cond["target"]["hit"], true);
+
+        // Matching explicit values are allowed.
+        assert!(wait_for_condition(&json!({"id": "x", "focused": true}), "focused").is_ok());
+        assert!(wait_for_condition(&json!({"id": "x", "disabled": false}), "enabled").is_ok());
+        assert!(wait_for_condition(&json!({"id": "x", "disabled": true}), "disabled").is_ok());
+        assert!(wait_for_condition(&json!({"id": "x", "hit": true}), "hit").is_ok());
+
+        // Ref rejection (direct and nested via within).
+        assert_eq!(
+            wait_for_condition(&json!("u1.0"), "visible")
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+        assert_eq!(
+            wait_for_condition(&json!({"within": "u1.0", "role": "Button"}), "visible")
+                .unwrap_err()
+                .code,
+            code::BAD_REQUEST
+        );
+
+        // Unknown state, empty selector, non-object selector, and unknown filter key.
+        assert!(wait_for_condition(&base, "clickable").is_err());
+        assert!(wait_for_condition(&json!({}), "visible").is_err());
+        assert!(wait_for_condition(&json!(123), "visible").is_err());
+        assert!(wait_for_condition(&json!({"bogus": true}), "visible").is_err());
+
+        // Conflicting selector keys.
+        assert!(wait_for_condition(&json!({"id": "x", "focused": false}), "focused").is_err());
+        assert!(wait_for_condition(&json!({"id": "x", "disabled": true}), "enabled").is_err());
+        assert!(wait_for_condition(&json!({"id": "x", "disabled": false}), "disabled").is_err());
+        assert!(wait_for_condition(&json!({"id": "x", "hit": false}), "hit").is_err());
     }
 }

@@ -20,6 +20,7 @@ from agent_harness_pkg import (
 )
 
 ACTIONS = {"hover", "click", "type", "press", "drag", "resize", "scroll"}
+WAIT_STATES = {"visible", "hidden", "focused", "enabled", "disabled", "hit"}
 FILTERS = {"id", "role", "name", "selected", "focused", "disabled", "expanded",
            "value", "toggled", "clickable", "hit", "within", "contains", "bounds"}
 
@@ -103,6 +104,39 @@ def diff(before, after):
     }
 
 
+def wait_for_condition(target, state="visible"):
+    if has_ref(target):
+        raise ValueError("Use a selector for wait_for, not a snapshot ref")
+    if not isinstance(target, dict) or not target or target.keys() - FILTERS:
+        raise ValueError("Expected a nonempty selector with known fields")
+    if not isinstance(state, str) or state not in WAIT_STATES:
+        raise ValueError(f"Unsupported wait_for state: {state!r}")
+    effective = dict(target)
+    if state == "visible":
+        return {"target": effective}, effective
+    if state == "hidden":
+        return {"target": effective, "count": 0}, effective
+    if state == "focused":
+        if "focused" in effective and effective["focused"] is not True:
+            raise ValueError("wait_for state 'focused' conflicts with target.focused")
+        effective["focused"] = True
+        return {"target": effective}, effective
+    if state == "enabled":
+        if "disabled" in effective and effective["disabled"] is not False:
+            raise ValueError("wait_for state 'enabled' conflicts with target.disabled")
+        effective["disabled"] = False
+        return {"target": effective}, effective
+    if state == "disabled":
+        if "disabled" in effective and effective["disabled"] is not True:
+            raise ValueError("wait_for state 'disabled' conflicts with target.disabled")
+        effective["disabled"] = True
+        return {"target": effective}, effective
+    if "hit" in effective and effective["hit"] is not True:
+        raise ValueError("wait_for state 'hit' conflicts with target.hit")
+    effective["hit"] = True
+    return {"target": effective}, effective
+
+
 def matches(frame, condition):
     if not condition or condition.keys() - {"state", "layer", "focus", "target", "count"}:
         raise ValueError("Expected state, layer, focus or target")
@@ -184,6 +218,25 @@ class Review:
         poll_until(check, bool, timeout=timeout, label=dump(args), error_cls=AssertionError)
         return {"verified": args, **self.summary()}
 
+    def wait_for(self, args):
+        if args.keys() - {"target", "state", "timeout"} or "target" not in args:
+            raise ValueError("Expected target and optional state/timeout")
+        timeout = float(args.pop("timeout", 5))
+        if not 0 < timeout <= 60:
+            raise ValueError("timeout must be in (0, 60]")
+        state = args.pop("state", "visible")
+        if not isinstance(state, str):
+            raise ValueError("state must be a string")
+        target = args.pop("target")
+        condition, effective_target = wait_for_condition(target, state)
+
+        def check():
+            return matches(self.observe(), condition)
+
+        poll_until(check, bool, timeout=timeout, label=dump(condition), error_cls=AssertionError)
+        found = find(expose(self.frame, self.revision, self.session)["nodes"], effective_target)
+        return {"waited": {"target": target, "state": state}, "matches": found, **self.summary()}
+
     def summary(self):
         return {k: self.frame[k] for k in ("layer", "focus", "state", "screenshot") if k in self.frame}
 
@@ -224,6 +277,8 @@ class Review:
             return self.action(op, args)
         if op == "expect":
             return self.expect(args)
+        if op == "wait_for":
+            return self.wait_for(args)
         if op == "find" and set(args) == {"target"}:
             if not has_ref(args["target"]):
                 self.settle()
@@ -254,14 +309,14 @@ class Review:
             result = {"ok": True, **self.execute(op, args)}
         except (AssertionError, ValueError, TypeError, CliError, TimeoutError, HarnessError) as exc:
             result = {"ok": False, "error": str(exc)}
-            if op in ACTIONS | {"expect"}:
+            if op in ACTIONS | {"expect", "wait_for"}:
                 try:
                     self.observe(capture=True)
                     result.update(self.summary())
                 except (OSError, CliError, HarnessError, ValueError) as evidence_error:
                     result["evidence_error"] = str(evidence_error)
         record.update(result, elapsed_ms=round(1000*(time.monotonic()-start), 1))
-        if self.frame and op in ACTIONS | {"expect"}:
+        if self.frame and op in ACTIONS | {"expect", "wait_for"}:
             record["after"] = expose(self.frame, self.revision, self.session)["nodes"]
         self.trace.append(record)
         self.save()
@@ -294,7 +349,11 @@ class Review:
         for step in self.trace:
             if step["op"] == "note":
                 continue
-            effect = step.get("error") or step.get("dispatched") or ("已验证" if step["op"] == "expect" else "观察")
+            effect = (
+                step.get("error")
+                or step.get("dispatched")
+                or ("已验证" if step["op"] == "expect" else "等待完成" if step["op"] == "wait_for" else "观察")
+            )
             lines += [f"- {step['step']} · `{step['op']} {dump(step['args'])}` · {effect}"]
             changes = step.get("diff", {}).get("state")
             if changes:

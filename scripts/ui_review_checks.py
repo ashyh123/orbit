@@ -40,12 +40,14 @@ def check(ui, pages, args):
     address = next(n for n in ui.frame["nodes"] if n["id"] == "address")
     old = {"surface": ui.frame["surface"], "token": address["token"]}
     step("click", target={"id": "address"})
+    step("wait_for", target={"role": "TextInput"}, state="focused")
     step("expect", layer="command_bar", target={"role": "TextInput", "focused": True})
     stale_guard(old)
     step("type", text="体验检查")
     step("expect", target={"role": "TextInput", "value": "体验检查"})
     step("screenshot")
     step("press", key="escape")
+    step("wait_for", target={"role": "TextInput"}, state="hidden")
     step("expect", layer="browser", focus="page", state={"active_tab_url": pages[1]})
 
     if args.layout == "sidebar":
@@ -59,6 +61,7 @@ def check(ui, pages, args):
     step("hover", target={"id": "address"})
     step("expect", target=close, count=0)
     step("hover", target=inactive)
+    step("wait_for", target=close, state="visible")
     step("expect", target=close, count=1)
     step("screenshot")
     button = one(**close)

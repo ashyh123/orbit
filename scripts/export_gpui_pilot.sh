@@ -66,7 +66,10 @@ if [ ! -d "$TARGET_DIR/.git" ]; then
 fi
 
 echo "Exported gpui-pilot to: $TARGET_DIR"
-echo "Verify standalone build & tests (without fetching Zed):"
+echo "Verify standalone build & tests:"
 echo "  cd \"$TARGET_DIR\""
 echo "  cargo test --no-default-features"
 echo "  cargo check --no-default-features --bins"
+echo "Note: --no-default-features skips compiling GPUI; Cargo still resolves the optional Zed"
+echo "git dependency when generating Cargo.lock. For offline/local Zed usage, add"
+echo "[patch.\"https://github.com/zed-industries/zed\"] in .cargo/config.toml."
