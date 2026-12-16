@@ -32,31 +32,14 @@ use crate::{
     tools::{self, INSTRUCTIONS, TOOLS},
 };
 
-/// Dedicated instructions for Slim MCP mode (the default). Built for minimum
-/// turns: every extra LLM round-trip costs ~1.3s, far more than tool latency.
+/// Dedicated instructions for Slim MCP mode (the default).
 const SLIM_INSTRUCTIONS: &str = "\
-Slim MCP mode is active (3 tools: `script`, `hand_off`, `wait_for_control`). Sedna is the person's web browser.
+Slim MCP mode is active (3 tools: `script`, `hand_off`, `wait_for_control`). Sedna is the person's macOS browser.
 
-## Core rule: minimize turns with `script`
-Drive every task through `script` (`Page` handles and top-level variables automatically persist across calls on this MCP connection — reuse `p` directly and NEVER re-call `orbit.open(sameUrl)` on later turns; pass `session` only for isolated parallel sessions).
-
-Target 1-3 `script` calls per task:
-1. **Call 1 — open, inspect, and solve if possible**: Start in `script` (`const p = await orbit.open(url);`). If the page already has the data you need (tables, text, links, pagination), extract/fetch/compute the answer and call `await orbit.release()` in that SAME first call. Otherwise, return BOTH what you need to decide AND actionable controls/refs for the next step (e.g. `{ text: (await p.read()).slice(0, 4000), snap: await p.snapshot({ scope: \"full\" }) }`, or DOM/control state from `p.eval(...)`).
-2. **Batch every planned action into ONE script**: Use JS `if`, loops, `Promise.all`, `p.apis()`, `p.eval`, and `findRef` in one script — pagination loops, \"Load more\" loops, visiting multiple URLs in parallel, computing final counts/max/winners in JS (never return raw lists to count manually), toggling multiple controls, or chaining cascading/dynamic widgets inside one script (`await p.click(trigger); const s = await p.snapshot({ scope: \"full\" }); await p.click(findRef(s, /.../));`) instead of ending the turn after every click. For multi-page HTML extraction, check `p.apis()` first or parse fetched pages inside `p.eval(async (urls) => { const dp = new DOMParser(); ... }, urls)` instead of guessing HTML regexes across turns.
-3. **Release inside your final script**: As soon as a script computes the final answer or confirms a submission succeeded (`r.submitted && !r.errors && !r.not_filled`), call `await orbit.release()` right before `return` in that SAME script.
-4. **Stop on the first clean result — never re-verify**: Once `p.fill(..., { submit })` succeeds or your script aggregated the complete dataset, release and answer immediately. Do NOT reload to verify persistence, do NOT probe guessed URLs/endpoints (`/accounts`, `/login`), do NOT resubmit, and do NOT dump HTML or re-run the same computation just to double-check.
-
-## High-leverage patterns
-- **Forms (including multi-tab / multi-step / `<details>`)**: `const r = await p.fill({ \"Email\": \"ada@example.com\", \"Plan\": \"Pro\", \"Agree\": true }, { submit: \"Submit\" });` — sets switches, custom dropdowns and autocompletes too, opens hidden tabs/steps automatically and returns `{ ok, filled, not_filled?, errors?, submitted, status?, dialog?, text }`. A page's first `snapshot` ends with its form fields as `fill` names them, with current values and options: set them all in that one `fill` call. Note: `: [hidden]` on password inputs in snapshots only masks the secret value — they are normal fillable fields. 2-arg `p.fill(targetOrLabel, val)` also resolves labels and clears first (`p.type` appends). On a validation error, fix only that field with `p.fill({ \"Field\": val }, { submit: \"...\" })`.
-- **Dynamic widgets (switches, custom dropdowns, autocomplete comboboxes, calendars)**: Chain open/fill + pick in one script (`await p.click(dropdown); await p.click(\"Dark mode\");` or `await p.fill(combo, \"Tokyo\"); await p.click(\"Tokyo\");`, or call `await p.snapshot({ scope: \"full\" })` + `findRef(...)` inside the same script when new options/steps appear).
-- **Dialogs (`alert`/`confirm`/`prompt`)**: Arm `p.once(\"dialog\", d => d.accept());` right before the click that triggers it, pass `{ submit: \"Book\", dialog: \"accept\" }` to `p.fill` when the submit asks to confirm, or call `await p.dialog(true)` if one is already open.
-- **Avoid error turns**: `p.url`/`p.title` are properties (not functions); `p.press(\"Escape\")` (no `p.key()`); `await orbit.tabs()` is async; no `sleep()`/`setTimeout()` after `open`, `click`, or `fill` (`read` auto-waits for `Loading…`/`Searching…`).
-
-## Spaces, profiles, and the person
-- `orbit.open(url)` opens a quiet Space in the user's Main profile (or pass `profile: \"ephemeral\"` / `\"isolated\"` for a clean logged-out profile). All user Spaces (including private windows) are open via `orbit.spaces()`, `orbit.switchSpace(...)`, and `orbit.takeOver(...)`.
-- `orbit.release()` closes your tabs and temporary Space; pass `{ keep: [p] | \"all\", name, present: \"notify\" | \"switch\" | \"silent\" }` to hand result pages to the user.
-- Native browser controls: `orbit.space`, `orbit.split`, `orbit.pins`, `orbit.history`, `orbit.extensions`, `orbit.downloads`.
-- Password and card fields are omitted from snapshots. Never ask for passwords; call `hand_off` + `wait_for_control` (or `orbit.handOff` / `orbit.waitForControl`) for login, 2FA, or CAPTCHA. If the person takes over, calls answer `paused`; if they close your Space, `stopped`.";
+- **Session & batching:** `Page` handles and top-level variables persist automatically across `script` calls on this MCP connection (pass `session` only for isolated parallel sessions). Combine planned steps in one `script` call with normal JS; use `snapshot`/`read`/`fill`/`eval`/`apis` for DOM pages and `screenshot` + mouse/keyboard (`orbit.help(\"mouse\")`) for visual or canvas UIs. Inspect current state if an action does not take effect; stop once the page clearly shows the goal.
+- **Spaces & delivery:** `orbit.open(url)` opens a quiet Space in the user's Main profile (or pass `profile: \"ephemeral\"` / `\"isolated\"` for a clean logged-out session). Existing Spaces are accessible via `orbit.spaces()`, `orbit.switchSpace(...)`, and `orbit.takeOver(...)`. Keep one Space per ongoing goal across turns; `orbit.release({ summary })` closes temporary work, while `orbit.release({ keep: [p] | \"all\", name, present: \"notify\" | \"switch\" | \"silent\", summary })` hands result pages or drafts to the user.
+- **Human boundary:** use judgment on consequential or irreversible actions in real accounts. Never ask for passwords or try to bypass logins, 2FA, CAPTCHAs, or payments — call `hand_off` (or `orbit.handOff`), tell the user what to do, and end the turn (use `wait_for_control` only when a script must wait in place). `paused` = user took over; `stopped` = user closed the Space.
+- **Progressive discovery:** call `orbit.help(topic?)` for advanced APIs (`\"more\"`, `\"mouse\"`, `\"network\"`, `\"cookies\"`, `\"space\"`, `\"task\"`, `\"skill\"`, `\"webmcp\"`, `\"cdp\"`).";
 
 /// Formats a Slim-mode tool definition for `tools/list`.
 fn slim_tool_to_mcp(tool: &tools::Tool) -> Value {

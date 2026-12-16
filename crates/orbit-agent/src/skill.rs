@@ -226,29 +226,31 @@ mod tests {
     }
 
     #[test]
-    fn embedded_skill_documents_v032_turbo_capabilities() {
+    fn embedded_skill_documents_open_ended_capabilities() {
         let md = skill_markdown();
         for needle in [
-            "page.fill",
-            "then_snapshot: true",
-            "page.batch",
-            "\"auto\" | \"trusted\" | \"fast\"",
-            "page.apis",
-            "network(action=\"apis\")",
-            "page.fetchAll",
-            "concurrency",
-            "page.watch",
-            "wait(for=\"watch\")",
+            "orbit.open(",
+            "orbit.release(",
+            "present: \"notify\"",
+            "orbit.handOff(",
+            "orbit.waitForControl(",
+            "orbit.help(",
+            "p.fill(",
+            "p.eval(",
+            "p.screenshot(",
             "~/.sedna/skills/",
             "sedna skill save|list|run|rm",
             "orbit.skill(",
-            "orbit.skills",
-            "navigator.modelContext",
-            "[webmcp: ...]",
-            "page.webmcp.list()",
-            "page.webmcp.call(",
+            "webmcp",
         ] {
             assert!(md.contains(needle), "SKILL.md missing {needle:?}");
+        }
+        let lower = md.to_ascii_lowercase();
+        for dogma in ["target 1-3 scripts", "never re-verify", "~1.3s"] {
+            assert!(
+                !lower.contains(dogma),
+                "SKILL.md must not contain benchmark dogma {dogma:?}"
+            );
         }
     }
 
