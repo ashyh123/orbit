@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 
+#[cfg(unix)]
 use crate::client::{LazySession, Session};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -264,6 +265,7 @@ where
 }
 
 /// Handle a single MCP JSON-RPC 2.0 request. Returns `None` for notifications.
+#[cfg(unix)]
 pub fn handle_message(msg: Value, mut session: Option<&mut Session>) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     if method == "tools/call" && session.is_none() {
@@ -282,6 +284,7 @@ pub fn handle_message(msg: Value, mut session: Option<&mut Session>) -> Option<V
 
 /// Handle a single MCP JSON-RPC 2.0 request backed by a lazily connecting session.
 /// Connection failures are reported in `tools/call` with `isError: true` so the server stays alive.
+#[cfg(unix)]
 pub fn handle_message_lazy(msg: Value, lazy: &mut LazySession) -> Option<Value> {
     handle_message_with(msg, |cmd| lazy.request(cmd))
 }
@@ -292,14 +295,14 @@ mod tests {
 
     #[test]
     fn mcp_initialize_and_tools_list_framing() {
-        let init = handle_message(
+        let init = handle_message_with(
             json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
                 "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
             }),
-            None,
+            |_| unreachable!(),
         )
         .unwrap();
         assert_eq!(init["jsonrpc"], "2.0");
@@ -307,15 +310,15 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
         assert_eq!(init["result"]["serverInfo"]["name"], "gpui-pilot");
 
-        assert!(handle_message(
+        assert!(handle_message_with(
             json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-            None,
+            |_| unreachable!(),
         )
         .is_none());
 
-        let list = handle_message(
+        let list = handle_message_with(
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-            None,
+            |_| unreachable!(),
         )
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
@@ -346,6 +349,7 @@ mod tests {
         assert_eq!(names.len(), 16);
     }
 
+    #[cfg(unix)]
     #[test]
     fn mcp_ping_and_lazy_missing_socket() {
         let ping =

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use gpui_pilot::client::LazySession;
 use gpui_pilot::mcp::{handle_message_lazy, MCP_PROTOCOL_VERSION};
 use serde_json::{json, Value};

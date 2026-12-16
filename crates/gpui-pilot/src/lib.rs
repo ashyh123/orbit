@@ -1,5 +1,6 @@
 //! Standalone GPUI UI review engine, compositor, socket client, and MCP server.
 
+#[cfg(unix)]
 pub mod client;
 pub mod compositor;
 pub mod mcp;
