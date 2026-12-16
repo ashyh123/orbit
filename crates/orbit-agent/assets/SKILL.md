@@ -27,7 +27,7 @@ Dispose temporary work with `await orbit.release()`. To deliver drafts, comparis
 
 ## Inspect and act
 
-Batch known steps in one script; when the next step depends on the page, return enough evidence to decide. Use `await p.read()` for text, `await p.snapshot()` for controls, and `await p.click(target)` by ref, text, role, or CSS; refresh refs after navigation or `stale_ref`. Scripts run in QuickJS, with DOM code inside `p.eval()`. This lookup leaves no temporary tabs:
+Batch known steps in one script; when the next step depends on the page, return enough evidence to decide. Use `await p.read()` for text, `await p.snapshot()` (defaults to `scope: "viewport"`; pass `scope: "full"` only for off-screen controls) for controls, and `await p.click(target)` by ref, text, role, or CSS; refresh refs after navigation or `stale_ref`. Scripts run in QuickJS, with DOM code inside `p.eval()`. This lookup leaves no temporary tabs:
 
 ```js
 const p = await orbit.open('https://example.com');
@@ -37,6 +37,7 @@ return info;
 ```
 
 - For large lists, check `await p.apis()`, parse HTML with `DOMParser` in `p.eval()`, or use `await p.fetchAll(urls)` (`{ results }` of strings). Filter in JS; returned JSON truncates past 32 KB.
+- Structure & deltas: `p.describe()` returns deterministic `{ url, title, headings, jsonLdTypes, forms, collections, alerts, dialogs, actions }`; `p.collections(opts?)` parses `{ tables, pagination, jsonLd }` (default `maxRows = 50`); `p.changes()` diffs against the previous state baseline (`alerts`, `errors`, `cleared_errors`, `enabled`, `disabled`, `appeared_buttons`, `appeared_options`, `dialogs_opened`/`dialogs_closed`, `active_tab`, `headings`, `url`); `p.click(t, { changes: true })` attaches the same delta inline (default `p.click(t)` adds zero extra evals).
 - For canvas, maps, spreadsheets, and rich editors, inspect `await p.screenshot()` and drive mouse/keyboard (`orbit.help("mouse")`). Verify a small edit before doing more.
 - `p.url` and `p.title` are properties. Use `await p.press("Escape")` for keys, and `p.waitForText()` / `p.waitForSelector()` for delayed state.
 
@@ -55,7 +56,7 @@ Inspect `r.not_filled`, `r.errors`, and `r.dialog` even when `r.ok` or `r.submit
 
 When login, 2FA, CAPTCHA, a permission prompt, or payment blocks progress, call `await orbit.handOff(reason)` (or MCP `hand_off`). A sign-in link alone is insufficient. Never request passwords or bypass these steps.
 
-Tell the user to open the Space, complete the step, click **Resume Agent** (**交回 Agent**), then reply. End the turn and leave the Space open. If waiting in place, check `(await orbit.waitForControl(30000)).resumed`; on timeout or `paused`, leave control with the user; once resumed, re-snapshot; on `stopped`, stop work on that Space.
+Tell the user to open the Space, complete the step, click **Resume Agent** (**交回 Agent**), then reply. End the turn and leave the Space open. If waiting in place, check `(await orbit.waitForControl({ max_checks: 20, poll_interval_ms: 1000 })).resumed` (defaults: `20` checks / `1000` ms, or pass `timeout_ms` to override); on check-limit exhaustion, timeout, or `paused`, leave control with the user without retrying; once resumed, re-snapshot; on `stopped`, stop work on that Space.
 
 ## Reference
 

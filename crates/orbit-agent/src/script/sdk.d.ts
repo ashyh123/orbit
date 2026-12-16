@@ -11,7 +11,7 @@ declare const orbit: {
   switchSpace(space: string, reason: string): Promise<any>;
   takeOver(reason: string | Opts, space?: string | Opts): Promise<any>;
   handOff(reason: string, opts?: { non_blocking?: boolean }): Promise<any>;
-  waitForControl(timeoutMs?: number): Promise<{ resumed: boolean; text: string }>;
+  waitForControl(timeoutMsOrOpts?: number | { max_checks?: number; poll_interval_ms?: number; timeout_ms?: number }): Promise<{ resumed: boolean; text: string; checks?: number; max_checks?: number; should_stop?: boolean }>;
   release(opts?: string | { summary?: string; close?: boolean; keep?: "all" | (Page | string)[]; name?: string; present?: "notify" | "switch" | "silent" }): Promise<any>;
   help(topic?: string): string; // orbit.help("more"): mouse, upload, cookies, network, cdp, pdf, webmcp, fs, space/split/pins/history/extensions/downloads/task/skill
 };
@@ -20,8 +20,11 @@ declare class Page { // methods return Promise
   goto(url: string); back(); forward(); reload(); close();
   snapshot(opts?: { scope?: "viewport" | "full"; compact?: boolean; max_bytes?: number } & Opts): Promise<string>; // a string of '- role "name" [ref=e4]' lines
   diff(opts?: Opts): Promise<string>;
+  describe(): Promise<any>; // { forms, collections, alerts, dialogs, actions }
+  collections(opts?: Opts): Promise<any>; // { tables, pagination, jsonLd }
+  changes(): Promise<any>; // delta since last snapshot/action ({ alerts, errors, enabled, appeared_buttons, ... })
   read(): Promise<string>; // the page's text, a string
-  click(t: Target, opts?: { mode?: Mode; settle?: boolean } & Opts); // next read auto-waits; settle:false skips
+  click(t: Target, opts?: { mode?: Mode; settle?: boolean; changes?: boolean } & Opts); // next read auto-waits; settle:false skips
   hover(t: Target, opts?: Opts);
   type(t: Target, text: string, opts?: { mode?: Mode } & Opts);
   fill(t: Target, text: string, opts?: { mode?: Mode } & Opts); // Target or label; clears first

@@ -1399,6 +1399,111 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._send(body)
             return
 
+        if path == "/agent-structure":
+            body = _html_page(
+                "Orbit Agent Structure Fixture",
+                """
+                <h1>Studio Booking</h1>
+                <form id="booking-form" novalidate>
+                  <div>
+                    <label for="booking-email">Email</label>
+                    <input id="booking-email" name="email" type="email" required placeholder="name@example.com">
+                  </div>
+                  <div>
+                    <label for="booking-phone">Phone</label>
+                    <input id="booking-phone" name="phone" type="tel" pattern="^\\+[0-9]{10,15}$" placeholder="+15551234567">
+                  </div>
+                  <div>
+                    <button id="load-slots" type="button">Load slots</button>
+                  </div>
+                  <div id="slots" role="group" aria-label="Available time slots"></div>
+                  <p id="form-error" role="alert"></p>
+                  <p id="form-status" role="status"></p>
+                  <button id="confirm-booking" type="submit" disabled>Confirm booking</button>
+                </form>
+
+                <h2>Inventory</h2>
+                <table id="inventory-table">
+                  <thead>
+                    <tr><th>SKU</th><th>Name</th><th>Stock</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>KB-01</td><td>Keyboard</td><td>12</td></tr>
+                    <tr><td>MS-02</td><td>Mouse</td><td>8</td></tr>
+                    <tr><td>MN-03</td><td>Monitor</td><td>4</td></tr>
+                  </tbody>
+                </table>
+                <nav aria-label="Pagination">
+                  <span aria-current="page">1</span>
+                  <a rel="next" href="/agent-structure?page=2">Next</a>
+                </nav>
+
+                <script>
+                  let selectedSlot = "";
+                  const slotsEl = document.getElementById("slots");
+                  const statusEl = document.getElementById("form-status");
+                  const errorEl = document.getElementById("form-error");
+                  const confirmBtn = document.getElementById("confirm-booking");
+                  const phoneEl = document.getElementById("booking-phone");
+                  const phonePattern = /^\\+[0-9]{10,15}$/;
+
+                  document.getElementById("load-slots").addEventListener("click", () => {
+                    slotsEl.innerHTML = "";
+                    for (const slot of ["09:00", "14:00"]) {
+                      const btn = document.createElement("button");
+                      btn.type = "button";
+                      btn.className = "slot-btn";
+                      btn.textContent = slot;
+                      btn.setAttribute("aria-pressed", "false");
+                      btn.addEventListener("click", () => {
+                        selectedSlot = slot;
+                        for (const other of slotsEl.querySelectorAll("button")) {
+                          other.setAttribute("aria-pressed", other === btn ? "true" : "false");
+                        }
+                        confirmBtn.disabled = false;
+                        statusEl.textContent = `Selected slot ${slot}`;
+                      });
+                      slotsEl.appendChild(btn);
+                    }
+                    statusEl.textContent = "2 slots loaded";
+                  });
+
+                  document.getElementById("booking-form").addEventListener("submit", (event) => {
+                    event.preventDefault();
+                    const phone = phoneEl.value.trim();
+                    if (!phonePattern.test(phone)) {
+                      const msg = "Phone must start with + and 10-15 digits";
+                      phoneEl.setAttribute("aria-invalid", "true");
+                      phoneEl.setCustomValidity(msg);
+                      errorEl.textContent = msg;
+                      statusEl.textContent = "";
+                      return;
+                    }
+                    phoneEl.removeAttribute("aria-invalid");
+                    phoneEl.setCustomValidity("");
+                    errorEl.textContent = "";
+                    statusEl.textContent = `Booking confirmed for ${selectedSlot || "09:00"}`;
+                  });
+                </script>
+                """,
+                extra_head="""
+                <script type="application/ld+json">
+                {
+                  "@context": "https://schema.org",
+                  "@type": "ItemList",
+                  "name": "Studio Inventory",
+                  "itemListElement": [
+                    { "@type": "Product", "sku": "KB-01", "name": "Keyboard" },
+                    { "@type": "Product", "sku": "MS-02", "name": "Mouse" },
+                    { "@type": "Product", "sku": "MN-03", "name": "Monitor" }
+                  ]
+                }
+                </script>
+                """,
+            )
+            self._send(body)
+            return
+
         self._send(b"Not Found", content_type=TEXT_CONTENT_TYPE, status=404)
 
     def do_POST(self) -> None:  # noqa: N802

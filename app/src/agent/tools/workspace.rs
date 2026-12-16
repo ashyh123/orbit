@@ -1101,6 +1101,13 @@ pub(super) async fn hand_off(
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WaitForControlConfig {
+    pub(super) max_checks: Option<u32>,
+    pub(super) poll_interval: Duration,
+    pub(super) timeout: Duration,
+}
+
 pub(super) fn parse_wait_for_control_timeout(params: &Value) -> Duration {
     let timeout_ms = params
         .get("timeout_ms")
@@ -1110,33 +1117,124 @@ pub(super) fn parse_wait_for_control_timeout(params: &Value) -> Duration {
     Duration::from_millis(timeout_ms)
 }
 
+pub(super) fn parse_wait_for_control_config(params: &Value) -> WaitForControlConfig {
+    let has_timeout = params.get("timeout_ms").and_then(Value::as_u64).is_some();
+    let max_checks = if let Some(v) = params.get("max_checks").and_then(Value::as_u64) {
+        Some(v.clamp(1, 300) as u32)
+    } else if has_timeout {
+        None
+    } else {
+        Some(20)
+    };
+    let poll_interval_ms = params
+        .get("poll_interval_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(1_000)
+        .clamp(100, 10_000);
+    WaitForControlConfig {
+        max_checks,
+        poll_interval: Duration::from_millis(poll_interval_ms),
+        timeout: parse_wait_for_control_timeout(params),
+    }
+}
+
+fn check_control_paused(
+    connection: u64,
+    cancel: Option<&Arc<AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> Result<bool, Error> {
+    check_cancel(cancel)?;
+    cx.update(|cx| refuse_if_stopped_or_closed(connection, true, cx))?;
+    let (window, space_id) = cx
+        .update(|cx| workspace_of(connection, cx))
+        .ok_or_else(no_window)?;
+    window
+        .update(cx, |this, _, _| this.agent_is_paused(space_id))
+        .map_err(|_| no_window())
+}
+
+pub(super) fn format_wait_for_control_exhausted(checks: u32, max_checks: Option<u32>) -> Value {
+    match max_checks {
+        Some(limit) => json!({
+            "text": format!(
+                "Control was not handed back after {limit} checks. Do not call wait_for_control again; report the blocker to the user and stop so they can respond."
+            ),
+            "resumed": false,
+            "should_stop": true,
+            "checks": checks,
+            "max_checks": limit,
+        }),
+        None => json!({
+            "text": "Timed out waiting for the person to hand control back. Do not call wait_for_control again; report the blocker to the user and stop so they can respond.",
+            "resumed": false,
+            "should_stop": true,
+            "checks": checks,
+        }),
+    }
+}
+
 pub(super) async fn wait_for_control(
     connection: u64,
     params: &Value,
     cancel: Option<Arc<AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
-    let deadline = std::time::Instant::now() + parse_wait_for_control_timeout(params);
+    let config = parse_wait_for_control_config(params);
+    let explicit_timeout = params.get("timeout_ms").and_then(Value::as_u64).is_some();
+    let deadline = std::time::Instant::now() + config.timeout;
+    let mut checks: u32 = 0;
+
+    if let Some(limit) = config.max_checks {
+        loop {
+            checks += 1;
+            if !check_control_paused(connection, cancel.as_ref(), cx)? {
+                return Ok(json!({
+                    "text": "The person handed control back. Take a new snapshot before you go on.",
+                    "resumed": true,
+                    "checks": checks,
+                    "max_checks": limit,
+                }));
+            }
+            if checks >= limit {
+                return Ok(format_wait_for_control_exhausted(checks, Some(limit)));
+            }
+            if explicit_timeout && std::time::Instant::now() >= deadline {
+                return Ok(format_wait_for_control_exhausted(checks, None));
+            }
+            let next_check = std::time::Instant::now() + config.poll_interval;
+            loop {
+                let now = std::time::Instant::now();
+                if now >= next_check {
+                    break;
+                }
+                let slice = (next_check - now).min(Duration::from_millis(100));
+                cx.background_executor().timer(slice).await;
+                if !check_control_paused(connection, cancel.as_ref(), cx)? {
+                    return Ok(json!({
+                        "text": "The person handed control back. Take a new snapshot before you go on.",
+                        "resumed": true,
+                        "checks": checks,
+                        "max_checks": limit,
+                    }));
+                }
+                if explicit_timeout && std::time::Instant::now() >= deadline {
+                    return Ok(format_wait_for_control_exhausted(checks, None));
+                }
+            }
+        }
+    }
+
     loop {
-        check_cancel(cancel.as_ref())?;
-        cx.update(|cx| refuse_if_stopped_or_closed(connection, true, cx))?;
-        let (window, space_id) = cx
-            .update(|cx| workspace_of(connection, cx))
-            .ok_or_else(no_window)?;
-        let paused = window
-            .update(cx, |this, _, _| this.agent_is_paused(space_id))
-            .map_err(|_| no_window())?;
-        if !paused {
+        checks = checks.saturating_add(1);
+        if !check_control_paused(connection, cancel.as_ref(), cx)? {
             return Ok(json!({
                 "text": "The person handed control back. Take a new snapshot before you go on.",
                 "resumed": true,
+                "checks": checks,
             }));
         }
         if std::time::Instant::now() >= deadline {
-            return Ok(json!({
-                "text": "Timed out waiting for the person to hand control back.",
-                "resumed": false,
-            }));
+            return Ok(format_wait_for_control_exhausted(checks, None));
         }
         cx.background_executor()
             .timer(Duration::from_millis(100))

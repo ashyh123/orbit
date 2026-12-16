@@ -139,7 +139,7 @@ pub const SCRIPT_DESCRIPTION: &str = concat!(
     "Run async JavaScript in QuickJS. Put DOM code in p.eval(). Reuse variables and Page handles in the same session. Run `return orbit.help('topics')` to find more APIs.\n",
     include_str!("script/sdk.d.ts"),
     r#"
-Use p.read() for text, p.snapshot() for controls and fresh refs after a page change, and screenshots with orbit.help("mouse") for canvas or visual checks. Wait for a specific change instead of sleeping.
+Use p.read() for text, p.snapshot() (defaults to scope:"viewport"; pass scope:"full" only for off-screen controls) for controls and fresh refs after a page change, and screenshots with orbit.help("mouse") for canvas or visual checks. Use p.describe() / p.collections() for forms, tables, pagination & JSON-LD, and p.click(t, { changes: true }) / p.changes() for newly enabled buttons, alerts, errors & dialogs. Wait for a specific change instead of sleeping.
 The first snapshot can list fields and options for p.fill(). Check errors, not_filled and dialog even if ok or submitted is true. Look for a new status or the intended change on the page before reporting success.
 Filter or aggregate in JS. Returned JSON is truncated at 32 KB.
 
@@ -906,8 +906,12 @@ define_tools! {
     Tool {
         name: "wait_for_control",
         title: "Wait for control",
-        description: "Wait for the user to click Resume Agent. Take a fresh snapshot when control returns. A timeout leaves the user in control.",
-        input: || object(json!({ "timeout_ms": int_prop!(1000, 600000, 300000) }), &[]),
+        description: "Wait for the user to click Resume Agent (polls up to max_checks unless timeout_ms is set). Take a fresh snapshot when control returns; exhausting checks or timeout leaves the user in control.",
+        input: || object(json!({
+            "max_checks": int_prop!(1, 300, 20, "Maximum status checks before returning resumed:false when timeout_ms is omitted."),
+            "poll_interval_ms": int_prop!(100, 10000, 1000, "Milliseconds between status checks."),
+            "timeout_ms": int_prop!(1000, 600000, 300000),
+        }), &[]),
         read_only: true,
         effect: Effect::Reads,
         asks_the_person: true,
@@ -1428,6 +1432,18 @@ mod tests {
         assert!(wait_for_control.asks_the_person);
         let wfc_schema = (wait_for_control.input)();
         assert_eq!(wfc_schema["required"], json!([]));
+        assert_eq!(wfc_schema["properties"]["max_checks"]["minimum"], 1);
+        assert_eq!(wfc_schema["properties"]["max_checks"]["maximum"], 300);
+        assert_eq!(wfc_schema["properties"]["max_checks"]["default"], 20);
+        assert_eq!(wfc_schema["properties"]["poll_interval_ms"]["minimum"], 100);
+        assert_eq!(
+            wfc_schema["properties"]["poll_interval_ms"]["maximum"],
+            10000
+        );
+        assert_eq!(
+            wfc_schema["properties"]["poll_interval_ms"]["default"],
+            1000
+        );
         assert_eq!(wfc_schema["properties"]["timeout_ms"]["minimum"], 1000);
         assert_eq!(wfc_schema["properties"]["timeout_ms"]["maximum"], 600000);
         assert_eq!(wfc_schema["properties"]["timeout_ms"]["default"], 300000);

@@ -316,6 +316,15 @@ CLI Import (`sedna import`)                                               └─
   answers with its message, the line (`transform.rs` keeps line numbers), and
   the calls that completed, all bounded in size. A returned value longer than
   `MAX_RETURN_BYTES` (32 KB of JSON) comes back cut, as a string, with a note.
+  Deterministic page-structure and delta helpers are built into the SDK:
+  `p.describe()` returns `{ url, title, headings, jsonLdTypes, forms, collections, alerts, dialogs, actions }`
+  (with no heuristic page-type guessing); `p.collections(opts?)` parses
+  `{ tables, pagination, jsonLd }` (default `maxRows = 50`); `p.changes()`
+  diffs the page against the previous baseline (`url`, `alerts`, `errors`,
+  `cleared_errors`, `enabled`, `disabled`, `appeared_buttons`,
+  `appeared_options`, `dialogs_opened`, `dialogs_closed`, `active_tab`,
+  `headings`); and `p.click(t, { changes: true })` attaches that delta to the
+  click result without adding extra evals to default `p.click(t)`.
 
 ### Runtime boundaries & capabilities (enforced in Sedna)
 
@@ -459,7 +468,7 @@ default; pass `strict: false` to act on the first match).
 | `switch_space` | `space` (required), `reason` (required) | Attaches directly to an existing user Space (including private windows) without creating a duplicate temporary space, or switches to the isolated `"Agents"` space, auto-detaching any prior workspace without closing user tabs. |
 | `take_over` | `reason` (required), `space` | Claims any existing user Space (including private windows, native `NSView`) so the agent can inspect and act on its open tabs, auto-detaching any prior workspace without closing user tabs. |
 | `hand_off` | `reason` (required), `non_blocking` (default `false`) | Pauses the agent and returns immediately. With `non_blocking: true`, also marks a linked task as handed off for later claim. |
-| `wait_for_control` | `timeout_ms` (`1000`–`600000`, default `300000`) | Optionally waits in place. A timeout leaves the user in control. MCP reports the outcome as text. In scripts, check `(await orbit.waitForControl(30000)).resumed` and take a fresh snapshot when true. |
+| `wait_for_control` | `max_checks` (`1`–`300`, default `20`), `poll_interval_ms` (`100`–`10000`, default `1000`), `timeout_ms` (`1000`–`600000`, default `300000`) | Polls until the user clicks Resume Agent or `max_checks` checks complete (`resumed: false`). Passing `timeout_ms` overrides the check limit with a wall-clock timeout; either leaves the user in control. In scripts, check `(await orbit.waitForControl({ max_checks: 20, poll_interval_ms: 1000 })).resumed` and take a fresh snapshot when true. |
 | `script` | `code` (required), `session`, `reset` (default `false`), `timeout_ms` (`100`–`600000`, default `60000`) | Runs async JavaScript in QuickJS-NG. Page handles and top-level variables persist on the same MCP connection by default. Slim and Full include the core SDK declarations. Run `return orbit.help("more")` for additional methods. Errors identify the failing line and completed calls. Filter or aggregate large results in the script because returned JSON is truncated at 32 KB. |
 | `cdp` | `tab`, `method` (required), `params` | Raw Chrome DevTools Protocol escape hatch; accepts any well-formed `Domain.method` command. |
 | `cookies` | `tab`, `action` (`get` \| `set` \| `delete` \| `clear` \| `export_state` \| `import_state`, required), `urls`, `cookies`, `name`, `url`, `domain`, `path`, `state` | Reads/writes/deletes/clears cookies (including `HttpOnly`) and exports/imports `storageState` (`cookies` + origin `localStorage`). |
