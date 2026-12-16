@@ -4,7 +4,7 @@ type Mode = "auto" | "trusted" | "fast";
 type Opts = object;
 declare const orbit: {
   // reuses tab on url unless new_tab: true
-  open(url: string, opts?: { new_tab?: boolean; name?: string; profile?: string; space?: string }): Promise<Page>;
+  open(url: string, opts?: { new_tab?: boolean; name?: string; profile?: string; profile_mode?: "ephemeral" | "persistent" | "clone_space"; source_space_id?: string; space?: string }): Promise<Page>;
   tabs(): Promise<Page[]>; pages(): Promise<Page[]>; // same
   page(tabId: string): Page;
   spaces(): Promise<any>;

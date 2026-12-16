@@ -247,6 +247,8 @@ mod tests {
         let md = skill_markdown();
         for needle in [
             "orbit.open(",
+            "clone_space",
+            "source_space_id",
             "orbit.release(",
             "present: \"notify\"",
             "orbit.handOff(",
