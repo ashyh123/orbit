@@ -674,67 +674,15 @@ impl BrowserWindow {
             .child(self.render_nav_buttons(cx))
             .child(self.render_address_bar(cx))
             .child({
-                let right = div()
+                div()
                     .flex()
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(TOOLBAR_BUTTON_GAP))
                     .child(self.render_extensions_button(cx))
                     .child(spaces_overview_button)
-                    .child(self.render_hub_button(cx));
-                #[cfg(not(target_os = "macos"))]
-                let right = right.child(self.render_window_controls(cx));
-                right
+                    .child(self.render_hub_button(cx))
             })
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(super) fn render_window_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let btn = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .role(Role::Button)
-                .aria_label(label)
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .size(px(28.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        };
-
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(2.))
-            .pl(px(4.))
-            .child(
-                btn("window-minimize", t("最小化", "Minimize"))
-                    .hover(|style| style.bg(rgba(colors().glass_hover)))
-                    .on_click(cx.listener(|_, _, window, _| window.minimize_window()))
-                    .child(icon("minus", rgba(colors().text_dim))),
-            )
-            .child(
-                btn("window-maximize", t("最大化", "Maximize"))
-                    .hover(|style| style.bg(rgba(colors().glass_hover)))
-                    .on_click(cx.listener(|_, _, window, _| window.zoom_window()))
-                    .child(
-                        div()
-                            .size(px(9.))
-                            .border_1()
-                            .border_color(rgba(colors().text_dim))
-                            .rounded(px(1.5)),
-                    ),
-            )
-            .child(
-                btn("window-close", t("关闭", "Close"))
-                    .hover(|style| style.bg(rgba(0xe81123cc)))
-                    .on_click(cx.listener(|_, _, window, cx| crate::close_window(window, cx)))
-                    .child(icon("x", rgba(colors().text_dim))),
-            )
     }
 
     /// `www.`. Other addresses (files, extension pages) show in full, the

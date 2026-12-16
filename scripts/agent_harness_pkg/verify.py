@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-import ctypes
 import datetime
 import http.server
 import json
@@ -35,7 +34,7 @@ _SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent.parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from _harness_common import pipe_name_for_path, screen_is_locked  # noqa: E402
+from _harness_common import screen_is_locked  # noqa: E402
 from agent_fixtures import FixtureServer  # noqa: E402
 
 from .client import (
@@ -120,35 +119,10 @@ class CliClient:
         self._timeout = timeout
         self._sock: socket.socket | None = None
         self._rfile: Any = None
-        self._pipe: Any = None
         self._next_id = 1
         self._lock = threading.Lock()
 
     def connect(self) -> "CliClient":
-        if sys.platform == "win32":
-            pipe_name = pipe_name_for_path(self._sock_path)
-            deadline = time.monotonic() + self._timeout
-            error_file_not_found = 2
-            error_pipe_busy = 231
-            kernel32 = ctypes.windll.kernel32
-            while True:
-                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-                if kernel32.WaitNamedPipeW(pipe_name, remaining_ms):
-                    try:
-                        self._pipe = open(pipe_name, "r+b", buffering=0)
-                        return self
-                    except OSError as exc:
-                        winerr = getattr(exc, "winerror", None)
-                        if winerr in (error_file_not_found, error_pipe_busy) and time.monotonic() < deadline:
-                            time.sleep(0.05)
-                            continue
-                        raise
-                err = kernel32.GetLastError()
-                if err in (error_file_not_found, error_pipe_busy) and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                    continue
-                raise ctypes.WinError(err)
-
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(self._timeout)
         try:
@@ -161,7 +135,7 @@ class CliClient:
         return self
 
     def close(self) -> None:
-        for attr in ("_pipe", "_rfile", "_sock"):
+        for attr in ("_rfile", "_sock"):
             handle = getattr(self, attr)
             if handle is not None:
                 try:
@@ -183,33 +157,24 @@ class CliClient:
         timeout: float | None = None,
     ) -> Any:
         with self._lock:
-            if self._pipe is None and (self._sock is None or self._rfile is None):
+            if self._sock is None or self._rfile is None:
                 raise HarnessError("CliClient not connected")
             req_id = self._next_id
             self._next_id += 1
             payload = {"id": req_id, "method": method, "params": params if params is not None else {}}
             wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-            if self._pipe is not None:
-                view = memoryview(wire)
-                written = 0
-                while written < len(wire):
-                    written += self._pipe.write(view[written:])
-                self._pipe.flush()
-                raw = self._pipe.readline()
-            else:
-                assert self._sock is not None and self._rfile is not None
-                prev_timeout = self._sock.gettimeout()
+            prev_timeout = self._sock.gettimeout()
+            if timeout is not None:
+                self._sock.settimeout(timeout)
+            try:
+                self._sock.sendall(wire)
+                raw = self._rfile.readline()
+            finally:
                 if timeout is not None:
-                    self._sock.settimeout(timeout)
-                try:
-                    self._sock.sendall(wire)
-                    raw = self._rfile.readline()
-                finally:
-                    if timeout is not None:
-                        try:
-                            self._sock.settimeout(prev_timeout)
-                        except OSError:
-                            pass
+                    try:
+                        self._sock.settimeout(prev_timeout)
+                    except OSError:
+                        pass
 
         if not raw:
             raise HarnessError(f"cli.sock closed before answering {method}")
@@ -520,7 +485,7 @@ def default_seed_files() -> dict[str, str]:
 
 def _locate_cli(bundle: pathlib.Path) -> pathlib.Path:
     resolved = bundle.resolve()
-    cli_name = "sedna.exe" if sys.platform == "win32" else "sedna"
+    cli_name = "sedna"
     candidates = (
         resolved.parent / cli_name if resolved.is_file() else resolved / cli_name,
         resolved / "Contents/MacOS" / cli_name,
@@ -1175,25 +1140,6 @@ def _session_host_alive(
     session_id: str,
     session_dirs: tuple[pathlib.Path, ...] | list[pathlib.Path] | None = None,
 ) -> bool:
-    if sys.platform == "win32":
-        safe_id = session_id.replace("'", "''")
-        ps_cmd = (
-            "if (Get-CimInstance Win32_Process -Filter \"Name='sedna.exe'\" "
-            f"| Where-Object {{ $_.CommandLine -match '(^|\\s)__session-host\\s+{re.escape(safe_id)}(\\s|$)' }}) "
-            "{ exit 0 } else { exit 1 }"
-        )
-        try:
-            return (
-                subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", ps_cmd],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                ).returncode
-                == 0
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
     try:
         out = subprocess.check_output(["ps", "-axo", "pid=,command="], text=True, timeout=5)
     except Exception:
@@ -1551,10 +1497,9 @@ def check_isolation_guardrails(ctx: VerifyContext) -> None:
         audit_path = pathlib.Path(sock_path).parent / "agent-audit.jsonl"
         if not audit_path.exists():
             raise CheckFailed(f"Expected audit log at {audit_path}")
-        if sys.platform != "win32":
-            mode = stat.S_IMODE(audit_path.stat().st_mode)
-            if mode != 0o600:
-                raise CheckFailed(f"Expected 0600 permissions on {audit_path}, got {oct(mode)}")
+        mode = stat.S_IMODE(audit_path.stat().st_mode)
+        if mode != 0o600:
+            raise CheckFailed(f"Expected 0600 permissions on {audit_path}, got {oct(mode)}")
         raw_lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         if not raw_lines:
             raise CheckFailed(f"Audit log {audit_path} is empty")

@@ -11,7 +11,6 @@
 //! never from inside gpui's layout or paint: Chromium can spin the run loop
 //! inside view changes, and gpui re-entered from there panics.
 
-#[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::c_void;
 
@@ -1106,80 +1105,4 @@ mod macos {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) use macos::*;
-
-#[cfg(not(target_os = "macos"))]
-#[allow(dead_code)]
-mod stub {
-    use std::ffi::c_void;
-
-    use gpui::{Bounds, Pixels, Size, Window};
-
-    pub(crate) struct LooseView;
-
-    impl LooseView {
-        pub(crate) fn hold(_page: cef::sys::cef_window_handle_t) -> Option<Self> {
-            None
-        }
-
-        pub(crate) fn dispose(self) {}
-    }
-
-    pub(crate) fn parent_view(_window: &Window) -> Option<*mut c_void> {
-        None
-    }
-
-    #[derive(Clone, Copy)]
-    pub(crate) struct NativeView;
-
-    impl NativeView {
-        pub(crate) fn wrap(
-            _page: cef::sys::cef_window_handle_t,
-            _corner_radius: f32,
-        ) -> Option<Self> {
-            None
-        }
-
-        pub(crate) fn page_ptr(&self) -> *mut c_void {
-            std::ptr::null_mut()
-        }
-
-        pub(crate) fn host_ptr(&self) -> *mut c_void {
-            std::ptr::null_mut()
-        }
-
-        pub(crate) fn move_to(&mut self, _host: *mut c_void) {}
-
-        pub(crate) fn set_rounded_corners(&self, _radius: f32, _bottom_only: bool) {}
-
-        pub(crate) fn set_frame(
-            &self,
-            _bounds: Bounds<Pixels>,
-            _held: Option<Size<Pixels>>,
-            _holes: &[(Bounds<Pixels>, f32, f32)],
-        ) {
-        }
-
-        pub(crate) fn dispose(self) {}
-
-        pub(crate) fn set_veiled(&self, _veiled: bool) {}
-
-        pub(crate) fn wake_after_occlusion(&self) {}
-
-        pub(crate) fn window_is_visible(&self) -> bool {
-            true
-        }
-
-        pub(crate) fn set_hidden(&self, _hidden: bool) {}
-
-        pub(crate) fn has_keyboard(&self) -> bool {
-            false
-        }
-
-        pub(crate) fn take_keyboard(&self, _page: bool) {}
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) use stub::*;

@@ -4,16 +4,15 @@
 //! as `Frameworks/<name> Helper.app`. `bundle-cef-app` reads
 //! `package.metadata.cef.bundle.helper_name` and puts this binary there.
 //!
-//! Only macOS uses CEF, so on every other platform this is an empty program that
-//! exists to keep the target list identical across platforms.
-//!
 //! In a renderer it also runs Orbit's page scripts, in every frame of every web
 //! page before anything of the page's own: what Alloy-style pages lack, such
 //! as `Notification`, can only be filled in from the inside, and only if the
 //! page has not looked yet. They run in the page's own world, so the page can
 //! read and overwrite them: what they report is input from the page.
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(not(target_os = "macos"))]
+compile_error!("Sedna currently supports macOS only.");
+
 mod renderer {
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
@@ -633,7 +632,6 @@ mod renderer {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn exit_code_from_cef(code: i32) -> std::process::ExitCode {
     if code == 0 {
         std::process::ExitCode::SUCCESS
@@ -643,7 +641,6 @@ fn exit_code_from_cef(code: i32) -> std::process::ExitCode {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     use cef::{api_hash, args::Args, execute_process, library_loader, sys};
 
@@ -677,27 +674,4 @@ fn main() -> std::process::ExitCode {
     drop(_loader);
     drop(_sandbox);
     exit_code_from_cef(code)
-}
-
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-fn main() -> std::process::ExitCode {
-    use cef::{api_hash, args::Args, execute_process, sys};
-
-    let args = Args::new();
-    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
-
-    let mut app = renderer::OrbitHelperApp::new();
-    let code = execute_process(
-        Some(args.as_main_args()),
-        Some(&mut app),
-        std::ptr::null_mut(),
-    );
-    drop(app);
-    exit_code_from_cef(code)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn main() -> std::process::ExitCode {
-    eprintln!("this helper is only used by CEF on macOS, Linux, and Windows");
-    std::process::ExitCode::SUCCESS
 }

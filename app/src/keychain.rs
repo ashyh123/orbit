@@ -42,7 +42,6 @@ pub fn item() -> (String, String) {
     (SERVICE.to_string(), ACCOUNT.to_string())
 }
 
-#[cfg(target_os = "macos")]
 mod store {
     //! Generic passwords in the user's login keychain, which is where
     //! Chromium keeps its own.
@@ -97,13 +96,6 @@ mod store {
                 other => Err(other),
             }
         }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod store {
-    pub fn read(_service: &str, _account: &str) -> Result<Option<Vec<u8>>, i32> {
-        Ok(None)
     }
 }
 

@@ -9,7 +9,6 @@
 //! All AppKit / CoreAnimation calls stay strictly on the main thread and never
 //! register callbacks that re-enter GPUI or CEF.
 
-#[cfg(target_os = "macos")]
 mod macos {
     use std::cell::Cell;
     use std::sync::{
@@ -670,45 +669,4 @@ mod macos {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub use macos::TakeOverOverlay;
-
-#[cfg(not(target_os = "macos"))]
-mod stub {
-    use gpui::{Bounds, Pixels, Window};
-
-    /// No-op overlay stub on non-macOS platforms (where OSR rendering is used).
-    pub struct TakeOverOverlay {
-        _private: (),
-    }
-
-    impl TakeOverOverlay {
-        pub fn attach(_window: &Window) -> Option<Self> {
-            None
-        }
-
-        pub fn set_bounds(&self, _bounds: Bounds<Pixels>, _window: &Window) {}
-
-        pub fn set_visible(&self, _visible: bool) {}
-
-        pub fn set_input_shield(&self, _shielded: bool) {}
-
-        /// No shield, so never any clicks on it.
-        pub fn take_shield_clicks(&self) -> u64 {
-            0
-        }
-
-        pub fn set_intent(&self, _text: &str, _accent_rgb: u32, _paused: bool) {}
-
-        pub fn move_cursor(&self, _x: f32, _y: f32, _click: bool) {}
-
-        pub fn detach(&mut self) {}
-    }
-
-    impl Drop for TakeOverOverlay {
-        fn drop(&mut self) {}
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub use stub::TakeOverOverlay;

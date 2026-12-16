@@ -212,7 +212,7 @@ Tools, socket security and the Space model are covered in
 
 ## Status
 
-Sedna ships on macOS. Windows and Linux ports are in progress.
+Sedna is a macOS-only desktop browser.
 The [workspace manifest](Cargo.toml) defines the version.
 
 - **Development and ad-hoc builds** use a [fixed key](docs/release.md#the-keychain) for cookies and have no updater.

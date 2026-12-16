@@ -165,72 +165,25 @@ shortcuts![
     ("secondary-8", ActivateTab8),
     ("secondary-9", ActivateLastTab),
     ("ctrl-tab", RecentTab),
-    #[cfg(target_os = "macos")]
     ("cmd-alt-down", NextTab),
-    #[cfg(target_os = "macos")]
     ("cmd-alt-up", PreviousTab),
-    #[cfg(not(target_os = "macos"))]
-    ("ctrl-pagedown", NextTab),
-    #[cfg(not(target_os = "macos"))]
-    ("ctrl-pageup", PreviousTab),
     // Arc: spaces
-    #[cfg(target_os = "macos")]
     ("ctrl-1", ActivateSpace1),
-    #[cfg(target_os = "macos")]
     ("ctrl-2", ActivateSpace2),
-    #[cfg(target_os = "macos")]
     ("ctrl-3", ActivateSpace3),
-    #[cfg(target_os = "macos")]
     ("ctrl-4", ActivateSpace4),
-    #[cfg(target_os = "macos")]
     ("ctrl-5", ActivateSpace5),
-    #[cfg(target_os = "macos")]
     ("ctrl-6", ActivateSpace6),
-    #[cfg(target_os = "macos")]
     ("ctrl-7", ActivateSpace7),
-    #[cfg(target_os = "macos")]
     ("ctrl-8", ActivateSpace8),
-    #[cfg(target_os = "macos")]
     ("ctrl-9", ActivateSpace9),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-1", ActivateSpace1),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-2", ActivateSpace2),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-3", ActivateSpace3),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-4", ActivateSpace4),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-5", ActivateSpace5),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-6", ActivateSpace6),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-7", ActivateSpace7),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-8", ActivateSpace8),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-9", ActivateSpace9),
-    #[cfg(target_os = "macos")]
     ("cmd-alt-right", NextSpace),
-    #[cfg(target_os = "macos")]
     ("cmd-alt-left", PreviousSpace),
-    #[cfg(not(target_os = "macos"))]
-    ("ctrl-alt-right", NextSpace),
-    #[cfg(not(target_os = "macos"))]
-    ("ctrl-alt-left", PreviousSpace),
     // Chrome's tab cycling, which Arc also honors
-    #[cfg(target_os = "macos")]
     ("cmd-}", NextTab),
-    #[cfg(target_os = "macos")]
     ("cmd-{", PreviousTab),
-    #[cfg(target_os = "macos")]
     ("cmd-[", Back),
-    #[cfg(target_os = "macos")]
     ("cmd-]", Forward),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-left", Back),
-    #[cfg(not(target_os = "macos"))]
-    ("alt-right", Forward),
     // Arc: other
     ("secondary-r", Reload),
     ("secondary-shift-r", HardReload),
@@ -243,10 +196,7 @@ shortcuts![
     ("secondary-g", FindNext),
     ("secondary-shift-g", FindPrevious),
     ("secondary-shift-f", ToggleHintMode),
-    #[cfg(target_os = "macos")]
     ("cmd-alt-i", DevTools),
-    #[cfg(not(target_os = "macos"))]
-    ("secondary-shift-i", DevTools),
     ("secondary-u", ViewSource),
     ("secondary-p", Print),
     ("secondary-y", ShowHistory),
@@ -260,20 +210,11 @@ shortcuts![
     ("secondary-v", Paste),
     ("secondary-a", SelectAll),
     // Window / app
-    #[cfg(target_os = "macos")]
     ("ctrl-cmd-f", ToggleFullscreen),
-    #[cfg(not(target_os = "macos"))]
-    ("f11", ToggleFullscreen),
-    #[cfg(target_os = "macos")]
     ("cmd-m", Minimize),
-    #[cfg(target_os = "macos")]
     ("cmd-h", Hide),
-    #[cfg(target_os = "macos")]
     ("cmd-alt-h", HideOthers),
-    #[cfg(target_os = "macos")]
     ("cmd-q", Quit),
-    #[cfg(not(target_os = "macos"))]
-    ("secondary-q", Quit),
 ];
 
 /// Keys that belong to whatever has the keyboard, the page included.

@@ -13,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
 use serde::Serialize;
@@ -163,7 +162,6 @@ pub fn run_in_session(
 /// because `pipe()` and `FD_CLOEXEC` are two steps there; `sedna run` then
 /// passes that pipe on to the host, and the parent waiting for its other
 /// child's output to end waits as long as the host lives.
-#[cfg(unix)]
 pub fn close_inherited_fds() {
     let Ok(entries) = fs::read_dir("/dev/fd") else {
         return;
@@ -211,13 +209,6 @@ fn spawn_session_host(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(stderr);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
     let mut child = cmd.spawn().map_err(|err| {
         Error::new(
             code::FAILED,
@@ -296,9 +287,7 @@ fn read_startup_signal(mut pipe: impl Read + Send + 'static, deadline: Instant) 
 
 fn open_session_log(log_path: &Path) -> io::Result<fs::File> {
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
+    opts.create(true).append(true).mode(0o600);
     opts.open(log_path)
 }
 
@@ -509,9 +498,7 @@ fn write_meta_file(
         "orbit_socket": orbit_socket.to_string_lossy(),
     });
     let mut opts = OpenOptions::new();
-    opts.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
+    opts.create(true).truncate(true).write(true).mode(0o600);
     let mut file = opts.open(meta_path).map_err(|err| {
         Error::new(
             code::FAILED,
@@ -781,7 +768,6 @@ pub fn list_sessions(orbit_socket: &Path) -> Vec<SessionInfo> {
     sessions
 }
 
-#[cfg(unix)]
 fn pid_is_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -792,36 +778,6 @@ fn pid_is_alive(pid: u32) -> bool {
         return true;
     }
     io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(windows)]
-fn pid_is_alive(pid: u32) -> bool {
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-    };
-    const STILL_ACTIVE: u32 = 259;
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: opens process handle solely to query its exit code, then closes it.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return false;
-    }
-    let mut code = 0u32;
-    // SAFETY: `handle` is a valid process handle from `OpenProcess`.
-    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
-    // SAFETY: `handle` is owned by this function.
-    unsafe {
-        CloseHandle(handle);
-    }
-    ok != 0 && code == STILL_ACTIVE
-}
-
-#[cfg(not(any(unix, windows)))]
-fn pid_is_alive(_pid: u32) -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -912,7 +868,6 @@ mod tests {
             read_startup_signal(signal, Instant::now() + Duration::from_secs(5)).unwrap(),
             READY
         );
-        #[cfg(unix)]
         assert!(sess_sock.exists(), "session socket should exist");
         assert!(sess_meta.exists(), "session meta should exist");
 
@@ -1040,7 +995,6 @@ mod tests {
 
         let file = open_session_log(&log).unwrap();
         drop(file);
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&log).unwrap().permissions().mode() & 0o777;

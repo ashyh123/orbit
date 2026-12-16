@@ -163,7 +163,6 @@ impl SettingsWindow {
         self.page.read(cx).edit(command);
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn review_url(&self) -> &str {
         &self.url
     }

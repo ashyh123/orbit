@@ -29,17 +29,11 @@ use serde_json::{json, Value};
 
 use crate::devtools_router::{Answer, Event, Router, SESSION_ENDED};
 
-#[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
 
 /// Which file descriptors Chromium reads commands from and writes answers to.
-#[cfg(unix)]
 const CHROMIUM_READS: RawFd = 3;
-#[cfg(unix)]
 const CHROMIUM_WRITES: RawFd = 4;
-
-#[cfg(target_os = "windows")]
-static WINDOWS_CHROMIUM_PIPES: OnceLock<(usize, usize)> = OnceLock::new();
 
 /// How long to wait for an answer. Chromium does not always answer
 /// `Extensions.uninstall`, though it does the uninstalling.
@@ -71,7 +65,6 @@ pub(crate) fn open() -> Result<(), String> {
     .map_err(|_| "the DevTools pipe was opened twice".to_string())
 }
 
-#[cfg(unix)]
 fn open_platform_pipes() -> Result<(File, File), String> {
     // SAFETY: plain file descriptor calls on descriptors made here. Chromium
     // is not running yet, so nothing else is using 3 and 4 for it; the process
@@ -112,52 +105,6 @@ fn open_platform_pipes() -> Result<(File, File), String> {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn open_platform_pipes() -> Result<(File, File), String> {
-    use std::os::windows::io::FromRawHandle as _;
-    use windows_sys::Win32::{
-        Foundation::{
-            CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-        },
-        Security::SECURITY_ATTRIBUTES,
-        System::Pipes::CreatePipe,
-    };
-
-    unsafe {
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: std::ptr::null_mut(),
-            bInheritHandle: 1,
-        };
-        let mut theirs_read: HANDLE = INVALID_HANDLE_VALUE;
-        let mut ours_write: HANDLE = INVALID_HANDLE_VALUE;
-        if CreatePipe(&mut theirs_read, &mut ours_write, &sa, 0) == 0 {
-            return Err("could not open the DevTools command pipe".into());
-        }
-        let mut ours_read: HANDLE = INVALID_HANDLE_VALUE;
-        let mut theirs_write: HANDLE = INVALID_HANDLE_VALUE;
-        if CreatePipe(&mut ours_read, &mut theirs_write, &sa, 0) == 0 {
-            CloseHandle(theirs_read);
-            CloseHandle(ours_write);
-            return Err("could not open the DevTools answer pipe".into());
-        }
-        if SetHandleInformation(ours_write, HANDLE_FLAG_INHERIT, 0) == 0
-            || SetHandleInformation(ours_read, HANDLE_FLAG_INHERIT, 0) == 0
-        {
-            CloseHandle(theirs_read);
-            CloseHandle(ours_write);
-            CloseHandle(ours_read);
-            CloseHandle(theirs_write);
-            return Err("could not mark DevTools pipe ends non-inheritable".into());
-        }
-        let _ = WINDOWS_CHROMIUM_PIPES.set((theirs_read as usize, theirs_write as usize));
-        Ok((
-            File::from_raw_handle(ours_write as _),
-            File::from_raw_handle(ours_read as _),
-        ))
-    }
-}
-
 /// Chromium separates messages with a NUL. Answers and events alike go to
 /// the router, which knows who is waiting for them.
 fn read_messages(messages: File, router: &Router) {
@@ -186,13 +133,6 @@ fn read_messages(messages: File, router: &Router) {
 /// The switches that go with the pipe, for the browser process.
 pub(crate) fn add_switches(command_line: &mut CommandLine, extensions: &[PathBuf]) {
     command_line.append_switch(Some(&"remote-debugging-pipe".into()));
-    #[cfg(target_os = "windows")]
-    if let Some((read_handle, write_handle)) = WINDOWS_CHROMIUM_PIPES.get() {
-        command_line.append_switch_with_value(
-            Some(&"remote-debugging-io-pipes".into()),
-            Some(&format!("{read_handle},{write_handle}").as_str().into()),
-        );
-    }
     // Required, not a leftover: DevTools only offers `Extensions.loadUnpacked`
     // and `Extensions.uninstall`, which install and remove without a
     // relaunch, to a pipe client with this switch. The pipe is held inside

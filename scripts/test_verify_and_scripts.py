@@ -539,13 +539,13 @@ class SmokeTestHelpersTests(unittest.TestCase):
 
 
 class JustfileTests(unittest.TestCase):
-    def test_justfile_has_cross_platform_run_and_default_cef(self) -> None:
+    def test_justfile_is_macos_only_and_has_default_cef(self) -> None:
         text = (ROOT / "justfile").read_text(encoding="utf-8")
         self.assertIn("home_directory()", text)
         self.assertIn("path_exists(", text)
         self.assertNotIn('test -d "$HOME/.local/share/cef-codecs"', text)
-        for attr in ("[macos]", "[linux]", "[windows]"):
-            self.assertIn(attr, text)
+        for attr in ("[linux]", "[windows]"):
+            self.assertNotIn(attr, text)
 
 
 if __name__ == "__main__":

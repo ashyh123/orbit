@@ -598,9 +598,7 @@ pub fn safari_source() -> Source {
 /// Every browser profile on this Mac with something to bring, and Safari.
 pub fn scan() -> Vec<Source> {
     let mut sources = support_dir().map_or_else(Vec::new, |support| scan_in(&support));
-    if cfg!(target_os = "macos") {
-        sources.push(safari_source());
-    }
+    sources.push(safari_source());
     sources
 }
 

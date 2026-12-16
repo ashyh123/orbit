@@ -273,9 +273,8 @@ external-agent task benchmark, which can incur API charges.
 [CI](../.github/workflows/ci.yml) selects jobs by changed paths on pull
 requests. Markdown and docs-only changes normally skip the test jobs.
 Python scripts trigger the Python suite. For code changes, draft PRs run
-formatting, Python tests and the Linux `orbit-agent` checks. Ready PRs add
-workspace Clippy, tests and bundle builds on macOS, Linux and Windows,
-plus rustdoc with warnings as errors on macOS. Pushes to `main` and manual
+formatting and Python tests. Ready PRs add workspace Clippy, tests, bundle
+builds, and rustdoc with warnings as errors on macOS. Pushes to `main` and manual
 runs select the full set. [Nightly](../.github/workflows/nightly.yml)
 builds the ad-hoc macOS release with `--skip-preflight`.
 
@@ -346,8 +345,8 @@ and [Developer ID setup](release.md#what-you-have-to-do-once).
 - **Alloy-style pages.** Windowed pages on macOS are forced to CEF's Alloy style, so
   there is no Chrome UI to fall back on, and `chrome://history`, `settings` and
   friends are refused.
-- **macOS is the only shipped platform.** A Windows/Linux port is in progress
-  (Phase 0: bundling, named-pipe CLI transport, portable E2E harnesses).
+- **macOS is the only supported platform.** Sedna targets macOS only; Windows
+  and Linux ports are not maintained.
 
 ## Implementation notes (the mines that were stepped on)
 

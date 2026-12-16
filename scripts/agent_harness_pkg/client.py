@@ -31,8 +31,6 @@ from _harness_common import (  # noqa: E402
 ROOT = SCRIPTS_DIR.parent
 if sys.platform == "darwin":
     SUPPORT_DIR = pathlib.Path("Library/Application Support/Sedna")
-elif sys.platform == "win32":
-    SUPPORT_DIR = pathlib.Path("AppData/Local/Sedna")
 else:
     SUPPORT_DIR = pathlib.Path(".local/share/sedna")
 DEFAULT_BUNDLE = ROOT / "target/bundle/orbit-browser.app"
@@ -323,8 +321,8 @@ class OrbitAppRunner:
         seed_files: dict[str, str] | None = None,
     ) -> None:
         self.bundle = bundle.resolve()
-        exe_name = "orbit-browser.exe" if sys.platform == "win32" else "orbit-browser"
-        cli_name = "sedna.exe" if sys.platform == "win32" else "sedna"
+        exe_name = "orbit-browser"
+        cli_name = "sedna"
         if self.bundle.is_file() or self.bundle.name == exe_name:
             base_dir = self.bundle.parent
             self.executable = self.bundle
@@ -409,13 +407,6 @@ class OrbitAppRunner:
                 if self.proc.poll() is not None:
                     raise HarnessError(
                         f"Orbit exited prematurely with code {self.proc.returncode}. See {self.out_dir / 'app.log'}"
-                    )
-                if sys.platform == "win32":
-                    log_path = self.out_dir / "app.log"
-                    if not log_path.exists():
-                        return False
-                    return "agents: listening at " in log_path.read_text(
-                        encoding="utf-8", errors="replace"
                     )
                 return self.sock_path.exists()
 

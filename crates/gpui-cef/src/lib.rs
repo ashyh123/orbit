@@ -34,6 +34,9 @@
 // around it is the whole point.
 #![allow(clippy::needless_doctest_main)]
 
+#[cfg(not(target_os = "macos"))]
+compile_error!("gpui-cef in Sedna currently supports macOS only.");
+
 mod devtools_router;
 mod options;
 mod page;

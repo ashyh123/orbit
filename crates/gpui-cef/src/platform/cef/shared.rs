@@ -93,7 +93,6 @@ pub(crate) fn typed_into_a_page() {
 /// The most recent frame handed over by CEF.
 pub(crate) enum Frame {
     /// From `on_accelerated_paint`: a GPU texture referenced in place.
-    #[cfg(target_os = "macos")]
     Accelerated(core_video::pixel_buffer::CVPixelBuffer),
     /// From `on_paint`: BGRA pixels copied on the CPU.
     Cpu(Arc<RenderImage>),
@@ -278,7 +277,6 @@ pub(crate) struct Shared {
     /// When CEF was last asked to capture again, to pace those requests.
     last_capture_refresh: Cell<Option<std::time::Instant>>,
     /// Copies accelerated frames out of CEF's surface pool. Made on first use.
-    #[cfg(target_os = "macos")]
     copier: RefCell<Option<super::copy::SurfaceCopier>>,
     /// Windowed mode: CEF's own view, and changes to it waiting for the pump
     /// (see `apply_native`).
@@ -289,7 +287,6 @@ pub(crate) struct Shared {
     native_keyboard: Cell<Option<bool>>,
     native_wake: Cell<bool>,
     pending_unfreeze: Cell<bool>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     was_occluded: Cell<bool>,
     native_queued_at: Cell<Option<std::time::Instant>>,
     /// Windowed mode: the gpui view of the window the page was last laid out
@@ -305,7 +302,6 @@ pub(crate) struct Shared {
     message_source: RefCell<Option<String>>,
     pending_shortcuts: RefCell<Vec<gpui::Keystroke>>,
     /// The page's view when it is WebKit's and not Chromium's.
-    #[cfg(target_os = "macos")]
     webkit: Cell<Option<super::webkit::WebKitPage>>,
     /// Windowed mode: a click moved the keyboard into the page.
     page_got_focus: Cell<bool>,
@@ -412,7 +408,6 @@ impl Shared {
     /// Returns `false` if WebKit, visible (`!is_hidden()`), already frozen, or
     /// `apply_frozen()` fails.
     pub(crate) fn transition_freeze(&self, apply_frozen: impl FnOnce() -> bool) -> bool {
-        #[cfg(target_os = "macos")]
         if self.webkit().is_some() {
             return false;
         }
@@ -482,7 +477,6 @@ impl Shared {
 
     /// Records the current `NSWindow` occlusion visibility and returns `true`
     /// when transitioning from occluded to visible.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn record_occlusion_transition(&self, visible: bool) -> bool {
         let was_occluded = self.was_occluded.replace(!visible);
         was_occluded && visible
@@ -490,7 +484,6 @@ impl Shared {
 
     /// Detects occlusion-to-visible transitions on the hosting `NSWindow` and
     /// queues a native wake immediately when returning from Stage Manager.
-    #[cfg(target_os = "macos")]
     pub(crate) fn check_occlusion_recovery(&self) {
         let Some(view) = self.native_view.get() else {
             return;
@@ -500,9 +493,6 @@ impl Shared {
             self.request_native_wake();
         }
     }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn check_occlusion_recovery(&self) {}
 
     pub(crate) fn set_adblock_enabled(&self, enabled: bool) {
         self.adblock.set_enabled(enabled);
@@ -689,10 +679,7 @@ impl Shared {
     pub(crate) fn release_osr_buffers(&self) {
         self.view.clear();
         self.popup.clear();
-        #[cfg(target_os = "macos")]
-        {
-            *self.copier.borrow_mut() = None;
-        }
+        *self.copier.borrow_mut() = None;
         if self.view.has_stale() || self.popup.has_stale() {
             self.dirty.set(true);
         }
@@ -925,7 +912,6 @@ impl Shared {
         // One line in the log is enough to tell which path is live.
         if !self.received_frame.replace(true) {
             match &frame {
-                #[cfg(target_os = "macos")]
                 Frame::Accelerated(buffer) => log::info!(
                     "first frame via shared IOSurface: {}x{}",
                     buffer.get_width(),
@@ -1016,13 +1002,11 @@ impl Shared {
     }
 
     /// Windowed mode: CEF's own view of the page.
-    #[cfg(target_os = "macos")]
     pub(crate) fn native_page_ptr(&self) -> Option<*mut std::ffi::c_void> {
         self.native_view.get().map(|view| view.page_ptr())
     }
 
     /// Whether the page has history to go to, forward or back.
-    #[cfg(target_os = "macos")]
     pub(crate) fn can_navigate(&self, forward: bool) -> bool {
         self.browser.borrow().as_ref().is_some_and(|browser| {
             let can = if forward {
@@ -1036,7 +1020,6 @@ impl Shared {
 
     /// Goes forward or back in the page's history, if it can. Says whether
     /// it went.
-    #[cfg(target_os = "macos")]
     pub(crate) fn navigate_history(&self, forward: bool) -> bool {
         if !self.can_navigate(forward) {
             return false;
@@ -1129,7 +1112,6 @@ impl Shared {
     /// Windowed: whether the page's own view has the keyboard, so that
     /// Chromium takes keys straight from AppKit.
     /// Whether `view` is this windowed page's view or one inside it.
-    #[cfg(target_os = "macos")]
     pub(crate) fn page_holds(&self, view: &objc2::runtime::AnyObject) -> bool {
         self.native_view
             .get()
@@ -1238,7 +1220,6 @@ impl Shared {
 
     /// Only the WebKit page (macOS) asks this; CEF pages route keys through
     /// `shortcut_candidates`.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn is_reserved_shortcut(&self, keystroke: &gpui::Keystroke) -> bool {
         let matches = |reserved: &gpui::Keystroke| {
             reserved.modifiers == keystroke.modifiers && reserved.key == keystroke.key
@@ -1289,7 +1270,6 @@ impl Shared {
 
     /// Copies a CEF frame into a buffer that stays valid after the paint
     /// callback returns. See [`super::copy`].
-    #[cfg(target_os = "macos")]
     pub(crate) fn copy_accelerated_frame(
         &self,
         source: &core_video::pixel_buffer::CVPixelBuffer,
@@ -1536,19 +1516,16 @@ impl Shared {
     /// Has the pump repaint the application soon, for state kept outside
     /// this struct (see `media`).
     /// Makes this a WebKit page.
-    #[cfg(target_os = "macos")]
     pub(crate) fn set_webkit(&self, page: super::webkit::WebKitPage) {
         self.webkit.set(Some(page));
     }
 
     /// The WebKit page this is, if it is one.
-    #[cfg(target_os = "macos")]
     pub(crate) fn webkit(&self) -> Option<super::webkit::WebKitPage> {
         self.webkit.get()
     }
 
     /// Gives up the WebKit page, for good.
-    #[cfg(target_os = "macos")]
     pub(crate) fn take_webkit(&self) -> Option<super::webkit::WebKitPage> {
         self.webkit.take()
     }
@@ -1558,7 +1535,6 @@ impl Shared {
     /// handler to call with these as Chromium does, so they are looked at
     /// on every pass of the pump, which is cheap, and only a change is
     /// passed on.
-    #[cfg(target_os = "macos")]
     pub(crate) fn follow_webkit(&self) {
         let Some(page) = self.webkit.get() else {
             return;
@@ -1579,9 +1555,6 @@ impl Shared {
             self.set_load_state(now.loading, now.can_go_back, now.can_go_forward);
         }
     }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn follow_webkit(&self) {}
 
     pub(crate) fn mark_dirty(&self) {
         self.dirty.set(true);

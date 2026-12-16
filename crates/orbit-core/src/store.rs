@@ -23,21 +23,6 @@ pub fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn rename_temp_into_place(temp: &Path, path: &Path) -> io::Result<()> {
-    match fs::rename(temp, path) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists || path.exists() => {
-            // `fs::rename` on Windows can fail with `AlreadyExists` when the
-            // target exists. `temp` is already written and synced, so remove
-            // the target and retry.
-            fs::remove_file(path)?;
-            fs::rename(temp, path)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// Puts `bytes` at `path` in one step: it is on disk under a temp name before
 /// it takes the real one.
 fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -50,14 +35,12 @@ fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()
     });
-    if let Err(error) = written.and_then(|()| rename_temp_into_place(&temp, path)) {
+    if let Err(error) = written.and_then(|()| fs::rename(&temp, path)) {
         fs::remove_file(&temp).ok();
         return Err(error);
     }
     // The rename is only safe once the folder has reached the disk too. Not
     // every filesystem can sync a folder, and the file is in place regardless.
-    // On Windows, `File::open` on a directory fails, so skip folder sync there.
-    #[cfg(unix)]
     if let Some(dir) = dir.and_then(|dir| fs::File::open(dir).ok()) {
         dir.sync_all().ok();
     }

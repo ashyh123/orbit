@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use serde::{Deserialize, Serialize};
@@ -490,28 +489,6 @@ fn evaluate_agent_socket_check(
         };
     };
 
-    if cfg!(windows) && mode.is_none() {
-        let pipe = crate::socket::pipe_name_for_path(path);
-        let agents_on = live.is_some_and(|s| s.agents_enabled);
-        return if agents_on {
-            CheckItem {
-                id: "agent_socket",
-                label: "Agent socket (Named Pipe)",
-                state: CheckState::Ok,
-                detail: format!("{pipe} (owner-only ACL)"),
-                hint: None,
-            }
-        } else {
-            CheckItem {
-                id: "agent_socket",
-                label: "Agent socket (Named Pipe)",
-                state: CheckState::Warn,
-                detail: format!("not listening ({pipe})"),
-                hint: Some("Turn on Settings › Experimental › Let agents use Sedna.".to_string()),
-            }
-        };
-    }
-
     match mode {
         Some(0o600) => CheckItem {
             id: "agent_socket",
@@ -648,16 +625,10 @@ fn query_cli_status() -> Result<OrbitLiveStatus, String> {
     Ok(OrbitLiveStatus::from_rpc(&val))
 }
 
-#[cfg(unix)]
 fn read_socket_mode(path: &Path) -> Option<u32> {
     fs::symlink_metadata(path)
         .ok()
         .map(|m| m.permissions().mode() & 0o777)
-}
-
-#[cfg(not(unix))]
-fn read_socket_mode(_path: &Path) -> Option<u32> {
-    None
 }
 
 #[cfg(test)]

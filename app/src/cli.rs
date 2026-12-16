@@ -6,7 +6,6 @@
 //! - Same-UID peer credential checked by `orbit_agent::socket::Listener`.
 //! - Import, status and gated local development checks only. No MCP clients.
 
-#[cfg(target_os = "macos")]
 mod ui_review;
 
 use std::{collections::HashMap, path::PathBuf};
@@ -26,7 +25,6 @@ fn dev_verify_enabled() -> bool {
     crate::dev::var_os("ORBIT_DEV_VERIFY").is_some()
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn background_ui_review() -> bool {
     dev_verify_enabled() && ui_review::available()
 }
@@ -145,7 +143,6 @@ fn immediate_reply_with_verify(request: &Request, verify_enabled: bool) -> Optio
             }
         }
         "import_list" | "import_run" | "status" => None,
-        #[cfg(target_os = "macos")]
         "dev_verify_ui" if verify_enabled && ui_review::available() => None,
         "dev_verify_state"
         | "dev_verify_open_in_normal"
@@ -176,7 +173,6 @@ fn handle_request(request: Request, replies: Replies, cx: &mut App) {
         "import_list" => handle_import_list(request, replies, cx),
         "import_run" => handle_import_run(request, replies, cx),
         "status" => send_reply(&replies, handle_status(&request, cx)),
-        #[cfg(target_os = "macos")]
         "dev_verify_ui" if dev_verify_enabled() && ui_review::available() => {
             ui_review::handle(request, replies, cx)
         }
@@ -826,7 +822,6 @@ mod tests {
             params: json!({}),
         };
         for verify in [false, true] {
-            #[cfg(target_os = "macos")]
             if verify && ui_review::available() {
                 assert!(immediate_reply_with_verify(&request, verify).is_none());
                 continue;

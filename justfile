@@ -13,13 +13,13 @@
 
 set positional-arguments
 
-sdk := if os() == "macos" { `xcrun --show-sdk-path 2>/dev/null || echo ""` } else { "" }
+sdk := `xcrun --show-sdk-path 2>/dev/null || echo ""`
 
 # The codec build from docs/codecs.md is used when it is there, so a rebuild
 # does not quietly go back to a CEF without H.264.
 cef_codecs_dir := home_directory() / ".local/share/cef-codecs"
 default_cef := if path_exists(cef_codecs_dir) == "true" { cef_codecs_dir } else { home_directory() / ".local/share/cef" }
-python := if os() == "windows" { "python" } else { "python3" }
+python := "python3"
 export CEF_PATH := env_var_or_default("CEF_PATH", default_cef)
 export CXXFLAGS := if sdk != "" { "-nostdinc++ -isystem " + sdk + "/usr/include/c++/v1" } else { env_var_or_default("CXXFLAGS", "") }
 
@@ -40,27 +40,16 @@ wt-prune *ARGS:
     {{python}} scripts/worktrees.py prune {{ARGS}}
 
 # Check that the prerequisites are in place
-[unix]
 doctor:
-    @if [ "$(uname -s)" = "Darwin" ]; then \
-        echo "xcode-select: $(xcode-select -p)"; \
-        xcrun -f metal >/dev/null 2>&1 \
-          && echo "metal:       ok" \
-          || echo "metal:       not found (only needed without gpui's runtime_shaders feature)"; \
-        test -f "{{sdk}}/usr/include/c++/v1/atomic" \
-          && echo "libc++:      ok ({{sdk}})" \
-          || echo "libc++:      NOT FOUND in the SDK"; \
-        command -v ninja >/dev/null && echo "ninja:       ok" || echo "ninja:       missing — brew install ninja"; \
-        command -v cmake >/dev/null && echo "cmake:       ok" || echo "cmake:       missing — brew install cmake"; \
-    else \
-        command -v ninja >/dev/null && echo "ninja:       ok" || echo "ninja:       missing"; \
-        command -v cmake >/dev/null && echo "cmake:       ok" || echo "cmake:       missing"; \
-    fi
-
-[windows]
-doctor:
-    @where ninja >nul 2>&1 && echo ninja:       ok || echo ninja:       missing
-    @where cmake >nul 2>&1 && echo cmake:       ok || echo cmake:       missing
+    @echo "xcode-select: $(xcode-select -p)"
+    @xcrun -f metal >/dev/null 2>&1 \
+      && echo "metal:       ok" \
+      || echo "metal:       not found (only needed without gpui's runtime_shaders feature)"
+    @test -f "{{sdk}}/usr/include/c++/v1/atomic" \
+      && echo "libc++:      ok ({{sdk}})" \
+      || echo "libc++:      NOT FOUND in the SDK"
+    @command -v ninja >/dev/null && echo "ninja:       ok" || echo "ninja:       missing — brew install ninja"
+    @command -v cmake >/dev/null && echo "cmake:       ok" || echo "cmake:       missing — brew install cmake"
 
 check:
     cargo check --workspace
@@ -83,14 +72,6 @@ preview:
 [macos]
 run: bundle
     open target/bundle/orbit-browser.app
-
-[linux]
-run: bundle
-    ./target/bundle/orbit-browser/orbit-browser
-
-[windows]
-run: bundle
-    target\bundle\orbit-browser\orbit-browser.exe
 
 # Local macOS gate: run the app for real and drive it over CDP. Needs a bundle.
 # (Not run in GitHub Actions CI, which runs check, unit tests, doc, and bundle build only.)

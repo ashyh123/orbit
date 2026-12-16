@@ -37,8 +37,7 @@ pub const LOCK_SUFFIX: &str = ".lock";
 
 /// Both the browser and CLI must use the same profile and sockets. A local
 /// preview is opt-in at build time only and cannot affect signed releases.
-pub const PROFILE_FOLDER: &str = if cfg!(target_os = "macos")
-    && option_env!("ORBIT_LOCAL_PREVIEW").is_some()
+pub const PROFILE_FOLDER: &str = if option_env!("ORBIT_LOCAL_PREVIEW").is_some()
     && option_env!("ORBIT_SIGNED_RELEASE").is_none()
 {
     "Sedna Preview"
@@ -59,11 +58,8 @@ pub const CLI_SOCKET_OVERRIDE: &str = "ORBIT_DEV_CLI_SOCKET";
 pub const MAX_LINE: usize = 48 * 1024 * 1024;
 
 /// The longest socket path the kernel takes: `sun_path` is 104 bytes on
-/// macOS and 108 on Linux, including the closing NUL.
-#[cfg(target_os = "macos")]
+/// macOS, including the closing NUL.
 pub const MAX_SOCKET_PATH: usize = 103;
-#[cfg(not(target_os = "macos"))]
-pub const MAX_SOCKET_PATH: usize = 107;
 
 /// The default agent socket for [`default_profile_dir`], ignoring
 /// [`SOCKET_OVERRIDE`].
@@ -104,65 +100,15 @@ pub fn profile_in(home: &Path) -> PathBuf {
         .join(PROFILE_FOLDER)
 }
 
-/// The profile folder on Linux: `$XDG_DATA_HOME/sedna` if non-empty, else
-/// `$HOME/.local/share/sedna`.
-pub fn profile_dir_linux(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_data_home.filter(|path| !path.as_os_str().is_empty()) {
-        return Some(xdg.join("sedna"));
-    }
-    home.filter(|path| !path.as_os_str().is_empty())
-        .map(|home| home.join(".local").join("share").join("sedna"))
-}
-
-/// The profile folder on Windows: `%LOCALAPPDATA%\Sedna` if non-empty, else
-/// `%USERPROFILE%\AppData\Local\Sedna`.
-pub fn profile_dir_windows(
-    local_app_data: Option<&Path>,
-    user_profile: Option<&Path>,
-) -> Option<PathBuf> {
-    if let Some(local) = local_app_data.filter(|path| !path.as_os_str().is_empty()) {
-        return Some(local.join(PROFILE_FOLDER));
-    }
-    user_profile
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(|home| home.join("AppData").join("Local").join(PROFILE_FOLDER))
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
-/// The default profile folder for the current operating system.
+/// The default profile folder on macOS.
 pub fn default_profile_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        non_empty_env_path("HOME").map(|home| profile_in(&home))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let xdg = non_empty_env_path("XDG_DATA_HOME");
-        let home = non_empty_env_path("HOME");
-        profile_dir_linux(xdg.as_deref(), home.as_deref())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let local = non_empty_env_path("LOCALAPPDATA");
-        let user_profile = non_empty_env_path("USERPROFILE");
-        profile_dir_windows(local.as_deref(), user_profile.as_deref())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let xdg = std::env::var_os("XDG_DATA_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-        let home = std::env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-        profile_dir_linux(xdg.as_deref(), home.as_deref())
-    }
+    non_empty_env_path("HOME").map(|home| profile_in(&home))
 }
 
 /// Where the CLI socket is for the person running this.
@@ -234,7 +180,6 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
 /// temporary folder beside it, macOS does not clear out of it what has not
 /// been touched for three days. Asked of the system, not of `TMPDIR`, which
 /// an agent's shell may have set to something else.
-#[cfg(target_os = "macos")]
 pub(crate) fn short_folder() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
 
@@ -254,20 +199,6 @@ pub(crate) fn short_folder() -> Option<PathBuf> {
     }
     buffer.truncate(length - 1);
     Some(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
-}
-
-/// Elsewhere on Unix, the folder for a session's own sockets, where there is one.
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-pub(crate) fn short_folder() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|folder| !folder.is_empty())
-        .map(PathBuf::from)
-}
-
-/// On Windows, Unix domain socket short-folder fallback is not used.
-#[cfg(target_os = "windows")]
-pub(crate) fn short_folder() -> Option<PathBuf> {
-    None
 }
 
 /// Why a request failed, as the `code` of its error. A client may act on
@@ -537,7 +468,6 @@ mod tests {
         assert_eq!(socket_for(&profile, None), profile.join(SOCKET_NAME));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn this_account_has_a_short_folder_of_its_own() {
         let folder = short_folder().unwrap();
@@ -551,44 +481,11 @@ mod tests {
     }
 
     #[test]
-    fn profile_dir_resolvers_cover_macos_linux_and_windows() {
+    fn profile_in_resolves_macos_profile_dir() {
         assert_eq!(
             profile_in(Path::new("/Users/someone")),
             PathBuf::from("/Users/someone/Library/Application Support/Sedna")
         );
-
-        assert_eq!(
-            profile_dir_linux(
-                Some(Path::new("/custom/xdg")),
-                Some(Path::new("/home/someone")),
-            ),
-            Some(PathBuf::from("/custom/xdg/sedna"))
-        );
-        assert_eq!(
-            profile_dir_linux(Some(Path::new("")), Some(Path::new("/home/someone"))),
-            Some(PathBuf::from("/home/someone/.local/share/sedna"))
-        );
-        assert_eq!(
-            profile_dir_linux(None, Some(Path::new("/home/someone"))),
-            Some(PathBuf::from("/home/someone/.local/share/sedna"))
-        );
-        assert_eq!(profile_dir_linux(None, None), None);
-
-        let local_app_data = Path::new(r"C:\Users\someone\AppData\Local");
-        assert_eq!(
-            profile_dir_windows(Some(local_app_data), Some(Path::new(r"C:\Users\someone"))),
-            Some(local_app_data.join("Sedna"))
-        );
-        let user_profile = Path::new(r"C:\Users\someone");
-        assert_eq!(
-            profile_dir_windows(Some(Path::new("")), Some(user_profile)),
-            Some(user_profile.join("AppData").join("Local").join("Sedna"))
-        );
-        assert_eq!(
-            profile_dir_windows(None, Some(user_profile)),
-            Some(user_profile.join("AppData").join("Local").join("Sedna"))
-        );
-        assert_eq!(profile_dir_windows(None, None), None);
     }
 
     #[test]

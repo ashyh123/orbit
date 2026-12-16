@@ -11,6 +11,9 @@
 //! - `mcp` and [`tools`]: the MCP server, and the tools it offers.
 //! - [`scope`]: the guardrails an agent may declare for itself.
 
+#[cfg(not(target_os = "macos"))]
+compile_error!("Sedna currently supports macOS only.");
+
 #[cfg(feature = "cli")]
 pub mod audit;
 #[cfg(feature = "cli")]

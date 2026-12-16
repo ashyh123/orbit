@@ -2179,7 +2179,6 @@ impl BrowserWindow {
         }
         let takes_keyboard = takes_keyboard && !crate::launch_in_background();
         // Offscreen review has its own GPUI focus and cannot become the OS key window.
-        #[cfg(target_os = "macos")]
         let takes_keyboard = takes_keyboard || crate::cli::background_ui_review();
         let dialog = cx.new(|cx| SpaceDialog::new(opening, cx));
         let opened = crate::ui::open_popup_overlay(

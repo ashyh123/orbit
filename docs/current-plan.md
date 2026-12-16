@@ -9,14 +9,14 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 
 | 里程碑 | 优先级 | 主题 | 核心目标与验收标准 |
 | --- | --- | --- | --- |
-| **M0** | P0 | **彻底收缩至 macOS-only** | 下线 Windows / Linux CI 任务并清理非 macOS 跨平台代码路径；`just fmt-check && just clippy && just test` 与 macOS CI 全绿，仓库不再维护多端构建负担 |
+| **M0** | P0 | **彻底收缩至 macOS-only（已完成）** | 下线 Windows / Linux CI 任务并清理非 macOS 跨平台代码路径；`just fmt-check && just clippy && just test` 与 macOS CI 全绿，仓库不再维护多端构建负担 |
 | **M1** | P0 | **基础 UI 视觉与布局重构** | 重构侧栏、顶栏、命令栏（`⌘L`/`⌘T`）与新标签页的视觉质感与信息密度；双布局均通过 `just ui-review --check`、`just smoke`，按键响应与焦点/中文输入零回退 |
 | **M2** | P0 | **Personal Agent 通用脚手架** | 围绕“只要有 Cookie 和 Profile 就能打通一切”，建设会话资产发现、真实浏览器上下文通用采集、登录/2FA 平滑交接与本地 API/Webhook 交付通道 |
 | **M3** | P1 | **本地 Skills 体系升级** | 将 `~/.sedna/skills` 升级为带参数/输出 Schema、域与登录态前置检查、故障诊断的一等本地技能平台，并自动暴露给 `sedna mcp` 与外部 PA |
 
 ---
 
-## M0：彻底收缩至 macOS-only（CI + 跨平台代码清理）
+## M0：彻底收缩至 macOS-only（CI + 跨平台代码清理，已完成）
 
 - **CI 减负**：从 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 移除 `Linux Check & Build`、`Windows Check & Build` 与 `orbit-agent (Linux)`，保留 `Detect changes`、`rustfmt`、`Python tests` 与 `macOS Check & Build`。
 - **代码与构建清理**：删除 `xtask/src/bundle_linux.rs`、`xtask/src/bundle_windows.rs` 与 `justfile` 中的 `[linux]`/`[windows]` 配方；系统清理 `app/`、`crates/gpui-cef/`、`crates/orbit-*` 与 `xtask/` 中的非 macOS `#[cfg]` 分支与条件桩代码（`crates/gpui-pilot` 保持独立可导出形态不变）。

@@ -16,7 +16,6 @@ use super::{Center, SystemNotice};
 
 /// What macOS reports back.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum SystemEvent {
     /// Which center to use, after asking for authorization.
     Decided(Center),
@@ -27,23 +26,8 @@ pub enum SystemEvent {
 
 pub type Events = UnboundedSender<SystemEvent>;
 
-#[cfg(target_os = "macos")]
 pub use macos::{ask, post, remove, start};
 
-#[cfg(not(target_os = "macos"))]
-pub use other::{ask, post, remove, start};
-
-#[cfg(not(target_os = "macos"))]
-mod other {
-    use super::{Center, Events, SystemNotice};
-
-    pub fn start(_events: Events) {}
-    pub fn ask(_events: Events) {}
-    pub fn post(_center: Center, _notice: &SystemNotice, _events: Events) {}
-    pub fn remove(_center: Center, _id: &str) {}
-}
-
-#[cfg(target_os = "macos")]
 #[allow(deprecated)] // NSUserNotification, which is the whole point of the fallback.
 mod macos {
     use block2::RcBlock;

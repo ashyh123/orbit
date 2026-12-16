@@ -5,6 +5,9 @@
 //! next to it. CEF renders the page off-screen, so gpui can clip it, shadow
 //! it, and draw on top of it like any other element.
 
+#[cfg(not(target_os = "macos"))]
+compile_error!("orbit-browser (Sedna) currently supports macOS only.");
+
 pub(crate) use orbit_core::{
     archive, brand, calc, crash, dev, i18n, markdown, page_channel, reader, routes, url,
 };
@@ -762,7 +765,6 @@ fn main() {
     let chosen = settings::current();
     startup_mark("files in place");
 
-    #[cfg(unix)]
     if let Some(profile) = brand::profile_dir() {
         brand::ensure_private_profile_dir(&profile);
     }
@@ -827,7 +829,6 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx| {
             // 2. Inside gpui's run loop: the windows, and then the engine.
-            #[cfg(target_os = "macos")]
             if cli::background_ui_review() {
                 cx.begin_background_ui_review();
                 gpui_pilot::install_prompt_builder(cx);
