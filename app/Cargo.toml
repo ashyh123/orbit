@@ -46,6 +46,7 @@ futures = "0.3"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+gpui-pilot = { path = "../crates/gpui-pilot" }
 # runtime_shaders: hand the shader source to Metal at runtime instead of
 # compiling it with `xcrun metal` at build time, which removes the need for a
 # full Xcode.app install.

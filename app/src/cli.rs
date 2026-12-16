@@ -4,8 +4,10 @@
 //! - Runs unconditionally while Orbit is open (does not require turning on
 //!   Settings › Experimental › Let agents use Orbit).
 //! - Same-UID peer credential checked by `orbit_agent::socket::Listener`.
-//! - Serves only `hello`, `import_list`, and `import_run` — never exposed to
-//!   MCP clients.
+//! - Import, status and gated local development checks only. No MCP clients.
+
+#[cfg(target_os = "macos")]
+mod ui_review;
 
 use std::{collections::HashMap, path::PathBuf};
 
@@ -22,6 +24,11 @@ use crate::{
 
 fn dev_verify_enabled() -> bool {
     crate::dev::var_os("ORBIT_DEV_VERIFY").is_some()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn background_ui_review() -> bool {
+    dev_verify_enabled() && ui_review::available()
 }
 
 struct CliServer {
@@ -138,6 +145,8 @@ fn immediate_reply_with_verify(request: &Request, verify_enabled: bool) -> Optio
             }
         }
         "import_list" | "import_run" | "status" => None,
+        #[cfg(target_os = "macos")]
+        "dev_verify_ui" if verify_enabled && ui_review::available() => None,
         "dev_verify_state"
         | "dev_verify_open_in_normal"
         | "dev_verify_toggle_overview"
@@ -167,6 +176,10 @@ fn handle_request(request: Request, replies: Replies, cx: &mut App) {
         "import_list" => handle_import_list(request, replies, cx),
         "import_run" => handle_import_run(request, replies, cx),
         "status" => send_reply(&replies, handle_status(&request, cx)),
+        #[cfg(target_os = "macos")]
+        "dev_verify_ui" if dev_verify_enabled() && ui_review::available() => {
+            ui_review::handle(request, replies, cx)
+        }
         "dev_verify_state" if dev_verify_enabled() => {
             send_reply(&replies, handle_dev_verify_state(&request, cx))
         }
@@ -802,6 +815,24 @@ mod tests {
                 params: json!({}),
             };
             assert!(immediate_reply(&req).is_none());
+        }
+    }
+
+    #[test]
+    fn ui_review_needs_its_own_opt_in_and_dev_verify() {
+        let request = Request {
+            id: 10,
+            method: "dev_verify_ui".into(),
+            params: json!({}),
+        };
+        for verify in [false, true] {
+            #[cfg(target_os = "macos")]
+            if verify && ui_review::available() {
+                assert!(immediate_reply_with_verify(&request, verify).is_none());
+                continue;
+            }
+            let reply = immediate_reply_with_verify(&request, verify).unwrap();
+            assert_eq!(reply.outcome.unwrap_err().code, code::UNKNOWN_METHOD);
         }
     }
 

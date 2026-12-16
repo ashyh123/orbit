@@ -125,11 +125,6 @@ impl BrowserWindow {
     }
 
     pub(crate) fn verify_window_snapshot(&self, cx: &App) -> Value {
-        let active_space = self.spaces.get(self.current);
-        let split_pane_count = match self.active_pane_count() {
-            0 | 1 => 0,
-            n => n,
-        };
         let spaces: Vec<Value> = self
             .spaces
             .iter()
@@ -166,6 +161,17 @@ impl BrowserWindow {
                 })
             })
             .collect();
+        let mut snapshot = self.verify_visible_state(cx);
+        snapshot["spaces"] = Value::Array(spaces);
+        snapshot
+    }
+
+    pub(crate) fn verify_visible_state(&self, cx: &App) -> Value {
+        let active_space = self.spaces.get(self.current);
+        let split_pane_count = match self.active_pane_count() {
+            0 | 1 => 0,
+            n => n,
+        };
         let active_tab_id = self.active.map(|id| format!("t{id}"));
         let active_tab_url = self
             .active
@@ -180,7 +186,10 @@ impl BrowserWindow {
             "overview_opening": self.previews.overview_opening,
             "hub_open": self.is_hub_open(),
             "split_pane_count": split_pane_count,
-            "spaces": spaces,
+            "tab_count": active_space.map_or(0, |space| space.tabs.len() + space.favorites.len()),
+            "sidebar_visible": !self.is_top_tabs() && self.sidebar_visible(),
+            "tab_layout": if self.is_top_tabs() { "top" } else { "sidebar" },
+            "panes": self.visible_pane_ids().into_iter().map(|id| format!("t{id}")).collect::<Vec<_>>(),
         })
     }
 
@@ -374,6 +383,8 @@ impl BrowserWindow {
 
         div()
             .id("spaces-overview-root")
+            .role(Role::Group)
+            .aria_label(t("空间概览", "Spaces Overview"))
             .tab_group()
             .size_full()
             .flex()
@@ -438,6 +449,7 @@ impl BrowserWindow {
             ))
             .role(Role::Button)
             .aria_label(label)
+            .aria_selected(is_current)
             .tab_index(0)
             .focus(|style| {
                 style

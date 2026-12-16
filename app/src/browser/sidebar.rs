@@ -1046,6 +1046,9 @@ impl BrowserWindow {
             .flatten()
             .map(|toast| {
                 div()
+                    .id("sidebar-toast")
+                    .role(Role::Status)
+                    .aria_label(toast.clone())
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -1057,6 +1060,9 @@ impl BrowserWindow {
             });
 
         div()
+            .id("sidebar-panel")
+            .role(Role::Group)
+            .aria_label(t("侧边栏", "Sidebar"))
             .flex()
             .flex_col()
             // Without flex_shrink_0 the sidebar gets squeezed: the webview element

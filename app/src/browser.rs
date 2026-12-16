@@ -496,6 +496,42 @@ impl BrowserWindow {
         this
     }
 
+    /// Popups intercept input before the window underneath them.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn review_overlay(&self) -> Option<(&'static str, gpui::AnyWindowHandle)> {
+        if let Some(dialog) = &self.space_dialog {
+            return Some(("space_dialog", dialog.window.into()));
+        }
+        if let Some((handle, _)) = &self.command_bar {
+            return Some(("command_bar", (*handle).into()));
+        }
+        if let Some((handle, _)) = &self.page_ui.hub {
+            return Some(("hub", (*handle).into()));
+        }
+        if let Some((handle, _)) = &self.page_ui.site_info {
+            return Some(("site_info", (*handle).into()));
+        }
+        self.page_ui
+            .extensions_popover
+            .as_ref()
+            .map(|(handle, _)| ("extensions", (*handle).into()))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn review_focus(&self, window: &Window, cx: &App) -> &'static str {
+        if self.root_focus.is_focused(window) {
+            "browser"
+        } else if self
+            .active_tab()
+            .and_then(|tab| tab.webview.as_ref())
+            .is_some_and(|page| page.read(cx).focus_handle(cx).is_focused(window))
+        {
+            "page"
+        } else {
+            "control"
+        }
+    }
+
     /// Whether this is still a window with nothing in it.
     pub fn is_opening(&self) -> bool {
         self.opening

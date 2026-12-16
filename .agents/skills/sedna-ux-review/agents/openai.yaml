@@ -1,0 +1,4 @@
+interface:
+  display_name: "Sedna 浏览器体验评审"
+  short_description: "在隔离的 Sedna 窗口里探索日常操作，记录体验问题和复现证据"
+  default_prompt: "用 $sedna-ux-review 像第一次使用 Sedna 的人一样探索浏览器自身界面，输出含操作记录和截图的体验评审报告。"

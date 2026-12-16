@@ -1,0 +1,23 @@
+[package]
+name = "gpui-pilot"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "gpui-pilot"
+path = "src/bin/gpui_pilot.rs"
+
+[features]
+default = ["gpui"]
+gpui = ["dep:gpui"]
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { workspace = true, optional = true }

@@ -2,6 +2,8 @@
 
 [文档索引](README.md) · [当前计划](current-plan.md) · [本地预览版](development.md#local-preview) · [预览版实测](reports/performance-preview-2026-12-12.zh-CN.md)
 
+开发版和预览版可用 [`just ui-review`](ui-review.zh-CN.md) 在隔离实例里直接操作 GPUI 控件。下方流程用于核对系统辅助功能、真实窗口与前台焦点。
+
 **当前状态**　预览版已有独立应用标识、包签名校验和空间概览的控件语义。2026-12-12 检查安装版时，宿主未批准访问。预览版的原生控件树和键盘操作仍待 @Computer 验收。
 
 用户在 ChatGPT / Codex 桌面端批准 Computer Use 访问指定应用。macOS 另行控制执行方的屏幕录制和辅助功能权限。Sedna 无法代替宿主批准访问。

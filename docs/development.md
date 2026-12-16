@@ -308,6 +308,14 @@ the run. See `target/smoke/results.json` and the logs beside it, or pass
 
 ### Native UI checks
 
+After `just bundle`, run `just ui-review` for an isolated JSONL session or
+`just ui-review --check --same-title` for native interaction checks. The
+underlying engine lives in the decoupled `crates/gpui-pilot/` crate (which
+also ships the native `gpui-pilot` CLI and `--mcp` stdio server, and can be
+exported standalone via `bash scripts/export_gpui_pilot.sh <target-dir>`). See
+the [UI review guide](ui-review.zh-CN.md) and the
+[Codex review skill](../.agents/skills/sedna-ux-review/SKILL.md).
+
 GPUI is outside the CDP page tree. Smoke can infer a prompt from the page
 getting shorter, but cannot inspect a toast or a panel window.
 Each command run is in the app's log as `command: <name>`, and with

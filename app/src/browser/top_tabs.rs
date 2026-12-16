@@ -132,6 +132,8 @@ impl BrowserWindow {
                 .map(|toast| {
                     div()
                         .id("top-strip-toast")
+                        .role(Role::Status)
+                        .aria_label(toast.clone())
                         .flex()
                         .flex_shrink_0()
                         .items_center()
@@ -161,6 +163,8 @@ impl BrowserWindow {
             .child(
                 div()
                     .id("top-tab-strip-scroll")
+                    .role(Role::TabList)
+                    .aria_label(t("标签页", "Tabs"))
                     .flex()
                     .flex_row()
                     .flex_1()
@@ -213,6 +217,7 @@ impl BrowserWindow {
             .id(ElementId::NamedInteger(prefix.into(), id))
             .role(Role::Tab)
             .aria_label(title.clone())
+            .aria_selected(active)
             .flex()
             .items_center()
             .h(px(28.))

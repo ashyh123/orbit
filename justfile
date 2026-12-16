@@ -107,6 +107,11 @@ test-agent *ARGS:
 verify *ARGS:
     {{python}} scripts/agent_harness.py "$@"
 
+# Native GPUI review in an isolated browser. One JSON request per line.
+[macos]
+ui-review *ARGS:
+    {{python}} scripts/ui_review.py "$@"
+
 # Local macOS perf gate: real-window Space-switching benchmark under heavy tabs.
 perf-space *ARGS:
     {{python}} scripts/perf_space.py "$@"

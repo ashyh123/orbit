@@ -2483,6 +2483,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-pilot"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "gpui",
+ "image",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gpui_apple"
 version = "0.1.0"
 dependencies = [
@@ -4221,6 +4232,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui-cef",
+ "gpui-pilot",
  "gpui_platform",
  "image",
  "libc",

@@ -1464,6 +1464,9 @@ impl SpaceDialog {
                     "space-profile".into(),
                     index as u64,
                 ))
+                .role(gpui::Role::Button)
+                .aria_label(choice.label())
+                .aria_selected(selected)
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -1527,6 +1530,7 @@ impl SpaceDialog {
         let button = |id: &'static str| {
             div()
                 .id(id)
+                .role(gpui::Role::Button)
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -1540,6 +1544,7 @@ impl SpaceDialog {
             Mode::New => (
                 Some(
                     button("space-cancel")
+                        .aria_label(crate::i18n::t("取消", "Cancel"))
                         .text_color(rgba(colors().text_dim))
                         .hover(|style| style.bg(rgba(colors().glass_hover)))
                         .active(|style| style.bg(rgba(colors().glass_active)))
@@ -1552,6 +1557,7 @@ impl SpaceDialog {
             Mode::Edit { can_delete } => (
                 can_delete.then(|| {
                     button("space-delete")
+                        .aria_label(crate::i18n::t("删除空间…", "Delete Space…"))
                         .text_color(rgba(colors().text_dim))
                         .hover(|style| {
                             style
@@ -1568,6 +1574,7 @@ impl SpaceDialog {
             ),
         };
         let confirm = button("space-confirm")
+            .aria_label(yes)
             .font_weight(FontWeight::MEDIUM)
             .bg(tone)
             .text_color(on_tone)
@@ -2069,7 +2076,7 @@ impl Render for SpaceDialog {
 
 /// The dialog while it is open, and the space it edits, if it edits one.
 pub(super) struct OpenDialog {
-    window: WindowHandle<SpaceDialog>,
+    pub(super) window: WindowHandle<SpaceDialog>,
     editing: Option<u64>,
     _answered: Option<Subscription>,
 }
@@ -2171,6 +2178,9 @@ impl BrowserWindow {
             self.check_extensions_reach(window, cx);
         }
         let takes_keyboard = takes_keyboard && !crate::launch_in_background();
+        // Offscreen review has its own GPUI focus and cannot become the OS key window.
+        #[cfg(target_os = "macos")]
+        let takes_keyboard = takes_keyboard || crate::cli::background_ui_review();
         let dialog = cx.new(|cx| SpaceDialog::new(opening, cx));
         let opened = crate::ui::open_popup_overlay(
             window,

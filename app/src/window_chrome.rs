@@ -285,6 +285,9 @@ mod imp {
     /// the window is showing there and then, and gpui cannot hear it while it is
     /// in the middle of something.
     pub fn show_behind(window: &Window, front: Option<isize>, cx: &gpui::App) {
+        if crate::cli::background_ui_review() {
+            return;
+        }
         /// `NSWindowBelow`.
         const BELOW: isize = -1;
         on_next_turn(
@@ -313,6 +316,9 @@ mod imp {
     /// something other than the person opened, which a stray key press should
     /// not answer. A turn of the run loop later, as [`show_behind`] is.
     pub fn show_in_front_quietly(window: &Window, cx: &gpui::App) {
+        if crate::cli::background_ui_review() {
+            return;
+        }
         /// `NSWindowAbove`.
         const ABOVE: isize = 1;
         on_next_turn(
@@ -331,6 +337,9 @@ mod imp {
     /// brings it down among ordinary windows. A file picker opens among those:
     /// a panel left above them covers it.
     pub fn float_over_everything(window: &Window, over: bool) {
+        if crate::cli::background_ui_review() {
+            return;
+        }
         let Some(ns_window) = ns_window_ptr(window) else {
             return;
         };
@@ -624,6 +633,9 @@ mod imp {
         visible: bool,
         cx: &gpui::App,
     ) {
+        if crate::cli::background_ui_review() {
+            return;
+        }
         use objc2_foundation::{NSPoint, NSRect, NSSize};
 
         let page_rect = (
