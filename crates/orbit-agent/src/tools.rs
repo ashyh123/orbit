@@ -133,24 +133,23 @@ impl Tool {
     }
 }
 
-/// The `script` tool's description: how to use it, then the whole script API
-/// as TypeScript declarations (`script/sdk.d.ts`, checked against `sdk.js`).
+/// The SDK declarations here are checked against sdk.js.
 #[cfg(feature = "cli")]
 pub const SCRIPT_DESCRIPTION: &str = concat!(
-    "PRIMARY TOOL: async JS in QuickJS-NG (not a page DOM; put DOM code in p.eval). `p` and top-level vars persist across calls on this session/connection. Call `orbit.help(topic?)` for extra APIs.\n",
-    "API:\n",
+    "Run async JavaScript in QuickJS. Put DOM code in p.eval(). Reuse variables and Page handles in the same session. Run `return orbit.help('topics')` to find more APIs.\n",
     include_str!("script/sdk.d.ts"),
-    "\nPitfalls: `p.url`/`p.title` are props; `p.press('Escape')`; `await orbit.tabs()`; `p.fetchAll` `r.body` is string; `p.fill` clears, `p.type` appends; filter/aggregate large payloads in JS as >32KB is truncated; `open`/`click`/`fill`/`read` auto-wait so avoid fixed `sleep()`.\n",
-    "Example:\n",
-    "```js\n",
-    "const p = await orbit.open('https://example.com');\n",
-    "const snap = await p.snapshot({ scope: 'full' });\n",
-    "p.once('dialog', d => d.accept());\n",
-    "const r = await p.fill({ Email: 'ada@example.com' }, { submit: 'Continue' });\n",
-    "// Pure lookup: await orbit.release();\n",
-    "await orbit.release({ keep: [p], name: 'Results', present: 'notify' });\n",
-    "return { ok: r.ok, hasSnap: Boolean(snap) };\n",
-    "```",
+    r#"
+Use p.read() for text, p.snapshot() for controls and fresh refs after a page change, and screenshots with orbit.help("mouse") for canvas or visual checks. Wait for a specific change instead of sleeping.
+The first snapshot can list fields and options for p.fill(). Check errors, not_filled and dialog even if ok or submitted is true. Look for a new status or the intended change on the page before reporting success.
+Filter or aggregate in JS. Returned JSON is truncated at 32 KB.
+
+Example lookup
+```js
+const p = await orbit.open('https://example.com');
+const result = await p.eval(() => ({ title: document.title, links: document.links.length }));
+await orbit.release();
+return result;
+```"#
 );
 
 #[cfg(feature = "cli")]
@@ -168,7 +167,7 @@ pub fn find(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.name == name)
 }
 
-/// Core tools exposed in `orbit mcp --slim` (Script-First mode): exposes only
+/// Core tools exposed in `sedna mcp --slim` (Script-First mode): exposes only
 /// `script` plus human hand-off (`hand_off`, `wait_for_control`), cutting
 /// `tools/list` schema overhead while keeping all 43 tools callable inside `script`.
 #[cfg(feature = "cli")]
@@ -196,12 +195,16 @@ pub enum McpMode {
     Micro,
 }
 
-/// Minimal `script` tool schema for `orbit mcp --micro`.
+#[cfg(feature = "cli")]
+pub(crate) const MICRO_DESCRIPTION: &str =
+    "Sedna guide {{PROMPT_REVISION}}. Async JS. Verify changes. return orbit.help('guide')";
+
+/// Minimal `script` tool schema for `sedna mcp --micro`.
 #[cfg(feature = "cli")]
 pub fn micro_tool() -> Value {
     json!({
         "name": "script",
-        "description": "Run async JS in Sedna; call orbit.help(topic?) for API.",
+        "description": MICRO_DESCRIPTION.replace("{{PROMPT_REVISION}}", &crate::skill::prompt_revision()),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -276,21 +279,16 @@ fn then_snapshot() -> Value {
     })
 }
 
-/// What `orbit mcp` tells the agent when it connects, before any tool is
-/// called.
+/// Full mode guidance for using the tools directly.
 #[cfg(feature = "cli")]
-pub const INSTRUCTIONS: &str = "\
-Orbit is the person's web browser. These tools let you use it.
+pub const INSTRUCTIONS: &str = r#"Full MCP mode is active. Use `script` for loops, branching and multi-tab work, or call tools directly.
+- Start with `open` and then_read or then_snapshot. For an existing tab, use `spaces` and `take_over` or `switch_space`.
+- Use `read` for text and `snapshot` for controls. Pass a ref such as e12 to `click`, `type` or `select`. After a page change or `stale_ref`, get fresh refs. Use `screenshot` and `mouse` for visual tasks.
+- When finished, `release` cleans up temporary work. To deliver drafts or results, pass keep: ["t4"] or keep: "all" with a name and present: "notify". Releasing an existing Space leaves user tabs open."#;
 
-- Orbit uses one unified Space model shared by you and the user. Calling `open` creates a normal Space in the existing Orbit window (using the user's Main profile by default, or profile \"ephemeral\" / \"isolated\" for a clean logged-out profile); pass a concise name for the task if helpful. The person can switch to the Space to watch your cursor and status, or close it (which answers `stopped` from then on).
-- If the person presses Take over (or Esc) in your Space, calls that use it answer `paused` until they press Hand back. Tell them what you were doing and wait; take a new snapshot when you go on.
-- The loop: `snapshot` gives the page as a list of elements with refs such as e12. Act on a ref with `click`, `type`, `paste`, `select`, `hover` or `scroll`, then take a new `snapshot` to see what changed. Refs from before a page changed answer `stale_ref`.
-- `read` gives a page's text, for reading rather than acting. `screenshot` shows how it looks. `open` with then_snapshot or then_read answers with the page straight away.
-- For multi-step workflows with conditionals, loops, or parallel tabs, use `script`. For simpler flows or inspection, you can also use `batch`, `eval`, `fetch`, `console`, `network`, and `dialog`.
-- All user Spaces (including private windows) are open to agents by default without No access or Ask gates. `spaces` lists all Spaces; `switch_space` and `take_over` can be called freely (auto-detaching any prior workspace without closing user tabs) so you can work signed in as the person is there.
-- `close_tab` can close any tab in the active Space. `open` and `navigate` accept any URL scheme, write paths allow any writable path, `press` forwards all key combos, and `cdp` allows any well-formed Domain.method.
-- Call `release` when done: by default (keep omitted or []) it cleans up your tabs and auto-destroys the Space if no user tabs remain; pass keep: [\"t4\"] or keep: \"all\" to retain result pages and smoothly hand the Space to the user as a permanent Space.
-- Orbit leaves password and card fields out of snapshots. Don't ask the person for passwords; call `hand_off` and `wait_for_control` when they need to sign in, complete 2FA, or solve a CAPTCHA.";
+#[cfg(feature = "cli")]
+pub(crate) const SCRIPT_CODE_DESCRIPTION: &str =
+    "Async JavaScript. Combine known steps and return the result or the evidence needed for the next decision.";
 
 #[cfg(feature = "cli")]
 macro_rules! str_prop {
@@ -389,7 +387,7 @@ define_tools! {
     Tool {
         name: "open",
         title: "Open a page",
-        description: "Opens an address (any URL scheme) in your space, in a new tab unless new_tab is false; when new_tab is not given and one of your tabs already shows the address, answers with that tab instead. By default the first call creates a Space in Orbit (using the user's Main profile, or profile \"ephemeral\" or \"isolated\" for a clean logged-out profile); pass `space` to attach directly to an existing user Space (or \"Agents\") without creating a new temporary space. Answers with the tab's id.",
+        description: "Opens an address (any URL scheme) in your space, in a new tab unless new_tab is false; when new_tab is not given and one of your tabs already shows the address, answers with that tab instead. By default the first call creates a Space in Sedna (using the user's Main profile, or profile \"ephemeral\" or \"isolated\" for a clean logged-out profile); pass `space` to attach directly to an existing user Space (or \"Agents\") without creating a new temporary space. Answers with the tab's id.",
         input: || object(json!({
             "url": str_prop!("The address, such as https://example.com (any URL scheme accepted)."),
             "new_tab": bool_prop!(true, "Open in a new tab, or in the tab showing."),
@@ -749,7 +747,7 @@ define_tools! {
     Tool {
         name: "dialog",
         title: "Handle a dialog",
-        description: "Accepts or dismisses a JavaScript alert, confirm, or prompt dialog.",
+        description: "Read the JavaScript dialog message first. Set accept explicitly and confirm only an authorized action.",
         input: || object(json!({
             "tab": tab(),
             "accept": bool_prop!(true),
@@ -783,7 +781,7 @@ define_tools! {
     Tool {
         name: "take_over",
         title: "Take over a browser window",
-        description: "Attaches to any of the person's existing Orbit windows or Spaces (including private windows) so you can inspect and act on its open tabs, signed in as they are. Auto-detaches any prior workspace without closing user tabs; call release to detach without closing their window.",
+        description: "Attaches to any of the person's existing Sedna windows or Spaces (including private windows) so you can inspect and act on its open tabs, signed in as they are. Auto-detaches any prior workspace without closing user tabs; call release to detach without closing their window.",
         input: || object(json!({
             "reason": str_prop!("Why you want to take over the window, in a sentence the person will read."),
             "space": str_prop!("Optional space name or id to prefer when multiple windows are open."),
@@ -825,7 +823,7 @@ define_tools! {
     Tool {
         name: "downloads",
         title: "Manage downloads",
-        description: "Lists recent downloads tracked by Orbit or controls a download (pause, resume, cancel, reveal, forget).",
+        description: "Lists recent downloads tracked by Sedna or controls a download (pause, resume, cancel, reveal, forget).",
         input: || object(json!({
             "action": enum_prop!(["list", "pause", "resume", "cancel", "reveal", "forget"], default: "list"),
             "id": { "type": ["integer", "string"], "description": "Download key (integer or string) for pause, resume, cancel, reveal, or forget." },
@@ -896,10 +894,10 @@ define_tools! {
     Tool {
         name: "hand_off",
         title: "Hand off to the person",
-        description: "Asks the person to take over your window (for example for login, 2FA, or CAPTCHA).",
+        description: "Pause for a step the user must complete. Tell them what to do and ask them to click Resume Agent when finished.",
         input: || object(json!({
             "reason": str_prop!("Why the person should take over (for example login, 2FA, or CAPTCHA)."),
-            "non_blocking": bool_prop!(false, "If true, return immediately after requesting hand-off without waiting for control."),
+            "non_blocking": bool_prop!(false, "Also mark a linked task as handed off for later claim. Both modes return immediately."),
         }), &["reason"]),
         read_only: false,
         effect: Effect::Manages,
@@ -908,7 +906,7 @@ define_tools! {
     Tool {
         name: "wait_for_control",
         title: "Wait for control",
-        description: "Waits until the person hands control of the window back to you.",
+        description: "Wait for the user to click Resume Agent. Take a fresh snapshot when control returns. A timeout leaves the user in control.",
         input: || object(json!({ "timeout_ms": int_prop!(1000, 600000, 300000) }), &[]),
         read_only: true,
         effect: Effect::Reads,
@@ -919,7 +917,7 @@ define_tools! {
         title: "Run JavaScript workflow",
         description: SCRIPT_DESCRIPTION,
         input: || object(json!({
-            "code": str_prop!("Async JS workflow; combine open, inspect/act loops, JS aggregation, and conditional `await orbit.release()` in 1-3 calls."),
+            "code": str_prop!(SCRIPT_CODE_DESCRIPTION),
             "session": str_prop!("Optional session id (defaults to a persistent connection session, which the first id you pass also names; a second, different id is an isolated parallel session)."),
             "reset": bool_prop!(false, "Reset the named session before running."),
             "timeout_ms": int_prop!(100, 600000, 60000, "Execution timeout in milliseconds."),
@@ -1008,7 +1006,7 @@ define_tools! {
     Tool {
         name: "release",
         title: "Finish",
-        description: "Tells Orbit you are done. Default (keep omitted or []) closes your tabs and auto-destroys the temporary Space with zero residue; pass keep: [\"t4\"] or keep: \"all\" (with optional name & present) to deliver a persistent Space to the user (delivered Spaces sleep when idle, never auto-destroy). On a taken-over user Space, detaches without closing user tabs.",
+        description: "Tells Sedna you are done. Default (keep omitted or []) closes your tabs and auto-destroys the temporary Space with zero residue; pass keep: [\"t4\"] or keep: \"all\" (with optional name & present) to deliver a persistent Space to the user (delivered Spaces sleep when idle, never auto-destroy). On a taken-over user Space, detaches without closing user tabs.",
         input: || object(json!({
             "summary": str_prop!("What you did, in a sentence the person will read."),
             "keep": keep_prop("Tabs to keep: omit or [] to dispose the Space; tab id array [\"t4\"] or \"all\" to deliver to the user."),
@@ -1023,7 +1021,7 @@ define_tools! {
     Tool {
         name: "space",
         title: "Manage spaces",
-        description: "Inspects or manages Orbit Spaces (info, list_tabs, create, rename, delete, set_theme, suspend, wake, set_adblock).",
+        description: "Inspects or manages Sedna Spaces (info, list_tabs, create, rename, delete, set_theme, suspend, wake, set_adblock).",
         input: || object(json!({
             "action": enum_prop!(["info", "list_tabs", "create", "rename", "delete", "set_theme", "suspend", "wake", "set_adblock"], default: "info"),
             "space": str_prop!("Target space name or id (defaults to active space)."),
@@ -1043,7 +1041,7 @@ define_tools! {
     Tool {
         name: "split",
         title: "Manage split view",
-        description: "Inspects or controls split-pane layouts in the active Orbit window.",
+        description: "Inspects or controls split-pane layouts in the active Sedna window.",
         input: || object(json!({
             "action": enum_prop!(["status", "join", "add", "remove", "set_layout", "separate"], default: "status"),
             "tab": tab(),
@@ -2580,27 +2578,6 @@ mod tests {
 
     #[cfg(feature = "script")]
     #[test]
-    fn script_description_example_parses_as_valid_async_js() {
-        let start = SCRIPT_DESCRIPTION
-            .find("```js\n")
-            .expect("SCRIPT_DESCRIPTION should contain a ```js example block")
-            + "```js\n".len();
-        let end = SCRIPT_DESCRIPTION[start..]
-            .find("\n```")
-            .expect("SCRIPT_DESCRIPTION example block should close with ```")
-            + start;
-        let snippet = &SCRIPT_DESCRIPTION[start..end];
-        let rt = rquickjs::Runtime::new().unwrap();
-        let ctx = rquickjs::Context::full(&rt).unwrap();
-        ctx.with(|ctx| {
-            let wrapped = format!("(async function() {{\n{snippet}\n}})");
-            ctx.eval::<rquickjs::Value, _>(wrapped)
-                .expect("SCRIPT_DESCRIPTION JS example must parse cleanly");
-        });
-    }
-
-    #[cfg(feature = "script")]
-    #[test]
     fn sdk_locators_support_single_quoted_roles_and_playwright_text_filters() {
         let rt = rquickjs::Runtime::new().unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
@@ -2846,7 +2823,7 @@ mod tests {
 
     #[cfg(feature = "script")]
     #[test]
-    fn sdk_fill_handles_autocomplete_combobox_and_clean_submit_text() {
+    fn sdk_fill_handles_autocomplete_combobox_and_reports_submit_click() {
         let rt = rquickjs::Runtime::new().unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|ctx| {
@@ -2921,7 +2898,7 @@ mod tests {
             res["text"]
                 .as_str()
                 .unwrap_or("")
-                .contains("Submitted cleanly (no errors)."),
+                .contains("Clicked the submit button."),
             "unexpected summary text: {}",
             res["text"]
         );

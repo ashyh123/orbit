@@ -102,6 +102,9 @@ fn skill_and_install_skill_round_trip() {
     let payload = run_orbit_json(&["skill", "--json"], &env);
     assert_eq!(payload["name"], "sedna-browser");
     let content = payload["content"].as_str().expect("skill content string");
+    let revision = payload["prompt_revision"].as_str().unwrap();
+    assert_eq!(revision, orbit_agent::skill::prompt_revision());
+    assert!(content.contains(&format!("prompt_revision: \"{revision}\"")));
     for required in [
         "name: sedna-browser",
         "[sedna-browser:skill] end of guide",
@@ -110,7 +113,7 @@ fn skill_and_install_skill_round_trip() {
         "space_id",
         "tab_id",
         "agents_quiet",
-        "amber",
+        "Resume Agent",
     ] {
         assert!(content.contains(required), "SKILL.md missing {required:?}");
     }
@@ -419,6 +422,29 @@ fn doctor_and_status_against_mock_cli_socket() {
     assert_eq!(doc["ok"], true);
     assert_eq!(doc["orbit_running"], true);
     assert_eq!(doc["orbit_status"]["active_agents"], 1);
+
+    // A guide-only change can leave the app version unchanged.
+    let installed = run_orbit_json(&["install-skill", "--client", "codex", "--json"], &env);
+    let path = Path::new(installed[0]["path"].as_str().unwrap());
+    let check = || {
+        let doc = run_orbit_json(&["doctor", "--json"], &env);
+        doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "skill_revision")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(check()["status"], "ok");
+    let changed = fs::read_to_string(path)
+        .unwrap()
+        .replace("prompt_revision:", "old_revision:");
+    fs::write(path, &changed).unwrap();
+    let warning = check();
+    assert_eq!(warning["status"], "warn");
+    assert!(warning["detail"].as_str().unwrap().contains("codex"));
+    assert_eq!(fs::read_to_string(path).unwrap(), changed);
 
     let st = run_orbit_json(&["status", "--json"], &env);
     assert_eq!(st["orbit_status"]["windows"], 1);

@@ -11,7 +11,7 @@ declare const orbit: {
   switchSpace(space: string, reason: string): Promise<any>;
   takeOver(reason: string | Opts, space?: string | Opts): Promise<any>;
   handOff(reason: string, opts?: { non_blocking?: boolean }): Promise<any>;
-  waitForControl(timeoutMs?: number): Promise<any>;
+  waitForControl(timeoutMs?: number): Promise<{ resumed: boolean; text: string }>;
   release(opts?: string | { summary?: string; close?: boolean; keep?: "all" | (Page | string)[]; name?: string; present?: "notify" | "switch" | "silent" }): Promise<any>;
   help(topic?: string): string; // orbit.help("more"): mouse, upload, cookies, network, cdp, pdf, webmcp, fs, space/split/pins/history/extensions/downloads/task/skill
 };
@@ -25,7 +25,7 @@ declare class Page { // methods return Promise
   hover(t: Target, opts?: Opts);
   type(t: Target, text: string, opts?: { mode?: Mode } & Opts);
   fill(t: Target, text: string, opts?: { mode?: Mode } & Opts); // Target or label; clears first
-  // Whole form: keys are labels/Target, radio=option, checkbox=bool. Returns { filled, not_filled?, errors?, status?, text }.
+  // Form keys are labels/Target, radio=option, checkbox=bool. Returns { ok, filled, submitted, not_filled?, errors?, status?, dialog?, text }.
   fill(fields: Record<string, string | boolean | string[]>, opts?: { submit?: string; dialog?: "accept" | "dismiss"; mode?: Mode; submitMode?: Mode } & Opts): Promise<any>; // handles inputs, selects, switches, comboboxes, autocomplete & hidden tabs/steps
   select(t: Target, values: string | string[], opts?: Opts);
   batch(steps: { tool: string; args?: Opts }[], opts?: { mode?: Mode } & Opts): Promise<any>;
@@ -41,8 +41,8 @@ declare class Page { // methods return Promise
   // signed-in fetch; reply { status, ok, url, body, text(), json() }
   fetch(url: string, opts?: Opts); fetchAll(requests: (string | { url: string; method?: string; body?: string })[], opts?: { concurrency?: number }): Promise<{ results: any[] }>; // raw strings; for multi-page HTML prefer p.eval + DOMParser or p.apis()
   apis(opts?: string | Opts): Promise<any>; // endpoints the page called
-  dialog(accept?: boolean, promptText?: string); // answer an open alert/confirm/prompt
-  on(event: "dialog", fn: (d: any) => any): Page; once(event: "dialog", fn: (d: any) => any): Page; // arm before click: d.accept(text?) / d.dismiss()
+  dialog(accept?: boolean, promptText?: string); // pass true or false after checking the message
+  on(event: "dialog", fn: (d: any) => any): Page; once(event: "dialog", fn: (d: any) => any): Page; // inspect d.message() before deciding
   screenshot(opts?: Opts);
 }
 declare function findRef(snapshot: string, query: string | RegExp): Ref | null;

@@ -697,6 +697,9 @@ def check_tools_and_core(ctx: VerifyContext) -> None:
             raise CheckFailed(f"MCP --slim tools/list payload too large: {slim_bytes}B")
         if "3" not in require_ok(slim_mcp.call_tool("script", {"code": "1 + 2"})[0], "slim script"):
             raise CheckFailed("Unexpected slim script output")
+        guide = require_ok(slim_mcp.call_tool("script", {"code": "return orbit.help('guide')"})[0], "embedded guide")
+        if "prompt_revision" not in guide or "[sedna-browser:skill] end of guide" not in guide:
+            raise CheckFailed("The MCP script runtime did not provide the complete versioned Sedna guide")
 
     # Core browser interaction on /basic
     tab = ensure_tab(ctx.mcp, ctx.srv.url("/basic"))
@@ -1385,7 +1388,9 @@ def check_quiet_space_handoff(ctx: VerifyContext) -> None:
         if len(ho_ids) != 1:
             raise CheckFailed(f"Expected 1 handoff space, got {ho_ids!r}")
         ho_id = ho_ids[0]
-        require_ok(mcp_h.call_tool("hand_off", {"reason": "Complete 2FA"})[0], "hand_off")
+        handoff = require_ok(mcp_h.call_tool("hand_off", {"reason": "Complete 2FA"})[0], "hand_off")
+        if "Resume Agent" not in handoff:
+            raise CheckFailed(f"Handoff omitted the control for resuming the agent: {handoff!r}")
         if (cli.call("dev_verify_state", {}).get("normal_windows") or [{}])[0].get("active_space_id") != user_space_id:
             raise CheckFailed("Quiet hand_off switched user active_space_id")
 
@@ -3146,6 +3151,8 @@ try {{
     dlg = left.get("dialog") or {}
     if dlg.get("answered") is not False or dlg.get("message") != "Save these settings?" or "p.dialog(true)" not in left.get("text", ""):
         raise CheckFailed(f"open confirm not reported: {left!r}")
+    if "Submitted cleanly" in left["text"] or 'dialog: "accept"' in left["text"]:
+        raise CheckFailed(f"pending confirmation reported success or encouraged automatic acceptance: {left!r}")
     if 'Saved 2 {"alerts":false,"theme":"sepia","city":"Lisbon"}' not in after:
         raise CheckFailed(f"read after accepting the confirm missed the save: {after[-300:]!r}")
 

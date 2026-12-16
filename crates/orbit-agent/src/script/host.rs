@@ -182,7 +182,8 @@ fn handle_skill_inner(op: &str, args_json: &str) -> Result<Value, String> {
 }
 
 const HELP_TOPICS_INDEX: &str = "\
-Orbit Script SDK Topics:
+Sedna Script SDK Topics:
+  guide     This build's browser workflow, examples and handoff instructions
   all       Full TypeScript SDK declaration (default)
   more      The less common API the `script` tool description leaves out
   orbit     Top-level orbit.* namespace
@@ -198,12 +199,13 @@ Orbit Script SDK Topics:
   globals   findRef, findRefs, sleep, fs, env, cwd, console, URL, OrbitError
 Pass any topic or substring to orbit.help(topic).";
 
-/// Returns in-process SDK reference text for `orbit.help(topic?)` from [`super::SDK_DTS`].
+/// Returns the embedded guide or SDK reference for `orbit.help(topic?)`.
 pub fn handle_help(topic: &str) -> String {
     let trimmed = topic.trim();
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
         "" | "all" | "full" | "sdk" => super::SDK_DTS.to_string(),
+        "guide" => crate::skill::skill_markdown(),
         "topics" | "index" | "list" => HELP_TOPICS_INDEX.to_string(),
         "more" | "rest" | "extra" => super::SDK_DTS_MORE.to_string(),
         "orbit" => extract_dts_block("declare const orbit: {", "};"),
@@ -519,6 +521,8 @@ mod tests {
         assert_eq!(handle_help("sdk"), full);
 
         let topics = handle_help("topics");
+        assert!(topics.contains("guide"));
+        assert_eq!(handle_help("guide"), crate::skill::skill_markdown());
         assert!(topics.contains("orbit"));
         assert!(topics.contains("page"));
         assert_eq!(handle_help("index"), topics);
@@ -547,6 +551,6 @@ mod tests {
 
         let miss = handle_help("definitely_not_in_sdk_xyz");
         assert!(miss.contains("No SDK declarations matching"));
-        assert!(miss.contains("Orbit Script SDK Topics:"));
+        assert!(miss.contains("Sedna Script SDK Topics:"));
     }
 }

@@ -1013,10 +1013,8 @@
     return { type, message, answered: false };
   }
 
-  function _fillSubmitStatusLine(submitOk, submit, allErrors, notFilled, preBatchFailed, comboboxFailed) {
-    if (submitOk) {
-      return (!allErrors.length && !notFilled.length) ? "Submitted cleanly (no errors)." : "Submitted.";
-    }
+  function _fillSubmitStatusLine(submitOk, submit, notFilled, preBatchFailed, comboboxFailed) {
+    if (submitOk) return "Clicked the submit button.";
     if (submit) return "Submit failed.";
     if (notFilled.length && !preBatchFailed && !comboboxFailed) {
       return "Did not submit, because of the fields above.";
@@ -1338,12 +1336,12 @@
       const lines = [`Filled ${filled.length ? filled.join(", ") : "nothing"}.`];
       for (const miss of notFilled) lines.push(`Not filled: ${miss.field} (${miss.why}).`);
       if (submitTarget !== undefined && submitTarget !== null) {
-        lines.push(_fillSubmitStatusLine(submitOk, submit, allErrors, notFilled, preBatchFailed, comboboxFailed));
+        lines.push(_fillSubmitStatusLine(submitOk, submit, notFilled, preBatchFailed, comboboxFailed));
       }
       if (dialog) {
         lines.push(dialog.answered
           ? `The ${dialog.type} dialog ("${dialog.message}") was ${dialog.accepted ? "accepted" : "dismissed"}.`
-          : `A ${dialog.type} dialog is open: "${dialog.message}". Answer it with await p.dialog(true) or p.dialog(false); the result shows after that. Next time pass { dialog: "accept" } to fill.`);
+          : `Open ${dialog.type} dialog: "${dialog.message}". Check the message and the user's request before accepting with await p.dialog(true) or dismissing with await p.dialog(false).`);
       }
       for (const err of res.errors || []) lines.push(`Page error: ${err}`);
       for (const msg of res.status || []) lines.push(`Page status: ${msg}`);

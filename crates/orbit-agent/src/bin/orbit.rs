@@ -379,7 +379,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve MCP on stdin and stdout (7 Script-First tools; --full for all, --micro for `script` alone)
+    /// Serve MCP over stdio (Slim exposes script, hand_off and wait_for_control)
     Mcp {
         /// The default; kept so configurations written as `mcp --slim` still work
         #[arg(long, hide = true, conflicts_with_all = ["micro", "full"])]
@@ -1223,6 +1223,7 @@ fn run_skill_cli(args: SkillCliArgs) -> ExitCode {
                 print_json_pretty(&json!({
                     "name": skill::SKILL_DIR_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
+                    "prompt_revision": skill::prompt_revision(),
                     "content": md,
                 }));
             } else {

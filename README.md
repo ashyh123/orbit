@@ -164,20 +164,25 @@ sedna doctor           # check that everything is connected
 ```
 
 If Sedna isn't running, the first agent call starts it in the background.
-Try the [example that reads a page](docs/agents.md#trying-it-in-a-dev-build)
-with the CLI from your bundle. For a form workflow, adapt the URL, selectors
-and API paths below to your site.
+Use the same `sedna` executable for MCP and `install-skill`. After an update,
+`sedna doctor` flags installed guides that differ from this build. Review local
+edits before reinstalling the Skill and reconnecting MCP. In any MCP mode,
+run `return orbit.help("guide")` in `script` to read the connected server's guide.
+
+Try a [page lookup](docs/agents.md#trying-it-in-a-dev-build) or adapt this
+example to a form where the user wants to save a draft. Keep the session open
+while inspecting the site's response.
 
 ```js
-// sedna run workflow.js
-const p = await orbit.open("https://example.com/login");
-await p.fill({ "css:#email": "ada@example.com" }, { submit: "css:#submit" });
-const ready = await p.waitForSelector(".dashboard", { state: "visible" });
-if (!ready.happened) throw new Error("Dashboard did not appear");
-const pages = await p.fetchAll([{ url: "/api/items?page=1" }, { url: "/api/items?page=2" }]);
-await orbit.release({ summary: "Exported items", keep: [p.id], present: "notify" });
-return pages.results;
+// sedna run --session draft workflow.js
+const p = await orbit.open("https://example.com/drafts/new");
+return await p.fill({ Email: "ada@example.com" }, { submit: "Save draft" });
 ```
+
+Check `errors`, `not_filled` and any `dialog` before acting again. Look for a
+fresh saved status or the draft in the site's list. Once confirmed, the same
+session can deliver the page with
+`await orbit.release({ keep: [p], name: "Draft", present: "notify" })`.
 
 <details>
 <summary><b>Command reference</b></summary>
@@ -193,7 +198,7 @@ sedna setup-mcp [--client <name>] [--slim | --micro | --full] [--dry-run] [--jso
 sedna skill [--json]                       # print the built-in SKILL.md
 sedna install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>]
 sedna record <name>                        # record a GUI workflow into a local skill
-sedna doctor [--json]                      # check CLI, sockets, sessions and MCP setup
+sedna doctor [--json]                      # check CLI, sockets, sessions, MCP and installed guides
 sedna status [--json]                      # live Sedna and agent status
 sedna audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--json]
 sedna import list [--data-path <dir>]      # detected browsers and profiles
