@@ -66,6 +66,7 @@ pub(super) fn browser_field(
 
 impl BrowserWindow {
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_context_menus();
         if self.active_webview().is_none() {
             return;
         }

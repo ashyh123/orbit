@@ -86,6 +86,7 @@ impl BrowserWindow {
         };
         // The old page goes with this: its view is taken out of the window.
         tab.webview = Some(page.clone());
+        tab.favicon_version = 0;
         tab.crashed = None;
         if showing && self.command_bar.is_none() {
             window.focus(&gpui::Focusable::focus_handle(page.read(cx), cx), cx);

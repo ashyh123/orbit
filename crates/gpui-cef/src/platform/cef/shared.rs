@@ -251,6 +251,10 @@ pub(crate) struct Shared {
     /// Bumped per favicon download, so a slow download for the previous page
     /// cannot replace the icon of the current one.
     favicon_request: Cell<u64>,
+    /// Monotonically incremented whenever `favicon` is explicitly updated or
+    /// cleared on cross-origin navigation, so callers can tell "no update yet"
+    /// apart from "cleared to None".
+    favicon_version: Cell<u64>,
     /// The page's background color as 0xRRGGBB, sampled from the edge of the
     /// latest frame. Fills the gap while a resize is catching up.
     backdrop: Cell<u32>,
@@ -354,6 +358,7 @@ impl Shared {
             (can_go_forward, can_go_forward, bool),
             (cursor, cursor, CursorStyle),
             (closing, is_closing, bool),
+            (favicon_version, favicon_version, u64),
     );
     shared_accessors!(
         cell_get_set:
@@ -1460,10 +1465,22 @@ impl Shared {
             return;
         }
         *self.favicon.borrow_mut() = icon;
+        self.favicon_version.set(self.favicon_version.get() + 1);
         self.dirty.set(true);
+        self.note_activity();
     }
 
     pub(crate) fn set_url(&self, url: String) {
+        let prev = self.url.borrow().clone();
+        if !prev.is_empty() {
+            let prev_origin = favicon_origin_key(&prev);
+            let next_origin = favicon_origin_key(&url);
+            if prev_origin != next_origin || (next_origin.is_none() && prev != url) {
+                self.next_favicon_request();
+                *self.favicon.borrow_mut() = None;
+                self.favicon_version.set(self.favicon_version.get() + 1);
+            }
+        }
         *self.url.borrow_mut() = url;
         self.dirty.set(true);
         self.note_activity();
@@ -1571,6 +1588,55 @@ impl Shared {
         self.note_activity();
         super::pump::schedule(0.);
     }
+}
+
+/// Extracts `(scheme, host, port)` for `http`/`https` URLs so cross-origin
+/// navigation can invalidate stale favicons while same-origin navigation keeps
+/// the current icon.
+pub(crate) fn favicon_origin_key(url: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let end = inner.find(']')?;
+        let host = format!("[{}]", inner[..end].to_ascii_lowercase());
+        let after = &inner[end + 1..];
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() {
+                default_port
+            } else {
+                port_str.parse::<u16>().ok()?
+            }
+        };
+        (host, port)
+    } else if let Some((host, port_str)) = authority.split_once(':') {
+        let port = if port_str.is_empty() {
+            default_port
+        } else {
+            port_str.parse::<u16>().ok()?
+        };
+        (host.to_ascii_lowercase(), port)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
 }
 
 /// Sends `Page.setWebLifecycleState` to Chromium and returns whether CEF
@@ -1742,6 +1808,58 @@ mod tests {
         assert_eq!(shared.title(), "Example");
         assert_eq!(shared.url(), "https://example.com/next");
         assert!(shared.take_dirty());
+    }
+
+    #[test]
+    fn favicon_origin_key_normalizes_http_https_and_ipv6() {
+        assert_eq!(
+            favicon_origin_key("HTTPS://Example.COM/path?a=1#frag"),
+            Some(("https".into(), "example.com".into(), 443))
+        );
+        assert_eq!(
+            favicon_origin_key("http://example.com:8080/"),
+            Some(("http".into(), "example.com".into(), 8080))
+        );
+        assert_eq!(
+            favicon_origin_key("https://[2001:DB8::1]:8443/app"),
+            Some(("https".into(), "[2001:db8::1]".into(), 8443))
+        );
+        assert_eq!(
+            favicon_origin_key("https://[::1]/"),
+            Some(("https".into(), "[::1]".into(), 443))
+        );
+        assert_eq!(favicon_origin_key("about:blank"), None);
+        assert_eq!(favicon_origin_key("file:///tmp/a.html"), None);
+    }
+
+    #[test]
+    fn cross_origin_set_url_clears_favicon_and_invalidates_stale_ticket() {
+        let shared = Shared::new("https://google.com/search?q=test".into());
+        let old_ticket = shared.next_favicon_request();
+        shared.set_favicon(old_ticket, Some(cpu_frame(2, 2)));
+        assert!(shared.favicon().is_some());
+        assert_eq!(shared.favicon_version(), 1);
+
+        // Same-origin navigation preserves the icon and version.
+        shared.set_url("https://GOOGLE.com:443/images".into());
+        assert!(shared.favicon().is_some());
+        assert_eq!(shared.favicon_version(), 1);
+
+        // Cross-origin navigation clears the icon, bumps version, and invalidates old tickets.
+        shared.set_url("https://example.com/".into());
+        assert!(shared.favicon().is_none());
+        assert_eq!(shared.favicon_version(), 2);
+
+        // A late download from the previous page is ignored.
+        shared.set_favicon(old_ticket, Some(cpu_frame(2, 2)));
+        assert!(shared.favicon().is_none());
+        assert_eq!(shared.favicon_version(), 2);
+
+        // Explicit None from the new page still bumps version.
+        let new_ticket = shared.next_favicon_request();
+        shared.set_favicon(new_ticket, None);
+        assert!(shared.favicon().is_none());
+        assert_eq!(shared.favicon_version(), 3);
     }
 
     #[test]

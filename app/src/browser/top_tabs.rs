@@ -235,27 +235,46 @@ impl BrowserWindow {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event, _, cx| this.open_tab_menu(id, event, cx)),
+                cx.listener(move |this, event, window, cx| {
+                    this.open_tab_menu(id, event, window, cx)
+                }),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.activate(id, window, cx);
-            }));
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    if this.is_renaming_tab(id) {
+                        return;
+                    }
+                    if event.click_count() == 2 {
+                        this.start_tab_rename(id, window, cx);
+                    } else {
+                        this.activate(id, window, cx);
+                    }
+                }),
+            );
         (base, title, mark, active)
     }
 
     fn render_top_pinned_tab(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
+        let renaming = self.is_renaming_tab(tab.id);
         let (base, _, mark, _) = self.top_tab_shell(tab, "top-pin-tab", cx);
-        base.flex_shrink_0()
-            .justify_center()
-            .w(px(32.))
-            .child(mark)
-            .into_any_element()
+        let base = base.flex_shrink_0().w(px(top_pinned_tab_width(renaming)));
+        if renaming {
+            base.px(px(8.))
+                .gap(px(6.))
+                .overflow_hidden()
+                .text_xs()
+                .child(mark)
+                .child(self.render_single_tab_label(tab, cx))
+                .into_any_element()
+        } else {
+            base.justify_center().child(mark).into_any_element()
+        }
     }
 
     fn render_top_regular_tab(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
         let id = tab.id;
-        let (base, title, mark, active) = self.top_tab_shell(tab, "top-tab", cx);
+        let (base, _, mark, active) = self.top_tab_shell(tab, "top-tab", cx);
         let audio_btn = self.render_audio_button(tab, cx);
         let close_group = SharedString::from(format!("top-tab-group-{id}"));
         let close_btn = div()
@@ -302,10 +321,18 @@ impl BrowserWindow {
                 }),
             )
             .child(mark)
-            .child(div().flex_1().min_w_0().truncate().child(title))
+            .child(self.render_single_tab_label(tab, cx))
             .children(audio_btn)
             .child(close_btn)
             .into_any_element()
+    }
+}
+
+fn top_pinned_tab_width(renaming: bool) -> f32 {
+    if renaming {
+        140.
+    } else {
+        32.
     }
 }
 
@@ -320,5 +347,11 @@ mod tests {
             top_tabs_extra_y(true),
             TOP_TAB_STRIP_HEIGHT + TOP_TAB_ISLAND_GAP
         );
+    }
+
+    #[test]
+    fn top_pinned_tab_widens_while_renaming() {
+        assert_eq!(top_pinned_tab_width(false), 32.);
+        assert!(top_pinned_tab_width(true) > top_pinned_tab_width(false));
     }
 }

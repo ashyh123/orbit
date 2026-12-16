@@ -73,6 +73,7 @@
 | [BUG-063](#bug-063) | 已修复 | [P1] 多行单选列表选第一项后休眠，唤醒时选择丢失 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-14 |
 | [BUG-064](#bug-064) | 已修复 | [P1] 富文本编辑器失焦后，内存警告可让标签休眠并丢失草稿 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js` | 2026-12-14 |
 | [BUG-065](#bug-065) | 已修复 | [P2] 未操作的滑块和颜色选择器会阻止标签在内存警告时休眠 | `crates/orbit-browser-core/src/idle.rs`、`app/src/browser/idle.rs` | 2026-12-14 |
+| [BUG-066](#bug-066) | 已修复 | [P2] 同标签跨站跳转到无 favicon 站点时残留上一站图标，未恢复默认地球图标 | `crates/gpui-cef/src/platform/cef/{shared,mod}.rs`、`app/src/browser.rs`、`app/src/browser/{tabs,engines,profiles,agent,links}.rs` | 2026-12-15 |
 | [BUG-067](#bug-067) | 已修复 | [P1] 取消整次退出后，已同意离开的标签再次编辑，下一次关闭会直接丢失草稿 | `app/src/browser/{page_requests,page_events}.rs`、`crates/gpui-cef/src/platform/cef/{handlers,mod,shared}.rs` | 2026-12-15 |
 | [BUG-068](#bug-068) | 已修复 | [P1] 文本框每次输入都同步默认值时，休眠会丢失尚未保存的文字 | `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js` | 2026-12-15 |
 | [BUG-069](#bug-069) | 已修复 | [P1] 选择后被网页临时禁用的列表会在休眠后丢失选择 | `crates/orbit-browser-core/src/idle.rs`、`crates/orbit-helper/src/page_scripts/drafts.js` | 2026-12-15 |
@@ -80,6 +81,14 @@
 | [BUG-071](#bug-071) | 已修复 | [P2] 未编辑的日期时间和邮箱控件会阻止标签休眠 | `crates/orbit-browser-core/src/idle.rs` | 2026-12-15 |
 | [BUG-072](#bug-072) | 已修复 | [P1] 验证空跑、无可比指标或没有有效热切换时仍可能通过 | `scripts/agent_harness_pkg/`、`scripts/{smoke_test,perf_space}.py` | 2026-12-15 |
 | [BUG-073](#bug-073) | 已修复 | [P0] 页面查找框（FindBar）按 Enter 触发 TextInput 换行 panic 导致浏览器崩溃 | `app/src/text_input.rs`、`app/src/browser/{find_bar,folders,sidebar}.rs` | 2026-12-16 |
+| [BUG-074](#bug-074) | 已修复 | [P1] 侧边栏筛选后点“清除”会关闭筛选结果之外的标签 | `app/src/browser/{sidebar,tabs}.rs` | 2026-12-16 |
+| [BUG-075](#bug-075) | 已修复 | [P2] 后台新开或撤销清除后，分屏仍提示“请先打开另一个标签页” | `app/src/browser/split.rs` | 2026-12-16 |
+| [BUG-076](#bug-076) | 已修复 | [P2] 顶部标签栏或侧栏分屏组选择“重命名”后没有编辑框 | `app/src/browser/{rename,top_tabs,split}.rs` | 2026-12-16 |
+| [BUG-077](#bug-077) | 已修复 | [P3] 仅有两个分屏标签时“清除”仍可点，点击后没有反馈 | `app/src/browser/{sidebar,tabs}.rs` | 2026-12-16 |
+| [BUG-078](#bug-078) | 已修复 | [P2] 侧栏筛选只匹配分屏组的主标签，搜另一页时整组消失 | `app/src/browser/{sidebar,tabs}.rs` | 2026-12-16 |
+| [BUG-079](#bug-079) | 已修复 | [P2] ⌘⇧T 重新打开具名标签时丢失自定义名称和原位置 | `app/src/browser/{closed_tabs,tabs,spaces}.rs` | 2026-12-16 |
+| [BUG-080](#bug-080) | 已修复 | [P1] 中文菜单中两个“取消固定”分别保留和关闭标签 | `app/src/browser/menus.rs` | 2026-12-16 |
+| [BUG-081](#bug-081) | 已修复 | [P2] Esc 无法关闭标签右键菜单，切换标签后旧菜单仍在 | `app/src/browser/{menus,tabs,find_bar,spaces,space_preview,sidebar,top_tabs,split}.rs`、`app/src/browser.rs` | 2026-12-16 |
 | [BUG-082](#bug-082) | 已修复 | [P1] Rust 客户端用 within 断言时把可见子控件判为消失 | `crates/gpui-pilot/src/{client,protocol}.rs` | 2026-12-16 |
 | [BUG-083](#bug-083) | 已修复 | [P1] gpui-pilot MCP 重连会覆盖本轮已保存的步骤和报告 | `crates/gpui-pilot/src/client.rs` | 2026-12-16 |
 | [BUG-084](#bug-084) | 已修复 | [P2] gpui-pilot 等待超过指定超时时间后仍可成功 | `crates/gpui-pilot/src/client.rs` | 2026-12-16 |
@@ -920,6 +929,96 @@
 - **根因** `TextInput` 仅支持单行渲染，调用 GPUI `shape_line` 时若包含 `\n` 或 `\r` 会直接 panic；此前仅 `paste()` 过滤了换行，`set_text`、`replace_text_in_range`、`replace_and_mark_text_in_range` 与 `prepaint` 均未防御，且 `find_bar`、`folders`、`sidebar` 的 `on_key_down` 未在提交/取消键上调用 `cx.stop_propagation()`，导致模拟 IME 或回车输入（`key_char: Some("\n")`）穿透写入 `TextInput`。
 - **修复** 在 `TextInput` 新增 `strip_line_breaks` 统一剥离 `set_text`、`replace_text_in_range`（空选区且非组合态下收到纯换行直接早退）、`replace_and_mark_text_in_range` 和 `TextElement::prepaint` 中的 `\n`/`\r` 并夹紧偏移范围（保留 `paste()` 用空格连接多行文本的行为）；同时在 `on_find_key`、`on_folder_edit_key` 和 `render_sidebar_filter_bar` 的提交/取消分支补充 `cx.stop_propagation()`。
 - **验证** `cargo test -p orbit-browser --lib text_input` 与 `cargo test -p orbit-browser --lib find_bar` 均通过（新增 `strip_line_breaks_removes_cr_and_lf_without_allocating_clean_text`）。
+
+---
+
+<a id="bug-066"></a>
+## BUG-066　同标签跨站跳转到无 favicon 站点时残留上一站图标，未恢复默认地球图标
+
+- **状态** `已修复` · P2 · 2026-12-15 · `crates/gpui-cef/src/platform/cef/{shared,mod}.rs`、`app/src/browser.rs`、`app/src/browser/{tabs,engines,profiles,agent,links}.rs`
+- **根因** `BrowserWindow::watch_webview` 仅在 `webview.favicon()` 为 `Some` 时写入 `tab.favicon`，忽略 `None`；同时 `Shared::set_url` 跨源跳转未清空旧图、未作废旧下载票据，`set_favicon` 也缺少 `note_activity()`。
+- **修复** 在 `Shared` 新增 `favicon_version` 与 `favicon_origin_key`（支持 `http`/`https` 与 IPv6），跨源 `set_url` 时递增 `favicon_request`、清空 `favicon` 并递增 `favicon_version`；`set_favicon` 同步递增 `favicon_version` 与 `note_activity()`。`Tab` 记录 `favicon_version`（解绑或挂新 `Webview` 时归零），`watch_webview` 通过 `sync_tab_favicon` 仅在版本推进时更新或清空并延迟释放旧图。
+- **验证** 新增 `favicon_origin_key_normalizes_http_https_and_ipv6`、`cross_origin_set_url_clears_favicon_and_invalidates_stale_ticket`、`sync_tab_favicon_preserves_cached_icon_at_version_zero` 与 `sync_tab_favicon_updates_and_clears_when_version_advances`。
+
+---
+
+<a id="bug-074"></a>
+## BUG-074　侧边栏筛选后点“清除”会关闭筛选结果之外的标签
+
+- **状态** `已修复` · P1 · 2026-12-16 · `app/src/browser/{sidebar,tabs}.rs`
+- **根因** `clear_unpinned` 从整个空间收集未固定且未显示的标签，未结合当前侧边栏筛选词过滤。
+- **修复** 抽出 `tab_matches_query` 与 `clearable_today_tab_ids`，仅收集未固定、未显示且自身匹配当前筛选词的标签（不因分屏伙伴命中而误删）。
+- **验证** 新增 `tab_matches_query_is_case_insensitive_and_trimmed` 与 `clearable_tab_ids_excludes_shown_pinned_and_unmatched_tabs`。
+
+---
+
+<a id="bug-075"></a>
+## BUG-075　后台新开或撤销清除后，分屏仍提示“请先打开另一个标签页”
+
+- **状态** `已修复` · P2 · 2026-12-16 · `app/src/browser/split.rs`
+- **根因** `toggle_split` 只在 `recent` 中查找候选标签，后台新开或撤销恢复后尚未激活过的标签不在 `recent` 中。
+- **修复** 抽出 `pick_split_partner`，优先匹配 `recent`，无候选时回退到当前空间内其他可分屏标签（按 `last_used` 与标签顺序取最新可用项）。
+- **验证** 新增 `pick_split_partner_falls_back_to_space_tabs_when_recent_has_none`。
+
+---
+
+<a id="bug-076"></a>
+## BUG-076　顶部标签栏或侧栏分屏组选择“重命名”后没有编辑框
+
+- **状态** `已修复` · P2 · 2026-12-16 · `app/src/browser/{rename,top_tabs,split}.rs`
+- **根因** `top_tabs.rs` 与 `split.rs::render_split_half` 直接渲染静态标题文本，未复用 `rename.rs` 的编辑态渲染；顶部固定标签也缺少编辑态展宽与双击重命名入口。
+- **修复** 在 `rename.rs` 抽出 `render_editable_label` 与 `render_single_tab_label` 并阻止 `#tab-name` 左键/点击冒泡；在 `top_tabs.rs`（含固定标签展宽）与 `split.rs::render_split_half` 接入 `render_single_tab_label` 和双击重命名。
+- **验证** 新增 `top_pinned_tab_widens_while_renaming` 及既有 `rename::tests`。
+
+---
+
+<a id="bug-077"></a>
+## BUG-077　仅有两个分屏标签时“清除”仍可点，点击后没有反馈
+
+- **状态** `已修复` · P3 · 2026-12-16 · `app/src/browser/{sidebar,tabs}.rs`
+- **根因** `render_space_tabs` 以 `today.iter().any(|tab| Some(tab.id) != self.active)` 判断 `can_clear`，把同屏显示的分屏伙伴算作可清除对象。
+- **修复** `render_today_divider(can_clear, cx)` 改用 `!self.clearable_today_tab_ids(cx).is_empty()`，与 `clear_unpinned` 保持完全一致。
+- **验证** 见 `clearable_tab_ids_excludes_shown_pinned_and_unmatched_tabs`。
+
+---
+
+<a id="bug-078"></a>
+## BUG-078　侧栏筛选只匹配分屏组的主标签，搜另一页时整组消失
+
+- **状态** `已修复` · P2 · 2026-12-16 · `app/src/browser/{sidebar,tabs}.rs`
+- **根因** `render_space_tabs` 仅用主标签的名称和网址匹配筛选词，分屏伙伴标签没有独立行而被整体过滤。
+- **修复** 固定与 Today 列表均按“自身或 `row_partner` 任一命中”决定分屏行是否显示。
+- **验证** 见 `tab_matches_query_is_case_insensitive_and_trimmed`。
+
+---
+
+<a id="bug-079"></a>
+## BUG-079　⌘⇧T 重新打开具名标签时丢失自定义名称和原位置
+
+- **状态** `已修复` · P2 · 2026-12-16 · `app/src/browser/{closed_tabs,tabs,spaces}.rs`
+- **根因** `reopen_closed` 丢弃了 `ClosedTab` 载荷，仅用 `entry.url` 末尾新建标签；`push_closed` 也传入 `tab.title` 而非 `tab.label`。
+- **修复** 抽出 `restore_closed_tab` 共用于 `undo_close` 与 `reopen_closed`，当前空间仍有完整记录时原位恢复自定义名称、图标、固定状态、文件夹与索引；`push_closed` 改用 `tab.label(cx)`。
+- **验证** 新增 `reopen_returns_full_closed_tab_for_matching_space_and_consumes_undo`。
+
+---
+
+<a id="bug-080"></a>
+## BUG-080　中文菜单中两个“取消固定”分别保留和关闭标签
+
+- **状态** `已修复` · P1 · 2026-12-16 · `app/src/browser/menus.rs`
+- **根因** `tab-menu-pin` 与 `tab-menu-remove` 在固定标签页上使用了相同的中文文案“取消固定”。
+- **修复** 抽出 `pinned_remove_label` 与 `pin_toggle_label`，移除项在中文下改为“取消固定并关闭标签页”（英文保持 `Remove Pin`），与 `Unpin` / “取消固定”明确区分。
+- **验证** 新增 `pinned_tab_pin_and_remove_labels_differ_in_zh_and_en`。
+
+---
+
+<a id="bug-081"></a>
+## BUG-081　Esc 无法关闭标签右键菜单，切换标签后旧菜单仍在
+
+- **状态** `已修复` · P2 · 2026-12-16 · `app/src/browser/{menus,tabs,find_bar,spaces,space_preview,sidebar,top_tabs,split}.rs`、`app/src/browser.rs`
+- **根因** `#tab-menu` 未获取焦点也未处理 `escape`；窗口级按键与切换标签、打开地址栏/查找栏/空间概览或切空间时未清理上下文菜单。
+- **修复** 新增 `tab_menu_focus` 与 `dismiss_context_menus()`，`open_tab_menu` 聚焦菜单并在 `#tab-menu` 及非概览根视图兜底处理 `escape`（关闭菜单并恢复网页焦点）；在切标签、开命令栏/查找栏、切空间、开概览及关/移标签时调用 `dismiss_context_menus()`。
+- **验证** `just fmt-check && just clippy && just test` 全量通过。
 
 ---
 

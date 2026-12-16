@@ -602,6 +602,7 @@ impl BrowserWindow {
         Self::ask_audio_again(&webview, cx);
         if let Some(tab) = self.tab_mut(id) {
             tab.webview = Some(webview);
+            tab.favicon_version = 0;
             tab.profile = profile;
         }
         self.activate(id, window, cx);
@@ -912,6 +913,7 @@ impl BrowserWindow {
                 }
                 if let Some(tab) = self.tab_mut(id) {
                     tab.webview = Some(webview);
+                    tab.favicon_version = 0;
                 }
                 if let Some(idx) = controlled_idx {
                     if !background {

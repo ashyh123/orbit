@@ -1353,6 +1353,12 @@ impl Webview {
         self.shared.favicon()
     }
 
+    /// Monotonically incremented whenever the page's icon is updated or
+    /// cleared on cross-origin navigation.
+    pub fn favicon_version(&self) -> u64 {
+        self.shared.favicon_version()
+    }
+
     /// The current URL.
     pub fn url(&self) -> String {
         self.shared.url()
