@@ -11,7 +11,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use serde::{Deserialize, Serialize};
@@ -111,33 +110,25 @@ fn ensure_skills_dir() -> Result<PathBuf, String> {
     let dir = skills_dir()?;
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create skills directory {}: {e}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-            format!(
-                "Failed to set permissions on skills directory {}: {e}",
-                dir.display()
-            )
-        })?;
-    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        format!(
+            "Failed to set permissions on skills directory {}: {e}",
+            dir.display()
+        )
+    })?;
     Ok(dir)
 }
 
 fn write_private_file(path: &Path, content: &[u8]) -> Result<(), String> {
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
+    opts.write(true).create(true).truncate(true).mode(0o600);
     let mut file = opts
         .open(path)
         .map_err(|e| format!("Failed to open {} for writing: {e}", path.display()))?;
     file.write_all(content)
         .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("Failed to set permissions on {}: {e}", path.display()))?;
-    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("Failed to set permissions on {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -370,7 +361,6 @@ mod tests {
             assert_eq!(saved.description, "Fetch HN top stories");
             assert_eq!(saved.domains, vec!["news.ycombinator.com"]);
 
-            #[cfg(unix)]
             {
                 let dir_mode = fs::metadata(_dir).unwrap().permissions().mode() & 0o777;
                 assert_eq!(dir_mode, 0o700);

@@ -100,7 +100,6 @@ impl DatabaseCopy {
         let dir = folder.join(format!(".import-history-{}-{number}", std::process::id()));
         fs::create_dir_all(&dir)?;
         let copy = Self { dir, name };
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&copy.dir, fs::Permissions::from_mode(0o700))?;
@@ -811,7 +810,6 @@ mod tests {
         fs::write(&db, b"sqlite-placeholder").unwrap();
         let copy = DatabaseCopy::of(&db, &scratch.0).unwrap();
         assert!(copy.path().is_file());
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&copy.dir).unwrap().permissions().mode() & 0o777;

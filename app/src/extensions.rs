@@ -497,7 +497,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn secondary_keystrokes_match_cmd_on_macos() {
         for (chrome, mac) in [

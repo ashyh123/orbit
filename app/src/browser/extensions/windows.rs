@@ -102,7 +102,6 @@ pub(super) fn parse_window_update(info: &Value, current: Bounds<Pixels>) -> Wind
     }
 }
 
-#[cfg(target_os = "macos")]
 fn ns_window_ptr(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
     use objc2::msg_send;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -115,7 +114,6 @@ fn ns_window_ptr(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
     (!ns_window.is_null()).then_some(ns_window)
 }
 
-#[cfg(target_os = "macos")]
 fn deminiaturize_window(window: &Window) {
     use objc2::{msg_send, runtime::AnyObject};
     let Some(ns_window) = ns_window_ptr(window) else {
@@ -129,10 +127,6 @@ fn deminiaturize_window(window: &Window) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn deminiaturize_window(_window: &Window) {}
-
-#[cfg(target_os = "macos")]
 fn move_window_to(window: &Window, origin: gpui::Point<Pixels>, cx: &App) {
     use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
     use objc2_foundation::{NSPoint, NSRect};
@@ -167,9 +161,6 @@ fn move_window_to(window: &Window, origin: gpui::Point<Pixels>, cx: &App) {
         })
         .detach();
 }
-
-#[cfg(not(target_os = "macos"))]
-fn move_window_to(_window: &Window, _origin: gpui::Point<Pixels>, _cx: &App) {}
 
 fn apply_window_update(window: &mut Window, info: &Value, allow_focus: bool, cx: &App) {
     let spec = parse_window_update(info, window.bounds());

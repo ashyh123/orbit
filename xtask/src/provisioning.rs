@@ -178,7 +178,6 @@ impl Profile {
 }
 
 /// The profile's plist, which is wrapped in a CMS signature.
-#[cfg(target_os = "macos")]
 fn decode(path: &Path) -> anyhow::Result<Vec<u8>> {
     cmd::capture(
         std::process::Command::new("security")
@@ -187,11 +186,6 @@ fn decode(path: &Path) -> anyhow::Result<Vec<u8>> {
     )
     .map(String::into_bytes)
     .with_context(|| format!("could not decode {}", path.display()))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn decode(_: &Path) -> anyhow::Result<Vec<u8>> {
-    bail!("decoding a provisioning profile needs macOS's security tool")
 }
 
 /// The profile from the environment, checked, or `None` when none is set.

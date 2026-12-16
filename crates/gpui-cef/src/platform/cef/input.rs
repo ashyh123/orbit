@@ -401,68 +401,23 @@ const HARD_RESERVED: &[&str] = &[
     "secondary-}",
     "secondary-shift-[",
     "secondary-shift-]",
-    #[cfg(target_os = "macos")]
     "cmd-alt-left",
-    #[cfg(target_os = "macos")]
     "cmd-alt-right",
-    #[cfg(target_os = "macos")]
     "cmd-alt-up",
-    #[cfg(target_os = "macos")]
     "cmd-alt-down",
-    #[cfg(target_os = "macos")]
     "cmd-h",
-    #[cfg(target_os = "macos")]
     "cmd-alt-h",
-    #[cfg(target_os = "macos")]
     "cmd-m",
-    #[cfg(target_os = "macos")]
     "ctrl-cmd-f",
-    #[cfg(target_os = "macos")]
     "ctrl-1",
-    #[cfg(target_os = "macos")]
     "ctrl-2",
-    #[cfg(target_os = "macos")]
     "ctrl-3",
-    #[cfg(target_os = "macos")]
     "ctrl-4",
-    #[cfg(target_os = "macos")]
     "ctrl-5",
-    #[cfg(target_os = "macos")]
     "ctrl-6",
-    #[cfg(target_os = "macos")]
     "ctrl-7",
-    #[cfg(target_os = "macos")]
     "ctrl-8",
-    #[cfg(target_os = "macos")]
     "ctrl-9",
-    #[cfg(not(target_os = "macos"))]
-    "ctrl-pageup",
-    #[cfg(not(target_os = "macos"))]
-    "ctrl-pagedown",
-    #[cfg(not(target_os = "macos"))]
-    "ctrl-alt-left",
-    #[cfg(not(target_os = "macos"))]
-    "ctrl-alt-right",
-    #[cfg(not(target_os = "macos"))]
-    "f11",
-    #[cfg(not(target_os = "macos"))]
-    "alt-1",
-    #[cfg(not(target_os = "macos"))]
-    "alt-2",
-    #[cfg(not(target_os = "macos"))]
-    "alt-3",
-    #[cfg(not(target_os = "macos"))]
-    "alt-4",
-    #[cfg(not(target_os = "macos"))]
-    "alt-5",
-    #[cfg(not(target_os = "macos"))]
-    "alt-6",
-    #[cfg(not(target_os = "macos"))]
-    "alt-7",
-    #[cfg(not(target_os = "macos"))]
-    "alt-8",
-    #[cfg(not(target_os = "macos"))]
-    "alt-9",
 ];
 
 fn same_keys(a: &gpui::Keystroke, b: &gpui::Keystroke) -> bool {
@@ -516,7 +471,6 @@ pub(crate) fn route_shortcut(
 /// The ways gpui bindings may spell a keystroke: as it is, and, for Shift
 /// with a key that has a shifted symbol, as that symbol (`cmd-shift-[` and
 /// `cmd-{`), as [`shortcut_candidates`] does for a CEF key event.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn spellings(keystroke: &gpui::Keystroke) -> Vec<gpui::Keystroke> {
     const SHIFTED: [(&str, &str); 4] = [("=", "+"), ("-", "_"), ("[", "{"), ("]", "}")];
     let mut spellings = vec![keystroke.clone()];

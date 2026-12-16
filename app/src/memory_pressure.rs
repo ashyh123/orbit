@@ -1,5 +1,3 @@
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
-
 //! macOS system memory pressure listener (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
 //!
 //! Listens to GCD memory-pressure events on a background queue, rate-limits
@@ -72,7 +70,6 @@ impl RateLimiter {
     }
 }
 
-#[cfg(target_os = "macos")]
 mod macos {
     use std::{ffi::c_void, ptr, sync::Mutex, time::Instant};
 
@@ -184,10 +181,7 @@ mod macos {
 }
 
 pub fn start(cx: &mut App) {
-    #[cfg(target_os = "macos")]
     macos::start(cx);
-    #[cfg(not(target_os = "macos"))]
-    let _ = cx;
 }
 
 #[cfg(test)]

@@ -392,7 +392,6 @@ pub fn read_firefox_cookies(profile_dir: &Path) -> Result<CookieReadOutcome, Str
     )
 }
 
-#[cfg(target_os = "macos")]
 mod crypto {
     use std::{ffi::c_void, num::NonZeroU32};
 
@@ -501,25 +500,6 @@ mod crypto {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod crypto {
-    pub fn pbkdf2_hmac_sha1_16(
-        _password: &[u8],
-        _salt: &[u8],
-        _rounds: u32,
-    ) -> Result<[u8; 16], String> {
-        Err("cookie decryption is only supported on macOS".into())
-    }
-
-    pub fn aes128_cbc_decrypt(
-        _key: &[u8; 16],
-        _iv: &[u8; 16],
-        _ciphertext: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        Err("cookie decryption is only supported on macOS".into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,7 +518,6 @@ mod tests {
         dir
     }
 
-    #[cfg(target_os = "macos")]
     fn encrypt_v10(key: &[u8; 16], host_key: &str, value: &str, db_version: i64) -> Vec<u8> {
         let mut plain = Vec::new();
         if db_version >= CHROMIUM_DOMAIN_HASH_VERSION {
@@ -551,7 +530,6 @@ mod tests {
         out
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn decrypts_v10_before_and_after_v24_domain_hash() {
         let key = derive_chromium_key(b"test-safe-storage-secret").unwrap();
@@ -572,7 +550,6 @@ mod tests {
         assert_eq!(decrypt_chromium_v10(&enc_v24, &key, ".evil.com", 24), None);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn reads_chromium_sqlite_filters_expired_and_maps_host_only_vs_domain() {
         let dir = temp_dir("chromium");
@@ -771,7 +748,6 @@ mod tests {
         assert_eq!(map_samesite(99), SameSite::Unspecified);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn decrypt_chromium_v10_rejects_non_v10_and_corrupt_blobs_and_reads_plaintext_rows() {
         let key = derive_chromium_key(b"edge-secret").unwrap();
@@ -878,7 +854,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn reads_chromium_wal_mode_cookies_with_uncheckpointed_frames() {
         let dir = temp_dir("chromium-wal");
@@ -974,7 +949,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn chromium_filters_chips_partitioned_cookies() {
         let dir = temp_dir("chromium-chips");

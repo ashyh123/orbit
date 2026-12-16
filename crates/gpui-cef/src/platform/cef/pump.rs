@@ -72,7 +72,6 @@ const IDLE_INTERVAL: f64 = 1. / 30.;
 const BACKGROUND_IDLE_INTERVAL: f64 = 1.;
 
 /// The idle tick for an app that is or is not on screen.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn idle_interval(on_screen: bool) -> f64 {
     if on_screen {
         IDLE_INTERVAL
@@ -85,20 +84,14 @@ fn idle_interval(on_screen: bool) -> f64 {
 /// made through [`schedule`] and not yet served is due first. `requested` is
 /// the earliest such request, or infinity for none; one already due brings
 /// the next tick to `now`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn idle_fire_date(now: f64, idle: f64, requested: f64) -> f64 {
     (now + idle).min(requested.max(now))
 }
 
-/// The longest delay [`schedule`] passes on. On macOS the idle tick can be as
-/// slow as [`BACKGROUND_IDLE_INTERVAL`], and the driver remembers each request
-/// so the slow tick still comes when asked. Elsewhere the idle tick never goes
-/// past [`IDLE_INTERVAL`], so a longer delay would change nothing.
-const MAX_REQUEST_DELAY: f64 = if cfg!(target_os = "macos") {
-    BACKGROUND_IDLE_INTERVAL
-} else {
-    IDLE_INTERVAL
-};
+/// The longest delay [`schedule`] passes on: the idle tick can be as slow as
+/// [`BACKGROUND_IDLE_INTERVAL`], and the driver remembers each request so the
+/// slow tick still comes when asked.
+const MAX_REQUEST_DELAY: f64 = BACKGROUND_IDLE_INTERVAL;
 
 /// How long after the last sign of work the pump keeps its full pace.
 const IDLE_AFTER: f64 = 1.;
@@ -188,14 +181,11 @@ pub(crate) fn set_runtime_listener(listener: RuntimeListener) {
 /// The application, for checking on gpui after a caught panic when no page
 /// is open. Set when the runtime starts.
 pub(crate) fn set_app(cx: AsyncApp) {
-    #[cfg(target_os = "linux")]
-    driver::set_executor(cx.foreground_executor().clone());
     APP.with(|slot| *slot.borrow_mut() = Some(cx));
 }
 
 /// Where the process is on its way out. See [`begin_quit`].
 #[derive(Clone, Copy, PartialEq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Quit {
     Running,
     /// Every browser has been told to close; waiting for them to finish.
@@ -217,7 +207,6 @@ const QUIT_TIMEOUT: f64 = 3.;
 /// `applicationWillTerminate`, without returning to `main`, so `cef_shutdown`
 /// there would never run. Cookies and history would then not be flushed, and
 /// the profile lock would stay behind.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn begin_quit(finished: fn()) {
     QUIT_FINISHED.with(|slot| slot.set(Some(finished)));
     QUIT.with(|quit| {
@@ -326,7 +315,6 @@ impl Drop for Registration {
 
 /// The windowed page whose view holds `view`, the view with the keyboard.
 /// For AppKit's key handling, which runs outside the pump and outside gpui.
-#[cfg(target_os = "macos")]
 pub(crate) fn page_holding(view: &objc2::runtime::AnyObject) -> Option<Rc<Shared>> {
     PUMP.with(|slot| {
         let slot = slot.try_borrow().ok()?;
@@ -387,19 +375,6 @@ impl Pump {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-fn run_tick() {
-    let state = PUMP.with(|slot| {
-        slot.try_borrow()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|pump| Rc::clone(&pump.state)))
-    });
-    if let Some(state) = state {
-        tick(&state);
-    }
-}
-
-#[cfg(target_os = "macos")]
 mod driver {
     use std::{
         ffi::c_void,
@@ -556,341 +531,6 @@ mod driver {
         served_requests(unsafe { CFAbsoluteTimeGetCurrent() });
         tick(state);
     }
-}
-
-/// Tracks the armed timer deadline for the Windows `SetTimer`-backed pump so
-/// repeated `WM_APP_SCHEDULE` messages can only pull the next tick earlier and
-/// never starve `WM_TIMER` by pushing its deadline forward.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-struct TimerDeadline {
-    next_fire: Option<f64>,
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-impl TimerDeadline {
-    const fn new() -> Self {
-        Self { next_fire: None }
-    }
-
-    fn delay_secs_to_ms(secs: f64) -> u32 {
-        (secs * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32
-    }
-
-    /// Records that the timer is armed to fire after `delay_secs` from `now`,
-    /// returning the Win32 `SetTimer` interval in milliseconds.
-    fn arm(&mut self, now: f64, delay_secs: f64) -> u32 {
-        let delay_ms = Self::delay_secs_to_ms(delay_secs);
-        self.next_fire = Some(now + f64::from(delay_ms) / 1000.0);
-        delay_ms
-    }
-
-    /// Resets the deadline when `WM_TIMER` fires or a zero-delay tick runs.
-    fn clear(&mut self) {
-        self.next_fire = None;
-    }
-
-    fn is_armed(&self) -> bool {
-        self.next_fire.is_some()
-    }
-
-    /// Decides whether a non-zero `WM_APP_SCHEDULE(delay_ms)` should call
-    /// `SetTimer`. Only returns `Some(clamped_ms)` when no earlier deadline is
-    /// already armed (`wanted < next_fire`), updating `next_fire` accordingly.
-    fn schedule_nonzero(&mut self, now: f64, delay_ms: u32) -> Option<u32> {
-        let clamped_ms = delay_ms.max(1);
-        let wanted = now + f64::from(clamped_ms) / 1000.0;
-        match self.next_fire {
-            Some(current) if wanted >= current => None,
-            _ => {
-                self.next_fire = Some(wanted);
-                Some(clamped_ms)
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-mod driver {
-    use std::{
-        cell::Cell,
-        ffi::c_void,
-        rc::Rc,
-        sync::atomic::{AtomicBool, AtomicPtr, Ordering},
-    };
-
-    use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, PostMessageW, RegisterClassExW, SetTimer,
-            HWND_MESSAGE, WM_APP, WM_TIMER, WNDCLASSEXW,
-        },
-    };
-
-    use super::{
-        last_work, now_secs, run_tick, PumpState, TimerDeadline, IDLE_AFTER, IDLE_INTERVAL,
-        INTERVAL,
-    };
-
-    const TIMER_ID: usize = 1;
-    const WM_APP_SCHEDULE: u32 = WM_APP + 1;
-
-    static PUMP_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-    static SCHEDULE_ZERO_PENDING: AtomicBool = AtomicBool::new(false);
-
-    thread_local! {
-        static DEADLINE: Cell<TimerDeadline> = const { Cell::new(TimerDeadline::new()) };
-    }
-
-    pub(super) struct Handle {
-        _hwnd: HWND,
-    }
-
-    unsafe fn arm_timer(hwnd: HWND, delay_secs: f64) {
-        let now = now_secs();
-        let ms = DEADLINE.with(|slot| {
-            let mut deadline = slot.get();
-            let ms = deadline.arm(now, delay_secs);
-            slot.set(deadline);
-            ms
-        });
-        SetTimer(hwnd, TIMER_ID, ms, None);
-    }
-
-    pub(super) fn start(_state: &Rc<PumpState>) -> Handle {
-        let class_name: Vec<u16> = "OrbitCefPumpWindow\0".encode_utf16().collect();
-        unsafe {
-            let hinstance = GetModuleHandleW(std::ptr::null());
-            let mut wc: WNDCLASSEXW = std::mem::zeroed();
-            wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
-            wc.lpfnWndProc = Some(wnd_proc);
-            wc.hInstance = hinstance;
-            wc.lpszClassName = class_name.as_ptr();
-            RegisterClassExW(&wc);
-            let hwnd = CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                std::ptr::null(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                std::ptr::null_mut(),
-                hinstance,
-                std::ptr::null(),
-            );
-            if !hwnd.is_null() {
-                PUMP_HWND.store(hwnd, Ordering::Release);
-                arm_timer(hwnd, INTERVAL);
-            }
-            Handle { _hwnd: hwnd }
-        }
-    }
-
-    pub(super) fn schedule(delay: f64) {
-        let hwnd = PUMP_HWND.load(Ordering::Acquire) as HWND;
-        if hwnd.is_null() {
-            return;
-        }
-        let delay_ms = (delay * 1000.0).round().clamp(0.0, u32::MAX as f64) as usize;
-        if delay_ms == 0 && SCHEDULE_ZERO_PENDING.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        unsafe {
-            if PostMessageW(hwnd, WM_APP_SCHEDULE, delay_ms, 0) == 0 && delay_ms == 0 {
-                SCHEDULE_ZERO_PENDING.store(false, Ordering::Release);
-            }
-        }
-    }
-
-    pub(super) fn slow_down_when_idle() {
-        let hwnd = PUMP_HWND.load(Ordering::Acquire) as HWND;
-        if hwnd.is_null() {
-            return;
-        }
-        if now_secs() - last_work() < IDLE_AFTER {
-            return;
-        }
-        unsafe {
-            arm_timer(hwnd, IDLE_INTERVAL);
-        }
-    }
-
-    unsafe extern "system" fn wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        match msg {
-            WM_TIMER if wparam == TIMER_ID => {
-                DEADLINE.with(|slot| {
-                    let mut deadline = slot.get();
-                    deadline.clear();
-                    slot.set(deadline);
-                });
-                run_tick();
-                if !DEADLINE.with(|slot| slot.get().is_armed()) {
-                    arm_timer(hwnd, INTERVAL);
-                }
-                0
-            }
-            WM_APP_SCHEDULE => {
-                if wparam == 0 {
-                    SCHEDULE_ZERO_PENDING.store(false, Ordering::Release);
-                    DEADLINE.with(|slot| {
-                        let mut deadline = slot.get();
-                        deadline.clear();
-                        slot.set(deadline);
-                    });
-                    run_tick();
-                    if !DEADLINE.with(|slot| slot.get().is_armed()) {
-                        arm_timer(hwnd, INTERVAL);
-                    }
-                } else {
-                    let now = now_secs();
-                    let delay_ms = u32::try_from(wparam).unwrap_or(u32::MAX);
-                    let set_ms = DEADLINE.with(|slot| {
-                        let mut deadline = slot.get();
-                        let res = deadline.schedule_nonzero(now, delay_ms);
-                        slot.set(deadline);
-                        res
-                    });
-                    if let Some(ms) = set_ms {
-                        SetTimer(hwnd, TIMER_ID, ms, None);
-                    }
-                }
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod driver {
-    use std::{
-        rc::Rc,
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Condvar, Mutex, OnceLock,
-        },
-        task::{Poll, Waker},
-        time::{Duration, Instant},
-    };
-
-    use gpui::ForegroundExecutor;
-
-    use super::{last_work, now_secs, run_tick, PumpState, IDLE_AFTER, IDLE_INTERVAL, INTERVAL};
-
-    struct TickSignal {
-        pending: AtomicBool,
-        waker: Mutex<Option<Waker>>,
-    }
-
-    impl TickSignal {
-        const fn new() -> Self {
-            Self {
-                pending: AtomicBool::new(false),
-                waker: Mutex::new(None),
-            }
-        }
-
-        fn notify(&self) {
-            self.pending.store(true, Ordering::Release);
-            if let Some(waker) = self.waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                waker.wake();
-            }
-        }
-
-        async fn wait(&self) {
-            std::future::poll_fn(|cx| {
-                if self.pending.swap(false, Ordering::AcqRel) {
-                    Poll::Ready(())
-                } else {
-                    *self.waker.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(cx.waker().clone());
-                    if self.pending.swap(false, Ordering::AcqRel) {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                }
-            })
-            .await
-        }
-    }
-
-    static TICK_SIGNAL: TickSignal = TickSignal::new();
-    static EXECUTOR_STARTED: AtomicBool = AtomicBool::new(false);
-    static WAKEUP: OnceLock<(Mutex<Option<Instant>>, Condvar)> = OnceLock::new();
-
-    pub(super) struct Handle;
-
-    pub(super) fn set_executor(exec: ForegroundExecutor) {
-        if EXECUTOR_STARTED.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        exec.spawn(async move {
-            loop {
-                TICK_SIGNAL.wait().await;
-                run_tick();
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn start(_state: &Rc<PumpState>) -> Handle {
-        let pair = WAKEUP.get_or_init(|| (Mutex::new(None), Condvar::new()));
-        let _ = std::thread::Builder::new()
-            .name("cef-pump".into())
-            .spawn(move || {
-                let (lock, cvar) = pair;
-                loop {
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let fallback = if now_secs() - last_work() < IDLE_AFTER {
-                        Duration::from_secs_f64(INTERVAL)
-                    } else {
-                        Duration::from_secs_f64(IDLE_INTERVAL)
-                    };
-                    let wait = match *guard {
-                        Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-                        None => fallback,
-                    };
-                    if !wait.is_zero() {
-                        let (new_guard, _) = cvar
-                            .wait_timeout(guard, wait)
-                            .unwrap_or_else(|e| e.into_inner());
-                        guard = new_guard;
-                    }
-                    let should_tick = match *guard {
-                        Some(deadline) => Instant::now() >= deadline,
-                        None => true,
-                    };
-                    if should_tick {
-                        *guard = None;
-                        drop(guard);
-                        TICK_SIGNAL.notify();
-                    }
-                }
-            });
-        Handle
-    }
-
-    pub(super) fn schedule(delay: f64) {
-        let Some((lock, cvar)) = WAKEUP.get() else {
-            return;
-        };
-        let wanted = Instant::now() + Duration::from_secs_f64(delay);
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(guard.map_or(wanted, |cur| cur.min(wanted)));
-        cvar.notify_one();
-    }
-
-    pub(super) fn slow_down_when_idle() {}
 }
 
 fn flush_pending_native(state: &PumpState) -> usize {
@@ -1305,12 +945,7 @@ mod tests {
 
     #[test]
     fn requests_may_ask_as_far_out_as_the_slowest_idle_tick() {
-        let expected = if cfg!(target_os = "macos") {
-            BACKGROUND_IDLE_INTERVAL
-        } else {
-            IDLE_INTERVAL
-        };
-        assert_eq!(MAX_REQUEST_DELAY, expected);
+        assert_eq!(MAX_REQUEST_DELAY, BACKGROUND_IDLE_INTERVAL);
     }
 
     #[test]
@@ -1377,50 +1012,5 @@ mod tests {
 
         // Clean up thread-local listener.
         RUNTIME_LISTENER.with(|slot| *slot.borrow_mut() = None);
-    }
-
-    #[test]
-    fn timer_deadline_pulls_earlier_and_never_starves_on_later_schedules() {
-        let assert_deadline = |actual: Option<f64>, expected: f64| {
-            let actual = actual.expect("expected armed deadline");
-            assert!(
-                (actual - expected).abs() < 1e-9,
-                "expected deadline ~{expected}, got {actual}"
-            );
-        };
-
-        let mut deadline = TimerDeadline::new();
-        assert!(!deadline.is_armed());
-
-        // Initial arm at 60Hz (~17ms).
-        let ms = deadline.arm(1.000, INTERVAL);
-        assert_eq!(ms, 17);
-        assert!(deadline.is_armed());
-        assert_deadline(deadline.next_fire, 1.017);
-
-        // Repeated 16ms schedules every 5ms must NOT push the 1.017 deadline out.
-        assert_eq!(deadline.schedule_nonzero(1.005, 16), None);
-        assert_eq!(deadline.schedule_nonzero(1.010, 16), None);
-        assert_eq!(deadline.schedule_nonzero(1.015, 16), None);
-        assert_deadline(deadline.next_fire, 1.017);
-
-        // Even an overdue timer must not be postponed by a later schedule.
-        assert_eq!(deadline.schedule_nonzero(1.050, 16), None);
-        assert_deadline(deadline.next_fire, 1.017);
-
-        // Clearing on WM_TIMER / zero-delay tick allows arming a fresh deadline.
-        deadline.clear();
-        assert!(!deadline.is_armed());
-        assert_eq!(deadline.arm(2.000, IDLE_INTERVAL), 33);
-        assert_deadline(deadline.next_fire, 2.033);
-
-        // A shorter delay pulls the fire deadline earlier.
-        assert_eq!(deadline.schedule_nonzero(2.005, 8), Some(8));
-        assert_deadline(deadline.next_fire, 2.013);
-
-        // An equal or later delay after pulling earlier is ignored.
-        assert_eq!(deadline.schedule_nonzero(2.005, 8), None);
-        assert_eq!(deadline.schedule_nonzero(2.008, 8), None);
-        assert_deadline(deadline.next_fire, 2.013);
     }
 }

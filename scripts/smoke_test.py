@@ -557,12 +557,7 @@ class TestSite:
 # Orbit's own files. The names and shapes are from app/src/session.rs,
 # app/src/prefs.rs and app/src/settings.rs.
 
-if sys.platform == "darwin":
-    SUPPORT_DIR = "Library/Application Support/Sedna"
-elif sys.platform == "win32":
-    SUPPORT_DIR = "AppData/Local/Sedna"
-else:
-    SUPPORT_DIR = ".local/share/sedna"
+SUPPORT_DIR = "Library/Application Support/Sedna"
 EXTENSIONS_DIR = "Extensions"
 SESSION_FILE = "session.json"
 PREFS_FILE = "ui-preferences.json"
@@ -1187,10 +1182,7 @@ def check_fullscreen(ctx):
         if not metrics:
             return None
         iw, ih, ow, oh, sw, sh = metrics
-        if iw > before[0] and ih > before[1] and (
-            ((ow - iw) <= 2 and (oh - ih) <= 2)
-            or (sys.platform == "win32" and iw >= sw and ih >= sh)
-        ):
+        if iw > before[0] and ih > before[1] and (ow - iw) <= 2 and (oh - ih) <= 2:
             return metrics[:4]
         return None
 
@@ -2169,8 +2161,6 @@ def tail(path, lines=40):
 def default_bundle_binary():
     if sys.platform == "darwin":
         return ROOT / "target/bundle/orbit-browser.app/Contents/MacOS/orbit-browser"
-    if sys.platform == "win32":
-        return ROOT / "target/bundle/orbit-browser/orbit-browser.exe"
     return ROOT / "target/bundle/orbit-browser/orbit-browser"
 
 
@@ -2188,18 +2178,12 @@ def bundle_executable(bundle):
         with open(info_plist, "rb") as file:
             name = plistlib.load(file)["CFBundleExecutable"]
         return bundle / "Contents/MacOS" / name
-    if sys.platform == "win32":
-        return bundle / "orbit-browser.exe"
     return bundle / "orbit-browser"
 
 
 def end_group(process, how):
     """Signals a process started in a session of its own, and its children."""
     if process is None:
-        return
-    if sys.platform == "win32":
-        grace = 0.0 if how == FORCE_KILL_SIGNAL else 10.0
-        end_process_group(process, grace=grace)
         return
     try:
         os.killpg(process.pid, how)

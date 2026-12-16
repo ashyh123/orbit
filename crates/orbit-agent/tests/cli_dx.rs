@@ -7,7 +7,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use orbit_agent::socket::{stop_pair, Listener, Stream};
@@ -164,7 +163,7 @@ fn install_cli_and_setup_mcp_isolated() {
     let home = TempDir::new("orbit-dx-setup", None);
     let home_str = home.path().to_str().expect("utf8 home");
     let bin_dir = home.path().join("bin");
-    let link_name = if cfg!(windows) { "sedna.exe" } else { "sedna" };
+    let link_name = "sedna";
     let link_path = bin_dir.join(link_name);
     let link_str = link_path.to_str().expect("utf8 link");
     let mut path_entries = vec![bin_dir.clone()];
@@ -246,7 +245,7 @@ fn install_cli_and_setup_mcp_isolated() {
     assert!(!link_path.exists());
 }
 
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 #[test]
 fn concurrent_named_runs_share_one_host_and_can_reuse_the_name_after_close() {
     use orbit_agent::script::session_host::{close_session, session_socket_path};
@@ -323,7 +322,7 @@ fn concurrent_named_runs_share_one_host_and_can_reuse_the_name_after_close() {
     server.join().unwrap();
 }
 
-#[cfg(all(unix, feature = "script"))]
+#[cfg(feature = "script")]
 #[test]
 fn session_host_does_not_keep_descriptors_its_caller_leaked() {
     use orbit_agent::script::session_host::close_session;
@@ -378,17 +377,12 @@ fn session_host_does_not_keep_descriptors_its_caller_leaked() {
 
 #[test]
 fn doctor_and_status_against_mock_cli_socket() {
-    #[cfg(unix)]
     let base = TempDir::new("orbit-dx-doc", Some(Path::new("/tmp")));
-    #[cfg(not(unix))]
-    let base = TempDir::new("orbit-dx-doc", None);
-    #[cfg(unix)]
     fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700)).expect("chmod base");
     let base_str = base.path().to_str().expect("utf8 base");
     let cli_sock = base.path().join("cli.sock");
     let agent_sock = base.path().join("agent.sock");
     fs::write(&agent_sock, b"").expect("create dummy agent sock");
-    #[cfg(unix)]
     fs::set_permissions(&agent_sock, fs::Permissions::from_mode(0o600)).expect("chmod agent sock");
 
     let skill_info = run_orbit_json(

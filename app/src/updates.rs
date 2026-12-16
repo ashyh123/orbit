@@ -131,7 +131,6 @@ pub fn check_for_updates(_: &CheckForUpdates, cx: &mut App) {
     .detach();
 }
 
-#[cfg(target_os = "macos")]
 mod platform {
     use std::{cell::Cell, ffi::CStr, ptr};
 
@@ -222,24 +221,6 @@ mod platform {
             let _: () = unsafe { msg_send![controller, checkForUpdates: sender] };
         }
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    use std::ffi::CStr;
-
-    pub fn info_value(_key: &CStr) -> Option<String> {
-        None
-    }
-
-    pub fn start() -> Result<(), &'static str> {
-        Err(crate::i18n::t(
-            "此版本未包含更新器。",
-            "Updates are not in this build.",
-        ))
-    }
-
-    pub fn check_now() {}
 }
 
 #[cfg(test)]

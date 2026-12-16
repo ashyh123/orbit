@@ -25,6 +25,11 @@ orbit-extensions = { path = "../crates/orbit-extensions" }
 orbit-import = { path = "../crates/orbit-import" }
 orbit-page = { path = "../crates/orbit-page" }
 gpui.workspace = true
+gpui-pilot = { path = "../crates/gpui-pilot" }
+# runtime_shaders: hand the shader source to Metal at runtime instead of
+# compiling it with `xcrun metal` at build time, which removes the need for a
+# full Xcode.app install.
+gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
 log.workspace = true
 env_logger = "0.11"
 unicode-segmentation = "1"
@@ -41,16 +46,6 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # macOS reports on notifications from threads of its own.
 futures = "0.3"
-
-[dev-dependencies]
-libc = "0.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-gpui-pilot = { path = "../crates/gpui-pilot" }
-# runtime_shaders: hand the shader source to Metal at runtime instead of
-# compiling it with `xcrun metal` at build time, which removes the need for a
-# full Xcode.app install.
-gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
 # Hiding the traffic lights along with the sidebar.
 objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["alloc", "std", "objc2-core-foundation", "NSArray", "NSBundle", "NSError", "NSGeometry", "NSObject", "NSString", "NSUserNotification"] }
@@ -60,12 +55,7 @@ block2 = "0.6"
 objc2-user-notifications = "0.3"
 # The screen share picker: listing windows and drawing their thumbnails.
 core-foundation = "0.10"
-
-[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-gpui_platform = { workspace = true, features = ["wayland", "x11"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-gpui_platform = { workspace = true }
+[dev-dependencies]
+libc = "0.2"

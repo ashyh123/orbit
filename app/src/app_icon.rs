@@ -93,7 +93,6 @@ mod kept {
     }
 }
 
-#[cfg(target_os = "macos")]
 mod native {
     use std::{
         ffi::{CStr, CString},
@@ -244,25 +243,6 @@ mod native {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod native {
-    use std::path::Path;
-
-    use super::AppIcon;
-
-    pub fn set_dock_icon(_svg: Option<&[u8]>) -> bool {
-        false
-    }
-
-    pub fn marked(_bundle: &Path) -> Option<String> {
-        None
-    }
-
-    pub fn set_bundle_icon(_bundle: &Path, _icon: Option<&AppIcon>) -> bool {
-        false
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,7 +272,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn an_icon_kept_on_a_bundle_is_marked_and_can_be_taken_away() {
         let bundle = std::env::temp_dir().join(format!("orbit-icon-{}.app", std::process::id()));
         let _ = std::fs::remove_dir_all(&bundle);

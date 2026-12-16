@@ -9,18 +9,12 @@ use std::{
     time::SystemTime,
 };
 
-#[cfg(target_os = "macos")]
 use anyhow::Context;
 
-#[cfg(target_os = "macos")]
 const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
-#[cfg(target_os = "macos")]
 const EXEC_PATH: &str = "Contents/MacOS";
-#[cfg(target_os = "macos")]
 const FRAMEWORKS_PATH: &str = "Contents/Frameworks";
-#[cfg(target_os = "macos")]
 const RESOURCES_PATH: &str = "Contents/Resources";
-#[cfg(target_os = "macos")]
 const HELPERS: &[&str] = &[
     "Helper (GPU)",
     "Helper (Renderer)",
@@ -135,7 +129,6 @@ fn newest_build_out_cef_dir(build_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Assembles the macOS `.app` bundle layout matching `cef::build_util::mac::bundle`.
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 pub fn bundle_mac(
     out_dir: &Path,
@@ -188,7 +181,6 @@ pub fn bundle_mac(
     Ok(main_app_path)
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 struct BundleMeta<'a> {
     app_name: &'a str,
@@ -196,7 +188,6 @@ struct BundleMeta<'a> {
     version: &'a str,
 }
 
-#[cfg(target_os = "macos")]
 fn short_version(version: &str) -> String {
     let core = version.split(['-', '+']).next().unwrap_or(version);
     let mut parts = core.split('.');
@@ -206,7 +197,6 @@ fn short_version(version: &str) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn create_app(
     parent_dir: &Path,
     executable_name: &str,
@@ -242,7 +232,6 @@ fn create_app(
     Ok(app_path)
 }
 
-#[cfg(target_os = "macos")]
 fn write_info_plist(
     path: &Path,
     executable_name: &str,
@@ -294,7 +283,6 @@ fn write_info_plist(
         .with_context(|| format!("could not write {}", path.display()))
 }
 
-#[cfg(target_os = "macos")]
 fn copy_dir_preserving_symlinks(src: &Path, dst: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(dst).with_context(|| format!("could not create {}", dst.display()))?;
     for entry in fs::read_dir(src).with_context(|| format!("could not read {}", src.display()))? {
@@ -394,7 +382,6 @@ mod tests {
         assert_eq!(found_from_release.unwrap(), cef_out.canonicalize().unwrap());
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn bundle_mac_creates_main_app_helpers_framework_and_plists() {
         let root = crate::test_dir("bundle_mac_layout");

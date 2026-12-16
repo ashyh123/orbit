@@ -1261,7 +1261,6 @@ wrap_pdf_print_callback! {
 /// checks it with Gatekeeper the first time it is opened. Chromium's own
 /// download code is expected to set it, with more detail, and that one is
 /// left alone: this only covers a file that arrived without any.
-#[cfg(target_os = "macos")]
 fn ensure_quarantined(path: &Path) {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
@@ -1305,12 +1304,8 @@ fn ensure_quarantined(path: &Path) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn ensure_quarantined(_path: &Path) {}
-
 /// The app's name, from the bundle it runs in: `Orbit Browser` for
 /// `/Applications/Orbit Browser.app/Contents/MacOS/...`.
-#[cfg(target_os = "macos")]
 fn app_name() -> String {
     std::env::current_exe()
         .ok()

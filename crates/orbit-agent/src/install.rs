@@ -9,7 +9,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(unix)]
 use std::{
     ffi::CString,
     os::unix::{
@@ -21,33 +20,17 @@ use std::{
 use serde_json::{json, Value};
 
 /// Standard bundle/system path for the `sedna` CLI binary.
-#[cfg(target_os = "macos")]
 pub const DEFAULT_APP_ORBIT_PATH: &str = "/Applications/Sedna.app/Contents/MacOS/sedna";
-/// Standard system path for the `sedna` CLI binary on Linux.
-#[cfg(target_os = "linux")]
-pub const DEFAULT_APP_ORBIT_PATH: &str = "/usr/local/bin/sedna";
-/// Standard executable name for the `sedna` CLI binary on Windows.
-#[cfg(target_os = "windows")]
-pub const DEFAULT_APP_ORBIT_PATH: &str = "sedna.exe";
-/// Fallback path on other platforms.
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-pub const DEFAULT_APP_ORBIT_PATH: &str = "/usr/local/bin/sedna";
 
 /// Preferred system-wide symlink destination when writable.
 pub const SYSTEM_BIN_DIR: &str = "/usr/local/bin";
 
 fn cli_exe_name() -> &'static str {
-    if cfg!(windows) {
-        "sedna.exe"
-    } else {
-        "sedna"
-    }
+    "sedna"
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 /// Current installation status of the `orbit` CLI symlink.
@@ -164,7 +147,6 @@ fn default_link_path_with(system_bin_dir: &Path, home: Option<&Path>) -> Result<
     Ok(home.join(".local").join("bin").join(cli_exe_name()))
 }
 
-#[cfg(unix)]
 fn is_dir_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
@@ -174,11 +156,6 @@ fn is_dir_writable(dir: &Path) -> bool {
     };
     // SAFETY: `cstr` is a valid NUL-terminated path string; `access(W_OK)` only checks permissions.
     unsafe { libc::access(cstr.as_ptr(), libc::W_OK) == 0 }
-}
-
-#[cfg(not(unix))]
-fn is_dir_writable(dir: &Path) -> bool {
-    dir.is_dir() && !fs::metadata(dir).is_ok_and(|m| m.permissions().readonly())
 }
 
 /// Checks whether `dir` is present in `PATH`.
@@ -290,7 +267,6 @@ fn find_existing_install(system_bin_dir: &Path, home: Option<&Path>) -> Option<P
     None
 }
 
-#[cfg(unix)]
 fn same_inode(a: &Path, b: &Path) -> bool {
     let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
         return false;
@@ -298,30 +274,8 @@ fn same_inode(a: &Path, b: &Path) -> bool {
     ma.dev() == mb.dev() && ma.ino() == mb.ino()
 }
 
-#[cfg(not(unix))]
-fn same_inode(a: &Path, b: &Path) -> bool {
-    let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) else {
-        return false;
-    };
-    ca == cb
-}
-
-#[cfg(unix)]
 fn create_symlink(source: &Path, dest: &Path) -> io::Result<()> {
     symlink(source, dest)
-}
-
-#[cfg(windows)]
-fn create_symlink(source: &Path, dest: &Path) -> io::Result<()> {
-    std::os::windows::fs::symlink_file(source, dest)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn create_symlink(_source: &Path, _dest: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "symlinks are not supported on this platform",
-    ))
 }
 
 /// Installs the `orbit` CLI symlink at `dest` (or the default destination).

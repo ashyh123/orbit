@@ -109,7 +109,6 @@ pub(crate) use pages::{browser_windows_front_first, send_downloads_to_page};
 pub use session::{
     finish_session, init, launch_links_opened, note_came_back, restore_asleep, restored_place,
 };
-#[cfg(target_os = "macos")]
 pub(crate) use settings_window::SettingsWindow;
 
 #[cfg(test)]
@@ -503,7 +502,6 @@ impl BrowserWindow {
     }
 
     /// Popups intercept input before the window underneath them.
-    #[cfg(target_os = "macos")]
     pub(crate) fn review_overlay(&self) -> Option<(&'static str, gpui::AnyWindowHandle)> {
         if let Some(dialog) = &self.space_dialog {
             return Some(("space_dialog", dialog.window.into()));
@@ -523,7 +521,6 @@ impl BrowserWindow {
             .map(|(handle, _)| ("extensions", (*handle).into()))
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn review_focus(&self, window: &Window, cx: &App) -> &'static str {
         if self.root_focus.is_focused(window) {
             "browser"
@@ -1221,7 +1218,6 @@ impl BrowserWindow {
             && (hide_changed || self.traffic_lights_origin != desired_lights_origin)
         {
             self.traffic_lights_origin = desired_lights_origin;
-            #[cfg(target_os = "macos")]
             window.set_traffic_light_position(point(
                 px(desired_lights_origin.0),
                 px(desired_lights_origin.1),

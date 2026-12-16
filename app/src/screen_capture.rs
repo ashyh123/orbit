@@ -1,5 +1,3 @@
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
-
 //! What macOS has to offer for sharing: screens, windows and small pictures of
 //! them. What this reports is shown in the picker, and the id of what was
 //! picked goes to Chromium, which does the capturing itself.
@@ -97,7 +95,6 @@ pub fn thumbnail_size(width: u32, height: u32) -> Option<(u32, u32)> {
 
 pub use macos::{has_access, request_access, sources, thumbnail};
 
-#[cfg(target_os = "macos")]
 mod macos {
     use std::{collections::HashMap, ffi::c_void, mem::transmute};
 
@@ -406,25 +403,6 @@ mod macos {
                 bgra,
             })
         }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod macos {
-    use super::{Source, SourceKind, Thumbnail};
-
-    pub fn has_access() -> bool {
-        false
-    }
-
-    pub fn request_access() {}
-
-    pub fn sources() -> Vec<Source> {
-        Vec::new()
-    }
-
-    pub fn thumbnail(_kind: SourceKind) -> Option<Thumbnail> {
-        None
     }
 }
 

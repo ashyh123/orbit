@@ -1,6 +1,5 @@
 //! The window's own macOS controls, beyond what gpui exposes.
 
-#[cfg(target_os = "macos")]
 mod imp {
     use gpui::Window;
     use objc2::{msg_send, runtime::AnyObject, runtime::Bool};
@@ -709,67 +708,6 @@ mod imp {
             let _: () = msg_send![ns_island, orderOut: std::ptr::null_mut::<AnyObject>()];
         }
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    use gpui::Window;
-
-    #[derive(Clone, Copy)]
-    pub struct ScreenFrame;
-
-    pub fn set_traffic_lights_hidden(_window: &Window, _hidden: bool) {}
-    pub fn make_resizable(_window: &Window) {}
-    pub fn hold_size(_window: &Window, _size: Option<(f64, f64)>) {}
-    pub fn grow_to(_window: &Window, _width: f64, _height: f64) {}
-    pub fn set_shown(_window: &Window, _shown: bool) {}
-    pub fn set_popup_frame(
-        _window: &Window,
-        _bounds: gpui::Bounds<gpui::Pixels>,
-        _reveal: bool,
-        _cx: &gpui::App,
-    ) {
-    }
-    pub fn screen_frame(_window: &Window) -> Option<ScreenFrame> {
-        None
-    }
-    pub fn lay_over(_panel: &Window, _over: Option<ScreenFrame>, _cx: &gpui::App) {}
-    pub fn window_number(window: &Window) -> Option<isize> {
-        Some(
-            window
-                .window_handle()
-                .window_id()
-                .as_u64()
-                .saturating_add(1) as isize,
-        )
-    }
-    pub fn show_behind(_window: &Window, _front: Option<isize>, _cx: &gpui::App) {}
-    pub fn show_in_front_quietly(_window: &Window, _cx: &gpui::App) {}
-    pub fn float_over_everything(_window: &Window, _over: bool) {}
-    pub fn tell_the_screen_now() {}
-    pub fn set_ground(_window: &Window, _color: Option<u32>) {}
-
-    /// No floating island off macOS: the agent's status stays in the window.
-    #[derive(Clone)]
-    pub struct ParentWindowRef;
-
-    pub fn capture_parent_window(_window: &Window) -> Option<ParentWindowRef> {
-        None
-    }
-    pub fn configure_liquid_glass_island(_island: &Window, _corner_radius: f64, _dark: bool) {}
-    #[allow(clippy::too_many_arguments)]
-    pub fn sync_floating_island(
-        _island: &Window,
-        _parent: &ParentWindowRef,
-        _page_area: gpui::Bounds<gpui::Pixels>,
-        _pill_width: f64,
-        _pill_height: f64,
-        _top_offset: f64,
-        _visible: bool,
-        _cx: &gpui::App,
-    ) {
-    }
-    pub fn detach_floating_island(_island: &Window, _parent: &ParentWindowRef) {}
 }
 
 pub use imp::*;

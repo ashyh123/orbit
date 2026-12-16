@@ -234,12 +234,12 @@ impl BrowserWindow {
             // The page is Chromium's own native view, as in Chrome: scrolling,
             // resizing and input are native. ORBIT_OSR=1 renders off-screen and
             // draws the page with gpui instead.
-            windowed: cfg!(target_os = "macos") && crate::dev::var("ORBIT_OSR").is_err(),
+            windowed: crate::dev::var("ORBIT_OSR").is_err(),
             reserved_shortcuts: crate::actions::browser_shortcuts(),
             // Off-screen only. Zero-copy: CEF renders into an IOSurface that
             // gpui draws directly (our vendored gpui handles BGRA surfaces).
             // ORBIT_CPU_FRAMES=1 copies every frame through the CPU instead.
-            accelerated: cfg!(target_os = "macos") && crate::dev::var("ORBIT_CPU_FRAMES").is_err(),
+            accelerated: crate::dev::var("ORBIT_CPU_FRAMES").is_err(),
             // The page is the card: same 12px rounding, no border around it,
             // so no sliver of anything shows at its corners.
             corner_radius: PAGE_RADIUS,

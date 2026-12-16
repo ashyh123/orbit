@@ -22,7 +22,6 @@ use image::{
 
 use crate::CapturedImage;
 
-#[cfg(target_os = "macos")]
 mod macos_io {
     use std::{ffi::c_void, ptr};
 
@@ -233,7 +232,6 @@ mod macos_io {
     }
 }
 
-#[cfg(target_os = "macos")]
 use macos_io::*;
 
 type FrameCacheKey = (u32, u32, bool, Option<u32>, bool, u8);
@@ -285,7 +283,6 @@ fn cache_insert(key: FrameCacheKey, image: Arc<CapturedImage>) {
 }
 
 enum OsrFrameBacking {
-    #[cfg(target_os = "macos")]
     #[allow(deprecated)]
     IoSurface {
         surface: IOSurface,
@@ -324,7 +321,6 @@ impl OsrFrameHandle {
 
     /// Retains the `IOSurface` and parent `CVPixelBuffer` in O(1). Returns
     /// `None` if the pixel buffer is not IOSurface-backed.
-    #[cfg(target_os = "macos")]
     pub(crate) fn from_pixel_buffer(
         pixel_buffer: &CVPixelBuffer,
         scale_factor: f32,
@@ -353,7 +349,6 @@ impl OsrFrameHandle {
     /// `0` for CPU-backed frames.
     pub fn surface_id(&self) -> u32 {
         match &self.backing {
-            #[cfg(target_os = "macos")]
             OsrFrameBacking::IoSurface { surface, .. } => {
                 // SAFETY: `surface` is a valid retained `IOSurface`.
                 #[allow(deprecated)]
@@ -369,7 +364,6 @@ impl OsrFrameHandle {
     /// for CPU-backed frames.
     pub fn seed(&self) -> u32 {
         match &self.backing {
-            #[cfg(target_os = "macos")]
             OsrFrameBacking::IoSurface { surface, .. } => {
                 // SAFETY: `surface` is a valid retained `IOSurface`.
                 #[allow(deprecated)]
@@ -447,7 +441,6 @@ impl OsrFrameHandle {
         quality: u8,
     ) -> Result<(CapturedImage, u32), String> {
         let ((rgb, out_w, out_h), locked_seed) = match &self.backing {
-            #[cfg(target_os = "macos")]
             OsrFrameBacking::IoSurface { surface, .. } => {
                 #[allow(deprecated)]
                 let surf_ref = surface.as_concrete_TypeRef();
@@ -631,10 +624,7 @@ pub(crate) fn encode_rgb(
 ) -> Result<CapturedImage, String> {
     if format_jpeg {
         let q = quality.clamp(1, 100);
-        #[cfg(target_os = "macos")]
         let encoded = encode_jpeg_imageio(rgb, width, height, q);
-        #[cfg(not(target_os = "macos"))]
-        let encoded: Option<Vec<u8>> = None;
         let bytes = match encoded {
             Some(encoded) => encoded,
             None => {
@@ -746,7 +736,6 @@ mod tests {
         assert_eq!((decoded_png.width(), decoded_png.height()), (4, 4));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn imageio_jpeg_header_and_decode_roundtrip_verifies_dimensions_and_pixels() {
         let width = 8u32;

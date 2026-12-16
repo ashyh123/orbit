@@ -73,18 +73,11 @@ class Sources(unittest.TestCase):
         self.assertIn(f'join("{smoke.PREFS_FILE}")', self.source("app/src/prefs.rs"))
         brand = self.source("crates/orbit-core/src/brand.rs")
         self.assertIn('\n        "Sedna"\n', brand)
-        if sys.platform == "darwin":
-            self.assertEqual(smoke.SUPPORT_DIR, "Library/Application Support/Sedna")
-            self.assertIn("orbit_agent::protocol::profile_in(home)", brand)
-            protocol = self.source("crates/orbit-agent/src/protocol.rs")
-            self.assertIn('join("Application Support")', protocol)
-            self.assertIn(".join(PROFILE_FOLDER)", protocol)
-        elif sys.platform == "win32":
-            self.assertEqual(smoke.SUPPORT_DIR, "AppData/Local/Sedna")
-            self.assertIn('join("AppData").join("Local").join(NAME)', brand)
-        else:
-            self.assertEqual(smoke.SUPPORT_DIR, ".local/share/sedna")
-            self.assertIn('join(".local").join("share").join("sedna")', brand)
+        self.assertEqual(smoke.SUPPORT_DIR, "Library/Application Support/Sedna")
+        self.assertIn("orbit_agent::protocol::profile_in(home)", brand)
+        protocol = self.source("crates/orbit-agent/src/protocol.rs")
+        self.assertIn('join("Application Support")', protocol)
+        self.assertIn(".join(PROFILE_FOLDER)", protocol)
         self.assertIn("crate::brand::profile_dir()", self.source("app/src/prefs.rs"))
         settings = self.source("app/src/settings.rs")
         self.assertIn(f'profile_dir()?.join("{smoke.SETTINGS_FILE}")', settings)

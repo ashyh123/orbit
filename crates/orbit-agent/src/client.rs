@@ -418,12 +418,7 @@ fn should_auto_launch_for(
     has_explicit_app: bool,
     default_path: Option<&Path>,
 ) -> bool {
-    if cfg!(not(any(
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "windows"
-    ))) || opt_out
-    {
+    if opt_out {
         return false;
     }
     if path
@@ -452,7 +447,6 @@ fn should_auto_launch(path: &Path) -> bool {
     )
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
     let macos_dir = exe.parent()?;
     if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
@@ -467,7 +461,6 @@ fn app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
         .then(|| bundle_dir.to_path_buf())
 }
 
-#[cfg(target_os = "macos")]
 fn find_orbit_app_bundle() -> Option<PathBuf> {
     for var in ["SEDNA_AUTO_LAUNCH_APP", "ORBIT_AUTO_LAUNCH_APP"] {
         if let Some(path) = std::env::var_os(var) {
@@ -486,12 +479,10 @@ fn find_orbit_app_bundle() -> Option<PathBuf> {
     installed.exists().then_some(installed)
 }
 
-#[cfg(target_os = "macos")]
 fn find_orbit_launch_target() -> Option<PathBuf> {
     find_orbit_app_bundle()
 }
 
-#[cfg(target_os = "macos")]
 fn launch_orbit_in_background(app: &Path) -> io::Result<()> {
     use std::process::Stdio;
     let status = std::process::Command::new("/usr/bin/open")
@@ -509,123 +500,6 @@ fn launch_orbit_in_background(app: &Path) -> io::Result<()> {
             "/usr/bin/open exited with {status}"
         )))
     }
-}
-
-#[cfg(target_os = "linux")]
-fn find_orbit_binary() -> Option<PathBuf> {
-    for var in ["SEDNA_AUTO_LAUNCH_APP", "ORBIT_AUTO_LAUNCH_APP"] {
-        if let Some(path) = std::env::var_os(var) {
-            let candidate = PathBuf::from(path);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name("orbit-browser");
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let local = home.join(".local/bin/orbit-browser");
-        if local.is_file() {
-            return Some(local);
-        }
-    }
-    for sys in ["/usr/local/bin/orbit-browser", "/usr/bin/orbit-browser"] {
-        let candidate = PathBuf::from(sys);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join("orbit-browser");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn find_orbit_launch_target() -> Option<PathBuf> {
-    find_orbit_binary()
-}
-
-#[cfg(target_os = "linux")]
-fn launch_orbit_in_background(bin: &Path) -> io::Result<()> {
-    use std::process::Stdio;
-    std::process::Command::new(bin)
-        .arg("--background")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn find_orbit_binary() -> Option<PathBuf> {
-    for var in ["SEDNA_AUTO_LAUNCH_APP", "ORBIT_AUTO_LAUNCH_APP"] {
-        if let Some(path) = std::env::var_os(var) {
-            let candidate = PathBuf::from(path);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.with_file_name("orbit-browser.exe");
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        let installed = local_app_data
-            .join("Programs")
-            .join("Sedna")
-            .join("orbit-browser.exe");
-        if installed.is_file() {
-            return Some(installed);
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "windows")]
-fn find_orbit_launch_target() -> Option<PathBuf> {
-    find_orbit_binary()
-}
-
-#[cfg(target_os = "windows")]
-fn launch_orbit_in_background(bin: &Path) -> io::Result<()> {
-    use std::{os::windows::process::CommandExt, process::Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    std::process::Command::new(bin)
-        .arg("--background")
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn find_orbit_launch_target() -> Option<PathBuf> {
-    None
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn launch_orbit_in_background(_target: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "auto-launch is not supported on this platform",
-    ))
 }
 
 enum WaitOutcome {
@@ -867,24 +741,18 @@ mod tests {
             true,
             Some(default_sock)
         ));
-        if cfg!(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows"
-        )) {
-            assert!(should_auto_launch_for(
-                default_sock,
-                false,
-                false,
-                Some(default_sock)
-            ));
-            assert!(should_auto_launch_for(
-                custom_sock,
-                false,
-                true,
-                Some(default_sock)
-            ));
-        }
+        assert!(should_auto_launch_for(
+            default_sock,
+            false,
+            false,
+            Some(default_sock)
+        ));
+        assert!(should_auto_launch_for(
+            custom_sock,
+            false,
+            true,
+            Some(default_sock)
+        ));
     }
 
     #[test]

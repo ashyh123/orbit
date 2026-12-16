@@ -419,7 +419,6 @@ fn build_binaries(profile: Profile, signed: bool, signing: &Signing) -> anyhow::
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn lay_out(
     out_dir: &Path,
     binaries: &Path,
@@ -449,18 +448,6 @@ fn lay_out(
         crate::IDENTIFIER,
         crate::VERSION,
     )
-}
-
-#[cfg(not(target_os = "macos"))]
-fn lay_out(
-    _: &Path,
-    _: &Path,
-    _: Option<PathBuf>,
-    _: Option<&Path>,
-    _: &Path,
-    _: bool,
-) -> anyhow::Result<PathBuf> {
-    anyhow::bail!("macOS bundle layout is only supported on macOS")
 }
 
 fn remove_dir_if_present(path: &Path) -> io::Result<()> {
