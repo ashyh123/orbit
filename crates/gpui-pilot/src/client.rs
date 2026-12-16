@@ -51,6 +51,15 @@ impl SocketClient {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, PilotError> {
+        self.call_with_timeout(method, params, None)
+    }
+
+    pub fn call_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, PilotError> {
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({
@@ -61,60 +70,107 @@ impl SocketClient {
         let mut line =
             serde_json::to_string(&payload).map_err(|e| PilotError::failed(e.to_string()))?;
         line.push('\n');
-        self.writer
-            .write_all(line.as_bytes())
-            .and_then(|_| self.writer.flush())
-            .map_err(|e| PilotError::disconnected(format!("socket write failed: {e}")))?;
 
-        let mut resp_line = String::new();
-        let n = self
-            .reader
-            .read_line(&mut resp_line)
-            .map_err(|e| PilotError::disconnected(format!("socket read failed: {e}")))?;
-        if n == 0 {
-            return Err(PilotError::disconnected("peer closed connection"));
+        if let Some(d) = timeout {
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(d.max(Duration::from_millis(1))))
+                .map_err(|e| PilotError::failed(e.to_string()))?;
         }
-        let resp: Value = serde_json::from_str(resp_line.trim())
-            .map_err(|e| PilotError::failed(format!("invalid JSON reply: {e}")))?;
-        if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
-            let code_str = err.get("code").and_then(Value::as_str).unwrap_or("failed");
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error");
-            return Err(match code_str {
-                "bad_request" => PilotError::bad_request(msg),
-                "stale_ref" => PilotError::stale_ref(msg),
-                "disconnected" => PilotError::disconnected(msg),
-                _ => PilotError::failed(msg),
-            });
+
+        let res = (|| {
+            self.writer
+                .write_all(line.as_bytes())
+                .and_then(|_| self.writer.flush())
+                .map_err(|e| PilotError::disconnected(format!("socket write failed: {e}")))?;
+
+            let mut resp_line = String::new();
+            let n = self.reader.read_line(&mut resp_line).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    PilotError::failed("timed out waiting for reply")
+                } else {
+                    PilotError::disconnected(format!("socket read failed: {e}"))
+                }
+            })?;
+            if n == 0 {
+                return Err(PilotError::disconnected("peer closed connection"));
+            }
+            let resp: Value = serde_json::from_str(resp_line.trim())
+                .map_err(|e| PilotError::failed(format!("invalid JSON reply: {e}")))?;
+            if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
+                let code_str = err.get("code").and_then(Value::as_str).unwrap_or("failed");
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error");
+                return Err(match code_str {
+                    "bad_request" => PilotError::bad_request(msg),
+                    "stale_ref" => PilotError::stale_ref(msg),
+                    "disconnected" => PilotError::disconnected(msg),
+                    _ => PilotError::failed(msg),
+                });
+            }
+            Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+        })();
+
+        if timeout.is_some() {
+            let _ = self
+                .reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(30)));
         }
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+        res
     }
 
     pub fn call_ui(&mut self, params: Value) -> Result<Value, PilotError> {
-        let method = self.default_method.clone();
-        self.call(&method, params)
+        self.call_ui_with_timeout(params, None)
     }
+
+    pub fn call_ui_with_timeout(
+        &mut self,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, PilotError> {
+        let method = self.default_method.clone();
+        self.call_with_timeout(&method, params, timeout)
+    }
+}
+
+fn error_map(err: &PilotError) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("ok".to_owned(), Value::Bool(false));
+    out.insert("code".to_owned(), Value::String(err.code.to_owned()));
+    out.insert("error".to_owned(), Value::String(err.to_string()));
+    out
 }
 
 fn dump_compact(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
 }
 
-fn poll_until<T, F>(timeout: Duration, label: &str, mut f: F) -> Result<T, PilotError>
+fn poll_until_deadline<T, F>(deadline: Instant, label: &str, mut f: F) -> Result<T, PilotError>
 where
-    F: FnMut() -> Result<Option<T>, PilotError>,
+    F: FnMut(Instant) -> Result<Option<T>, PilotError>,
 {
-    let deadline = Instant::now() + timeout;
     loop {
-        if let Some(val) = f()? {
-            return Ok(val);
-        }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(PilotError::failed(format!("timed out waiting for {label}")));
         }
-        std::thread::sleep(Duration::from_millis(25));
+        if let Some(val) = f(deadline)? {
+            if Instant::now() > deadline {
+                return Err(PilotError::failed(format!("timed out waiting for {label}")));
+            }
+            return Ok(val);
+        }
+        let remaining_after = deadline.saturating_duration_since(Instant::now());
+        if remaining_after.is_zero() {
+            return Err(PilotError::failed(format!("timed out waiting for {label}")));
+        }
+        std::thread::sleep(Duration::from_millis(25).min(remaining_after));
     }
 }
 
@@ -169,14 +225,31 @@ impl Session {
         self.transport_failed
     }
 
+    pub fn replace_client(&mut self, client: SocketClient) {
+        self.client = client;
+        self.frame = None;
+        self.selected_window = None;
+        self.last_diff = json!({});
+        self.transport_failed = false;
+        self.revision += 1;
+    }
+
     fn call_ui(&mut self, params: Value) -> Result<Value, PilotError> {
-        match self.client.call_ui(params) {
+        self.call_ui_with_timeout(params, None)
+    }
+
+    fn call_ui_with_timeout(
+        &mut self,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, PilotError> {
+        match self.client.call_ui_with_timeout(params, timeout) {
             Ok(val) => {
                 self.transport_failed = false;
                 Ok(val)
             }
             Err(err) => {
-                if is_transport_error(&err) {
+                if is_transport_error(&err) || err.message == "timed out waiting for reply" {
                     self.transport_failed = true;
                 }
                 Err(err)
@@ -190,9 +263,22 @@ impl Session {
         after: Option<(u64, u64)>,
         timeout: Duration,
     ) -> Result<Value, PilotError> {
-        let mut result = poll_until(timeout, "new GPUI frame", || {
+        self.observe_until(capture, after, Instant::now() + timeout)
+    }
+
+    fn observe_until(
+        &mut self,
+        capture: bool,
+        after: Option<(u64, u64)>,
+        deadline: Instant,
+    ) -> Result<Value, PilotError> {
+        let mut result = poll_until_deadline(deadline, "new GPUI frame", |dl| {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(PilotError::failed("timed out waiting for new GPUI frame"));
+            }
             let params = self.with_window(json!({ "op": "observe", "capture": capture }));
-            let res = self.call_ui(params)?;
+            let res = self.call_ui_with_timeout(params, Some(remaining))?;
             if res.get("ready").and_then(Value::as_bool) != Some(true) {
                 return Ok(None);
             }
@@ -234,8 +320,9 @@ impl Session {
 
     pub fn settle(&mut self) -> Result<(), PilotError> {
         let mut previous: Option<Value> = None;
-        poll_until(Duration::from_secs(3), "stable UI layout", || {
-            self.observe(false, None, Duration::from_secs(5))?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        poll_until_deadline(deadline, "stable UI layout", |dl| {
+            self.observe_until(false, None, dl)?;
             let frame = self.frame.as_ref().unwrap();
             let nodes_sig: Vec<Value> = frame
                 .get("nodes")
@@ -337,10 +424,10 @@ impl Session {
         }
         let condition = Value::Object(args);
         let label = dump_compact(&condition);
-        poll_until(Duration::from_secs_f64(timeout_secs), &label, || {
-            self.observe(false, None, Duration::from_secs(5))?;
-            let frame = self.frame.as_ref().unwrap();
-            if matches(frame, &condition)? {
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs);
+        poll_until_deadline(deadline, &label, |dl| {
+            let exposed = self.observe_until(false, None, dl)?;
+            if matches(&exposed, &condition)? {
                 Ok(Some(()))
             } else {
                 Ok(None)
@@ -380,13 +467,11 @@ impl Session {
         }
         let (condition, effective_target) = wait_for_condition(&target, &state)?;
         let label = format!("{} to be {state}", dump_compact(&target));
-        poll_until(Duration::from_secs_f64(timeout_secs), &label, || {
-            self.observe(false, None, Duration::from_secs(5))?;
-            let frame = self.frame.as_ref().unwrap();
-            Ok(matches(frame, &condition)?.then_some(()))
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs);
+        let exposed = poll_until_deadline(deadline, &label, |dl| {
+            let exposed = self.observe_until(false, None, dl)?;
+            Ok(matches(&exposed, &condition)?.then_some(exposed))
         })?;
-        let frame = self.frame.as_ref().unwrap();
-        let exposed = expose(frame, self.revision, &self.session_tag);
         let nodes = exposed
             .get("nodes")
             .and_then(Value::as_array)
@@ -583,7 +668,9 @@ impl Session {
 
     pub fn request(&mut self, command: Value) -> Value {
         let Some(obj) = command.as_object() else {
-            return json!({ "ok": false, "error": "Expected a JSON object" });
+            return Value::Object(error_map(&PilotError::bad_request(
+                "Expected a JSON object",
+            )));
         };
         let raw_op = obj.get("op").and_then(Value::as_str).unwrap_or("");
         let op = raw_op.strip_prefix("ui.").unwrap_or(raw_op).to_owned();
@@ -605,10 +692,10 @@ impl Session {
                 out
             }
             Err(err) => {
-                let mut out = Map::new();
-                out.insert("ok".to_owned(), Value::Bool(false));
-                out.insert("error".to_owned(), Value::String(err.to_string()));
-                if ACTIONS.contains(&op.as_str()) || op == "expect" || op == "wait_for" {
+                let mut out = error_map(&err);
+                if !self.transport_failed
+                    && (ACTIONS.contains(&op.as_str()) || op == "expect" || op == "wait_for")
+                {
                     match self.observe(true, None, Duration::from_secs(5)) {
                         Ok(_) => {
                             for (k, v) in self.summary() {
@@ -642,7 +729,14 @@ impl Session {
             }
         }
         self.trace.push(Value::Object(record));
-        let _ = self.save();
+        if let Err(save_err) = self.save() {
+            result_map.insert("save_error".to_owned(), Value::String(save_err.to_string()));
+            if result_map.get("ok").and_then(Value::as_bool) == Some(true) {
+                result_map.insert("ok".to_owned(), Value::Bool(false));
+                result_map.insert("code".to_owned(), Value::String(save_err.code.to_owned()));
+                result_map.insert("error".to_owned(), Value::String(save_err.to_string()));
+            }
+        }
 
         result_map.insert("step".to_owned(), json!(step));
         Value::Object(result_map)
@@ -758,13 +852,14 @@ impl Session {
     }
 }
 
-/// Lazily connects a `Session` on the first request and drops it after a transport error
-/// so subsequent requests reconnect cleanly without retrying the failed request.
+/// Lazily connects a `Session` on the first request and reconnects the transport after a
+/// transport error while preserving review state (`trace`, `notes`, `out_dir`, step numbering).
 pub struct LazySession {
     socket: PathBuf,
     method: String,
     out_dir: PathBuf,
     session: Option<Session>,
+    needs_reconnect: bool,
 }
 
 impl LazySession {
@@ -774,27 +869,33 @@ impl LazySession {
             method: method.into(),
             out_dir,
             session: None,
+            needs_reconnect: false,
         }
     }
 
     pub fn request(&mut self, command: Value) -> Value {
-        if self.session.is_none() {
+        if self.session.is_none() || self.needs_reconnect {
             let mut client = match SocketClient::connect(&self.socket, self.method.clone()) {
                 Ok(c) => c,
-                Err(err) => return json!({ "ok": false, "error": err.to_string() }),
+                Err(err) => return Value::Object(error_map(&err)),
             };
             if let Err(err) = client.hello() {
-                return json!({ "ok": false, "error": err.to_string() });
+                return Value::Object(error_map(&err));
             }
-            let session = match Session::new(client, self.out_dir.clone()) {
-                Ok(s) => s,
-                Err(err) => return json!({ "ok": false, "error": err.to_string() }),
-            };
-            self.session = Some(session);
+            if let Some(session) = self.session.as_mut() {
+                session.replace_client(client);
+            } else {
+                let session = match Session::new(client, self.out_dir.clone()) {
+                    Ok(s) => s,
+                    Err(err) => return Value::Object(error_map(&err)),
+                };
+                self.session = Some(session);
+            }
+            self.needs_reconnect = false;
         }
         let out = self.session.as_mut().unwrap().request(command);
         if self.session.as_ref().is_some_and(Session::transport_broken) {
-            self.session = None;
+            self.needs_reconnect = true;
         }
         out
     }

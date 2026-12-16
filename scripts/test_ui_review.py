@@ -4,7 +4,9 @@ import base64
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -392,3 +394,82 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(closed["window_closed"], 2)
         self.assertIsNone(closed["selected_window"])
         self.assertEqual(closed["state"]["window_kind"], "browser")
+
+
+class ExportGpuiPilotTests(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+    SCRIPT = REPO_ROOT / "scripts" / "export_gpui_pilot.sh"
+
+    def test_export_rejects_nonempty_dir_symlink_and_file_without_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Non-empty directory with sentinel + target/sentinel
+            nonempty = root / "nonempty"
+            (nonempty / "target").mkdir(parents=True)
+            (nonempty / "keep.txt").write_text("sentinel", encoding="utf-8")
+            (nonempty / "target" / "keep.bin").write_text("target-sentinel", encoding="utf-8")
+            res = subprocess.run(
+                ["bash", str(self.SCRIPT), str(nonempty)],
+                cwd=self.REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual((nonempty / "keep.txt").read_text(encoding="utf-8"), "sentinel")
+            self.assertEqual((nonempty / "target" / "keep.bin").read_text(encoding="utf-8"), "target-sentinel")
+
+            # 2. Symlink target
+            real_dir = root / "real_dir"
+            real_dir.mkdir()
+            (real_dir / "keep.txt").write_text("real-sentinel", encoding="utf-8")
+            sym = root / "sym_dir"
+            os.symlink(real_dir, sym)
+            res_sym = subprocess.run(
+                ["bash", str(self.SCRIPT), str(sym)],
+                cwd=self.REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_sym.returncode, 0)
+            self.assertEqual((real_dir / "keep.txt").read_text(encoding="utf-8"), "real-sentinel")
+
+            # 3. Regular file target
+            reg_file = root / "regular.txt"
+            reg_file.write_text("file-sentinel", encoding="utf-8")
+            res_file = subprocess.run(
+                ["bash", str(self.SCRIPT), str(reg_file)],
+                cwd=self.REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_file.returncode, 0)
+            self.assertEqual(reg_file.read_text(encoding="utf-8"), "file-sentinel")
+
+    def test_export_with_gpui_path_supports_offline_lockfile(self):
+        gpui_dir = self.REPO_ROOT / "vendor" / "zed" / "crates" / "gpui"
+        if not (gpui_dir / "Cargo.toml").is_file():
+            self.skipTest("vendor/zed/crates/gpui not present")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "exported-pilot"
+            res = subprocess.run(
+                ["bash", str(self.SCRIPT), "--gpui-path", str(gpui_dir), str(target)],
+                cwd=self.REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            cargo_toml = (target / "Cargo.toml").read_text(encoding="utf-8")
+            self.assertIn(f'path = "{gpui_dir.resolve()}"', cargo_toml)
+            self.assertNotIn('git = "https://github.com/zed-industries/zed"', cargo_toml)
+            self.assertTrue((target / "patches" / "gpui-ui-review.patch").is_file())
+
+            lock_res = subprocess.run(
+                ["cargo", "generate-lockfile", "--offline"],
+                cwd=target,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(lock_res.returncode, 0, lock_res.stderr)
+            self.assertTrue((target / "Cargo.lock").is_file())
