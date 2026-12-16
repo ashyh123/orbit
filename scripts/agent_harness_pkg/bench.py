@@ -31,6 +31,7 @@ import concurrent.futures
 import dataclasses
 import datetime
 import json
+import math
 import os
 import pathlib
 import platform
@@ -777,7 +778,24 @@ def run_bench(args: argparse.Namespace) -> int:
         print(exc, file=sys.stderr)
         return 2
     want_load = not args.no_load and ("load" in args.only or not args.only) and "load" not in args.skip
-    levels = [int(x) for x in args.load_levels.split(",") if x.strip()]
+    if not scenarios and not want_load:
+        print("No scenarios selected (see --list)", file=sys.stderr)
+        return 2
+    if scenarios and (args.rounds < 1 or args.runs < 1):
+        print("--rounds and --runs must both be positive", file=sys.stderr)
+        return 2
+    levels = []
+    if want_load:
+        try:
+            levels = [int(x) for x in args.load_levels.split(",")]
+        except ValueError:
+            levels = []
+        if not levels or min(levels) < 1:
+            print("--load-levels requires positive worker counts", file=sys.stderr)
+            return 2
+        if not math.isfinite(args.load_seconds) or args.load_seconds <= 0:
+            print("--load-seconds must be positive and finite", file=sys.stderr)
+            return 2
 
     if screen_is_locked():
         print("Screen is locked; Orbit does not draw a hidden window. Unlock and retry.", file=sys.stderr)
@@ -812,14 +830,14 @@ def run_bench(args: argparse.Namespace) -> int:
                     ctx.close_opened()
                     mcp.call_tool("release", {"summary": "orbit agent bench"}, timeout=15.0)
             rss_mid = sample_orbit_resources(root_pid)
-            load = run_load(app, srv, levels, args.load_seconds, args.load_warmup) if want_load and levels else None
+            load = run_load(app, srv, levels, args.load_seconds, args.load_warmup) if levels else None
             rss_end = sample_orbit_resources(root_pid)
     except HarnessError as exc:
         print(f"HARNESS ERROR: {exc} (logs: {out_dir})", file=sys.stderr)
         return 2
     else:
         load_bad = bool(load) and any(
-            lv["errors"] or not lv["all_workers_proved"] for lv in load["levels"].values()
+            not lv["units"] or lv["errors"] or not lv["all_workers_proved"] for lv in load["levels"].values()
         )
         failed = bool(errors) or load_bad
     finally:
@@ -845,18 +863,19 @@ def run_bench(args: argparse.Namespace) -> int:
           f"(scenarios) -> {resources['rss_mb_end']} MB (load)")
     report = {"meta": meta, "warnings": warnings, "metrics": metrics, "errors": errors, "load": load,
               "resources": resources}
-    if args.out:
-        path = pathlib.Path(args.out)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print(f"Report written to {path}")
-
+    # Read the prior run before --out can replace it.
     compare_ok = True
     if args.compare:
         baseline = json.loads(pathlib.Path(args.compare).read_text(encoding="utf-8"))
         compare_ok, rows = compare_distributions(baseline, report, args.regression_pct, args.alpha)
         print(f"\nvs {args.compare} (regressed = median +{args.regression_pct:.0f}% and p < {args.alpha}):")
         print(format_distribution_table(rows))
+    if args.out:
+        path = pathlib.Path(args.out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"Report written to {path}")
+
     if failed:
         print(f"\nFailures: {errors or 'load errors'} (logs: {out_dir})", file=sys.stderr)
     return 1 if (failed or not compare_ok) else 0

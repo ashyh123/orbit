@@ -3433,14 +3433,11 @@ def _format_perf_table(metrics: dict[str, Any], resources: dict[str, Any]) -> st
 def _run_selected_checks(
     ctx: VerifyContext,
     checks: list[tuple[str, VerifyCheckFn]],
-    only: set[str],
     skip: set[str],
     verbose: bool,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for name, fn in checks:
-        if only and name not in only:
-            continue
         if name in skip:
             results.append({"name": name, "status": SKIPPED, "elapsed_ms": 0.0, "detail": "skipped by --skip"})
             print(f"[{SKIPPED:<5}] {name:<32}     0.0ms  skipped by --skip")
@@ -3489,11 +3486,10 @@ def _run_with_mcp(
         max_rss_growth_mb=float(getattr(args, "max_rss_growth_mb", 150.0)),
         root_pid=root_pid,
     )
-    only = set(getattr(args, "only", None) or [])
     skip = set(getattr(args, "skip", None) or [])
     verbose = bool(getattr(args, "verbose", False))
     try:
-        results = _run_selected_checks(ctx, checks, only, skip, verbose)
+        results = _run_selected_checks(ctx, checks, skip, verbose)
     finally:
         try:
             mcp.call_tool("release", {"summary": "orbit verify", "close": True})
@@ -3504,22 +3500,32 @@ def _run_with_mcp(
 
 
 def run_verify(args: argparse.Namespace) -> int:
-    only_names = set(getattr(args, "only", None) or [])
-    include_leak = bool(getattr(args, "leak", False)) or "cycle-leak-probe" in only_names
-    include_sleep = bool(getattr(args, "sleep", False)) or bool(only_names & {n for n, _ in SLEEP_CHECKS})
-    checks = (
-        list(CHECKS)
-        + (list(LEAK_CHECKS) if include_leak else [])
-        + (list(SLEEP_CHECKS) if include_sleep else [])
-    )
-
+    all_checks = CHECKS + LEAK_CHECKS + SLEEP_CHECKS
     if getattr(args, "list", False):
         leak_names = {n for n, _ in LEAK_CHECKS}
         sleep_names = {n for n, _ in SLEEP_CHECKS}
-        for name, _ in CHECKS + LEAK_CHECKS + SLEEP_CHECKS:
+        for name, _ in all_checks:
             suffix = " (leak)" if name in leak_names else (" (sleep)" if name in sleep_names else "")
             print(f"{name}{suffix}")
         return 0
+
+    only = set(getattr(args, "only", None) or [])
+    skip = set(getattr(args, "skip", None) or [])
+    unknown = (only | skip) - {name for name, _ in all_checks}
+    if unknown:
+        print(f"Unknown check(s): {', '.join(sorted(unknown))} (see --list)", file=sys.stderr)
+        return 2
+    if only:
+        checks = [(name, fn) for name, fn in all_checks if name in only]
+    else:
+        checks = list(CHECKS)
+        if getattr(args, "leak", False):
+            checks.extend(LEAK_CHECKS)
+        if getattr(args, "sleep", False):
+            checks.extend(SLEEP_CHECKS)
+    if not any(name not in skip for name, _ in checks):
+        print("No checks selected after --only/--skip (see --list)", file=sys.stderr)
+        return 2
 
     live = bool(getattr(args, "live", False))
     if not live and screen_is_locked():
@@ -3588,7 +3594,9 @@ def run_verify(args: argparse.Namespace) -> int:
             return 2
 
         counts = {s: sum(1 for r in results if r["status"] == s) for s in (OK, FAILED, SKIPPED)}
-        had_failure = counts[FAILED] > 0
+        if counts[OK] + counts[FAILED] == 0:
+            print("No checks ran. Review the skip reasons or run without --live.", file=sys.stderr)
+        had_failure = counts[FAILED] > 0 or counts[OK] == 0
     finally:
         if out_dir is not None and not bool(getattr(args, "keep_scratch", False)) and not had_failure:
             shutil.rmtree(out_dir, ignore_errors=True)
@@ -3607,12 +3615,7 @@ def run_verify(args: argparse.Namespace) -> int:
         "resources": resources_summary,
     }
 
-    if getattr(args, "out", None):
-        out_path = pathlib.Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print(f"Report written to {out_path}")
-
+    # Read the prior run before --out can replace it.
     compare_ok = True
     if getattr(args, "compare", None):
         baseline = json.loads(pathlib.Path(args.compare).read_text(encoding="utf-8"))
@@ -3621,4 +3624,10 @@ def run_verify(args: argparse.Namespace) -> int:
         print("\nComparison vs baseline:")
         print(format_compare_table(rows, reg_pct))
 
-    return 1 if (counts[FAILED] > 0 or not compare_ok) else 0
+    if getattr(args, "out", None):
+        out_path = pathlib.Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"Report written to {out_path}")
+
+    return 1 if (had_failure or not compare_ok) else 0
