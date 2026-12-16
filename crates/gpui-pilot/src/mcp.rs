@@ -9,6 +9,22 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
+            "name": "ui_windows",
+            "description": "List open inspectable application windows front-to-back.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": "ui_select_window",
+            "description": "Select a target window id for subsequent UI observations and actions, or pass null to follow the frontmost default window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window": { "type": ["integer", "null"], "description": "Window id from ui_windows, or null for default" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "ui_snapshot",
             "description": "Settle layout and observe the current UI accessibility tree without taking a screenshot.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
@@ -308,6 +324,8 @@ mod tests {
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
         for expected in [
+            "ui_windows",
+            "ui_select_window",
             "ui_snapshot",
             "ui_find",
             "ui_click",
@@ -325,7 +343,7 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 16);
     }
 
     #[test]
@@ -365,7 +383,7 @@ mod tests {
             &mut lazy,
         )
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
 
         let call = handle_message_lazy(
             json!({

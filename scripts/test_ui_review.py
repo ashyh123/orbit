@@ -246,3 +246,149 @@ class ReviewTests(unittest.TestCase):
         steps = json.loads((self.out / "steps.json").read_text())
         self.assertIn("after", steps[0])
         self.assertIn("after", steps[1])
+
+    def test_settle_waits_for_token_and_state_changes_with_same_bounds(self):
+        class ChangingStateClient(FakeClient):
+            def __init__(self, frames):
+                super().__init__()
+                self.frames = frames
+
+            def call(self, method, params):
+                if params["op"] == "observe":
+                    idx = min(self.frame, len(self.frames) - 1)
+                    self.frame += 1
+                    return self.frames[idx](self.frame)
+                return super().call(method, params)
+
+        def f1(n):
+            return frame(n)
+
+        def f2(n):
+            res = frame(n)
+            res["nodes"][1]["token"] = "token-2-updated"
+            return res
+
+        def f3(n):
+            res = f2(n)
+            res["state"]["tab_count"] = 3
+            return res
+
+        ui = Review(ChangingStateClient([f1, f2, f3, f3]), self.out)
+        ui.settle()
+        self.assertEqual(ui.client.frame, 4)
+        self.assertEqual(ui.frame["state"]["tab_count"], 3)
+        self.assertEqual(ui.frame["nodes"][1]["token"], "token-2-updated")
+
+    def test_windows_and_select_window_scope_observe_and_action(self):
+        class MultiWindowClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.observes = []
+                self.window_list = [
+                    {"window": 1, "kind": "browser", "title": "Sedna"},
+                    {"window": 2, "kind": "settings", "title": "Settings"},
+                ]
+
+            def call(self, method, params):
+                if method != "dev_verify_ui":
+                    raise AssertionError(method)
+                if params["op"] == "list_windows":
+                    return {"windows": self.window_list}
+                if params["op"] == "observe":
+                    self.observes.append(params)
+                    self.frame += 1
+                    result = frame(self.frame)
+                    if "window" in params:
+                        result["window"] = params["window"]
+                    return result
+                return super().call(method, params)
+
+        client = MultiWindowClient()
+        ui = Review(client, self.out)
+
+        listed = ui.request({"op": "windows"})
+        self.assertTrue(listed["ok"])
+        self.assertEqual(len(listed["windows"]), 2)
+        self.assertIsNone(listed["selected_window"])
+
+        selected = ui.request({"op": "select_window", "window": 2})
+        self.assertTrue(selected["ok"])
+        self.assertEqual(selected["selected_window"], 2)
+        self.assertEqual(client.observes[-1].get("window"), 2)
+
+        clicked = ui.request({"op": "click", "target": selected["nodes"][4]["ref"]})
+        self.assertTrue(clicked["ok"])
+        self.assertEqual(client.writes[-1]["window"], 2)
+
+        bad = ui.request({"op": "select_window", "window": 99})
+        self.assertFalse(bad["ok"])
+        self.assertIn("Unknown window id", bad["error"])
+
+        bad_bool = ui.request({"op": "select_window", "window": True})
+        self.assertFalse(bad_bool["ok"])
+
+        reset = ui.request({"op": "select_window", "window": None})
+        self.assertTrue(reset["ok"])
+        self.assertIsNone(reset["selected_window"])
+        self.assertNotIn("window", client.observes[-1])
+
+        ref_after_reset = reset["nodes"][4]["ref"]
+        clicked_after_reset = ui.request({"op": "click", "target": ref_after_reset})
+        self.assertTrue(clicked_after_reset["ok"])
+        self.assertNotIn("window", client.writes[-1])
+
+    def test_disconnected_error_code_on_broken_transport(self):
+        class DeadClient:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def call(self, method, params):
+                raise self.exc
+
+        for exc in (BrokenPipeError("broken pipe"), ConnectionResetError("reset"), EOFError("eof")):
+            with self.subTest(exc=type(exc).__name__):
+                ui = Review(DeadClient(exc), self.out)
+                res = ui.request({"op": "snapshot"})
+                self.assertFalse(res["ok"])
+                self.assertEqual(res.get("code"), "disconnected")
+                self.assertIn(str(exc), res["error"])
+
+    def test_action_closing_pinned_window_unpins_and_falls_back(self):
+        class ClosingWindowClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.window_2_open = True
+
+            def call(self, method, params):
+                if method != "dev_verify_ui":
+                    raise AssertionError(method)
+                if params["op"] == "list_windows":
+                    windows = [{"window": 1, "kind": "browser", "title": "Main"}]
+                    if self.window_2_open:
+                        windows.append({"window": 2, "kind": "settings", "title": "Settings"})
+                    return {"windows": windows}
+                if params["op"] == "observe":
+                    req_win = params.get("window")
+                    if req_win == 2 and not self.window_2_open:
+                        raise CliError("stale_ref", "Requested window is no longer available.")
+                    self.frame += 1
+                    res = frame(self.frame)
+                    res["window"] = req_win or 1
+                    res["state"] = {"window_kind": "settings" if req_win == 2 else "browser"}
+                    return res
+                if params["op"] == "press":
+                    self.window_2_open = False
+                    self.frame += 1
+                    return {"dispatched": True, "frame": self.frame}
+                return super().call(method, params)
+
+        ui = Review(ClosingWindowClient(), self.out)
+        selected = ui.request({"op": "select_window", "window": 2})
+        self.assertTrue(selected["ok"])
+        self.assertEqual(selected["selected_window"], 2)
+
+        closed = ui.request({"op": "press", "key": "cmd-w"})
+        self.assertTrue(closed["ok"])
+        self.assertEqual(closed["window_closed"], 2)
+        self.assertIsNone(closed["selected_window"])
+        self.assertEqual(closed["state"]["window_kind"], "browser")

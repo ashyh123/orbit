@@ -79,6 +79,7 @@
 | [BUG-070](#bug-070) | 已修复 | [P2] 输入到一半的数字和日期被当成空字段，休眠后内容消失 | `crates/orbit-browser-core/src/idle.rs` | 2026-12-15 |
 | [BUG-071](#bug-071) | 已修复 | [P2] 未编辑的日期时间和邮箱控件会阻止标签休眠 | `crates/orbit-browser-core/src/idle.rs` | 2026-12-15 |
 | [BUG-072](#bug-072) | 已修复 | [P1] 验证空跑、无可比指标或没有有效热切换时仍可能通过 | `scripts/agent_harness_pkg/`、`scripts/{smoke_test,perf_space}.py` | 2026-12-15 |
+| [BUG-073](#bug-073) | 已修复 | [P0] 页面查找框（FindBar）按 Enter 触发 TextInput 换行 panic 导致浏览器崩溃 | `app/src/text_input.rs`、`app/src/browser/{find_bar,folders,sidebar}.rs` | 2026-12-16 |
 
 ---
 
@@ -903,3 +904,13 @@
 - **修复** 启动前校验筛选条件，运行后检查有效样本与可比指标。读完基线再写新报告。等目标 Space 的切换事件完成，再分组统计热切换、唤醒和中断。
 - **验证** [命令与比较测试](../scripts/test_harness_results.py)和[切换统计测试](../scripts/test_perf_space.py)。真机用不同指标集交叉比较，两种命令均返回 1。同路径复验也返回 1。全部中断的 24 条记录判失败，另一次运行单列准备阶段 1 次和有效热切换 24 次。
 - **提交** `fd11981`。
+
+---
+
+<a id="bug-073"></a>
+## BUG-073　页面查找框（FindBar）按 Enter 触发 TextInput 换行 panic 导致浏览器崩溃
+
+- **状态** `已修复` · P0 · 2026-12-16 · `app/src/text_input.rs`、`app/src/browser/{find_bar,folders,sidebar}.rs`
+- **根因** `TextInput` 仅支持单行渲染，调用 GPUI `shape_line` 时若包含 `\n` 或 `\r` 会直接 panic；此前仅 `paste()` 过滤了换行，`set_text`、`replace_text_in_range`、`replace_and_mark_text_in_range` 与 `prepaint` 均未防御，且 `find_bar`、`folders`、`sidebar` 的 `on_key_down` 未在提交/取消键上调用 `cx.stop_propagation()`，导致模拟 IME 或回车输入（`key_char: Some("\n")`）穿透写入 `TextInput`。
+- **修复** 在 `TextInput` 新增 `strip_line_breaks` 统一剥离 `set_text`、`replace_text_in_range`（空选区且非组合态下收到纯换行直接早退）、`replace_and_mark_text_in_range` 和 `TextElement::prepaint` 中的 `\n`/`\r` 并夹紧偏移范围（保留 `paste()` 用空格连接多行文本的行为）；同时在 `on_find_key`、`on_folder_edit_key` 和 `render_sidebar_filter_bar` 的提交/取消分支补充 `cx.stop_propagation()`。
+- **验证** `cargo test -p orbit-browser --lib text_input` 与 `cargo test -p orbit-browser --lib find_bar` 均通过（新增 `strip_line_breaks_removes_cr_and_lf_without_allocating_clean_text`）。

@@ -38,7 +38,7 @@ const PAGE_DARK: u32 = 0x1c1c1e;
 struct Open(Option<WindowHandle<SettingsWindow>>);
 impl Global for Open {}
 
-pub(super) struct SettingsWindow {
+pub(crate) struct SettingsWindow {
     page: Entity<Webview>,
     /// The page's own address, which it is brought back to if it leaves.
     url: String,
@@ -162,6 +162,10 @@ impl SettingsWindow {
     fn edit(&self, command: EditCommand, cx: &App) {
         self.page.read(cx).edit(command);
     }
+
+    pub(crate) fn review_url(&self) -> &str {
+        &self.url
+    }
 }
 
 /// Clamps candidate settings window bounds into `visible` (the target
@@ -229,6 +233,9 @@ impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let surface = if is_dark() { PAGE_DARK } else { PAGE_LIGHT };
         let title = div()
+            .id("settings-title")
+            .role(gpui::Role::Heading)
+            .aria_label(crate::i18n::t("设置", "Settings"))
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -241,6 +248,8 @@ impl Render for SettingsWindow {
             .child(crate::i18n::t("设置", "Settings"));
         let el = div()
             .id("settings-window")
+            .role(gpui::Role::Group)
+            .aria_label(crate::i18n::t("设置", "Settings"))
             .size_full()
             .flex()
             .flex_col()

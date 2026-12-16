@@ -10,6 +10,7 @@ pub mod code {
     pub const BAD_REQUEST: &str = "bad_request";
     pub const STALE_REF: &str = "stale_ref";
     pub const FAILED: &str = "failed";
+    pub const DISCONNECTED: &str = "disconnected";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +40,13 @@ impl PilotError {
             message: msg.into(),
         }
     }
+
+    pub fn disconnected(msg: impl Into<String>) -> Self {
+        Self {
+            code: code::DISCONNECTED,
+            message: msg.into(),
+        }
+    }
 }
 
 impl fmt::Display for PilotError {
@@ -52,6 +60,7 @@ impl std::error::Error for PilotError {}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    ListWindows {},
     Observe {
         #[serde(default)]
         capture: bool,
@@ -717,5 +726,20 @@ mod tests {
         assert!(wait_for_condition(&json!({"id": "x", "disabled": true}), "enabled").is_err());
         assert!(wait_for_condition(&json!({"id": "x", "disabled": false}), "disabled").is_err());
         assert!(wait_for_condition(&json!({"id": "x", "hit": false}), "hit").is_err());
+    }
+
+    #[test]
+    fn list_windows_deserializes_and_disconnected_error_uses_code() {
+        let op: Operation = serde_json::from_value(json!({ "op": "list_windows" })).unwrap();
+        assert!(matches!(op, Operation::ListWindows {}));
+        assert!(
+            serde_json::from_value::<Operation>(json!({ "op": "list_windows", "extra": 1 }))
+                .is_err()
+        );
+
+        let err = PilotError::disconnected("peer closed connection");
+        assert_eq!(err.code, code::DISCONNECTED);
+        assert_eq!(err.message, "peer closed connection");
+        assert_eq!(err.to_string(), "disconnected: peer closed connection");
     }
 }

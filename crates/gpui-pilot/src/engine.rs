@@ -172,7 +172,7 @@ pub fn act(
     let position =
         || position.ok_or_else(|| PilotError::bad_request("Control has no exposed hit target"));
     match op {
-        Operation::Observe { .. } => unreachable!(),
+        Operation::ListWindows {} | Operation::Observe { .. } => unreachable!(),
         Operation::Press { key } => {
             if node["role"] != "Window" && node["focused"] != true {
                 return Err(PilotError::bad_request("Keyboard target is not focused"));
@@ -209,10 +209,13 @@ pub fn act(
         }
         Operation::Hover {} => mouse_move(w, cx, position()?, false),
         Operation::Scroll { dx, dy } => {
+            let p = position()?;
+            mouse_move(w, cx, p, false);
             w.dispatch_event(
                 PlatformInput::ScrollWheel(ScrollWheelEvent {
-                    position: position()?,
+                    position: p,
                     delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                    touch_phase: gpui::TouchPhase::Moved,
                     ..Default::default()
                 }),
                 cx,
@@ -380,6 +383,18 @@ where
         .as_object_mut()
         .and_then(|map| map.remove("guard"))
         .unwrap_or_default();
+    let target_window = match params.as_object_mut().and_then(|map| map.remove("window")) {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(id) => Some(id),
+            None => {
+                respond(Err(PilotError::bad_request(
+                    "window must be an unsigned integer",
+                )));
+                return;
+            }
+        },
+    };
     let op: Operation = match serde_json::from_value(params) {
         Ok(op) => op,
         Err(e) => {
@@ -387,7 +402,11 @@ where
             return;
         }
     };
-    let surface = match host.surface(cx) {
+    if matches!(op, Operation::ListWindows {}) {
+        respond(Ok(json!({ "windows": host.list_windows(cx) })));
+        return;
+    }
+    let surface = match host.surface_for_window(target_window, cx) {
         Ok(s) => s,
         Err(e) => {
             respond(Err(e));

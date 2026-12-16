@@ -171,10 +171,19 @@ class Review:
         self.trace = []
         self.notes = []
         self.last_diff = {}
+        self.selected_window = None
+
+    def _with_window(self, params):
+        if self.selected_window is not None:
+            return {**params, "window": self.selected_window}
+        return params
 
     def observe(self, capture=False, *, after=None, timeout=5):
         def read():
-            result = self.client.call("dev_verify_ui", {"op": "observe", "capture": capture})
+            result = self.client.call(
+                "dev_verify_ui",
+                self._with_window({"op": "observe", "capture": capture}),
+            )
             if not result["ready"]:
                 return None
             if after and result["surface"] == after[0] and result["frame"] <= after[1]:
@@ -200,12 +209,36 @@ class Review:
         def stable():
             nonlocal previous
             self.observe()
-            geometry = (self.frame["surface"], [(n["key"], n["bounds"], n["focused"])
-                                               for n in self.frame["nodes"]])
+            geometry = (
+                self.frame.get("window"),
+                self.frame["surface"],
+                self.frame.get("layer"),
+                self.frame.get("focus"),
+                self.frame.get("state"),
+                [(n["key"], n.get("token"), n["bounds"], n["focused"]) for n in self.frame["nodes"]],
+            )
             same, previous = geometry == previous, geometry
             return same
 
         poll_until(stable, bool, timeout=3, label="stable UI layout")
+
+    def windows(self):
+        result = self.client.call("dev_verify_ui", {"op": "list_windows"})
+        return {**result, "selected_window": self.selected_window}
+
+    def select_window(self, args):
+        if args.keys() - {"window"}:
+            raise ValueError("Expected optional window id or null")
+        window = args.get("window")
+        if window is not None:
+            if isinstance(window, bool) or not isinstance(window, int):
+                raise ValueError("window must be an integer id or null")
+            listed = self.client.call("dev_verify_ui", {"op": "list_windows"})
+            if not any(isinstance(w, dict) and w.get("window") == window for w in listed.get("windows", [])):
+                raise ValueError(f"Unknown window id: {window}")
+        self.selected_window = window
+        self.frame = None
+        return {**self.observe(), "selected_window": self.selected_window}
 
     def expect(self, args):
         timeout = float(args.pop("timeout", 5))
@@ -264,13 +297,40 @@ class Review:
         if "guard" in args:
             raise ValueError("Guard is internal")
         # Never retry an action. Only the read side is polled.
-        ack = self.client.call("dev_verify_ui", {"op": op, "guard": guard, **args})
+        ack = self.client.call(
+            "dev_verify_ui",
+            self._with_window({"op": op, "guard": guard, **args}),
+        )
         if ack.get("dispatched") is not True:
             raise HarnessError("Missing dispatch acknowledgement")
-        self.observe(after=(before["surface"], ack["frame"]))
-        self.settle()
+        closed_window = None
+        try:
+            self.observe(after=(before["surface"], ack["frame"]))
+            self.settle()
+        except CliError as exc:
+            is_stale = getattr(exc, "code", None) == "stale_ref" or str(exc).startswith("stale_ref")
+            if self.selected_window is not None and is_stale:
+                listed = self.client.call("dev_verify_ui", {"op": "list_windows"})
+                still_open = any(
+                    isinstance(w, dict) and w.get("window") == self.selected_window
+                    for w in listed.get("windows", [])
+                )
+                if not still_open:
+                    closed_window = self.selected_window
+                    self.selected_window = None
+                    self.frame = None
+                    self.observe()
+                    self.settle()
+                else:
+                    raise
+            else:
+                raise
         self.last_diff = diff(before, self.frame)
-        return {"dispatched": found[0]["id"], **self.summary(), "diff": self.last_diff}
+        result = {"dispatched": found[0]["id"], **self.summary(), "diff": self.last_diff}
+        if closed_window is not None:
+            result["window_closed"] = closed_window
+            result["selected_window"] = None
+        return result
 
     def execute(self, op, args):
         if op in ACTIONS:
@@ -285,6 +345,10 @@ class Review:
             return {"matches": find(expose(self.frame, self.revision, self.session)["nodes"], args["target"])}
         if op == "diff" and not args:
             return self.last_diff
+        if op == "windows" and not args:
+            return self.windows()
+        if op == "select_window":
+            return self.select_window(args)
         if op in ("snapshot", "screenshot") and not args:
             self.settle()
             return self.observe(capture=op == "screenshot")
@@ -307,6 +371,8 @@ class Review:
         start = time.monotonic()
         try:
             result = {"ok": True, **self.execute(op, args)}
+        except (BrokenPipeError, ConnectionResetError, EOFError) as exc:
+            result = {"ok": False, "code": "disconnected", "error": str(exc)}
         except (AssertionError, ValueError, TypeError, CliError, TimeoutError, HarnessError) as exc:
             result = {"ok": False, "error": str(exc)}
             if op in ACTIONS | {"expect", "wait_for"}:

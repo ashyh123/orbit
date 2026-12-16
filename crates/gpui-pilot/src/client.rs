@@ -14,11 +14,7 @@ use crate::protocol::{
 
 /// Returns true when `err` indicates a broken or unreachable socket transport.
 pub fn is_transport_error(err: &PilotError) -> bool {
-    err.code == code::FAILED
-        && (err.message.starts_with("connect ")
-            || err.message.starts_with("socket write failed")
-            || err.message.starts_with("socket read failed")
-            || err.message.starts_with("socket closed unexpectedly"))
+    err.code == code::DISCONNECTED
 }
 
 /// Newline-delimited JSON-RPC client over a local Unix domain socket.
@@ -32,7 +28,7 @@ pub struct SocketClient {
 impl SocketClient {
     pub fn connect(path: &Path, default_method: impl Into<String>) -> Result<Self, PilotError> {
         let stream = UnixStream::connect(path)
-            .map_err(|e| PilotError::failed(format!("connect {}: {e}", path.display())))?;
+            .map_err(|e| PilotError::disconnected(format!("connect {}: {e}", path.display())))?;
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .map_err(|e| PilotError::failed(e.to_string()))?;
@@ -68,15 +64,15 @@ impl SocketClient {
         self.writer
             .write_all(line.as_bytes())
             .and_then(|_| self.writer.flush())
-            .map_err(|e| PilotError::failed(format!("socket write failed: {e}")))?;
+            .map_err(|e| PilotError::disconnected(format!("socket write failed: {e}")))?;
 
         let mut resp_line = String::new();
         let n = self
             .reader
             .read_line(&mut resp_line)
-            .map_err(|e| PilotError::failed(format!("socket read failed: {e}")))?;
+            .map_err(|e| PilotError::disconnected(format!("socket read failed: {e}")))?;
         if n == 0 {
-            return Err(PilotError::failed("socket closed unexpectedly"));
+            return Err(PilotError::disconnected("peer closed connection"));
         }
         let resp: Value = serde_json::from_str(resp_line.trim())
             .map_err(|e| PilotError::failed(format!("invalid JSON reply: {e}")))?;
@@ -89,6 +85,7 @@ impl SocketClient {
             return Err(match code_str {
                 "bad_request" => PilotError::bad_request(msg),
                 "stale_ref" => PilotError::stale_ref(msg),
+                "disconnected" => PilotError::disconnected(msg),
                 _ => PilotError::failed(msg),
             });
         }
@@ -132,6 +129,7 @@ pub struct Session {
     trace: Vec<Value>,
     notes: Vec<Value>,
     last_diff: Value,
+    selected_window: Option<u64>,
     transport_failed: bool,
 }
 
@@ -153,8 +151,18 @@ impl Session {
             trace: Vec::new(),
             notes: Vec::new(),
             last_diff: json!({}),
+            selected_window: None,
             transport_failed: false,
         })
+    }
+
+    fn with_window(&self, mut params: Value) -> Value {
+        if let Some(id) = self.selected_window {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("window".to_owned(), json!(id));
+            }
+        }
+        params
     }
 
     pub fn transport_broken(&self) -> bool {
@@ -183,7 +191,8 @@ impl Session {
         timeout: Duration,
     ) -> Result<Value, PilotError> {
         let mut result = poll_until(timeout, "new GPUI frame", || {
-            let res = self.call_ui(json!({ "op": "observe", "capture": capture }))?;
+            let params = self.with_window(json!({ "op": "observe", "capture": capture }));
+            let res = self.call_ui(params)?;
             if res.get("ready").and_then(Value::as_bool) != Some(true) {
                 return Ok(None);
             }
@@ -228,20 +237,80 @@ impl Session {
         poll_until(Duration::from_secs(3), "stable UI layout", || {
             self.observe(false, None, Duration::from_secs(5))?;
             let frame = self.frame.as_ref().unwrap();
-            let nodes_geom: Vec<Value> = frame
+            let nodes_sig: Vec<Value> = frame
                 .get("nodes")
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
-                        .map(|n| json!([n.get("key"), n.get("bounds"), n.get("focused")]))
+                        .map(|n| {
+                            json!([
+                                n.get("key"),
+                                n.get("token"),
+                                n.get("bounds"),
+                                n.get("focused")
+                            ])
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
-            let geometry = json!([frame.get("surface"), nodes_geom]);
-            let same = previous.as_ref() == Some(&geometry);
-            previous = Some(geometry);
+            let signature = json!([
+                frame.get("window"),
+                frame.get("surface"),
+                frame.get("layer"),
+                frame.get("focus"),
+                frame.get("state"),
+                nodes_sig
+            ]);
+            let same = previous.as_ref() == Some(&signature);
+            previous = Some(signature);
             Ok(same.then_some(()))
         })
+    }
+
+    pub fn windows(&mut self) -> Result<Value, PilotError> {
+        let mut res = self.call_ui(json!({ "op": "list_windows" }))?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("selected_window".to_owned(), json!(self.selected_window));
+        }
+        Ok(res)
+    }
+
+    pub fn select_window(&mut self, mut args: Map<String, Value>) -> Result<Value, PilotError> {
+        for key in args.keys() {
+            if key != "window" {
+                return Err(PilotError::bad_request(format!(
+                    "Unknown select_window field: {key}"
+                )));
+            }
+        }
+        let target = match args.remove("window") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                PilotError::bad_request("window must be an unsigned integer or null")
+            })?),
+        };
+        if let Some(id) = target {
+            let listing = self.call_ui(json!({ "op": "list_windows" }))?;
+            let found = listing
+                .get("windows")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|w| w.get("window").and_then(Value::as_u64) == Some(id))
+                });
+            if !found {
+                return Err(PilotError::stale_ref(
+                    "Requested window is no longer available. List windows again.",
+                ));
+            }
+        }
+        self.selected_window = target;
+        self.frame = None;
+        let mut frame = self.observe(false, None, Duration::from_secs(5))?;
+        if let Some(obj) = frame.as_object_mut() {
+            obj.insert("selected_window".to_owned(), json!(self.selected_window));
+        }
+        Ok(frame)
     }
 
     fn summary(&self) -> Map<String, Value> {
@@ -382,18 +451,47 @@ impl Session {
         payload.insert("guard".to_owned(), guard);
 
         // Single write: never retry an action.
-        let ack = self.call_ui(Value::Object(payload))?;
+        let ack = self.call_ui(self.with_window(Value::Object(payload)))?;
         if ack.get("dispatched").and_then(Value::as_bool) != Some(true) {
             return Err(PilotError::failed("Missing dispatch acknowledgement"));
         }
         let prev_surface = before.get("surface").and_then(Value::as_u64).unwrap_or(0);
         let ack_frame = ack.get("frame").and_then(Value::as_u64).unwrap_or(0);
-        self.observe(
-            false,
-            Some((prev_surface, ack_frame)),
-            Duration::from_secs(5),
-        )?;
-        self.settle()?;
+        let mut closed_window: Option<u64> = None;
+        let post = self
+            .observe(
+                false,
+                Some((prev_surface, ack_frame)),
+                Duration::from_secs(5),
+            )
+            .and_then(|_| self.settle());
+        if let Err(err) = post {
+            if err.code == code::STALE_REF {
+                if let Some(pinned) = self.selected_window {
+                    let listing = self.call_ui(json!({ "op": "list_windows" }))?;
+                    let still_open = listing
+                        .get("windows")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|w| w.get("window").and_then(Value::as_u64) == Some(pinned))
+                        });
+                    if !still_open {
+                        closed_window = Some(pinned);
+                        self.selected_window = None;
+                        self.frame = None;
+                        self.observe(false, None, Duration::from_secs(5))?;
+                        self.settle()?;
+                    } else {
+                        return Err(err);
+                    }
+                } else {
+                    return Err(err);
+                }
+            } else {
+                return Err(err);
+            }
+        }
         let after = self.frame.as_ref().unwrap();
         self.last_diff = diff(&before, after);
 
@@ -403,12 +501,22 @@ impl Session {
             matched.get("id").cloned().unwrap_or(Value::Null),
         );
         out.insert("diff".to_owned(), self.last_diff.clone());
+        if let Some(closed) = closed_window {
+            out.insert("window_closed".to_owned(), json!(closed));
+            out.insert("selected_window".to_owned(), Value::Null);
+        }
         Ok(Value::Object(out))
     }
 
     pub fn execute(&mut self, op: &str, args: Map<String, Value>) -> Result<Value, PilotError> {
         if ACTIONS.contains(&op) {
             return self.action(op, args);
+        }
+        if op == "windows" && args.is_empty() {
+            return self.windows();
+        }
+        if op == "select_window" {
+            return self.select_window(args);
         }
         if op == "expect" {
             return self.expect(args);

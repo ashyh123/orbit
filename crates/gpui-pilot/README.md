@@ -8,10 +8,10 @@ Licensed under `MIT OR Apache-2.0`.
 
 - `protocol`: Wire operations (`deny_unknown_fields`), guard tokens, snapshot ref exposure, semantic selector matching (`find`, `within`, `contains`, `disabled`), `diff`, and `matches`.
 - `compositor`: Premultiplied RGBA layer compositing with offset & clipping support, plus base64 PNG encoding.
-- `host` (macOS + `gpui` feature): `OverlaySurface`, `HostSurface`, and the `UiReviewHost` trait.
+- `host` (macOS + `gpui` feature): `OverlaySurface`, `HostSurface`, and the `UiReviewHost` trait (including multi-window `list_windows` and `surface_for_window`).
 - `engine` (macOS + `gpui` feature): Scene inspection, 2D fallback hit-testing, guarded pointer/keyboard/text/scroll/drag/resize dispatch, and background PNG encoding.
-- `client`: Unix-socket newline-delimited JSON-RPC client, `LazySession` (lazy connect and reconnect on the next request after transport failure), and stateful `Session` (`wait_for`, `report.md`, `steps.json`, failure screenshots).
-- `mcp`: Stdio MCP JSON-RPC 2.0 server framing (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) exposing 14 `ui_*` tools including `ui_wait_for`.
+- `client`: Unix-socket newline-delimited JSON-RPC client, `LazySession` (lazy connect and reconnect on the next request after transport failure), and stateful `Session` (`windows`, `select_window`, `wait_for`, `report.md`, `steps.json`, failure screenshots).
+- `mcp`: Stdio MCP JSON-RPC 2.0 server framing (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) exposing 16 `ui_*` tools including `ui_wait_for`, `ui_windows`, and `ui_select_window`.
 - `gpui-pilot` binary: Interactive JSONL shell (default, eager connect) or `--mcp` server (lazy connect).
 
 ## Usage
@@ -29,10 +29,12 @@ gpui-pilot --socket /path/to/app.sock --mcp --out target/ui-review
 
 In an exported standalone repo, `--no-default-features` skips compiling GPUI, though Cargo still resolves optional git dependencies when generating `Cargo.lock` unless you override Zed locally via `.cargo/config.toml` (`[patch."https://github.com/zed-industries/zed"]`).
 
-### Waiting & MCP Connection Behavior
+### Waiting, Multi-Window & MCP Connection Behavior
 
 - `ui_wait_for` / `wait_for`: Accepts a selector `target` (not a snapshot ref), optional `state` (`visible` [default] / `hidden` / `focused` / `enabled` / `disabled` / `hit`), and optional `timeout` (seconds, default `5`, max `60`). Polls read-only snapshots until the condition holds and returns the matched nodes.
-- Lazy `--mcp` mode: `initialize`, `ping`, and `tools/list` succeed before the target app starts. Socket connection happens on the first `tools/call`, and if the app restarts or the socket drops, the session reconnects on the next request without retrying the failed one.
+- Layout `settle()`: Compares window id, surface, layer, focus, app state, and per-node `(key, token, bounds, focused)` across consecutive frames so token or state transitions are waited out even when bounds stay unchanged.
+- Multi-window (`ui_windows` / `ui_select_window`): Hosts implement `UiReviewHost::list_windows` and `surface_for_window` to enumerate and inspect secondary windows (such as Settings). Passing `window: <id>` targets that window for subsequent `observe` and action calls; passing `window: null` resets to the primary window.
+- Lazy `--mcp` mode & `disconnected`: `initialize`, `ping`, and `tools/list` succeed before the target app starts. Socket connection happens on the first `tools/call`. Transport failures (`BrokenPipeError` / `ConnectionResetError` / `EOFError` in Python or dropped socket in Rust) return structured `code: "disconnected"` without retrying the failed request, and reconnect on the next request.
 
 ## Patching GPUI
 

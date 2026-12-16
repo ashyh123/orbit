@@ -6,11 +6,11 @@
 
 Sedna 的原生 GPUI 评审引擎已解耦到独立的 [`crates/gpui-pilot/`](../crates/gpui-pilot/README.md) crate（`MIT OR Apache-2.0`，零 `orbit-*` 依赖）：
 
-- **宿主适配层**：`app/src/cli/ui_review.rs` 仅通过 `UiReviewHost` trait 暴露主窗口、覆盖层（`space_dialog`、`command_bar`、`hub` 等）和可见状态。
+- **宿主适配层**：`app/src/cli/ui_review.rs` 仅通过 `UiReviewHost` trait（含多窗口 `list_windows` 与 `surface_for_window`）暴露主窗口、附属窗口（如 Settings）、覆盖层（`space_dialog`、`command_bar`、`hub` 等）和可见状态。
 - **独立引擎**：`crates/gpui-pilot` 负责协议解析、令牌校验、2D 命中点采样、输入分发以及主窗口与小尺寸覆盖层的带偏移 alpha 合成截图。
 - **原生 CLI 与 MCP**：除了 `just ui-review`，也可以直接使用 Rust `gpui-pilot` 二进制连接隔离实例的私有 `cli.sock`：
   - 交互式 JSONL 会话：`gpui-pilot --socket <path>`
-  - stdio MCP 服务：`gpui-pilot --socket <path> --mcp`（暴露 14 个工具：`ui_snapshot`、`ui_find`、`ui_click`、`ui_hover`、`ui_drag`、`ui_scroll`、`ui_type`、`ui_press`、`ui_resize`、`ui_diff`、`ui_expect`、`ui_wait_for`、`ui_screenshot`、`ui_note`；采用惰性 socket 连接，应用启动前即可响应 `initialize` / `ping` / `tools/list`，应用重启断开后会在下次请求时自动重连）
+  - stdio MCP 服务：`gpui-pilot --socket <path> --mcp`（暴露 16 个工具：`ui_snapshot`、`ui_find`、`ui_click`、`ui_hover`、`ui_drag`、`ui_scroll`、`ui_type`、`ui_press`、`ui_resize`、`ui_diff`、`ui_expect`、`ui_wait_for`、`ui_screenshot`、`ui_note`、`ui_windows`、`ui_select_window`；采用惰性 socket 连接，应用启动前即可响应 `initialize` / `ping` / `tools/list`，应用重启断开时返回 `code: "disconnected"` 并在下次请求时自动重连）
 - **独立导出**：运行 `bash scripts/export_gpui_pilot.sh <target-dir>` 可将 `crates/gpui-pilot/` 与 `patches/gpui-ui-review.patch` 导出为独立仓库。`--no-default-features` 可跳过编译 GPUI（在主仓库内 `vendor/zed` 为本地路径，导出后的独立仓库在生成 `Cargo.lock` 时仍会解析固定版本的 Zed git 依赖，离线或使用本地补丁副本时需在 `.cargo/config.toml` 中通过 `[patch."https://github.com/zed-industries/zed"]` 覆盖）。
 
 ## 准备
@@ -60,6 +60,9 @@ just ui-review --bundle "target/preview/Sedna Preview.app"
 - `ui.press` 接受 GPUI 的 `key`，如 `cmd-l`、`escape`、`cmd-shift-t`。`ui.type` 向有焦点的普通文本框提交 `text`。`ui.resize` 在主窗口接受 `width`、`height`，尺寸仍受应用约束。
 - `ui.diff` 返回上次操作的控件增删、属性变化和浏览状态差异。`ui.expect` 组合校验 `layer`、`focus`、`state` 的字段与 `target` 选择器。默认至少匹配一个，可设精确 `count`（零表示消失）。`timeout` 默认 5 秒，最多 60 秒。分发成功后应独立断言预期效果。
 - `ui.wait_for` 按选择器轮询等待控件达到指定状态，支持 `target`（选择器对象，不接受快照 `ref`）、`state`（`visible`、`hidden`、`focused`、`enabled`、`disabled`、`hit`，默认 `visible`）和 `timeout`（默认 5 秒，最多 60 秒），返回匹配到的节点列表。
+- `ui.windows` 列出宿主通过 `UiReviewHost::list_windows` 暴露的可用窗口并返回当前 `selected_window`。`ui.select_window` 接受可选整数 `window`（或 `null` 重置回主窗口），校验窗口存在后切换后续 `observe` / 操作的目标窗口（经 `UiReviewHost::surface_for_window` 解析），并清空旧帧重新观察。
+- `settle()` 稳定性判定覆盖窗口 ID、`surface`、`layer`、`focus`、`state` 以及各节点的 `(key, token, bounds, focused)`，即使控件位置尺寸未变，也会等待令牌或状态稳定。
+- 传输层断开（如 `BrokenPipeError`、`ConnectionResetError`、`EOFError`）时，请求会返回结构化的 `{"ok":false,"code":"disconnected","error":...}`，不会对已失败操作自动重试。
 - `ui.screenshot` 保存 PNG 和快照。`ui.note` 接受 `kind`（`task`、`friction`、`defect`、`unverified`）、`text` 和可选 `priority`（P0–P3）。每步写入 `target/ui-review/<run-id>/`，包含 `report.md`、`steps.json`、`run.json`、截图及浏览器日志。退出发 `quit` 或 EOF。交互过程中错误会返回 `ok:false`，可继续探索。脚本验收请用下列命令，失败返回非零。
 
 ```sh

@@ -13,5 +13,5 @@ pub mod host;
 #[cfg(all(target_os = "macos", feature = "gpui"))]
 pub use engine::handle_request;
 #[cfg(all(target_os = "macos", feature = "gpui"))]
-pub use host::{HostSurface, OverlaySurface, UiReviewHost};
+pub use host::{HostSurface, OverlaySurface, UiReviewHost, WindowInfo};
 pub use protocol::{code, PilotError};

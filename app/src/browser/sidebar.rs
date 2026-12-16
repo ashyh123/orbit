@@ -604,12 +604,18 @@ impl BrowserWindow {
                 .id("sidebar-filter-bar")
                 .role(Role::Group)
                 .aria_label(t("筛选标签页和历史记录", "Filter tabs and history"))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if let Some(FieldKey::Cancel) = FieldKey::of(&event.keystroke) {
-                        cx.stop_propagation();
-                        this.close_sidebar_filter(window, cx);
-                    }
-                }))
+                .on_key_down(cx.listener(
+                    |this, event: &KeyDownEvent, window, cx| match FieldKey::of(&event.keystroke) {
+                        Some(FieldKey::Cancel) => {
+                            cx.stop_propagation();
+                            this.close_sidebar_filter(window, cx);
+                        }
+                        Some(FieldKey::Submit { .. }) => {
+                            cx.stop_propagation();
+                        }
+                        None => {}
+                    },
+                ))
                 .flex()
                 .flex_shrink_0()
                 .items_center()

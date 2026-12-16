@@ -116,3 +116,26 @@ def check(ui, pages, args):
          target={"role": "TextInput", "focused": True})
     step("press", key="cmd-w")
     step("expect", state={"tab_count": 2, "active_tab_url": before})
+
+    # FindBar Enter regression guard (BUG-073): open find bar, type, press Enter, dismiss with Escape.
+    step("press", key="cmd-f")
+    step("wait_for", target={"role": "TextInput"}, state="focused")
+    step("type", text="Orbit")
+    step("press", key="enter")
+    step("press", key="escape")
+    step("expect", layer="browser", focus="page", state={"active_tab_url": before})
+
+    # Multi-window inspection guard: open Settings, locate it via windows, select it, close and reset.
+    step("press", key="cmd-,")
+    windows_result = step("windows")
+    settings_win = next(
+        (w for w in windows_result.get("windows", []) if w.get("kind") == "settings"),
+        None,
+    )
+    if settings_win is None:
+        raise HarnessError(f"Expected settings window in {windows_result.get('windows')}")
+    step("select_window", window=settings_win["window"])
+    step("expect", target={"id": "settings-window"})
+    step("press", key="cmd-w")
+    step("select_window", window=None)
+    step("expect", layer="browser", focus="page", state={"active_tab_url": before})
