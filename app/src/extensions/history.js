@@ -8,9 +8,23 @@ const BATCH = 200;
 // A pause in typing before looking anything up.
 const SEARCH_DELAY = 150;
 let shown = [];
+let cursor = null;
 // Bumped by each new search, so a slow old answer cannot replace a newer one.
 let generation = 0;
 let timer;
+
+const SCHEME = '{{scheme}}' === '{' + '{scheme}}' ? 'sedna' : '{{scheme}}';
+const CORE_ID = chrome?.runtime?.id || location.host;
+const BRIDGE_DIRS = new Set(['orbit_bridge', 'bark_bridge']);
+const BUILTIN_PAGES = {
+  'manage.html': 'extensions',
+  'settings.html': 'settings',
+  'history.html': 'history',
+  'downloads.html': 'downloads',
+  'reader.html': 'reader',
+  'welcome.html': 'welcome',
+  'about.html': 'about',
+};
 
 const I18N = {
   title: ['历史记录', 'History'],
@@ -28,7 +42,35 @@ const dayName = (date) => {
   return date.toLocaleDateString(orbit.isZh() ? 'zh-CN' : 'en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
 };
 
+const parseBridgePage = (url) => {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'chrome-extension:') return null;
+    const parts = parsed.pathname.replace(/^\/+/, '').split('/');
+    if (parts.length !== 2 || !BRIDGE_DIRS.has(parts[0])) return null;
+    return { extId: parsed.host, file: parts[1] };
+  } catch {
+    return null;
+  }
+};
+
+const isInternalPage = (url) => {
+  const page = parseBridgePage(url);
+  if (!page) return false;
+  if (page.file === 'host.html') return true;
+  return page.extId === CORE_ID && page.file === 'probe.html';
+};
+
+const builtinUrl = (url) => {
+  const page = parseBridgePage(url);
+  if (!page || page.extId !== CORE_ID) return null;
+  const name = BUILTIN_PAGES[page.file];
+  return name ? `${SCHEME}://${name}` : null;
+};
+
 const host = (url) => {
+  const builtin = builtinUrl(url);
+  if (builtin) return builtin;
   try {
     return new URL(url).host;
   } catch {
@@ -73,18 +115,23 @@ const render = () => {
 const load = async (fresh) => {
   generation += 1;
   const mine = generation;
-  const oldest = shown.at(-1)?.lastVisitTime;
+  const prevCursor = fresh ? null : cursor;
   const found = await chrome.history.search({
     text: search.value,
     startTime: 0,
-    endTime: fresh || !oldest ? Date.now() : oldest,
+    endTime: prevCursor ?? Date.now(),
     maxResults: BATCH,
   });
   if (mine !== generation) return;
+  const nextCursor = found.at(-1)?.lastVisitTime ?? null;
+  cursor = fresh ? nextCursor : (nextCursor ?? prevCursor);
   const known = new Set(fresh ? [] : shown.map((item) => item.id));
-  const added = found.filter((item) => !known.has(item.id));
+  const added = found.filter((item) => !isInternalPage(item.url) && !known.has(item.id));
   shown = fresh ? added : [...shown, ...added];
-  more.hidden = added.length === 0 || found.length < BATCH;
+  more.hidden =
+    found.length < BATCH ||
+    nextCursor == null ||
+    (!fresh && nextCursor === prevCursor && added.length === 0);
   render();
 };
 

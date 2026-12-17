@@ -511,4 +511,32 @@ mod tests {
             assert_eq!(parsed.key, expected.key, "{chrome}");
         }
     }
+
+    #[test]
+    fn history_builtin_page_map_matches_pages() {
+        let history_js = include_str!("extensions/history.js");
+        let start = history_js
+            .find("const BUILTIN_PAGES = {")
+            .expect("BUILTIN_PAGES map in history.js");
+        let block = &history_js[start..];
+        let end = block.find("};").expect("end of BUILTIN_PAGES");
+        let map_body = &block[..end];
+
+        let mut js_entries = 0usize;
+        for line in map_body.lines().skip(1) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                js_entries += 1;
+            }
+        }
+        assert_eq!(js_entries, PAGES.len());
+
+        for (name, file) in PAGES {
+            let expected = format!("'{file}': '{name}'");
+            assert!(
+                map_body.contains(&expected),
+                "history.js BUILTIN_PAGES missing {expected}"
+            );
+        }
+    }
 }
