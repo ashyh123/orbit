@@ -141,6 +141,8 @@ pub(crate) struct PageState {
     /// What the menu on screen was opened on.
     context_target: RefCell<Option<ContextTarget>>,
     find: Cell<FindResult>,
+    last_find_query: RefCell<String>,
+    last_find_scrolled: Cell<Option<(i32, i32)>>,
     download_dir: PathBuf,
     /// Whether the page lives in an ephemeral request context.
     private: bool,
@@ -176,6 +178,8 @@ impl PageState {
             context_menu,
             context_target: RefCell::new(None),
             find: Cell::new(FindResult::default()),
+            last_find_query: RefCell::new(String::new()),
+            last_find_scrolled: Cell::new(None),
             download_dir,
             private,
             answers_requests,
@@ -200,6 +204,38 @@ impl PageState {
 
     pub(crate) fn clear_find_result(&self) {
         self.find.set(FindResult::default());
+        self.last_find_query.borrow_mut().clear();
+        self.last_find_scrolled.set(None);
+    }
+
+    /// Records the start of a find operation and returns whether `text`
+    /// matches the previous find query (`find_next`). Resets the scroll
+    /// deduplication key so each explicit find or step can scroll.
+    pub(crate) fn begin_find(&self, text: &str) -> bool {
+        self.last_find_scrolled.set(None);
+        let mut last = self.last_find_query.borrow_mut();
+        if *last == text {
+            true
+        } else {
+            last.clear();
+            last.push_str(text);
+            false
+        }
+    }
+
+    /// Returns `true` the first time a final callback arrives for
+    /// `(identifier, active_match_ordinal)` since the last `begin_find`.
+    pub(crate) fn should_scroll_find_match(
+        &self,
+        identifier: i32,
+        active_match_ordinal: i32,
+    ) -> bool {
+        let key = (identifier, active_match_ordinal);
+        if self.last_find_scrolled.get() == Some(key) {
+            return false;
+        }
+        self.last_find_scrolled.set(Some(key));
+        true
     }
 
     /// See [`crate::Webview::hold_in_place`].
@@ -1221,10 +1257,10 @@ wrap_find_handler! {
     impl FindHandler {
         fn on_find_result(
             &self,
-            _browser: Option<&mut Browser>,
-            _identifier: ::std::os::raw::c_int,
+            browser: Option<&mut Browser>,
+            identifier: ::std::os::raw::c_int,
             count: ::std::os::raw::c_int,
-            _selection_rect: Option<&Rect>,
+            selection_rect: Option<&Rect>,
             active_match_ordinal: ::std::os::raw::c_int,
             final_update: ::std::os::raw::c_int,
         ) {
@@ -1233,6 +1269,33 @@ wrap_find_handler! {
                 active: active_match_ordinal.max(0) as u32,
                 finished: final_update != 0,
             });
+            if final_update != 0 && count > 0 && active_match_ordinal > 0 {
+                if let Some(rect) = selection_rect {
+                    if (rect.width > 0 || rect.height > 0)
+                        && self
+                            .page
+                            .should_scroll_find_match(identifier, active_match_ordinal)
+                    {
+                        let zoom = browser
+                            .as_deref()
+                            .and_then(|b| b.host())
+                            .map(|h| 1.2_f64.powf(h.zoom_level()))
+                            .filter(|z| z.is_finite() && *z > 0.0)
+                            .unwrap_or(1.0);
+                        let js = find_scroll_into_view_js(
+                            rect.x,
+                            rect.y,
+                            rect.width,
+                            rect.height,
+                            zoom,
+                        );
+                        if let Some(frame) = browser.and_then(|b| b.main_frame()) {
+                            frame.execute_java_script(Some(&js.as_str().into()), None, 0);
+                        }
+                        self.page.shared.renderer_bridge().bump_dirty();
+                    }
+                }
+            }
             self.page.shared.mark_dirty();
         }
     }
@@ -1332,6 +1395,100 @@ fn may_go(held: Option<&str>, showing: &str, broken: bool, url: &str) -> bool {
     // That page, its fragment aside: not another file or query.
     let page = url.split('#').next().unwrap_or_default();
     page == held && (url != showing || broken)
+}
+
+/// Computes the CSS-pixel scroll delta `(dx, dy)` needed to center a
+/// viewport-DIP match rectangle `(x, y, width, height)` inside a CSS
+/// viewport of `(viewport_width, viewport_height)` at `zoom`.
+/// Returns `None` when the match is already fully inside the viewport.
+#[cfg_attr(not(test), allow(dead_code))]
+fn find_match_scroll_delta(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    zoom: f64,
+    viewport_width: f64,
+    viewport_height: f64,
+) -> Option<(f64, f64)> {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    if !viewport_width.is_finite()
+        || !viewport_height.is_finite()
+        || viewport_width <= 0.0
+        || viewport_height <= 0.0
+    {
+        return None;
+    }
+    let left = f64::from(x) / zoom;
+    let top = f64::from(y) / zoom;
+    let w = f64::from(width).max(0.0) / zoom;
+    let h = f64::from(height).max(0.0) / zoom;
+    let right = left + w;
+    let bottom = top + h;
+    let in_x = left >= 0.0 && right <= viewport_width;
+    let in_y = top >= 0.0 && bottom <= viewport_height;
+    if in_x && in_y {
+        return None;
+    }
+    let dx = if in_x {
+        0.0
+    } else {
+        (left + w / 2.0) - viewport_width / 2.0
+    };
+    let dy = if in_y {
+        0.0
+    } else {
+        (top + h / 2.0) - viewport_height / 2.0
+    };
+    if dx == 0.0 && dy == 0.0 {
+        None
+    } else {
+        Some((dx, dy))
+    }
+}
+
+/// Builds the JavaScript snippet that scrolls an off-screen find match
+/// `(x, y, width, height)` (in viewport DIPs) into the center of the
+/// viewport, falling back to scrollable SPA containers if `window.scrollBy`
+/// does not move `window.scrollX`/`window.scrollY`.
+fn find_scroll_into_view_js(x: i32, y: i32, width: i32, height: i32, zoom: f64) -> String {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    format!(
+        "(function(){{\
+        var z={zoom},vw=window.innerWidth,vh=window.innerHeight;\
+        if(!(vw>0&&vh>0))return;\
+        var l=({x})/z,t=({y})/z,w=Math.max(0,{width})/z,h=Math.max(0,{height})/z;\
+        var inX=l>=0&&l+w<=vw,inY=t>=0&&t+h<=vh;\
+        if(inX&&inY)return;\
+        var dx=inX?0:(l+w/2)-vw/2,dy=inY?0:(t+h/2)-vh/2;\
+        if(dx===0&&dy===0)return;\
+        var px=window.scrollX,py=window.scrollY;\
+        window.scrollBy({{left:dx,top:dy,behavior:'instant'}});\
+        if(window.scrollX!==px||window.scrollY!==py)return;\
+        var seen=new Set(),els=document.elementsFromPoint(vw/2,vh/2);\
+        for(var i=0;i<els.length;i++){{\
+        var el=els[i];\
+        if(!el||el===document.documentElement||el===document.body||seen.has(el))continue;\
+        seen.add(el);\
+        var cs=getComputedStyle(el);\
+        var cy=dy!==0&&el.scrollHeight>el.clientHeight&&(cs.overflowY==='auto'||cs.overflowY==='scroll'||cs.overflowY==='overlay');\
+        var cx=dx!==0&&el.scrollWidth>el.clientWidth&&(cs.overflowX==='auto'||cs.overflowX==='scroll'||cs.overflowX==='overlay');\
+        if(!cx&&!cy)continue;\
+        var sx=el.scrollLeft,sy=el.scrollTop;\
+        if(cx)el.scrollLeft+=dx;\
+        if(cy)el.scrollTop+=dy;\
+        if(el.scrollLeft!==sx||el.scrollTop!==sy)break;\
+        }}\
+        }})()"
+    )
 }
 
 #[cfg(test)]
@@ -1488,5 +1645,63 @@ mod tests {
         assert!(trailing_dir.is_dir());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn begin_find_tracks_first_next_and_reset() {
+        let page = test_page_state(std::env::temp_dir());
+        assert!(!page.begin_find("needle"));
+        assert!(page.begin_find("needle"));
+        assert!(!page.begin_find("other"));
+        assert!(page.begin_find("other"));
+
+        page.clear_find_result();
+        assert!(!page.begin_find("other"));
+    }
+
+    #[test]
+    fn should_scroll_find_match_dedups_until_reset() {
+        let page = test_page_state(std::env::temp_dir());
+        assert!(page.should_scroll_find_match(7, 1));
+        assert!(!page.should_scroll_find_match(7, 1));
+        assert!(page.should_scroll_find_match(7, 2));
+
+        assert!(!page.begin_find("same"));
+        assert!(page.should_scroll_find_match(7, 2));
+
+        page.clear_find_result();
+        assert!(page.should_scroll_find_match(7, 2));
+    }
+
+    #[test]
+    fn find_match_scroll_delta_in_viewport_is_noop() {
+        assert_eq!(
+            find_match_scroll_delta(120, 300, 80, 20, 1.0, 1280.0, 802.0),
+            None
+        );
+        assert_eq!(
+            find_match_scroll_delta(0, 0, 1280, 802, 1.0, 1280.0, 802.0),
+            None
+        );
+    }
+
+    #[test]
+    fn find_match_scroll_delta_centers_offscreen_match() {
+        assert_eq!(
+            find_match_scroll_delta(100, 3197, 80, 20, 1.0, 1280.0, 802.0),
+            Some((0.0, 2806.0))
+        );
+    }
+
+    #[test]
+    fn find_match_scroll_delta_scales_by_zoom() {
+        assert_eq!(
+            find_match_scroll_delta(100, 3197, 80, 20, 2.0, 1280.0, 802.0),
+            Some((0.0, 1202.5))
+        );
+        let js = find_scroll_into_view_js(100, 3197, 80, 20, 2.0);
+        assert!(js.contains("var z=2,"));
+        assert!(js.contains("window.scrollBy"));
+        assert!(js.contains("elementsFromPoint"));
     }
 }

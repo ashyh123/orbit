@@ -1490,10 +1490,12 @@ impl Webview {
     pub fn find(&self, text: &str, forward: bool) {
         let Some(host) = self.host() else { return };
         if text.is_empty() {
+            self.page.clear_find_result();
             host.stop_finding(1);
             return;
         }
-        host.find(Some(&text.into()), forward as _, 0, 1);
+        let find_next = self.page.begin_find(text);
+        host.find(Some(&text.into()), forward as _, 0, find_next as _);
     }
 
     /// Ends a find, clearing the highlights.
