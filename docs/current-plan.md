@@ -1,18 +1,18 @@
 # Sedna 当前计划
 
-2026-12-16 更新 · [文档索引](README.md) · [产品路线图](agent-roadmap.md) · [验证指南](development.md#testing-and-typechecking) · [Bug 台账](bugs.md)
+2026-12-17 更新 · [文档索引](README.md) · [产品路线图](agent-roadmap.md) · [验证指南](development.md#testing-and-typechecking) · [Bug 台账](bugs.md)
 
-**战略聚焦：全面收缩至 macOS 单端打磨，将 Sedna 建设为纯本地 Personal Agent（PA）脚手架。**
-Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”的纯脚手架原则；通过聚焦 macOS 原生日常体验、重构核心 UI、开放用户的真实登录态（Profile 与 Cookie）与通用采集能力、并把本地 Skills 体系做成一等能力，让任意外部 Personal Agent 都能安全高效地接管、收集并向用户反馈信息。
+**战略聚焦：全面收缩至 macOS 单端打磨，将 Sedna 建设为纯本地 Personal Agent（PA）脚手架与安全身份网关。**
+Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”的纯脚手架原则；通过聚焦 macOS 原生日常体验、重构核心 UI、为外部 PA 提供**常驻已登录 Space、通用 Cookie/Profile 上下文采集、以及按 Profile 硬隔离的凭证盲填代理（Vault Broker）**，让任意外部 Personal Agent 都能在不接触明文密码的前提下，安全高效地接管、收集并向用户反馈信息。
 
 ## 里程碑总览
 
 | 里程碑 | 优先级 | 主题 | 核心目标与验收标准 |
 | --- | --- | --- | --- |
-| **M0** | P0 | **彻底收缩至 macOS-only（已完成）** | 下线 Windows / Linux CI 任务并清理非 macOS 跨平台代码路径；`just fmt-check && just clippy && just test` 与 macOS CI 全绿，仓库不再维护多端构建负担 |
+| **M0** | P0 | **彻底收缩至 macOS-only（已完成）** | 下线 Windows / Linux CI 任务并清理非 macOS 跨平台代码路径；`just fmt-check && just clippy && just test` 与 macOS 打包全绿，仓库不再维护多端构建负担 |
 | **M1** | P0 | **基础 UI 视觉与布局重构** | 重构侧栏、顶栏、命令栏（`⌘L`/`⌘T`）与新标签页的视觉质感与信息密度；双布局均通过 `just ui-review --check`、`just smoke`，按键响应与焦点/中文输入零回退 |
-| **M2** | P0 | **Personal Agent 通用脚手架** | 围绕“只要有 Cookie 和 Profile 就能打通一切”，建设会话资产发现、真实浏览器上下文通用采集、登录/2FA 平滑交接与本地 API/Webhook 交付通道 |
-| **M3** | P1 | **本地 Skills 体系升级** | 将 `~/.sedna/skills` 升级为带参数/输出 Schema、域与登录态前置检查、故障诊断的一等本地技能平台，并自动暴露给 `sedna mcp` 与外部 PA |
+| **M2** | P0 | **Personal Agent 脚手架与安全身份网关** | 围绕“有 Cookie/Profile 即可打通一切 + 明文密码不进大模型”，建设常驻已登录 Space、通用上下文采集、Profile 硬隔离的原子盲填凭证代理（对接 Keychain / 1Password / Passkey）与本地 API/Webhook 交付通道 |
+| **M3** | P2（按需收敛） | **轻量本地配方（登录/轮询/内部 API）** | 不建重型通用 Skills 平台（高层 Skills 归属外部 PA）；保留并小幅增强 `~/.sedna/skills`，仅服务零明文登录配方（调用盲填原语）、零 token 定时轮询与高探索成本内部 API 配方 |
 
 ---
 
@@ -28,27 +28,51 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 - **聚焦范围**：围绕日常浏览主界面做重构，而非零散修补：
   1. **侧栏（Sidebar）**：Spaces 切换、固定标签与文件夹、Today 分区、筛选与后台状态的信息层级与视觉降噪。
   2. **顶栏与顶部标签模式（Toolbar / Top Tabs）**：控件间距、标签可读性、扩展与空间状态入口收敛。
-  3. **命令栏（Command Bar）**：`⌘L` / `⌘T` 的排版、搜索/历史/本地 Skills 触发体验与首字回显速度。
+  3. **命令栏（Command Bar）**：`⌘L` / `⌘T` 的排版、搜索/历史/本地配方触发体验与首字回显速度。
   4. **新标签页（New Tab Page）**：整体视觉质感、快捷方式与日常启动信息密度。
 - **推进方式**：先做设计/原型对齐，再分模块增量落地，避免与主干热点文件产生大面积冲突。
 - **完成标准**：侧栏与顶栏双布局均通过 `just ui-review --check` 与 `just smoke`；⌘T、⌘L、焦点恢复、中文输入法（IME）、窄窗口及浅/深色主题无回归。
 
-## M2：Personal Agent 通用脚手架（只要有 Cookie 和 Profile 就能打通一切）
+## M2：Personal Agent 脚手架与安全身份网关
 
-不预先写死特定站点爬虫，而是为任意外部 Personal Agent 提供统一的已登录站点底座：
+不预先写死特定站点爬虫，也不重复造密码管理器，而是为任意外部 Personal Agent 提供**浏览器内核层的活会话底座与零明文身份执行网关**：
 
-- **会话资产发现（Auth Context & Session Inventory）**：让外部 PA 能查询可用 Profile、Space 与已登录域名会话状态，支持 Chrome / Arc / Safari / Firefox 的 Cookie 与 Profile 导入及主 Profile / `clone_space` 静默复用，无需前台切走用户视线。
-- **通用已登录采集（Universal Authenticated Collection）**：强化真实浏览器上下文 `fetch` / `fetchAll`、结构化感知（`p.describe`、`p.collections`、`p.changes`、网络/XHR 捕获），让 PA 对任意已登录站点都能以低 token、高确定性的 JSON 读取内容。
-- **平滑鉴权交接（Auth Handoff）**：当任意站点遇到登录过期、验证码或 2FA 时，统一触发通知并定位到对应标签页让用户登录一次，完成后无感交还给 PA 继续执行。
+### 1. 常驻已登录 Space 与通用采集（Session-First）
+- **常驻 PA 工作区（Warm PA Space）**：支持用户在一个 Space 中长期常驻高频核心站点（邮箱、X、搜索、工作后台等），免受误休眠影响、保持真实 Profile 与 Cookie 活会话，让外部 PA 直接秒级读取与执行，而无需维护脆弱的 DOM 脚本。
+- **会话资产发现（Auth Context & Session Inventory）**：向外部 PA 暴露可用 Profile、Space、常驻标签与已登录域名状态，支持 Chrome / Arc / Safari / Firefox 的 Cookie 与 Profile 导入及主 Profile / `clone_space` 静默复用，不打断前台浏览。
+- **通用已登录采集与探索加速**：强化真实浏览器上下文 `fetch` / `fetchAll`、结构化感知（`p.describe`、`p.collections`、`p.changes`）与按需 Network/XHR 捕获，把复杂站点的接口探索压到极少轮次，以低 token、高确定性 JSON 返回结果。
+
+### 2. 凭证隔离与原子盲填（Profile-Scoped Credential Vault Broker）
+针对“Agent 需要自动登录/续期，但明文密码与 2FA 密钥绝不能进入 LLM 上下文”的核心矛盾，在 Sedna 内核层提供类似 1Password / Passkey 理念、面向 Agent 运行时的凭证执行代理：
+
+- **复用权威凭证源**：不自造密码管理器，向下直连用户已有的 **macOS Keychain**、**1Password CLI（`op`）** 与 **Passkey（WebAuthn）**。
+- **统一暴露给 MCP、CLI 与 Skills**：保持 Slim 工具面，只新增极简不透明原语并在 `SKILL.md` / MCP 说明中让 Agent 自动感知：
+  - `auth_list`（CLI: `sedna auth list` / SDK: `p.auth.list()`）：仅返回当前作用域下的脱敏句柄 `{ id, domain, label, has_totp }`，永不返回明文密码或 TOTP 种子。
+  - `auth_login` / `auth_fill`（CLI: `sedna auth login <id>` / SDK: `p.auth.login(id)` / `p.auth.fill(id, field)`）：由 Sedna 原生 Rust 在**原子登录事务**内执行——严格校验当前页面真实 Origin（拒绝钓鱼域、跨域 iframe 与非 HTTPS）→ 按站点风险策略静默执行或弹一次 macOS Touch ID 确认 → 期间锁死 Agent 的 `eval`/DOM 读取/截屏权限 → 本地取密并填表、计算 TOTP、提交并等待离开登录页拿到 Session Cookie → 清理内存并将已登录标签交还给 Agent（仅返回 `{ ok, logged_in, url }`）。
+- **Profile / Space 级硬隔离不变量（强制执行）**：
+
+| Space / Profile 类型 | 能否感知凭证目录（`auth_list`） | 能否执行盲填登录（`auth_login` / `auth_fill`） | 登录/测试产生的凭据是否持久化 |
+| --- | --- | --- | --- |
+| **Main / 命名日常 Profile** | 仅可见绑定到该 Profile 的脱敏元数据 | 允许（按站点风险策略静默或 Touch ID） | 按用户配置写回对应 Keychain / 1Password |
+| **独立多 Profile（如 Work）** | 仅可见绑定到该 Profile 的命名空间 / Vault，严禁跨 Profile 串号 | 仅限该 Profile 对应凭证 | 仅写回该 Profile 对应库 |
+| **`clone_space`（克隆任务空间）** | 默认继承活 Cookie；密码库默认关闭或仅显式开启 `vault: "read_only"` | 仅显式授权时允许重登 | **禁止写回**（防临时任务污染主库） |
+| **`ephemeral` / `isolated` / 私密窗口 / 测试环境** | **强制返回空**（`vault_available: false`，禁止枚举探测） | **直接拒绝** | **零落盘**，销毁即清空，零残留 |
+
+### 3. 平滑鉴权交接与 PA 桥接交付
+- **平滑鉴权交接（Auth Handoff）**：遇到强制真人在场的硬件 Passkey（Touch ID）、OAuth 授权页或强人机校验（Turnstile / reCAPTCHA）时，统一触发通知并定位到对应标签让用户处理一次，完成后无缝交还 PA 继续执行。
 - **PA 桥接与交付（Bridge & Delivery）**：在 `sedna mcp` / `sedna run` / `agent.sock` 之上补齐本地 API、页面监听/事件回调与 Webhook 投递，方便外部 PA 定时或按事件拉取并把结果反馈给用户。
-- **完成标准**：任意已登录网站均可通过统一接口完成发现、采集、状态回传与异常登录接管，且不打断用户前台浏览。
 
-## M3：本地 Skills 体系升级（基于 `~/.sedna/skills`）
+- **M2 完成标准**：任意已登录站点均可通过统一接口完成发现、采集、状态回传与异常登录接管；盲填原语在 MCP/CLI/SDK 全链路不泄露明文；`ephemeral`/`isolated`/测试空间对主密码库严格零可见、零盲填、零落盘，均有单测与隔离真机验证覆盖。
 
-- **结构化 Skill 契约**：升级 [skills_store.rs](../crates/orbit-agent/src/skills_store.rs)，为 `<name>.js` + `.meta.json` 增加入参 Schema、输出结构说明、依赖域名与登录态前置校验、只读/写入分级及执行诊断信息（站点 DOM 变更时定位失效步骤）。
-- **自动发现与双端调用**：保存的本地 Skill 自动暴露给 `sedna mcp` 与 `sedna skill` CLI，并在命令栏（`⌘L`）和浏览器界面中支持检索与一键运行。
-- **录制 → 固化闭环**：打通 `sedna record` / Agent 生成脚本到保存为本地 Skill 的链路，让任何已登录站点的工作流都能快速沉淀为可复用资产。
-- **完成标准**：覆盖「录制/保存 → Schema 与登录态预检 → MCP/CLI 自动发现与执行 → 失效诊断」完整单测与真机验证。
+## M3：轻量本地配方（按需收敛，基于 `~/.sedna/skills`）
+
+明确架构边界：**通用高层 Skills、记忆与任务编排归属外部 Personal Agent，Sedna 不重复建设重型通用 Skills 平台**（避免“双脑分裂”与脆弱 DOM 脚本维护负担）。保留并小幅增强现有轻量 [skills_store.rs](../crates/orbit-agent/src/skills_store.rs)（`sedna skill save/run` + `⌘L` 检索），仅聚焦三类高价值、确定性的窄场景：
+
+1. **零明文登录配方（Login Recipes）**：针对多步奇葩登录页（先填邮箱点 Next、再填密码、再填 2FA），配方中只存步骤与 `p.auth.fill(id, ...)` 盲填占位符——脚本文件零敏感信息，可安全供 Agent 读写，并天然受 M2 的 Profile × Vault 硬隔离矩阵约束。
+2. **零 LLM 成本后台定时轮询**：用浏览器真实登录态发轻量 `fetch`（毫秒级、0 token），仅在检测到实际变化时通过 Webhook 唤醒外部 PA。
+3. **高探索成本的稳定内部 API 配方 & `⌘L` 快捷动作**：将一次网络抓包换来的稳定内部 API 调用或常用页面导出动作沉淀为极简本地脚本。
+
+- **完成标准**：支持在本地配方中安全调用 `p.auth.*` 盲填占位符且不落盘任何密钥；`sedna skill` 与 `⌘L` 保持轻量可用，覆盖单测与真机验证。
 
 ---
 
