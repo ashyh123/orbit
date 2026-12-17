@@ -3,6 +3,20 @@
 mod observe;
 use observe::{timeout, Expectation};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::protocol::{
+    code, diff, expose, find, has_ref, matches, wait_for_condition, PilotError, ACTIONS,
+};
+
+mod wire;
+pub use wire::{is_transport_error, SocketClient};
+
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
@@ -12,19 +26,6 @@ enum Outcome {
     Dispatched,
     Verified,
 }
-
-use base64::{engine::general_purpose::STANDARD, Engine};
-use serde_json::{json, Map, Value};
-use std::fs;
-use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use crate::protocol::{
-    code, diff, expose, find, has_ref, matches, wait_for_condition, PilotError, ACTIONS,
-};
-
-mod wire;
-pub use wire::{is_transport_error, SocketClient};
 
 fn error_map(err: &PilotError) -> Map<String, Value> {
     let mut out = Map::new();
@@ -85,7 +86,12 @@ impl Session {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let session_tag = format!("{:08x}.", (nanos as u32) ^ std::process::id());
+        static SESSION: AtomicU64 = AtomicU64::new(0);
+        let session_tag = format!(
+            "{:x}.{nanos:x}.{:x}.",
+            std::process::id(),
+            SESSION.fetch_add(1, Ordering::Relaxed)
+        );
         Ok(Self {
             client,
             out_dir,
@@ -273,6 +279,11 @@ impl Session {
                 )));
             }
         }
+        if self.selection_required && !args.contains_key("window") {
+            return Err(PilotError::bad_request(
+                "After reconnect, specify window or explicit null",
+            ));
+        }
         let target = match args.remove("window") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_u64().ok_or_else(|| {
@@ -296,6 +307,7 @@ impl Session {
         }
         self.selection_required = false;
         self.selected_window = target;
+        self.last_diff = json!({});
         self.frame = None;
         let mut frame = self.observe(false, None, Duration::from_secs(5))?;
         if let Some(obj) = frame.as_object_mut() {
@@ -369,6 +381,9 @@ impl Session {
     pub fn action(&mut self, op: &str, mut args: Map<String, Value>) -> Result<Value, PilotError> {
         self.last_diff = json!({});
         self.outcome = Outcome::NotSent;
+        if !ACTIONS.contains(&op) {
+            return Err(PilotError::bad_request("Expected an input operation"));
+        }
         let expectation = args.remove("expect").map(Expectation::parse).transpose()?;
         if self.frame.is_none() {
             return Err(PilotError::bad_request("Observe before acting"));
@@ -416,6 +431,9 @@ impl Session {
         });
         let mut payload = args;
         payload.insert("op".to_owned(), Value::String(op.to_owned()));
+        // Reject malformed input before entering the uncertain dispatch phase.
+        serde_json::from_value::<crate::protocol::Operation>(Value::Object(payload.clone()))
+            .map_err(|e| PilotError::bad_request(e.to_string()))?;
         payload.insert("guard".to_owned(), guard);
 
         // Single write: never retry an action.
@@ -525,7 +543,7 @@ impl Session {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            return Ok(json!({ "matches": find(nodes, target)? }));
+            return Ok(json!({ "matches": find(nodes, target)?, "revision": self.revision }));
         }
         if op == "diff" && args.is_empty() {
             return Ok(self.last_diff.clone());

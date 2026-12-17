@@ -10,6 +10,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,13 +24,15 @@ struct Host {
 
 impl Host {
     fn new() -> Self {
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = fs::canonicalize("/tmp")
             .unwrap()
-            .join(format!("pilot-{}-{nonce}", std::process::id()));
+            .join(format!("pilot-{}-{nonce}-{seq}", std::process::id()));
         let path = dir.join("ui.sock");
         assert!(path.as_os_str().len() <= 103);
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -258,6 +261,7 @@ fn timeout_then_windows(mcp: bool, partial: bool) {
     let steps: Vec<Value> = serde_json::from_str(&trace).unwrap();
     assert_eq!(steps.len(), 6);
     assert!(steps[4].get("after").is_none());
+    assert_eq!(steps[4]["outcome"], "unknown");
 }
 
 #[test]
@@ -307,6 +311,10 @@ fn wrong_shape_invalidates_pinned_window_and_refs_until_explicit_reselection() {
         session.request(json!({"op":"snapshot"}))["code"],
         "stale_ref"
     );
+    assert_eq!(
+        session.request(json!({"op":"select_window"}))["code"],
+        "bad_request"
+    );
     let new = session.request(select);
     assert_eq!(new["ok"], true);
     assert_ne!(old, &new["nodes"][0]["ref"]);
@@ -340,4 +348,142 @@ fn unterminated_handshake_and_wrong_protocol_permanently_close_the_stream() {
         assert_eq!(client.hello().unwrap_err().code, "disconnected");
         server.join().unwrap();
     }
+}
+
+// Run the compiled shell against a delayed state transition. A press is
+// acknowledged immediately, but its effect appears only on observation five.
+fn batch(lines: &[&str], success: bool, presses: u64) -> Vec<Value> {
+    let host = Host::new();
+    let out = host.dir.join("out");
+    let mut process = Process(
+        Command::new(env!("CARGO_BIN_EXE_gpui-pilot"))
+            .env("HOME", &host.dir)
+            .arg("--socket")
+            .arg(&host.path)
+            .args(["--method", "test_ui", "--batch"])
+            .arg("--out")
+            .arg(&out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = process.0.stdin.take().unwrap();
+    writeln!(stdin, "{}", lines.join("\n")).unwrap();
+    drop(stdin);
+    let mut peer = host.handshake();
+    let (mut tick, mut acted, mut count) = (0_u64, None, 0_u64);
+    loop {
+        let mut line = String::new();
+        if peer.0.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let req: Value = serde_json::from_str(&line).unwrap();
+        let params = &req["params"];
+        match params["op"].as_str().unwrap() {
+            "observe" => {
+                tick += 1;
+                let mut view = frame();
+                view["frame"] = json!(tick);
+                view["state"]["done"] = json!(acted.is_some_and(|at: u64| tick >= at + 5));
+                if params["capture"] == true {
+                    view["png"] = json!("iVBORw0KGgo=");
+                }
+                peer.reply(&req, view);
+            }
+            "press" => {
+                assert!(params.get("expect").is_none());
+                assert_eq!(params["guard"]["token"], "private-token");
+                acted = Some(tick);
+                count += 1;
+                peer.reply(&req, json!({"dispatched":true,"frame":tick}));
+            }
+            _ => panic!("Unexpected dispatch {params}"),
+        }
+    }
+    let replies: Vec<Value> = BufReader::new(process.0.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(process.0.wait().unwrap().success(), success, "{replies:?}");
+    assert_eq!(count, presses);
+    assert!(replies.last().unwrap().get("report").is_some());
+    replies
+}
+
+#[test]
+fn postconditions_retry_observations_only_and_report_actual_outcome() {
+    let snap = r#"{"op":"snapshot"}"#;
+    let submit = r#"{"op":"press","key":"enter","expect":{"state":{"done":true}}}"#;
+    let ok = batch(&[snap, submit], true, 1);
+    assert_eq!(ok[1]["outcome"], "verified");
+    assert_eq!(ok[1]["diff"]["state"]["done"], json!([false, true]));
+    let wrong = r#"{"op":"press","key":"enter","expect":{"layer":"missing","timeout":0.15}}"#;
+    let failed = batch(&[snap, wrong, submit], false, 1);
+    assert_eq!(failed[1]["outcome"], "dispatched");
+    assert_eq!(failed[1]["ok"], false);
+    assert!(failed[1]["screenshot"].is_string());
+    assert_eq!(failed.len(), 3);
+    for invalid in [
+        r#"{"op":"press","key":"enter","expect":{"target":{"focused":"true"},"count":0}}"#,
+        r#"{"op":"press","key":"enter","expect":{"target":{"within":"stale"},"count":0}}"#,
+        r#"{"op":"press","key":"enter","expect":{"timeout":1}}"#,
+    ] {
+        let failed = batch(&[snap, invalid, submit], false, 0);
+        assert_eq!(failed[1]["outcome"], "not_sent");
+        assert_eq!(failed[1]["code"], "bad_request");
+    }
+}
+
+#[test]
+fn batch_requires_a_successful_check_after_final_input_and_stops_on_parse_errors() {
+    let snap = r#"{"op":"snapshot"}"#;
+    let press = r#"{"op":"press","key":"enter"}"#;
+    let check = r#"{"op":"expect","layer":"browser"}"#;
+    batch(&[], false, 0);
+    batch(&[snap], false, 0);
+    batch(&[snap, check, press], false, 1);
+    batch(&[snap, press, check], true, 1);
+    batch(&[snap, check, "invalid", press], false, 0);
+}
+
+#[test]
+fn watch_skips_token_noise_and_rejects_stale_cursors() {
+    let host = Host::new();
+    let mut session = LazySession::new(host.path.clone(), "test_ui", host.dir.join("out"));
+    let server = thread::spawn(move || {
+        let mut peer = host.handshake();
+        let mut tick = 0;
+        loop {
+            let mut line = String::new();
+            if peer.0.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["params"]["op"], "observe");
+            tick += 1;
+            let mut view = frame();
+            view["frame"] = json!(tick);
+            if tick > 3 {
+                view["nodes"][0]["token"] = json!("private-new");
+            }
+            if tick > 4 {
+                view["state"]["loaded"] = json!(true);
+            }
+            peer.reply(&req, view);
+        }
+    });
+    let initial = session.request(json!({"op":"snapshot"}));
+    let since = initial["revision"].clone();
+    let next = session.request(json!({"op":"snapshot","since":since,"timeout":1}));
+    assert_eq!(next["changed"], true);
+    assert_eq!(next["diff"]["state"]["loaded"], json!([null, true]));
+    assert_eq!(next["diff"]["changed"], json!([]));
+    assert!(!next.to_string().contains("private-"));
+    let bad = session.request(json!({"op":"snapshot","since":since}));
+    assert_eq!(bad["code"], "stale_ref");
+    let idle = session.request(json!({"op":"snapshot","since":next["revision"],"timeout":0.2}));
+    assert_eq!(idle["changed"], false);
+    drop(session);
+    server.join().unwrap();
 }

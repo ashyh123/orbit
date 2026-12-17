@@ -261,6 +261,12 @@ where
             let Some(op) = name.strip_prefix("ui_") else {
                 return Some(rpc_err(id, -32602, format!("Unknown tool: {name}")));
             };
+            if params
+                .get("arguments")
+                .is_some_and(|args| !args.is_object())
+            {
+                return Some(rpc_err(id, -32602, "Expected an arguments object"));
+            }
             let mut cmd = params
                 .get("arguments")
                 .and_then(Value::as_object)
@@ -365,6 +371,33 @@ mod tests {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
         assert_eq!(names.len(), 16);
+        for tool in tools {
+            let op = tool["name"].as_str().unwrap().strip_prefix("ui_").unwrap();
+            let fields = &tool["inputSchema"]["properties"];
+            assert_eq!(
+                fields.get("expect").is_some(),
+                crate::protocol::ACTIONS.contains(&op)
+            );
+            assert_eq!(fields.get("since").is_some(), op == "snapshot");
+        }
+    }
+
+    #[test]
+    fn mcp_forwards_inner_expect_only_on_valid_arguments() {
+        let mut request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"ui_press","arguments":{"key":"enter","expect":{"focus":"page"}}}});
+        let result = handle_message_with(request.clone(), |cmd| {
+            assert_eq!(
+                cmd,
+                json!({"op":"press","key":"enter","expect":{"focus":"page"}})
+            );
+            json!({"ok":false,"outcome":"dispatched"})
+        })
+        .unwrap();
+        assert_eq!(result["result"]["isError"], true);
+        request["params"]["arguments"] = json!([]);
+        let error = handle_message_with(request, |_| unreachable!()).unwrap();
+        assert_eq!(error["error"]["code"], -32602);
     }
 
     #[cfg(unix)]

@@ -56,8 +56,9 @@ def check(ui, pages, args, cli):
     step("expect", layer="browser", focus="page", state={"active_tab_url": pages[1]})
 
     if args.layout == "sidebar":
+        step("click", target=inactive, expect={"state": {"active_tab_url": pages[0]}})
         step("click", target={"id": "sidebar-filter-toggle"})
-        step("type", text="basic" if args.same_title else "127.0.0.1")
+        step("type", text="Orbit")
         clear = {"id": "sidebar-filter-clear"}
         step("press", key="enter", expect={"target": clear, "count": 1})
         step("click", target={**clear, "name": "清空筛选条件" if args.language == "zh-CN" else "Clear filter"},

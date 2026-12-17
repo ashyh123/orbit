@@ -78,7 +78,7 @@ impl Session {
             // Do not start a final socket read with only microseconds remaining.
             let remaining = deadline.saturating_duration_since(Instant::now());
             let interval = Duration::from_millis(100);
-            if changed || remaining <= interval {
+            if changed || remaining <= Duration::from_millis(20) {
                 public["changed"] = json!(changed);
                 public["diff"] = delta;
                 return Ok(public);

@@ -8,8 +8,8 @@ from contextlib import nullcontext
 import datetime
 import json
 from pathlib import Path
-import subprocess
 import signal
+import subprocess
 import sys
 
 from _harness_common import poll_until, screen_is_locked
@@ -17,6 +17,7 @@ from agent_fixtures import FixtureServer
 from agent_harness_pkg import (
     DEFAULT_BUNDLE, ROOT, CliClient, CliError, HarnessError, OrbitAppRunner, default_seed_files,
 )
+
 
 def dump(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
