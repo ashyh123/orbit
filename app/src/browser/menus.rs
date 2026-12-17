@@ -123,6 +123,9 @@ impl BrowserWindow {
             cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
                 this.menus.tab_menu = None;
                 run(this, id, window, cx);
+                if this.menus.tab_menu_focus.is_focused(window) {
+                    this.focus_page(window, cx);
+                }
                 cx.notify();
             })
         };
@@ -152,8 +155,11 @@ impl BrowserWindow {
                     cx.notify();
                 }
             }))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 this.menus.tab_menu = None;
+                if this.menus.tab_menu_focus.is_focused(window) {
+                    this.focus_page(window, cx);
+                }
                 cx.notify();
             }))
             .when(pinned && loaded, |menu| {
@@ -308,6 +314,9 @@ impl BrowserWindow {
                             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
                                 this.menus.tab_menu = None;
                                 this.move_tab_to_space(id, target_idx, window, cx);
+                                if this.menus.tab_menu_focus.is_focused(window) {
+                                    this.focus_page(window, cx);
+                                }
                                 cx.notify();
                             }))
                             .child(

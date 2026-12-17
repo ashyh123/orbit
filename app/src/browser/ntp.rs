@@ -18,14 +18,14 @@ use gpui::{
 use super::{browser_field, profile_key, BrowserWindow, FieldKey};
 use crate::{
     history::Entry as HistoryEntry,
-    i18n::{is_zh, t},
+    i18n::{is_zh, t, tf},
     ntp_store::{
         add_shortcut, apply_shortcut_edit, badge_color_for_host, normalize_shortcut_url,
         remove_shortcut_by_id, resolve_shortcuts, NtpLogo, NtpPrefs, NtpPrefsStore, NtpShortcut,
         NtpTheme, ResolvedShortcut, ShortcutEditResult, TopSite,
     },
     prefs::load_cached_favicon,
-    style::{colors, icon, is_dark, pill_active_bg, ring_active},
+    style::{colors, field_bg, field_hover_bg, icon, is_dark, pill_active_bg, ring_active},
     text_input::{self, TextInput},
     url::{display_host, normalize_url},
 };
@@ -191,11 +191,12 @@ impl BrowserWindow {
             }
             draft.search_focus.clone()
         };
-        let placeholder = t(
-            "在 Google 中搜索，或输入网址",
-            "Search Google or type a URL",
+        let engine = crate::settings::current().engine();
+        let placeholder = tf(
+            || format!("搜索 {} 或输入网址", engine.name),
+            || format!("Search {} or type a URL", engine.name),
         );
-        let input = browser_field(placeholder, String::new(), false, &search_focus, cx);
+        let input = cx.new(|cx| TextInput::new(placeholder, cx).with_focus_handle(search_focus));
         cx.subscribe(&input, move |this, input, _: &text_input::Changed, cx| {
             let text = input.read(cx).text().to_string();
             if let Some(draft) = this.ntp.draft_mut(tab_id) {
@@ -426,21 +427,22 @@ impl BrowserWindow {
 
         let bookmarks_bar = prefs
             .show_bookmarks
-            .then(|| self.render_ntp_bookmarks_bar(card, cx));
+            .then(|| self.render_ntp_bookmarks_bar(card, cx))
+            .flatten();
         let top_links = self.render_ntp_top_links(cx);
-        let wordmark = render_ntp_wordmark(prefs.logo, dark);
+        let engine = crate::settings::current().engine();
+        let wordmark = render_ntp_wordmark(prefs.logo, &engine.name, dark);
         let realbox = self.render_ntp_realbox(
             tab_id,
             &search_input,
             &shortcuts,
             &recent_history,
-            card,
             window,
             cx,
         );
         let shortcuts_grid = prefs
             .show_shortcuts
-            .then(|| self.render_ntp_shortcuts(tab_id, &shortcuts, card, cx));
+            .then(|| self.render_ntp_shortcuts(tab_id, &shortcuts, cx));
         let resume_card = prefs
             .show_resume
             .then(|| self.render_ntp_resume_card(&recent_history, card, cx));
@@ -481,12 +483,13 @@ impl BrowserWindow {
                             .w_full()
                             .overflow_y_scroll()
                             .px(px(24.))
-                            .pb(px(72.))
+                            .pt(px(16.))
+                            .pb(px(80.))
                             .flex()
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(px(24.))
+                            .gap(px(20.))
                             .child(wordmark)
                             .child(realbox)
                             .children(shortcuts_grid)
@@ -498,7 +501,7 @@ impl BrowserWindow {
             .children(modal)
     }
 
-    fn render_ntp_bookmarks_bar(&self, card_bg: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_ntp_bookmarks_bar(&self, card_bg: u32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let space = self.space();
         let items: Vec<(u64, String, String, Option<Arc<RenderImage>>)> = space
             .favorites
@@ -516,66 +519,72 @@ impl BrowserWindow {
             })
             .collect();
 
-        div()
-            .id("ntp-bookmarks-bar")
-            .w_full()
-            .h(px(34.))
-            .px(px(16.))
-            .bg(rgba(card_bg))
-            .border_b_1()
-            .border_color(rgba(colors().stroke))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .overflow_hidden()
-            .children(items.into_iter().map(|(tab_id, label, host, favicon)| {
-                let badge = initial_letter(&label, &host);
-                let badge_color = badge_color_for_host(&host);
-                let icon_el: AnyElement = match favicon {
-                    Some(img) => gpui::img(ImageSource::Render(img))
-                        .size(px(14.))
-                        .rounded(px(3.))
-                        .flex_shrink_0()
-                        .into_any_element(),
-                    None => div()
-                        .size(px(14.))
-                        .rounded(px(3.))
-                        .bg(rgba(badge_color))
-                        .flex_shrink_0()
+        if items.is_empty() {
+            return None;
+        }
+
+        Some(
+            div()
+                .id("ntp-bookmarks-bar")
+                .w_full()
+                .h(px(34.))
+                .px(px(16.))
+                .bg(rgba(card_bg))
+                .border_b_1()
+                .border_color(rgba(colors().stroke))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .overflow_hidden()
+                .children(items.into_iter().map(|(tab_id, label, host, favicon)| {
+                    let badge = initial_letter(&label, &host);
+                    let badge_color = badge_color_for_host(&host);
+                    let icon_el: AnyElement = match favicon {
+                        Some(img) => gpui::img(ImageSource::Render(img))
+                            .size(px(14.))
+                            .rounded(px(3.))
+                            .flex_shrink_0()
+                            .into_any_element(),
+                        None => div()
+                            .size(px(14.))
+                            .rounded(px(3.))
+                            .bg(rgba(badge_color))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .child(badge)
+                            .into_any_element(),
+                    };
+                    div()
+                        .id(ElementId::NamedInteger("ntp-bookmark".into(), tab_id))
+                        .role(Role::Button)
+                        .h(px(24.))
+                        .max_w(px(140.))
+                        .px(px(8.))
+                        .rounded(px(6.))
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .text_size(px(9.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
-                        .child(badge)
-                        .into_any_element(),
-                };
-                div()
-                    .id(ElementId::NamedInteger("ntp-bookmark".into(), tab_id))
-                    .role(Role::Button)
-                    .h(px(24.))
-                    .max_w(px(140.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(colors().glass_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate(tab_id, window, cx);
-                    }))
-                    .child(icon_el)
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgba(colors().text_dim))
-                            .child(label),
-                    )
-            }))
-            .into_any_element()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(colors().glass_hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate(tab_id, window, cx);
+                        }))
+                        .child(icon_el)
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgba(colors().text_dim))
+                                .child(label),
+                        )
+                }))
+                .into_any_element(),
+        )
     }
 
     fn render_ntp_top_links(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -640,7 +649,6 @@ impl BrowserWindow {
         search_input: &Entity<TextInput>,
         shortcuts: &[ResolvedShortcut],
         recent_history: &[HistoryEntry],
-        card_bg: u32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -652,7 +660,8 @@ impl BrowserWindow {
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_else(|| "G".to_string());
 
-        let (query, is_focused, dropdown_open) = match self.ntp.draft(tab_id) {
+        let command_bar_open = self.command_bar.is_some();
+        let (query, raw_is_focused, dropdown_open) = match self.ntp.draft(tab_id) {
             Some(draft) => (
                 draft.search_query.trim().to_lowercase(),
                 draft.search_focus.is_focused(window),
@@ -660,7 +669,8 @@ impl BrowserWindow {
             ),
             None => (String::new(), false, false),
         };
-        let show_dropdown = dropdown_open && (is_focused || !query.is_empty());
+        let is_focused = !command_bar_open && raw_is_focused;
+        let show_dropdown = !command_bar_open && dropdown_open && (is_focused || !query.is_empty());
 
         let suggestions = if show_dropdown {
             build_search_suggestions(&query, shortcuts, recent_history)
@@ -711,10 +721,11 @@ impl BrowserWindow {
                 div()
                     .id(ElementId::Name(format!("ntp-realbox-{id_suffix}").into()))
                     .w_full()
-                    .h(px(46.))
+                    .h(px(44.))
                     .px(px(14.))
-                    .rounded(px(24.))
-                    .bg(rgba(card_bg))
+                    .rounded(px(14.))
+                    .bg(rgba(field_bg()))
+                    .hover(|s| s.bg(rgba(field_hover_bg())))
                     .border_1()
                     .border_color(rgba(if is_focused {
                         colors().accent
@@ -856,7 +867,6 @@ impl BrowserWindow {
         &self,
         tab_id: NtpDraftKey,
         shortcuts: &[ResolvedShortcut],
-        card_bg: u32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut tiles: Vec<AnyElement> = shortcuts
@@ -878,7 +888,7 @@ impl BrowserWindow {
                         .into_any_element(),
                     None => div()
                         .size(px(28.))
-                        .rounded_full()
+                        .rounded(px(8.))
                         .bg(rgba(shortcut.badge_color))
                         .flex()
                         .items_center()
@@ -912,10 +922,11 @@ impl BrowserWindow {
                     .child(
                         div()
                             .size(px(48.))
-                            .rounded_full()
-                            .bg(rgba(card_bg))
+                            .rounded(px(14.))
+                            .bg(rgba(colors().glass))
                             .border_1()
                             .border_color(rgba(colors().stroke))
+                            .group_hover(group_name.clone(), |s| s.bg(rgba(colors().glass_hover)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -973,6 +984,7 @@ impl BrowserWindow {
                     .id(ElementId::Name(
                         format!("ntp-shortcut-add-{id_suffix}").into(),
                     ))
+                    .group("ntp-shortcut-add")
                     .role(Role::Button)
                     .w(px(104.))
                     .py(px(10.))
@@ -997,10 +1009,11 @@ impl BrowserWindow {
                     .child(
                         div()
                             .size(px(48.))
-                            .rounded_full()
-                            .bg(rgba(card_bg))
+                            .rounded(px(14.))
+                            .bg(rgba(colors().glass))
                             .border_1()
                             .border_color(rgba(colors().stroke))
+                            .group_hover("ntp-shortcut-add", |s| s.bg(rgba(colors().glass_hover)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1663,10 +1676,19 @@ fn top_sites_from_history(entries: &[HistoryEntry]) -> Vec<TopSite> {
         .collect()
 }
 
-fn render_ntp_wordmark(logo: NtpLogo, dark: bool) -> AnyElement {
+fn effective_ntp_logo(logo: NtpLogo, engine_name: &str) -> NtpLogo {
     match logo {
+        NtpLogo::Sedna => NtpLogo::Sedna,
+        NtpLogo::Google if engine_name.eq_ignore_ascii_case("google") => NtpLogo::Google,
+        NtpLogo::Google => NtpLogo::Sedna,
+    }
+}
+
+fn render_ntp_wordmark(logo: NtpLogo, engine_name: &str, dark: bool) -> AnyElement {
+    match effective_ntp_logo(logo, engine_name) {
         NtpLogo::Sedna => div()
-            .text_size(px(44.))
+            .py(px(4.))
+            .text_size(px(36.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgba(colors().text))
             .child("Sedna")
@@ -1954,6 +1976,17 @@ mod tests {
         drafts.remove(&NtpDraftKey::Tab(1));
         assert!(!drafts.contains_key(&tab_same_id_as_space));
         assert_eq!(drafts.get(&empty_space_2).unwrap().search_query, "space2");
+    }
+
+    #[test]
+    fn effective_ntp_logo_matches_active_search_engine() {
+        assert_eq!(
+            effective_ntp_logo(NtpLogo::Google, "Google"),
+            NtpLogo::Google
+        );
+        assert_eq!(effective_ntp_logo(NtpLogo::Google, "Bing"), NtpLogo::Sedna);
+        assert_eq!(effective_ntp_logo(NtpLogo::Sedna, "Google"), NtpLogo::Sedna);
+        assert_eq!(effective_ntp_logo(NtpLogo::Sedna, "Bing"), NtpLogo::Sedna);
     }
 }
 

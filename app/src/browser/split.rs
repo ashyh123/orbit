@@ -25,7 +25,7 @@ pub(super) use orbit_browser_core::split::{LayoutKind, PageDropAction, Pair, Sid
 use super::{BrowserWindow, DraggedTab, DropSlot, Tab, PAGE_GAP};
 use crate::{
     i18n::{t, tf},
-    style::{colors, glass, icon},
+    style::{colors, glass, icon, pill_active_bg, SIDEBAR_ROW_HEIGHT, SIDEBAR_ROW_RADIUS},
 };
 
 /// Two pages sliding into a split, or out of one. While it lasts the pages
@@ -1563,7 +1563,7 @@ impl BrowserWindow {
         // pointer nearly so: the pane around the two comes up whole.
         let group = SharedString::from(format!("split-row-{id}"));
         let row = if showing {
-            glass(div())
+            glass(div()).bg(rgba(pill_active_bg()))
         } else {
             div()
                 .border_1()
@@ -1590,9 +1590,9 @@ impl BrowserWindow {
             ))
             .flex()
             .gap(px(2.))
-            .h(px(34.))
+            .h(px(SIDEBAR_ROW_HEIGHT))
             .p(px(2.))
-            .rounded(px(10.))
+            .rounded(px(SIDEBAR_ROW_RADIUS))
             .text_sm()
             .when(self.split_target() == Some(id), |row| {
                 row.bg(rgba(colors().glass_active))
@@ -1625,9 +1625,9 @@ impl BrowserWindow {
             .aria_label(label.clone())
             .flex()
             .gap(px(2.))
-            .h(px(34.))
+            .h(px(SIDEBAR_ROW_HEIGHT))
             .p(px(2.))
-            .rounded(px(10.))
+            .rounded(px(SIDEBAR_ROW_RADIUS))
             .text_sm()
             .text_color(color)
             .map(|row| {

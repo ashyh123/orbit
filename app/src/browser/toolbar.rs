@@ -548,18 +548,18 @@ impl BrowserWindow {
             .h(px(32.))
             .pl(px(12.))
             .pr(px(8.))
-            .rounded_full()
-            .bg(rgba(colors().glass))
+            .rounded(px(CONTROL_RADIUS))
+            .bg(rgba(field_bg()))
             .border_1()
             .border_color(rgba(colors().stroke))
             .cursor_pointer()
-            .hover(|style| style.bg(rgba(colors().glass_hover)))
+            .hover(|style| style.bg(rgba(field_hover_bg())))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.open_command_bar(false, window, cx)))
             .when(self.address_hidden, |pill| pill.opacity(0.))
             .child(locate)
             .when(empty, |pill| {
-                pill.child(icon("search", rgba(colors().text_faint)))
+                pill.child(icon("search", rgba(colors().text_dim)))
             })
             .child(div().flex_1().min_w_0().child(Self::render_url(&url)))
             .children(self.render_site_info_button(cx).filter(|_| !empty))
@@ -589,7 +589,7 @@ impl BrowserWindow {
             .items_center()
             .justify_center()
             .size(px(TOOLBAR_BUTTON_SIZE))
-            .rounded(px(9.))
+            .rounded(px(CONTROL_RADIUS))
             .cursor_pointer()
             .when(open, |btn| btn.bg(rgba(pill_active_bg())))
             .when(!open, |btn| btn.hover(move |s| s.bg(rgba(hover_bg))))
@@ -699,7 +699,7 @@ impl BrowserWindow {
             .text_size(px(14.));
         if url.is_empty() {
             return text
-                .text_color(rgba(colors().text_faint))
+                .text_color(rgba(colors().text_dim))
                 .child(t("搜索或输入网址...", "Search or Enter URL..."));
         }
         let scheme = url

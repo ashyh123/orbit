@@ -186,9 +186,6 @@ pub struct CommandBar {
     /// Where the sidebar's address field is, and how wide: the bar opens
     /// over it and grows out of it. None centers the bar.
     anchor: Option<(Point<Pixels>, f32)>,
-    /// The space's theme: the bar is a card of the space it opens in, as
-    /// the hover sidebar is.
-    theme: SpaceTheme,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -384,7 +381,6 @@ impl CommandBar {
             closing: None,
             closed: false,
             anchor,
-            theme,
             _subscriptions: vec![changed, found],
         };
         this.update_suggestions_with(&initial_query, cx);
@@ -825,7 +821,7 @@ impl CommandBar {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
-        div()
+        let mut row = div()
             .id(("suggestion", index))
             .role(Role::ListBoxOption)
             .aria_label(SharedString::from(accessible_label))
@@ -833,15 +829,18 @@ impl CommandBar {
             .flex()
             .items_center()
             .gap_3()
-            .mx_1p5()
             .flex_shrink_0()
             .h(px(row_height(compact)))
-            .when(compact, |row| row.px_2().rounded(px(8.)))
-            .when(!compact, |row| row.px(px(14.)).rounded(px(9.)))
-            // The row chosen is lit in the space's mode-aware glow so both dark
-            // and light Graphite/colored cards keep a clear highlight.
+            .rounded(px(CONTROL_RADIUS))
+            .when(compact, |row| row.px_2())
+            .when(!compact, |row| row.px(px(12.)))
             .when(selected, |row| {
-                row.bg(rgba(selected_row_bg(&self.theme, crate::style::is_dark())))
+                row.bg(rgba(row_selected_bg()))
+                    .border_1()
+                    .border_color(rgba(colors().stroke))
+            })
+            .when(!selected, |row| {
+                row.hover(|row| row.bg(rgba(colors().glass_hover)))
             })
             .cursor_pointer()
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
@@ -872,6 +871,7 @@ impl CommandBar {
                             .flex_shrink(1.)
                             .min_w_0()
                             .truncate()
+                            .when(selected, |text| text.font_weight(gpui::FontWeight::MEDIUM))
                             .text_color(rgba(colors().text))
                             .child(SharedString::from(title)),
                     )
@@ -881,56 +881,85 @@ impl CommandBar {
                             .min_w_0()
                             .truncate()
                             .text_xs()
-                            .text_color(rgba(colors().text_faint))
+                            .text_color(rgba(if selected {
+                                colors().text_dim
+                            } else {
+                                colors().text_faint
+                            }))
                             .child(SharedString::from(subtitle))
                     })),
-            )
-            .when(forgettable, |row| {
-                row.child(
-                    div()
-                        .id(("forget", index))
-                        .role(Role::Button)
-                        .aria_label(crate::i18n::t("从历史记录中移除", "Remove from History"))
-                        // It acts on the press, so a screen reader's click
-                        // needs its own way in.
-                        .on_a11y_action(gpui::AccessibleAction::Click, {
-                            let this = cx.entity().downgrade();
-                            move |_, _, cx| {
-                                this.update(cx, |this, cx| this.forget(index, cx)).ok();
-                            }
-                        })
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .size(px(18.))
-                        .rounded(px(5.))
-                        .hover(|button| button.bg(rgba(colors().stroke)))
-                        // On the press, and kept from the row: its click
-                        // would open the page being forgotten.
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.forget(index, cx);
-                            }),
-                        )
-                        .child(icon("x", rgba(colors().text_dim))),
-                )
-            })
-            .when(!action.is_empty(), |row| {
-                row.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(if selected {
-                            rgba(colors().text_dim)
-                        } else {
-                            rgba(colors().text_faint)
-                        })
-                        .child(SharedString::from(action)),
-                )
-            })
+            );
+        if forgettable {
+            row = row.child(
+                div()
+                    .id(("forget", index))
+                    .role(Role::Button)
+                    .aria_label(crate::i18n::t("从历史记录中移除", "Remove from History"))
+                    // It acts on the press, so a screen reader's click
+                    // needs its own way in.
+                    .on_a11y_action(gpui::AccessibleAction::Click, {
+                        let this = cx.entity().downgrade();
+                        move |_, _, cx| {
+                            this.update(cx, |this, cx| this.forget(index, cx)).ok();
+                        }
+                    })
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .size(px(18.))
+                    .rounded(px(5.))
+                    .hover(|button| button.bg(rgba(colors().stroke)))
+                    // On the press, and kept from the row: its click
+                    // would open the page being forgotten.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.forget(index, cx);
+                        }),
+                    )
+                    .child(icon("x", rgba(colors().text_dim))),
+            );
+        }
+        if !action.is_empty() {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .text_xs()
+                    .bg(rgba(if selected {
+                        accent_tint()
+                    } else {
+                        colors().glass
+                    }))
+                    .when(!selected, |pill| {
+                        pill.border_1().border_color(rgba(colors().stroke))
+                    })
+                    .text_color(rgba(if selected {
+                        colors().accent
+                    } else {
+                        colors().text_dim
+                    }))
+                    .child(SharedString::from(action)),
+            );
+        }
+        row
+    }
+}
+
+const LIST_PADDING: f32 = 6.;
+const LIST_GAP: f32 = 2.;
+
+fn list_content_height(rows: usize, compact: bool) -> f32 {
+    if rows == 0 {
+        0.
+    } else {
+        1. + LIST_PADDING * 2.
+            + row_height(compact) * rows as f32
+            + LIST_GAP * rows.saturating_sub(1) as f32
     }
 }
 
@@ -941,12 +970,11 @@ impl CommandBar {
 fn tallest_list(window: f32, field_top: f32, compact: bool) -> f32 {
     let field = if compact { 34. } else { 58. };
     let room = window - field_top - field - BELOW;
-    let rows = ((room - 9.) / row_height(compact)).floor().max(MIN_ROWS);
-    1. + 8. + row_height(compact) * rows
-}
-
-fn selected_row_bg(theme: &SpaceTheme, dark: bool) -> u32 {
-    theme.glow_for_mode(dark) << 8 | 0x24
+    let step = row_height(compact) + LIST_GAP;
+    let rows = ((room - 1. - LIST_PADDING * 2. + LIST_GAP) / step)
+        .floor()
+        .max(MIN_ROWS) as usize;
+    list_content_height(rows, compact)
 }
 
 fn row_height(compact: bool) -> f32 {
@@ -992,11 +1020,7 @@ impl Render for CommandBar {
 
         // The suggestions' height follows how many there are, on a spring:
         // the hairline above them, the list's padding, and the rows.
-        let full = if rows.is_empty() {
-            0.
-        } else {
-            1. + 8. + row_height(compact) * rows.len() as f32
-        };
+        let full = list_content_height(rows.len(), compact);
         // No taller than the window has room for under the field, with some
         // air below: past that the rows scroll, the chosen one kept in view.
         // Whole rows, so the last one showing is not cut through.
@@ -1100,8 +1124,6 @@ impl Render for CommandBar {
                 size.height * 0.2 - px(10. * (1. - out)),
             ),
         };
-        let height = px(if compact { 34. } else { 58. } + list_height);
-        let place = gpui::Bounds::new(origin, gpui::size(width, height));
         // The field's own slight shadow where it starts, deepening into a
         // floating card's as it comes away from the sidebar.
         let lift = if compact { out.clamp(0., 1.) } else { 1. };
@@ -1114,20 +1136,13 @@ impl Render for CommandBar {
             rgba(floating & 0xffffff00 | shadow_alpha as u32).into(),
         )
         .blur_radius(px(6. + 34. * lift));
-        let bar = div()
+        let bar = floating_glass()
             .absolute()
             .left(origin.x)
             .top(origin.y)
             .w(width)
             .opacity(opacity)
-            // Room for the hairline around it, which is drawn over the
-            // backdrop further down. A border of the bar's own would lie
-            // outside its backdrop, see-through, and where it crossed the
-            // address field's hairline the two would add up to a brighter
-            // one in the field's shape.
-            .p(px(1.))
             .shadow(vec![edge_highlight(), shadow])
-            .child(space_card_backdrop(&self.theme, size, place, radius))
             // The field's glass, while the bar is still the field.
             .when(compact && itself < 1., |bar| {
                 bar.child(
@@ -1171,14 +1186,15 @@ impl Render for CommandBar {
                     })
                     .when(!compact, |field| {
                         field
+                            .h(px(56.))
                             .gap_3()
-                            .px_5()
-                            .py_4()
-                            .text_size(px(18.))
-                            .line_height(px(24.))
+                            .px(px(14.))
+                            .py(px(10.))
+                            .text_base()
+                            .line_height(px(22.))
                     })
                     .when(!compact, |field| {
-                        field.child(icon("search", rgba(colors().text_dim)))
+                        field.child(sized_icon("search", 18., rgba(colors().text_dim)))
                     })
                     // The field's address, where the field has it.
                     .when(likeness_opacity > 0., |field| {
@@ -1227,7 +1243,22 @@ impl Render for CommandBar {
                             .min_w_0()
                             .opacity(text_opacity)
                             .child(self.input.clone()),
-                    ),
+                    )
+                    .when(!compact, |field| {
+                        field.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .bg(rgba(colors().glass))
+                                .border_1()
+                                .border_color(rgba(colors().stroke))
+                                .text_xs()
+                                .text_color(rgba(colors().text_faint))
+                                .child("Esc"),
+                        )
+                    }),
             )
             // The suggestions pour out below the field as it widens, and
             // the bar's height follows them from then on.
@@ -1251,7 +1282,8 @@ impl Render for CommandBar {
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .track_scroll(&self.list_scroll)
-                                .py_1()
+                                .p(px(LIST_PADDING))
+                                .gap(px(LIST_GAP))
                                 .opacity(list_opacity)
                                 .when(compact, |list| list.text_xs())
                                 .when(!compact, |list| list.text_sm())
@@ -1259,17 +1291,6 @@ impl Render for CommandBar {
                         ),
                 )
             });
-
-        let bar = bar.child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .rounded(px(radius))
-                .border_1()
-                .border_color(rgba(colors().stroke)),
-        );
 
         // The window is see-through: nothing behind the bar is dimmed. A
         // click on it anywhere but the bar closes the bar.
@@ -1400,16 +1421,18 @@ mod tests {
     #[test]
     fn the_suggestions_stop_short_of_the_windows_bottom() {
         // Centered, a fifth of the way down an 860 window: 172 to the
-        // field, 58 of field, and 28 clear below leave room for 13 rows.
+        // field, 58 of field, and 28 clear below leave room for 12 rows.
         let list = tallest_list(860., 172., false);
-        assert_eq!(list, 9. + 44. * 13.);
+        assert_eq!(list, list_content_height(12, false));
         assert!(172. + 58. + list <= 860. - BELOW);
         // In place over the sidebar's address the rows are smaller.
         let list = tallest_list(600., 54., true);
         assert!(54. + 34. + list <= 600. - BELOW);
-        assert_eq!((list - 9.) % 32., 0.);
         // A window too short for it still shows two rows.
-        assert_eq!(tallest_list(200., 40., false), 9. + 44. * 2.);
+        assert_eq!(
+            tallest_list(200., 40., false),
+            list_content_height(2, false)
+        );
     }
 
     #[test]
@@ -1482,15 +1505,8 @@ mod tests {
     }
 
     #[test]
-    fn selected_row_bg_uses_mode_aware_glow_alpha() {
-        let graphite = theme_preset(0);
-        let light = selected_row_bg(&graphite, false);
-        let dark = selected_row_bg(&graphite, true);
-        assert_eq!(light & 0xff, 0x24);
-        assert_eq!(dark & 0xff, 0x24);
-        assert_ne!(light >> 8, dark >> 8);
-        // Light mode highlight uses a dark tone rather than near-white.
-        assert!(((light >> 24) & 0xff) < 0x80);
-        assert!(((dark >> 24) & 0xff) > 0xc0);
+    fn shared_selection_and_accent_tokens_have_alpha() {
+        assert_ne!(row_selected_bg() & 0xff, 0);
+        assert_ne!(accent_tint() & 0xff, 0);
     }
 }
