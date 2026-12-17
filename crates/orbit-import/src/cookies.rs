@@ -68,6 +68,20 @@ pub struct CookieReadOutcome {
     pub skipped: usize,
 }
 
+/// Metadata-only summary of cookies for a single normalized domain.
+///
+/// Built without reading `value`, `encrypted_value`, or macOS Keychain.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CookieDomainSummary {
+    pub domain: String,
+    pub cookie_count: usize,
+    pub active_count: usize,
+    pub secure_count: usize,
+    pub http_only_count: usize,
+    pub has_session_hint: bool,
+    pub last_access_unix: Option<i64>,
+}
+
 /// Returns the Chromium cookie SQLite path inside a profile directory, if present.
 pub fn chromium_db_path(profile_dir: &Path) -> Option<PathBuf> {
     let network = profile_dir.join("Network/Cookies");
@@ -390,6 +404,175 @@ pub fn read_firefox_cookies(profile_dir: &Path) -> Result<CookieReadOutcome, Str
             })
         },
     )
+}
+
+const DEFAULT_COOKIE_DOMAIN_LIMIT: usize = 200;
+
+const SESSION_HINT_KEYWORDS: &[&str] = &[
+    "session",
+    "sess",
+    "sid",
+    "token",
+    "auth",
+    "login",
+    "jwt",
+    "user",
+    "account",
+    "csrf",
+    "xsrf",
+    "logged_in",
+    "sso",
+];
+
+fn chromium_last_access_unix(last_access_utc: i64) -> Option<i64> {
+    if last_access_utc <= 0 {
+        return None;
+    }
+    let unix = (last_access_utc / 1_000_000) - CHROMIUM_EPOCH_SECS;
+    (unix > 0).then_some(unix)
+}
+
+/// Reads metadata-only cookie domain summaries from a Chromium profile directory.
+///
+/// Queries only `host_key`, `name`, `expires_utc`, `last_access_utc`, `is_secure`,
+/// and `is_httponly` via a WAL-safe `DatabaseCopy`, never touching `value`,
+/// `encrypted_value`, or macOS Keychain.
+pub fn read_chromium_cookie_domains(
+    profile_dir: &Path,
+    domain_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CookieDomainSummary>, String> {
+    use std::collections::HashMap;
+
+    let Some(db_path) = chromium_db_path(profile_dir) else {
+        return Ok(Vec::new());
+    };
+    let copy = DatabaseCopy::of(&db_path, &std::env::temp_dir())
+        .map_err(|e| format!("could not copy Chromium cookies database: {e}"))?;
+    let conn = Connection::open(copy.path())
+        .map_err(|e| format!("could not open Chromium cookies database: {e}"))?;
+
+    let has_last_access = table_has_column(&conn, "cookies", "last_access_utc");
+    let last_access_expr = if has_last_access {
+        "last_access_utc"
+    } else {
+        "0"
+    };
+    let where_clause = if table_has_column(&conn, "cookies", "top_frame_site_key") {
+        " WHERE coalesce(top_frame_site_key, '') = ''"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT host_key, name, expires_utc, {last_access_expr}, is_secure, is_httponly FROM cookies{where_clause}"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("could not read Chromium cookies table: {e}"))?;
+
+    let filter_lower = domain_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let now = now_unix_secs();
+
+    #[derive(Default)]
+    struct DomainAcc {
+        cookie_count: usize,
+        active_count: usize,
+        secure_count: usize,
+        http_only_count: usize,
+        has_keyword_hint: bool,
+        active_http_only_secure_count: usize,
+        last_access_unix: Option<i64>,
+    }
+
+    let mut by_domain: HashMap<String, DomainAcc> = HashMap::new();
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1).unwrap_or_default(),
+                row.get::<_, i64>(2).unwrap_or(0),
+                row.get::<_, i64>(3).unwrap_or(0),
+                row.get::<_, i64>(4).unwrap_or(0) != 0,
+                row.get::<_, i64>(5).unwrap_or(0) != 0,
+            ))
+        })
+        .map_err(|e| format!("could not query Chromium cookies: {e}"))?;
+
+    for row in rows {
+        let Ok((host_key, name, expires_utc, last_access_utc, is_secure, is_httponly)) = row else {
+            continue;
+        };
+        let domain = host_key.trim().trim_start_matches('.').to_ascii_lowercase();
+        if domain.is_empty() {
+            continue;
+        }
+        if let Some(filter) = filter_lower.as_deref() {
+            if !domain.contains(filter) {
+                continue;
+            }
+        }
+        let acc = by_domain.entry(domain).or_default();
+        acc.cookie_count += 1;
+        if is_secure {
+            acc.secure_count += 1;
+        }
+        if is_httponly {
+            acc.http_only_count += 1;
+        }
+        if let Some(access_unix) = chromium_last_access_unix(last_access_utc) {
+            acc.last_access_unix = Some(
+                acc.last_access_unix
+                    .map_or(access_unix, |prev| prev.max(access_unix)),
+            );
+        }
+        if chromium_expiry(expires_utc, now).is_ok() {
+            acc.active_count += 1;
+            if is_httponly && is_secure {
+                acc.active_http_only_secure_count += 1;
+            }
+            if (is_httponly || is_secure) && !acc.has_keyword_hint {
+                let lower_name = name.to_ascii_lowercase();
+                if SESSION_HINT_KEYWORDS
+                    .iter()
+                    .any(|kw| lower_name.contains(kw))
+                {
+                    acc.has_keyword_hint = true;
+                }
+            }
+        }
+    }
+
+    let mut summaries: Vec<CookieDomainSummary> = by_domain
+        .into_iter()
+        .map(|(domain, acc)| CookieDomainSummary {
+            domain,
+            cookie_count: acc.cookie_count,
+            active_count: acc.active_count,
+            secure_count: acc.secure_count,
+            http_only_count: acc.http_only_count,
+            has_session_hint: acc.has_keyword_hint || acc.active_http_only_secure_count >= 2,
+            last_access_unix: acc.last_access_unix,
+        })
+        .collect();
+
+    summaries.sort_by(|a, b| {
+        b.has_session_hint
+            .cmp(&a.has_session_hint)
+            .then_with(|| b.last_access_unix.cmp(&a.last_access_unix))
+            .then_with(|| b.active_count.cmp(&a.active_count))
+            .then_with(|| a.domain.cmp(&b.domain))
+    });
+
+    let effective_limit = if limit == 0 {
+        DEFAULT_COOKIE_DOMAIN_LIMIT
+    } else {
+        limit
+    };
+    summaries.truncate(effective_limit);
+    Ok(summaries)
 }
 
 mod crypto {
@@ -993,6 +1176,125 @@ mod tests {
         assert_eq!(outcome.skipped, 1);
         assert_eq!(outcome.cookies.len(), 1);
         assert_eq!(outcome.cookies[0].value, "first_party");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_chromium_cookie_domains_metadata_only_and_sorting() {
+        let missing_dir = temp_dir("chromium-domains-missing");
+        assert_eq!(
+            read_chromium_cookie_domains(&missing_dir, None, 0).unwrap(),
+            Vec::new()
+        );
+        fs::remove_dir_all(&missing_dir).ok();
+
+        let dir = temp_dir("chromium-domains");
+        let network = dir.join("Network");
+        fs::create_dir_all(&network).unwrap();
+        let db = network.join("Cookies");
+        let conn = Connection::open(&db).unwrap();
+        let now = now_unix_secs();
+        let future_utc = (now + 3600 + CHROMIUM_EPOCH_SECS) * 1_000_000;
+        let past_utc = (now - 3600 + CHROMIUM_EPOCH_SECS) * 1_000_000;
+        let access_old = (now - 500 + CHROMIUM_EPOCH_SECS) * 1_000_000;
+        let access_new = (now - 10 + CHROMIUM_EPOCH_SECS) * 1_000_000;
+        let access_mid = (now - 100 + CHROMIUM_EPOCH_SECS) * 1_000_000;
+
+        // Intentionally omit `value` and `encrypted_value` to prove metadata-only SQL never touches them.
+        conn.execute_batch(
+            "CREATE TABLE cookies (
+                top_frame_site_key TEXT NOT NULL DEFAULT '',
+                host_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                expires_utc INTEGER NOT NULL,
+                last_access_utc INTEGER NOT NULL,
+                is_secure INTEGER NOT NULL,
+                is_httponly INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+
+        // github.com: 1 active keyword session cookie + 1 expired cookie
+        conn.execute(
+            "INSERT INTO cookies VALUES ('', '.GitHub.com', 'user_session', ?1, ?2, 1, 1)",
+            rusqlite::params![future_utc, access_old],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cookies VALUES ('', 'github.com', 'old_tok', ?1, ?2, 1, 1)",
+            rusqlite::params![past_utc, access_old],
+        )
+        .unwrap();
+
+        // app.example.com: 2 active http_only && secure cookies without keyword -> has_session_hint = true, newer last_access
+        conn.execute(
+            "INSERT INTO cookies VALUES ('', 'app.example.com', 'c1', 0, ?1, 1, 1)",
+            rusqlite::params![access_new],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cookies VALUES ('', 'app.example.com', 'c2', ?1, ?2, 1, 1)",
+            rusqlite::params![future_utc, access_mid],
+        )
+        .unwrap();
+
+        // tracker.net: active keyword name, but neither secure nor httponly -> has_session_hint = false
+        conn.execute(
+            "INSERT INTO cookies VALUES ('', '.tracker.net', 'session_id', ?1, ?2, 0, 0)",
+            rusqlite::params![future_utc, access_new],
+        )
+        .unwrap();
+
+        // expired-only.org: expired session cookie -> active_count = 0, has_session_hint = false
+        conn.execute(
+            "INSERT INTO cookies VALUES ('', 'expired-only.org', 'auth_token', ?1, ?2, 1, 1)",
+            rusqlite::params![past_utc, access_new],
+        )
+        .unwrap();
+
+        // CHIPS partitioned cookie should be excluded
+        conn.execute(
+            "INSERT INTO cookies VALUES ('https://top.site', 'chips.org', 'sid', ?1, ?2, 1, 1)",
+            rusqlite::params![future_utc, access_new],
+        )
+        .unwrap();
+
+        drop(conn);
+
+        let all = read_chromium_cookie_domains(&dir, None, 0).unwrap();
+        assert_eq!(all.len(), 4);
+
+        // Sorted: has_session_hint desc, then last_access_unix desc, then active_count desc
+        assert_eq!(all[0].domain, "app.example.com");
+        assert!(all[0].has_session_hint);
+        assert_eq!(all[0].cookie_count, 2);
+        assert_eq!(all[0].active_count, 2);
+        assert_eq!(all[0].secure_count, 2);
+        assert_eq!(all[0].http_only_count, 2);
+        assert_eq!(all[0].last_access_unix, Some(now - 10));
+
+        assert_eq!(all[1].domain, "github.com");
+        assert!(all[1].has_session_hint);
+        assert_eq!(all[1].cookie_count, 2);
+        assert_eq!(all[1].active_count, 1);
+        assert_eq!(all[1].last_access_unix, Some(now - 500));
+
+        assert_eq!(all[2].domain, "tracker.net");
+        assert!(!all[2].has_session_hint);
+        assert_eq!(all[2].active_count, 1);
+
+        assert_eq!(all[3].domain, "expired-only.org");
+        assert!(!all[3].has_session_hint);
+        assert_eq!(all[3].active_count, 0);
+
+        // Filter & limit
+        let filtered = read_chromium_cookie_domains(&dir, Some("HUB"), 10).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].domain, "github.com");
+
+        let capped = read_chromium_cookie_domains(&dir, None, 2).unwrap();
+        assert_eq!(capped.len(), 2);
 
         fs::remove_dir_all(&dir).ok();
     }

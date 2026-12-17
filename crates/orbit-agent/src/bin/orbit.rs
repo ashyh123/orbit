@@ -24,7 +24,7 @@ use orbit_agent::script::{
 };
 use orbit_agent::{
     audit, client::Client, doctor, install, mcp, protocol, record, setup, skill, skills_store,
-    tools,
+    tools, webhook,
 };
 use serde_json::{json, Value};
 
@@ -430,6 +430,14 @@ enum Command {
     },
     /// Inspect the local JSONL agent tool call audit log
     Audit(AuditArgs),
+    /// Inspect available Spaces, profiles, cookie domains, and vault credentials
+    Context(ContextArgs),
+    /// Collect authenticated page/API data from one or more URLs
+    Collect(CollectArgs),
+    /// Manage profile-scoped vault authentication without exposing plaintext secrets
+    Auth(AuthArgs),
+    /// Watch a URL for selector, text, or network conditions and optionally emit a webhook
+    Watch(WatchArgs),
     /// Import data from other browsers into the running Sedna
     #[command(disable_help_flag = true)]
     Import {
@@ -472,6 +480,10 @@ fn main() -> ExitCode {
         Command::Doctor { json } => run_health_cli(json, true),
         Command::Status { json } => run_health_cli(json, false),
         Command::Audit(args) => run_audit_cli(args),
+        Command::Context(args) => run_context_cli(args),
+        Command::Collect(args) => run_collect_cli(args),
+        Command::Auth(args) => run_auth_cli(args),
+        Command::Watch(args) => run_watch_cli(args),
         Command::Import { args } => {
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             run_import_cli(&refs)
@@ -1902,6 +1914,425 @@ fn list() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+struct ContextArgs {
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    domain: Option<String>,
+    #[arg(long)]
+    limit: Option<u32>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+struct CollectArgs {
+    #[arg(required = true)]
+    urls: Vec<String>,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "page", "apis", "fetch"])]
+    mode: String,
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long, default_value = "detect", value_parser = ["detect", "handoff"])]
+    auth: String,
+    #[arg(long)]
+    webhook: Option<String>,
+    #[arg(long = "webhook-header")]
+    webhook_headers: Vec<String>,
+    #[arg(long)]
+    webhook_secret: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+struct AuthArgs {
+    #[command(subcommand)]
+    sub: AuthSub,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum AuthSub {
+    /// List sanitized credential handles in the active vault scope
+    List {
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show vault availability and backend status
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fill credentials and submit login on a tab
+    Login {
+        id: String,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fill a single credential field (username, password, or totp)
+    Fill {
+        id: String,
+        #[arg(long, value_parser = ["username", "password", "totp"])]
+        field: String,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        selector: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+struct WatchArgs {
+    url: String,
+    #[arg(long)]
+    selector: Option<String>,
+    #[arg(long)]
+    text: Option<String>,
+    #[arg(long)]
+    network: Option<String>,
+    #[arg(long, default_value_t = 5_000)]
+    interval_ms: u64,
+    #[arg(long)]
+    once: bool,
+    #[arg(long)]
+    webhook: Option<String>,
+    #[arg(long = "webhook-header")]
+    webhook_headers: Vec<String>,
+    #[arg(long)]
+    webhook_secret: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_webhook_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some((k, v)) = item.split_once(':') else {
+            return Err(format!(
+                "invalid --webhook-header {item:?}; expected \"Key: Value\""
+            ));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!("empty header name in --webhook-header {item:?}"));
+        }
+        out.push((key.to_string(), v.trim().to_string()));
+    }
+    Ok(out)
+}
+
+fn connect_cli_client(who: &str) -> Result<Client, String> {
+    let socket =
+        protocol::socket_path().ok_or_else(|| "Sedna profile socket path not found".to_string())?;
+    Client::connect(&socket, who, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())
+}
+
+fn run_context_cli(args: ContextArgs) -> ExitCode {
+    let client = match connect_cli_client("sedna context") {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("sedna context: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let timeout = Some(Duration::from_millis(DEFAULT_CLI_TIMEOUT_MS));
+    let spaces_val = client
+        .call("spaces", json!({}), timeout)
+        .unwrap_or_else(|_| json!({}));
+    let mut cookie_args = json!({ "action": "domains" });
+    if let Some(p) = &args.profile {
+        cookie_args["profile"] = json!(p);
+    }
+    if let Some(d) = &args.domain {
+        cookie_args["domain"] = json!(d);
+    }
+    if let Some(l) = args.limit {
+        cookie_args["limit"] = json!(l);
+    }
+    let domains_val = client
+        .call("cookies", cookie_args, timeout)
+        .unwrap_or_else(|_| json!({}));
+    let mut auth_args = json!({ "action": "list" });
+    if let Some(d) = &args.domain {
+        auth_args["domain"] = json!(d);
+    }
+    let vault_val = client
+        .call("auth", auth_args, timeout)
+        .unwrap_or_else(|_| json!({}));
+
+    let spaces = spaces_val
+        .get("spaces")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let domains = domains_val
+        .get("domains")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let out = json!({
+        "spaces": spaces,
+        "domains": domains,
+        "vault": vault_val,
+    });
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string())
+        );
+    } else {
+        let sc = out["spaces"].as_array().map_or(0, Vec::len);
+        let dc = out["domains"].as_array().map_or(0, Vec::len);
+        let cc = out["vault"]["credentials"].as_array().map_or(0, Vec::len);
+        println!("Spaces: {sc}  Cookie domains: {dc}  Vault credentials: {cc}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_auth_cli(args: AuthArgs) -> ExitCode {
+    let (tool_args, json_out) = match args.sub {
+        AuthSub::List { domain, json } => {
+            let mut v = json!({ "action": "list" });
+            if let Some(d) = domain {
+                v["domain"] = json!(d);
+            }
+            (v, json)
+        }
+        AuthSub::Status { json } => (json!({ "action": "status" }), json),
+        AuthSub::Login {
+            id,
+            tab,
+            timeout_ms,
+            json,
+        } => {
+            let mut v = json!({ "action": "login", "id": id });
+            if let Some(t) = tab {
+                v["tab"] = json!(t);
+            }
+            if let Some(ms) = timeout_ms {
+                v["timeout_ms"] = json!(ms);
+            }
+            (v, json)
+        }
+        AuthSub::Fill {
+            id,
+            field,
+            tab,
+            selector,
+            json,
+        } => {
+            let mut v = json!({ "action": "fill", "id": id, "field": field });
+            if let Some(t) = tab {
+                v["tab"] = json!(t);
+            }
+            if let Some(s) = selector {
+                v["selector"] = json!(s);
+            }
+            (v, json)
+        }
+    };
+    let client = match connect_cli_client("sedna auth") {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("sedna auth: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.call("auth", tool_args, None) {
+        Ok(val) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+            } else if let Some(text) = val.get("text").and_then(Value::as_str) {
+                println!("{text}");
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("sedna auth: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(feature = "script")]
+fn run_collect_cli(args: CollectArgs) -> ExitCode {
+    let headers = match parse_webhook_headers(&args.webhook_headers) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("sedna collect: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut opts = json!({
+        "mode": args.mode,
+        "auth": args.auth,
+    });
+    if let Some(p) = &args.profile {
+        opts["profile"] = json!(p);
+    }
+    if let Some(url) = &args.webhook {
+        let mut del = json!({ "url": url, "headers": headers });
+        if let Some(sec) = &args.webhook_secret {
+            del["secret"] = json!(sec);
+        }
+        opts["deliver"] = del;
+    }
+    let code = format!(
+        "return await orbit.collect({}, {});",
+        serde_json::to_string(&args.urls).unwrap_or_else(|_| "[]".into()),
+        opts
+    );
+    let client = match connect_cli_client("sedna collect") {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!("sedna collect: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let req = ScriptRequest {
+        code,
+        session: None,
+        reset: false,
+        timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
+        cancel: None,
+    };
+    match SessionManager::new().run(client, req) {
+        Ok(out) => {
+            let val = out.value;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+            } else {
+                println!("Collected {} item(s)", val["count"].as_u64().unwrap_or(0));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("sedna collect: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "script"))]
+fn run_collect_cli(_args: CollectArgs) -> ExitCode {
+    eprintln!("sedna collect requires the `script` feature");
+    ExitCode::FAILURE
+}
+
+#[cfg(feature = "script")]
+fn run_watch_cli(args: WatchArgs) -> ExitCode {
+    let headers = match parse_webhook_headers(&args.webhook_headers) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("sedna watch: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut conditions = Vec::new();
+    if let Some(s) = &args.selector {
+        conditions.push(json!({ "kind": "selector", "value": s, "state": "visible" }));
+    }
+    if let Some(t) = &args.text {
+        conditions.push(json!({ "kind": "text", "value": t }));
+    }
+    if let Some(n) = &args.network {
+        conditions.push(json!({ "kind": "network", "value": n }));
+    }
+    if conditions.is_empty() {
+        eprintln!("sedna watch: specify at least one of --selector, --text, or --network");
+        return ExitCode::from(2);
+    }
+
+    let client = match connect_cli_client("sedna watch") {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!("sedna watch: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = format!(
+        "const p = await orbit.open({}, {{ new_tab: true }}); try {{ return await p.watch({}, {{ timeout_ms: {} }}); }} finally {{ await p.close().catch(() => {{}}); }}",
+        serde_json::to_string(&args.url).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(&conditions).unwrap_or_else(|_| "[]".into()),
+        args.interval_ms.clamp(500, MAX_TIMEOUT_MS_CLI),
+    );
+    loop {
+        let req = ScriptRequest {
+            code: code.clone(),
+            session: None,
+            reset: false,
+            timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
+            cancel: None,
+        };
+        match SessionManager::new().run(client.clone(), req) {
+            Ok(out) => {
+                let mut val = out.value;
+                if let Some(hook) = &args.webhook {
+                    match webhook::deliver_webhook(&webhook::WebhookRequest {
+                        url: hook.clone(),
+                        payload: val.clone(),
+                        headers: headers.clone(),
+                        secret: args.webhook_secret.clone(),
+                        timeout_ms: webhook::DEFAULT_TIMEOUT_MS,
+                        max_retries: webhook::DEFAULT_MAX_RETRIES,
+                    }) {
+                        Ok(receipt) => {
+                            val["delivery"] = serde_json::to_value(receipt).unwrap_or(Value::Null);
+                        }
+                        Err(e) => {
+                            eprintln!("sedna watch webhook error: {e}");
+                        }
+                    }
+                }
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                    );
+                } else {
+                    println!("Watch matched on {}", args.url);
+                }
+                if args.once {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            Err(e) => {
+                eprintln!("sedna watch: {e}");
+                if args.once {
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(args.interval_ms.max(250)));
+    }
+}
+
+#[cfg(not(feature = "script"))]
+fn run_watch_cli(_args: WatchArgs) -> ExitCode {
+    eprintln!("sedna watch requires the `script` feature");
+    ExitCode::FAILURE
+}
+
+const MAX_TIMEOUT_MS_CLI: u64 = 600_000;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2159,5 +2590,147 @@ mod tests {
             merged,
             json!({ "image": { "data": "iVBOR", "mime": "image/png" } })
         );
+    }
+
+    #[test]
+    fn parses_pa_context_collect_auth_and_watch_subcommands() {
+        let ctx = Cli::try_parse_from([
+            "sedna",
+            "context",
+            "--profile",
+            "Work",
+            "--domain",
+            "github.com",
+            "--limit",
+            "50",
+            "--json",
+        ])
+        .unwrap();
+        match ctx.command {
+            Command::Context(a) => {
+                assert_eq!(a.profile.as_deref(), Some("Work"));
+                assert_eq!(a.domain.as_deref(), Some("github.com"));
+                assert_eq!(a.limit, Some(50));
+                assert!(a.json);
+            }
+            _ => panic!("expected Context"),
+        }
+
+        let col = Cli::try_parse_from([
+            "sedna",
+            "collect",
+            "https://a.example",
+            "https://b.example",
+            "--mode",
+            "apis",
+            "--profile",
+            "Main",
+            "--auth",
+            "handoff",
+            "--webhook",
+            "https://hook.example/in",
+            "--webhook-header",
+            "Authorization: Bearer tok",
+            "--webhook-secret",
+            "s3cr3t",
+            "--json",
+        ])
+        .unwrap();
+        match col.command {
+            Command::Collect(a) => {
+                assert_eq!(a.urls, vec!["https://a.example", "https://b.example"]);
+                assert_eq!(a.mode, "apis");
+                assert_eq!(a.profile.as_deref(), Some("Main"));
+                assert_eq!(a.auth, "handoff");
+                assert_eq!(a.webhook.as_deref(), Some("https://hook.example/in"));
+                assert_eq!(a.webhook_headers, vec!["Authorization: Bearer tok"]);
+                assert_eq!(a.webhook_secret.as_deref(), Some("s3cr3t"));
+                assert!(a.json);
+            }
+            _ => panic!("expected Collect"),
+        }
+
+        let auth_fill = Cli::try_parse_from([
+            "sedna",
+            "auth",
+            "fill",
+            "cred_1",
+            "--field",
+            "totp",
+            "--tab",
+            "t3",
+            "--selector",
+            "input[name=otp]",
+            "--json",
+        ])
+        .unwrap();
+        match auth_fill.command {
+            Command::Auth(AuthArgs {
+                sub:
+                    AuthSub::Fill {
+                        id,
+                        field,
+                        tab,
+                        selector,
+                        json,
+                    },
+            }) => {
+                assert_eq!(id, "cred_1");
+                assert_eq!(field, "totp");
+                assert_eq!(tab.as_deref(), Some("t3"));
+                assert_eq!(selector.as_deref(), Some("input[name=otp]"));
+                assert!(json);
+            }
+            _ => panic!("expected Auth Fill"),
+        }
+
+        assert!(Cli::try_parse_from(["sedna", "auth", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["sedna", "auth", "list", "--domain", "x.com"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "sedna",
+            "auth",
+            "login",
+            "cred_1",
+            "--tab",
+            "t1",
+            "--timeout-ms",
+            "15000"
+        ])
+        .is_ok());
+
+        let watch = Cli::try_parse_from([
+            "sedna",
+            "watch",
+            "https://status.example",
+            "--selector",
+            ".ready",
+            "--text",
+            "Deployed",
+            "--network",
+            "/api/status",
+            "--interval-ms",
+            "2000",
+            "--once",
+            "--webhook",
+            "https://hook.example/w",
+            "--webhook-secret",
+            "sec",
+            "--json",
+        ])
+        .unwrap();
+        match watch.command {
+            Command::Watch(a) => {
+                assert_eq!(a.url, "https://status.example");
+                assert_eq!(a.selector.as_deref(), Some(".ready"));
+                assert_eq!(a.text.as_deref(), Some("Deployed"));
+                assert_eq!(a.network.as_deref(), Some("/api/status"));
+                assert_eq!(a.interval_ms, 2000);
+                assert!(a.once);
+                assert_eq!(a.webhook.as_deref(), Some("https://hook.example/w"));
+                assert_eq!(a.webhook_secret.as_deref(), Some("sec"));
+                assert!(a.json);
+            }
+            _ => panic!("expected Watch"),
+        }
     }
 }

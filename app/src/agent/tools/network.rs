@@ -656,6 +656,11 @@ pub(super) enum CookiesAction {
         path: Option<String>,
     },
     Clear,
+    Domains {
+        profile: Option<String>,
+        domain: Option<String>,
+        limit: Option<usize>,
+    },
     ExportState,
     ImportState {
         state: Value,
@@ -669,7 +674,7 @@ pub(super) fn parse_cookies_params(params: &Value) -> Result<CookiesAction, Erro
         .ok_or_else(|| {
             Error::new(
                 code::BAD_REQUEST,
-                "`action` must be get, set, delete, clear, export_state, or import_state.",
+                "`action` must be get, set, delete, clear, domains, export_state, or import_state.",
             )
         })?;
     match action {
@@ -751,6 +756,25 @@ pub(super) fn parse_cookies_params(params: &Value) -> Result<CookiesAction, Erro
             })
         }
         "clear" => Ok(CookiesAction::Clear),
+        "domains" => {
+            let opt_str = |key: &str| {
+                params
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+            Ok(CookiesAction::Domains {
+                profile: opt_str("profile"),
+                domain: opt_str("domain"),
+                limit,
+            })
+        }
         "export_state" => Ok(CookiesAction::ExportState),
         "import_state" => {
             let state = params
@@ -768,7 +792,7 @@ pub(super) fn parse_cookies_params(params: &Value) -> Result<CookiesAction, Erro
         other => Err(Error::new(
             code::BAD_REQUEST,
             format!(
-                "{other:?} is not valid for `action`. Use get, set, delete, clear, \
+                "{other:?} is not valid for `action`. Use get, set, delete, clear, domains, \
                  export_state, or import_state."
             ),
         )),
@@ -782,6 +806,90 @@ pub(super) async fn cookies_tool(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let action = parse_cookies_params(params)?;
+    if let CookiesAction::Domains {
+        profile,
+        domain,
+        limit,
+    } = action
+    {
+        let isolation = cx
+            .update(|cx| super::workspace::workspace_of(connection, cx))
+            .and_then(|(window, space_id)| {
+                window
+                    .update(cx, |this, _, _| this.agent_space_isolation_info(space_id))
+                    .ok()
+            });
+        if profile.is_none()
+            && isolation
+                .as_ref()
+                .is_some_and(|i| i.is_private || i.is_ephemeral || i.is_agent_window)
+        {
+            return Ok(json!({
+                "domains": [],
+                "isolated": true,
+                "text": serde_json::to_string_pretty(&json!({
+                    "domains": [],
+                    "isolated": true,
+                }))
+                .unwrap_or_else(|_| r#"{"domains":[],"isolated":true}"#.to_string()),
+            }));
+        }
+        let profile_dir = if let Some(ref prof_name) = profile {
+            let root = crate::prefs::profile_dir()
+                .ok_or_else(|| failed("Could not locate browser profile directory."))?;
+            if prof_name.eq_ignore_ascii_case("Main") || prof_name.eq_ignore_ascii_case("Default") {
+                root.join("Default")
+            } else {
+                root.join(orbit_core::profiles::folder_name(prof_name))
+            }
+        } else if let Some(dir) = isolation.and_then(|i| i.profile_dir) {
+            dir
+        } else {
+            crate::prefs::profile_dir()
+                .ok_or_else(|| failed("Could not locate browser profile directory."))?
+                .join("Default")
+        };
+        let flush_target = profile.as_deref().and_then(|name| {
+            if name.eq_ignore_ascii_case("Main") || name.eq_ignore_ascii_case("Default") {
+                None
+            } else {
+                Some(profile_dir.clone())
+            }
+        });
+        let flushed = cx.update(|cx| {
+            cx.try_global::<crate::Engine>()
+                .and_then(|engine| engine.0.flush_cookies(flush_target.as_deref()))
+        });
+        if let Some(done) = flushed {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while !done.load(std::sync::atomic::Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(20))
+                    .await;
+            }
+        }
+        let domains = off_main(cx, move || {
+            orbit_import::cookies::read_chromium_cookie_domains(
+                &profile_dir,
+                domain.as_deref(),
+                limit.unwrap_or(200),
+            )
+            .map_err(failed)
+        })
+        .await?;
+        let payload = json!({
+            "domains": domains,
+            "isolated": false,
+        });
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        return Ok(json!({
+            "domains": payload["domains"],
+            "isolated": false,
+            "text": text,
+        }));
+    }
     let ph = page_of(connection, params, cancel.as_ref(), cx).await?;
     let live = acting_on(connection, ph.tab, cancel.as_ref(), cx)?;
     match action {
@@ -856,6 +964,7 @@ pub(super) async fn cookies_tool(
                 "local_storage_set": ls_set,
             }))
         }
+        CookiesAction::Domains { .. } => unreachable!("handled before page_of"),
     }
 }
 

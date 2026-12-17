@@ -52,6 +52,7 @@ impl SharedSpaces {
                 favorites: Vec::new(),
                 folders: Vec::new(),
                 pins_collapsed: false,
+                keep_warm: false,
                 profile: None,
             });
         }
@@ -153,6 +154,7 @@ impl BrowserWindow {
             saved.theme.clone(),
         );
         s.pins_collapsed = saved.pins_collapsed;
+        s.keep_warm = saved.keep_warm;
         s.folders = super::folders::saved_folders(&saved.folders);
         s.profile.clone_from(&saved.profile);
         s
@@ -289,6 +291,7 @@ impl BrowserWindow {
             space.icon = saved.icon.clone();
             space.theme = saved.theme.clone();
             space.pins_collapsed = saved.pins_collapsed;
+            space.keep_warm = saved.keep_warm;
             space.folders = super::folders::saved_folders(&saved.folders);
             let profile_changed = !same(space.profile.as_deref(), saved.profile.as_deref());
             space.profile = saved.profile.clone();

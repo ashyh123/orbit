@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 orbit-core = { path = "../orbit-core" }
 log.workspace = true
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ring = "0.17"
 sha2.workspace = true

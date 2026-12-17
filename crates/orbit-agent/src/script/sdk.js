@@ -2505,6 +2505,99 @@
         },
       };
     }
+
+    get auth() {
+      const page = this;
+      return {
+        list(opts = {}) {
+          const o = typeof opts === "string" ? { domain: opts } : (opts ?? {});
+          return _call("auth", { action: "list", tab: page.id, ...o });
+        },
+        status() {
+          return _call("auth", { action: "status", tab: page.id });
+        },
+        login(id, opts = {}) {
+          return _call("auth", { action: "login", id: String(id), tab: page.id, ...(opts ?? {}) });
+        },
+        fill(id, field, opts = {}) {
+          return _call("auth", { action: "fill", id: String(id), field: String(field), tab: page.id, ...(opts ?? {}) });
+        },
+      };
+    }
+
+    async authState() {
+      return await this.eval(() => {
+        const url = String(location.href || "");
+        const title = String(document.title || "");
+        const path = (String(location.pathname || "") + " " + String(location.search || "")).toLowerCase();
+        const isVisible = (el) => {
+          if (!el || !el.isConnected) return false;
+          const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          if (!r || r.width <= 0 || r.height <= 0) return false;
+          const st = getComputedStyle(el);
+          return st.visibility !== "hidden" && st.display !== "none" && st.opacity !== "0";
+        };
+        const captchaSel = 'iframe[src*="turnstile"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .cf-turnstile, .g-recaptcha, .h-captcha, [data-sitekey]';
+        const captchaEl = Array.from(document.querySelectorAll(captchaSel)).find(isVisible);
+        if (captchaEl) {
+          return { authenticated: false, state: "captcha_required", reason: "CAPTCHA challenge detected", url, title };
+        }
+        const otpSel = 'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i], input[name*="2fa" i], input[name*="mfa" i], input[id*="otp" i], input[id*="totp" i]';
+        const otpEl = Array.from(document.querySelectorAll(otpSel)).find(isVisible);
+        if (otpEl || /\/(2fa|mfa|checkpoint)\b/.test(path)) {
+          return { authenticated: false, state: "mfa_required", reason: "MFA/OTP verification required", url, title };
+        }
+        const pwEl = Array.from(document.querySelectorAll('input[type="password"]')).find(isVisible);
+        if (pwEl) {
+          return { authenticated: false, state: "login_required", reason: "Visible password input detected", url, title };
+        }
+        if (/\/(login|signin|sign-in|sso|oauth|challenge)\b/.test(path)) {
+          return { authenticated: false, state: "login_required", reason: "Login or SSO URL cue detected", url, title };
+        }
+        return { authenticated: true, state: "authenticated", reason: "No login or challenge cues detected", url, title };
+      });
+    }
+
+    async ensureAuth(opts = {}) {
+      let st = await this.authState();
+      if (st && st.authenticated) {
+        return { ok: true, already_authenticated: true, ...st };
+      }
+      if (st && st.state === "login_required") {
+        let credId = opts?.credentialId;
+        if (!credId && opts?.autoLogin) {
+          const listed = await this.auth.list();
+          const creds = Array.isArray(listed?.credentials) ? listed.credentials : [];
+          if (creds.length === 1 && creds[0]?.id) {
+            credId = creds[0].id;
+          }
+        }
+        if (credId) {
+          const loginOpts = opts?.timeout_ms !== undefined ? { timeout_ms: opts.timeout_ms } : {};
+          await this.auth.login(credId, loginOpts);
+          st = await this.authState();
+          if (st && st.authenticated) {
+            return { ok: true, already_authenticated: false, logged_in: true, credential_id: credId, ...st };
+          }
+        }
+      }
+      if ((!st || !st.authenticated) && opts?.handoff !== false) {
+        const kindMap = {
+          captcha_required: "captcha",
+          mfa_required: "mfa",
+          login_required: "auth",
+        };
+        const kind = opts?.kind || kindMap[st?.state] || "general";
+        await orbit.handOff(opts?.reason || st?.reason || "Authentication required", { kind, tab: this.id });
+        const ctrl = await orbit.waitForControl(opts);
+        if (!ctrl || !ctrl.resumed) {
+          return { ok: false, resumed: false, ...(st || {}), control: ctrl };
+        }
+        st = await this.authState();
+        return { ok: Boolean(st?.authenticated), already_authenticated: false, handed_off: true, ...(st || {}) };
+      }
+      return { ok: false, already_authenticated: false, ...(st || {}) };
+    }
   }
   globalThis.Page = Page;
 
@@ -2899,6 +2992,12 @@
         if (opts.non_blocking !== undefined) {
           params.non_blocking = Boolean(opts.non_blocking);
         }
+        if (opts.kind !== undefined && opts.kind !== null) {
+          params.kind = String(opts.kind);
+        }
+        if (opts.tab !== undefined && opts.tab !== null) {
+          params.tab = opts.tab instanceof Page ? opts.tab.id : String(opts.tab);
+        }
       }
       return _call("hand_off", params);
     },
@@ -2991,6 +3090,120 @@
 
     call(tool, args = {}) {
       return _call(String(tool), args ?? {});
+    },
+
+    deliver(url, payload, opts = {}) {
+      const o = opts ?? {};
+      const raw = __orbit_deliver(JSON.stringify({
+        url: String(url),
+        payload: payload ?? null,
+        headers: o.headers,
+        secret: o.secret,
+        timeout_ms: o.timeout_ms,
+        max_retries: o.max_retries,
+      }));
+      let res;
+      try {
+        res = JSON.parse(raw);
+      } catch (err) {
+        throw new Error(`orbit.deliver returned invalid JSON: ${err}`);
+      }
+      if (!res || !res.ok) {
+        throw new Error((res && res.error) ? String(res.error) : "orbit.deliver failed");
+      }
+      return res.value;
+    },
+
+    cookiesDomains(opts = {}) {
+      const o = typeof opts === "string" ? { domain: opts } : (opts ?? {});
+      return _call("cookies", { action: "domains", ...o });
+    },
+
+    async context(opts = {}) {
+      const o = typeof opts === "string" ? { domain: opts } : (opts ?? {});
+      const [spacesRes, domainsRes, vaultRes] = await Promise.all([
+        this.spaces().catch(() => null),
+        this.cookiesDomains(o).catch(() => null),
+        this.auth.list(o).catch(() => null),
+      ]);
+      const spaces = Array.isArray(spacesRes?.spaces)
+        ? spacesRes.spaces
+        : (Array.isArray(spacesRes) ? spacesRes : []);
+      const profiles = Array.isArray(spacesRes?.profiles)
+        ? spacesRes.profiles
+        : Array.from(new Set(spaces.map((s) => s?.profile).filter(Boolean)));
+      const domains = Array.isArray(domainsRes?.domains)
+        ? domainsRes.domains
+        : (Array.isArray(domainsRes) ? domainsRes : []);
+      const vault = vaultRes ?? { vault_available: false, credentials: [] };
+      return { spaces, profiles, domains, vault };
+    },
+
+    auth: {
+      list(opts = {}) {
+        const o = typeof opts === "string" ? { domain: opts } : (opts ?? {});
+        return _call("auth", { action: "list", ...o });
+      },
+      status() {
+        return _call("auth", { action: "status" });
+      },
+    },
+
+    async collect(urlOrUrls, opts = {}) {
+      const urls = Array.isArray(urlOrUrls) ? urlOrUrls.map(String) : [String(urlOrUrls)];
+      const o = opts ?? {};
+      const mode = String(o.mode || "auto");
+      const authMode = String(o.auth || "detect");
+      const items = [];
+      for (const targetUrl of urls) {
+        const openOpts = { new_tab: true };
+        if (o.profile !== undefined) openOpts.profile = o.profile;
+        if (o.profile_mode !== undefined) openOpts.profile_mode = o.profile_mode;
+        if (o.source_space_id !== undefined) openOpts.source_space_id = o.source_space_id;
+        if (o.vault !== undefined) openOpts.vault = o.vault;
+        const p = await this.open(targetUrl, openOpts);
+        try {
+          const auth = authMode === "handoff"
+            ? await p.ensureAuth(o)
+            : await p.authState();
+          let data;
+          if (mode === "apis") {
+            data = { apis: await p.apis() };
+          } else if (mode === "fetch") {
+            const r = await p.fetch(targetUrl);
+            data = { fetch: { status: r.status, ok: r.ok, url: r.url, body: r.body } };
+          } else if (mode === "page") {
+            const [text, describe, collections] = await Promise.all([
+              p.read(),
+              p.describe().catch(() => null),
+              p.collections().catch(() => null),
+            ]);
+            data = { text, describe, collections };
+          } else {
+            const [text, collections, apis] = await Promise.all([
+              p.read(),
+              p.collections().catch(() => null),
+              p.apis().catch(() => null),
+            ]);
+            data = { text, collections, apis };
+          }
+          items.push({
+            url: p.url || targetUrl,
+            title: p.title || "",
+            auth,
+            ...data,
+          });
+        } finally {
+          if (!o.keep_open) {
+            await p.close().catch(() => {});
+          }
+        }
+      }
+      const result = { ok: true, mode, count: items.length, items };
+      if (o.deliver && o.deliver.url) {
+        result.delivery = this.deliver(o.deliver.url, result, o.deliver);
+      }
+      return result;
     },
   };
 })();

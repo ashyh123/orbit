@@ -11,7 +11,7 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 | --- | --- | --- | --- |
 | **M0** | P0 | **彻底收缩至 macOS-only（已完成）** | 下线 Windows / Linux CI 任务并清理非 macOS 跨平台代码路径；`just fmt-check && just clippy && just test` 与 macOS 打包全绿，仓库不再维护多端构建负担 |
 | **M1** | P0 | **基础 UI 视觉与布局重构** | 重构侧栏、顶栏、命令栏（`⌘L`/`⌘T`）与新标签页的视觉质感与信息密度；双布局均通过 `just ui-review --check`、`just smoke`，按键响应与焦点/中文输入零回退 |
-| **M2** | P0 | **Personal Agent 脚手架与安全身份网关** | 围绕“有 Cookie/Profile 即可打通一切 + 明文密码不进大模型”，建设常驻已登录 Space、通用上下文采集、Profile 硬隔离的原子盲填凭证代理（对接 Keychain / 1Password / Passkey）与本地 API/Webhook 交付通道 |
+| **M2** | P0 | **Personal Agent 脚手架与安全身份网关（代码已落地，待全量真机验收）** | 围绕“有 Cookie/Profile 即可打通一切 + 明文密码不进大模型”，建设常驻已登录 Space、通用上下文采集、Profile 硬隔离的原子盲填凭证代理（对接 Keychain / 1Password / Passkey）与本地 API/Webhook 交付通道 |
 | **M3** | P2（按需收敛） | **轻量本地配方（登录/轮询/内部 API）** | 不建重型通用 Skills 平台（高层 Skills 归属外部 PA）；保留并小幅增强 `~/.sedna/skills`，仅服务零明文登录配方（调用盲填原语）、零 token 定时轮询与高探索成本内部 API 配方 |
 
 ---
@@ -33,23 +33,23 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 - **推进方式**：先做设计/原型对齐，再分模块增量落地，避免与主干热点文件产生大面积冲突。
 - **完成标准**：侧栏与顶栏双布局均通过 `just ui-review --check` 与 `just smoke`；⌘T、⌘L、焦点恢复、中文输入法（IME）、窄窗口及浅/深色主题无回归。
 
-## M2：Personal Agent 脚手架与安全身份网关
+## M2：Personal Agent 脚手架与安全身份网关（代码已落地，待全量真机验收）
 
 不预先写死特定站点爬虫，也不重复造密码管理器，而是为任意外部 Personal Agent 提供**浏览器内核层的活会话底座与零明文身份执行网关**：
 
 ### 1. 常驻已登录 Space 与通用采集（Session-First）
-- **常驻 PA 工作区（Warm PA Space）**：支持用户在一个 Space 中长期常驻高频核心站点（邮箱、X、搜索、工作后台等），免受误休眠影响、保持真实 Profile 与 Cookie 活会话，让外部 PA 直接秒级读取与执行，而无需维护脆弱的 DOM 脚本。
-- **会话资产发现（Auth Context & Session Inventory）**：向外部 PA 暴露可用 Profile、Space、常驻标签与已登录域名状态，支持 Chrome / Arc / Safari / Firefox 的 Cookie 与 Profile 导入及主 Profile / `clone_space` 静默复用，不打断前台浏览。
-- **通用已登录采集与探索加速**：强化真实浏览器上下文 `fetch` / `fetchAll`、结构化感知（`p.describe`、`p.collections`、`p.changes`）与按需 Network/XHR 捕获，把复杂站点的接口探索压到极少轮次，以低 token、高确定性 JSON 返回结果。
+- **常驻 PA 工作区（Warm PA Space）**：已实现 `space(action: "set_warm", enabled)`（在 `space(action: "info")` 中持久化 `keep_warm`），支持用户在一个 Space 中长期常驻高频核心站点（邮箱、X、搜索、工作后台等），免受误休眠影响、保持真实 Profile 与 Cookie 活会话，让外部 PA 直接秒级读取与执行，而无需维护脆弱的 DOM 脚本。
+- **会话资产发现（Auth Context & Session Inventory）**：已实现 `cookies(action: "domains")`、`spaces()` 的 `profiles` / `keep_warm` 元数据、`orbit.context()` 及 `sedna context --json`，向外部 PA 暴露可用 Profile、Space、常驻标签与已登录域名状态（不泄露 Cookie 值），支持 Chrome / Arc / Safari / Firefox 的 Cookie 与 Profile 导入及主 Profile / `clone_space` 静默复用，不打断前台浏览。
+- **通用已登录采集与探索加速**：已实现 `orbit.collect()` 与 `sedna collect`（支持 `auto` / `page` / `apis` / `fetch`），强化真实浏览器上下文 `fetch` / `fetchAll`、结构化感知（`p.describe`、`p.collections`、`p.changes`）与按需 Network/XHR 捕获，把复杂站点的接口探索压到极少轮次，以低 token、高确定性 JSON 返回结果。
 
 ### 2. 凭证隔离与原子盲填（Profile-Scoped Credential Vault Broker）
 针对“Agent 需要自动登录/续期，但明文密码与 2FA 密钥绝不能进入 LLM 上下文”的核心矛盾，在 Sedna 内核层提供类似 1Password / Passkey 理念、面向 Agent 运行时的凭证执行代理：
 
-- **复用权威凭证源**：不自造密码管理器，向下直连用户已有的 **macOS Keychain**、**1Password CLI（`op`）** 与 **Passkey（WebAuthn）**。
-- **统一暴露给 MCP、CLI 与 Skills**：保持 Slim 工具面，只新增极简不透明原语并在 `SKILL.md` / MCP 说明中让 Agent 自动感知：
-  - `auth_list`（CLI: `sedna auth list` / SDK: `p.auth.list()`）：仅返回当前作用域下的脱敏句柄 `{ id, domain, label, has_totp }`，永不返回明文密码或 TOTP 种子。
-  - `auth_login` / `auth_fill`（CLI: `sedna auth login <id>` / SDK: `p.auth.login(id)` / `p.auth.fill(id, field)`）：由 Sedna 原生 Rust 在**原子登录事务**内执行——严格校验当前页面真实 Origin（拒绝钓鱼域、跨域 iframe 与非 HTTPS）→ 按站点风险策略静默执行或弹一次 macOS Touch ID 确认 → 期间锁死 Agent 的 `eval`/DOM 读取/截屏权限 → 本地取密并填表、计算 TOTP、提交并等待离开登录页拿到 Session Cookie → 清理内存并将已登录标签交还给 Agent（仅返回 `{ ok, logged_in, url }`）。
-- **Profile / Space 级硬隔离不变量（强制执行）**：
+- **复用权威凭证源**：不自造密码管理器，在 `orbit-agent-core::vault` 中实现 `CompositeVault`，向下直连 **macOS Keychain**、**1Password CLI（`op`）** 与受 `hooks_allowed()` 门控的本地 `DevFileBackend`（`ORBIT_DEV_VAULT_FILE`），并支持 **Passkey（WebAuthn）** 交接检测。
+- **统一暴露给 MCP、CLI 与 SDK**：保持 Slim 3-tool 工具面，新增 `auth` MCP 工具（总计 44 个工具）及 `sedna auth` / `p.auth.*` / `p.authState()` / `p.ensureAuth()`：
+  - `auth(action: "list")`（CLI: `sedna auth list` / SDK: `p.auth.list()`）：仅返回当前作用域下的脱敏句柄 `{ id, domain, label, has_totp }`，永不返回明文密码或 TOTP 种子。
+  - `auth(action: "login" | "fill")`（CLI: `sedna auth login <id>` / `fill <id>` / SDK: `p.auth.login(id)` / `p.auth.fill(id, field)`）：由 Sedna 原生 Rust 在**原子登录事务**内执行——严格校验当前页面真实 Origin（拒绝钓鱼域、跨域 iframe）→ 期间通过 `AuthSealGuard` 锁死 Agent 的 `eval`/DOM 读取/截屏/`FastRouter` 权限 → 通过 `Runtime.callFunctionOn` 参数绑定本地取密并填表、计算 RFC 6238 TOTP、提交并检测导航/MFA/Passkey/CAPTCHA → 清理内存并将已登录标签交还给 Agent（仅返回 `{ ok, logged_in, url }`）。
+- **Profile / Space 级硬隔离不变量（已实现并强制执行）**：
 
 | Space / Profile 类型 | 能否感知凭证目录（`auth_list`） | 能否执行盲填登录（`auth_login` / `auth_fill`） | 登录/测试产生的凭据是否持久化 |
 | --- | --- | --- | --- |
@@ -59,10 +59,10 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 | **`ephemeral` / `isolated` / 私密窗口 / 测试环境** | **强制返回空**（`vault_available: false`，禁止枚举探测） | **直接拒绝** | **零落盘**，销毁即清空，零残留 |
 
 ### 3. 平滑鉴权交接与 PA 桥接交付
-- **平滑鉴权交接（Auth Handoff）**：遇到强制真人在场的硬件 Passkey（Touch ID）、OAuth 授权页或强人机校验（Turnstile / reCAPTCHA）时，统一触发通知并定位到对应标签让用户处理一次，完成后无缝交还 PA 继续执行。
-- **PA 桥接与交付（Bridge & Delivery）**：在 `sedna mcp` / `sedna run` / `agent.sock` 之上补齐本地 API、页面监听/事件回调与 Webhook 投递，方便外部 PA 定时或按事件拉取并把结果反馈给用户。
+- **平滑鉴权交接（Auth Handoff）**：已扩展 `hand_off(..., kind: "general" | "auth" | "passkey" | "oauth" | "mfa" | "captcha", tab)`，遇到强制真人在场的硬件 Passkey（Touch ID）、OAuth 授权页或强人机校验（Turnstile / reCAPTCHA）时，统一触发通知并定位到对应标签让用户处理一次，完成后无缝交还 PA 继续执行。
+- **PA 桥接与交付（Bridge & Delivery）**：已实现 `crates/orbit-agent/src/webhook.rs`（`orbit.deliver()` / `sedna collect --webhook` / `sedna watch --webhook`），支持 `X-Sedna-Signature-256: sha256=<hex>` HMAC-SHA256 签名与 5xx/传输错误有界重试，以及 `sedna watch` 轮询监听。
 
-- **M2 完成标准**：任意已登录站点均可通过统一接口完成发现、采集、状态回传与异常登录接管；盲填原语在 MCP/CLI/SDK 全链路不泄露明文；`ephemeral`/`isolated`/测试空间对主密码库严格零可见、零盲填、零落盘，均有单测与隔离真机验证覆盖。
+- **M2 完成标准**：任意已登录站点均可通过统一接口完成发现、采集、状态回传与异常登录接管；盲填原语在 MCP/CLI/SDK 全链路不泄露明文；`ephemeral`/`isolated`/测试空间对主密码库严格零可见、零盲填、零落盘，均有单测与隔离真机验证（`pa-scaffolding`）覆盖。
 
 ## M3：轻量本地配方（按需收敛，基于 `~/.sedna/skills`）
 

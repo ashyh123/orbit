@@ -337,6 +337,50 @@ impl Runtime {
         Ok(accepted)
     }
 
+    /// Flushes in-memory cookies for the global store (`profile == None`) or a
+    /// loaded profile store (`profile == Some(path)`) to disk, returning an
+    /// `Arc<AtomicBool>` that flips to `true` when CEF finishes writing.
+    pub fn flush_cookies(&self, profile: Option<&std::path::Path>) -> Option<Arc<AtomicBool>> {
+        use cef::{
+            wrap_completion_callback, CompletionCallback, ImplCompletionCallback,
+            ImplCookieManager as _, ImplRequestContext as _, WrapCompletionCallback,
+        };
+
+        if !self.0.started.get() {
+            return None;
+        }
+        let manager = match profile {
+            None => cef::cookie_manager_get_global_manager(None)?,
+            Some(path) => {
+                let context = PROFILES.with(|profiles| {
+                    let profiles = profiles.borrow();
+                    let found = profiles.get(path)?;
+                    found
+                        .loaded
+                        .load(Ordering::Acquire)
+                        .then(|| found.context.clone())
+                })?;
+                context.cookie_manager(None)?
+            }
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        wrap_completion_callback! {
+            struct FlushDone {
+                done: Arc<AtomicBool>,
+            }
+            impl CompletionCallback {
+                fn on_complete(&self) {
+                    self.done.store(true, Ordering::Release);
+                }
+            }
+        }
+        let mut cb = FlushDone::new(Arc::clone(&done));
+        if manager.flush_store(Some(&mut cb)) == 0 {
+            return None;
+        }
+        Some(done)
+    }
+
     /// Hears what happens to the browser as a whole: downloads, and being
     /// launched again. Called on the main thread with gpui's App free.
     pub fn on_event(&self, listener: impl FnMut(crate::RuntimeEvent) + 'static) {

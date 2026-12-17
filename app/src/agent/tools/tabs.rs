@@ -285,6 +285,28 @@ pub(super) async fn open(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let profile_mode = parse_profile_mode(params)?;
+    let vault_read_only = match params.get("vault") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.trim() {
+            "none" => Some(false),
+            "read_only" => Some(true),
+            other => {
+                return Err(super::bad_request(format!(
+                    "{other:?} is not valid for `vault`. Use \"none\" or \"read_only\"."
+                )));
+            }
+        },
+        Some(_) => {
+            return Err(super::bad_request(
+                "`vault` must be \"none\" or \"read_only\".",
+            ));
+        }
+    };
+    if vault_read_only.is_some() && !matches!(profile_mode, Some(AgentProfileMode::CloneSpace(_))) {
+        return Err(super::bad_request(
+            "`vault` is only valid when `profile_mode` is \"clone_space\".",
+        ));
+    }
     validate_open_space_combination(
         space_arg.as_deref(),
         task_id.as_deref(),
@@ -349,6 +371,13 @@ pub(super) async fn open(
             })
             .map_err(|_| no_window())?
             .map_err(failed)?;
+        if let Some(read_only) = vault_read_only {
+            window
+                .update(cx, |this, _, _| {
+                    this.set_agent_vault_read_only(Some(sid), read_only)
+                })
+                .map_err(|_| no_window())?;
+        }
     }
 
     // Agents repeat their opening line in every script; opening an address

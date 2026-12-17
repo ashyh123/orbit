@@ -11,7 +11,7 @@ Core product rule: **Sedna has no AI in it.** No model, no chat UI, no API key, 
 
 ## Repository Map
 
-- `app/` (`orbit-browser`) — Main macOS app: startup (`src/main.rs`), window & spaces (`src/browser.rs`, `src/browser/`), agent server & 43 tool handlers (`src/agent/`), multi-browser importer (`src/browser_import/`), extensions (`src/extensions/`), `cli.sock` handler (`src/cli.rs`), dev env gates (`src/dev.rs`).
+- `app/` (`orbit-browser`) — Main macOS app: startup (`src/main.rs`), window & spaces (`src/browser.rs`, `src/browser/`), agent server & 44 tool handlers (`src/agent/`), multi-browser importer (`src/browser_import/`), extensions (`src/extensions/`), `cli.sock` handler (`src/cli.rs`), dev env gates (`src/dev.rs`).
 - `crates/gpui-cef/` — GPUI + CEF 158 bridge: `DevToolsFfi`, `RendererBridge` (SHM), OSR `IOSurface` capture (`capture.rs`), macOS `NSApp`/pump integration (`src/platform/cef/`).
 - `crates/gpui-pilot/` — Decoupled, MIT/Apache-2.0 GPUI UI-review engine & native `gpui-pilot` CLI / `--mcp` stdio server (protocol, alpha-composited overlay capture, `UiReviewHost` trait, Unix socket client). Exportable standalone via `scripts/export_gpui_pilot.sh`.
 - `crates/orbit-agent/` — `sedna` CLI binary & MCP stdio server (tool list in `src/tools.rs`, QuickJS-NG script runtime in `src/script/`, Unix socket security in `src/socket.rs`).

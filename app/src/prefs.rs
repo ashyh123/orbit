@@ -341,6 +341,7 @@ mod tests {
             favorites: Vec::new(),
             folders: Vec::new(),
             pins_collapsed: false,
+            keep_warm: false,
             profile: None,
         }
     }

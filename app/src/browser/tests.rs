@@ -44,6 +44,7 @@ fn unpinned_tabs_append_downward_while_pinned_stay_grouped() {
         favorites: Vec::new(),
         last_active: None,
         pins_collapsed: false,
+        keep_warm: false,
         folders: Vec::new(),
         profile: None,
         control: None,

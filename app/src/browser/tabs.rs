@@ -1026,6 +1026,7 @@ impl BrowserWindow {
                 favorites: space.favorites.iter().map(saved_pin).collect(),
                 folders: space.saved_folders(),
                 pins_collapsed: space.pins_collapsed,
+                keep_warm: space.keep_warm,
                 profile: space.profile.clone(),
             })
             .collect()

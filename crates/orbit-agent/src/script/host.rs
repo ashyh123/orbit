@@ -129,6 +129,67 @@ pub fn handle_skill(op: &str, args_json: &str) -> String {
     host_reply(handle_skill_inner(op, args_json))
 }
 
+/// Dispatches outbound webhook delivery requested by JavaScript (`__orbit_deliver`).
+pub fn handle_deliver(args_json: &str) -> String {
+    host_reply(handle_deliver_inner(args_json))
+}
+
+fn handle_deliver_inner(args_json: &str) -> Result<Value, String> {
+    let args: Value = serde_json::from_str(args_json)
+        .map_err(|e| format!("Invalid JSON arguments for orbit.deliver: {e}"))?;
+    let url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "orbit.deliver requires a string \"url\" argument".to_string())?
+        .to_string();
+    let payload = args.get("payload").cloned().unwrap_or(Value::Null);
+    let mut headers = Vec::new();
+    if let Some(h) = args.get("headers") {
+        if let Some(obj) = h.as_object() {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    headers.push((k.clone(), s.to_string()));
+                } else {
+                    headers.push((k.clone(), v.to_string()));
+                }
+            }
+        } else if let Some(arr) = h.as_array() {
+            for item in arr {
+                if let Some(pair) = item.as_array() {
+                    if pair.len() == 2 {
+                        if let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) {
+                            headers.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let secret = args
+        .get("secret")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::webhook::DEFAULT_TIMEOUT_MS);
+    let max_retries = args
+        .get("max_retries")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(crate::webhook::DEFAULT_MAX_RETRIES);
+
+    let receipt = crate::webhook::deliver_webhook(&crate::webhook::WebhookRequest {
+        url,
+        payload,
+        headers,
+        secret,
+        timeout_ms,
+        max_retries,
+    })?;
+    serde_json::to_value(receipt).map_err(|e| format!("Failed to serialize receipt: {e}"))
+}
+
 fn handle_skill_inner(op: &str, args_json: &str) -> Result<Value, String> {
     let args: Value = serde_json::from_str(args_json)
         .map_err(|e| format!("Invalid JSON arguments for skill.{op}: {e}"))?;
@@ -192,10 +253,13 @@ Sedna Script SDK Topics:
   input     snapshot, diff, read, click, type, fill, select, batch, locator, press, mouse, dragAndDrop, upload, scroll, paste
   wait      wait, waitForText, waitForUrl, waitForSelector, waitForFunction, waitForNetworkIdle, waitForLoad, waitForDownload, watch, sleep
   network   fetch, fetchAll, console, network, apis, networkBody, exportHar, blockUrls, mockRoute, clearNetworkRules, cdp, webmcp
-  cookies   cookies, setCookies, deleteCookies, clearCookies, exportStorageState, importStorageState
+  cookies   cookies, setCookies, deleteCookies, clearCookies, exportStorageState, importStorageState, cookiesDomains
   fs        fs.readText, writeText, readJson, writeJson, exists, mkdir, list
   skills    orbit.skill, orbit.skills
   space     spaces, space, split, pins, history, extensions, downloads, switchSpace, takeOver, handOff, waitForControl, task, release
+  auth      orbit.auth, p.auth, p.authState, p.ensureAuth
+  collect   orbit.context, orbit.collect
+  deliver   orbit.deliver (HMAC-SHA256 JSON webhook)
   globals   findRef, findRefs, sleep, fs, env, cwd, console, URL, OrbitError
 Pass any topic or substring to orbit.help(topic).";
 
@@ -275,7 +339,11 @@ pub fn handle_help(topic: &str) -> String {
             "clearCookies(",
             "exportStorageState(",
             "importStorageState(",
+            "cookiesDomains(",
         ]),
+        "auth" | "vault" => match_dts_lines(&["auth:", "authState(", "ensureAuth("]),
+        "collect" | "context" => match_dts_lines(&["context(", "collect(", "cookiesDomains("]),
+        "deliver" | "webhook" => match_dts_lines(&["deliver("]),
         "skills" | "skill" => match_dts_lines(&["skill(", "skills:"]),
         "space" | "spaces" | "handoff" | "control" => match_dts_lines(&[
             "spaces(",

@@ -59,6 +59,12 @@ pub(crate) fn prepare(
             .unwrap_or_else(|| format!("space:{id}"))
     });
 
+    let params = if tool == "auth" {
+        sanitize_auth_audit_params(params, outcome)
+    } else {
+        params.clone()
+    };
+
     Some(PreparedAudit {
         path,
         connection,
@@ -68,10 +74,37 @@ pub(crate) fn prepare(
         ok: outcome.is_ok(),
         error_code: outcome.as_ref().err().map(|err| err.code.to_string()),
         ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-        params: params.clone(),
+        params,
         peer_pid,
         peer_exe_path,
     })
+}
+
+fn sanitize_auth_audit_params(params: &Value, outcome: &Result<Value, Error>) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(action) = params.get("action").and_then(Value::as_str) {
+        out.insert("action".into(), Value::String(action.to_string()));
+    }
+    if let Some(id) = params
+        .get("id")
+        .or_else(|| params.get("credential_id"))
+        .and_then(Value::as_str)
+    {
+        out.insert("id".into(), Value::String(id.to_string()));
+    }
+    if let Some(field) = params.get("field").and_then(Value::as_str) {
+        out.insert("field".into(), Value::String(field.to_string()));
+    }
+    out.insert("ok".into(), Value::Bool(outcome.is_ok()));
+    if let Ok(val) = outcome {
+        if let Some(logged_in) = val.get("logged_in").and_then(Value::as_bool) {
+            out.insert("logged_in".into(), Value::Bool(logged_in));
+        }
+        if let Some(needs_handoff) = val.get("needs_handoff").and_then(Value::as_bool) {
+            out.insert("needs_handoff".into(), Value::Bool(needs_handoff));
+        }
+    }
+    Value::Object(out)
 }
 
 /// Returns up to `limit` most recent activity entries (newest first), optionally filtered by space label.
@@ -84,4 +117,40 @@ pub fn recent_activity(limit: usize, space_filter: Option<&str>) -> Vec<Activity
 pub fn latest_for_space(space: &str) -> Option<ActivityEntry> {
     let path = log_path();
     orbit_agent_core::audit::latest_for_space_from(space, path.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_auth_audit_params_only_keeps_safe_fields() {
+        let params = json!({
+            "action": "login",
+            "id": "cred-1",
+            "field": "password",
+            "password": "super-secret-value",
+            "username": "alice",
+            "totp": "123456"
+        });
+        let outcome = Ok(json!({
+            "ok": true,
+            "logged_in": false,
+            "needs_handoff": true,
+            "url": "https://example.com/mfa"
+        }));
+        let sanitized = sanitize_auth_audit_params(&params, &outcome);
+        assert_eq!(
+            sanitized,
+            json!({
+                "action": "login",
+                "id": "cred-1",
+                "field": "password",
+                "ok": true,
+                "logged_in": false,
+                "needs_handoff": true
+            })
+        );
+    }
 }
